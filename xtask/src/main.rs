@@ -713,7 +713,7 @@ fn run_ci() -> Result<(), String> {
             "-D",
             "warnings",
         ],
-        &["nextest", "run", "--workspace"],
+        &["nextest", "run", "--workspace", "--tests"],
         &["deny", "check"],
     ];
 

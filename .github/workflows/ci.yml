@@ -71,7 +71,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace unit tests
-        run: cargo nextest run --workspace
+        run: cargo nextest run --workspace --tests
 
   miri:
     name: Miri UB Check (quorix-common & quorix-storage)
