@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 use crate::engine::SingleNodeEngine;
 use crate::sax::parser::XCONTENT_PARSE_PREFIX;
 use crate::search_template::{
-    CompiledTemplate, ScriptType, TemplateError, compile_template, parse_body,
+    CompiledTemplate, ScriptType, SearchInput, TemplateError, compile_template, parse_body,
 };
-use crate::server::{FullBytesBody, HttpRequestContext, json_response};
+use crate::server::{FullBytesBody, json_response};
 
 type Resp = hyper::Response<FullBytesBody>;
 
@@ -1016,11 +1016,11 @@ fn failure_entry(err: TemplateError) -> Value {
 /// `GET|POST [/{index}]/_rank_eval`.
 pub(crate) fn op_rank_eval(
     engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
+    input: &SearchInput,
 ) -> QuorixResult<Resp> {
-    let root = parse_body(&ctx.effective_body)?;
+    let root = parse_body(&input.body)?;
     let spec = parse_spec(&root).map_err(ParseFailure::into_error)?;
-    if let Some(search_type) = ctx.query.extra.get("search_type")
+    if let Some(search_type) = input.extra.get("search_type")
         && !matches!(
             search_type.as_str(),
             "query_then_fetch" | "dfs_query_then_fetch"
@@ -1049,14 +1049,13 @@ pub(crate) fn op_rank_eval(
             Err(err) => return err.into_response(),
         }
     }
-    let params: BTreeMap<String, String> = ctx
-        .query
+    let params: BTreeMap<String, String> = input
         .extra
         .iter()
         .filter(|(key, _)| SEARCH_PARAMS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let expression = ctx.matched.param("index");
+    let expression = input.index.as_deref();
     let k = spec.metric.k();
 
     let mut details: Vec<(String, Quality)> = Vec::new();
@@ -1073,7 +1072,7 @@ pub(crate) fn op_rank_eval(
                         reason: "Cannot invoke \"org.opensearch.script.TemplateScript$Factory.newInstance(java.util.Map)\" because \"templateScript\" is null".to_owned(),
                         caused_by: None,
                     })?;
-                let rendered = template.render(Some(&rated.params));
+                let rendered = template.render(Some(&rated.params))?;
                 match serde_json::from_str::<Value>(&rendered) {
                     Ok(source) if source.is_object() => {
                         validate_evaluated_query(&source)
@@ -1112,7 +1111,7 @@ pub(crate) fn op_rank_eval(
             expression,
             body.to_string().as_bytes(),
             &params,
-            &ctx.security_context,
+            &input.sec,
             &mut out,
             None,
         );

@@ -6,6 +6,8 @@
 
 #![deny(unsafe_code)]
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 const FILE: &str = "query-template";
@@ -135,6 +137,7 @@ struct Parser {
     line: usize,
     line_start: usize,
     partial: Option<String>,
+    depth: usize,
 }
 
 impl Parser {
@@ -238,12 +241,17 @@ impl Parser {
                         '#' | '^' | '<' | '?' | '$' => {
                             start_of_line = start_of_line && only_ws;
                             let open_line = self.line;
+                            if self.depth >= MAX_DEPTH {
+                                return Err(self.at("Sections are nested too deeply", open_line));
+                            }
+                            self.depth += 1;
                             let body = self.compile(
                                 Some(&variable),
                                 sm.clone(),
                                 em.clone(),
                                 start_of_line,
                             )?;
+                            self.depth -= 1;
                             let lines = self.line - open_line;
                             if !only_ws || lines == 0 {
                                 write(&mut list, std::mem::take(&mut out));
@@ -485,6 +493,7 @@ pub fn compile(source: &str) -> Result<Template, String> {
         line: 0,
         line_start: 0,
         partial: None,
+        depth: 0,
     };
     let codes = parser.compile(None, vec!['{', '{'], vec!['}', '}'], true)?;
     if let Some(name) = parser.partial {
@@ -495,35 +504,87 @@ pub fn compile(source: &str) -> Result<Template, String> {
     Ok(Template { codes })
 }
 
+/// Limits that keep one template from using unbounded time or memory.
+const MAX_STEPS: usize = 5_000_000;
+const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+const MAX_DEPTH: usize = 128;
+
+static NULL: Value = Value::Null;
+static TRUE: Value = Value::Bool(true);
+
+/// A value of a scope: a reference into the parameters, or the size of a list.
+#[derive(Clone, Copy)]
+enum Res<'a> {
+    Ref(&'a Value),
+    Size(usize),
+}
+
+impl<'a> Res<'a> {
+    fn is_null(self) -> bool {
+        matches!(self, Self::Ref(Value::Null))
+    }
+
+    fn value(self) -> Cow<'a, Value> {
+        match self {
+            Self::Ref(value) => Cow::Borrowed(value),
+            Self::Size(size) => Cow::Owned(Value::from(size)),
+        }
+    }
+}
+
+struct Renderer {
+    encoder: Encoder,
+    steps: usize,
+    out: String,
+    failed: Option<String>,
+}
+
 impl Template {
     /// Renders the template with `params` as the only scope.
-    #[must_use]
-    pub fn render(&self, params: &Map<String, Value>, encoder: Encoder) -> String {
-        let mut scopes = vec![Value::Object(params.clone())];
-        let mut out = String::new();
-        run(&self.codes, &mut scopes, encoder, &mut out);
-        out
+    pub fn render(&self, params: &Map<String, Value>, encoder: Encoder) -> Result<String, String> {
+        let root = Value::Object(params.clone());
+        let mut scopes = vec![Res::Ref(&root)];
+        let mut renderer = Renderer {
+            encoder,
+            steps: 0,
+            out: String::new(),
+            failed: None,
+        };
+        run(&self.codes, &mut scopes, &mut renderer);
+        match renderer.failed {
+            Some(reason) => Err(reason),
+            None => Ok(renderer.out),
+        }
     }
 }
 
-fn run(codes: &[Code], scopes: &mut Vec<Value>, encoder: Encoder, out: &mut String) {
+fn run<'a>(codes: &[Code], scopes: &mut Vec<Res<'a>>, r: &mut Renderer) {
     for code in codes {
-        execute(code, scopes, encoder, out);
-        out.push_str(&code.appended);
+        r.steps += 1;
+        if r.steps > MAX_STEPS || r.out.len() > MAX_OUTPUT {
+            r.failed.get_or_insert_with(|| {
+                "The mustache template needs too much time or memory to render".to_owned()
+            });
+        }
+        if r.failed.is_some() {
+            return;
+        }
+        execute(code, scopes, r);
+        r.out.push_str(&code.appended);
     }
 }
 
-fn execute(code: &Code, scopes: &mut Vec<Value>, encoder: Encoder, out: &mut String) {
+fn execute<'a>(code: &Code, scopes: &mut Vec<Res<'a>>, r: &mut Renderer) {
     match &code.kind {
         Kind::Write | Kind::Noop | Kind::Comment(_) => {}
         Kind::Value { name, escaped, .. } => {
             let resolved = get(name, scopes);
             if !resolved.is_null() {
-                let text = stringify(&resolved);
+                let text = stringify(&resolved.value());
                 if *escaped {
-                    encoder.encode(&text, out);
+                    r.encoder.encode(&text, &mut r.out);
                 } else {
-                    out.push_str(&text);
+                    r.out.push_str(&text);
                 }
             }
         }
@@ -534,134 +595,134 @@ fn execute(code: &Code, scopes: &mut Vec<Value>, encoder: Encoder, out: &mut Str
             ..
         } => {
             let resolved = if name == ".block" {
-                Value::Bool(true)
+                Res::Ref(&TRUE)
             } else {
                 get(name, scopes)
             };
             if *inverted {
-                if is_falsey(&resolved) {
-                    run(body, scopes, encoder, out);
+                if is_falsey(resolved) {
+                    run(body, scopes, r);
                 }
             } else {
-                iterate(&resolved, body, scopes, encoder, out);
+                iterate(resolved, body, scopes, r);
             }
         }
         Kind::ToJson { var } => {
             let resolved = get(var, scopes);
             if !resolved.is_null() {
-                match &resolved {
+                let value = resolved.value();
+                match value.as_ref() {
                     Value::Array(_) | Value::Object(_) => {
-                        out.push_str(&serde_json::to_string(&resolved).unwrap_or_default());
+                        r.out
+                            .push_str(&serde_json::to_string(value.as_ref()).unwrap_or_default());
                     }
-                    other => out.push_str(&stringify(other)),
+                    other => r.out.push_str(&stringify(other)),
                 }
             }
         }
         Kind::Join { var, delimiter } => {
             let resolved = get(var, scopes);
-            if let Value::Array(items) = &resolved {
+            if let Res::Ref(Value::Array(items)) = resolved {
                 let parts: Vec<String> = items.iter().map(stringify_item).collect();
-                out.push_str(&parts.join(delimiter));
+                r.out.push_str(&parts.join(delimiter));
             } else {
-                out.push_str(var);
+                r.out.push_str(var);
             }
         }
         Kind::Url { body } => {
             for inner in body {
-                let mut captured = String::new();
-                execute(inner, scopes, encoder, &mut captured);
+                let saved = std::mem::take(&mut r.out);
+                execute(inner, scopes, r);
+                let mut captured = std::mem::replace(&mut r.out, saved);
                 captured.push_str(&inner.appended);
-                url_encode(&captured, out);
+                url_encode(&captured, &mut r.out);
             }
         }
     }
 }
 
-fn is_falsey(resolved: &Value) -> bool {
+fn is_falsey(resolved: Res<'_>) -> bool {
     match resolved {
-        Value::Null => true,
-        Value::Bool(flag) => !flag,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
+        Res::Ref(Value::Null) => true,
+        Res::Ref(Value::Bool(flag)) => !flag,
+        Res::Ref(Value::String(text)) => text.is_empty(),
+        Res::Ref(Value::Array(items)) => items.is_empty(),
         _ => false,
     }
 }
 
-fn iterate(
-    resolved: &Value,
-    body: &[Code],
-    scopes: &mut Vec<Value>,
-    encoder: Encoder,
-    out: &mut String,
-) {
+fn iterate<'a>(resolved: Res<'a>, body: &[Code], scopes: &mut Vec<Res<'a>>, r: &mut Renderer) {
     match resolved {
-        Value::Null | Value::Bool(false) => {}
-        Value::String(text) if text.is_empty() => {}
-        Value::Array(items) => {
+        Res::Ref(Value::Null | Value::Bool(false)) => {}
+        Res::Ref(Value::String(text)) if text.is_empty() => {}
+        Res::Ref(Value::Array(items)) => {
             for item in items {
-                next(item, body, scopes, encoder, out);
+                next(Res::Ref(item), body, scopes, r);
             }
         }
-        other => next(other, body, scopes, encoder, out),
+        other => next(other, body, scopes, r),
     }
 }
 
-fn next(item: &Value, body: &[Code], scopes: &mut Vec<Value>, encoder: Encoder, out: &mut String) {
+fn next<'a>(item: Res<'a>, body: &[Code], scopes: &mut Vec<Res<'a>>, r: &mut Renderer) {
     let added = !item.is_null();
     if added {
-        scopes.push(item.clone());
+        scopes.push(item);
     }
-    run(body, scopes, encoder, out);
+    run(body, scopes, r);
     if added {
         scopes.pop();
     }
 }
 
 /// Finds `key` in one scope. Lists answer `size` and numeric indices.
-fn find_in(scope: &Value, key: &str) -> Option<Value> {
+fn find_in<'a>(scope: Res<'a>, key: &str) -> Option<Res<'a>> {
     match scope {
-        Value::Object(map) => map.get(key).cloned(),
-        Value::Array(items) => {
+        Res::Ref(Value::Object(map)) => map.get(key).map(Res::Ref),
+        Res::Ref(Value::Array(items)) => {
             if key == "size" {
-                return Some(Value::from(items.len()));
+                return Some(Res::Size(items.len()));
             }
             let index: usize = key.trim().parse().ok()?;
-            items.get(index).filter(|item| !item.is_null()).cloned()
+            items
+                .get(index)
+                .filter(|item| !item.is_null())
+                .map(Res::Ref)
         }
         _ => None,
     }
 }
 
-fn get(name: &str, scopes: &[Value]) -> Value {
+fn get<'a>(name: &str, scopes: &[Res<'a>]) -> Res<'a> {
     if name == "." {
-        return scopes.last().cloned().unwrap_or(Value::Null);
+        return scopes.last().copied().unwrap_or(Res::Ref(&NULL));
     }
     'scopes: for scope in scopes.iter().rev() {
         if scope.is_null() {
             continue;
         }
-        if let Some(found) = find_in(scope, name) {
+        if let Some(found) = find_in(*scope, name) {
             return found;
         }
-        let mut current = scope.clone();
+        let mut current = *scope;
         let mut rest = name;
         let mut walked = false;
         while let Some((head, tail)) = rest.split_once('.') {
             rest = tail;
-            let Some(found) = find_in(&current, head) else {
+            let Some(found) = find_in(current, head) else {
                 continue 'scopes;
             };
             walked = true;
             current = found;
             if current.is_null() {
-                return Value::Null;
+                return Res::Ref(&NULL);
             }
         }
         if walked {
-            return find_in(&current, rest).unwrap_or(Value::Null);
+            return find_in(current, rest).unwrap_or(Res::Ref(&NULL));
         }
     }
-    Value::Null
+    Res::Ref(&NULL)
 }
 
 /// `toString` of a resolved value; lists print like a Java map of their indices.
@@ -741,6 +802,7 @@ mod tests {
         compile(template)
             .expect("compile")
             .render(params.as_object().expect("object"), Encoder::Json)
+            .expect("render")
     }
 
     #[test]
@@ -783,6 +845,29 @@ mod tests {
             "a|b"
         );
         assert_eq!(render("{{#url}}{{s}}{{/url}}", &params), "a+b%26c");
+    }
+
+    #[test]
+    fn deep_nesting_and_runaway_loops_are_rejected() {
+        let deep = "{{#a}}".repeat(MAX_DEPTH + 1);
+        assert!(compile(&deep).unwrap_err().contains("nested too deeply"));
+        let items: Vec<u32> = (0..2000).collect();
+        let params = json!({"a": items});
+        let template = compile("{{#a}}{{#a}}{{#a}}x{{/a}}{{/a}}{{/a}}").expect("compile");
+        assert!(
+            template
+                .render(params.as_object().expect("object"), Encoder::Json)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn list_size_and_borrowed_scopes() {
+        let params = json!({"a": [1, 2, 3], "o": {"n": {"m": "v"}}});
+        assert_eq!(
+            render("{{a.size}}|{{o.n.m}}|{{#o}}{{n.m}}{{/o}}", &params),
+            "3|v|v"
+        );
     }
 
     #[test]

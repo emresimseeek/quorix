@@ -13,8 +13,32 @@ use crate::engine::SingleNodeEngine;
 use crate::mustache::{self, Encoder, Template};
 use crate::sax::parser::XCONTENT_PARSE_PREFIX;
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
+use hyper::body::Bytes;
+use quorix_common::SecurityContext;
 
 type Resp = hyper::Response<FullBytesBody>;
+
+/// What a search template or ranking evaluation needs of a request; owned so the work can run on a
+/// blocking thread.
+pub(crate) struct SearchInput {
+    pub body: Bytes,
+    pub extra: BTreeMap<String, String>,
+    pub index: Option<String>,
+    pub id: Option<String>,
+    pub sec: SecurityContext,
+}
+
+impl SearchInput {
+    pub(crate) fn from_ctx(ctx: &HttpRequestContext) -> Self {
+        Self {
+            body: ctx.effective_body.clone(),
+            extra: ctx.query.extra.clone(),
+            index: ctx.matched.param("index").map(str::to_owned),
+            id: ctx.matched.param("id").map(str::to_owned),
+            sec: ctx.security_context.clone(),
+        }
+    }
+}
 
 const MUSTACHE: &str = "mustache";
 const MAX_TEMPLATE_BATCH_SIZE: usize = 1024;
@@ -270,11 +294,11 @@ pub(crate) struct CompiledTemplate {
 }
 
 impl CompiledTemplate {
-    pub(crate) fn render(&self, params: Option<&Map<String, Value>>) -> String {
-        match params {
-            Some(params) => self.template.render(params, self.encoder),
-            None => self.template.render(&Map::new(), self.encoder),
-        }
+    pub(crate) fn render(&self, params: Option<&Map<String, Value>>) -> QuorixResult<String> {
+        let empty = Map::new();
+        self.template
+            .render(params.unwrap_or(&empty), self.encoder)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })
     }
 }
 
@@ -331,7 +355,7 @@ fn render_request(
         request.script.as_deref().unwrap_or_default(),
         None,
     )?;
-    Ok(compiled.render(request.params.as_ref()))
+    Ok(compiled.render(request.params.as_ref())?)
 }
 
 /// The search body for a rendered template: `explain` and `profile` come from the template request.
@@ -374,23 +398,23 @@ fn request_params(
 /// `GET|POST [/{index}]/_search/template`.
 pub(crate) fn op_search_template(
     engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
+    input: &SearchInput,
 ) -> QuorixResult<Resp> {
-    let request = parse_template_request(&parse_body(&ctx.effective_body)?)?;
+    let request = parse_template_request(&parse_body(&input.body)?)?;
     validate(&[&request])?;
     let rendered = match render_request(engine, &request) {
         Ok(rendered) => rendered,
         Err(err) => return err.into_response(),
     };
     let body = search_body(&rendered, &request);
-    let params = request_params(&ctx.query.extra, &request);
+    let params = request_params(&input.extra, &request);
     let mut out = Vec::with_capacity(512);
     crate::core_handler::run_search(
         engine,
-        ctx.matched.param("index"),
+        input.index.as_deref(),
         body.as_bytes(),
         &params,
-        &ctx.security_context,
+        &input.sec,
         &mut out,
         Some(200),
     )?;
@@ -400,10 +424,10 @@ pub(crate) fn op_search_template(
 /// `GET|POST [/_render]/template[/{id}]`.
 pub(crate) fn op_render_search_template(
     engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
+    input: &SearchInput,
 ) -> QuorixResult<Resp> {
-    let mut request = parse_template_request(&parse_body(&ctx.effective_body)?)?;
-    if let Some(id) = ctx.matched.param("id") {
+    let mut request = parse_template_request(&parse_body(&input.body)?)?;
+    if let Some(id) = input.id.as_deref() {
         request.script_type = Some(ScriptType::Stored);
         request.script = Some(id.to_owned());
     }
@@ -430,9 +454,9 @@ pub(crate) fn op_render_search_template(
 /// `GET|POST [/{index}]/_msearch/template`.
 pub(crate) fn op_msearch_template(
     engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
+    input: &SearchInput,
 ) -> QuorixResult<Resp> {
-    if ctx.effective_body.trim_ascii().is_empty() {
+    if input.body.trim_ascii().is_empty() {
         return Err(QuorixError::Parsing {
             reason: "request body or source parameter is required".to_owned(),
             line: None,
@@ -440,7 +464,7 @@ pub(crate) fn op_msearch_template(
             caused_by: None,
         });
     }
-    if let Some(raw) = ctx.query.extra.get("max_concurrent_searches") {
+    if let Some(raw) = input.extra.get("max_concurrent_searches") {
         let parsed: i32 = raw.parse().map_err(|_| QuorixError::IllegalArgument {
             reason: format!(
                 "Failed to parse int parameter [max_concurrent_searches] with value [{raw}]"
@@ -452,8 +476,8 @@ pub(crate) fn op_msearch_template(
             });
         }
     }
-    let default_expr = ctx.matched.param("index");
-    let items = crate::search_dsl::parse_msearch_items(&ctx.effective_body)?;
+    let default_expr = input.index.as_deref();
+    let items = crate::search_dsl::parse_msearch_items(&input.body)?;
     let mut requests = Vec::with_capacity(items.len());
     for item in &items {
         let body: Value =
@@ -484,7 +508,7 @@ pub(crate) fn op_msearch_template(
     let started = std::time::Instant::now();
     let mut responses: Vec<Vec<u8>> = Vec::with_capacity(requests.len());
     for (item, request) in items.iter().zip(&requests) {
-        let mut item_params = ctx.query.extra.clone();
+        let mut item_params = input.extra.clone();
         item_params.extend(item.params.iter().map(|(k, v)| (k.clone(), v.clone())));
         let params = request_params(&item_params, request);
         let expr = item.index.as_deref().or(default_expr);
@@ -496,7 +520,7 @@ pub(crate) fn op_msearch_template(
                 expr,
                 body.as_bytes(),
                 &params,
-                &ctx.security_context,
+                &input.sec,
                 &mut out,
                 Some(200),
             )

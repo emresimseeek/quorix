@@ -110,14 +110,23 @@ pub async fn dispatch_core_extra(
         "search_shards" => Some(op_search_shards(engine, ctx)),
 
         // Search Templates API (12 ops)
-        "render_search_template" => Some(crate::search_template::op_render_search_template(
-            engine, ctx,
-        )),
-        "search_template" => Some(crate::search_template::op_search_template(engine, ctx)),
-        "msearch_template" => Some(crate::search_template::op_msearch_template(engine, ctx)),
+        "render_search_template" => Some(
+            blocking_search(
+                engine,
+                ctx,
+                crate::search_template::op_render_search_template,
+            )
+            .await,
+        ),
+        "search_template" => {
+            Some(blocking_search(engine, ctx, crate::search_template::op_search_template).await)
+        }
+        "msearch_template" => {
+            Some(blocking_search(engine, ctx, crate::search_template::op_msearch_template).await)
+        }
 
         // Rank Eval API (4 ops)
-        "rank_eval" => Some(crate::rank_eval::op_rank_eval(engine, ctx)),
+        "rank_eval" => Some(blocking_search(engine, ctx, crate::rank_eval::op_rank_eval).await),
 
         // Reindex / Delete-by-Query / Update-by-Query & Rethrottle (6 ops)
         "reindex" => Some(op_by_query(engine, Kind::Reindex, ctx).await),
@@ -420,6 +429,22 @@ fn op_search_shards(
             "shards": shards
         }),
     )
+}
+
+/// Runs a search template or ranking evaluation on a blocking thread.
+async fn blocking_search<F>(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    op: F,
+) -> QuorixResult<Resp>
+where
+    F: FnOnce(&Arc<SingleNodeEngine>, &crate::search_template::SearchInput) -> QuorixResult<Resp>
+        + Send
+        + 'static,
+{
+    let input = crate::search_template::SearchInput::from_ctx(ctx);
+    let engine = Arc::clone(engine);
+    blocking(move || op(&engine, &input)).await
 }
 
 async fn blocking<T, F>(f: F) -> QuorixResult<T>
