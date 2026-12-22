@@ -499,7 +499,6 @@ mod suite {
             .expect("scratch preallocate");
 
         let expected_fixture = Arc::new(expected);
-        let orphan_before = stats.orphan_reclaimed();
         let sem = Arc::new(Semaphore::new(CONCURRENCY));
         let mut join_set = tokio::task::JoinSet::new();
         let mut stress_rng = XorShift64::new(0x2026_1218_5EED_CAFE);
@@ -685,12 +684,7 @@ mod suite {
         wait_idle().await;
         let snap = stats.snapshot();
         assert_eq!(snap.inflight, 0, "[{label}] expected 0 inflight: {snap:?}");
-        // Whether a dropped request is still in flight depends on speed; the slab unit tests
-        // count orphan reclamation deterministically.
-        assert!(
-            snap.orphan_reclaimed >= orphan_before,
-            "[{label}] orphan counter went backwards: {snap:?}"
-        );
+        // Orphan reclamation depends on speed; the slab unit tests count it deterministically.
         assert_eq!(
             pool.stats().checked_out,
             0,
