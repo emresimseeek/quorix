@@ -1146,6 +1146,9 @@ fn lower_multi_field_queries(
         | Query::Match(_)
         | Query::MatchPhrase(_)
         | Query::MatchBoolPrefix(_)
+        | Query::Prefix(_)
+        | Query::Wildcard(_)
+        | Query::Exists(_)
         | Query::Range(_) => crate::typed_lower::lower_typed_leaf(query, segments, sec),
         Query::MoreLikeThis(ref q) => {
             let rewritten = crate::specialized::rewrite_more_like_this(

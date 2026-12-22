@@ -119,6 +119,12 @@ pub trait SegmentReader: Send + Sync {
         None
     }
 
+    /// `(field path, value)` of the mapped `constant_keyword` fields visible under `sec`. Every
+    /// document carries these values whether or not it was indexed with them.
+    fn constant_keywords(&self, _sec: &SecurityContext) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Per-shard salt of `random_score` (`index name hash << 10 | shard id`), `0` when unknown.
     fn random_score_salt(&self) -> i32 {
         0
@@ -981,6 +987,8 @@ struct QsegSegmentInner {
     date_formats: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
     /// `field path -> normalizer filter list` of the mapping's normalized `keyword` fields.
     keyword_normalizers: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
+    /// `field path -> value` of the mapping's `constant_keyword` fields.
+    constant_keywords: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
     /// Shard salt mixed into `random_score` seeds.
     random_score_salt: std::sync::atomic::AtomicI32,
     bkd_fields: BTreeSet<u32>,
@@ -1259,6 +1267,9 @@ impl QsegSegmentInner {
             keyword_normalizers: crate::arc_swap::ArcSwap::from_pointee(
                 std::collections::BTreeMap::new(),
             ),
+            constant_keywords: crate::arc_swap::ArcSwap::from_pointee(
+                std::collections::BTreeMap::new(),
+            ),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
             bkd_fields,
             bkd_nd_fields,
@@ -1515,6 +1526,12 @@ impl QsegSegmentReader {
         self.inner
             .keyword_normalizers
             .store(Arc::new(normalizers.clone()));
+    }
+
+    /// Declares the values of the mapping's `constant_keyword` fields (`field path -> value`).
+    /// Shared by all clones of this reader.
+    pub fn set_constant_keywords(&self, values: &std::collections::BTreeMap<String, String>) {
+        self.inner.constant_keywords.store(Arc::new(values.clone()));
     }
 
     /// Panicking convenience wrapper around [`Self::try_with_live_docs`] for validated `.del`
@@ -1944,6 +1961,16 @@ impl SegmentReader for QsegSegmentReader {
         }
         let name = &self.field_info(field_id, sec)?.name;
         formats.get(name.as_str()).cloned()
+    }
+
+    fn constant_keywords(&self, sec: &SecurityContext) -> Vec<(String, String)> {
+        self.inner
+            .constant_keywords
+            .load()
+            .iter()
+            .filter(|(name, _)| sec.is_field_allowed(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
     }
 
     fn keyword_normalizer(&self, field_id: FieldId, sec: &SecurityContext) -> Option<String> {

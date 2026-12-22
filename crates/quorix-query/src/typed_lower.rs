@@ -50,6 +50,103 @@ fn date_format_of(
     })
 }
 
+/// Glob match with `*` (any run), `?` (one character) and `\\` escapes, over whole strings.
+pub(crate) fn glob_matches(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    fn fold(c: char, ci: bool) -> char {
+        if ci {
+            c.to_lowercase().next().unwrap_or(c)
+        } else {
+            c
+        }
+    }
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0_usize, 0_usize);
+    let mut star: Option<(usize, usize)> = None;
+    while t < txt.len() {
+        let step = match pat.get(p) {
+            Some('*') => {
+                star = Some((p, t));
+                p += 1;
+                continue;
+            }
+            Some('?') => Some(1),
+            Some('\\') if p + 1 < pat.len() => {
+                (fold(pat[p + 1], case_insensitive) == fold(txt[t], case_insensitive)).then_some(2)
+            }
+            Some(c) => (fold(*c, case_insensitive) == fold(txt[t], case_insensitive)).then_some(1),
+            None => None,
+        };
+        if let Some(width) = step {
+            p += width;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp + 1;
+            t = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while pat.get(p) == Some(&'*') {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// Field a `constant_keyword` answer can be given for, when `query` is a leaf over one field.
+#[must_use]
+pub fn constant_keyword_leaf_field(query: &Query) -> Option<&str> {
+    Some(match query {
+        Query::Term(q) => &q.field,
+        Query::Terms(q) => &q.field,
+        Query::Match(q) => &q.field,
+        Query::MatchPhrase(q) => &q.field,
+        Query::Prefix(q) => &q.field,
+        Query::Wildcard(q) => &q.field,
+        Query::Range(q) => &q.field,
+        Query::Exists(q) => &q.field,
+        _ => return None,
+    })
+}
+
+/// Answers a leaf query on a `constant_keyword` field that holds `value`: every document carries
+/// the value, so the query matches all documents or none, with the query boost as the score.
+#[must_use]
+pub fn constant_keyword_answer(query: &Query, value: &str) -> Option<Query> {
+    let (hit, boost) = match query {
+        Query::Term(q) => (q.value.as_term_string() == value, q.boost),
+        Query::Terms(q) => (
+            q.values.iter().any(|v| v.as_term_string() == value),
+            q.boost,
+        ),
+        Query::Match(q) => (q.query == value, q.boost),
+        Query::MatchPhrase(q) => (q.query == value, q.boost),
+        Query::Prefix(q) => (value.starts_with(q.value.as_str()), q.boost),
+        Query::Wildcard(q) => (glob_matches(&q.value, value, q.case_insensitive), q.boost),
+        Query::Exists(q) => (true, q.boost),
+        Query::Range(q) => {
+            let above = match &q.lower {
+                RangeBound::Unbounded => true,
+                RangeBound::Included(v) => value >= v.as_keyword_string().as_ref(),
+                RangeBound::Excluded(v) => value > v.as_keyword_string().as_ref(),
+            };
+            let below = match &q.upper {
+                RangeBound::Unbounded => true,
+                RangeBound::Included(v) => value <= v.as_keyword_string().as_ref(),
+                RangeBound::Excluded(v) => value < v.as_keyword_string().as_ref(),
+            };
+            (above && below, q.boost)
+        }
+        _ => return None,
+    };
+    Some(if hit {
+        Query::match_all().with_boost_multiplied(boost)
+    } else {
+        Query::match_none()
+    })
+}
+
 /// Normalizer filter list of the `keyword` field `field`, when it is mapped with a normalizer.
 fn normalizer_of(
     field: &str,
@@ -316,6 +413,17 @@ pub(crate) fn lower_typed_leaf(
     sec: &SecurityContext,
 ) -> QuorixResult<Query> {
     let query = resolve_leaf_field(query, segments, sec);
+    if let Some(field) = constant_keyword_leaf_field(&query)
+        && let Some(answer) = segments.iter().find_map(|segment| {
+            segment
+                .constant_keywords(sec)
+                .into_iter()
+                .find(|(name, _)| name == field)
+                .and_then(|(_, value)| constant_keyword_answer(&query, &value))
+        })
+    {
+        return Ok(answer);
+    }
     if let Some(lowered) = lower_range_field_leaf(&query, segments, sec)? {
         return Ok(lowered);
     }
@@ -931,5 +1039,28 @@ mod tests {
         });
         let lowered = lower_typed_leaf(phrase, &segments, &sec).unwrap();
         assert_eq!(lowered, term_leaf("n", "5", 1.0));
+    }
+
+    #[test]
+    fn exists_on_a_constant_keyword_matches_every_document() {
+        use crate::dsl::ExistsQuery;
+        let exists = Query::Exists(ExistsQuery {
+            field: "ck".to_owned(),
+            boost: 2.0,
+        });
+        let answer = constant_keyword_answer(&exists, "cc").unwrap();
+        assert_eq!(answer, Query::match_all().with_boost_multiplied(2.0));
+        let miss = Query::MatchPhrase(MatchPhraseQuery {
+            field: "ck".to_owned(),
+            query: "other".to_owned(),
+            slop: 0,
+            analyzer: None,
+            zero_terms_query: crate::dsl::ZeroTermsQuery::None,
+            boost: 1.0,
+        });
+        assert_eq!(
+            constant_keyword_answer(&miss, "cc").unwrap(),
+            Query::match_none()
+        );
     }
 }

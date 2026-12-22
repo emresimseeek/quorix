@@ -108,6 +108,11 @@ fn list_permitted_fields(
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<(String, String, bool)> = Vec::new();
     for seg in segments {
+        for (name, _) in seg.constant_keywords(sec) {
+            if seen.insert(name.clone()) {
+                out.push((name, "constant_keyword".to_owned(), false));
+            }
+        }
         let mut misses = 0_u32;
         for id in 0..MAX_FIELD_ID_SCAN {
             if let Some(info) = seg.field_info(FieldId::new(id), sec) {
@@ -197,9 +202,13 @@ pub fn expand_query_string_fields(
                 }
             }
         } else {
-            let present = segments
-                .iter()
-                .any(|seg| seg.field_id_by_name(&parsed.pattern, sec).is_some());
+            let present = segments.iter().any(|seg| {
+                seg.field_id_by_name(&parsed.pattern, sec).is_some()
+                    || seg
+                        .constant_keywords(sec)
+                        .iter()
+                        .any(|(name, _)| *name == parsed.pattern)
+            });
             if present {
                 insert_field(parsed.pattern, parsed.boost);
             }

@@ -34,6 +34,7 @@ pub mod span;
 pub mod specialized;
 pub mod top_k;
 mod typed_lower;
+pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field};
 
 pub use quorix_analysis::AnalyzerRegistry;
 

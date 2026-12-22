@@ -757,6 +757,8 @@ pub(crate) struct PublishedReaders {
     /// Normalizer filter list per normalized `keyword` field, applied to every reader published
     /// here.
     keyword_normalizers: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
+    /// Value per `constant_keyword` field, applied to every reader published here.
+    constant_keywords: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
     /// `random_score` salt of the shard, applied to every reader published here.
     random_score_salt: std::sync::atomic::AtomicI32,
 }
@@ -769,6 +771,7 @@ impl PublishedReaders {
             field_aliases: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             date_formats: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             keyword_normalizers: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
+            constant_keywords: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
         }
     }
@@ -800,6 +803,14 @@ impl PublishedReaders {
         }
     }
 
+    pub(crate) fn set_constant_keywords(&self, values: BTreeMap<String, String>) {
+        let values = Arc::new(values);
+        self.constant_keywords.store(Arc::clone(&values));
+        for reader in self.readers.load().iter() {
+            reader.set_constant_keywords(&values);
+        }
+    }
+
     pub(crate) fn set_field_aliases(&self, aliases: BTreeMap<String, String>) {
         let aliases = Arc::new(aliases);
         self.field_aliases.store(Arc::clone(&aliases));
@@ -827,6 +838,7 @@ impl PublishedReaders {
         let aliases = self.field_aliases.load();
         let formats = self.date_formats.load();
         let normalizers = self.keyword_normalizers.load();
+        let constants = self.constant_keywords.load();
         let salt = self
             .random_score_salt
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -836,6 +848,7 @@ impl PublishedReaders {
             reader.set_field_aliases(&aliases);
             reader.set_date_formats(&formats);
             reader.set_keyword_normalizers(&normalizers);
+            reader.set_constant_keywords(&constants);
         }
         self.readers.store(Arc::new(readers));
     }
@@ -3503,6 +3516,7 @@ impl SingleNodeEngine {
             &metadata.mapping,
             &metadata.settings.extra,
         ));
+        readers.set_constant_keywords(constant_keyword_values(&metadata.mapping));
         readers.set_random_score_salt(random_score_salt(name, 0));
         self.index_analyzers
             .write()
@@ -10639,6 +10653,32 @@ fn keyword_normalizer_filters(
     out
 }
 
+/// Collects `field path -> value` of every `constant_keyword` field with a value.
+fn constant_keyword_values(mapping: &IndexMapping) -> BTreeMap<String, String> {
+    fn walk(
+        prefix: &str,
+        fields: &BTreeMap<String, FieldMapping>,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        for (name, field) in fields {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            if field.field_type == FieldType::ConstantKeyword
+                && let Some(value) = field.constant_value.as_deref()
+            {
+                out.insert(path.clone(), value.to_owned());
+            }
+            walk(&path, &field.sub_fields, out);
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk("", &mapping.fields, &mut out);
+    out
+}
+
 fn flat_object_root_doc_values_error(field: &str) -> QuorixError {
     QuorixError::IllegalArgument {
         reason: format!(
@@ -10739,100 +10779,17 @@ fn single_token_term_on_exact_field(
     }))
 }
 
-/// Glob match with `*` (any run), `?` (one character) and `\\` escapes, over whole strings.
-fn glob_matches(pattern: &str, text: &str, case_insensitive: bool) -> bool {
-    fn fold(c: char, ci: bool) -> char {
-        if ci {
-            c.to_lowercase().next().unwrap_or(c)
-        } else {
-            c
-        }
-    }
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0_usize, 0_usize);
-    let mut star: Option<(usize, usize)> = None;
-    while t < txt.len() {
-        let step = match pat.get(p) {
-            Some('*') => {
-                star = Some((p, t));
-                p += 1;
-                continue;
-            }
-            Some('?') => Some(1),
-            Some('\\') if p + 1 < pat.len() => {
-                (fold(pat[p + 1], case_insensitive) == fold(txt[t], case_insensitive)).then_some(2)
-            }
-            Some(c) => (fold(*c, case_insensitive) == fold(txt[t], case_insensitive)).then_some(1),
-            None => None,
-        };
-        if let Some(width) = step {
-            p += width;
-            t += 1;
-        } else if let Some((sp, st)) = star {
-            p = sp + 1;
-            t = st + 1;
-            star = Some((sp, st + 1));
-        } else {
-            return false;
-        }
-    }
-    while pat.get(p) == Some(&'*') {
-        p += 1;
-    }
-    p == pat.len()
-}
-
 /// Answers a leaf query on a `constant_keyword` field: every document carries the mapped value,
 /// so the query matches all documents or none, with the query boost as the score.
 fn constant_keyword_leaf(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
 ) -> Option<quorix_query::Query> {
-    use quorix_query::{Query, RangeBound};
-    let field = match query {
-        Query::Term(q) => &q.field,
-        Query::Terms(q) => &q.field,
-        Query::Match(q) => &q.field,
-        Query::MatchPhrase(q) => &q.field,
-        Query::Prefix(q) => &q.field,
-        Query::Wildcard(q) => &q.field,
-        Query::Range(q) => &q.field,
-        _ => return None,
-    };
+    let field = quorix_query::constant_keyword_leaf_field(query)?;
     let mapped = lookup_mapping_field(mapping, field)
         .filter(|f| f.field_type == FieldType::ConstantKeyword)?;
     let value = mapped.constant_value.as_deref()?;
-    let (hit, boost) = match query {
-        Query::Term(q) => (q.value.as_term_string() == value, q.boost),
-        Query::Terms(q) => (
-            q.values.iter().any(|v| v.as_term_string() == value),
-            q.boost,
-        ),
-        Query::Match(q) => (q.query == value, q.boost),
-        Query::MatchPhrase(q) => (q.query == value, q.boost),
-        Query::Prefix(q) => (value.starts_with(q.value.as_str()), q.boost),
-        Query::Wildcard(q) => (glob_matches(&q.value, value, q.case_insensitive), q.boost),
-        Query::Range(q) => {
-            let above = match &q.lower {
-                RangeBound::Unbounded => true,
-                RangeBound::Included(v) => value >= v.as_keyword_string().as_ref(),
-                RangeBound::Excluded(v) => value > v.as_keyword_string().as_ref(),
-            };
-            let below = match &q.upper {
-                RangeBound::Unbounded => true,
-                RangeBound::Included(v) => value <= v.as_keyword_string().as_ref(),
-                RangeBound::Excluded(v) => value < v.as_keyword_string().as_ref(),
-            };
-            (above && below, q.boost)
-        }
-        _ => return None,
-    };
-    Some(if hit {
-        Query::match_all().with_boost_multiplied(boost)
-    } else {
-        Query::match_none()
-    })
+    quorix_query::constant_keyword_answer(query, value)
 }
 
 fn rewrite_scaled_and_root_nested(
