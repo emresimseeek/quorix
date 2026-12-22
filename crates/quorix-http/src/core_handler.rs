@@ -576,6 +576,10 @@ impl<F> CoreHttpHandler<F> {
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
+            if !engine.allow_expensive_queries() {
+                let string_field = |field: &str| engine.field_is_string(&scope.indices, field);
+                crate::search_limits::check_expensive(&parsed.request.query, &string_field)?;
+            }
             let mut result = engine.count_scope(&scope, &parsed.request, &sec)?;
             if let Some(limit) = parsed.terminate_after
                 && limit > 0

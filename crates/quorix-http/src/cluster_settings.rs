@@ -653,8 +653,10 @@ impl SingleNodeEngine {
                 }
             }
         }
-        check_shard_limits(&next.persistent)?;
-        check_shard_limits(&next.transient)?;
+        if durable {
+            check_shard_limits(&next.persistent)?;
+            check_shard_limits(&next.transient)?;
+        }
         if durable && next.persistent != guard.persistent {
             // Transient settings are intentionally not durable; only the persistent map is.
             self.persist_custom(
@@ -825,9 +827,6 @@ impl SingleNodeEngine {
             .indices
             .iter()
             .filter(|(_, meta)| !crate::indices_ops::is_index_closed(meta))
-            .filter(|(_, meta)| {
-                !(ignore_dot && meta.name.starts_with('.') && !meta.name.starts_with(".ds-"))
-            })
             .map(|(_, meta)| {
                 u64::from(meta.settings.number_of_shards)
                     * (1 + u64::from(meta.settings.number_of_replicas))

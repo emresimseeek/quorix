@@ -495,6 +495,16 @@ async fn expensive_queries_are_refused_when_not_allowed() {
         );
     }
 
+    // `_count` refuses them too.
+    let counted = n
+        .post("/exp/_count", r#"{"query":{"wildcard":{"k":"a*"}}}"#)
+        .await;
+    assert_eq!(counted.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        counted.json()["error"]["root_cause"][0]["reason"],
+        json!(refused("wildcard"))
+    );
+
     // Queries that are not expensive keep working.
     for query in [r#"{"term":{"k":"abc"}}"#, r#"{"range":{"n":{"gte":1}}}"#] {
         let reply = n

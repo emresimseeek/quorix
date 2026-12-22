@@ -2582,7 +2582,11 @@ pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
 
 /// Serializes a per-search `_msearch` error item: `{"error":{...},"status":N}`.
 pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError) {
-    let envelope: OpenSearchErrorEnvelope = err.to_envelope();
+    let envelope: OpenSearchErrorEnvelope = if crate::search_limits::is_expensive_failure(err) {
+        crate::core_handler::search_failure_envelope(err).unwrap_or_else(|| err.to_envelope())
+    } else {
+        err.to_envelope()
+    };
     out.extend_from_slice(b"{\"error\":");
     write_fragment(out, &envelope.error);
     out.extend_from_slice(b",\"status\":");
