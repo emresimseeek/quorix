@@ -9097,6 +9097,7 @@ impl SingleNodeEngine {
                     | FieldType::Double
                     | FieldType::Float
                     | FieldType::HalfFloat
+                    | FieldType::TokenCount
             ) {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
@@ -9112,6 +9113,24 @@ impl SingleNodeEngine {
                 reason: format!("no mapping found for `{field}` in order to collapse on"),
             })
         }
+    }
+
+    /// Number of the shard that OpenSearch keeps document `id` of `index` in, without a custom
+    /// routing.
+    pub(crate) fn shard_of_document(&self, index: &str, id: &str) -> u32 {
+        /// Routing slots of an index that can still be split.
+        const MIN_ROUTING_SLOTS: u32 = 1_024;
+        let shards = self
+            .get_index_metadata(index)
+            .map_or(1, |meta| meta.settings.number_of_shards.max(1));
+        let mut factor = 1;
+        while shards.saturating_mul(factor * 2) <= MIN_ROUTING_SLOTS {
+            factor *= 2;
+        }
+        // A split into at least two parts is always possible.
+        let factor = factor.max(2);
+        quorix_common::calculate_shard_id(id, shards.saturating_mul(factor), factor)
+            .map_or(0, |shard| shard.as_u32())
     }
 
     /// Validates sort clauses against target mappings (unmapped/text fields rejected with 400).

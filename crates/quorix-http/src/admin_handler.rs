@@ -34,7 +34,7 @@ use crate::server::{
 
 const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=UTF-8";
 const DEFAULT_INDEX_VERSION_CREATED: &str = "137317927";
-const DEFAULT_NODE_ID: &str = "quorix-node-1";
+pub(crate) const DEFAULT_NODE_ID: &str = "quorix-node-1";
 const DEFAULT_NODE_IP: &str = "127.0.0.1";
 const DEFAULT_TRANSPORT_ADDR: &str = "127.0.0.1:9300";
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:9200";

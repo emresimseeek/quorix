@@ -1802,6 +1802,20 @@ impl SearchRun<'_> {
                 }
             }
         }
+        if request.explain {
+            for (hit, slot) in result.response.hits.iter().zip(&mut result.hit_extras) {
+                let shard = engine.shard_of_document(&hit.index, &hit.id);
+                let map = slot.get_or_insert_with(serde_json::Map::new);
+                map.insert(
+                    "_shard".to_owned(),
+                    serde_json::json!(format!("[{}][{shard}]", hit.index)),
+                );
+                map.insert(
+                    "_node".to_owned(),
+                    serde_json::json!(crate::admin_handler::DEFAULT_NODE_ID),
+                );
+            }
+        }
         if parsed.version || parsed.seq_no_primary_term {
             for (hit, slot) in result.response.hits.iter().zip(&mut result.hit_extras) {
                 let entry = engine.hit_version(scope, hit, sec);
@@ -1847,6 +1861,7 @@ impl SearchRun<'_> {
     ) -> QuorixResult<()> {
         for (name, parsed) in &collapse.inner_hits {
             let parsed = ParsedSearch {
+                has_query: true,
                 post_filter: self.parsed.post_filter.clone(),
                 ..parsed.clone()
             };
@@ -1871,9 +1886,16 @@ impl SearchRun<'_> {
                         "bool": {"must_not": [{"exists": {"field": &collapse.field}}]}
                     }),
                 };
+                let in_group = quorix_query::parse_query_dsl(&in_group.to_string())?;
+                // Without a query the hits of a group have no score.
+                let (must, filter) = if self.parsed.has_query {
+                    (vec![request.query.clone()], vec![in_group])
+                } else {
+                    (Vec::new(), vec![request.query.clone(), in_group])
+                };
                 inner.query = Query::Bool(quorix_query::BoolQuery {
-                    must: vec![request.query.clone()],
-                    filter: vec![quorix_query::parse_query_dsl(&in_group.to_string())?],
+                    must,
+                    filter,
                     should: Vec::new(),
                     must_not: Vec::new(),
                     minimum_should_match: None,

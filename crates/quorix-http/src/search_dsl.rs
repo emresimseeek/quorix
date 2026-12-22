@@ -31,6 +31,8 @@ use crate::sax::{ArenaNumber, ArenaValue, DedupObject, DocArenaPool, parse_docum
 pub struct ParsedSearch {
     /// Coordinator request.
     pub request: SearchRequest,
+    /// The request has a query of its own.
+    pub has_query: bool,
     /// Part of the documents a scroll or point in time search reads (`slice`).
     pub slice: Option<SliceQuery>,
     /// `track_total_hits: false` — omit `hits.total` from the response.
@@ -514,6 +516,19 @@ fn check_sort_options(field: &str, options: &DedupObject<'_>) -> QuorixResult<()
     }
 }
 
+/// The value of an option was rejected for `reason`.
+fn field_error(object: &str, field: &str, reason: &str) -> QuorixError {
+    QuorixError::Parsing {
+        reason: format!("[{object}] failed to parse field [{field}]"),
+        line: None,
+        col: None,
+        caused_by: Some(Box::new(CausedBy::new(
+            "illegal_argument_exception",
+            reason,
+        ))),
+    }
+}
+
 /// Parses `slice`. Without `max` the slice is the whole result, which is `None`.
 fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>> {
     let ArenaValue::Object(obj) = value else {
@@ -541,15 +556,7 @@ fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>>
             other => return Err(parse_err(format!("[slice] unknown field [{other}]"))),
         }
     }
-    let failed = |name: &str, reason: &str| QuorixError::Parsing {
-        reason: format!("[slice] failed to parse field [{name}]"),
-        line: None,
-        col: None,
-        caused_by: Some(Box::new(CausedBy::new(
-            "illegal_argument_exception",
-            reason,
-        ))),
-    };
+    let failed = |name: &str, reason: &str| field_error("slice", name, reason);
     let id = id.unwrap_or(-1);
     if id < 0 && obj.get("id").is_some() {
         return Err(failed("id", "id must be greater than or equal to 0"));
@@ -630,15 +637,11 @@ fn parse_group_hits(
     let ArenaValue::Object(obj) = value else {
         return Err(parse_err("[collapse.inner_hits] must be an object"));
     };
-    let mut name = "collapse".to_owned();
+    let mut name = None;
     let mut body = b"{".to_vec();
     for entry in obj.iter() {
         match entry.key {
-            "name" => {
-                if let Some(given) = entry.value.as_str() {
-                    given.clone_into(&mut name);
-                }
-            }
+            "name" => name = entry.value.as_str().map(str::to_owned),
             "ignore_unmapped" => {}
             option if OPTIONS.contains(&option) => {
                 if body.len() > 1 {
@@ -651,6 +654,7 @@ fn parse_group_hits(
         }
     }
     body.push(b'}');
+    let name = name.ok_or_else(|| illegal("Field name cannot be null"))?;
     let mut parsed = parse_search_request_with_limit(&body, &BTreeMap::new(), max_clause_count)?;
     if obj.get("size").is_none() {
         parsed.request.size = 3;
@@ -720,7 +724,13 @@ fn parse_rescore_clause(value: &ArenaValue<'_>) -> QuorixResult<RescoreClause> {
                     "avg" => RescoreMode::Avg,
                     "max" => RescoreMode::Max,
                     "min" => RescoreMode::Min,
-                    _ => return Err(illegal(format!("illegal score_mode [{name}]"))),
+                    _ => {
+                        return Err(field_error(
+                            "query",
+                            "score_mode",
+                            &format!("illegal score_mode [{name}]"),
+                        ));
+                    }
                 };
             }
             other => return Err(parse_err(format!("[query] unknown field [{other}]"))),
@@ -1222,6 +1232,7 @@ pub fn parse_search_request_with_limit(
         query_bytes = Some(q);
     }
     let suggest_only = suggest.is_some() && query_bytes.is_none() && aggs_bytes.is_none();
+    let has_query = query_bytes.is_some();
     if let Some(bytes) = query_bytes {
         validate_bool_clause_limit_bytes(&bytes, max_clause_count)?;
         request.query = parse_query_bytes_compat(&bytes)?;
@@ -1275,6 +1286,7 @@ pub fn parse_search_request_with_limit(
         && request.track_total_hits != TrackTotalHits::Accurate;
     Ok(ParsedSearch {
         request,
+        has_query,
         slice,
         omit_total,
         limited_total,

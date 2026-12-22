@@ -305,7 +305,9 @@ mod tests {
             policy(&["a", "~b"]),
             FlsPolicy::Exclude(vec!["b".to_owned()])
         );
-        assert_eq!(policy(&["~/b.*/"]), FlsPolicy::Include(Vec::new()));
+        assert!(!policy(&["~/b.*/"]).is_field_allowed("bc"));
+        assert!(policy(&["~/b.*/"]).is_field_allowed("c"));
+        assert_eq!(policy(&["~/(/"]), FlsPolicy::Include(Vec::new()));
         assert!(!policy(&["~us?r"]).is_field_allowed("user.name"));
     }
 }

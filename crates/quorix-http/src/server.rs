@@ -641,6 +641,11 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
     if let QuorixError::Search { .. } = err {
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
+    if let QuorixError::RejectedExecution { reason } = err
+        && reason.starts_with("The number of slices [")
+    {
+        envelope.error.error_type = "search_phase_execution_exception".to_owned();
+    }
     if let QuorixError::IllegalArgument { reason } = err {
         if reason.starts_with("unknown setting [") {
             retype_envelope(&mut envelope, "settings_exception");
@@ -707,6 +712,9 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || reason.starts_with("[field_sort] ")
             || reason.starts_with("[_score] unknown field [")
             || reason.starts_with("[slice] ")
+            || reason.starts_with("[collapse] ")
+            || reason.starts_with("[inner_hits] ")
+            || reason.starts_with("[query] failed to parse field [")
         {
             retype_envelope(&mut envelope, "x_content_parse_exception");
             return envelope;

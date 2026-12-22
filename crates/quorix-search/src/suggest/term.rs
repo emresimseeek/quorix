@@ -305,8 +305,8 @@ pub(crate) fn suggest_single_term(
             bounded_edit_distance(&q_chars, &c_chars, max_edits, spec.transpositions)
             && dist > 0
         {
-            let max_len = q_chars.len().max(c_chars.len()).max(1) as f32;
-            let score = (1.0 - (dist as f32 / max_len)).max(0.0);
+            let shorter = q_chars.len().min(c_chars.len()).max(1) as f32;
+            let score = (1.0 - (dist as f32 / shorter)).max(0.0);
             candidates.push((cand.clone(), score, df));
         }
     }

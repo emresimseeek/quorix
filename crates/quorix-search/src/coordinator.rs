@@ -2471,6 +2471,12 @@ fn eval_single_segment_sorted<'a>(
     let mut key_buf: Vec<SortValue> = Vec::with_capacity(sort_specs.len());
     let id_pos = sort_specs.iter().position(is_id_sort_spec);
     let mut id_resolver = SegmentIdResolver::new(segment, sec);
+    // Behind a cursor, the best score of a result in score order is that of the page; in any other
+    // order it is that of all matches.
+    let score_order = sort_specs
+        .first()
+        .is_none_or(|s| s.field == SortField::Score && s.order == SortOrder::Desc);
+    let max_over_all = needs_score && (search_after.is_none() || !score_order);
 
     // Cheap lead-key bound: when the first sort key is a single-valued integer/date column, a
     // window whose stored min/max cannot reach the current K-th best lead key is counted but its
@@ -2549,10 +2555,10 @@ fn eval_single_segment_sorted<'a>(
 
                 matched_count = matched_count.saturating_add(1);
 
+                if max_over_all {
+                    max_score = Some(max_score.map_or(score, |cur| cur.max(score)));
+                }
                 if k == 0 {
-                    if needs_score && search_after.is_none() {
-                        max_score = Some(max_score.map_or(score, |cur| cur.max(score)));
-                    }
                     return;
                 }
 
@@ -2625,7 +2631,7 @@ fn eval_single_segment_sorted<'a>(
                     return;
                 }
 
-                if needs_score {
+                if needs_score && !max_over_all {
                     max_score = Some(max_score.map_or(score, |cur| cur.max(score)));
                 }
 
