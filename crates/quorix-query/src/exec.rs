@@ -153,6 +153,8 @@ pub struct ShardStatsView<'a> {
     root_doc_count: u64,
     field_stats: FastHashMap<String, ShardFieldStats>,
     seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    /// Tokens of analyzed query texts, which constant-scored segments do not look up.
+    text_tokens: std::collections::HashSet<(String, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for ShardStatsView<'_> {
@@ -195,6 +197,7 @@ impl<'a> ShardStatsView<'a> {
             root_doc_count,
             field_stats: FastHashMap::new(),
             seg_term_metas: FastHashMap::new(),
+            text_tokens: std::collections::HashSet::new(),
         }
     }
 
@@ -207,7 +210,6 @@ impl<'a> ShardStatsView<'a> {
         let mut similarity = crate::bm25::FieldSimilarity::default();
         for seg in &self.segments {
             if let Some(fid) = seg.field_id_by_name(field, self.sec)
-                && !self.constant_scored(*seg, fid)
                 && let Some(stats) = seg.field_bm25_stats(fid, self.sec)
             {
                 if per_seg.is_empty()
@@ -229,6 +231,33 @@ impl<'a> ShardStatsView<'a> {
     /// Fields that are scored with a constant (`keyword`, numbers, dates) take no part in the
     /// statistics of scored terms, so a field that is a keyword in one index and text in another
     /// shares only the statistics of the text ones.
+    /// `true` when `field` is scored by text statistics in some segments and by a constant
+    /// (`keyword`, numbers, dates) in others. The constant ones take no part in the statistics
+    /// of scored terms then.
+    /// Records the tokens of the analyzed query text `whole` on `field`.
+    pub(crate) fn note_text_tokens(&mut self, field: &str, whole: &str, tokens: &[(String, u32)]) {
+        for (tok, _) in tokens {
+            if tok != whole {
+                self.text_tokens
+                    .insert((field.to_owned(), tok.as_bytes().to_vec()));
+            }
+        }
+    }
+
+    fn mixed_scoring(&self, field: &str) -> bool {
+        let (mut text, mut constant) = (false, false);
+        for seg in &self.segments {
+            if let Some(fid) = seg.field_id_by_name(field, self.sec) {
+                if self.constant_scored(*seg, fid) {
+                    constant = true;
+                } else {
+                    text = true;
+                }
+            }
+        }
+        text && constant
+    }
+
     fn constant_scored(&self, seg: &dyn SegmentReader, fid: quorix_common::FieldId) -> bool {
         seg.field_info(fid, self.sec)
             .is_some_and(|info| is_constant_score_field_type(&info.field_type))
@@ -250,7 +279,19 @@ impl<'a> ShardStatsView<'a> {
         Ok(total)
     }
 
-    fn term_doc_freq_exact_caching(&mut self, field: &str, term: &[u8]) -> QuorixResult<u64> {
+    /// `whole_text` is set for the tokens of an analyzed query: a field that is a constant-scored
+    /// one (`keyword`) in some segments looks up the whole text there, not the tokens.
+    fn term_doc_freq_exact_caching(
+        &mut self,
+        field: &str,
+        term: &[u8],
+        whole_text: Option<&[u8]>,
+    ) -> QuorixResult<u64> {
+        let mixed = (whole_text.is_some_and(|w| w != term)
+            || self
+                .text_tokens
+                .contains(&(field.to_owned(), term.to_vec())))
+            && self.mixed_scoring(field);
         let mut total = 0_u64;
         for seg in &self.segments {
             let seg_ulid = seg.segment_ulid();
@@ -263,7 +304,7 @@ impl<'a> ShardStatsView<'a> {
             }
             let Some(fid) = seg
                 .field_id_by_name(field, self.sec)
-                .filter(|&fid| !self.constant_scored(*seg, fid))
+                .filter(|&fid| !(mixed && self.constant_scored(*seg, fid)))
             else {
                 self.seg_term_metas.insert(
                     SegTermMetaKey {
@@ -409,6 +450,7 @@ pub fn execute_query_on_shard(
     };
     let plan = fold_plan_boosts(
         lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
+        &mut shard_stats,
         segments,
         sec,
         analyzers,
@@ -666,6 +708,7 @@ pub fn execute_query_to_bitset(
     };
     let plan = fold_plan_boosts(
         lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?,
+        &mut shard_stats,
         &[segment],
         sec,
         analyzers,
@@ -1255,7 +1298,13 @@ fn collect_plan_stats(
             let analyzer_name = resolve_analyzer_name(q, segments, sec);
             let tokens = analyze_query_text(analyzers, &analyzer_name, &q.query)?;
             for tok in tokens {
-                cache_term_stat(&q.field, tok.as_bytes(), shard_stats, cache)?;
+                cache_term_stat_of(
+                    &q.field,
+                    tok.as_bytes(),
+                    Some(q.query.as_bytes()),
+                    shard_stats,
+                    cache,
+                )?;
             }
         }
         Query::Bool(b) => {
@@ -1677,12 +1726,23 @@ pub(crate) fn cache_term_stat(
     shard_stats: &mut ShardStatsView<'_>,
     cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
 ) -> QuorixResult<()> {
+    cache_term_stat_of(field, term, None, shard_stats, cache)
+}
+
+/// [`cache_term_stat`] for a token of the analyzed query text `whole_text`.
+pub(crate) fn cache_term_stat_of(
+    field: &str,
+    term: &[u8],
+    whole_text: Option<&[u8]>,
+    shard_stats: &mut ShardStatsView<'_>,
+    cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<()> {
     let key = (field.to_owned(), term.to_vec());
     if cache.contains_key(&key) {
         return Ok(());
     }
     let fs = shard_stats.field_stats(field);
-    let df = shard_stats.term_doc_freq_exact_caching(field, term)?;
+    let df = shard_stats.term_doc_freq_exact_caching(field, term, whole_text)?;
     // When a field omits BM25 stats (e.g. `boolean`), prefer the true per-field document count
     // for boolean fields and otherwise fall back to root-level doc count so `df` is not clamped
     // to 0 and BM25 IDF stays aligned with OpenSearch 3.10.1.
@@ -9414,6 +9474,7 @@ impl PreparedShardPlan {
         };
         let plan = fold_plan_boosts(
             lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
+            &mut shard_stats,
             segments,
             sec,
             analyzers,
@@ -10324,11 +10385,23 @@ fn single_token(
 /// Folds boosts and merges disjunctions of a lowered plan like Lucene's rewrite and weights do.
 fn fold_plan_boosts(
     plan: Query,
+    shard_stats: &mut ShardStatsView<'_>,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
 ) -> Query {
-    crate::score_fold::fold_boosts(plan, &|m| flatten_match_tokens(m, segments, sec, analyzers))
+    let noted = std::cell::RefCell::new(Vec::new());
+    let plan = crate::score_fold::fold_boosts(plan, &|m| {
+        let tokens = flatten_match_tokens(m, segments, sec, analyzers)?;
+        noted
+            .borrow_mut()
+            .push((m.field.clone(), m.query.clone(), tokens.clone()));
+        Some(tokens)
+    });
+    for (field, whole, tokens) in noted.into_inner() {
+        shard_stats.note_text_tokens(&field, &whole, &tokens);
+    }
+    plan
 }
 
 /// The distinct tokens of a plain `or` match on a scored text field with the number of their
@@ -11251,6 +11324,7 @@ pub fn execute_top_k_on_shard(
             sec,
             options.analyzers,
         )?,
+        &mut shard_stats,
         segments,
         sec,
         options.analyzers,
