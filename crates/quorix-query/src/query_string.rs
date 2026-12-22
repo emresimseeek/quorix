@@ -235,6 +235,8 @@ pub struct QueryStringParseOptions {
     pub default_fields: Vec<ResolvedField>,
     /// All FLS-visible field names (used to expand `field*:...` / `f?eld:...` prefixes).
     pub visible_fields: Vec<String>,
+    /// Field aliases the expression names that lead to a visible field.
+    pub visible_aliases: Vec<String>,
     /// Default boolean operator (`OR` / `AND`).
     pub default_operator: MatchOperator,
     /// Multi-field combination mode.
@@ -273,11 +275,25 @@ pub struct QueryStringParseOptions {
     pub rewrite: RewriteMode,
 }
 
+impl QueryStringParseOptions {
+    /// Whether a clause may address the field `name`. Without a list of fields every name is
+    /// allowed; with one, a hidden or unknown field matches nothing.
+    fn may_name(&self, name: &str) -> bool {
+        self.visible_fields.is_empty()
+            || self
+                .visible_fields
+                .iter()
+                .chain(&self.visible_aliases)
+                .any(|field| field == name)
+    }
+}
+
 impl Default for QueryStringParseOptions {
     fn default() -> Self {
         Self {
             default_fields: Vec::new(),
             visible_fields: Vec::new(),
+            visible_aliases: Vec::new(),
             default_operator: MatchOperator::Or,
             query_type: MultiMatchType::BestFields,
             tie_breaker: 0.0,
@@ -358,9 +374,19 @@ pub fn parse_query_string(
         .into_iter()
         .map(|(n, _, _)| n)
         .collect();
+    let visible_aliases = named_fields(&lex_query_string(&q.query)?)
+        .filter(|name| {
+            !visible_fields.iter().any(|field| field == name)
+                && segments
+                    .iter()
+                    .any(|segment| segment.field_id_by_name(name, sec).is_some())
+        })
+        .map(str::to_owned)
+        .collect();
     let opts = QueryStringParseOptions {
         default_fields,
         visible_fields,
+        visible_aliases,
         default_operator: q.default_operator,
         query_type: q.query_type,
         tie_breaker: q.tie_breaker,
@@ -449,6 +475,18 @@ enum QsToken {
         value: String,
         has_unescaped_wildcard: bool,
     },
+}
+
+/// Names in front of a colon, and the values of `_exists_`.
+fn named_fields(tokens: &[QsToken]) -> impl Iterator<Item = &str> {
+    tokens.iter().enumerate().filter_map(|(at, token)| {
+        let QsToken::Term { value, .. } = token else {
+            return None;
+        };
+        let before_colon = matches!(tokens.get(at + 1), Some(QsToken::Colon));
+        let after_colon = at > 0 && matches!(tokens[at - 1], QsToken::Colon);
+        (before_colon || after_colon).then_some(value.as_str())
+    })
 }
 
 fn lex_query_string(input: &str) -> QuorixResult<Vec<QsToken>> {
@@ -980,10 +1018,7 @@ impl<'a> QsParser<'a> {
                 })
                 .collect()
         } else {
-            // If visible_fields is populated (segment-backed), enforce FLS strictly.
-            if !self.opts.visible_fields.is_empty()
-                && !self.opts.visible_fields.iter().any(|n| n == pattern)
-            {
+            if !self.opts.may_name(pattern) {
                 return Vec::new();
             }
             vec![ResolvedField {
@@ -1000,9 +1035,7 @@ impl<'a> QsParser<'a> {
                 return Err(parsing_err("expected field name after `_exists_:`"));
             };
             let boost = self.parse_optional_boost()?;
-            if !self.opts.visible_fields.is_empty()
-                && !self.opts.visible_fields.iter().any(|n| n == value)
-            {
+            if !self.opts.may_name(value) {
                 return Ok(Query::match_none());
             }
             return Ok(Query::Exists(ExistsQuery {
