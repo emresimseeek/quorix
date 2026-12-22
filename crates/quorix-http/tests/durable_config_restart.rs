@@ -229,6 +229,66 @@ async fn corrupt_persisted_documents_fail_startup() {
     }
 }
 
+#[tokio::test]
+async fn persistent_cluster_settings_survive_and_unreadable_ones_are_archived() {
+    let dir = TempDir::new("archive");
+    {
+        let engine = open_engine(&dir.wal()).unwrap();
+        engine
+            .try_update_cluster_settings(
+                &[
+                    (
+                        "action.destructive_requires_name".to_owned(),
+                        Some("true".to_owned()),
+                    ),
+                    (
+                        "search.default_search_timeout".to_owned(),
+                        Some("\"5s\"".to_owned()),
+                    ),
+                ],
+                &[(
+                    "search.max_open_scroll_context".to_owned(),
+                    Some("3".to_owned()),
+                )],
+            )
+            .unwrap();
+        // A setting that this version cannot read, as an older version could have left it.
+        let state = engine.metadata_store().current_state();
+        let mut stored: std::collections::BTreeMap<String, String> = serde_json::from_str(
+            state
+                .custom_value("cluster_settings", "persistent")
+                .unwrap(),
+        )
+        .unwrap();
+        stored.insert("retired.setting".to_owned(), "\"x\"".to_owned());
+        engine
+            .metadata_store()
+            .apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: "cluster_settings".to_owned(),
+                id: "persistent".to_owned(),
+                value: serde_json::to_string(&stored).unwrap(),
+            })
+            .unwrap();
+    }
+
+    let engine = open_engine(&dir.wal()).unwrap();
+    let settings = engine.cluster_settings();
+    let persistent: Vec<(&str, &str)> = settings
+        .persistent
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        persistent,
+        [
+            ("action.destructive_requires_name", "\"true\""),
+            ("archived.retired.setting", "\"x\""),
+            ("search.default_search_timeout", "\"5s\""),
+        ]
+    );
+    assert!(settings.transient.is_empty());
+}
+
 /// Metadata store wrapper whose custom-state writes can be made to fail.
 struct FlakyStore {
     inner: Arc<LocalWalMetadataStore>,

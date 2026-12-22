@@ -1445,6 +1445,16 @@ pub(crate) fn apply_index_limits(
     if let Some(post_filter) = &parsed.post_filter {
         crate::search_limits::check_query(post_filter, &limits)?;
     }
+    if !engine.allow_expensive_queries() {
+        let string_field = |field: &str| engine.field_is_string(indices, field);
+        crate::search_limits::check_expensive(&request.query, &string_field)?;
+        if let Some(post_filter) = &parsed.post_filter {
+            crate::search_limits::check_expensive(post_filter, &string_field)?;
+        }
+    }
+    if request.timeout.is_none() {
+        request.timeout = engine.default_search_timeout();
+    }
     if let Some(aggs) = &parsed.aggs {
         crate::search_limits::check_aggs(aggs, &limits)?;
     }
@@ -2039,6 +2049,14 @@ pub(crate) fn search_failure_envelope(err: &QuorixError) -> Option<OpenSearchErr
     {
         let mut envelope = err.to_envelope();
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
+        return Some(envelope);
+    }
+    if crate::search_limits::is_expensive_failure(err) {
+        let mut envelope = err.to_envelope();
+        envelope.error.error_type = "search_phase_execution_exception".to_owned();
+        for rc in &mut envelope.error.root_cause {
+            rc.error_type = "exception".to_owned();
+        }
         return Some(envelope);
     }
     if let QuorixError::Parsing { reason, .. } = err

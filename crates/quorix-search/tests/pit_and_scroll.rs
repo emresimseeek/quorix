@@ -401,21 +401,41 @@ fn context_limits_and_high_disk_watermark_eviction() {
             CancellationToken::new(),
         )
         .expect_err("2nd scroll must hit limit");
-    assert!(matches!(scroll_err, QuorixError::CircuitBreaking { .. }));
+    assert_eq!(
+        scroll_err,
+        QuorixError::RejectedExecution {
+            reason: "Trying to create too many scroll contexts. Must be less than or equal to: [1]. This limit can be set by changing the [search.max_open_scroll_context] setting.".to_owned()
+        }
+    );
     assert_eq!(scroll_err.status_code(), 429);
+
+    // The limit follows `search.max_open_scroll_context` while the registry runs.
+    registry.set_max_open_scroll_contexts(2);
+    let _s2 = coordinator
+        .create_scroll(
+            &registry,
+            &req,
+            vec![Arc::clone(&seg)],
+            "30s",
+            &sec,
+            &analyzers,
+            CancellationToken::new(),
+        )
+        .expect("s2");
+    registry.set_max_open_scroll_contexts(1);
 
     // Below 0.90 watermark: no eviction.
     let noop = registry.evict_on_high_disk_watermark(0.89);
     assert!(!noop.triggered);
     assert_eq!(registry.active_pit_count(), 2);
-    assert_eq!(registry.active_scroll_count(), 1);
+    assert_eq!(registry.active_scroll_count(), 2);
 
     // At 0.90 watermark: evicts all pinned contexts and releases all segment refs.
     let evicted = registry.evict_on_high_disk_watermark(0.90);
     assert!(evicted.triggered);
     assert_eq!(evicted.evicted_pits, 2);
-    assert_eq!(evicted.evicted_scrolls, 1);
-    assert_eq!(evicted.unpinned_segments, 3);
+    assert_eq!(evicted.evicted_scrolls, 2);
+    assert_eq!(evicted.unpinned_segments, 4);
     assert_eq!(registry.active_pit_count(), 0);
     assert_eq!(registry.active_scroll_count(), 0);
     assert_eq!(Arc::strong_count(&seg), 1);

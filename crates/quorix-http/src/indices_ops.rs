@@ -590,6 +590,15 @@ impl SingleNodeEngine {
 
     /// Reopens a closed index (`POST /{index}/_open`).
     pub fn open_index(&self, name: &str) -> QuorixResult<()> {
+        if let Some(meta) = self.store.current_state().index_by_name(name)
+            && is_index_closed(meta)
+        {
+            self.check_shard_limit(
+                &[name],
+                u64::from(meta.settings.number_of_shards)
+                    * (1 + u64::from(meta.settings.number_of_replicas)),
+            )?;
+        }
         let update = IndexSettingsUpdate::default().remove_extra(INDEX_STATE_KEY);
         self.update_settings(name, update)?;
         Ok(())

@@ -639,40 +639,6 @@ fn default_index_settings_dotted() -> BTreeMap<String, String> {
     map
 }
 
-fn default_cluster_settings_dotted(cluster_name: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let mut quoted = Vec::new();
-    write_json_str(&mut quoted, cluster_name);
-    map.insert(
-        "cluster.name".to_owned(),
-        String::from_utf8(quoted).unwrap_or_else(|_| "\"quorix-cluster\"".to_owned()),
-    );
-    map.insert(
-        "cluster.routing.allocation.enable".to_owned(),
-        "\"all\"".to_owned(),
-    );
-    map.insert(
-        "cluster.max_shards_per_node".to_owned(),
-        "\"1000\"".to_owned(),
-    );
-    map.insert(
-        "script.cache.max_size".to_owned(),
-        format!(
-            "\"{}\"",
-            quorix_search::quorix_painless::DEFAULT_SCRIPT_CACHE_MAX_SIZE
-        ),
-    );
-    map.insert(
-        "script.max_compilations_rate".to_owned(),
-        "\"150/5m\"".to_owned(),
-    );
-    map.insert(
-        crate::engine::BOOL_MAX_CLAUSE_COUNT_SETTING.to_owned(),
-        format!("\"{}\"", crate::engine::DEFAULT_BOOL_MAX_CLAUSE_COUNT),
-    );
-    map
-}
-
 fn format_refresh_interval(ms: u64) -> String {
     if ms == u64::MAX {
         return "-1".to_owned();
@@ -1224,6 +1190,7 @@ impl<F> AdminHttpHandler<F> {
         let allow_no_indices = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
         let engine = Arc::clone(&self.engine);
         blocking(move || {
+            engine.fail_destructive(&expr)?;
             let targets =
                 engine.resolve_indices(Some(&expr), ignore_unavailable, allow_no_indices)?;
             for name in targets {
@@ -1790,9 +1757,11 @@ impl<F> AdminHttpHandler<F> {
         out.extend_from_slice(b",\"transient\":");
         write_settings_map(&mut out, &settings.transient, flat_settings);
         if include_defaults {
-            let defaults = default_cluster_settings_dotted(&self.info.cluster_name);
-            out.extend_from_slice(b",\"defaults\":");
-            write_settings_map(&mut out, &defaults, flat_settings);
+            let defaults = crate::cluster_settings::defaults(&settings, &self.info.cluster_name);
+            if !defaults.is_empty() {
+                out.extend_from_slice(b",\"defaults\":");
+                write_settings_map(&mut out, &defaults, flat_settings);
+            }
         }
         out.push(b'}');
         Ok(ok_json(StatusCode::OK, out))
@@ -1824,9 +1793,14 @@ impl<F> AdminHttpHandler<F> {
                 }
             }
         }
-        let updated = self
-            .engine
-            .try_update_cluster_settings(&persistent, &transient)?;
+        if persistent.is_empty() && transient.is_empty() {
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: no settings to update;".to_owned(),
+            });
+        }
+        let updated =
+            self.engine
+                .update_cluster_settings_with_changes(&persistent, &transient, true)?;
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(b"{\"acknowledged\":true,\"persistent\":");
         write_settings_map(&mut out, &updated.persistent, flat_settings);

@@ -382,7 +382,7 @@ async fn search_max_buckets_is_enforced_and_dynamically_updatable() {
     let indexed = n.put("/buckets/_doc/1?refresh=true", r#"{"k":"a"}"#).await;
     assert_eq!(indexed.status, StatusCode::CREATED, "{}", indexed.text());
 
-    // Default search.max_buckets (65536) rejects oversized declared bucket requests with 429.
+    // Default search.max_buckets (65535) rejects oversized declared bucket requests with 429.
     let huge = n
         .post(
             "/buckets/_search",
@@ -405,7 +405,7 @@ async fn search_max_buckets_is_enforced_and_dynamically_updatable() {
         json!("too_many_buckets_exception")
     );
     assert_eq!(huge_json["status"], json!(503));
-    assert!(huge.text().contains("65536"), "{}", huge.text());
+    assert!(huge.text().contains("65535"), "{}", huge.text());
 
     // Lower search.max_buckets dynamically via cluster settings.
     let lower = n

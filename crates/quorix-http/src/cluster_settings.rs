@@ -1,0 +1,1056 @@
+//! Cluster settings of OpenSearch: which keys exist, which of them can be changed on a running
+//! cluster, how their values are checked, how an update is applied and what the node reads.
+
+use std::collections::BTreeMap;
+
+use quorix_common::{QuorixError, QuorixResult};
+
+use crate::async_search::parse_time_value;
+use crate::cat_list::glob_match;
+use crate::engine::{ClusterSettings, SingleNodeEngine};
+
+mod table;
+
+/// Prefix of the keys that settings, which cannot be read any more, are kept under.
+const ARCHIVED_PREFIX: &str = "archived.";
+
+/// Keys of plugins that are not part of the settings of the core. They are accepted as dynamic
+/// settings of any value.
+const PLUGIN_PREFIXES: &[&str] = &["knn.", "plugins.", "opendistro."];
+
+pub(crate) const DESTRUCTIVE_REQUIRES_NAME: &str = "action.destructive_requires_name";
+pub(crate) const AUTO_CREATE_INDEX: &str = "action.auto_create_index";
+pub(crate) const ALLOW_EXPENSIVE_QUERIES: &str = "search.allow_expensive_queries";
+pub(crate) const DEFAULT_SEARCH_TIMEOUT: &str = "search.default_search_timeout";
+pub(crate) const MAX_OPEN_SCROLL_CONTEXT: &str = "search.max_open_scroll_context";
+pub(crate) const MAX_SHARDS_PER_NODE: &str = "cluster.max_shards_per_node";
+const MAX_SHARDS_PER_CLUSTER: &str = "cluster.routing.allocation.total_shards_limit";
+const MAX_REMOTE_SHARDS_PER_NODE: &str = "cluster.max_remote_capable_shards_per_node";
+const MAX_REMOTE_SHARDS_PER_CLUSTER: &str =
+    "cluster.routing.allocation.total_remote_capable_shards_limit";
+const IGNORE_DOT_INDEXES: &str = "cluster.ignore_dot_indexes";
+
+/// The kind of value a setting holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Kind {
+    Bool,
+    Int(i64, i64),
+    Long(i64, i64),
+    Float(f64, f64),
+    Double(f64, f64),
+    /// A time value that must not be below the given one.
+    Time(&'static str),
+    TimeAny,
+    Bytes,
+    /// Bytes or a percentage of the memory.
+    Memory,
+    Str,
+    List,
+    /// Every key below the prefix.
+    Group,
+    /// A key with a wildcard for the part that varies.
+    Affix,
+    /// Anything, or a value that is checked by its key.
+    Any,
+}
+
+/// A cluster setting of OpenSearch.
+#[derive(Debug)]
+pub(crate) struct Spec {
+    pub key: &'static str,
+    pub kind: Kind,
+    pub dynamic: bool,
+    pub default: Option<&'static str>,
+}
+
+/// What a key stands for.
+#[derive(Clone, Copy)]
+enum Known {
+    Core(&'static Spec),
+    Plugin,
+}
+
+impl Known {
+    fn dynamic(self) -> bool {
+        match self {
+            Self::Core(spec) => spec.dynamic,
+            Self::Plugin => true,
+        }
+    }
+}
+
+fn pattern_matches(pattern: &str, key: &str) -> bool {
+    let Some((head, tail)) = pattern.split_once('*') else {
+        return false;
+    };
+    if key.len() <= head.len() + tail.len() || !key.starts_with(head) || !key.ends_with(tail) {
+        return false;
+    }
+    let middle = &key[head.len()..key.len() - tail.len()];
+    tail.is_empty() || head.is_empty() || !middle.contains('.')
+}
+
+fn lookup(key: &str) -> Option<Known> {
+    let specs = table::SPECS;
+    if let Ok(at) = specs.binary_search_by(|spec| spec.key.cmp(key)) {
+        return Some(Known::Core(&specs[at]));
+    }
+    let family = specs.iter().find(|spec| match spec.kind {
+        Kind::Group => key.len() > spec.key.len() && key.starts_with(spec.key),
+        Kind::Affix => pattern_matches(spec.key, key),
+        _ => false,
+    });
+    if let Some(spec) = family {
+        return Some(Known::Core(spec));
+    }
+    PLUGIN_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+        .then_some(Known::Plugin)
+}
+
+fn spec(key: &str) -> Option<&'static Spec> {
+    match lookup(key) {
+        Some(Known::Core(spec)) => Some(spec),
+        _ => None,
+    }
+}
+
+fn illegal(reason: String) -> QuorixError {
+    QuorixError::IllegalArgument { reason }
+}
+
+/// How `Double#toString` writes a number.
+fn java_double(value: f64) -> String {
+    if value == f64::from_bits(1) {
+        return "4.9E-324".to_owned();
+    }
+    java_shortest(value, &format!("{value:e}"), &format!("{value}"))
+}
+
+/// How `Float#toString` writes a number.
+fn java_float(value: f32) -> String {
+    if value == f32::from_bits(1) {
+        return "1.4E-45".to_owned();
+    }
+    java_shortest(f64::from(value), &format!("{value:e}"), &format!("{value}"))
+}
+
+fn java_shortest(value: f64, scientific: &str, plain: &str) -> String {
+    let magnitude = value.abs();
+    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude) {
+        return if plain.contains('.') {
+            plain.to_owned()
+        } else {
+            format!("{plain}.0")
+        };
+    }
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific, "0"));
+    let mantissa = if mantissa.contains('.') {
+        mantissa.to_owned()
+    } else {
+        format!("{mantissa}.0")
+    };
+    format!("{mantissa}E{exponent}")
+}
+
+/// A value as the request carried it.
+enum Given {
+    Text(String),
+    List(Vec<String>),
+}
+
+fn given(raw: &str) -> Given {
+    use serde_json::Value;
+    let text = |value: &Value| match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Array(items)) => Given::List(items.iter().map(text).collect()),
+        Ok(value) => Given::Text(text(&value)),
+        Err(_) => Given::Text(raw.to_owned()),
+    }
+}
+
+impl Given {
+    /// The text a setting of one value reads: a list is joined like `Settings#get` does.
+    fn joined(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::List(items) => items.join(","),
+        }
+    }
+
+    fn canonical(&self) -> String {
+        match self {
+            Self::Text(text) => serde_json::Value::String(text.clone()).to_string(),
+            Self::List(items) => serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned()),
+        }
+    }
+}
+
+fn parse_failure(key: &str, text: &str) -> QuorixError {
+    illegal(format!(
+        "Failed to parse value [{text}] for setting [{key}]"
+    ))
+}
+
+fn bounded<T: PartialOrd + std::fmt::Display>(
+    key: &str,
+    text: &str,
+    value: T,
+    min: T,
+    max: T,
+    show: impl Fn(&T) -> String,
+) -> QuorixResult<()> {
+    if value < min {
+        return Err(illegal(format!(
+            "Failed to parse value [{text}] for setting [{key}] must be >= {}",
+            show(&min)
+        )));
+    }
+    if value > max {
+        return Err(illegal(format!(
+            "Failed to parse value [{text}] for setting [{key}] must be <= {}",
+            show(&max)
+        )));
+    }
+    Ok(())
+}
+
+/// `ByteSizeValue#parseBytesSizeValue`.
+fn check_bytes(key: &str, text: &str) -> QuorixResult<()> {
+    let lower = text.to_lowercase();
+    let lower = lower.trim();
+    const UNITS: [&str; 11] = ["k", "kb", "m", "mb", "g", "gb", "t", "tb", "p", "pb", "b"];
+    for suffix in UNITS {
+        if !lower.ends_with(suffix) {
+            continue;
+        }
+        let number = lower[..lower.len() - suffix.len()].trim();
+        if suffix == "b" {
+            return number
+                .parse::<i64>()
+                .map(|_| ())
+                .map_err(|_| parse_failure(key, text));
+        }
+        if number.parse::<i64>().is_ok() {
+            return Ok(());
+        }
+        return Err(if number.parse::<f64>().is_ok() {
+            illegal(format!(
+                "Failed to parse bytes value [{text}]. Fractional bytes values have been \
+                 deprecated since Legacy 6.2. Use non-fractional bytes values instead: found for \
+                 setting [{key}]"
+            ))
+        } else {
+            illegal(format!("failed to parse [{text}]"))
+        });
+    }
+    if lower == "-1" || lower == "0" {
+        return Ok(());
+    }
+    Err(illegal(format!(
+        "failed to parse setting [{key}] with value [{text}] as a size in bytes: unit is missing \
+         or unrecognized"
+    )))
+}
+
+/// `MemorySizeValue#parseBytesSizeValueOrHeapRatio`.
+fn check_memory(key: &str, text: &str) -> QuorixResult<()> {
+    let Some(percent) = text.strip_suffix('%') else {
+        return check_bytes(key, text);
+    };
+    match percent.parse::<f64>() {
+        Ok(value) if (0.0..=100.0).contains(&value) => Ok(()),
+        Ok(_) => Err(illegal(format!(
+            "percentage should be in [0-100], got [{percent}]"
+        ))),
+        Err(_) => Err(illegal(format!("failed to parse [{percent}] as a double"))),
+    }
+}
+
+fn check_time(key: &str, text: &str, min: Option<&str>) -> QuorixResult<()> {
+    let value = parse_time_value(text, key)?;
+    if let Some(min) = min
+        && let Ok(floor) = parse_time_value(min, key)
+        && value.millis() < floor.millis()
+    {
+        return Err(illegal(format!(
+            "failed to parse value [{text}] for setting [{key}], must be >= [{min}]"
+        )));
+    }
+    Ok(())
+}
+
+/// One entry of `action.auto_create_index`: the pattern and whether it allows the creation.
+type AutoCreateRule = (String, bool);
+
+/// The value of `action.auto_create_index`.
+pub(crate) enum AutoCreate {
+    Enabled(bool),
+    Patterns(Vec<AutoCreateRule>),
+}
+
+/// `AutoCreateIndex.AutoCreate`.
+pub(crate) fn parse_auto_create(value: &str) -> QuorixResult<AutoCreate> {
+    match value {
+        "true" => return Ok(AutoCreate::Enabled(true)),
+        "false" => return Ok(AutoCreate::Enabled(false)),
+        _ => {}
+    }
+    let mut pieces: Vec<&str> = value.split(',').collect();
+    if value.is_empty() {
+        pieces.clear();
+    }
+    let mut rules = Vec::new();
+    for piece in pieces {
+        let pattern = piece.trim();
+        if pattern.is_empty() {
+            return Err(illegal(format!(
+                "Can't parse [{value}] for setting [action.auto_create_index] must be either \
+                 [true, false, or a comma separated list of index patterns]"
+            )));
+        }
+        let rule = match pattern.as_bytes()[0] {
+            sign @ (b'-' | b'+') => {
+                if pattern.len() == 1 {
+                    return Err(illegal(format!(
+                        "Can't parse [{value}] for setting [action.auto_create_index] must \
+                         contain an index name after [{}]",
+                        char::from(sign)
+                    )));
+                }
+                (pattern[1..].to_owned(), sign == b'+')
+            }
+            _ => (pattern.to_owned(), true),
+        };
+        rules.push(rule);
+    }
+    Ok(AutoCreate::Patterns(rules))
+}
+
+fn check_enum(label: &str, allowed: &[&str], text: &str) -> QuorixResult<()> {
+    let upper = text.to_uppercase();
+    if allowed.iter().any(|name| name.eq_ignore_ascii_case(&upper)) {
+        return Ok(());
+    }
+    Err(illegal(format!("Illegal {label}.enable value [{upper}]")))
+}
+
+/// Checks the value of the settings that are not plain numbers, flags or times.
+fn check_by_key(key: &str, text: &str) -> QuorixResult<()> {
+    match key {
+        AUTO_CREATE_INDEX => parse_auto_create(text).map(|_| ()),
+        "cluster.routing.allocation.enable" => check_enum(
+            "allocation",
+            &["none", "new_primaries", "primaries", "all"],
+            text,
+        ),
+        "cluster.routing.rebalance.enable" => {
+            check_enum("rebalance", &["none", "primaries", "replicas", "all"], text)
+        }
+        "script.max_compilations_rate" => {
+            quorix_search::quorix_painless::ScriptCompilationRateSetting::parse(text)
+                .map(|_| ())
+                .map_err(illegal)
+        }
+        "knn.memory.circuit_breaker.enabled" | "knn.cache.item.expiry.enabled" => text
+            .trim()
+            .parse::<bool>()
+            .map(|_| ())
+            .map_err(|_| illegal(format!("failed to parse [{text}] as boolean for [{key}]"))),
+        "knn.memory.circuit_breaker.limit" => quorix_index::parse_knn_memory_limit(
+            text.trim(),
+            quorix_common::detect_memory_limit_bytes(),
+        )
+        .map(|_| ()),
+        "knn.algo_param.index_thread_qty" => match text.trim().parse::<u32>() {
+            Ok(0) => Err(illegal(format!("{key} must be >= 1"))),
+            Ok(_) => Ok(()),
+            Err(_) => Err(illegal(format!(
+                "failed to parse [{text}] as integer for [{key}]"
+            ))),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Checks `text` as a value of `key` the way the setting of OpenSearch parses it.
+fn check_value(key: &str, kind: Kind, text: &str) -> QuorixResult<()> {
+    match kind {
+        Kind::Bool => {
+            if text != "true" && text != "false" {
+                return Err(illegal(format!(
+                    "Failed to parse value [{text}] as only [true] or [false] are allowed."
+                )));
+            }
+            Ok(())
+        }
+        Kind::Int(min, max) => {
+            let value = text
+                .parse::<i64>()
+                .ok()
+                .filter(|v| i32::try_from(*v).is_ok())
+                .ok_or_else(|| parse_failure(key, text))?;
+            bounded(key, text, value, min, max, i64::to_string)
+        }
+        Kind::Long(min, max) => {
+            let value = text.parse::<i64>().map_err(|_| parse_failure(key, text))?;
+            bounded(key, text, value, min, max, i64::to_string)
+        }
+        Kind::Float(min, max) => {
+            let value = text
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| parse_failure(key, text))?;
+            bounded(key, text, value, min as f32, max as f32, |v| java_float(*v))
+        }
+        Kind::Double(min, max) => {
+            let value = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| parse_failure(key, text))?;
+            bounded(key, text, value, min, max, |v| java_double(*v))
+        }
+        Kind::Time(min) => check_time(key, text, Some(min)),
+        Kind::TimeAny => check_time(key, text, None),
+        Kind::Bytes => check_bytes(key, text),
+        Kind::Memory => check_memory(key, text),
+        Kind::Str | Kind::List | Kind::Group | Kind::Affix | Kind::Any => check_by_key(key, text),
+    }
+}
+
+/// Validates one value of a setting update and returns it as it is kept.
+fn validated(key: &str, known: Known, raw: &str) -> QuorixResult<String> {
+    let value = given(raw);
+    let kind = match known {
+        Known::Core(spec) => spec.kind,
+        Known::Plugin => Kind::Any,
+    };
+    match (&value, kind) {
+        (Given::List(items), Kind::List | Kind::Any | Kind::Affix | Kind::Group | Kind::Str) => {
+            for item in items {
+                check_by_key(key, item)?;
+            }
+        }
+        (Given::List(items), _) => {
+            return Err(parse_failure(key, &format!("[{}]", items.join(", "))));
+        }
+        (Given::Text(text), kind) => check_value(key, kind, text)?,
+    }
+    Ok(value.canonical())
+}
+
+fn valid_delete(key: &str) -> bool {
+    match lookup(key) {
+        Some(known) => known.dynamic(),
+        None => key.starts_with(ARCHIVED_PREFIX),
+    }
+}
+
+/// `AbstractScopedSettings#updateSettings` for the dynamic settings: the values that are set
+/// and the keys that are removed by `updates`, applied to a copy of `current`.
+fn merge(
+    scope: &str,
+    current: &BTreeMap<String, String>,
+    updates: &[(String, Option<String>)],
+    changes: &mut BTreeMap<String, String>,
+) -> QuorixResult<BTreeMap<String, String>> {
+    let mut ordered: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for (key, value) in updates {
+        ordered.insert(key.as_str(), value.as_deref());
+    }
+    let mut target = current.clone();
+    let mut removals: Vec<&str> = Vec::new();
+    let mut sets: Vec<(&str, String)> = Vec::new();
+    for (key, value) in ordered {
+        match value {
+            None if valid_delete(key) || key.ends_with('*') => removals.push(key),
+            None => {
+                return Err(match lookup(key) {
+                    None => not_recognized(scope, key),
+                    Some(_) => not_updateable(scope, key),
+                });
+            }
+            Some(raw) => {
+                let Some(known) = lookup(key) else {
+                    return Err(not_recognized(scope, key));
+                };
+                if !known.dynamic() {
+                    return Err(not_updateable(scope, key));
+                }
+                sets.push((key, validated(key, known, raw)?));
+            }
+        }
+    }
+    for pattern in removals {
+        target.retain(|key, _| !(glob_match(pattern, key) && valid_delete(key)));
+    }
+    for (key, value) in sets {
+        changes.insert(key.to_owned(), value.clone());
+        target.insert(key.to_owned(), value);
+    }
+    Ok(target)
+}
+
+fn not_recognized(scope: &str, key: &str) -> QuorixError {
+    illegal(format!("{scope} setting [{key}], not recognized"))
+}
+
+fn not_updateable(scope: &str, key: &str) -> QuorixError {
+    illegal(format!(
+        "{scope} setting [{key}], not dynamically updateable"
+    ))
+}
+
+/// The value of `key` in the settings, `transient` over `persistent`, as text.
+fn stored_text(settings: &ClusterSettings, key: &str) -> Option<String> {
+    let raw = settings
+        .transient
+        .get(key)
+        .or_else(|| settings.persistent.get(key))?;
+    Some(given(raw).joined())
+}
+
+/// The effective value of `key`: what is set, else the default of OpenSearch.
+fn effective_text(settings: &ClusterSettings, key: &str) -> Option<String> {
+    stored_text(settings, key).or_else(|| spec(key)?.default.map(str::to_owned))
+}
+
+fn effective_i64(settings: &ClusterSettings, key: &str) -> Option<i64> {
+    effective_text(settings, key)?.parse().ok()
+}
+
+/// The pairs of limits of which the cluster wide one must not be below the one per node.
+const SHARD_LIMIT_PAIRS: [(&str, &str); 2] = [
+    (MAX_SHARDS_PER_CLUSTER, MAX_SHARDS_PER_NODE),
+    (MAX_REMOTE_SHARDS_PER_CLUSTER, MAX_REMOTE_SHARDS_PER_NODE),
+];
+
+fn check_shard_limits(scope: &BTreeMap<String, String>) -> QuorixResult<()> {
+    let settings = ClusterSettings {
+        persistent: scope.clone(),
+        transient: BTreeMap::new(),
+    };
+    for (cluster, node) in SHARD_LIMIT_PAIRS {
+        if !scope.contains_key(cluster) && !scope.contains_key(node) {
+            continue;
+        }
+        let (Some(per_cluster), Some(per_node)) = (
+            effective_i64(&settings, cluster),
+            effective_i64(&settings, node),
+        ) else {
+            continue;
+        };
+        if per_cluster != -1 && per_cluster < per_node {
+            return Err(illegal(format!(
+                "MaxShardPerCluster {per_cluster} should be greater than or equal to \
+                 MaxShardPerNode {per_node}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What a settings update changed.
+pub struct SettingsUpdate {
+    /// The settings after the update.
+    pub settings: ClusterSettings,
+    /// The persistent settings the request set.
+    pub persistent: BTreeMap<String, String>,
+    /// The transient settings the request set.
+    pub transient: BTreeMap<String, String>,
+}
+
+/// The settings with the defaults of OpenSearch that are not set, as `key -> JSON value`.
+pub(crate) fn defaults(settings: &ClusterSettings, cluster_name: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for spec in table::SPECS {
+        if matches!(spec.kind, Kind::Group | Kind::Affix) {
+            continue;
+        }
+        if settings.persistent.contains_key(spec.key) || settings.transient.contains_key(spec.key) {
+            continue;
+        }
+        let Some(default) = spec.default else {
+            continue;
+        };
+        let value = match spec.kind {
+            Kind::List if default.is_empty() => "[]".to_owned(),
+            _ => serde_json::Value::String(default.to_owned()).to_string(),
+        };
+        out.insert(spec.key.to_owned(), value);
+    }
+    if !settings.persistent.contains_key("cluster.name")
+        && !settings.transient.contains_key("cluster.name")
+    {
+        out.insert(
+            "cluster.name".to_owned(),
+            serde_json::Value::String(cluster_name.to_owned()).to_string(),
+        );
+    }
+    out
+}
+
+impl SingleNodeEngine {
+    /// Validates and applies a settings update: transient settings first, then persistent ones,
+    /// all or nothing. With `durable` false the settings come from the persisted state, and
+    /// entries that are unknown or invalid are kept under the `archived.` prefix.
+    pub(crate) fn apply_cluster_settings(
+        &self,
+        persistent: &[(String, Option<String>)],
+        transient: &[(String, Option<String>)],
+        durable: bool,
+    ) -> QuorixResult<ClusterSettings> {
+        self.update_cluster_settings_with_changes(persistent, transient, durable)
+            .map(|update| update.settings)
+    }
+
+    pub(crate) fn update_cluster_settings_with_changes(
+        &self,
+        persistent: &[(String, Option<String>)],
+        transient: &[(String, Option<String>)],
+        durable: bool,
+    ) -> QuorixResult<SettingsUpdate> {
+        let mut guard = self
+            .cluster_settings
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut transient_changes = BTreeMap::new();
+        let mut persistent_changes = BTreeMap::new();
+        let mut next = ClusterSettings::default();
+        if durable {
+            next.transient = merge(
+                "transient",
+                &guard.transient,
+                transient,
+                &mut transient_changes,
+            )?;
+            next.persistent = merge(
+                "persistent",
+                &guard.persistent,
+                persistent,
+                &mut persistent_changes,
+            )?;
+        } else {
+            next.persistent = guard.persistent.clone();
+            for (key, raw) in persistent {
+                let Some(raw) = raw else { continue };
+                if key.starts_with(ARCHIVED_PREFIX) {
+                    next.persistent.insert(key.clone(), given(raw).canonical());
+                    continue;
+                }
+                match lookup(key).map(|known| validated(key, known, raw)) {
+                    Some(Ok(value)) => {
+                        next.persistent.insert(key.clone(), value);
+                    }
+                    _ => {
+                        next.persistent
+                            .insert(format!("{ARCHIVED_PREFIX}{key}"), given(raw).canonical());
+                    }
+                }
+            }
+        }
+        check_shard_limits(&next.persistent)?;
+        check_shard_limits(&next.transient)?;
+        if durable && next.persistent != guard.persistent {
+            // Transient settings are intentionally not durable; only the persistent map is.
+            self.persist_custom(
+                crate::durable_state::KIND_CLUSTER_SETTINGS,
+                crate::durable_state::CLUSTER_SETTINGS_PERSISTENT_ID,
+                crate::durable_state::cluster_settings_to_json(&next.persistent),
+            )?;
+        }
+        let before = std::mem::replace(&mut *guard, next);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.apply_runtime_settings(&before, &snapshot, !durable);
+        Ok(SettingsUpdate {
+            settings: snapshot,
+            persistent: persistent_changes,
+            transient: transient_changes,
+        })
+    }
+
+    /// Hands the settings that live in other components over to them. Only the settings whose
+    /// value changed are written, unless `all` is set.
+    fn apply_runtime_settings(&self, before: &ClusterSettings, after: &ClusterSettings, all: bool) {
+        let changed = |key: &str| all || effective_text(before, key) != effective_text(after, key);
+        let flag = |key: &str, default: bool| {
+            effective_text(after, key)
+                .and_then(|text| text.trim().parse::<bool>().ok())
+                .unwrap_or(default)
+        };
+        let total_mem = quorix_common::detect_memory_limit_bytes();
+        let enabled_key = "knn.memory.circuit_breaker.enabled";
+        let limit_key = "knn.memory.circuit_breaker.limit";
+        let expiry_key = "knn.cache.item.expiry.enabled";
+        let threads_key = "knn.algo_param.index_thread_qty";
+        let enabled = changed(enabled_key).then(|| flag(enabled_key, true));
+        let expiry = changed(expiry_key).then(|| flag(expiry_key, false));
+        let limit = changed(limit_key).then(|| {
+            effective_text(after, limit_key)
+                .and_then(|text| quorix_index::parse_knn_memory_limit(text.trim(), total_mem).ok())
+                .unwrap_or_else(|| {
+                    quorix_common::MemoryBudget::from_total_bytes(
+                        total_mem,
+                        quorix_common::MemoryProfile::Balanced,
+                    )
+                    .knn_bytes
+                })
+        });
+        let threads = changed(threads_key).then(|| {
+            effective_text(after, threads_key)
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .unwrap_or(1)
+        });
+        if enabled.is_some() || limit.is_some() || expiry.is_some() || threads.is_some() {
+            self.knn_cache
+                .update_config(enabled, limit, expiry, threads);
+        }
+        let rate_key = "script.max_compilations_rate";
+        if changed(rate_key) {
+            let setting = effective_text(after, rate_key)
+                .and_then(|text| {
+                    quorix_search::quorix_painless::ScriptCompilationRateSetting::parse(&text).ok()
+                })
+                .unwrap_or_default();
+            self.script_cache.set_rate_limit_setting(setting);
+        }
+        if changed(MAX_OPEN_SCROLL_CONTEXT)
+            && let Some(limit) = effective_i64(after, MAX_OPEN_SCROLL_CONTEXT)
+        {
+            self.search_contexts
+                .set_max_open_scroll_contexts(usize::try_from(limit).unwrap_or(0));
+        }
+    }
+
+    /// The effective text of the setting `key`: transient, else persistent, else the default.
+    pub(crate) fn cluster_setting(&self, key: &str) -> Option<String> {
+        let settings = self
+            .cluster_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        effective_text(&settings, key)
+    }
+
+    pub(crate) fn cluster_flag(&self, key: &str) -> bool {
+        self.cluster_setting(key).as_deref() == Some("true")
+    }
+
+    /// A time setting in milliseconds; negative for `-1`.
+    pub(crate) fn cluster_time_ms(&self, key: &str) -> Option<i64> {
+        let text = self.cluster_setting(key)?;
+        parse_time_value(&text, key)
+            .ok()
+            .map(|value| value.millis())
+    }
+
+    /// `DestructiveOperations#failDestructive` for the comma separated names of a request.
+    pub(crate) fn fail_destructive(&self, expression: &str) -> QuorixResult<()> {
+        if !self.cluster_flag(DESTRUCTIVE_REQUIRES_NAME) {
+            return Ok(());
+        }
+        let wildcard = expression
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .any(|name| name == "_all" || name.contains('*'));
+        if wildcard || expression.is_empty() {
+            return Err(illegal(
+                "Wildcard expressions or all indices are not allowed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `AutoCreateIndex#shouldAutoCreate` for an index that does not exist.
+    pub(crate) fn check_auto_create(&self, index: &str) -> QuorixResult<()> {
+        let value = self
+            .cluster_setting(AUTO_CREATE_INDEX)
+            .unwrap_or_else(|| "true".to_owned());
+        let refuse = |why: String| QuorixError::ResourceNotFound {
+            resource_type: "index_or_alias".to_owned(),
+            resource_id: index.to_owned(),
+            reason: format!("no such index [{index}] and {why}"),
+        };
+        match parse_auto_create(&value)? {
+            AutoCreate::Enabled(true) => Ok(()),
+            AutoCreate::Enabled(false) => Err(refuse(format!("[{AUTO_CREATE_INDEX}] is [false]"))),
+            AutoCreate::Patterns(rules) if rules.is_empty() => Ok(()),
+            AutoCreate::Patterns(rules) => {
+                for (pattern, allow) in rules {
+                    if !glob_match(&pattern, index) {
+                        continue;
+                    }
+                    if allow {
+                        return Ok(());
+                    }
+                    return Err(refuse(format!(
+                        "[{AUTO_CREATE_INDEX}] contains [-{pattern}] which forbids automatic \
+                         creation of the index"
+                    )));
+                }
+                Err(refuse(format!(
+                    "[{AUTO_CREATE_INDEX}] ([{value}]) doesn't match"
+                )))
+            }
+        }
+    }
+
+    /// `ShardLimitValidator#checkShardLimit` for `new_shards` shards that would be opened. The
+    /// node is the only data node.
+    pub(crate) fn check_shard_limit(&self, names: &[&str], new_shards: u64) -> QuorixResult<()> {
+        let (per_node, per_cluster, ignore_dot) = {
+            let settings = self
+                .cluster_settings
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                effective_i64(&settings, MAX_SHARDS_PER_NODE).unwrap_or(1000),
+                effective_i64(&settings, MAX_SHARDS_PER_CLUSTER).unwrap_or(-1),
+                effective_text(&settings, IGNORE_DOT_INDEXES).as_deref() == Some("true"),
+            )
+        };
+        if ignore_dot
+            && names
+                .iter()
+                .all(|name| name.starts_with('.') && !name.starts_with(".ds-"))
+        {
+            return Ok(());
+        }
+        let state = self.metadata_store().current_state();
+        let open: u64 = state
+            .indices
+            .iter()
+            .filter(|(_, meta)| !crate::indices_ops::is_index_closed(meta))
+            .filter(|(_, meta)| {
+                !(ignore_dot && meta.name.starts_with('.') && !meta.name.starts_with(".ds-"))
+            })
+            .map(|(_, meta)| {
+                u64::from(meta.settings.number_of_shards)
+                    * (1 + u64::from(meta.settings.number_of_replicas))
+            })
+            .sum();
+        let computed = per_node.min(i64::from(i32::MAX));
+        let allowed = if per_cluster == -1 {
+            computed
+        } else {
+            per_cluster.min(computed)
+        };
+        let allowed = u64::try_from(allowed).unwrap_or(0);
+        if open + new_shards > allowed {
+            return Err(illegal(format!(
+                "Validation Failed: 1: this action would add [{new_shards}] total LOCAL_ONLY \
+                 shards, but this cluster currently has [{open}]/[{allowed}] maximum LOCAL_ONLY \
+                 shards open;"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `field` is of a text or keyword type in one of the `targets`.
+    pub(crate) fn field_is_string(&self, targets: &[String], field: &str) -> bool {
+        use quorix_common::FieldType;
+        targets
+            .iter()
+            .filter_map(|index| self.shard(index).ok())
+            .any(|shard| {
+                let state = Self::lock(&shard);
+                state
+                    .metadata
+                    .mapping
+                    .get_field_path(field)
+                    .is_some_and(|mapping| {
+                        matches!(
+                            mapping.field_type,
+                            FieldType::Text
+                                | FieldType::Keyword
+                                | FieldType::MatchOnlyText
+                                | FieldType::Wildcard
+                                | FieldType::SearchAsYouType
+                        )
+                    })
+            })
+    }
+
+    /// Whether `search.allow_expensive_queries` lets expensive queries run.
+    pub(crate) fn allow_expensive_queries(&self) -> bool {
+        self.cluster_setting(ALLOW_EXPENSIVE_QUERIES).as_deref() != Some("false")
+    }
+
+    /// `search.default_search_timeout`; `None` for no timeout.
+    pub(crate) fn default_search_timeout(&self) -> Option<std::time::Duration> {
+        let millis = self.cluster_time_ms(DEFAULT_SEARCH_TIMEOUT)?;
+        u64::try_from(millis)
+            .ok()
+            .map(std::time::Duration::from_millis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        items
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Some((*v).to_owned())))
+            .collect()
+    }
+
+    fn reason(result: QuorixResult<()>) -> String {
+        match result {
+            Err(QuorixError::IllegalArgument { reason }) => reason,
+            other => panic!("expected an illegal argument, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_is_sorted_without_duplicates() {
+        for pair in table::SPECS.windows(2) {
+            assert!(
+                pair[0].key < pair[1].key,
+                "{} / {}",
+                pair[0].key,
+                pair[1].key
+            );
+        }
+    }
+
+    #[test]
+    fn keys_resolve_to_settings_families_and_plugins() {
+        assert!(matches!(lookup("cluster.max_shards_per_node"), Some(Known::Core(s)) if s.dynamic));
+        assert!(matches!(lookup("cluster.name"), Some(Known::Core(s)) if !s.dynamic));
+        assert!(matches!(
+            lookup("cluster.remote.east.seeds"),
+            Some(Known::Core(_))
+        ));
+        assert!(matches!(
+            lookup("cluster.routing.allocation.require._name"),
+            Some(Known::Core(_))
+        ));
+        assert!(matches!(
+            lookup("knn.cache.item.expiry.enabled"),
+            Some(Known::Plugin)
+        ));
+        assert!(lookup("cluster.max_shards_per_nod").is_none());
+        assert!(lookup("cluster.remote.seeds").is_none());
+    }
+
+    #[test]
+    fn values_fail_with_the_messages_of_the_setting_classes() {
+        let int = Kind::Int(1, i64::from(i32::MAX));
+        assert_eq!(
+            reason(check_value("k", int, "0")),
+            "Failed to parse value [0] for setting [k] must be >= 1"
+        );
+        assert_eq!(
+            reason(check_value("k", int, "x")),
+            "Failed to parse value [x] for setting [k]"
+        );
+        assert_eq!(
+            reason(check_value("k", Kind::Double(5e-324, f64::MAX), "0")),
+            "Failed to parse value [0] for setting [k] must be >= 4.9E-324"
+        );
+        assert_eq!(
+            reason(check_value("k", Kind::Time("0ms"), "-1")),
+            "failed to parse value [-1] for setting [k], must be >= [0ms]"
+        );
+        assert_eq!(
+            reason(check_value("k", Kind::Bytes, "12")),
+            "failed to parse setting [k] with value [12] as a size in bytes: unit is missing or unrecognized"
+        );
+        assert_eq!(
+            reason(check_value("k", Kind::Memory, "101%")),
+            "percentage should be in [0-100], got [101]"
+        );
+        assert!(check_value("k", Kind::Time("0ms"), "5s").is_ok());
+        assert!(check_value("k", Kind::Memory, "30%").is_ok());
+        assert!(check_value("k", Kind::Bytes, "-1").is_ok());
+    }
+
+    #[test]
+    fn auto_create_value_is_a_flag_or_a_list_of_patterns() {
+        assert!(matches!(
+            parse_auto_create("false"),
+            Ok(AutoCreate::Enabled(false))
+        ));
+        assert!(
+            matches!(parse_auto_create(""), Ok(AutoCreate::Patterns(rules)) if rules.is_empty())
+        );
+        match parse_auto_create("+a*, -b*,c") {
+            Ok(AutoCreate::Patterns(rules)) => assert_eq!(
+                rules,
+                vec![
+                    ("a*".to_owned(), true),
+                    ("b*".to_owned(), false),
+                    ("c".to_owned(), true)
+                ]
+            ),
+            _ => panic!("patterns expected"),
+        }
+        assert_eq!(
+            reason(parse_auto_create("a,-").map(|_| ())),
+            "Can't parse [a,-] for setting [action.auto_create_index] must contain an index name after [-]"
+        );
+    }
+
+    #[test]
+    fn transient_wins_and_resets_fall_back_to_the_default() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        assert_eq!(engine.default_search_timeout(), None);
+        engine
+            .try_update_cluster_settings(
+                &set(&[(DEFAULT_SEARCH_TIMEOUT, "5s")]),
+                &set(&[(DEFAULT_SEARCH_TIMEOUT, "250ms")]),
+            )
+            .expect("update");
+        assert_eq!(
+            engine.default_search_timeout(),
+            Some(std::time::Duration::from_millis(250))
+        );
+        engine
+            .try_update_cluster_settings(&[], &[(DEFAULT_SEARCH_TIMEOUT.to_owned(), None)])
+            .expect("reset transient");
+        assert_eq!(
+            engine.default_search_timeout(),
+            Some(std::time::Duration::from_secs(5))
+        );
+        engine
+            .try_update_cluster_settings(&[(DEFAULT_SEARCH_TIMEOUT.to_owned(), None)], &[])
+            .expect("reset persistent");
+        assert_eq!(engine.default_search_timeout(), None);
+        assert!(engine.allow_expensive_queries());
+    }
+
+    #[test]
+    fn replayed_settings_that_cannot_be_read_are_archived() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let stored = vec![
+            ("search.max_buckets".to_owned(), Some("\"1234\"".to_owned())),
+            ("gone.setting".to_owned(), Some("\"x\"".to_owned())),
+            (
+                "cluster.max_shards_per_node".to_owned(),
+                Some("0".to_owned()),
+            ),
+        ];
+        let settings = engine
+            .apply_cluster_settings(&stored, &[], false)
+            .expect("replay");
+        let keys: Vec<&str> = settings.persistent.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "archived.cluster.max_shards_per_node",
+                "archived.gone.setting",
+                "search.max_buckets"
+            ]
+        );
+        engine
+            .try_update_cluster_settings(&[("archived.*".to_owned(), None)], &[])
+            .expect("archived keys can be removed");
+        assert_eq!(engine.cluster_settings().persistent.len(), 1);
+    }
+}

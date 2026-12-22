@@ -461,6 +461,7 @@ async fn op_close(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Q
     let index = required_param(ctx, "index")?;
     let eng = Arc::clone(engine);
     let targets = blocking(move || {
+        eng.fail_destructive(&index)?;
         let targets = eng.resolve_indices(Some(&index), false, false)?;
         for name in &targets {
             eng.close_index(name)?;
@@ -485,6 +486,7 @@ async fn op_open(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
     let index = required_param(ctx, "index")?;
     let eng = Arc::clone(engine);
     blocking(move || {
+        eng.fail_destructive(&index)?;
         let targets = eng.resolve_indices(Some(&index), false, false)?;
         for name in &targets {
             eng.open_index(name)?;
@@ -506,6 +508,7 @@ async fn op_add_block(
     let block = required_param(ctx, "block")?;
     let eng = Arc::clone(engine);
     let out_targets = blocking(move || {
+        eng.fail_destructive(&index)?;
         let targets = eng.resolve_indices(Some(&index), false, false)?;
         for name in &targets {
             eng.add_block(name, &block)?;

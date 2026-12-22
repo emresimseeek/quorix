@@ -30,13 +30,13 @@ const STORED_BYTES_LIMIT: usize = 128 * 1024 * 1024;
 
 /// A time value as `TimeValue` of OpenSearch keeps it: a count of a unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TimeValue {
+pub(crate) struct TimeValue {
     duration: i64,
     unit_nanos: i128,
 }
 
 impl TimeValue {
-    fn millis(self) -> i64 {
+    pub(crate) fn millis(self) -> i64 {
         let millis = i128::from(self.duration) * self.unit_nanos / 1_000_000;
         i64::try_from(millis).unwrap_or(if millis < 0 { i64::MIN } else { i64::MAX })
     }
@@ -87,7 +87,7 @@ fn illegal(reason: String) -> QuorixError {
 }
 
 /// `TimeValue.parseTimeValue(value, setting)`.
-fn parse_time_value(raw: &str, setting: &str) -> QuorixResult<TimeValue> {
+pub(crate) fn parse_time_value(raw: &str, setting: &str) -> QuorixResult<TimeValue> {
     let normalized = raw.to_lowercase();
     let normalized = normalized.trim();
     let units: [(&str, i128, bool); 7] = [

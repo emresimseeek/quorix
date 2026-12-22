@@ -624,6 +624,12 @@ impl QuorixError {
             } => {
                 root_cause.resource_type = Some(resource_type.clone());
                 root_cause.resource_id = Some(resource_id.clone());
+                if resource_type == "index_or_alias" {
+                    // A missing index that comes with its own explanation.
+                    "index_not_found_exception".clone_into(&mut root_cause.error_type);
+                    root_cause.index_uuid = Some("_na_".to_owned());
+                    root_cause.index = Some(resource_id.clone());
+                }
             }
             Self::StaleWriteIndex {
                 data_stream,

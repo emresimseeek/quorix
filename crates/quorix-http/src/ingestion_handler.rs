@@ -257,6 +257,7 @@ fn parse_non_negative_usize(
 
 async fn op_pause(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let index = required_index(ctx)?;
+    engine.fail_destructive(&index)?;
     ensure_index_exists(engine, &index)?;
     let states = engine.pause_pull_ingestion(&index).await?;
     let mut out = Vec::with_capacity(128 + states.len() * 160);
@@ -270,6 +271,7 @@ async fn op_pause(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Quorix
 
 async fn op_resume(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let index = required_index(ctx)?;
+    engine.fail_destructive(&index)?;
     ensure_index_exists(engine, &index)?;
     let resets = parse_reset_settings(&ctx.effective_body)?;
     let states = engine.resume_pull_ingestion(&index, &resets).await?;

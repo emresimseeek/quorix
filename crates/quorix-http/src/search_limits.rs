@@ -242,6 +242,67 @@ pub(crate) fn check_query(query: &Query, limits: &Limits) -> QuorixResult<()> {
     })
 }
 
+const EXPENSIVE_QUERIES: &str = "search.allow_expensive_queries";
+
+/// The failure of a query that is expensive, as OpenSearch raises it while it builds the query
+/// on a shard.
+fn expensive(what: &str) -> QuorixError {
+    QuorixError::Internal {
+        reason: format!(
+            "[{what}] queries cannot be executed when '{EXPENSIVE_QUERIES}' is set to false."
+        ),
+        caused_by: None,
+    }
+}
+
+/// Whether `err` is the failure of an expensive query.
+pub(crate) fn is_expensive_failure(err: &QuorixError) -> bool {
+    matches!(err, QuorixError::Internal { reason, .. }
+        if reason.contains(&format!("cannot be executed when '{EXPENSIVE_QUERIES}' is set to false")))
+}
+
+/// Rejects the queries that run only while `search.allow_expensive_queries` is true.
+/// `string_field` tells whether a field is of a text or keyword type.
+pub(crate) fn check_expensive(
+    query: &Query,
+    string_field: &dyn Fn(&str) -> bool,
+) -> QuorixResult<()> {
+    visit(query, &mut |q| match q {
+        Query::Wildcard(_) => Err(expensive("wildcard")),
+        Query::Regexp(_) => Err(expensive("regexp")),
+        Query::Fuzzy(_) => Err(expensive("fuzzy")),
+        Query::Match(m) if m.fuzzy.is_some() => Err(expensive("fuzzy")),
+        Query::MatchBoolPrefix(_) => Err(QuorixError::Internal {
+            reason: prefix_reason(),
+            caused_by: None,
+        }),
+        Query::Prefix(_) => Err(QuorixError::Internal {
+            reason: prefix_reason(),
+            caused_by: None,
+        }),
+        Query::Range(r) if string_field(&r.field) => Err(QuorixError::Internal {
+            reason: format!(
+                "[range] queries on [text] or [keyword] fields cannot be executed when \
+                 '{EXPENSIVE_QUERIES}' is set to false."
+            ),
+            caused_by: None,
+        }),
+        Query::Script(_) => Err(expensive("script")),
+        Query::ScriptScore(_) => Err(expensive("script score")),
+        Query::Nested(_) | Query::HasChild(_) | Query::HasParent(_) | Query::ParentId(_) => {
+            Err(expensive("joining"))
+        }
+        _ => Ok(()),
+    })
+}
+
+fn prefix_reason() -> String {
+    format!(
+        "[prefix] queries cannot be executed when '{EXPENSIVE_QUERIES}' is set to false. For \
+         optimised prefix queries on text fields please enable [index_prefixes]."
+    )
+}
+
 fn check_inner(
     spec: Option<&quorix_query::InnerHitsSpec>,
     default_name: &str,

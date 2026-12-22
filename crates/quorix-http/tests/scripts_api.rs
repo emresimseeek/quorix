@@ -451,44 +451,26 @@ async fn execute_rate_limiter_returns_429_and_cached_hits_bypass_limit() {
 }
 
 #[tokio::test]
-async fn dynamic_script_cache_max_size_setting_evicts_entries() {
+async fn script_cache_max_size_is_a_static_setting() {
     let node = Node::start().await;
 
-    let (status, _json) = node
-        .send(
-            Method::PUT,
-            "/_cluster/settings",
-            r#"{"persistent":{"script.cache.max_size":2,"script.max_compilations_rate":"150/5m"}}"#,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(node.engine.script_cache().config().max_size, 2);
-
-    for i in 0..5 {
-        let body = format!(
-            r#"{{"script":{{"source":"return {};"}},"context":"painless_test"}}"#,
-            i + 10
-        );
-        let (status, _json) = node
-            .send(Method::POST, "/_scripts/painless/_execute", &body)
-            .await;
-        assert_eq!(status, StatusCode::OK);
-    }
-    let stats = node.engine.script_cache().stats();
-    assert_eq!(stats.entries, 2);
-    assert_eq!(stats.compilations, 5);
-    assert_eq!(stats.cache_evictions, 3);
-
-    // Invalid max_size is rejected.
     let (status, json) = node
         .send(
             Method::PUT,
             "/_cluster/settings",
-            r#"{"persistent":{"script.cache.max_size":0}}"#,
+            r#"{"persistent":{"script.cache.max_size":2}}"#,
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json["error"]["type"], "illegal_argument_exception");
+    assert_eq!(json["error"]["type"], "settings_exception");
+    assert_eq!(
+        json["error"]["reason"],
+        "persistent setting [script.cache.max_size], not dynamically updateable"
+    );
+    assert_eq!(
+        node.engine.script_cache().config().max_size,
+        quorix_search::quorix_painless::DEFAULT_SCRIPT_CACHE_MAX_SIZE
+    );
 
     node.shutdown().await;
 }

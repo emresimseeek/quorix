@@ -596,6 +596,11 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
         };
     }
+    if crate::search_limits::is_expensive_failure(err)
+        && let Some(envelope) = crate::core_handler::search_failure_envelope(err)
+    {
+        return envelope;
+    }
     let mut envelope = err.to_envelope();
     if let QuorixError::ClusterBlock { reason, .. } = err
         && reason.contains(crate::indices_ops::FLOOD_STAGE_BLOCK_MARKER)
@@ -649,10 +654,20 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
     {
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
+    if let QuorixError::IllegalArgument { reason } = err
+        && reason.starts_with("Validation Failed: 1: this action would add [")
+    {
+        retype_envelope(&mut envelope, "validation_exception");
+        return envelope;
+    }
     if let QuorixError::IllegalArgument { reason } = err {
         if reason.starts_with("unknown setting [")
             || reason.starts_with("final index setting [")
             || reason.starts_with("can not update private setting [")
+            || ((reason.starts_with("transient setting [")
+                || reason.starts_with("persistent setting ["))
+                && (reason.ends_with("], not recognized")
+                    || reason.ends_with("], not dynamically updateable")))
         {
             retype_envelope(&mut envelope, "settings_exception");
         } else if reason.starts_with("Text fields are not optimised")

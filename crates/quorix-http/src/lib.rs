@@ -13,6 +13,7 @@ pub mod cat_list;
 pub mod cat_list_handler;
 pub mod cluster_alloc_handler;
 pub mod cluster_extra_handler;
+mod cluster_settings;
 pub mod compression;
 pub mod core_extra_handler;
 pub mod core_handler;

@@ -74,7 +74,7 @@ pub const DEFAULT_BOOL_MAX_CLAUSE_COUNT: usize = 1024;
 pub const BOOL_MAX_CLAUSE_COUNT_SETTING: &str = "indices.query.bool.max_clause_count";
 
 /// Default OpenSearch `search.max_buckets` ceiling per search request.
-pub const DEFAULT_MAX_BUCKETS: u64 = 65_536;
+pub const DEFAULT_MAX_BUCKETS: u64 = 65_535;
 
 /// Cluster setting key governing the maximum number of aggregation buckets per search request.
 pub const MAX_BUCKETS_SETTING: &str = "search.max_buckets";
@@ -3480,6 +3480,10 @@ impl SingleNodeEngine {
                 ),
             });
         }
+        self.check_shard_limit(
+            &[name],
+            u64::from(settings.number_of_shards) * (1 + u64::from(settings.number_of_replicas)),
+        )?;
         let uuid = fresh_uuid();
         self.store
             .apply_delta_sync(ClusterStateDelta::CreateIndex {
@@ -3937,6 +3941,7 @@ impl SingleNodeEngine {
         {
             return Ok(shard);
         }
+        self.check_auto_create(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);
         if let Some(tpl) = &resolved
             && !tpl.allow_auto_create
@@ -9535,7 +9540,8 @@ impl SingleNodeEngine {
             .clone()
     }
 
-    /// Applies persistent and transient cluster setting updates (`None` deletes a key).
+    /// Applies persistent and transient cluster setting updates (`None` deletes a key). An
+    /// update that is refused leaves the settings as they are.
     pub fn update_cluster_settings(
         &self,
         persistent: &[(String, Option<String>)],
@@ -9546,7 +9552,7 @@ impl SingleNodeEngine {
     }
 
     /// Validates and applies persistent and transient cluster setting updates (`None` deletes a
-    /// key), dynamically syncing `knn.*` settings into the resident k-NN graph cache.
+    /// key); the settings that other components read are handed over to them.
     pub fn try_update_cluster_settings(
         &self,
         persistent: &[(String, Option<String>)],
@@ -9555,235 +9561,22 @@ impl SingleNodeEngine {
         self.apply_cluster_settings(persistent, transient, true)
     }
 
-    /// Shared implementation of [`Self::try_update_cluster_settings`]; `durable = false` is used
-    /// when replaying already-persisted settings at startup.
-    pub(crate) fn apply_cluster_settings(
-        &self,
-        persistent: &[(String, Option<String>)],
-        transient: &[(String, Option<String>)],
-        durable: bool,
-    ) -> QuorixResult<ClusterSettings> {
-        let total_mem = quorix_common::detect_memory_limit_bytes();
-        let mut knn_enabled: Option<bool> = None;
-        let mut knn_limit: Option<u64> = None;
-        let mut knn_expiry: Option<bool> = None;
-        let mut knn_threads: Option<u32> = None;
-        let mut script_cache_max_size: Option<usize> = None;
-        let mut script_compilations_rate: Option<
-            quorix_search::quorix_painless::ScriptCompilationRateSetting,
-        > = None;
-
-        for (k, v) in persistent.iter().chain(transient.iter()) {
-            match (k.as_str(), v.as_deref()) {
-                ("knn.memory.circuit_breaker.enabled", Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    let b = s.parse::<bool>().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to parse [{raw}] as boolean for [knn.memory.circuit_breaker.enabled]"
-                        ),
-                    })?;
-                    knn_enabled = Some(b);
-                }
-                ("knn.memory.circuit_breaker.enabled", None) => {
-                    knn_enabled = Some(true);
-                }
-                ("knn.memory.circuit_breaker.limit", Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    knn_limit = Some(quorix_index::parse_knn_memory_limit(s, total_mem)?);
-                }
-                ("knn.memory.circuit_breaker.limit", None) => {
-                    let budget = quorix_common::MemoryBudget::from_total_bytes(
-                        total_mem,
-                        quorix_common::MemoryProfile::Balanced,
-                    );
-                    knn_limit = Some(budget.knn_bytes);
-                }
-                ("knn.cache.item.expiry.enabled", Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    let b = s.parse::<bool>().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to parse [{raw}] as boolean for [knn.cache.item.expiry.enabled]"
-                        ),
-                    })?;
-                    knn_expiry = Some(b);
-                }
-                ("knn.cache.item.expiry.enabled", None) => {
-                    knn_expiry = Some(false);
-                }
-                ("knn.algo_param.index_thread_qty", Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    let n = s.parse::<u32>().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to parse [{raw}] as integer for [knn.algo_param.index_thread_qty]"
-                        ),
-                    })?;
-                    if n == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "knn.algo_param.index_thread_qty must be >= 1".to_owned(),
-                        });
-                    }
-                    knn_threads = Some(n);
-                }
-                ("knn.algo_param.index_thread_qty", None) => {
-                    knn_threads = Some(1);
-                }
-                ("script.cache.max_size", Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    let n = s
-                        .parse::<usize>()
-                        .map_err(|_| QuorixError::IllegalArgument {
-                            reason: format!(
-                                "failed to parse [{raw}] as integer for [script.cache.max_size]"
-                            ),
-                        })?;
-                    if n == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "script.cache.max_size must be >= 1".to_owned(),
-                        });
-                    }
-                    script_cache_max_size = Some(n);
-                }
-                ("script.cache.max_size", None) => {
-                    script_cache_max_size =
-                        Some(quorix_search::quorix_painless::DEFAULT_SCRIPT_CACHE_MAX_SIZE);
-                }
-                ("script.max_compilations_rate", Some(raw)) => {
-                    let setting =
-                        quorix_search::quorix_painless::ScriptCompilationRateSetting::parse(raw)
-                            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
-                    script_compilations_rate = Some(setting);
-                }
-                ("script.max_compilations_rate", None) => {
-                    script_compilations_rate = Some(
-                        quorix_search::quorix_painless::ScriptCompilationRateSetting::default(),
-                    );
-                }
-                (BOOL_MAX_CLAUSE_COUNT_SETTING, Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    let n = s.parse::<usize>().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to parse [{raw}] as integer for [{BOOL_MAX_CLAUSE_COUNT_SETTING}]"
-                        ),
-                    })?;
-                    if n == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "{BOOL_MAX_CLAUSE_COUNT_SETTING} must be greater than zero"
-                            ),
-                        });
-                    }
-                }
-                (BOOL_MAX_CLAUSE_COUNT_SETTING, None) => {}
-                (MAX_BUCKETS_SETTING, Some(raw)) => {
-                    let s = raw.trim().trim_matches('"');
-                    let n = s.parse::<u64>().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to parse [{raw}] as integer for [{MAX_BUCKETS_SETTING}]"
-                        ),
-                    })?;
-                    if n == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!("{MAX_BUCKETS_SETTING} must be greater than zero"),
-                        });
-                    }
-                }
-                (MAX_BUCKETS_SETTING, None) => {}
-                _ => {}
-            }
-        }
-
-        let mut guard = self
-            .cluster_settings
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        let normalize = |k: &str, raw: &str| {
-            if k == MAX_BUCKETS_SETTING {
-                let s = raw.trim().trim_matches('"');
-                format!("\"{s}\"")
-            } else {
-                raw.to_owned()
-            }
-        };
-        let mut next = guard.clone();
-        for (k, v) in persistent {
-            match v {
-                Some(raw) => {
-                    next.persistent.insert(k.clone(), normalize(k, raw));
-                }
-                None => {
-                    next.persistent.remove(k);
-                }
-            }
-        }
-        for (k, v) in transient {
-            match v {
-                Some(raw) => {
-                    next.transient.insert(k.clone(), normalize(k, raw));
-                }
-                None => {
-                    next.transient.remove(k);
-                }
-            }
-        }
-        if durable && next.persistent != guard.persistent {
-            // Transient settings are intentionally not durable; only the persistent map is.
-            self.persist_custom(
-                crate::durable_state::KIND_CLUSTER_SETTINGS,
-                crate::durable_state::CLUSTER_SETTINGS_PERSISTENT_ID,
-                crate::durable_state::cluster_settings_to_json(&next.persistent),
-            )?;
-        }
-        *guard = next;
-        let snapshot = guard.clone();
-        drop(guard);
-
-        if knn_enabled.is_some()
-            || knn_limit.is_some()
-            || knn_expiry.is_some()
-            || knn_threads.is_some()
-        {
-            self.knn_cache
-                .update_config(knn_enabled, knn_limit, knn_expiry, knn_threads);
-        }
-        if let Some(max_size) = script_cache_max_size {
-            self.script_cache.set_max_size(max_size);
-        }
-        if let Some(setting) = script_compilations_rate {
-            self.script_cache.set_rate_limit_setting(setting);
-        }
-        Ok(snapshot)
-    }
-
     /// Returns the live effective `indices.query.bool.max_clause_count` limit
     /// (`transient` > `persistent` > default `1024`).
     #[must_use]
     pub fn bool_max_clause_count(&self) -> usize {
-        let settings = self
-            .cluster_settings
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let raw = settings
-            .transient
-            .get(BOOL_MAX_CLAUSE_COUNT_SETTING)
-            .or_else(|| settings.persistent.get(BOOL_MAX_CLAUSE_COUNT_SETTING));
-        raw.and_then(|v| v.trim().trim_matches('"').parse::<usize>().ok())
+        self.cluster_setting(BOOL_MAX_CLAUSE_COUNT_SETTING)
+            .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_BOOL_MAX_CLAUSE_COUNT)
     }
 
     /// Returns the live effective `search.max_buckets` limit
-    /// (`transient` > `persistent` > default `65_536`).
+    /// (`transient` > `persistent` > default `65_535`).
     #[must_use]
     pub fn max_buckets(&self) -> u64 {
-        let settings = self
-            .cluster_settings
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let raw = settings
-            .transient
-            .get(MAX_BUCKETS_SETTING)
-            .or_else(|| settings.persistent.get(MAX_BUCKETS_SETTING));
-        raw.and_then(|v| v.trim().trim_matches('"').parse::<u64>().ok())
+        self.cluster_setting(MAX_BUCKETS_SETTING)
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_MAX_BUCKETS)
     }

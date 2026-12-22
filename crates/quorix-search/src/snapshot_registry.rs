@@ -4,7 +4,7 @@
 //! this registry. Dropping, expiring, or evicting a context immediately releases its `Arc`
 //! reference so obsolete merged `.qseg` readers can be unpinned and reclaimed.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -253,6 +253,8 @@ struct RegistryInner {
 /// Thread-safe registry owning all open ref-counted PIT and Scroll snapshots.
 pub struct SnapshotContextRegistry {
     config: SnapshotRegistryConfig,
+    /// Live limit of open scroll contexts (`search.max_open_scroll_context`).
+    max_open_scrolls: AtomicUsize,
     clock: ClockFn,
     inner: Mutex<RegistryInner>,
 }
@@ -284,6 +286,7 @@ impl SnapshotContextRegistry {
     pub fn with_clock(config: SnapshotRegistryConfig, clock: ClockFn) -> Self {
         Self {
             config,
+            max_open_scrolls: AtomicUsize::new(config.max_open_scroll_contexts),
             clock,
             inner: Mutex::new(RegistryInner {
                 pits: HashMap::new(),
@@ -297,6 +300,11 @@ impl SnapshotContextRegistry {
     #[must_use]
     pub const fn config(&self) -> &SnapshotRegistryConfig {
         &self.config
+    }
+
+    /// Changes the number of scroll contexts that may be open at once.
+    pub fn set_max_open_scroll_contexts(&self, max: usize) {
+        self.max_open_scrolls.store(max, Ordering::Relaxed);
     }
 
     /// Returns the current timestamp in milliseconds from the registry clock.
@@ -498,16 +506,14 @@ impl SnapshotContextRegistry {
         let mut inner = self.lock_inner()?;
         sweep_inner_locked(&mut inner, now);
 
-        if inner.scrolls.len() >= self.config.max_open_scroll_contexts {
-            return Err(QuorixError::CircuitBreaking {
+        let max_scrolls = self.max_open_scrolls.load(Ordering::Relaxed);
+        if inner.scrolls.len() >= max_scrolls {
+            return Err(QuorixError::RejectedExecution {
                 reason: format!(
-                    "Trying to create too many scroll contexts. \
-                     Must be less than or equal to: [{}]",
-                    self.config.max_open_scroll_contexts
+                    "Trying to create too many scroll contexts. Must be less than or equal to: \
+                     [{max_scrolls}]. This limit can be set by changing the \
+                     [search.max_open_scroll_context] setting."
                 ),
-                bytes_wanted: (inner.scrolls.len() + 1) as u64,
-                bytes_limit: self.config.max_open_scroll_contexts as u64,
-                durability: Some("TRANSIENT".to_owned()),
             });
         }
 
