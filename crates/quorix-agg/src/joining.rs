@@ -232,7 +232,8 @@ fn nested_children_for_parent(
     on_path: Option<&quorix_common::FixedBitset>,
 ) -> Vec<u32> {
     let levels = bj.level_count();
-    let Some(own) = (0..levels).find(|&k| bj.parent_bitset(k).is_some_and(|pb| pb.is_parent(parent)))
+    let Some(own) =
+        (0..levels).find(|&k| bj.parent_bitset(k).is_some_and(|pb| pb.is_parent(parent)))
     else {
         return Vec::new();
     };

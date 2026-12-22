@@ -72,11 +72,7 @@ impl DwptFieldKind {
 
 /// A nested document of a block: its stored source, its depth below the root (1 for the first
 /// nested level) and its fields. A block lists the deepest documents first, as Lucene does.
-pub type NestedChild<'a> = (
-    &'a [u8],
-    u8,
-    &'a [(FieldId, &'a str, DwptFieldValue<'a>)],
-);
+pub type NestedChild<'a> = (&'a [u8], u8, &'a [(FieldId, &'a str, DwptFieldValue<'a>)]);
 
 /// Typed field value passed to [`DwptBuffer::index_document`] or `DwptPool::index_document`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1415,7 +1411,12 @@ impl DwptBuffer {
     /// documents more than one level deep. Level `k` marks every document of depth `k` or less.
     #[must_use]
     pub fn block_join_nested_level_bitsets(&self) -> Vec<quorix_common::FixedBitset> {
-        let max_depth = self.deep_nested_docs.iter().map(|&(_, d)| d).max().unwrap_or(0);
+        let max_depth = self
+            .deep_nested_docs
+            .iter()
+            .map(|&(_, d)| d)
+            .max()
+            .unwrap_or(0);
         (1..max_depth)
             .map(|level| {
                 let mut bs = quorix_common::FixedBitset::new_empty(self.doc_count);

@@ -28,8 +28,8 @@ use crate::dsl::{
 use crate::exec::{QueryExecOptions, QueryExecutionStats};
 
 mod resolve;
-pub(crate) use resolve::{resolve_has_child, resolve_has_parent};
 pub use resolve::JoinInnerHits;
+pub(crate) use resolve::{resolve_has_child, resolve_has_parent};
 
 /// Separator between child relation name and parent document id in OpenSearch join field values.
 pub const JOIN_RELATION_SEPARATOR: char = '#';

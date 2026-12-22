@@ -714,10 +714,7 @@ pub fn compact_segments_sorted(
                     seg_map[old_doc as usize] = new_doc;
                     for (lvl, parent_list) in merged_bj_levels.iter_mut().enumerate().skip(1) {
                         // A segment with fewer levels has no document deeper than its last level.
-                        if bj
-                            .parent_bitset(lvl)
-                            .is_none_or(|pb| pb.is_parent(old_doc))
-                        {
+                        if bj.parent_bitset(lvl).is_none_or(|pb| pb.is_parent(old_doc)) {
                             parent_list.push(new_doc);
                         }
                     }

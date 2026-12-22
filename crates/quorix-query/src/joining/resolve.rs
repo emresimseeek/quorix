@@ -103,7 +103,10 @@ pub(crate) fn has_child_across(
                 continue;
             }
             let entry = by_parent.entry(parent_id.to_owned()).or_insert_with(|| {
-                (states[gi].parent_relation.get(&child_doc).cloned(), Vec::new())
+                (
+                    states[gi].parent_relation.get(&child_doc).cloned(),
+                    Vec::new(),
+                )
             });
             entry.1.push(((gi, child_doc), score));
         }
@@ -288,11 +291,13 @@ pub(crate) fn resolved_in_window<'a>(
         .filter(move |(doc, _)| *doc >= base_doc && *doc < end)
 }
 
+type InnerCandidate = (usize, u32, f32);
+
 /// The documents of one `has_child` or `has_parent` inner hits definition, by the hit they belong
 /// to, over all segments of a search.
 #[derive(Debug, Default)]
 pub struct JoinInnerHits {
-    by_hit: HashMap<(usize, u32), Vec<(usize, u32, f32)>>,
+    by_hit: HashMap<(usize, u32), Vec<InnerCandidate>>,
 }
 
 impl JoinInnerHits {
@@ -322,7 +327,8 @@ impl JoinInnerHits {
                         boost: 1.0,
                         resolved: None,
                     };
-                    let Some(matches) = has_child_across(&q, segments, &group, sec, analyzers, bm25)?
+                    let Some(matches) =
+                        has_child_across(&q, segments, &group, sec, analyzers, bm25)?
                     else {
                         continue;
                     };

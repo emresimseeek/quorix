@@ -477,6 +477,7 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
         mode: SortMode::Max,
         nested: None,
         scaled_float_factor: None,
+        unmapped_type: None,
     }];
     let sorted_started = Instant::now();
     let sorted = coord

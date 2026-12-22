@@ -7889,8 +7889,9 @@ impl SingleNodeEngine {
                 routing,
             };
             if let Some(pending) = state.pending.get(id) {
-                return Ok(realtime
-                    .then(|| snapshot(pending.source.clone(), pending.routing.clone())));
+                return Ok(
+                    realtime.then(|| snapshot(pending.source.clone(), pending.routing.clone()))
+                );
             }
             let (Some(ulid), Some(doc_id)) = (entry.segment_ulid, entry.doc_id) else {
                 return Ok(None);

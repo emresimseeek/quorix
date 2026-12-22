@@ -73,7 +73,7 @@ pub use dsl::{
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
-    HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, ResolvedJoin, HybridQuery, IdsQuery, InnerHitsSpec,
+    HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec,
     IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
     IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters,
     KnnQuery, MAX_QUERY_DEPTH, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator,
@@ -82,13 +82,13 @@ pub use dsl::{
     MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams,
     NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query,
     QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
-    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction,
-    ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery, SimpleQueryStringFlags,
-    SimpleQueryStringQuery, SliceQuery, SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery,
-    SpanMultiQuery, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery,
-    SpanWithinQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
-    ZeroTermsQuery, contains_hybrid, parse_minimum_should_match, parse_query_dsl,
-    parse_query_dsl_bytes,
+    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin,
+    ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
+    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, SpanContainingQuery,
+    SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue, TermsQuery,
+    TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid, parse_minimum_should_match,
+    parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
     DisjunctionStrategy, PreparedShardPlan, QueryExecOptions, QueryExecutionResult,
@@ -131,9 +131,10 @@ pub use intervals::{
     accumulate_interval_freq, score_interval_freq,
 };
 pub use joining::{
-    InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinInnerHits, JoinFieldValue, JoinRelationMap,
-    NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets, nested_path_bitset, parse_join_field_value,
-    query_has_inner_hits, validate_join_document, validate_routing_co_location,
+    InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinInnerHits,
+    JoinRelationMap, NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets,
+    nested_path_bitset, parse_join_field_value, query_has_inner_hits, validate_join_document,
+    validate_routing_co_location,
 };
 pub use max_score::{
     DisMaxField, MaxScoreBulkScorer, MaxScoreClause, MaxScoreDisMaxScorer, MaxScoreStats,

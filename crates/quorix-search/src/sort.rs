@@ -794,7 +794,9 @@ pub fn apply_missing_sort_sentinels(
             .map(|fi| fi.field_type.clone());
         let Some(field_type) = field_type.or_else(|| {
             // An unmapped field sorts as the type that the clause names.
-            key.is_missing().then(|| spec.unmapped_type.clone()).flatten()
+            key.is_missing()
+                .then(|| spec.unmapped_type.clone())
+                .flatten()
         }) else {
             continue;
         };
