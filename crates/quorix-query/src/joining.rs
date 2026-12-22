@@ -666,6 +666,22 @@ fn owning_parent_doc(
     (parent != doc_id && live.is_live(parent)).then_some(parent)
 }
 
+/// Parent score of a `nested` query: Lucene adds and averages the child scores in `f64` and
+/// narrows once.
+fn aggregate_nested_scores(mode: NestedScoreMode, children: &[(u32, f32)]) -> f32 {
+    match mode {
+        NestedScoreMode::Sum | NestedScoreMode::Avg if !children.is_empty() => {
+            let sum: f64 = children.iter().map(|(_, s)| f64::from(*s)).sum();
+            if matches!(mode, NestedScoreMode::Avg) {
+                (sum / children.len() as f64) as f32
+            } else {
+                sum as f32
+            }
+        }
+        _ => aggregate_child_scores(mode, children),
+    }
+}
+
 fn aggregate_child_scores(mode: NestedScoreMode, children: &[(u32, f32)]) -> f32 {
     if children.is_empty() {
         return 0.0;
@@ -769,7 +785,7 @@ fn eval_nested_query_scores(
     let mut out: Vec<(u32, f32)> = groups
         .into_iter()
         .map(|(parent, children)| {
-            let score = aggregate_child_scores(q.score_mode, &children) * q.boost;
+            let score = aggregate_nested_scores(q.score_mode, &children) * q.boost;
             (parent, score)
         })
         .collect();
@@ -1360,7 +1376,7 @@ pub(crate) fn eval_nested_window(
         }
         out_mask.set(rel);
         if needs_score {
-            let agg = aggregate_child_scores(q.score_mode, &children);
+            let agg = aggregate_nested_scores(q.score_mode, &children);
             out_scores.0[rel] += agg * q.boost;
         }
     }
