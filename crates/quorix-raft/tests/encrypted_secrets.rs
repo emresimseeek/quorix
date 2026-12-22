@@ -97,8 +97,10 @@ async fn boot_three_node_cluster(
 async fn wait_for_leader(nodes: &[ClusterNode]) -> usize {
     for _ in 0..100 {
         for (idx, (store, _, _)) in nodes.iter().enumerate() {
-            let leader = store.raft().metrics().borrow_watched().current_leader;
-            if leader == Some(store.node_id()) {
+            // A new leader accepts writes only after a quorum has acknowledged it, which the
+            // first applied entry proves.
+            let metrics = store.raft().metrics().borrow_watched().clone();
+            if metrics.current_leader == Some(store.node_id()) && metrics.last_applied.is_some() {
                 return idx;
             }
         }
