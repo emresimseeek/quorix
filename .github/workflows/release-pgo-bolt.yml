@@ -1,0 +1,257 @@
+name: Release PGO + LLVM BOLT Pipeline
+
+# Builds the optimised release binaries. Started by hand or called from release.yml;
+# there are no automatic push / pull_request / schedule triggers.
+on:
+  workflow_call:
+    inputs:
+      train_docs:
+        required: false
+        default: "2000"
+        type: string
+      train_iterations:
+        required: false
+        default: "25"
+        type: string
+      train_vector_docs:
+        required: false
+        default: "256"
+        type: string
+  workflow_dispatch:
+    inputs:
+      train_docs:
+        description: "Documents per big5/http_logs training workload"
+        required: false
+        default: "2000"
+        type: string
+      train_iterations:
+        description: "Query repetitions per training workload step"
+        required: false
+        default: "25"
+        type: string
+      train_vector_docs:
+        description: "Documents for the 768D vectorsearch k-NN training workload"
+        required: false
+        default: "256"
+        type: string
+
+concurrency:
+  group: release-pgo-bolt-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_OUT_DIR: dist/release
+
+jobs:
+  validate:
+    name: Validate Pipeline Contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify DAG
+        run: cargo xtask check-dag
+
+      - name: Verify release pipeline scripts, workflow, and entitlements
+        run: cargo xtask verify-release-pipeline
+
+      - name: Clippy xtask
+        run: cargo clippy -p xtask --all-targets -- -D warnings
+
+  build-release:
+    name: PGO+BOLT ${{ matrix.target }}
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            use_manylinux: "true"
+            container_image: quay.io/pypa/manylinux_2_28_x86_64
+            target_cpu: x86-64-v2
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            use_manylinux: "true"
+            container_image: quay.io/pypa/manylinux_2_28_aarch64
+            target_cpu: neoverse-n1
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            use_manylinux: "false"
+            container_image: ""
+            target_cpu: x86-64-v2
+          - target: aarch64-apple-darwin
+            runner: macos-14
+            use_manylinux: "false"
+            container_image: ""
+            target_cpu: apple-m1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine reproducible build metadata
+        id: meta
+        run: echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust 1.100.1 (native targets)
+        if: matrix.use_manylinux == 'false'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: 1.100.1
+          components: llvm-tools-preview
+          targets: ${{ matrix.target }}
+
+      - name: Install cargo-pgo (native targets)
+        if: matrix.use_manylinux == 'false'
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-pgo
+
+      - name: Install Linux build & verification tools (native targets)
+        if: matrix.use_manylinux == 'false' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils file musl-tools llvm clang lld curl python3
+          LLVM_BIN="$(dirname "$(find /usr/lib/llvm-* -name llvm-bolt -type f 2>/dev/null | head -n 1)")"
+          if [ -n "${LLVM_BIN}" ] && [ "${LLVM_BIN}" != "." ]; then
+            echo "${LLVM_BIN}" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install macOS verification tools
+        if: runner.os == 'macOS'
+        run: |
+          command -v codesign
+          command -v otool
+          command -v python3
+          command -v curl
+
+      - name: Build & optimize (manylinux_2_28 container)
+        if: matrix.use_manylinux == 'true'
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          QUORIX_TRAIN_DOCS: ${{ inputs.train_docs || '2000' }}
+          QUORIX_TRAIN_ITERATIONS: ${{ inputs.train_iterations || '25' }}
+          QUORIX_TRAIN_VECTOR_DOCS: ${{ inputs.train_vector_docs || '256' }}
+        run: |
+          docker run --rm \
+            --user 0:0 \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -w /workspace \
+            -e CARGO_TERM_COLOR=always \
+            -e SOURCE_DATE_EPOCH \
+            -e QUORIX_TRAIN_DOCS \
+            -e QUORIX_TRAIN_ITERATIONS \
+            -e QUORIX_TRAIN_VECTOR_DOCS \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/workspace \
+            "${{ matrix.container_image }}" \
+            bash -lc '
+              set -euo pipefail
+              export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+              if ! command -v cargo >/dev/null 2>&1; then
+                curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs |
+                  sh -s -- -y --profile minimal --default-toolchain 1.100.1
+                . "$HOME/.cargo/env"
+                rustup component add llvm-tools-preview
+              fi
+              if ! command -v cargo-pgo >/dev/null 2>&1; then
+                cargo install cargo-pgo --locked
+              fi
+              if ! command -v llvm-bolt >/dev/null 2>&1; then
+                (dnf install -y llvm || yum install -y llvm)
+                BOLT_PATH="$(find /usr -name llvm-bolt -type f 2>/dev/null | head -n 1 || true)"
+                if [ -n "${BOLT_PATH}" ]; then
+                  export PATH="$(dirname "${BOLT_PATH}"):$PATH"
+                fi
+              fi
+              scripts/release/build-pgo-bolt.sh \
+                --target "${{ matrix.target }}" \
+                --out-dir "${RELEASE_OUT_DIR}"
+              scripts/release/verify-portability.sh \
+                --binary "${RELEASE_OUT_DIR}/quorix-${{ matrix.target }}" \
+                --target "${{ matrix.target }}"
+            '
+
+      - name: Build & optimize (native)
+        if: matrix.use_manylinux == 'false'
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          QUORIX_TRAIN_DOCS: ${{ inputs.train_docs || '2000' }}
+          QUORIX_TRAIN_ITERATIONS: ${{ inputs.train_iterations || '25' }}
+          QUORIX_TRAIN_VECTOR_DOCS: ${{ inputs.train_vector_docs || '256' }}
+          QUORIX_AARCH64_TARGET_CPU: ${{ matrix.target_cpu }}
+        run: |
+          scripts/release/build-pgo-bolt.sh \
+            --target "${{ matrix.target }}" \
+            --out-dir "${RELEASE_OUT_DIR}"
+
+      - name: Verify portability contract (native)
+        if: matrix.use_manylinux == 'false'
+        run: |
+          scripts/release/verify-portability.sh \
+            --binary "${RELEASE_OUT_DIR}/quorix-${{ matrix.target }}" \
+            --target "${{ matrix.target }}"
+
+      - name: Verify SHA-256 checksum
+        run: |
+          cd "${RELEASE_OUT_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "quorix-${{ matrix.target }}.sha256"
+          else
+            shasum -a 256 -c "quorix-${{ matrix.target }}.sha256"
+          fi
+
+      - name: Upload release binary and SHA-256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quorix-pgo-bolt-${{ matrix.target }}
+          path: |
+            ${{ env.RELEASE_OUT_DIR }}/quorix-${{ matrix.target }}
+            ${{ env.RELEASE_OUT_DIR }}/quorix-${{ matrix.target }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-manifest:
+    name: Publish Combined SHA256SUMS
+    needs: build-release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: quorix-pgo-bolt-*
+
+      - name: Combine SHA-256 checksums
+        run: |
+          mkdir -p "${RELEASE_OUT_DIR}"
+          find artifacts -name '*.sha256' -type f -print0 |
+            sort -z |
+            xargs -0 cat > "${RELEASE_OUT_DIR}/SHA256SUMS"
+          cat "${RELEASE_OUT_DIR}/SHA256SUMS"
+
+      - name: Upload combined SHA256SUMS
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quorix-pgo-bolt-SHA256SUMS
+          path: ${{ env.RELEASE_OUT_DIR }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,23 @@
+{{- $full := include "quorix.fullname" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-config
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+data:
+  quorix.yml: |
+    cluster.name: {{ .Values.clusterName | quote }}
+    node.roles: [cluster_manager, data, ingest]
+    network.host: {{ .Values.network.host | quote }}
+    http.port: {{ .Values.network.httpPort }}
+    path.data:
+      - /var/lib/quorix/data
+    {{- if .Values.security.enabled }}
+    plugins.security.disabled: false
+    http.tls.cert: /etc/quorix/tls/tls.crt
+    http.tls.key: /etc/quorix/tls/tls.key
+    {{- else }}
+    plugins.security.disabled: true
+    quorix.insecure.allow_remote: true
+    {{- end }}

@@ -1,0 +1,60 @@
+[package]
+name = "quorix-plugins"
+description = "PluginRouter trait, bucket job scheduler, ISM, alerting, RCF AD, snapshot, and wasmtime WIT host."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["all-plugins"]
+all-plugins = [
+    "plugin-ism",
+    "plugin-alerting",
+    "plugin-ad",
+    "plugin-rollups",
+    "plugin-ltr",
+    "plugin-relevance",
+    "plugin-flow",
+    "plugin-geo",
+    "plugin-obs",
+    "plugin-secana",
+    "plugin-wasm",
+]
+plugin-ism = []
+plugin-alerting = []
+plugin-ad = []
+plugin-rollups = []
+plugin-ltr = []
+plugin-relevance = []
+plugin-flow = []
+plugin-geo = []
+plugin-obs = []
+plugin-secana = []
+plugin-wasm = ["dep:wasmtime"]
+
+[dependencies]
+wasmtime = { workspace = true, optional = true, default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "pooling-allocator",
+    "component-model",
+    "async",
+] }
+quorix-common.workspace = true
+quorix-storage.workspace = true
+quorix-index.workspace = true
+quorix-search.workspace = true
+quorix-raft.workspace = true
+quorix-cluster.workspace = true
+quorix-security.workspace = true
+quorix-sql-ppl.workspace = true
+quorix-ml.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6007 @@
+//! Streaming zero-DOM `sonic_rs::parser::Parser` parser metric aggregations
+//!.
+//!
+//! Strictly avoids any JSON DOM allocation (`sonic_rs::Value`, `serde_json::Value`). Every syntax,
+//! type, or unknown-aggregation error is returned as [`QuorixError::Parsing`] with 1-based `line`
+//! and `col` coordinates.
+
+use quorix_common::{QuorixError, QuorixResult};
+use sonic_rs::{
+    Read,
+    parser::{Parser, Reference},
+    reader::Reader as _,
+};
+
+use crate::ast::{
+    AdjacencyMatrixSpec, AggKind, AggSpec, AggTree, AutoDateHistogramSpec, Bounds, BucketSortSpec,
+    CalendarInterval, CardinalitySpec, ChildrenAggSpec, CompositeDateHistogramSourceSpec,
+    CompositeGeotileGridSourceSpec, CompositeHistogramSourceSpec, CompositeKeyValue,
+    CompositeSource, CompositeSourceOrder, CompositeSourceSpec, CompositeSpec,
+    CompositeTermsSourceSpec, CumulativeSumSpec, DEFAULT_ADJACENCY_MATRIX_SEPARATOR,
+    DEFAULT_AUTO_DATE_HISTOGRAM_BUCKETS, DEFAULT_CARDINALITY_PRECISION_THRESHOLD,
+    DEFAULT_COMPOSITE_SIZE, DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE,
+    DEFAULT_EXTENDED_STATS_BUCKET_SIGMA, DEFAULT_EXTENDED_STATS_SIGMA, DEFAULT_GEO_GRID_SIZE,
+    DEFAULT_GEOHASH_GRID_PRECISION, DEFAULT_GEOHEX_GRID_PRECISION, DEFAULT_GEOTILE_GRID_PRECISION,
+    DEFAULT_HDR_SIGNIFICANT_DIGITS, DEFAULT_MAD_COMPRESSION, DEFAULT_PERCENTILES,
+    DEFAULT_RARE_TERMS_MAX_DOC_COUNT, DEFAULT_RARE_TERMS_PRECISION, DEFAULT_SAMPLER_SHARD_SIZE,
+    DEFAULT_SERIAL_DIFF_LAG, DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT, DEFAULT_TDIGEST_COMPRESSION,
+    DEFAULT_TERMS_MIN_DOC_COUNT, DEFAULT_TERMS_SIZE, DEFAULT_VARIABLE_WIDTH_HISTOGRAM_BUCKETS,
+    DateBound, DateHistogramSpec, DateRangeEntry, DateRangeSpec, DerivativeSpec, DerivativeUnit,
+    DiversifiedSamplerSpec, ExtendedStatsBucketSpec, ExtendedStatsSpec, FieldMetricSpec,
+    FilterSpec, FiltersInput, FiltersSpec, FixedInterval, GapPolicy, GeoBoundsSpec,
+    GeoCentroidSpec, GeoDistanceRangeEntry, GeoDistanceSpec, GeoGridBounds, GeoPointValue,
+    GeohashGridSpec, GeohexGridSpec, GeotileGridSpec, GlobalSpec, HistogramSpec, IpRangeEntry,
+    IpRangeSpec, MAX_ADJACENCY_MATRIX_FILTERS, MAX_CARDINALITY_PRECISION_THRESHOLD,
+    MAX_HDR_SIGNIFICANT_DIGITS, MAX_RARE_TERMS_MAX_DOC_COUNT, MIN_CARDINALITY_PRECISION_THRESHOLD,
+    MIN_HDR_SIGNIFICANT_DIGITS, MatrixStatsMode, MatrixStatsSpec, MedianAbsoluteDeviationSpec,
+    MetricAggSpec, MissingSpec, MovingFnBuiltin, MovingFnSpec, MultiTermField, MultiTermsSpec,
+    NestedAggSpec, NumericRangeEntry, ParentAggSpec, PercentileMethod, PercentileRanksSpec,
+    PercentilesBucketSpec, PercentilesSpec, PipelineAggSpec, RangeSpec, RareTermsSpec,
+    ReverseNestedSpec, SamplerSpec, SerialDiffSpec, SiblingPipelineSpec, SignificanceHeuristic,
+    SignificantTermsSpec, SignificantTextSpec, TermsAggSpec, TermsCollectMode, TermsFilter,
+    TermsMissing, TermsOrderCriterion, TermsOrderDir, TermsOrderKey, TopHitsSourceSpec,
+    TopHitsSpec, TopMetricsField, TopMetricsSpec, TopSortMissing, TopSortOrder, TopSortSpec,
+    VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
+};
+
+/// Maximum JSON container nesting depth accepted by the aggregation DSL parser.
+pub const MAX_AGG_DEPTH: usize = 64;
+
+/// Parses a UTF-8 JSON `aggs` / `aggregations` object into an [`AggTree`] using zero-DOM SAX.
+pub fn parse_aggs(input: &str) -> QuorixResult<AggTree> {
+    parse_aggs_bytes(input.as_bytes())
+}
+
+/// Parses UTF-8 JSON bytes representing an `aggs` / `aggregations` object into an [`AggTree`].
+pub fn parse_aggs_bytes(input: &[u8]) -> QuorixResult<AggTree> {
+    let mut reader = AggParser::new(input)?;
+    let tree = reader.parse_agg_map(1)?;
+    if reader.skip_ws().is_some() {
+        return Err(reader.error_at_prev("trailing characters after aggregations JSON"));
+    }
+    Ok(tree)
+}
+
+fn line_col(input: &[u8], byte_offset: usize) -> (u32, u32) {
+    let end = byte_offset.min(input.len());
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for &b in &input[..end] {
+        if b == b'\n' {
+            line = line.saturating_add(1);
+            col = 1;
+        } else {
+            col = col.saturating_add(1);
+        }
+    }
+    (line, col)
+}
+
+fn parsing_error(input: &[u8], byte_offset: usize, reason: impl Into<String>) -> QuorixError {
+    let (line, col) = line_col(input, byte_offset);
+    QuorixError::Parsing {
+        reason: reason.into(),
+        line: Some(line),
+        col: Some(col),
+        caused_by: None,
+    }
+}
+
+fn sonic_err_at(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
+    parsing_error(input, err.offset(), err.to_string())
+}
+
+struct AggParser<'a> {
+    input: &'a [u8],
+    parser: Parser<Read<'a>>,
+    str_buf: Vec<u8>,
+}
+
+impl<'a> AggParser<'a> {
+    fn new(input: &'a [u8]) -> QuorixResult<Self> {
+        let parser = Parser::new(Read::from(input));
+        if let Err(err) = parser.read.check_utf8_final() {
+            let invalid_pos = parser.read.next_invalid_utf8().min(input.len());
+            return Err(parsing_error(
+                input,
+                invalid_pos,
+                format!("invalid UTF-8 in aggs JSON: {err}"),
+            ));
+        }
+        Ok(Self {
+            input,
+            parser,
+            str_buf: Vec::with_capacity(64),
+        })
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) -> Option<u8> {
+        self.parser.skip_space()
+    }
+
+    #[inline]
+    fn peek_ws(&mut self) -> Option<u8> {
+        while let Some(b) = self.parser.read.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.parser.read.eat(1);
+            } else {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn error(&self, reason: impl Into<String>) -> QuorixError {
+        parsing_error(self.input, self.parser.offset(), reason)
+    }
+
+    #[inline]
+    fn error_at_prev(&self, reason: impl Into<String>) -> QuorixError {
+        parsing_error(self.input, self.parser.offset().saturating_sub(1), reason)
+    }
+
+    #[inline]
+    fn check_depth(&self, depth: usize) -> QuorixResult<()> {
+        if depth > MAX_AGG_DEPTH {
+            Err(self.error_at_prev(format!(
+                "aggregation nesting depth exceeded maximum ({MAX_AGG_DEPTH})"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8, what: &str) -> QuorixResult<()> {
+        match self.skip_ws() {
+            Some(b) if b == expected => Ok(()),
+            Some(_) => Err(self.error_at_prev(format!("expected {what}"))),
+            None => Err(self.error(format!("unexpected EOF while expecting {what}"))),
+        }
+    }
+
+    fn expect_colon(&mut self) -> QuorixResult<()> {
+        self.expect_byte(b':', "`:` after object key")
+    }
+
+    fn read_string(&mut self) -> QuorixResult<String> {
+        self.expect_byte(b'"', "JSON string")?;
+        self.read_string_after_quote()
+    }
+
+    fn read_string_after_quote(&mut self) -> QuorixResult<String> {
+        self.str_buf.clear();
+        let input = self.input;
+        match self
+            .parser
+            .parse_str(&mut self.str_buf)
+            .map_err(|e| sonic_err_at(input, &e))?
+        {
+            Reference::Borrowed(s) | Reference::Copied(s) => Ok(s.to_owned()),
+        }
+    }
+
+    fn read_number_raw(&mut self, first: u8) -> QuorixResult<String> {
+        let mut raw = String::with_capacity(16);
+        raw.push(first as char);
+        while let Some(b) = self.parser.read.peek() {
+            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.parser.read.eat(1);
+                raw.push(b as char);
+            } else {
+                break;
+            }
+        }
+        if raw.parse::<f64>().is_err() {
+            return Err(self.error_at_prev(format!("invalid JSON number [{raw}]")));
+        }
+        Ok(raw)
+    }
+
+    fn read_f64_value(&mut self, field_name: &str) -> QuorixResult<f64> {
+        let val = match self.skip_ws() {
+            Some(b'"') => {
+                let s = self.read_string_after_quote()?;
+                s.parse::<f64>().map_err(|_| {
+                    self.error_at_prev(format!("invalid numeric value [{s}] for [{field_name}]"))
+                })?
+            }
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let raw = self.read_number_raw(b)?;
+                raw.parse::<f64>().map_err(|_| {
+                    self.error_at_prev(format!("invalid numeric value [{raw}] for [{field_name}]"))
+                })?
+            }
+            Some(_) => {
+                return Err(
+                    self.error_at_prev(format!("expected number or string for [{field_name}]"))
+                );
+            }
+            None => {
+                return Err(self.error(format!("unexpected EOF while reading [{field_name}]")));
+            }
+        };
+        if !val.is_finite() {
+            return Err(self.error_at_prev(format!("[{field_name}] must be finite")));
+        }
+        Ok(val)
+    }
+
+    fn parse_literal_after_first(&mut self, literal: &[u8]) -> QuorixResult<()> {
+        for &expected in &literal[1..] {
+            match self.parser.read.next() {
+                Some(b) if b == expected => {}
+                _ => {
+                    return Err(self.error_at_prev(format!(
+                        "invalid JSON literal; expected `{}`",
+                        std::str::from_utf8(literal).unwrap_or("?")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_json_value(&mut self, depth: usize) -> QuorixResult<()> {
+        self.check_depth(depth)?;
+        match self.skip_ws() {
+            Some(b'"') => {
+                let _ = self.read_string_after_quote()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            return Ok(());
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error("expected object key or `}`")),
+                    }
+                    first = false;
+                    let _ = self.read_string()?;
+                    self.expect_colon()?;
+                    self.skip_json_value(depth + 1)?;
+                }
+            }
+            Some(b'[') => {
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            return Ok(());
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => return Err(self.error("expected array element or `]`")),
+                    }
+                    first = false;
+                    self.skip_json_value(depth + 1)?;
+                }
+            }
+            Some(b't') => self.parse_literal_after_first(b"true"),
+            Some(b'f') => self.parse_literal_after_first(b"false"),
+            Some(b'n') => self.parse_literal_after_first(b"null"),
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let _ = self.read_number_raw(b)?;
+                Ok(())
+            }
+            Some(_) => Err(self.error_at_prev("unexpected character in JSON value")),
+            None => Err(self.error("unexpected EOF while skipping JSON value")),
+        }
+    }
+
+    fn parse_agg_map(&mut self, depth: usize) -> QuorixResult<AggTree> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting aggregations object")?;
+        let mut tree = AggTree::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    return Ok(tree);
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected aggregation name or `}`")),
+            }
+            first = false;
+            let agg_name = self.read_string()?;
+            self.expect_colon()?;
+            let spec = self.parse_agg_spec(&agg_name, depth + 1)?;
+            tree.insert(agg_name, spec);
+        }
+    }
+
+    fn parse_agg_spec(&mut self, agg_name: &str, depth: usize) -> QuorixResult<AggSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting aggregation definition")?;
+        let mut kind: Option<AggKind> = None;
+        let mut sub_aggs = AggTree::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected aggregation type key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "aggs" | "aggregations" => {
+                    sub_aggs = self.parse_agg_map(depth + 1)?;
+                }
+                "meta" => {
+                    self.skip_json_value(depth + 1)?;
+                }
+                "avg" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Avg(
+                        self.parse_field_metric_body("avg", depth + 1)?,
+                    )));
+                }
+                "sum" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Sum(
+                        self.parse_field_metric_body("sum", depth + 1)?,
+                    )));
+                }
+                "min" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Min(
+                        self.parse_field_metric_body("min", depth + 1)?,
+                    )));
+                }
+                "max" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Max(
+                        self.parse_field_metric_body("max", depth + 1)?,
+                    )));
+                }
+                "value_count" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::ValueCount(
+                        self.parse_field_metric_body("value_count", depth + 1)?,
+                    )));
+                }
+                "stats" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Stats(
+                        self.parse_field_metric_body("stats", depth + 1)?,
+                    )));
+                }
+                "extended_stats" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::ExtendedStats(
+                        self.parse_extended_stats_body(depth + 1)?,
+                    )));
+                }
+                "weighted_avg" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::WeightedAvg(
+                        self.parse_weighted_avg_body(depth + 1)?,
+                    )));
+                }
+                "cardinality" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Cardinality(
+                        self.parse_cardinality_body(depth + 1)?,
+                    )));
+                }
+                "percentiles" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::Percentiles(
+                        self.parse_percentiles_body(depth + 1)?,
+                    )));
+                }
+                "percentile_ranks" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::PercentileRanks(
+                        self.parse_percentile_ranks_body(depth + 1)?,
+                    )));
+                }
+                "top_hits" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::TopHits(
+                        self.parse_top_hits_body(depth + 1)?,
+                    )));
+                }
+                "top_metrics" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::TopMetrics(
+                        self.parse_top_metrics_body(depth + 1)?,
+                    )));
+                }
+                "geo_bounds" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::GeoBounds(
+                        self.parse_geo_bounds_body(depth + 1)?,
+                    )));
+                }
+                "geo_centroid" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::GeoCentroid(
+                        self.parse_geo_centroid_body(depth + 1)?,
+                    )));
+                }
+                "matrix_stats" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::MatrixStats(
+                        self.parse_matrix_stats_body(depth + 1)?,
+                    )));
+                }
+                "median_absolute_deviation" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::MedianAbsoluteDeviation(
+                        self.parse_median_absolute_deviation_body(depth + 1)?,
+                    )));
+                }
+                "variable_width_histogram" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Metric(MetricAggSpec::VariableWidthHistogram(
+                        self.parse_variable_width_histogram_body(depth + 1)?,
+                    )));
+                }
+                "terms" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Terms(self.parse_terms_body(depth + 1)?));
+                }
+                "multi_terms" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::MultiTerms(self.parse_multi_terms_body(depth + 1)?));
+                }
+                "rare_terms" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::RareTerms(self.parse_rare_terms_body(depth + 1)?));
+                }
+                "significant_terms" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::SignificantTerms(
+                        self.parse_significant_terms_body(depth + 1)?,
+                    ));
+                }
+                "significant_text" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::SignificantText(
+                        self.parse_significant_text_body(depth + 1)?,
+                    ));
+                }
+                "adjacency_matrix" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::AdjacencyMatrix(
+                        self.parse_adjacency_matrix_body(depth + 1)?,
+                    ));
+                }
+                "histogram" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Histogram(self.parse_histogram_body(depth + 1)?));
+                }
+                "date_histogram" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::DateHistogram(
+                        self.parse_date_histogram_body(depth + 1)?,
+                    ));
+                }
+                "auto_date_histogram" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::AutoDateHistogram(
+                        self.parse_auto_date_histogram_body(depth + 1)?,
+                    ));
+                }
+                "range" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Range(self.parse_range_body(depth + 1)?));
+                }
+                "date_range" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::DateRange(self.parse_date_range_body(depth + 1)?));
+                }
+                "ip_range" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::IpRange(self.parse_ip_range_body(depth + 1)?));
+                }
+                "composite" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Composite(self.parse_composite_body(depth + 1)?));
+                }
+                "filter" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    let filter = self.capture_embedded_query(depth + 1)?;
+                    kind = Some(AggKind::Filter(FilterSpec { filter }));
+                }
+                "filters" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Filters(self.parse_filters_body(depth + 1)?));
+                }
+                "missing" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Missing(self.parse_missing_body(depth + 1)?));
+                }
+                "global" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    self.skip_empty_object_body("global", depth + 1)?;
+                    kind = Some(AggKind::Global(GlobalSpec {}));
+                }
+                "sampler" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Sampler(self.parse_sampler_body(depth + 1)?));
+                }
+                "diversified_sampler" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::DiversifiedSampler(
+                        self.parse_diversified_sampler_body(depth + 1)?,
+                    ));
+                }
+                "geo_distance" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::GeoDistance(
+                        self.parse_geo_distance_body(depth + 1)?,
+                    ));
+                }
+                "geohash_grid" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::GeohashGrid(
+                        self.parse_geohash_grid_body(depth + 1)?,
+                    ));
+                }
+                "geotile_grid" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::GeotileGrid(
+                        self.parse_geotile_grid_body(depth + 1)?,
+                    ));
+                }
+                "geohex_grid" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::GeohexGrid(self.parse_geohex_grid_body(depth + 1)?));
+                }
+                "nested" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Nested(self.parse_nested_agg_body(depth + 1)?));
+                }
+                "reverse_nested" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::ReverseNested(
+                        self.parse_reverse_nested_body(depth + 1)?,
+                    ));
+                }
+                "children" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Children(
+                        self.parse_children_parent_body("children", depth + 1)?,
+                    ));
+                }
+                "parent" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Parent(
+                        self.parse_parent_agg_body("parent", depth + 1)?,
+                    ));
+                }
+                "avg_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::AvgBucket(
+                        self.parse_sibling_pipeline_body("avg_bucket", depth + 1)?,
+                    )));
+                }
+                "sum_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::SumBucket(
+                        self.parse_sibling_pipeline_body("sum_bucket", depth + 1)?,
+                    )));
+                }
+                "min_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::MinBucket(
+                        self.parse_sibling_pipeline_body("min_bucket", depth + 1)?,
+                    )));
+                }
+                "max_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::MaxBucket(
+                        self.parse_sibling_pipeline_body("max_bucket", depth + 1)?,
+                    )));
+                }
+                "stats_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::StatsBucket(
+                        self.parse_sibling_pipeline_body("stats_bucket", depth + 1)?,
+                    )));
+                }
+                "extended_stats_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::ExtendedStatsBucket(
+                        self.parse_extended_stats_bucket_body(depth + 1)?,
+                    )));
+                }
+                "percentiles_bucket" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::PercentilesBucket(
+                        self.parse_percentiles_bucket_body(depth + 1)?,
+                    )));
+                }
+                "bucket_sort" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::BucketSort(
+                        self.parse_bucket_sort_body(depth + 1)?,
+                    )));
+                }
+                "cumulative_sum" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::CumulativeSum(
+                        self.parse_cumulative_sum_body(depth + 1)?,
+                    )));
+                }
+                "derivative" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::Derivative(
+                        self.parse_derivative_body(depth + 1)?,
+                    )));
+                }
+                "serial_diff" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::SerialDiff(
+                        self.parse_serial_diff_body(depth + 1)?,
+                    )));
+                }
+                "moving_fn" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::MovingFn(
+                        self.parse_moving_fn_body(depth + 1)?,
+                    )));
+                }
+                "bucket_script" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::BucketScript(
+                        self.parse_bucket_script_body(depth + 1)?,
+                    )));
+                }
+                "scripted_metric" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::ScriptedMetric(
+                        self.parse_scripted_metric_body(depth + 1)?,
+                    ));
+                }
+                "bucket_selector" => {
+                    ensure_single_agg_type(
+                        &kind,
+                        agg_name,
+                        &key,
+                        self.input,
+                        self.parser.offset(),
+                    )?;
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::BucketSelector(
+                        self.parse_bucket_selector_body(depth + 1)?,
+                    )));
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unsupported aggregation type [{other}] in [{agg_name}]"
+                    )));
+                }
+            }
+        }
+        let kind = kind.ok_or_else(|| {
+            self.error_at_prev(format!(
+                "Found two aggregation type definitions or missing type in [{agg_name}]"
+            ))
+        })?;
+        Ok(AggSpec { kind, sub_aggs })
+    }
+
+    fn parse_single_string_agg_body(
+        &mut self,
+        agg_type: &str,
+        field_name: &str,
+        depth: usize,
+    ) -> QuorixResult<String> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', &format!("`{{` starting [{agg_type}] body"))?;
+        let mut value: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => {
+                    return Err(self.error(format!(
+                        "expected field key or `}}` in [{agg_type}] aggregation"
+                    )));
+                }
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "`:`")?;
+            if key == field_name {
+                value = Some(self.read_string()?);
+            } else {
+                return Err(self.error_at_prev(format!(
+                    "[{agg_type}] aggregation does not support parameter [{key}]"
+                )));
+            }
+        }
+        value.ok_or_else(|| {
+            self.error_at_prev(format!("[{agg_type}] aggregation requires [{field_name}]"))
+        })
+    }
+
+    fn parse_nested_agg_body(&mut self, depth: usize) -> QuorixResult<NestedAggSpec> {
+        let path = self.parse_single_string_agg_body("nested", "path", depth)?;
+        Ok(NestedAggSpec { path })
+    }
+
+    fn parse_reverse_nested_body(&mut self, depth: usize) -> QuorixResult<ReverseNestedSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting [reverse_nested] body")?;
+        let mut path: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => {
+                    return Err(
+                        self.error("expected field key or `}` in [reverse_nested] aggregation")
+                    );
+                }
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "`:`")?;
+            if key == "path" {
+                path = Some(self.read_string()?);
+            } else {
+                return Err(self.error_at_prev(format!(
+                    "[reverse_nested] aggregation does not support parameter [{key}]"
+                )));
+            }
+        }
+        Ok(ReverseNestedSpec { path })
+    }
+
+    fn parse_children_parent_body(
+        &mut self,
+        agg_type: &str,
+        depth: usize,
+    ) -> QuorixResult<ChildrenAggSpec> {
+        let type_name = self.parse_single_string_agg_body(agg_type, "type", depth)?;
+        Ok(ChildrenAggSpec { type_name })
+    }
+
+    fn parse_parent_agg_body(
+        &mut self,
+        agg_type: &str,
+        depth: usize,
+    ) -> QuorixResult<ParentAggSpec> {
+        let type_name = self.parse_single_string_agg_body(agg_type, "type", depth)?;
+        Ok(ParentAggSpec { type_name })
+    }
+
+    fn parse_script_spec(
+        &mut self,
+        agg_type: &str,
+        depth: usize,
+    ) -> QuorixResult<quorix_query::ScriptSpec> {
+        self.check_depth(depth)?;
+        match self.peek_ws() {
+            Some(b'"') => {
+                let source = self.read_string()?;
+                Ok(quorix_query::ScriptSpec {
+                    source,
+                    lang: "painless".to_owned(),
+                    params: std::collections::BTreeMap::new(),
+                })
+            }
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut source: Option<String> = None;
+                let mut lang = "painless".to_owned();
+                let mut params = std::collections::BTreeMap::new();
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error("expected field key or `}` in [script]")),
+                    }
+                    first = false;
+                    let key = self.read_string()?;
+                    self.expect_colon()?;
+                    match key.as_str() {
+                        "source" | "inline" => source = Some(self.read_string()?),
+                        "lang" => lang = self.read_string()?,
+                        "params" => {
+                            self.expect_byte(b'{', "`{` starting [script.params]")?;
+                            let mut p_first = true;
+                            loop {
+                                match self.peek_ws() {
+                                    Some(b'}') => {
+                                        self.parser.read.eat(1);
+                                        break;
+                                    }
+                                    Some(b',') if !p_first => {
+                                        self.parser.read.eat(1);
+                                    }
+                                    Some(b'"') if p_first => {}
+                                    _ => {
+                                        return Err(self.error(
+                                            "expected param key or `}` in [script.params]",
+                                        ));
+                                    }
+                                }
+                                p_first = false;
+                                let pkey = self.read_string()?;
+                                self.expect_colon()?;
+                                let pval = self.parse_script_param(depth + 1)?;
+                                params.insert(pkey, pval);
+                            }
+                        }
+                        other => {
+                            return Err(self.error_at_prev(format!(
+                                "unknown field [{other}] in [{agg_type}.script]"
+                            )));
+                        }
+                    }
+                }
+                let source = source.ok_or_else(|| {
+                    self.error_at_prev(format!("[{agg_type}.script] requires [source]"))
+                })?;
+                Ok(quorix_query::ScriptSpec {
+                    source,
+                    lang,
+                    params,
+                })
+            }
+            _ => Err(self.error(format!("expected string or object for [{agg_type}.script]"))),
+        }
+    }
+
+    fn parse_script_param(&mut self, depth: usize) -> QuorixResult<quorix_query::ScriptParam> {
+        self.check_depth(depth)?;
+        match self.peek_ws() {
+            Some(b'n') => {
+                self.parser.read.eat(1);
+                self.parse_literal_after_first(b"null")?;
+                Ok(quorix_query::ScriptParam::Null)
+            }
+            Some(b't') => {
+                self.parser.read.eat(1);
+                self.parse_literal_after_first(b"true")?;
+                Ok(quorix_query::ScriptParam::Bool(true))
+            }
+            Some(b'f') => {
+                self.parser.read.eat(1);
+                self.parse_literal_after_first(b"false")?;
+                Ok(quorix_query::ScriptParam::Bool(false))
+            }
+            Some(b'"') => Ok(quorix_query::ScriptParam::String(self.read_string()?)),
+            Some(b'[') => {
+                self.parser.read.eat(1);
+                let mut items = Vec::new();
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => return Err(self.error("expected value or `]` in script param array")),
+                    }
+                    first = false;
+                    items.push(self.parse_script_param(depth + 1)?);
+                }
+                Ok(quorix_query::ScriptParam::Array(items))
+            }
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut map = std::collections::BTreeMap::new();
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error("expected key or `}` in script param object")),
+                    }
+                    first = false;
+                    let k = self.read_string()?;
+                    self.expect_colon()?;
+                    let v = self.parse_script_param(depth + 1)?;
+                    map.insert(k, v);
+                }
+                Ok(quorix_query::ScriptParam::Object(map))
+            }
+            Some(b) if b.is_ascii_digit() || b == b'-' => {
+                self.parser.read.eat(1);
+                let raw = self.read_number_raw(b)?;
+                if !raw.contains('.')
+                    && !raw.contains('e')
+                    && !raw.contains('E')
+                    && let Ok(i) = raw.parse::<i64>()
+                {
+                    return Ok(quorix_query::ScriptParam::Int(i));
+                }
+                let f = raw.parse::<f64>().map_err(|_| {
+                    self.error_at_prev(format!("invalid number [{raw}] in script param"))
+                })?;
+                Ok(quorix_query::ScriptParam::Float(f))
+            }
+            _ => Err(self.error("unexpected token in script param")),
+        }
+    }
+
+    fn parse_field_metric_body(
+        &mut self,
+        agg_type: &str,
+        depth: usize,
+    ) -> QuorixResult<FieldMetricSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting metric aggregation body")?;
+        let mut field: Option<String> = None;
+        let mut missing: Option<f64> = None;
+        let mut format: Option<String> = None;
+        let mut value_type: Option<String> = None;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "format" => format = Some(self.read_string()?),
+                "value_type" => value_type = Some(self.read_string()?),
+                "script" => script = Some(self.parse_script_spec(agg_type, depth + 1)?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [{agg_type}] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = match (field, script.is_some()) {
+            (Some(f), _) => f,
+            (None, true) => String::new(),
+            (None, false) => {
+                return Err(self.error_at_prev(format!(
+                    "[{agg_type}] aggregation requires [field] or [script]"
+                )));
+            }
+        };
+        Ok(FieldMetricSpec {
+            field,
+            missing,
+            format,
+            value_type,
+            script,
+        })
+    }
+
+    fn parse_median_absolute_deviation_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<MedianAbsoluteDeviationSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting median_absolute_deviation body")?;
+        let mut field: Option<String> = None;
+        let mut compression = DEFAULT_MAD_COMPRESSION;
+        let mut missing: Option<f64> = None;
+        let mut format: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "compression" => {
+                    let c = self.read_f64_value("compression")?;
+                    if !c.is_finite() || c <= 0.0 {
+                        return Err(self.error_at_prev(
+                            "[median_absolute_deviation] [compression] must be positive",
+                        ));
+                    }
+                    compression = c;
+                }
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "format" => format = Some(self.read_string()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [median_absolute_deviation] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = field.ok_or_else(|| {
+            self.error_at_prev("[median_absolute_deviation] aggregation requires [field]")
+        })?;
+        Ok(MedianAbsoluteDeviationSpec {
+            field,
+            compression,
+            missing,
+            format,
+        })
+    }
+
+    fn parse_variable_width_histogram_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<VariableWidthHistogramSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting variable_width_histogram body")?;
+        let mut field: Option<String> = None;
+        let mut buckets = DEFAULT_VARIABLE_WIDTH_HISTOGRAM_BUCKETS;
+        let mut initial_buffer: Option<usize> = None;
+        let mut shard_size: Option<usize> = None;
+        let mut missing: Option<f64> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "buckets" => {
+                    let b = self.read_u64_value("buckets")?;
+                    if b == 0 {
+                        return Err(self.error_at_prev(
+                            "[variable_width_histogram] [buckets] must be positive",
+                        ));
+                    }
+                    buckets = usize::try_from(b).unwrap_or(usize::MAX);
+                }
+                "initial_buffer" => {
+                    let v = self.read_u64_value("initial_buffer")?;
+                    initial_buffer = Some(usize::try_from(v).unwrap_or(usize::MAX));
+                }
+                "shard_size" => {
+                    let v = self.read_u64_value("shard_size")?;
+                    shard_size = Some(usize::try_from(v).unwrap_or(usize::MAX));
+                }
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [variable_width_histogram] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = field.ok_or_else(|| {
+            self.error_at_prev("[variable_width_histogram] aggregation requires [field]")
+        })?;
+        Ok(VariableWidthHistogramSpec {
+            field,
+            buckets,
+            initial_buffer,
+            shard_size,
+            missing,
+        })
+    }
+
+    fn parse_extended_stats_body(&mut self, depth: usize) -> QuorixResult<ExtendedStatsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting extended_stats body")?;
+        let mut field: Option<String> = None;
+        let mut missing: Option<f64> = None;
+        let mut format: Option<String> = None;
+        let mut value_type: Option<String> = None;
+        let mut sigma = DEFAULT_EXTENDED_STATS_SIGMA;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "format" => format = Some(self.read_string()?),
+                "value_type" => value_type = Some(self.read_string()?),
+                "sigma" => {
+                    let s = self.read_f64_value("sigma")?;
+                    if s < 0.0 {
+                        return Err(self.error_at_prev("[sigma] must be >= 0"));
+                    }
+                    sigma = s;
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [extended_stats] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = field
+            .ok_or_else(|| self.error_at_prev("[extended_stats] aggregation requires [field]"))?;
+        Ok(ExtendedStatsSpec {
+            field_spec: FieldMetricSpec {
+                field,
+                missing,
+                format,
+                value_type,
+                script: None,
+            },
+            sigma,
+        })
+    }
+
+    fn parse_weighted_avg_body(&mut self, depth: usize) -> QuorixResult<WeightedAvgSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting weighted_avg body")?;
+        let mut value: Option<WeightedAvgTerm> = None;
+        let mut weight: Option<WeightedAvgTerm> = None;
+        let mut format: Option<String> = None;
+        let mut value_type: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "value" => value = Some(self.parse_weighted_avg_term("value", depth + 1)?),
+                "weight" => weight = Some(self.parse_weighted_avg_term("weight", depth + 1)?),
+                "format" => format = Some(self.read_string()?),
+                "value_type" => value_type = Some(self.read_string()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [weighted_avg] aggregation"
+                    )));
+                }
+            }
+        }
+        let value = value
+            .ok_or_else(|| self.error_at_prev("[weighted_avg] aggregation requires [value]"))?;
+        let weight = weight
+            .ok_or_else(|| self.error_at_prev("[weighted_avg] aggregation requires [weight]"))?;
+        Ok(WeightedAvgSpec {
+            value,
+            weight,
+            format,
+            value_type,
+        })
+    }
+
+    fn parse_weighted_avg_term(
+        &mut self,
+        side: &str,
+        depth: usize,
+    ) -> QuorixResult<WeightedAvgTerm> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting weighted_avg term")?;
+        let mut field: Option<String> = None;
+        let mut missing: Option<f64> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [weighted_avg.{side}]"
+                    )));
+                }
+            }
+        }
+        let field = field
+            .ok_or_else(|| self.error_at_prev(format!("[weighted_avg.{side}] requires [field]")))?;
+        Ok(WeightedAvgTerm { field, missing })
+    }
+
+    fn read_u64_value(&mut self, field_name: &str) -> QuorixResult<u64> {
+        match self.skip_ws() {
+            Some(b) if b.is_ascii_digit() => {
+                let raw = self.read_number_raw(b)?;
+                raw.parse::<u64>().map_err(|_| {
+                    self.error_at_prev(format!(
+                        "expected non-negative integer for [{field_name}], got [{raw}]"
+                    ))
+                })
+            }
+            Some(_) => {
+                Err(self.error_at_prev(format!("expected non-negative integer for [{field_name}]")))
+            }
+            None => Err(self.error(format!("unexpected EOF while reading [{field_name}]"))),
+        }
+    }
+
+    fn read_bool_value(&mut self, field_name: &str) -> QuorixResult<bool> {
+        match self.skip_ws() {
+            Some(b't') => {
+                self.parse_literal_after_first(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                self.parse_literal_after_first(b"false")?;
+                Ok(false)
+            }
+            Some(_) => Err(self.error_at_prev(format!("expected boolean for [{field_name}]"))),
+            None => Err(self.error(format!("unexpected EOF while reading [{field_name}]"))),
+        }
+    }
+
+    fn read_f64_array(&mut self, field_name: &str, depth: usize) -> QuorixResult<Vec<f64>> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'[', "`[` starting numeric array")?;
+        let mut out = Vec::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b']') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(_) if first => {}
+                _ => {
+                    return Err(self.error(format!("expected number or `]` in [{field_name}]")));
+                }
+            }
+            first = false;
+            out.push(self.read_f64_value(field_name)?);
+        }
+        Ok(out)
+    }
+
+    fn parse_cardinality_body(&mut self, depth: usize) -> QuorixResult<CardinalitySpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting cardinality body")?;
+        let mut field: Option<String> = None;
+        let mut precision_threshold: usize = DEFAULT_CARDINALITY_PRECISION_THRESHOLD;
+        let mut missing: Option<TermsMissing> = None;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "precision_threshold" => {
+                    let v = self.read_u64_value("precision_threshold")?;
+                    let clamped = v.clamp(
+                        MIN_CARDINALITY_PRECISION_THRESHOLD as u64,
+                        MAX_CARDINALITY_PRECISION_THRESHOLD as u64,
+                    );
+                    precision_threshold = clamped as usize;
+                }
+                "missing" => missing = Some(self.parse_terms_missing()?),
+                "script" => script = Some(self.parse_script_spec("cardinality", depth + 1)?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [cardinality] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = match (field, script.is_some()) {
+            (Some(f), _) => f,
+            (None, true) => String::new(),
+            (None, false) => {
+                return Err(
+                    self.error_at_prev("[cardinality] aggregation requires [field] or [script]")
+                );
+            }
+        };
+        Ok(CardinalitySpec {
+            field,
+            precision_threshold,
+            missing,
+            script,
+        })
+    }
+
+    fn parse_tdigest_body(&mut self, depth: usize) -> QuorixResult<PercentileMethod> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting tdigest options")?;
+        let mut compression = DEFAULT_TDIGEST_COMPRESSION;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "compression" => {
+                    let c = self.read_f64_value("tdigest.compression")?;
+                    if c <= 0.0 {
+                        return Err(self.error_at_prev("[tdigest.compression] must be > 0"));
+                    }
+                    compression = c;
+                }
+                other => {
+                    return Err(
+                        self.error_at_prev(format!("unknown field [{other}] in [tdigest] options"))
+                    );
+                }
+            }
+        }
+        Ok(PercentileMethod::TDigest { compression })
+    }
+
+    fn parse_hdr_body(&mut self, depth: usize) -> QuorixResult<PercentileMethod> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting hdr options")?;
+        let mut digits = DEFAULT_HDR_SIGNIFICANT_DIGITS;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "number_of_significant_value_digits" => {
+                    let v = self.read_u64_value("hdr.number_of_significant_value_digits")?;
+                    if !(u64::from(MIN_HDR_SIGNIFICANT_DIGITS)
+                        ..=u64::from(MAX_HDR_SIGNIFICANT_DIGITS))
+                        .contains(&v)
+                    {
+                        return Err(self.error_at_prev(format!(
+                            "[hdr.number_of_significant_value_digits] must be within {MIN_HDR_SIGNIFICANT_DIGITS}..={MAX_HDR_SIGNIFICANT_DIGITS}"
+                        )));
+                    }
+                    digits = v as u8;
+                }
+                other => {
+                    return Err(
+                        self.error_at_prev(format!("unknown field [{other}] in [hdr] options"))
+                    );
+                }
+            }
+        }
+        Ok(PercentileMethod::Hdr {
+            number_of_significant_value_digits: digits,
+        })
+    }
+
+    fn parse_percentiles_body(&mut self, depth: usize) -> QuorixResult<PercentilesSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting percentiles body")?;
+        let mut field: Option<String> = None;
+        let mut percents: Option<Vec<f64>> = None;
+        let mut keyed = true;
+        let mut missing: Option<f64> = None;
+        let mut method: Option<PercentileMethod> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "percents" => {
+                    let ps = self.read_f64_array("percents", depth + 1)?;
+                    for &p in &ps {
+                        if !(0.0..=100.0).contains(&p) {
+                            return Err(self.error_at_prev(format!(
+                                "[percents] value [{p}] must be within 0..=100"
+                            )));
+                        }
+                    }
+                    percents = Some(ps);
+                }
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "tdigest" => {
+                    if method.is_some() {
+                        return Err(self.error_at_prev(
+                            "cannot specify both [tdigest] and [hdr] in [percentiles]",
+                        ));
+                    }
+                    method = Some(self.parse_tdigest_body(depth + 1)?);
+                }
+                "hdr" => {
+                    if method.is_some() {
+                        return Err(self.error_at_prev(
+                            "cannot specify both [tdigest] and [hdr] in [percentiles]",
+                        ));
+                    }
+                    method = Some(self.parse_hdr_body(depth + 1)?);
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [percentiles] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = field
+            .ok_or_else(|| self.error_at_prev("[percentiles] aggregation requires [field]"))?;
+        Ok(PercentilesSpec {
+            field,
+            percents: percents.unwrap_or_else(|| DEFAULT_PERCENTILES.to_vec()),
+            keyed,
+            missing,
+            method: method.unwrap_or_default(),
+        })
+    }
+
+    fn parse_percentile_ranks_body(&mut self, depth: usize) -> QuorixResult<PercentileRanksSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting percentile_ranks body")?;
+        let mut field: Option<String> = None;
+        let mut values: Option<Vec<f64>> = None;
+        let mut keyed = true;
+        let mut missing: Option<f64> = None;
+        let mut method: Option<PercentileMethod> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "values" => values = Some(self.read_f64_array("values", depth + 1)?),
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "tdigest" => {
+                    if method.is_some() {
+                        return Err(self.error_at_prev(
+                            "cannot specify both [tdigest] and [hdr] in [percentile_ranks]",
+                        ));
+                    }
+                    method = Some(self.parse_tdigest_body(depth + 1)?);
+                }
+                "hdr" => {
+                    if method.is_some() {
+                        return Err(self.error_at_prev(
+                            "cannot specify both [tdigest] and [hdr] in [percentile_ranks]",
+                        ));
+                    }
+                    method = Some(self.parse_hdr_body(depth + 1)?);
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [percentile_ranks] aggregation"
+                    )));
+                }
+            }
+        }
+        let field = field
+            .ok_or_else(|| self.error_at_prev("[percentile_ranks] aggregation requires [field]"))?;
+        let values = values.ok_or_else(|| {
+            self.error_at_prev("[percentile_ranks] aggregation requires [values]")
+        })?;
+        Ok(PercentileRanksSpec {
+            field,
+            values,
+            keyed,
+            missing,
+            method: method.unwrap_or_default(),
+        })
+    }
+
+    fn parse_terms_body(&mut self, depth: usize) -> QuorixResult<TermsAggSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting terms aggregation body")?;
+        let mut field: Option<String> = None;
+        let mut size: usize = DEFAULT_TERMS_SIZE;
+        let mut shard_size: Option<usize> = None;
+        let mut min_doc_count: u64 = DEFAULT_TERMS_MIN_DOC_COUNT;
+        let mut shard_min_doc_count: Option<u64> = None;
+        let mut show_term_doc_count_error = false;
+        let mut order: Vec<TermsOrderCriterion> = Vec::new();
+        let mut include: Option<TermsFilter> = None;
+        let mut exclude: Option<TermsFilter> = None;
+        let mut missing: Option<TermsMissing> = None;
+        let mut collect_mode = TermsCollectMode::Auto;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "size" => {
+                    let v = self.read_u64_value("size")?;
+                    size = usize::try_from(v)
+                        .map_err(|_| self.error_at_prev("[size] exceeds platform usize maximum"))?;
+                }
+                "shard_size" => {
+                    let v = self.read_u64_value("shard_size")?;
+                    shard_size = Some(usize::try_from(v).map_err(|_| {
+                        self.error_at_prev("[shard_size] exceeds platform usize maximum")
+                    })?);
+                }
+                "min_doc_count" => min_doc_count = self.read_u64_value("min_doc_count")?,
+                "shard_min_doc_count" => {
+                    shard_min_doc_count = Some(self.read_u64_value("shard_min_doc_count")?);
+                }
+                "show_term_doc_count_error" => {
+                    show_term_doc_count_error =
+                        self.read_bool_value("show_term_doc_count_error")?;
+                }
+                "order" => order = self.parse_terms_order(depth + 1)?,
+                "include" => include = Some(self.parse_terms_filter("include", depth + 1)?),
+                "exclude" => exclude = Some(self.parse_terms_filter("exclude", depth + 1)?),
+                "missing" => missing = Some(self.parse_terms_missing()?),
+                "script" => script = Some(self.parse_script_spec("terms", depth + 1)?),
+                "collect_mode" => {
+                    let s = self.read_string()?;
+                    collect_mode = match s.as_str() {
+                        "auto" => TermsCollectMode::Auto,
+                        "depth_first" => TermsCollectMode::DepthFirst,
+                        "breadth_first" => TermsCollectMode::BreadthFirst,
+                        other => {
+                            return Err(self.error_at_prev(format!(
+                                "invalid [collect_mode] value [{other}]; expected `depth_first`, `breadth_first`, or `auto`"
+                            )));
+                        }
+                    };
+                }
+                other => {
+                    return Err(self
+                        .error_at_prev(format!("unknown field [{other}] in [terms] aggregation")));
+                }
+            }
+        }
+
+        if matches!(include, Some(TermsFilter::Partition { .. })) && exclude.is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Cannot specify any excludes when using a partition-based include"
+                    .to_owned(),
+            });
+        }
+        // `include` and `exclude` must both be a regular expression or both be a value list.
+        if let (Some(inc), Some(exc)) = (&include, &exclude)
+            && matches!(inc, TermsFilter::Pattern(_)) != matches!(exc, TermsFilter::Pattern(_))
+        {
+            return Err(self.error_at_prev(
+                "__x_content_parse: [terms] failed to parse field [exclude]".to_owned(),
+            ));
+        }
+
+        let field = match (field, script.is_some()) {
+            (Some(f), _) => f,
+            (None, true) => String::new(),
+            (None, false) => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Required one of fields [field, script], but none were specified. "
+                        .to_owned(),
+                });
+            }
+        };
+        Ok(TermsAggSpec {
+            field,
+            size,
+            shard_size,
+            min_doc_count,
+            shard_min_doc_count,
+            show_term_doc_count_error,
+            order,
+            include,
+            exclude,
+            missing,
+            collect_mode,
+            script,
+        })
+    }
+
+    fn parse_terms_order(&mut self, depth: usize) -> QuorixResult<Vec<TermsOrderCriterion>> {
+        self.check_depth(depth)?;
+        let mut criteria = Vec::new();
+        match self.peek_ws() {
+            Some(b'{') => {
+                self.parse_terms_order_object(&mut criteria, depth + 1)?;
+            }
+            Some(b'[') => {
+                self.parser.read.eat(1);
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'{') if first => {}
+                        _ => return Err(self.error("expected order object or `]`")),
+                    }
+                    first = false;
+                    self.parse_terms_order_object(&mut criteria, depth + 1)?;
+                }
+            }
+            Some(_) => {
+                return Err(self.error("[order] must be an object or array of objects"));
+            }
+            None => return Err(self.error("unexpected EOF while reading [order]")),
+        }
+        Ok(criteria)
+    }
+
+    fn parse_terms_order_object(
+        &mut self,
+        out: &mut Vec<TermsOrderCriterion>,
+        depth: usize,
+    ) -> QuorixResult<()> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting order object")?;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    return Ok(());
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected order key or `}`")),
+            }
+            first = false;
+            let key_str = self.read_string()?;
+            self.expect_colon()?;
+            let dir_str = self.read_string()?;
+            let dir = match dir_str.as_str() {
+                "asc" => TermsOrderDir::Asc,
+                "desc" => TermsOrderDir::Desc,
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "invalid sort direction [{other}] in [terms.order]; expected `asc` or `desc`"
+                    )));
+                }
+            };
+            let key = match key_str.as_str() {
+                "_count" => TermsOrderKey::Count,
+                "_key" => TermsOrderKey::Key,
+                other => TermsOrderKey::SubAgg(other.to_owned()),
+            };
+            out.push(TermsOrderCriterion::new(key, dir));
+        }
+    }
+
+    fn parse_terms_filter(&mut self, field_name: &str, depth: usize) -> QuorixResult<TermsFilter> {
+        self.check_depth(depth)?;
+        match self.skip_ws() {
+            Some(b'"') => {
+                let pattern = self.read_string_after_quote()?;
+                regex::Regex::new(&pattern).map_err(|e| {
+                    self.error_at_prev(format!("invalid regex in [terms.{field_name}]: {e}"))
+                })?;
+                Ok(TermsFilter::Pattern(pattern))
+            }
+            Some(b'{') if field_name == "include" => {
+                let mut partition: Option<u64> = None;
+                let mut num_partitions: Option<u64> = None;
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error("expected field key or `}` in [include]")),
+                    }
+                    first = false;
+                    let key = self.read_string()?;
+                    self.expect_colon()?;
+                    match key.as_str() {
+                        "partition" => partition = Some(self.read_u64_value("partition")?),
+                        "num_partitions" => {
+                            num_partitions = Some(self.read_u64_value("num_partitions")?);
+                        }
+                        other => {
+                            return Err(self.error_at_prev(format!(
+                                "Unknown parameter in Include/Exclude clause: {other}"
+                            )));
+                        }
+                    }
+                }
+                let partition = partition.ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "Missing [partition] parameter for partition-based include".to_owned(),
+                })?;
+                let num_partitions =
+                    num_partitions.ok_or_else(|| QuorixError::IllegalArgument {
+                        reason: "Missing [num_partitions] parameter for partition-based include"
+                            .to_owned(),
+                    })?;
+                if num_partitions == 0 || partition >= num_partitions {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Partition must be >=0 and < numPartition which is {num_partitions}"
+                        ),
+                    });
+                }
+                let (Ok(partition), Ok(num_partitions)) =
+                    (u32::try_from(partition), u32::try_from(num_partitions))
+                else {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "[num_partitions] is too large".to_owned(),
+                    });
+                };
+                Ok(TermsFilter::Partition {
+                    partition,
+                    num_partitions,
+                })
+            }
+            Some(b'[') => {
+                let mut values = Vec::new();
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => {
+                            return Err(self
+                                .error(format!("expected value or `]` in [terms.{field_name}]")));
+                        }
+                    }
+                    first = false;
+                    let val = match self.skip_ws() {
+                        Some(b'"') => self.read_string_after_quote()?,
+                        Some(b't') => {
+                            self.parse_literal_after_first(b"true")?;
+                            "true".to_owned()
+                        }
+                        Some(b'f') => {
+                            self.parse_literal_after_first(b"false")?;
+                            "false".to_owned()
+                        }
+                        Some(b) if b == b'-' || b.is_ascii_digit() => self.read_number_raw(b)?,
+                        Some(_) => {
+                            return Err(self.error_at_prev(format!(
+                                "expected string, number, or boolean in [terms.{field_name}] array"
+                            )));
+                        }
+                        None => {
+                            return Err(
+                                self.error(format!("unexpected EOF in [terms.{field_name}] array"))
+                            );
+                        }
+                    };
+                    values.push(val);
+                }
+                Ok(TermsFilter::Values(values))
+            }
+            Some(_) => Err(self.error_at_prev(format!(
+                "[terms.{field_name}] must be a regex string or array of values"
+            ))),
+            None => Err(self.error(format!("unexpected EOF while reading [terms.{field_name}]"))),
+        }
+    }
+
+    fn parse_terms_missing(&mut self) -> QuorixResult<TermsMissing> {
+        match self.skip_ws() {
+            Some(b'"') => Ok(TermsMissing::String(self.read_string_after_quote()?)),
+            Some(b't') => {
+                self.parse_literal_after_first(b"true")?;
+                Ok(TermsMissing::Bool(true))
+            }
+            Some(b'f') => {
+                self.parse_literal_after_first(b"false")?;
+                Ok(TermsMissing::Bool(false))
+            }
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let raw = self.read_number_raw(b)?;
+                if let Ok(i) = raw.parse::<i64>() {
+                    Ok(TermsMissing::Integer(i))
+                } else {
+                    let f = raw.parse::<f64>().map_err(|_| {
+                        self.error_at_prev(format!("invalid numeric value [{raw}] for [missing]"))
+                    })?;
+                    Ok(TermsMissing::Float(f))
+                }
+            }
+            Some(_) => {
+                Err(self.error_at_prev("[terms.missing] must be a string, number, or boolean"))
+            }
+            None => Err(self.error("unexpected EOF while reading [terms.missing]")),
+        }
+    }
+
+    fn read_date_bound(&mut self, field_name: &str) -> QuorixResult<DateBound> {
+        match self.skip_ws() {
+            Some(b'"') => Ok(DateBound::Expression(self.read_string_after_quote()?)),
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let raw = self.read_number_raw(b)?;
+                if let Ok(ms) = raw.parse::<i64>() {
+                    Ok(DateBound::EpochMillis(ms))
+                } else {
+                    let f = raw.parse::<f64>().map_err(|_| {
+                        self.error_at_prev(format!("invalid date value [{raw}] for [{field_name}]"))
+                    })?;
+                    if !f.is_finite() {
+                        return Err(self.error_at_prev(format!("[{field_name}] must be finite")));
+                    }
+                    Ok(DateBound::EpochMillis(f as i64))
+                }
+            }
+            Some(_) => Err(self.error_at_prev(format!(
+                "expected epoch millis or date string for [{field_name}]"
+            ))),
+            None => Err(self.error(format!("unexpected EOF while reading [{field_name}]"))),
+        }
+    }
+
+    fn parse_f64_bounds(&mut self, field_name: &str, depth: usize) -> QuorixResult<Bounds<f64>> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting bounds object")?;
+        let mut min: Option<f64> = None;
+        let mut max: Option<f64> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => {
+                    return Err(
+                        self.error(format!("expected `min`/`max` or `}}` in [{field_name}]"))
+                    );
+                }
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "min" => min = Some(self.read_f64_value("min")?),
+                "max" => max = Some(self.read_f64_value("max")?),
+                other => {
+                    return Err(
+                        self.error_at_prev(format!("unknown field [{other}] in [{field_name}]"))
+                    );
+                }
+            }
+        }
+        let min =
+            min.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [min]")))?;
+        let max =
+            max.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [max]")))?;
+        Ok(Bounds::new(min, max))
+    }
+
+    fn parse_date_bounds(
+        &mut self,
+        field_name: &str,
+        depth: usize,
+    ) -> QuorixResult<Bounds<DateBound>> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting date bounds object")?;
+        let mut min: Option<DateBound> = None;
+        let mut max: Option<DateBound> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => {
+                    return Err(
+                        self.error(format!("expected `min`/`max` or `}}` in [{field_name}]"))
+                    );
+                }
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "min" => min = Some(self.read_date_bound("min")?),
+                "max" => max = Some(self.read_date_bound("max")?),
+                other => {
+                    return Err(
+                        self.error_at_prev(format!("unknown field [{other}] in [{field_name}]"))
+                    );
+                }
+            }
+        }
+        let min =
+            min.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [min]")))?;
+        let max =
+            max.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [max]")))?;
+        Ok(Bounds::new(min, max))
+    }
+
+    fn parse_histogram_body(&mut self, depth: usize) -> QuorixResult<HistogramSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting histogram body")?;
+        let mut field: Option<String> = None;
+        let mut interval: Option<f64> = None;
+        let mut offset: f64 = 0.0;
+        let mut min_doc_count: u64 = 0;
+        let mut extended_bounds: Option<Bounds<f64>> = None;
+        let mut hard_bounds: Option<Bounds<f64>> = None;
+        let mut keyed = false;
+        let mut missing: Option<f64> = None;
+        let mut order: Vec<TermsOrderCriterion> = Vec::new();
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "interval" => {
+                    let v = self.read_f64_value("interval")?;
+                    if v <= 0.0 {
+                        return Err(self.error_at_prev("[histogram.interval] must be > 0"));
+                    }
+                    interval = Some(v);
+                }
+                "offset" => offset = self.read_f64_value("offset")?,
+                "min_doc_count" => min_doc_count = self.read_u64_value("min_doc_count")?,
+                "extended_bounds" => {
+                    extended_bounds = Some(self.parse_f64_bounds("extended_bounds", depth + 1)?);
+                }
+                "hard_bounds" => {
+                    hard_bounds = Some(self.parse_f64_bounds("hard_bounds", depth + 1)?);
+                }
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "order" => order = self.parse_terms_order(depth + 1)?,
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [histogram] aggregation"
+                    )));
+                }
+            }
+        }
+
+        let field =
+            field.ok_or_else(|| self.error_at_prev("[histogram] aggregation requires [field]"))?;
+        let interval = interval
+            .ok_or_else(|| self.error_at_prev("[histogram] aggregation requires [interval]"))?;
+        Ok(HistogramSpec {
+            field,
+            interval,
+            offset,
+            min_doc_count,
+            extended_bounds,
+            hard_bounds,
+            script: None,
+            keyed,
+            missing,
+            order,
+        })
+    }
+
+    fn parse_date_histogram_body(&mut self, depth: usize) -> QuorixResult<DateHistogramSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting date_histogram body")?;
+        let mut field: Option<String> = None;
+        let mut fixed_interval: Option<FixedInterval> = None;
+        let mut calendar_interval: Option<CalendarInterval> = None;
+        let mut time_zone: Option<String> = None;
+        let mut offset: Option<String> = None;
+        let mut min_doc_count: u64 = 0;
+        let mut extended_bounds: Option<Bounds<DateBound>> = None;
+        let mut hard_bounds: Option<Bounds<DateBound>> = None;
+        let mut format: Option<String> = None;
+        let mut keyed = false;
+        let mut missing: Option<DateBound> = None;
+        let mut order: Vec<TermsOrderCriterion> = Vec::new();
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "fixed_interval" => {
+                    let s = self.read_string()?;
+                    fixed_interval = Some(FixedInterval::parse(&s).ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "invalid [fixed_interval] value [{s}] in [date_histogram]"
+                        ))
+                    })?);
+                }
+                "calendar_interval" => {
+                    let s = self.read_string()?;
+                    calendar_interval = Some(CalendarInterval::parse(&s).ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "invalid [calendar_interval] value [{s}] in [date_histogram]"
+                        ))
+                    })?);
+                }
+                "interval" => {
+                    // Deprecated OpenSearch/ES alias for `calendar_interval` / `fixed_interval`.
+                    let s = self.read_string()?;
+                    if let Some(cal) = CalendarInterval::parse(&s) {
+                        calendar_interval = Some(cal);
+                    } else if let Some(fixed) = FixedInterval::parse(&s) {
+                        fixed_interval = Some(fixed);
+                    } else {
+                        return Err(self.error_at_prev(format!(
+                            "invalid [interval] value [{s}] in [date_histogram]"
+                        )));
+                    }
+                }
+                "time_zone" => time_zone = Some(self.read_string()?),
+                "offset" => {
+                    offset = Some(match self.skip_ws() {
+                        Some(b'"') => self.read_string_after_quote()?,
+                        Some(b) if b == b'-' || b.is_ascii_digit() => {
+                            format!("{}ms", self.read_number_raw(b)?)
+                        }
+                        Some(_) => {
+                            return Err(self.error_at_prev(
+                                "expected duration string or integer ms for [date_histogram.offset]",
+                            ));
+                        }
+                        None => {
+                            return Err(
+                                self.error("unexpected EOF while reading [date_histogram.offset]")
+                            );
+                        }
+                    });
+                }
+                "min_doc_count" => min_doc_count = self.read_u64_value("min_doc_count")?,
+                "extended_bounds" => {
+                    extended_bounds = Some(self.parse_date_bounds("extended_bounds", depth + 1)?);
+                }
+                "hard_bounds" => {
+                    hard_bounds = Some(self.parse_date_bounds("hard_bounds", depth + 1)?);
+                }
+                "format" => format = Some(self.read_string()?),
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_date_bound("missing")?),
+                "order" => order = self.parse_terms_order(depth + 1)?,
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [date_histogram] aggregation"
+                    )));
+                }
+            }
+        }
+
+        let field = field
+            .ok_or_else(|| self.error_at_prev("[date_histogram] aggregation requires [field]"))?;
+        match (fixed_interval, calendar_interval) {
+            (Some(_), Some(_)) => {
+                return Err(self.error_at_prev(
+                    "[date_histogram] cannot specify both [fixed_interval] and [calendar_interval]",
+                ));
+            }
+            (None, None) => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Invalid interval specified, must be non-null and non-empty".to_owned(),
+                });
+            }
+            _ => {}
+        }
+
+        Ok(DateHistogramSpec {
+            field,
+            fixed_interval,
+            calendar_interval,
+            time_zone,
+            offset,
+            min_doc_count,
+            extended_bounds,
+            hard_bounds,
+            format,
+            keyed,
+            missing,
+            order,
+        })
+    }
+
+    fn parse_auto_date_histogram_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<AutoDateHistogramSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting auto_date_histogram body")?;
+        let mut field: Option<String> = None;
+        let mut buckets: usize = DEFAULT_AUTO_DATE_HISTOGRAM_BUCKETS;
+        let mut minimum_interval: Option<CalendarInterval> = None;
+        let mut time_zone: Option<String> = None;
+        let mut format: Option<String> = None;
+        let mut missing: Option<DateBound> = None;
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "buckets" => {
+                    let v = self.read_u64_value("buckets")?;
+                    if v == 0 {
+                        return Err(
+                            self.error_at_prev("[auto_date_histogram.buckets] must be >= 1")
+                        );
+                    }
+                    buckets = usize::try_from(v).map_err(|_| {
+                        self.error_at_prev("[buckets] exceeds platform usize maximum")
+                    })?;
+                }
+                "minimum_interval" => {
+                    let s = self.read_string()?;
+                    minimum_interval = Some(CalendarInterval::parse(&s).ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "invalid [minimum_interval] value [{s}] in [auto_date_histogram]"
+                        ))
+                    })?);
+                }
+                "time_zone" => time_zone = Some(self.read_string()?),
+                "format" => format = Some(self.read_string()?),
+                "missing" => missing = Some(self.read_date_bound("missing")?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [auto_date_histogram] aggregation"
+                    )));
+                }
+            }
+        }
+
+        let field = field.ok_or_else(|| {
+            self.error_at_prev("[auto_date_histogram] aggregation requires [field]")
+        })?;
+        Ok(AutoDateHistogramSpec {
+            field,
+            buckets,
+            minimum_interval,
+            time_zone,
+            format,
+            missing,
+        })
+    }
+
+    fn parse_range_body(&mut self, depth: usize) -> QuorixResult<RangeSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting range body")?;
+        let mut field: Option<String> = None;
+        let mut ranges: Option<Vec<NumericRangeEntry>> = None;
+        let mut keyed = false;
+        let mut missing: Option<f64> = None;
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "ranges" => {
+                    self.expect_byte(b'[', "`[` starting ranges array")?;
+                    let mut list = Vec::new();
+                    let mut arr_first = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !arr_first => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'{') if arr_first => {}
+                            _ => return Err(self.error("expected range object or `]`")),
+                        }
+                        arr_first = false;
+                        self.expect_byte(b'{', "`{` starting range entry")?;
+                        let mut entry_key: Option<String> = None;
+                        let mut from: Option<f64> = None;
+                        let mut to: Option<f64> = None;
+                        let mut e_first = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b'}') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !e_first => {
+                                    self.parser.read.eat(1);
+                                }
+                                Some(b'"') if e_first => {}
+                                _ => return Err(self.error("expected range entry key or `}`")),
+                            }
+                            e_first = false;
+                            let k = self.read_string()?;
+                            self.expect_colon()?;
+                            match k.as_str() {
+                                "key" => entry_key = Some(self.read_string()?),
+                                "from" => from = Some(self.read_f64_value("from")?),
+                                "to" => to = Some(self.read_f64_value("to")?),
+                                other => {
+                                    return Err(self.error_at_prev(format!(
+                                        "unknown field [{other}] in [range.ranges]"
+                                    )));
+                                }
+                            }
+                        }
+                        list.push(NumericRangeEntry {
+                            key: entry_key,
+                            from,
+                            to,
+                        });
+                    }
+                    ranges = Some(list);
+                }
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_f64_value("missing")?),
+                other => {
+                    return Err(self
+                        .error_at_prev(format!("unknown field [{other}] in [range] aggregation")));
+                }
+            }
+        }
+
+        let field =
+            field.ok_or_else(|| self.error_at_prev("[range] aggregation requires [field]"))?;
+        let ranges =
+            ranges.ok_or_else(|| self.error_at_prev("[range] aggregation requires [ranges]"))?;
+        if ranges.is_empty() {
+            return Err(self.error_at_prev("[range.ranges] must not be empty"));
+        }
+        // OpenSearch sorts the ranges by (`from`, `to`) before building buckets; a missing `from`
+        // sorts first and a missing `to` last. The sort is stable and uses the IEEE total order.
+        let mut ranges = ranges;
+        ranges.sort_by(|a, b| {
+            a.from
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&b.from.unwrap_or(f64::NEG_INFINITY))
+                .then_with(|| {
+                    a.to.unwrap_or(f64::INFINITY)
+                        .total_cmp(&b.to.unwrap_or(f64::INFINITY))
+                })
+        });
+        Ok(RangeSpec {
+            field,
+            ranges,
+            keyed,
+            missing,
+        })
+    }
+
+    fn parse_date_range_body(&mut self, depth: usize) -> QuorixResult<DateRangeSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting date_range body")?;
+        let mut field: Option<String> = None;
+        let mut ranges: Option<Vec<DateRangeEntry>> = None;
+        let mut time_zone: Option<String> = None;
+        let mut format: Option<String> = None;
+        let mut keyed = false;
+        let mut missing: Option<DateBound> = None;
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "ranges" => {
+                    self.expect_byte(b'[', "`[` starting date_range ranges array")?;
+                    let mut list = Vec::new();
+                    let mut arr_first = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !arr_first => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'{') if arr_first => {}
+                            _ => return Err(self.error("expected date range object or `]`")),
+                        }
+                        arr_first = false;
+                        self.expect_byte(b'{', "`{` starting date range entry")?;
+                        let mut entry_key: Option<String> = None;
+                        let mut from: Option<DateBound> = None;
+                        let mut to: Option<DateBound> = None;
+                        let mut e_first = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b'}') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !e_first => {
+                                    self.parser.read.eat(1);
+                                }
+                                Some(b'"') if e_first => {}
+                                _ => return Err(self.error("expected date range entry key or `}`")),
+                            }
+                            e_first = false;
+                            let k = self.read_string()?;
+                            self.expect_colon()?;
+                            match k.as_str() {
+                                "key" => entry_key = Some(self.read_string()?),
+                                "from" => from = Some(self.read_date_bound("from")?),
+                                "to" => to = Some(self.read_date_bound("to")?),
+                                other => {
+                                    return Err(self.error_at_prev(format!(
+                                        "unknown field [{other}] in [date_range.ranges]"
+                                    )));
+                                }
+                            }
+                        }
+                        list.push(DateRangeEntry {
+                            key: entry_key,
+                            from,
+                            to,
+                        });
+                    }
+                    ranges = Some(list);
+                }
+                "time_zone" => time_zone = Some(self.read_string()?),
+                "format" => format = Some(self.read_string()?),
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_date_bound("missing")?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [date_range] aggregation"
+                    )));
+                }
+            }
+        }
+
+        let field =
+            field.ok_or_else(|| self.error_at_prev("[date_range] aggregation requires [field]"))?;
+        let ranges = ranges
+            .ok_or_else(|| self.error_at_prev("[date_range] aggregation requires [ranges]"))?;
+        if ranges.is_empty() {
+            return Err(self.error_at_prev("[date_range.ranges] must not be empty"));
+        }
+        Ok(DateRangeSpec {
+            field,
+            ranges,
+            time_zone,
+            format,
+            keyed,
+            missing,
+        })
+    }
+
+    fn parse_ip_range_body(&mut self, depth: usize) -> QuorixResult<IpRangeSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting ip_range body")?;
+        let mut field: Option<String> = None;
+        let mut ranges: Option<Vec<IpRangeEntry>> = None;
+        let mut keyed = false;
+        let mut missing: Option<String> = None;
+        let mut first = true;
+
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "ranges" => {
+                    self.expect_byte(b'[', "`[` starting ip_range ranges array")?;
+                    let mut list = Vec::new();
+                    let mut arr_first = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !arr_first => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'{') if arr_first => {}
+                            _ => return Err(self.error("expected ip range object or `]`")),
+                        }
+                        arr_first = false;
+                        self.expect_byte(b'{', "`{` starting ip range entry")?;
+                        let mut entry_key: Option<String> = None;
+                        let mut mask: Option<String> = None;
+                        let mut from: Option<String> = None;
+                        let mut to: Option<String> = None;
+                        let mut e_first = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b'}') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !e_first => {
+                                    self.parser.read.eat(1);
+                                }
+                                Some(b'"') if e_first => {}
+                                _ => return Err(self.error("expected ip range entry key or `}`")),
+                            }
+                            e_first = false;
+                            let k = self.read_string()?;
+                            self.expect_colon()?;
+                            match k.as_str() {
+                                "key" => entry_key = Some(self.read_string()?),
+                                "mask" => mask = Some(self.read_string()?),
+                                "from" => from = Some(self.read_string()?),
+                                "to" => to = Some(self.read_string()?),
+                                other => {
+                                    return Err(self.error_at_prev(format!(
+                                        "unknown field [{other}] in [ip_range.ranges]"
+                                    )));
+                                }
+                            }
+                        }
+                        if mask.is_some() && (from.is_some() || to.is_some()) {
+                            return Err(self.error_at_prev(
+                                "[ip_range.ranges] entry cannot specify both [mask] and [from]/[to]",
+                            ));
+                        }
+                        if mask.is_none() && from.is_none() && to.is_none() {
+                            return Err(self.error_at_prev(
+                                "[ip_range.ranges] entry requires [mask] or at least one of [from]/[to]",
+                            ));
+                        }
+                        list.push(IpRangeEntry {
+                            key: entry_key,
+                            mask,
+                            from,
+                            to,
+                        });
+                    }
+                    ranges = Some(list);
+                }
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "missing" => missing = Some(self.read_string()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [ip_range] aggregation"
+                    )));
+                }
+            }
+        }
+
+        let field =
+            field.ok_or_else(|| self.error_at_prev("[ip_range] aggregation requires [field]"))?;
+        let ranges =
+            ranges.ok_or_else(|| self.error_at_prev("[ip_range] aggregation requires [ranges]"))?;
+        if ranges.is_empty() {
+            return Err(self.error_at_prev("[ip_range.ranges] must not be empty"));
+        }
+        Ok(IpRangeSpec {
+            field,
+            ranges,
+            keyed,
+            missing,
+        })
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Pipeline Aggregation Parsers
+    // --------------------------------------------------------------------------------------------
+
+    fn parse_gap_policy(&mut self, agg_type: &str) -> QuorixResult<GapPolicy> {
+        let s = self.read_string()?;
+        match s.as_str() {
+            "skip" => Ok(GapPolicy::Skip),
+            "insert_zeros" => Ok(GapPolicy::InsertZeros),
+            "keep_values" => Ok(GapPolicy::KeepValues),
+            other => Err(self.error_at_prev(format!(
+                "invalid gap_policy [{other}] in [{agg_type}]; expected skip, insert_zeros, or keep_values"
+            ))),
+        }
+    }
+
+    fn parse_sibling_pipeline_body(
+        &mut self,
+        agg_type: &str,
+        depth: usize,
+    ) -> QuorixResult<SiblingPipelineSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting pipeline aggregation body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "gap_policy" => gap_policy = self.parse_gap_policy(agg_type)?,
+                "format" => format = Some(self.read_string()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [{agg_type}] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev(format!("[{agg_type}] aggregation requires [buckets_path]"))
+        })?;
+        Ok(SiblingPipelineSpec {
+            buckets_path,
+            gap_policy,
+            format,
+        })
+    }
+
+    fn parse_extended_stats_bucket_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<ExtendedStatsBucketSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting extended_stats_bucket body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut sigma = DEFAULT_EXTENDED_STATS_BUCKET_SIGMA;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "gap_policy" => gap_policy = self.parse_gap_policy("extended_stats_bucket")?,
+                "format" => format = Some(self.read_string()?),
+                "sigma" => {
+                    let s = self.read_f64_value("sigma")?;
+                    if s < 0.0 {
+                        return Err(self.error_at_prev("[sigma] must be >= 0"));
+                    }
+                    sigma = s;
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [extended_stats_bucket] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[extended_stats_bucket] aggregation requires [buckets_path]")
+        })?;
+        Ok(ExtendedStatsBucketSpec {
+            buckets_path,
+            gap_policy,
+            format,
+            sigma,
+        })
+    }
+
+    fn parse_percentiles_bucket_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<PercentilesBucketSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting percentiles_bucket body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut percents = DEFAULT_PERCENTILES.to_vec();
+        let mut keyed = true;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "gap_policy" => gap_policy = self.parse_gap_policy("percentiles_bucket")?,
+                "format" => format = Some(self.read_string()?),
+                "percents" => {
+                    let vals = self.read_f64_array("percents", depth + 1)?;
+                    for &p in &vals {
+                        if !(0.0..=100.0).contains(&p) {
+                            return Err(self.error_at_prev(format!(
+                                "percentile [{p}] must be between 0 and 100"
+                            )));
+                        }
+                    }
+                    percents = vals;
+                }
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [percentiles_bucket] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[percentiles_bucket] aggregation requires [buckets_path]")
+        })?;
+        Ok(PercentilesBucketSpec {
+            buckets_path,
+            gap_policy,
+            format,
+            percents,
+            keyed,
+        })
+    }
+
+    fn parse_bucket_sort_entry(&mut self, depth: usize) -> QuorixResult<TermsOrderCriterion> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting bucket_sort sort entry")?;
+        let key_name = self.read_string()?;
+        self.expect_colon()?;
+        let dir = match self.peek_ws() {
+            Some(b'"') => {
+                let s = self.read_string()?;
+                match s.as_str() {
+                    "asc" => TermsOrderDir::Asc,
+                    "desc" => TermsOrderDir::Desc,
+                    other => {
+                        return Err(self.error_at_prev(format!(
+                            "invalid sort order [{other}]; expected asc or desc"
+                        )));
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut order = TermsOrderDir::Asc;
+                let mut inner_first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !inner_first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if inner_first => {}
+                        _ => return Err(self.error("expected `order` or `}` in sort object")),
+                    }
+                    inner_first = false;
+                    let k = self.read_string()?;
+                    self.expect_colon()?;
+                    match k.as_str() {
+                        "order" => {
+                            let s = self.read_string()?;
+                            order = match s.as_str() {
+                                "asc" => TermsOrderDir::Asc,
+                                "desc" => TermsOrderDir::Desc,
+                                other => {
+                                    return Err(self.error_at_prev(format!(
+                                        "invalid sort order [{other}]; expected asc or desc"
+                                    )));
+                                }
+                            };
+                        }
+                        other => {
+                            return Err(self.error_at_prev(format!(
+                                "unknown field [{other}] in [bucket_sort.sort] entry"
+                            )));
+                        }
+                    }
+                }
+                order
+            }
+            _ => {
+                return Err(
+                    self.error("expected sort order string or object in [bucket_sort.sort]")
+                );
+            }
+        };
+        self.expect_byte(b'}', "`}` closing bucket_sort sort entry")?;
+        let key = match key_name.as_str() {
+            "_count" => TermsOrderKey::Count,
+            "_key" => TermsOrderKey::Key,
+            _ => TermsOrderKey::SubAgg(key_name),
+        };
+        Ok(TermsOrderCriterion::new(key, dir))
+    }
+
+    fn parse_bucket_sort_body(&mut self, depth: usize) -> QuorixResult<BucketSortSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting bucket_sort body")?;
+        let mut sort = Vec::new();
+        let mut from = 0_usize;
+        let mut size: Option<usize> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "sort" => match self.peek_ws() {
+                    Some(b'[') => {
+                        self.parser.read.eat(1);
+                        let mut arr_first = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b']') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !arr_first => {
+                                    self.parser.read.eat(1);
+                                }
+                                Some(b'{') if arr_first => {}
+                                _ => {
+                                    return Err(self.error(
+                                        "expected sort object or `]` in [bucket_sort.sort]",
+                                    ));
+                                }
+                            }
+                            arr_first = false;
+                            sort.push(self.parse_bucket_sort_entry(depth + 1)?);
+                        }
+                    }
+                    Some(b'{') => {
+                        sort.push(self.parse_bucket_sort_entry(depth + 1)?);
+                    }
+                    _ => {
+                        return Err(self.error("expected array or object for [bucket_sort.sort]"));
+                    }
+                },
+                "from" => from = self.read_u64_value("from")? as usize,
+                "size" => size = Some(self.read_u64_value("size")? as usize),
+                "gap_policy" => gap_policy = self.parse_gap_policy("bucket_sort")?,
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [bucket_sort] aggregation"
+                    )));
+                }
+            }
+        }
+        Ok(BucketSortSpec {
+            sort,
+            from,
+            size,
+            gap_policy,
+        })
+    }
+
+    fn parse_cumulative_sum_body(&mut self, depth: usize) -> QuorixResult<CumulativeSumSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting cumulative_sum body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut format: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "format" => format = Some(self.read_string()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [cumulative_sum] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[cumulative_sum] aggregation requires [buckets_path]")
+        })?;
+        Ok(CumulativeSumSpec {
+            buckets_path,
+            format,
+        })
+    }
+
+    fn parse_derivative_unit(&mut self) -> QuorixResult<DerivativeUnit> {
+        match self.peek_ws() {
+            Some(b'"') => {
+                let s = self.read_string()?;
+                if let Some(fixed) = FixedInterval::parse(&s) {
+                    Ok(DerivativeUnit::Fixed(fixed))
+                } else if let Some(cal) = CalendarInterval::parse(&s) {
+                    Ok(DerivativeUnit::Calendar(cal))
+                } else {
+                    Err(self.error_at_prev(format!("invalid derivative [unit] string [{s}]")))
+                }
+            }
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let v = self.read_f64_value("unit")?;
+                if v <= 0.0 {
+                    return Err(self.error_at_prev("derivative [unit] must be > 0"));
+                }
+                Ok(DerivativeUnit::Numeric(v))
+            }
+            _ => Err(self.error("expected string or positive number for derivative [unit]")),
+        }
+    }
+
+    fn parse_derivative_body(&mut self, depth: usize) -> QuorixResult<DerivativeSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting derivative body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut unit: Option<DerivativeUnit> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "gap_policy" => gap_policy = self.parse_gap_policy("derivative")?,
+                "format" => format = Some(self.read_string()?),
+                "unit" => unit = Some(self.parse_derivative_unit()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [derivative] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[derivative] aggregation requires [buckets_path]")
+        })?;
+        Ok(DerivativeSpec {
+            buckets_path,
+            gap_policy,
+            format,
+            unit,
+        })
+    }
+
+    fn parse_serial_diff_body(&mut self, depth: usize) -> QuorixResult<SerialDiffSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting serial_diff body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut lag = DEFAULT_SERIAL_DIFF_LAG;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "gap_policy" => gap_policy = self.parse_gap_policy("serial_diff")?,
+                "format" => format = Some(self.read_string()?),
+                "lag" => {
+                    let v = self.read_u64_value("lag")? as usize;
+                    if v == 0 {
+                        return Err(self.error_at_prev("[serial_diff.lag] must be >= 1"));
+                    }
+                    lag = v;
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [serial_diff] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[serial_diff] aggregation requires [buckets_path]")
+        })?;
+        Ok(SerialDiffSpec {
+            buckets_path,
+            gap_policy,
+            format,
+            lag,
+        })
+    }
+
+    fn parse_moving_fn_script(&mut self, depth: usize) -> QuorixResult<MovingFnBuiltin> {
+        self.check_depth(depth)?;
+        let mut source: Option<String> = None;
+        let mut alpha: Option<f64> = None;
+        let mut beta: Option<f64> = None;
+
+        match self.peek_ws() {
+            Some(b'"') => {
+                source = Some(self.read_string()?);
+            }
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error("expected script field key or `}`")),
+                    }
+                    first = false;
+                    let k = self.read_string()?;
+                    self.expect_colon()?;
+                    match k.as_str() {
+                        "source" | "inline" => source = Some(self.read_string()?),
+                        "lang" => {
+                            let _ = self.read_string()?;
+                        }
+                        "params" => {
+                            self.expect_byte(b'{', "`{` starting script params")?;
+                            let mut p_first = true;
+                            loop {
+                                match self.peek_ws() {
+                                    Some(b'}') => {
+                                        self.parser.read.eat(1);
+                                        break;
+                                    }
+                                    Some(b',') if !p_first => {
+                                        self.parser.read.eat(1);
+                                    }
+                                    Some(b'"') if p_first => {}
+                                    _ => return Err(self.error("expected param key or `}`")),
+                                }
+                                p_first = false;
+                                let pk = self.read_string()?;
+                                self.expect_colon()?;
+                                match pk.as_str() {
+                                    "alpha" => alpha = Some(self.read_f64_value("alpha")?),
+                                    "beta" => beta = Some(self.read_f64_value("beta")?),
+                                    _ => self.skip_json_value(depth + 2)?,
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(self.error_at_prev(format!(
+                                "unknown field [{other}] in [moving_fn.script]"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => return Err(self.error("expected string or object for [moving_fn.script]")),
+        }
+
+        let src = source.ok_or_else(|| QuorixError::AggregationExecution {
+            reason: "[moving_fn.script] requires [source]".to_owned(),
+        })?;
+
+        MovingFnBuiltin::parse(&src, alpha, beta).ok_or_else(|| QuorixError::AggregationExecution {
+            reason: format!(
+                "Custom Painless script [{src}] is not supported in [moving_fn]; use a built-in MovingFunctions.* function"
+            ),
+        })
+    }
+
+    fn parse_moving_fn_body(&mut self, depth: usize) -> QuorixResult<MovingFnSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting moving_fn body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut window: Option<usize> = None;
+        let mut shift = 0_usize;
+        let mut builtin: Option<MovingFnBuiltin> = None;
+        let mut predict: Option<usize> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => buckets_path = Some(self.read_string()?),
+                "gap_policy" => gap_policy = self.parse_gap_policy("moving_fn")?,
+                "format" => format = Some(self.read_string()?),
+                "window" => {
+                    let w = self.read_u64_value("window")? as usize;
+                    if w == 0 {
+                        return Err(self.error_at_prev("[moving_fn.window] must be >= 1"));
+                    }
+                    window = Some(w);
+                }
+                "shift" => shift = self.read_u64_value("shift")? as usize,
+                "script" => builtin = Some(self.parse_moving_fn_script(depth + 1)?),
+                "predict" => predict = Some(self.read_u64_value("predict")? as usize),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [moving_fn] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path
+            .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [buckets_path]"))?;
+        let window = window
+            .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [window]"))?;
+        let builtin = builtin
+            .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [script]"))?;
+        Ok(MovingFnSpec {
+            buckets_path,
+            gap_policy,
+            format,
+            window,
+            shift,
+            builtin,
+            predict,
+            custom_script: None,
+        })
+    }
+
+    fn parse_buckets_path_map(
+        &mut self,
+        agg_type: &str,
+        depth: usize,
+    ) -> QuorixResult<std::collections::BTreeMap<String, String>> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', &format!("`{{` starting {agg_type}.buckets_path"))?;
+        let mut map = std::collections::BTreeMap::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => {
+                    return Err(self.error(format!(
+                        "expected variable name or `}}` in [{agg_type}.buckets_path]"
+                    )));
+                }
+            }
+            first = false;
+            let var = self.read_string()?;
+            self.expect_colon()?;
+            let path = self.read_string()?;
+            map.insert(var, path);
+        }
+        Ok(map)
+    }
+
+    fn parse_scripted_metric_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<crate::scripted::ScriptedMetricSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting scripted_metric body")?;
+        let mut init_script = None;
+        let mut map_script = None;
+        let mut combine_script = None;
+        let mut reduce_script = None;
+        let mut params = std::collections::BTreeMap::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "init_script" => {
+                    init_script = Some(self.parse_script_spec("scripted_metric", depth + 1)?);
+                }
+                "map_script" => {
+                    map_script = Some(self.parse_script_spec("scripted_metric", depth + 1)?);
+                }
+                "combine_script" => {
+                    combine_script = Some(self.parse_script_spec("scripted_metric", depth + 1)?);
+                }
+                "reduce_script" => {
+                    reduce_script = Some(self.parse_script_spec("scripted_metric", depth + 1)?);
+                }
+                "params" => {
+                    self.expect_byte(b'{', "`{` starting [scripted_metric.params]")?;
+                    let mut p_first = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !p_first => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'"') if p_first => {}
+                            _ => {
+                                return Err(self.error(
+                                    "expected param key or `}` in [scripted_metric.params]",
+                                ));
+                            }
+                        }
+                        p_first = false;
+                        let pkey = self.read_string()?;
+                        self.expect_colon()?;
+                        let pval = self.parse_script_param(depth + 1)?;
+                        params.insert(pkey, pval);
+                    }
+                }
+                other => {
+                    return Err(
+                        self.error_at_prev(format!("[scripted_metric] unknown field [{other}]"))
+                    );
+                }
+            }
+        }
+        let map_script = map_script.ok_or_else(|| {
+            self.error_at_prev("[map_script] must not be null: [map_script] is required")
+        })?;
+        let reduce_script = reduce_script.ok_or_else(|| {
+            self.error_at_prev("[reduce_script] must not be null: [reduce_script] is required")
+        })?;
+        let combine_script = combine_script.ok_or_else(|| {
+            self.error_at_prev("[combineScript] must not be null: [combine_script] is required")
+        })?;
+        Ok(crate::scripted::ScriptedMetricSpec {
+            init_script,
+            map_script,
+            combine_script,
+            reduce_script,
+            params,
+        })
+    }
+
+    fn parse_bucket_script_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<crate::scripted::BucketScriptSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting bucket_script body")?;
+        let mut buckets_path: Option<std::collections::BTreeMap<String, String>> = None;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => {
+                    buckets_path = Some(self.parse_buckets_path_map("bucket_script", depth + 1)?);
+                }
+                "script" => {
+                    script = Some(self.parse_script_spec("bucket_script", depth + 1)?);
+                }
+                "gap_policy" => gap_policy = self.parse_gap_policy("bucket_script")?,
+                "format" => format = Some(self.read_string()?),
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [bucket_script] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[bucket_script] aggregation requires [buckets_path]")
+        })?;
+        let script = script
+            .ok_or_else(|| self.error_at_prev("[bucket_script] aggregation requires [script]"))?;
+        Ok(crate::scripted::BucketScriptSpec {
+            buckets_path,
+            script,
+            gap_policy,
+            format,
+        })
+    }
+
+    fn parse_bucket_selector_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<crate::scripted::BucketSelectorSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting bucket_selector body")?;
+        let mut buckets_path: Option<std::collections::BTreeMap<String, String>> = None;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => {
+                    buckets_path = Some(self.parse_buckets_path_map("bucket_selector", depth + 1)?);
+                }
+                "script" => {
+                    script = Some(self.parse_script_spec("bucket_selector", depth + 1)?);
+                }
+                "gap_policy" => gap_policy = self.parse_gap_policy("bucket_selector")?,
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unknown field [{other}] in [bucket_selector] aggregation"
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("[bucket_selector] aggregation requires [buckets_path]")
+        })?;
+        let script = script
+            .ok_or_else(|| self.error_at_prev("[bucket_selector] aggregation requires [script]"))?;
+        Ok(crate::scripted::BucketSelectorSpec {
+            buckets_path,
+            script,
+            gap_policy,
+        })
+    }
+
+    fn parse_top_sort_order(&mut self) -> QuorixResult<TopSortOrder> {
+        let s = self.read_string()?;
+        match s.as_str() {
+            "asc" => Ok(TopSortOrder::Asc),
+            "desc" => Ok(TopSortOrder::Desc),
+            other => Err(self.error_at_prev(format!(
+                "invalid sort order [{other}]; expected 'asc' or 'desc'"
+            ))),
+        }
+    }
+
+    fn parse_top_sort_missing(&mut self) -> QuorixResult<TopSortMissing> {
+        let s = self.read_string()?;
+        match s.as_str() {
+            "_first" => Ok(TopSortMissing::First),
+            "_last" => Ok(TopSortMissing::Last),
+            other => Err(self.error_at_prev(format!(
+                "invalid sort missing value [{other}]; expected '_first' or '_last'"
+            ))),
+        }
+    }
+
+    fn parse_top_sort_array(&mut self, depth: usize) -> QuorixResult<Vec<TopSortSpec>> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'[', "sort array")?;
+        let mut out = Vec::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b']') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                Some(b'{') if first => {}
+                Some(b) => {
+                    return Err(
+                        self.error(format!("unexpected byte '{}' in sort array", b as char))
+                    );
+                }
+                None => return Err(self.error_at_prev("unterminated sort array")),
+            }
+            first = false;
+            match self.peek_ws() {
+                Some(b'"') => {
+                    let field = self.read_string()?;
+                    let default_order = if field == "_score" {
+                        TopSortOrder::Desc
+                    } else {
+                        TopSortOrder::Asc
+                    };
+                    out.push(TopSortSpec::new(field, default_order));
+                }
+                Some(b'{') => {
+                    self.parser.read.eat(1);
+                    let mut first_entry = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !first_entry => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'"') if first_entry => {}
+                            _ => return Err(self.error_at_prev("invalid sort object entry")),
+                        }
+                        first_entry = false;
+                        let field = self.read_string()?;
+                        self.expect_byte(b':', "':' after sort field name")?;
+                        match self.peek_ws() {
+                            Some(b'"') => {
+                                let order = self.parse_top_sort_order()?;
+                                out.push(TopSortSpec::new(field, order));
+                            }
+                            Some(b'{') => {
+                                self.parser.read.eat(1);
+                                let mut order = if field == "_score" {
+                                    TopSortOrder::Desc
+                                } else {
+                                    TopSortOrder::Asc
+                                };
+                                let mut missing = None;
+                                let mut first_opt = true;
+                                loop {
+                                    match self.peek_ws() {
+                                        Some(b'}') => {
+                                            self.parser.read.eat(1);
+                                            break;
+                                        }
+                                        Some(b',') if !first_opt => {
+                                            self.parser.read.eat(1);
+                                        }
+                                        Some(b'"') if first_opt => {}
+                                        _ => {
+                                            return Err(
+                                                self.error_at_prev("invalid sort option object")
+                                            );
+                                        }
+                                    }
+                                    first_opt = false;
+                                    let opt_key = self.read_string()?;
+                                    self.expect_byte(b':', "':' in sort options")?;
+                                    match opt_key.as_str() {
+                                        "order" => order = self.parse_top_sort_order()?,
+                                        "missing" => missing = Some(self.parse_top_sort_missing()?),
+                                        _ => self.skip_json_value(depth + 2)?,
+                                    }
+                                }
+                                out.push(TopSortSpec {
+                                    field,
+                                    order,
+                                    missing,
+                                });
+                            }
+                            _ => {
+                                return Err(self.error_at_prev(
+                                    "expected sort order string or object for sort field",
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => return Err(self.error_at_prev("expected string or object in sort array")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_top_hits_source(&mut self, depth: usize) -> QuorixResult<TopHitsSourceSpec> {
+        self.check_depth(depth)?;
+        match self.peek_ws() {
+            Some(b't') | Some(b'f') => {
+                let enabled = self.read_bool_value("top_hits._source")?;
+                Ok(if enabled {
+                    TopHitsSourceSpec::All
+                } else {
+                    TopHitsSourceSpec::None
+                })
+            }
+            Some(b'"') => {
+                let inc = self.read_string()?;
+                Ok(TopHitsSourceSpec::Filter {
+                    includes: vec![inc],
+                    excludes: Vec::new(),
+                })
+            }
+            Some(b'[') => {
+                let includes = self.read_string_array()?;
+                Ok(TopHitsSourceSpec::Filter {
+                    includes,
+                    excludes: Vec::new(),
+                })
+            }
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut includes = Vec::new();
+                let mut excludes = Vec::new();
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error_at_prev("invalid _source object")),
+                    }
+                    first = false;
+                    let k = self.read_string()?;
+                    self.expect_byte(b':', "':' in _source object")?;
+                    match k.as_str() {
+                        "includes" | "include" => {
+                            includes = self.read_string_or_string_array()?;
+                        }
+                        "excludes" | "exclude" => {
+                            excludes = self.read_string_or_string_array()?;
+                        }
+                        _ => self.skip_json_value(depth + 1)?,
+                    }
+                }
+                Ok(TopHitsSourceSpec::Filter { includes, excludes })
+            }
+            _ => Err(self.error_at_prev("invalid _source value in [top_hits]")),
+        }
+    }
+
+    fn read_string_or_string_array(&mut self) -> QuorixResult<Vec<String>> {
+        match self.peek_ws() {
+            Some(b'"') => Ok(vec![self.read_string()?]),
+            Some(b'[') => self.read_string_array(),
+            _ => Err(self.error_at_prev("expected string or array of strings")),
+        }
+    }
+
+    fn read_string_array(&mut self) -> QuorixResult<Vec<String>> {
+        self.expect_byte(b'[', "string array")?;
+        let mut out = Vec::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b']') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid string array")),
+            }
+            first = false;
+            out.push(self.read_string()?);
+        }
+        Ok(out)
+    }
+
+    fn parse_top_hits_body(&mut self, depth: usize) -> QuorixResult<TopHitsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "top_hits body")?;
+        let mut spec = TopHitsSpec::default();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [top_hits] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in [top_hits]")?;
+            match key.as_str() {
+                "from" => spec.from = self.read_u64_value("top_hits.from")? as usize,
+                "size" => spec.size = self.read_u64_value("top_hits.size")? as usize,
+                "sort" => spec.sort = self.parse_top_sort_array(depth + 1)?,
+                "_source" => spec.source = self.parse_top_hits_source(depth + 1)?,
+                "stored_fields" => {
+                    spec.stored_fields = Some(self.read_string_or_string_array()?);
+                }
+                "docvalue_fields" => {
+                    spec.docvalue_fields = self.read_string_or_string_array()?;
+                }
+                "version" => spec.version = self.read_bool_value("top_hits.version")?,
+                "seq_no_primary_term" => {
+                    spec.seq_no_primary_term =
+                        self.read_bool_value("top_hits.seq_no_primary_term")?;
+                }
+                "track_scores" => {
+                    spec.track_scores = self.read_bool_value("top_hits.track_scores")?;
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        Ok(spec)
+    }
+
+    fn parse_top_metrics_body(&mut self, depth: usize) -> QuorixResult<TopMetricsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "top_metrics body")?;
+        let mut spec = TopMetricsSpec::default();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [top_metrics] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in [top_metrics]")?;
+            match key.as_str() {
+                "size" => spec.size = self.read_u64_value("top_metrics.size")? as usize,
+                "sort" => spec.sort = self.parse_top_sort_array(depth + 1)?,
+                "metrics" => match self.peek_ws() {
+                    Some(b'{') => {
+                        let f = self.parse_top_metrics_field_obj(depth + 1)?;
+                        spec.metrics.push(f);
+                    }
+                    Some(b'[') => {
+                        self.parser.read.eat(1);
+                        let mut mf = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b']') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !mf => {
+                                    self.parser.read.eat(1);
+                                }
+                                Some(b'{') if mf => {}
+                                _ => {
+                                    return Err(
+                                        self.error_at_prev("invalid [top_metrics.metrics] array")
+                                    );
+                                }
+                            }
+                            mf = false;
+                            spec.metrics
+                                .push(self.parse_top_metrics_field_obj(depth + 2)?);
+                        }
+                    }
+                    _ => {
+                        return Err(self.error_at_prev(
+                            "[top_metrics.metrics] must be an object or array of objects",
+                        ));
+                    }
+                },
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if spec.metrics.is_empty() {
+            return Err(self
+                .error_at_prev("[top_metrics] aggregation requires at least one [metrics] entry"));
+        }
+        Ok(spec)
+    }
+
+    fn parse_top_metrics_field_obj(&mut self, depth: usize) -> QuorixResult<TopMetricsField> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "top_metrics metric entry")?;
+        let mut field: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid metric entry in [top_metrics]")),
+            }
+            first = false;
+            let k = self.read_string()?;
+            self.expect_byte(b':', "':' in top_metrics metric entry")?;
+            if k == "field" {
+                field = Some(self.read_string()?);
+            } else {
+                self.skip_json_value(depth + 1)?;
+            }
+        }
+        let field = field
+            .ok_or_else(|| self.error_at_prev("[top_metrics.metrics] entry requires [field]"))?;
+        Ok(TopMetricsField { field })
+    }
+
+    fn parse_geo_bounds_body(&mut self, depth: usize) -> QuorixResult<GeoBoundsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "geo_bounds body")?;
+        let mut field: Option<String> = None;
+        let mut wrap_longitude = true;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [geo_bounds] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in [geo_bounds]")?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "wrap_longitude" => {
+                    wrap_longitude = self.read_bool_value("geo_bounds.wrap_longitude")?;
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        let field =
+            field.ok_or_else(|| self.error_at_prev("[geo_bounds] aggregation requires [field]"))?;
+        Ok(GeoBoundsSpec {
+            field,
+            wrap_longitude,
+        })
+    }
+
+    fn parse_geo_centroid_body(&mut self, depth: usize) -> QuorixResult<GeoCentroidSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "geo_centroid body")?;
+        let mut field: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [geo_centroid] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in [geo_centroid]")?;
+            if key == "field" {
+                field = Some(self.read_string()?);
+            } else {
+                self.skip_json_value(depth + 1)?;
+            }
+        }
+        let field = field
+            .ok_or_else(|| self.error_at_prev("[geo_centroid] aggregation requires [field]"))?;
+        Ok(GeoCentroidSpec { field })
+    }
+
+    fn parse_matrix_stats_body(&mut self, depth: usize) -> QuorixResult<MatrixStatsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "matrix_stats body")?;
+        let mut spec = MatrixStatsSpec::default();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [matrix_stats] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in [matrix_stats]")?;
+            match key.as_str() {
+                "fields" => spec.fields = self.read_string_array()?,
+                "mode" => {
+                    let m = self.read_string()?;
+                    spec.mode = match m.as_str() {
+                        "avg" => MatrixStatsMode::Avg,
+                        "min" => MatrixStatsMode::Min,
+                        "max" => MatrixStatsMode::Max,
+                        "sum" => MatrixStatsMode::Sum,
+                        "median" => MatrixStatsMode::Median,
+                        other => {
+                            return Err(
+                                self.error_at_prev(format!("invalid matrix_stats mode [{other}]"))
+                            );
+                        }
+                    };
+                }
+                "missing" => {
+                    self.expect_byte(b'{', "matrix_stats.missing object")?;
+                    let mut mf = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !mf => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'"') if mf => {}
+                            _ => {
+                                return Err(self.error_at_prev("invalid [matrix_stats.missing]"));
+                            }
+                        }
+                        mf = false;
+                        let fk = self.read_string()?;
+                        self.expect_byte(b':', "':' in matrix_stats.missing")?;
+                        let fv = self.read_f64_value("matrix_stats.missing")?;
+                        spec.missing.insert(fk, fv);
+                    }
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if spec.fields.is_empty() {
+            return Err(
+                self.error_at_prev("[matrix_stats] aggregation requires non-empty [fields]")
+            );
+        }
+        // Results are reported in field-name order, whatever order the request lists them in.
+        spec.fields.sort();
+        spec.fields.dedup();
+        Ok(spec)
+    }
+
+    fn capture_embedded_query(&mut self, depth: usize) -> QuorixResult<quorix_query::Query> {
+        let _ = self.peek_ws();
+        let start = self.parser.offset();
+        self.skip_json_value(depth)?;
+        let end = self.parser.offset();
+        quorix_query::parse_query_dsl_bytes(&self.input[start..end])
+    }
+
+    fn parse_significance_heuristic(
+        &mut self,
+        field_label: &str,
+    ) -> QuorixResult<SignificanceHeuristic> {
+        let raw = self.read_string()?;
+        match raw.as_str() {
+            "jlh" => Ok(SignificanceHeuristic::Jlh),
+            "mutual_information" => Ok(SignificanceHeuristic::MutualInformation),
+            "chi_square" => Ok(SignificanceHeuristic::ChiSquare),
+            "gnd" => Ok(SignificanceHeuristic::Gnd),
+            "percentage" => Ok(SignificanceHeuristic::Percentage),
+            _ => Err(self.error_at_prev(format!(
+                "unsupported {field_label} heuristic [{raw}]; expected jlh, mutual_information, chi_square, gnd, or percentage"
+            ))),
+        }
+    }
+
+    fn parse_significance_heuristic_object(
+        &mut self,
+        field_label: &str,
+        depth: usize,
+    ) -> QuorixResult<SignificanceHeuristic> {
+        self.check_depth(depth)?;
+        match self.peek_ws() {
+            Some(b'"') => self.parse_significance_heuristic(field_label),
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut found: Option<SignificanceHeuristic> = None;
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first => {}
+                        _ => return Err(self.error_at_prev(format!("invalid [{field_label}]"))),
+                    }
+                    first = false;
+                    let key = self.read_string()?;
+                    self.expect_byte(b':', "':' in heuristic object")?;
+                    match key.as_str() {
+                        "jlh" => {
+                            found = Some(SignificanceHeuristic::Jlh);
+                            self.skip_json_value(depth + 1)?;
+                        }
+                        "mutual_information" => {
+                            found = Some(SignificanceHeuristic::MutualInformation);
+                            self.skip_json_value(depth + 1)?;
+                        }
+                        "chi_square" => {
+                            found = Some(SignificanceHeuristic::ChiSquare);
+                            self.skip_json_value(depth + 1)?;
+                        }
+                        "gnd" => {
+                            found = Some(SignificanceHeuristic::Gnd);
+                            self.skip_json_value(depth + 1)?;
+                        }
+                        "percentage" => {
+                            found = Some(SignificanceHeuristic::Percentage);
+                            self.skip_json_value(depth + 1)?;
+                        }
+                        _ => {
+                            return Err(self.error_at_prev(format!(
+                                "unsupported {field_label} heuristic [{key}]"
+                            )));
+                        }
+                    }
+                }
+                Ok(found.unwrap_or(SignificanceHeuristic::Jlh))
+            }
+            _ => Err(self.error_at_prev(format!("expected string or object for [{field_label}]"))),
+        }
+    }
+
+    fn parse_multi_terms_body(&mut self, depth: usize) -> QuorixResult<MultiTermsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "object start '{' for multi_terms")?;
+        let mut spec = MultiTermsSpec::new(Vec::new());
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [multi_terms] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in multi_terms")?;
+            match key.as_str() {
+                "terms" => {
+                    self.expect_byte(b'[', "'[' for multi_terms.terms")?;
+                    let mut tf = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !tf => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'{') if tf => {}
+                            _ => {
+                                return Err(self.error_at_prev("invalid [multi_terms.terms] entry"));
+                            }
+                        }
+                        tf = false;
+                        self.expect_byte(b'{', "'{' for multi_terms.terms item")?;
+                        let mut item = MultiTermField::new("");
+                        let mut inf = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b'}') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !inf => {
+                                    self.parser.read.eat(1);
+                                }
+                                Some(b'"') if inf => {}
+                                _ => {
+                                    return Err(
+                                        self.error_at_prev("invalid multi_terms.terms item")
+                                    );
+                                }
+                            }
+                            inf = false;
+                            let ik = self.read_string()?;
+                            self.expect_byte(b':', "':' in multi_terms.terms item")?;
+                            match ik.as_str() {
+                                "field" => item.field = self.read_string()?,
+                                "missing" => item.missing = Some(self.parse_terms_missing()?),
+                                _ => self.skip_json_value(depth + 1)?,
+                            }
+                        }
+                        if item.field.is_empty() {
+                            return Err(self.error_at_prev(
+                                "multi_terms.terms entry requires non-empty [field]",
+                            ));
+                        }
+                        spec.terms.push(item);
+                    }
+                }
+                "size" => spec.size = self.read_u64_value("multi_terms.size")? as usize,
+                "shard_size" => {
+                    spec.shard_size = Some(self.read_u64_value("multi_terms.shard_size")? as usize)
+                }
+                "min_doc_count" => {
+                    spec.min_doc_count = self.read_u64_value("multi_terms.min_doc_count")?
+                }
+                "shard_min_doc_count" => {
+                    spec.shard_min_doc_count =
+                        Some(self.read_u64_value("multi_terms.shard_min_doc_count")?)
+                }
+                "show_term_doc_count_error" => {
+                    spec.show_term_doc_count_error =
+                        self.read_bool_value("multi_terms.show_term_doc_count_error")?
+                }
+                "order" => spec.order = self.parse_terms_order(depth + 1)?,
+                "collect_mode" => {
+                    let mode = self.read_string()?;
+                    spec.collect_mode = match mode.as_str() {
+                        "depth_first" => TermsCollectMode::DepthFirst,
+                        "breadth_first" => TermsCollectMode::BreadthFirst,
+                        "auto" => TermsCollectMode::Auto,
+                        _ => {
+                            return Err(self.error_at_prev(format!(
+                                "invalid [multi_terms.collect_mode] value [{mode}]"
+                            )));
+                        }
+                    };
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if spec.terms.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "multi_terms aggregation requires at least one entry in [terms]".to_owned(),
+            });
+        }
+        Ok(spec)
+    }
+
+    fn parse_rare_terms_body(&mut self, depth: usize) -> QuorixResult<RareTermsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "object start '{' for rare_terms")?;
+        let mut spec = RareTermsSpec::new("");
+        spec.max_doc_count = DEFAULT_RARE_TERMS_MAX_DOC_COUNT;
+        spec.precision = DEFAULT_RARE_TERMS_PRECISION;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [rare_terms] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in rare_terms")?;
+            match key.as_str() {
+                "field" => spec.field = self.read_string()?,
+                "max_doc_count" => {
+                    spec.max_doc_count = self.read_u64_value("rare_terms.max_doc_count")?
+                }
+                "precision" => spec.precision = self.read_f64_value("rare_terms.precision")?,
+                "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
+                "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
+                "missing" => spec.missing = Some(self.parse_terms_missing()?),
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if spec.field.is_empty() {
+            return Err(self.error_at_prev("[rare_terms] aggregation requires [field]"));
+        }
+        if spec.max_doc_count == 0 || spec.max_doc_count > MAX_RARE_TERMS_MAX_DOC_COUNT {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "rare_terms [max_doc_count] must be between 1 and {MAX_RARE_TERMS_MAX_DOC_COUNT}, got {}",
+                    spec.max_doc_count
+                ),
+            });
+        }
+        if !spec.precision.is_finite() || spec.precision <= 0.0 || spec.precision > 1.0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "rare_terms [precision] must be in (0.0, 1.0], got {}",
+                    spec.precision
+                ),
+            });
+        }
+        Ok(spec)
+    }
+
+    fn parse_significant_terms_body(&mut self, depth: usize) -> QuorixResult<SignificantTermsSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "object start '{' for significant_terms")?;
+        let mut spec = SignificantTermsSpec::new("");
+        spec.min_doc_count = DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [significant_terms] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in significant_terms")?;
+            match key.as_str() {
+                "field" => spec.field = self.read_string()?,
+                "size" => spec.size = self.read_u64_value("significant_terms.size")? as usize,
+                "shard_size" => {
+                    spec.shard_size =
+                        Some(self.read_u64_value("significant_terms.shard_size")? as usize)
+                }
+                "min_doc_count" => {
+                    spec.min_doc_count = self.read_u64_value("significant_terms.min_doc_count")?
+                }
+                "shard_min_doc_count" => {
+                    spec.shard_min_doc_count =
+                        Some(self.read_u64_value("significant_terms.shard_min_doc_count")?)
+                }
+                "heuristic" => {
+                    spec.heuristic =
+                        self.parse_significance_heuristic_object("significant_terms", depth + 1)?
+                }
+                "jlh" | "mutual_information" | "chi_square" | "gnd" | "percentage" => {
+                    spec.heuristic = match key.as_str() {
+                        "jlh" => SignificanceHeuristic::Jlh,
+                        "mutual_information" => SignificanceHeuristic::MutualInformation,
+                        "chi_square" => SignificanceHeuristic::ChiSquare,
+                        "gnd" => SignificanceHeuristic::Gnd,
+                        "percentage" => SignificanceHeuristic::Percentage,
+                        _ => unreachable!(),
+                    };
+                    self.skip_json_value(depth + 1)?;
+                }
+                "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
+                "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
+                "background_filter" => {
+                    spec.background_filter = Some(self.capture_embedded_query(depth + 1)?)
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if spec.field.is_empty() {
+            return Err(self.error_at_prev("[significant_terms] aggregation requires [field]"));
+        }
+        Ok(spec)
+    }
+
+    fn parse_significant_text_body(&mut self, depth: usize) -> QuorixResult<SignificantTextSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "object start '{' for significant_text")?;
+        let mut spec = SignificantTextSpec::new("");
+        spec.min_doc_count = DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [significant_text] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in significant_text")?;
+            match key.as_str() {
+                "field" => spec.field = self.read_string()?,
+                "source_fields" => {
+                    self.expect_byte(b'[', "'[' for significant_text.source_fields")?;
+                    let mut af = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !af => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'"') if af => {}
+                            _ => {
+                                return Err(
+                                    self.error_at_prev("invalid [significant_text.source_fields]")
+                                );
+                            }
+                        }
+                        af = false;
+                        spec.source_fields.push(self.read_string()?);
+                    }
+                }
+                "filter_duplicate_text" => {
+                    spec.filter_duplicate_text =
+                        self.read_bool_value("significant_text.filter_duplicate_text")?
+                }
+                "analyzer" => spec.analyzer = self.read_string()?,
+                "size" => spec.size = self.read_u64_value("significant_text.size")? as usize,
+                "shard_size" => {
+                    spec.shard_size =
+                        Some(self.read_u64_value("significant_text.shard_size")? as usize)
+                }
+                "min_doc_count" => {
+                    spec.min_doc_count = self.read_u64_value("significant_text.min_doc_count")?
+                }
+                "shard_min_doc_count" => {
+                    spec.shard_min_doc_count =
+                        Some(self.read_u64_value("significant_text.shard_min_doc_count")?)
+                }
+                "heuristic" => {
+                    spec.heuristic =
+                        self.parse_significance_heuristic_object("significant_text", depth + 1)?
+                }
+                "jlh" | "mutual_information" | "chi_square" | "gnd" | "percentage" => {
+                    spec.heuristic = match key.as_str() {
+                        "jlh" => SignificanceHeuristic::Jlh,
+                        "mutual_information" => SignificanceHeuristic::MutualInformation,
+                        "chi_square" => SignificanceHeuristic::ChiSquare,
+                        "gnd" => SignificanceHeuristic::Gnd,
+                        "percentage" => SignificanceHeuristic::Percentage,
+                        _ => unreachable!(),
+                    };
+                    self.skip_json_value(depth + 1)?;
+                }
+                "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
+                "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
+                "background_filter" => {
+                    spec.background_filter = Some(self.capture_embedded_query(depth + 1)?)
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if spec.field.is_empty() {
+            return Err(self.error_at_prev("[significant_text] aggregation requires [field]"));
+        }
+        Ok(spec)
+    }
+
+    fn parse_adjacency_matrix_body(&mut self, depth: usize) -> QuorixResult<AdjacencyMatrixSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "object start '{' for adjacency_matrix")?;
+        let mut filters = std::collections::BTreeMap::new();
+        let mut separator = DEFAULT_ADJACENCY_MATRIX_SEPARATOR.to_owned();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev("invalid [adjacency_matrix] object")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "':' in adjacency_matrix")?;
+            match key.as_str() {
+                "filters" => {
+                    self.expect_byte(b'{', "'{' for adjacency_matrix.filters")?;
+                    let mut ff = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !ff => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'"') if ff => {}
+                            _ => {
+                                return Err(
+                                    self.error_at_prev("invalid [adjacency_matrix.filters]")
+                                );
+                            }
+                        }
+                        ff = false;
+                        let fname = self.read_string()?;
+                        self.expect_byte(b':', "':' in adjacency_matrix.filters")?;
+                        let q = self.capture_embedded_query(depth + 1)?;
+                        filters.insert(fname, q);
+                    }
+                }
+                "separator" => separator = self.read_string()?,
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if filters.len() > MAX_ADJACENCY_MATRIX_FILTERS {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "adjacency_matrix [filters] supports at most {MAX_ADJACENCY_MATRIX_FILTERS} filters, got {}",
+                    filters.len()
+                ),
+            });
+        }
+        Ok(AdjacencyMatrixSpec { filters, separator })
+    }
+
+    fn skip_empty_object_body(&mut self, agg_type: &str, depth: usize) -> QuorixResult<()> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', agg_type)?;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    return Ok(());
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(_) if first => {}
+                Some(b) => {
+                    return Err(self.error_at_prev(format!(
+                        "expected '}}' or ',' in [{agg_type}], got '{}'",
+                        b as char
+                    )));
+                }
+                None => return Err(self.error_at_prev(format!("unexpected EOF in [{agg_type}]"))),
+            }
+            first = false;
+            let _k = self.read_string()?;
+            self.expect_byte(b':', agg_type)?;
+            self.skip_json_value(depth + 1)?;
+        }
+    }
+
+    fn read_i64_value(&mut self, field_name: &str) -> QuorixResult<i64> {
+        let b = self
+            .peek_ws()
+            .ok_or_else(|| self.error_at_prev(format!("expected integer for [{field_name}]")))?;
+        let raw = self.read_number_raw(b)?;
+        raw.parse::<i64>()
+            .map_err(|_| self.error_at_prev(format!("invalid integer [{raw}] for [{field_name}]")))
+    }
+
+    fn parse_geo_point_value(
+        &mut self,
+        field_name: &str,
+        depth: usize,
+    ) -> QuorixResult<GeoPointValue> {
+        self.check_depth(depth)?;
+        match self.peek_ws() {
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut lat: Option<f64> = None;
+                let mut lon: Option<f64> = None;
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => {
+                            return Err(self.error_at_prev(format!(
+                                "unexpected token in [{field_name}] geo_point object"
+                            )));
+                        }
+                    }
+                    first = false;
+                    let key = self.read_string()?;
+                    self.expect_byte(b':', field_name)?;
+                    match key.as_str() {
+                        "lat" => lat = Some(self.read_f64_value("lat")?),
+                        "lon" => lon = Some(self.read_f64_value("lon")?),
+                        _ => self.skip_json_value(depth + 1)?,
+                    }
+                }
+                let lat = lat.ok_or_else(|| {
+                    self.error_at_prev(format!("missing [lat] in [{field_name}]"))
+                })?;
+                let lon = lon.ok_or_else(|| {
+                    self.error_at_prev(format!("missing [lon] in [{field_name}]"))
+                })?;
+                Ok(GeoPointValue { lat, lon })
+            }
+            Some(b'[') => {
+                // GeoJSON array format: [lon, lat]
+                self.parser.read.eat(1);
+                let lon = self.read_f64_value(field_name)?;
+                self.expect_byte(b',', field_name)?;
+                let lat = self.read_f64_value(field_name)?;
+                self.expect_byte(b']', field_name)?;
+                Ok(GeoPointValue { lat, lon })
+            }
+            Some(b'"') => {
+                // String format: "lat,lon"
+                let s = self.read_string()?;
+                let (lat_s, lon_s) = s.split_once(',').ok_or_else(|| {
+                    self.error_at_prev(format!("invalid geo_point string [{s}] for [{field_name}]"))
+                })?;
+                let lat = lat_s.trim().parse::<f64>().map_err(|_| {
+                    self.error_at_prev(format!("invalid latitude in [{s}] for [{field_name}]"))
+                })?;
+                let lon = lon_s.trim().parse::<f64>().map_err(|_| {
+                    self.error_at_prev(format!("invalid longitude in [{s}] for [{field_name}]"))
+                })?;
+                Ok(GeoPointValue { lat, lon })
+            }
+            _ => Err(self.error_at_prev(format!(
+                "expected geo_point object, [lon, lat] array, or \"lat,lon\" string for [{field_name}]"
+            ))),
+        }
+    }
+
+    fn parse_geo_grid_bounds(&mut self, depth: usize) -> QuorixResult<GeoGridBounds> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "bounds")?;
+        let mut top_left: Option<GeoPointValue> = None;
+        let mut bottom_right: Option<GeoPointValue> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [bounds]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "bounds")?;
+            match key.as_str() {
+                "top_left" => {
+                    top_left = Some(self.parse_geo_point_value("bounds.top_left", depth + 1)?);
+                }
+                "bottom_right" => {
+                    bottom_right =
+                        Some(self.parse_geo_point_value("bounds.bottom_right", depth + 1)?);
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        let top_left =
+            top_left.ok_or_else(|| self.error_at_prev("missing [top_left] in [bounds]"))?;
+        let bottom_right =
+            bottom_right.ok_or_else(|| self.error_at_prev("missing [bottom_right] in [bounds]"))?;
+        Ok(GeoGridBounds {
+            top_left,
+            bottom_right,
+        })
+    }
+
+    fn parse_composite_order(&mut self, ctx: &str) -> QuorixResult<CompositeSourceOrder> {
+        let s = self.read_string()?;
+        match s.as_str() {
+            "asc" => Ok(CompositeSourceOrder::Asc),
+            "desc" => Ok(CompositeSourceOrder::Desc),
+            _ => Err(self.error_at_prev(format!(
+                "invalid [order] value [{s}] in [{ctx}]; expected 'asc' or 'desc'"
+            ))),
+        }
+    }
+
+    fn parse_composite_key_value(&mut self, field_name: &str) -> QuorixResult<CompositeKeyValue> {
+        match self.peek_ws() {
+            Some(b'"') => Ok(CompositeKeyValue::String(self.read_string()?)),
+            Some(b'n') => {
+                self.parse_literal_after_first(b"null")?;
+                Ok(CompositeKeyValue::Null)
+            }
+            Some(b't') => {
+                self.parse_literal_after_first(b"true")?;
+                Ok(CompositeKeyValue::Bool(true))
+            }
+            Some(b'f') => {
+                self.parse_literal_after_first(b"false")?;
+                Ok(CompositeKeyValue::Bool(false))
+            }
+            Some(b) if b.is_ascii_digit() || b == b'-' => {
+                let raw = self.read_number_raw(b)?;
+                if raw.contains(['.', 'e', 'E']) {
+                    let f = raw.parse::<f64>().map_err(|_| {
+                        self.error_at_prev(format!("invalid float [{raw}] for [{field_name}]"))
+                    })?;
+                    Ok(CompositeKeyValue::Float(f))
+                } else {
+                    if let Ok(i) = raw.parse::<i64>() {
+                        return Ok(CompositeKeyValue::Integer(i));
+                    }
+                    let u = raw.parse::<u64>().map_err(|_| {
+                        self.error_at_prev(format!("invalid integer [{raw}] for [{field_name}]"))
+                    })?;
+                    Ok(CompositeKeyValue::Unsigned(u))
+                }
+            }
+            _ => Err(self.error_at_prev(format!(
+                "expected string, number, or null in composite [after.{field_name}]"
+            ))),
+        }
+    }
+
+    fn parse_composite_source_body(
+        &mut self,
+        source_name: &str,
+        depth: usize,
+    ) -> QuorixResult<CompositeSourceSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "composite.sources")?;
+        let mut spec: Option<CompositeSourceSpec> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(_) if first => {}
+                _ => {
+                    return Err(self.error_at_prev(format!(
+                        "unexpected token in composite source [{source_name}]"
+                    )));
+                }
+            }
+            first = false;
+            let kind_key = self.read_string()?;
+            self.expect_byte(b':', "composite.sources")?;
+            if spec.is_some() {
+                return Err(self.error_at_prev(format!(
+                    "composite source [{source_name}] must contain exactly one source type"
+                )));
+            }
+            match kind_key.as_str() {
+                "terms" => {
+                    self.expect_byte(b'{', "composite.terms")?;
+                    let mut field: Option<String> = None;
+                    let mut order = CompositeSourceOrder::Asc;
+                    let mut missing_bucket = false;
+                    let mut f1 = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !f1 => self.parser.read.eat(1),
+                            Some(_) if f1 => {}
+                            _ => {
+                                return Err(self.error_at_prev(
+                                    "unexpected token in composite [terms] source",
+                                ));
+                            }
+                        }
+                        f1 = false;
+                        let k = self.read_string()?;
+                        self.expect_byte(b':', "composite.terms")?;
+                        match k.as_str() {
+                            "field" => field = Some(self.read_string()?),
+                            "order" => order = self.parse_composite_order("composite.terms")?,
+                            "missing_bucket" => {
+                                missing_bucket = self.read_bool_value("missing_bucket")?;
+                            }
+                            _ => self.skip_json_value(depth + 1)?,
+                        }
+                    }
+                    let field = field.ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "missing [field] in composite terms source [{source_name}]"
+                        ))
+                    })?;
+                    spec = Some(CompositeSourceSpec::Terms(CompositeTermsSourceSpec {
+                        field,
+                        order,
+                        missing_bucket,
+                    }));
+                }
+                "histogram" => {
+                    self.expect_byte(b'{', "composite.histogram")?;
+                    let mut field: Option<String> = None;
+                    let mut interval: Option<f64> = None;
+                    let mut order = CompositeSourceOrder::Asc;
+                    let mut missing_bucket = false;
+                    let mut f1 = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !f1 => self.parser.read.eat(1),
+                            Some(_) if f1 => {}
+                            _ => {
+                                return Err(self.error_at_prev(
+                                    "unexpected token in composite [histogram] source",
+                                ));
+                            }
+                        }
+                        f1 = false;
+                        let k = self.read_string()?;
+                        self.expect_byte(b':', "composite.histogram")?;
+                        match k.as_str() {
+                            "field" => field = Some(self.read_string()?),
+                            "interval" => interval = Some(self.read_f64_value("interval")?),
+                            "order" => order = self.parse_composite_order("composite.histogram")?,
+                            "missing_bucket" => {
+                                missing_bucket = self.read_bool_value("missing_bucket")?;
+                            }
+                            _ => self.skip_json_value(depth + 1)?,
+                        }
+                    }
+                    let field = field.ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "missing [field] in composite histogram source [{source_name}]"
+                        ))
+                    })?;
+                    let interval = interval.ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "missing [interval] in composite histogram source [{source_name}]"
+                        ))
+                    })?;
+                    if !interval.is_finite() || interval <= 0.0 {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "composite histogram [interval] must be positive and finite, got {interval}"
+                            ),
+                        });
+                    }
+                    spec = Some(CompositeSourceSpec::Histogram(
+                        CompositeHistogramSourceSpec {
+                            field,
+                            interval,
+                            order,
+                            missing_bucket,
+                        },
+                    ));
+                }
+                "date_histogram" => {
+                    self.expect_byte(b'{', "composite.date_histogram")?;
+                    let mut field: Option<String> = None;
+                    let mut calendar_interval: Option<CalendarInterval> = None;
+                    let mut fixed_interval: Option<FixedInterval> = None;
+                    let mut time_zone: Option<String> = None;
+                    let mut offset: Option<String> = None;
+                    let mut dh_format: Option<String> = None;
+                    let mut order = CompositeSourceOrder::Asc;
+                    let mut missing_bucket = false;
+                    let mut f1 = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !f1 => self.parser.read.eat(1),
+                            Some(_) if f1 => {}
+                            _ => {
+                                return Err(self.error_at_prev(
+                                    "unexpected token in composite [date_histogram] source",
+                                ));
+                            }
+                        }
+                        f1 = false;
+                        let k = self.read_string()?;
+                        self.expect_byte(b':', "composite.date_histogram")?;
+                        match k.as_str() {
+                            "field" => field = Some(self.read_string()?),
+                            "calendar_interval" => {
+                                let s = self.read_string()?;
+                                calendar_interval =
+                                    Some(CalendarInterval::parse(&s).ok_or_else(|| {
+                                        self.error_at_prev(format!(
+                                            "invalid [calendar_interval] value [{s}] in composite.date_histogram"
+                                        ))
+                                    })?);
+                            }
+                            "fixed_interval" => {
+                                let s = self.read_string()?;
+                                fixed_interval = Some(FixedInterval::parse(&s).ok_or_else(|| {
+                                    self.error_at_prev(format!(
+                                        "invalid [fixed_interval] value [{s}] in composite.date_histogram"
+                                    ))
+                                })?);
+                            }
+                            "time_zone" => time_zone = Some(self.read_string()?),
+                            "offset" => offset = Some(self.read_string()?),
+                            "format" => dh_format = Some(self.read_string()?),
+                            "order" => {
+                                order = self.parse_composite_order("composite.date_histogram")?;
+                            }
+                            "missing_bucket" => {
+                                missing_bucket = self.read_bool_value("missing_bucket")?;
+                            }
+                            _ => self.skip_json_value(depth + 1)?,
+                        }
+                    }
+                    let field = field.ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "missing [field] in composite date_histogram source [{source_name}]"
+                        ))
+                    })?;
+                    if calendar_interval.is_some() && fixed_interval.is_some() {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "composite date_histogram source [{source_name}] cannot specify both [calendar_interval] and [fixed_interval]"
+                            ),
+                        });
+                    }
+                    if calendar_interval.is_none() && fixed_interval.is_none() {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "composite date_histogram source [{source_name}] requires [calendar_interval] or [fixed_interval]"
+                            ),
+                        });
+                    }
+                    spec = Some(CompositeSourceSpec::DateHistogram(
+                        CompositeDateHistogramSourceSpec {
+                            field,
+                            calendar_interval,
+                            fixed_interval,
+                            time_zone,
+                            offset,
+                            format: dh_format,
+                            order,
+                            missing_bucket,
+                        },
+                    ));
+                }
+                "geotile_grid" => {
+                    self.expect_byte(b'{', "composite.geotile_grid")?;
+                    let mut field: Option<String> = None;
+                    let mut precision = DEFAULT_GEOTILE_GRID_PRECISION;
+                    let mut bounds: Option<GeoGridBounds> = None;
+                    let mut order = CompositeSourceOrder::Asc;
+                    let mut missing_bucket = false;
+                    let mut f1 = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !f1 => self.parser.read.eat(1),
+                            Some(_) if f1 => {}
+                            _ => {
+                                return Err(self.error_at_prev(
+                                    "unexpected token in composite [geotile_grid] source",
+                                ));
+                            }
+                        }
+                        f1 = false;
+                        let k = self.read_string()?;
+                        self.expect_byte(b':', "composite.geotile_grid")?;
+                        match k.as_str() {
+                            "field" => field = Some(self.read_string()?),
+                            "precision" => {
+                                let p = self.read_u64_value("precision")?;
+                                if p > 29 {
+                                    return Err(QuorixError::IllegalArgument {
+                                        reason: format!(
+                                            "geotile_grid [precision] must be in 0..=29, got {p}"
+                                        ),
+                                    });
+                                }
+                                precision = p as u8;
+                            }
+                            "bounds" => bounds = Some(self.parse_geo_grid_bounds(depth + 1)?),
+                            "order" => {
+                                order = self.parse_composite_order("composite.geotile_grid")?;
+                            }
+                            "missing_bucket" => {
+                                missing_bucket = self.read_bool_value("missing_bucket")?;
+                            }
+                            _ => self.skip_json_value(depth + 1)?,
+                        }
+                    }
+                    let field = field.ok_or_else(|| {
+                        self.error_at_prev(format!(
+                            "missing [field] in composite geotile_grid source [{source_name}]"
+                        ))
+                    })?;
+                    spec = Some(CompositeSourceSpec::GeotileGrid(
+                        CompositeGeotileGridSourceSpec {
+                            field,
+                            precision,
+                            bounds,
+                            order,
+                            missing_bucket,
+                        },
+                    ));
+                }
+                other => {
+                    return Err(self.error_at_prev(format!(
+                        "unsupported composite source type [{other}] in [{source_name}]; expected terms, histogram, date_histogram, or geotile_grid"
+                    )));
+                }
+            }
+        }
+        spec.ok_or_else(|| {
+            self.error_at_prev(format!(
+                "empty composite source definition for [{source_name}]"
+            ))
+        })
+    }
+
+    fn parse_composite_body(&mut self, depth: usize) -> QuorixResult<CompositeSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "composite")?;
+        let mut size = DEFAULT_COMPOSITE_SIZE;
+        let mut sources: Vec<CompositeSource> = Vec::new();
+        let mut after_key: Option<std::collections::BTreeMap<String, CompositeKeyValue>> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [composite]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "composite")?;
+            match key.as_str() {
+                "size" => {
+                    let s = self.read_u64_value("size")?;
+                    if s == 0 {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "composite [size] must be > 0".to_owned(),
+                        });
+                    }
+                    size = s as usize;
+                }
+                "sources" => {
+                    self.expect_byte(b'[', "composite.sources")?;
+                    let mut sf = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !sf => self.parser.read.eat(1),
+                            Some(_) if sf => {}
+                            _ => {
+                                return Err(
+                                    self.error_at_prev("unexpected token in [composite.sources]")
+                                );
+                            }
+                        }
+                        sf = false;
+                        self.expect_byte(b'{', "composite.sources[]")?;
+                        let src_name = self.read_string()?;
+                        self.expect_byte(b':', "composite.sources[]")?;
+                        let src_spec = self.parse_composite_source_body(&src_name, depth + 1)?;
+                        self.expect_byte(b'}', "composite.sources[]")?;
+                        sources.push(CompositeSource {
+                            name: src_name,
+                            spec: src_spec,
+                        });
+                    }
+                }
+                "after" => {
+                    self.expect_byte(b'{', "composite.after")?;
+                    let mut map = std::collections::BTreeMap::new();
+                    let mut af = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !af => self.parser.read.eat(1),
+                            Some(_) if af => {}
+                            _ => {
+                                return Err(
+                                    self.error_at_prev("unexpected token in [composite.after]")
+                                );
+                            }
+                        }
+                        af = false;
+                        let k = self.read_string()?;
+                        self.expect_byte(b':', "composite.after")?;
+                        let v = self.parse_composite_key_value(&k)?;
+                        map.insert(k, v);
+                    }
+                    after_key = Some(map);
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if sources.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "composite aggregation requires at least one entry in [sources]".to_owned(),
+            });
+        }
+        Ok(CompositeSpec {
+            size,
+            sources,
+            after_key,
+        })
+    }
+
+    fn parse_filters_body(&mut self, depth: usize) -> QuorixResult<FiltersSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "filters")?;
+        let mut filters: Option<FiltersInput> = None;
+        let mut other_bucket = false;
+        let mut other_bucket_key: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [filters]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "filters")?;
+            match key.as_str() {
+                "other_bucket" => other_bucket = self.read_bool_value("other_bucket")?,
+                "other_bucket_key" => other_bucket_key = Some(self.read_string()?),
+                "filters" => match self.peek_ws() {
+                    Some(b'{') => {
+                        self.parser.read.eat(1);
+                        let mut map = std::collections::BTreeMap::new();
+                        let mut ff = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b'}') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !ff => self.parser.read.eat(1),
+                                Some(_) if ff => {}
+                                _ => {
+                                    return Err(
+                                        self.error_at_prev("unexpected token in [filters.filters]")
+                                    );
+                                }
+                            }
+                            ff = false;
+                            let fname = self.read_string()?;
+                            self.expect_byte(b':', "filters.filters")?;
+                            let q = self.capture_embedded_query(depth + 1)?;
+                            map.insert(fname, q);
+                        }
+                        filters = Some(FiltersInput::Keyed(map));
+                    }
+                    Some(b'[') => {
+                        self.parser.read.eat(1);
+                        let mut list = Vec::new();
+                        let mut ff = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b']') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !ff => self.parser.read.eat(1),
+                                Some(_) if ff => {}
+                                _ => {
+                                    return Err(
+                                        self.error_at_prev("unexpected token in [filters.filters]")
+                                    );
+                                }
+                            }
+                            ff = false;
+                            let q = self.capture_embedded_query(depth + 1)?;
+                            list.push(q);
+                        }
+                        filters = Some(FiltersInput::Anonymous(list));
+                    }
+                    _ => {
+                        return Err(self.error_at_prev(
+                            "[filters.filters] must be a JSON object (keyed) or array (anonymous)",
+                        ));
+                    }
+                },
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        // A custom `other_bucket_key` enables the other bucket on its own.
+        other_bucket |= other_bucket_key.is_some();
+        let filters =
+            filters.ok_or_else(|| self.error_at_prev("missing [filters] inside [filters] agg"))?;
+        Ok(FiltersSpec {
+            filters,
+            other_bucket,
+            other_bucket_key,
+        })
+    }
+
+    fn parse_missing_body(&mut self, depth: usize) -> QuorixResult<MissingSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "missing")?;
+        let mut field: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [missing]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "missing")?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        let field = field.ok_or_else(|| self.error_at_prev("missing [field] in [missing] agg"))?;
+        Ok(MissingSpec { field })
+    }
+
+    fn parse_sampler_body(&mut self, depth: usize) -> QuorixResult<SamplerSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "sampler")?;
+        let mut shard_size: Option<usize> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [sampler]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "sampler")?;
+            match key.as_str() {
+                "shard_size" => {
+                    let v = self.read_u64_value("shard_size")?;
+                    shard_size = Some(v as usize);
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if shard_size == Some(0) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "sampler [shard_size] must be > 0".to_owned(),
+            });
+        }
+        Ok(SamplerSpec {
+            shard_size: shard_size.or(Some(DEFAULT_SAMPLER_SHARD_SIZE)),
+        })
+    }
+
+    fn parse_diversified_sampler_body(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<DiversifiedSamplerSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "diversified_sampler")?;
+        let mut field: Option<String> = None;
+        let mut shard_size: Option<usize> = None;
+        let mut max_docs_per_value: Option<usize> = None;
+        let mut execution_hint: Option<String> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [diversified_sampler]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "diversified_sampler")?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "shard_size" => {
+                    let v = self.read_u64_value("shard_size")?;
+                    shard_size = Some(v as usize);
+                }
+                "max_docs_per_value" => {
+                    let v = self.read_u64_value("max_docs_per_value")?;
+                    max_docs_per_value = Some(v as usize);
+                }
+                "execution_hint" => execution_hint = Some(self.read_string()?),
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        if shard_size == Some(0) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "diversified_sampler [shard_size] must be > 0".to_owned(),
+            });
+        }
+        if max_docs_per_value == Some(0) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "diversified_sampler [max_docs_per_value] must be > 0".to_owned(),
+            });
+        }
+        Ok(DiversifiedSamplerSpec {
+            field,
+            shard_size: shard_size.or(Some(DEFAULT_SAMPLER_SHARD_SIZE)),
+            max_docs_per_value: max_docs_per_value.or(Some(DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE)),
+            execution_hint,
+        })
+    }
+
+    fn parse_geo_distance_body(&mut self, depth: usize) -> QuorixResult<GeoDistanceSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "geo_distance")?;
+        let mut field: Option<String> = None;
+        let mut origin: Option<GeoPointValue> = None;
+        let mut unit = "m".to_owned();
+        let mut distance_type = "arc".to_owned();
+        let mut keyed = false;
+        let mut ranges: Vec<GeoDistanceRangeEntry> = Vec::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev("unexpected token in [geo_distance]")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', "geo_distance")?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "origin" => {
+                    origin = Some(self.parse_geo_point_value("geo_distance.origin", depth + 1)?);
+                }
+                "unit" => {
+                    let u = self.read_string()?;
+                    let _ = quorix_query::GeoDistanceUnit::parse(&u)?;
+                    unit = u;
+                }
+                "distance_type" => {
+                    let dt = self.read_string()?;
+                    let _ = quorix_query::GeoDistanceType::parse(&dt)?;
+                    distance_type = dt;
+                }
+                "keyed" => keyed = self.read_bool_value("keyed")?,
+                "ranges" => {
+                    self.expect_byte(b'[', "geo_distance.ranges")?;
+                    let mut rf = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b']') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !rf => self.parser.read.eat(1),
+                            Some(_) if rf => {}
+                            _ => {
+                                return Err(
+                                    self.error_at_prev("unexpected token in [geo_distance.ranges]")
+                                );
+                            }
+                        }
+                        rf = false;
+                        self.expect_byte(b'{', "geo_distance.ranges[]")?;
+                        let mut rkey: Option<String> = None;
+                        let mut from: Option<f64> = None;
+                        let mut to: Option<f64> = None;
+                        let mut ef = true;
+                        loop {
+                            match self.peek_ws() {
+                                Some(b'}') => {
+                                    self.parser.read.eat(1);
+                                    break;
+                                }
+                                Some(b',') if !ef => self.parser.read.eat(1),
+                                Some(_) if ef => {}
+                                _ => {
+                                    return Err(self.error_at_prev(
+                                        "unexpected token in [geo_distance.ranges[]]",
+                                    ));
+                                }
+                            }
+                            ef = false;
+                            let rk = self.read_string()?;
+                            self.expect_byte(b':', "geo_distance.ranges[]")?;
+                            match rk.as_str() {
+                                "key" => rkey = Some(self.read_string()?),
+                                "from" => from = Some(self.read_f64_value("from")?),
+                                "to" => to = Some(self.read_f64_value("to")?),
+                                _ => self.skip_json_value(depth + 1)?,
+                            }
+                        }
+                        ranges.push(GeoDistanceRangeEntry {
+                            key: rkey,
+                            from,
+                            to,
+                        });
+                    }
+                }
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        let field =
+            field.ok_or_else(|| self.error_at_prev("missing [field] in [geo_distance] agg"))?;
+        let origin =
+            origin.ok_or_else(|| self.error_at_prev("missing [origin] in [geo_distance] agg"))?;
+        if ranges.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "geo_distance requires at least one entry in [ranges]".to_owned(),
+            });
+        }
+        Ok(GeoDistanceSpec {
+            field,
+            origin,
+            unit,
+            distance_type,
+            keyed,
+            ranges,
+        })
+    }
+
+    fn parse_geohash_grid_body(&mut self, depth: usize) -> QuorixResult<GeohashGridSpec> {
+        let (field, precision, size, shard_size, bounds) = self.parse_geo_grid_common(
+            "geohash_grid",
+            DEFAULT_GEOHASH_GRID_PRECISION,
+            1,
+            12,
+            depth,
+        )?;
+        Ok(GeohashGridSpec {
+            field,
+            precision,
+            size,
+            shard_size,
+            bounds,
+        })
+    }
+
+    fn parse_geotile_grid_body(&mut self, depth: usize) -> QuorixResult<GeotileGridSpec> {
+        let (field, precision, size, shard_size, bounds) = self.parse_geo_grid_common(
+            "geotile_grid",
+            DEFAULT_GEOTILE_GRID_PRECISION,
+            0,
+            29,
+            depth,
+        )?;
+        Ok(GeotileGridSpec {
+            field,
+            precision,
+            size,
+            shard_size,
+            bounds,
+        })
+    }
+
+    fn parse_geohex_grid_body(&mut self, depth: usize) -> QuorixResult<GeohexGridSpec> {
+        let (field, precision, size, shard_size, bounds) =
+            self.parse_geo_grid_common("geohex_grid", DEFAULT_GEOHEX_GRID_PRECISION, 0, 15, depth)?;
+        Ok(GeohexGridSpec {
+            field,
+            precision,
+            size,
+            shard_size,
+            bounds,
+        })
+    }
+
+    fn parse_geo_grid_common(
+        &mut self,
+        agg_type: &str,
+        default_precision: u8,
+        min_precision: u8,
+        max_precision: u8,
+        depth: usize,
+    ) -> QuorixResult<ParsedGeoGridParams> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', agg_type)?;
+        let mut field: Option<String> = None;
+        let mut precision = default_precision;
+        let mut size = DEFAULT_GEO_GRID_SIZE;
+        let mut shard_size: Option<i64> = None;
+        let mut bounds: Option<GeoGridBounds> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => self.parser.read.eat(1),
+                Some(_) if first => {}
+                _ => return Err(self.error_at_prev(format!("unexpected token in [{agg_type}]"))),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_byte(b':', agg_type)?;
+            match key.as_str() {
+                "field" => field = Some(self.read_string()?),
+                "precision" => {
+                    let p = self.read_u64_value("precision")?;
+                    if p < u64::from(min_precision) || p > u64::from(max_precision) {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "{agg_type} [precision] must be in {min_precision}..={max_precision}, got {p}"
+                            ),
+                        });
+                    }
+                    precision = p as u8;
+                }
+                "size" => {
+                    let s = self.read_u64_value("size")?;
+                    if s == 0 {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("{agg_type} [size] must be > 0"),
+                        });
+                    }
+                    size = s as usize;
+                }
+                "shard_size" => {
+                    let ss = self.read_i64_value("shard_size")?;
+                    if ss == 0 || ss < -1 {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("{agg_type} [shard_size] must be > 0 or -1, got {ss}"),
+                        });
+                    }
+                    shard_size = Some(ss);
+                }
+                "bounds" => bounds = Some(self.parse_geo_grid_bounds(depth + 1)?),
+                _ => self.skip_json_value(depth + 1)?,
+            }
+        }
+        let field =
+            field.ok_or_else(|| self.error_at_prev(format!("missing [field] in [{agg_type}]")))?;
+        Ok((field, precision, size, shard_size, bounds))
+    }
+}
+
+type ParsedGeoGridParams = (String, u8, usize, Option<i64>, Option<GeoGridBounds>);
+
+fn ensure_single_agg_type(
+    existing: &Option<AggKind>,
+    agg_name: &str,
+    new_type: &str,
+    input: &[u8],
+    offset: usize,
+) -> QuorixResult<()> {
+    if existing.is_some() {
+        return Err(parsing_error(
+            input,
+            offset.saturating_sub(1),
+            format!(
+                "Found two aggregation type definitions in [{agg_name}]: second was [{new_type}]"
+            ),
+        ));
+    }
+    Ok(())
+}

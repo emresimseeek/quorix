@@ -1,0 +1,13013 @@
+//! vectorized 1024-doc leaf/compound query executor and multi-segment shard runner
+//!.
+//!
+//! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
+//! All segment accesses flow through [`SegmentReader`] with `&SecurityContext` so tombstones
+//! (`.del`), DLS, and FLS are enforced fail-closed at the storage boundary.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use hashbrown::{Equivalent, HashMap as FastHashMap, HashSet as FastHashSet};
+use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
+use quorix_common::{
+    BitsetView as _, CancellationToken, FixedBitset, InternalSystemPrivilege, QuorixError,
+    QuorixResult, SecurityContext, SegmentUlid, words_for_bits,
+};
+use quorix_index::{
+    BLOCK_LEN, BkdRangeQuery, CONTAINER_MODE_DENSE_BITSET, ColumnKind, NO_MORE_DOCS,
+    ScopedDenseBitset, ScopedDocValues, ScopedPostings, ScopedTermDict, SegmentReader, TermMeta,
+};
+use quorix_vector::{DistanceMetric, FilteredSearchParams, RadialConstraint};
+use roaring::RoaringBitmap;
+
+use crate::automaton::{
+    RewriteMode, compile_regexp, compile_wildcard, expand_fuzzy_terms,
+    extract_wildcard_pattern_trigrams,
+};
+use crate::batch::{ActiveDocIds, MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMask};
+use crate::bm25::{Bm25Params, Bm25Scorer, OMITTED_NORM_BYTE, ShardFieldStats, TermBm25Stats};
+use crate::bmw::{
+    BMW_MAX_TERMS, BmwStats, TermBlockMaxIterator, execute_bmw_disjunction_cancellable,
+};
+use crate::cbo::{QueryCostStats, optimize_query};
+use crate::dsl::{
+    BoolQuery, BoostingQuery, ConstantScoreQuery, DisMaxQuery, ExistsQuery, FunctionScoreQuery,
+    FuzzyQuery, IdsQuery, KnnQuery, MatchOperator, MatchQuery, MultiMatchType, PrefixQuery, Query,
+    RangeBound, RangeQuery, RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery,
+    TermsSetQuery, WildcardQuery, ZeroTermsQuery, required_text_clauses,
+};
+use crate::function_score::{
+    ScoreModeAccum, combine_boost_mode, eval_decay_window, eval_fvf_window,
+    eval_random_score_window,
+};
+use crate::max_score::{
+    ClauseBoundsKey, DisMaxField, MaxScoreClause, MaxScoreStats,
+    execute_max_score_disjunction_shared, execute_max_score_dismax_shared,
+};
+use crate::multi_field::{
+    collect_multi_field_stats, eval_combined_fields_window, eval_cross_fields_window,
+    expand_fields, rewrite_common_terms, rewrite_multi_match,
+};
+use crate::parallel::{
+    InFlightSearchGuard, PARALLEL_MIN_SEGMENT_DOCS, adaptive_worker_count, parallel_map_indices,
+    parallel_run_workers,
+};
+use crate::phrase::{
+    PhraseCursorCache, ResolvedPhraseEntry, collect_phrase_stats, eval_match_phrase_prefix_window,
+    eval_match_phrase_window, expand_match_bool_prefix, resolve_match_phrase_entry,
+    resolve_match_phrase_prefix_entry,
+};
+use crate::scorer::{valid_docs_in_window, valid_tail_mask};
+use crate::top_k::{
+    TopKCollector, TopKHit, TotalHits, TotalHitsRelation, TrackTotalHits, sum_bound_slack,
+};
+
+/// Telemetry captured during query execution (used to verify CBO pruning and benchmarks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryExecutionStats {
+    /// Total posting entries decoded/matched across inverted-index cursors and dense bitsets.
+    pub visited_postings: u64,
+    /// Number of 1024-doc micro-batch windows evaluated across all segments.
+    pub windows_evaluated: u64,
+    /// Total matching live, DLS-permitted documents returned.
+    pub docs_matched: u64,
+    /// Number of BKD tree cells visited during range/exact lookups.
+    pub bkd_cells_visited: u64,
+    /// Number of segments searched.
+    pub segments_searched: u64,
+    /// Number of documents whose Section 3 (`POSITIONS_OFFSETS`) occurrences were decoded during
+    /// two-phase phrase verification.
+    pub positions_decoded_docs: u64,
+}
+
+/// Single search hit produced by segment or shard execution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchHit {
+    /// Segment ordinal inside the `segments` slice passed to the shard executor.
+    pub segment_index: usize,
+    /// Immutable segment identifier.
+    pub segment_ulid: SegmentUlid,
+    /// Segment-local document ID.
+    pub doc_id: u32,
+    /// Relevance score (BM25 for scoring queries, `boost` for constant-score queries).
+    pub score: f32,
+}
+
+/// Execution output bundling hits and execution telemetry.
+#[derive(Debug, Clone, Default)]
+pub struct QueryExecutionResult {
+    /// Matching documents sorted by `(score DESC, segment_index ASC, doc_id ASC)`.
+    pub hits: Vec<SearchHit>,
+    /// `inner_hits` maps parallel to `hits` (empty when the query has no `inner_hits`).
+    pub inner_hits: Vec<std::collections::BTreeMap<String, crate::joining::InnerHitsResult>>,
+    /// Execution counters collected during evaluation.
+    pub stats: QueryExecutionStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SegTermMetaKey {
+    seg_ulid: SegmentUlid,
+    field: String,
+    term: Vec<u8>,
+}
+
+#[derive(Hash)]
+struct SegTermMetaKeyRef<'a> {
+    seg_ulid: SegmentUlid,
+    field: &'a str,
+    term: &'a [u8],
+}
+
+impl Equivalent<SegTermMetaKey> for SegTermMetaKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &SegTermMetaKey) -> bool {
+        self.seg_ulid == key.seg_ulid
+            && self.field == key.field.as_str()
+            && self.term == key.term.as_slice()
+    }
+}
+
+#[inline]
+fn lookup_seg_term_meta(
+    map: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    seg_ulid: SegmentUlid,
+    field: &str,
+    term: &[u8],
+) -> Option<Option<TermMeta>> {
+    map.get(&SegTermMetaKeyRef {
+        seg_ulid,
+        field,
+        term,
+    })
+    .copied()
+}
+
+/// Shard-level field and term statistics aggregated across all segments in a shard.
+///
+/// Mirrors Lucene `IndexReader` semantics via [`ShardFieldStats::from_segment_stats`] so BM25
+/// scores across multi-segment shards match OpenSearch 3.10.1 (`< 1e-5`).
+#[derive(Clone)]
+pub struct ShardStatsView<'a> {
+    segments: Vec<&'a dyn SegmentReader>,
+    sec: &'a SecurityContext,
+    max_doc: u64,
+    root_doc_count: u64,
+    field_stats: FastHashMap<String, ShardFieldStats>,
+    seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+}
+
+impl std::fmt::Debug for ShardStatsView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardStatsView")
+            .field("segment_count", &self.segments.len())
+            .field("max_doc", &self.max_doc)
+            .field("root_doc_count", &self.root_doc_count)
+            .field("cached_fields", &self.field_stats.len())
+            .finish()
+    }
+}
+
+impl<'a> ShardStatsView<'a> {
+    /// Collects shard statistics from `segments` scoped to `sec`.
+    #[must_use]
+    pub fn from_segments(segments: &[&'a dyn SegmentReader], sec: &'a SecurityContext) -> Self {
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-query::shard_stats");
+        let max_doc = segments
+            .iter()
+            .map(|seg| u64::from(seg.doc_count_internal(&priv_token)))
+            .sum();
+        let root_doc_count = segments
+            .iter()
+            .map(|seg| {
+                if let Some(bj) = seg.block_join(sec)
+                    && let Some(pb) = bj.parent_bitset(0)
+                {
+                    u64::from(pb.as_view().count_ones())
+                } else {
+                    u64::from(seg.doc_count_internal(&priv_token))
+                }
+            })
+            .sum();
+        Self {
+            segments: segments.to_vec(),
+            sec,
+            max_doc,
+            root_doc_count,
+            field_stats: FastHashMap::new(),
+            seg_term_metas: FastHashMap::new(),
+        }
+    }
+
+    /// Returns aggregated shard-level [`ShardFieldStats`] for `field`, caching the result.
+    pub fn field_stats(&mut self, field: &str) -> ShardFieldStats {
+        if let Some(&cached) = self.field_stats.get(field) {
+            return cached;
+        }
+        let mut per_seg = Vec::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            if let Some(fid) = seg.field_id_by_name(field, self.sec)
+                && let Some(stats) = seg.field_bm25_stats(fid, self.sec)
+            {
+                per_seg.push(stats);
+            }
+        }
+        let agg = ShardFieldStats::from_segment_stats(per_seg);
+        self.field_stats.insert(field.to_owned(), agg);
+        agg
+    }
+
+    /// Aggregates shard-level `doc_freq` for `(field, term)` across all segments.
+    pub fn term_doc_freq_exact(&self, field: &str, term: &[u8]) -> QuorixResult<u64> {
+        let mut total = 0_u64;
+        for seg in &self.segments {
+            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+                continue;
+            };
+            let Some(dict) = seg.term_dict(fid, self.sec) else {
+                continue;
+            };
+            if let Some(meta) = dict.seek_exact(term)? {
+                total = total.saturating_add(u64::from(meta.doc_freq));
+            }
+        }
+        Ok(total)
+    }
+
+    fn term_doc_freq_exact_caching(&mut self, field: &str, term: &[u8]) -> QuorixResult<u64> {
+        let mut total = 0_u64;
+        for seg in &self.segments {
+            let seg_ulid = seg.segment_ulid();
+            if let Some(cached) = lookup_seg_term_meta(&self.seg_term_metas, seg_ulid, field, term)
+            {
+                if let Some(meta) = cached {
+                    total = total.saturating_add(u64::from(meta.doc_freq));
+                }
+                continue;
+            }
+            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+                self.seg_term_metas.insert(
+                    SegTermMetaKey {
+                        seg_ulid,
+                        field: field.to_owned(),
+                        term: term.to_vec(),
+                    },
+                    None,
+                );
+                continue;
+            };
+            let Some(dict) = seg.term_dict(fid, self.sec) else {
+                self.seg_term_metas.insert(
+                    SegTermMetaKey {
+                        seg_ulid,
+                        field: field.to_owned(),
+                        term: term.to_vec(),
+                    },
+                    None,
+                );
+                continue;
+            };
+            let meta = dict.seek_exact(term)?;
+            if let Some(m) = meta {
+                total = total.saturating_add(u64::from(m.doc_freq));
+            }
+            self.seg_term_metas.insert(
+                SegTermMetaKey {
+                    seg_ulid,
+                    field: field.to_owned(),
+                    term: term.to_vec(),
+                },
+                meta,
+            );
+        }
+        Ok(total)
+    }
+
+    /// Counts live documents that have a value indexed in a `boolean` field across all segments.
+    ///
+    /// Boolean fields omit BM25 length norms, so `field_bm25_stats` returns `doc_count == 0`.
+    /// Returning the true per-field document count aligns `term` BM25 IDF with OpenSearch 3.10.1.
+    pub fn boolean_field_doc_count(&self, field: &str) -> QuorixResult<Option<u64>> {
+        let mut is_boolean = false;
+        let mut total = 0_u64;
+        for seg in &self.segments {
+            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+                continue;
+            };
+            let Some(info) = seg.field_info(fid, self.sec) else {
+                continue;
+            };
+            if info.field_type != "boolean" {
+                continue;
+            }
+            is_boolean = true;
+            if let Some(dict) = seg.term_dict(fid, self.sec) {
+                let mut seg_docs = 0_u64;
+                for term in [b"true".as_slice(), b"false".as_slice()] {
+                    if let Some(meta) = dict.seek_exact(term)? {
+                        seg_docs = seg_docs.saturating_add(u64::from(meta.doc_freq));
+                    }
+                }
+                let seg_max_doc = u64::from(seg.effective_live_docs(self.sec).max_doc());
+                total = total.saturating_add(seg_docs.min(seg_max_doc));
+            }
+        }
+        Ok(is_boolean.then_some(total))
+    }
+
+    /// Returns the total document count across all segments in this shard view.
+    #[must_use]
+    pub const fn max_doc(&self) -> u64 {
+        self.max_doc
+    }
+
+    /// Returns the root-level document count across all segments, excluding nested child docs.
+    #[must_use]
+    pub const fn root_doc_count(&self) -> u64 {
+        self.root_doc_count
+    }
+}
+
+impl QueryCostStats for ShardStatsView<'_> {
+    fn max_doc(&self) -> u64 {
+        self.max_doc
+    }
+
+    fn term_doc_freq(&self, field: &str, value: &TermValue) -> Option<u64> {
+        let term = value.as_term_string();
+        self.term_doc_freq_exact(field, term.as_bytes()).ok()
+    }
+
+    fn exists_doc_freq(&self, field: &str) -> Option<u64> {
+        let mut total = 0_u64;
+        let mut saw_any = false;
+        for seg in &self.segments {
+            if let Some(fid) = seg.field_id_by_name(field, self.sec)
+                && let Some(stats) = seg.field_bm25_stats(fid, self.sec)
+            {
+                saw_any = true;
+                total = total.saturating_add(stats.doc_count);
+            }
+        }
+        saw_any.then_some(total)
+    }
+}
+
+/// Configuration for [`execute_query_on_shard`] and [`execute_query_on_segment`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueryExecOptions {
+    /// Okapi BM25 parameters (defaults to Lucene 10 `k1 = 1.2, b = 0.75`).
+    pub bm25: Bm25Params,
+    /// Whether to run [`optimize_query`] before execution (default `true`).
+    pub enable_cbo: bool,
+}
+
+impl Default for QueryExecOptions {
+    fn default() -> Self {
+        Self {
+            bm25: Bm25Params::default(),
+            enable_cbo: true,
+        }
+    }
+}
+
+/// Executes `query` across all segments in a shard using shard-level BM25 statistics.
+pub fn execute_query_on_shard(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    options: QueryExecOptions,
+) -> QuorixResult<QueryExecutionResult> {
+    if let Query::Pinned(p) = query {
+        return crate::specialized::execute_pinned_on_shard(p, segments, sec, analyzers, options);
+    }
+    let mut shard_stats = ShardStatsView::from_segments(segments, sec);
+    let optimized = if options.enable_cbo {
+        optimize_query(query.clone(), &shard_stats)
+    } else {
+        query.clone()
+    };
+    let plan = lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
+
+    let mut result = QueryExecutionResult::default();
+    let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-query::exec_shard");
+
+    // Pre-cache BM25 field & term statistics for all fields referenced in the plan.
+    let mut field_stat_cache: HashMap<String, ShardFieldStats> = HashMap::new();
+    let mut term_stat_cache: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)> = HashMap::new();
+    collect_plan_stats(
+        &plan,
+        &mut shard_stats,
+        segments,
+        sec,
+        analyzers,
+        &mut field_stat_cache,
+        &mut term_stat_cache,
+    )?;
+
+    for (seg_idx, &segment) in segments.iter().enumerate() {
+        result.stats.segments_searched = result.stats.segments_searched.saturating_add(1);
+        let max_doc = segment.doc_count_internal(&priv_token);
+        if max_doc == 0 {
+            continue;
+        }
+        let seg_ulid = segment.segment_ulid();
+        let live_docs = segment.effective_live_docs(sec);
+
+        let mut base_doc = 0_u32;
+        let mut knn_cache = Vec::new();
+        let mut range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
+        let mut term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
+            FastHashMap::new();
+        let mut phrase_cache = PhraseCursorCache::new();
+        let mut match_cache = MatchCursorCache::new();
+        let resolved_plan = ResolvedSegmentPlan::resolve(
+            &plan,
+            segment,
+            sec,
+            analyzers,
+            true,
+            &term_stat_cache,
+            &shard_stats.seg_term_metas,
+            options.bm25,
+        )?;
+        match_cache
+            .resolved_cursors
+            .resize_with(resolved_plan.matches.len(), Vec::new);
+        phrase_cache.resize_resolved(resolved_plan.phrases.len());
+        let mut scratch = WindowScratch::new();
+        let mut out_scores = ScoreBuffer::new();
+        let clean_masked_scores = query_only_writes_masked_scores(&plan);
+        let mut live_mask = SelectionMask::new_empty();
+        let mut out_mask = SelectionMask::new_empty();
+        while base_doc < max_doc {
+            result.stats.windows_evaluated = result.stats.windows_evaluated.saturating_add(1);
+            live_mask.clear_all();
+            let valid = valid_docs_in_window(base_doc, max_doc);
+            let active_live = live_mask.fill_from_effective_live_docs(&live_docs, base_doc);
+            if active_live > 0 {
+                let tail = valid_tail_mask(valid);
+                live_mask.and_assign(&tail);
+                if !live_mask.is_empty() {
+                    out_mask.clear_all();
+                    let mut ctx = ExecCtx {
+                        segment,
+                        sec,
+                        analyzers,
+                        bm25: options.bm25,
+                        field_stat_cache: &field_stat_cache,
+                        term_stat_cache: &term_stat_cache,
+                        knn_cache: &mut knn_cache,
+                        shared_range_bitsets: None,
+                        shared_term_bitsets: None,
+                        range_bitsets: &mut range_bitsets,
+                        term_bitsets: &mut term_bitsets,
+                        phrase_cache: &mut phrase_cache,
+                        match_cache: &mut match_cache,
+                        resolved_plan: Some(&resolved_plan),
+                        scratch: &mut scratch,
+                        competitive_pruning: None,
+                        max_doc,
+                        stats: &mut result.stats,
+                    };
+                    eval_query_window(
+                        &plan,
+                        base_doc,
+                        &live_mask,
+                        true,
+                        &mut out_mask,
+                        &mut out_scores,
+                        &mut ctx,
+                    )?;
+                    if !out_mask.is_empty() {
+                        out_mask.for_each_active(|rel| {
+                            let doc_id = base_doc + u32::from(rel);
+                            result.hits.push(SearchHit {
+                                segment_index: seg_idx,
+                                segment_ulid: seg_ulid,
+                                doc_id,
+                                score: out_scores.0[rel as usize],
+                            });
+                            if clean_masked_scores {
+                                out_scores.0[rel as usize] = 0.0;
+                            }
+                        });
+                        if !clean_masked_scores {
+                            out_scores.clear();
+                        }
+                    } else if !clean_masked_scores {
+                        out_scores.clear();
+                    }
+                }
+            }
+            match base_doc.checked_add(MICRO_BATCH_DOCS as u32) {
+                Some(next) => base_doc = next,
+                None => break,
+            }
+        }
+    }
+
+    let hit_rank = |a: &SearchHit, b: &SearchHit| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.segment_index.cmp(&b.segment_index))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    };
+    // Result hits are emitted in `(segment_index ASC, doc_id ASC)` order; constant-score and
+    // doc-ordered queries are already sorted, so skip the O(n log n) sort.
+    if !result
+        .hits
+        .is_sorted_by(|a, b| hit_rank(a, b) != std::cmp::Ordering::Greater)
+    {
+        result.hits.sort_by(hit_rank);
+    }
+    if crate::joining::query_has_inner_hits(&plan) {
+        result.inner_hits = crate::joining::execute_inner_hits_for_hits(
+            &plan,
+            &result.hits,
+            segments,
+            sec,
+            analyzers,
+            QueryExecOptions {
+                bm25: options.bm25,
+                enable_cbo: options.enable_cbo,
+            },
+        )?;
+    }
+    result.stats.docs_matched = result.hits.len() as u64;
+    Ok(result)
+}
+
+/// Convenience wrapper executing `query` on a single segment.
+pub fn execute_query_on_segment(
+    query: &Query,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    options: QueryExecOptions,
+) -> QuorixResult<QueryExecutionResult> {
+    execute_query_on_shard(query, &[segment], sec, analyzers, options)
+}
+
+/// Returns `true` when the documents matched by `query` can depend on relevance scores, or when
+/// the execution produces side results (`inner_hits`) that need per-hit state, so only the
+/// scoring executor reproduces them exactly.
+///
+/// `pinned`, `script_score`, `knn` and `neural` build their match set from scores or per-hit
+/// state, `function_score` filters on `min_score`, and `inner_hits` are computed from the hits.
+fn query_needs_scored_execution(query: &Query) -> bool {
+    match query {
+        Query::Pinned(_) | Query::ScriptScore(_) | Query::Knn(_) | Query::Neural(_) => true,
+        Query::FunctionScore(q) => {
+            q.min_score.is_some()
+                || query_needs_scored_execution(&q.query)
+                || q.functions
+                    .iter()
+                    .any(|f| f.filter.as_ref().is_some_and(query_needs_scored_execution))
+        }
+        Query::Bool(b) => b
+            .must
+            .iter()
+            .chain(&b.filter)
+            .chain(&b.should)
+            .chain(&b.must_not)
+            .any(query_needs_scored_execution),
+        Query::ConstantScore(q) => query_needs_scored_execution(&q.filter),
+        Query::Boosting(q) => {
+            query_needs_scored_execution(&q.positive) || query_needs_scored_execution(&q.negative)
+        }
+        Query::DisMax(q) => q.queries.iter().any(query_needs_scored_execution),
+        Query::Nested(q) => q.inner_hits.is_some() || query_needs_scored_execution(&q.query),
+        Query::HasChild(q) => q.inner_hits.is_some() || query_needs_scored_execution(&q.query),
+        Query::HasParent(q) => q.inner_hits.is_some() || query_needs_scored_execution(&q.query),
+        Query::Hybrid(q) => {
+            q.queries.iter().any(query_needs_scored_execution)
+                || q.filter
+                    .as_deref()
+                    .is_some_and(query_needs_scored_execution)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `plan` only contains nodes that never read BM25 term or field statistics
+/// while no scores are requested, so collecting them can be skipped.
+fn plan_is_stat_free(plan: &Query) -> bool {
+    match plan {
+        Query::MatchAll(_) | Query::MatchNone(_) | Query::Range(_) | Query::Term(_) => true,
+        Query::ConstantScore(q) => plan_is_stat_free(&q.filter),
+        Query::Bool(b) => b
+            .must
+            .iter()
+            .chain(&b.filter)
+            .chain(&b.should)
+            .chain(&b.must_not)
+            .all(plan_is_stat_free),
+        _ => false,
+    }
+}
+
+/// Executes `query` on one segment and returns the matching documents as a bitset together with
+/// the execution statistics.
+///
+/// The matching set is identical to the hits of [`execute_query_on_segment`] (live, DLS-permitted
+/// documents only), but no per-hit state is built: windows are evaluated without scores and their
+/// masks are copied into the result words, and plans made of range / term / `match_all` filters
+/// combine the cached whole-segment filter bitsets word by word. A lone range filter on a segment
+/// without deletions or DLS returns the cached bitset itself.
+///
+/// Queries whose match set depends on scores or per-hit state (`pinned`, `script_score`, `knn`,
+/// `function_score` with `min_score`, `inner_hits`, ...) run through the scoring executor and the
+/// hits are folded into the bitset.
+pub fn execute_query_to_bitset(
+    query: &Query,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    options: QueryExecOptions,
+) -> QuorixResult<(Arc<FixedBitset>, QueryExecutionStats)> {
+    let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-query::exec_bitset");
+    let max_doc = segment.doc_count_internal(&priv_token);
+    let live_docs = segment.effective_live_docs(sec);
+    let len_bits = max_doc.max(live_docs.max_doc());
+
+    if query_needs_scored_execution(query) {
+        let res = execute_query_on_segment(query, segment, sec, analyzers, options)?;
+        let len = res
+            .hits
+            .iter()
+            .map(|h| h.doc_id.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(len_bits);
+        let mut bits = FixedBitset::new_empty(len);
+        for hit in &res.hits {
+            bits.set(hit.doc_id);
+        }
+        return Ok((Arc::new(bits), res.stats));
+    }
+
+    let mut shard_stats = ShardStatsView::from_segments(&[segment], sec);
+    let optimized = if options.enable_cbo {
+        optimize_query(query.clone(), &shard_stats)
+    } else {
+        query.clone()
+    };
+    let plan = lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?;
+    let prepared = if plan_is_stat_free(&plan) {
+        PreparedShardPlan {
+            plan,
+            bm25: options.bm25,
+            field_stat_cache: HashMap::new(),
+            term_stat_cache: HashMap::new(),
+            seg_term_metas: std::mem::take(&mut shard_stats.seg_term_metas),
+        }
+    } else {
+        PreparedShardPlan::from_lowered(
+            plan,
+            &mut shard_stats,
+            &[segment],
+            sec,
+            analyzers,
+            options.bm25,
+        )?
+    };
+
+    let mut stats = QueryExecutionStats {
+        segments_searched: 1,
+        ..QueryExecutionStats::default()
+    };
+    if max_doc == 0 {
+        return Ok((Arc::new(FixedBitset::new_empty(len_bits)), stats));
+    }
+
+    let fast = match fast_filter_set(&prepared.plan, segment, sec, max_doc, &mut stats) {
+        Ok(fast) => fast,
+        // The window evaluator never evaluates a segment without visible documents, so it never
+        // reports the validation errors the filter bitsets would raise there.
+        Err(_) if live_docs.count_ones() == 0 => {
+            return Ok((Arc::new(FixedBitset::new_empty(len_bits)), stats));
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(set) = fast {
+        let bits = materialize_fast_set(set, &live_docs, max_doc, len_bits)?;
+        stats.docs_matched = u64::from(bits.count_ones());
+        return Ok((bits, stats));
+    }
+
+    let mut words = vec![0_u64; words_for_bits(len_bits)];
+    let window_count = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+    let window_stats = prepared.eval_segment_window_range(
+        segment,
+        sec,
+        analyzers,
+        false,
+        None,
+        0,
+        window_count,
+        None,
+        None,
+        None,
+        None,
+        |base_doc, mask, _| {
+            let start = (base_doc >> 6) as usize;
+            if let Some(dst) = words.get_mut(start..) {
+                let take = dst.len().min(MICRO_BATCH_WORDS);
+                dst[..take].copy_from_slice(&mask.0[..take]);
+            }
+            Ok(())
+        },
+    )?;
+    stats.windows_evaluated = window_stats.windows_evaluated;
+    stats.docs_matched = window_stats.docs_matched;
+    stats.visited_postings = window_stats.visited_postings;
+    stats.bkd_cells_visited = stats
+        .bkd_cells_visited
+        .saturating_add(window_stats.bkd_cells_visited);
+    stats.positions_decoded_docs = window_stats.positions_decoded_docs;
+    let bits = FixedBitset::from_words(words, len_bits)?;
+    Ok((Arc::new(bits), stats))
+}
+
+/// Whole-segment match set assembled from cached filter bitsets.
+enum FastSet {
+    /// Every document of the segment.
+    All,
+    /// No document.
+    Empty,
+    /// Documents whose bit is set.
+    Bits(Arc<FixedBitset>),
+}
+
+#[inline]
+fn bitset_word(bits: &FixedBitset, idx: usize) -> u64 {
+    bits.as_words().get(idx).copied().unwrap_or(0)
+}
+
+/// Clears every bit `>= max_doc` of `words`.
+fn clear_words_from(words: &mut [u64], max_doc: u32) {
+    let full = (max_doc >> 6) as usize;
+    let rem = max_doc & 63;
+    let first_clear = if rem == 0 {
+        full
+    } else {
+        if let Some(word) = words.get_mut(full) {
+            *word &= (1_u64 << rem) - 1;
+        }
+        full + 1
+    };
+    if let Some(rest) = words.get_mut(first_clear..) {
+        rest.fill(0);
+    }
+}
+
+/// `acc AND other` (or `acc AND NOT other` when `negate`), over `len_bits` documents.
+fn fast_set_combine(acc: FastSet, other: &FastSet, negate: bool, len_bits: u32) -> FastSet {
+    match (acc, other, negate) {
+        (FastSet::Empty, _, _) => FastSet::Empty,
+        (acc, FastSet::All, false) => acc,
+        (_, FastSet::All, true) | (_, FastSet::Empty, false) => FastSet::Empty,
+        (acc, FastSet::Empty, true) => acc,
+        (FastSet::All, FastSet::Bits(b), false) => FastSet::Bits(Arc::clone(b)),
+        (FastSet::All, FastSet::Bits(b), true) => {
+            let mut bits = FixedBitset::new_all_set(len_bits);
+            bits.and_not_with(b.as_ref());
+            FastSet::Bits(Arc::new(bits))
+        }
+        (FastSet::Bits(a), FastSet::Bits(b), negate) => {
+            let mut bits = FixedBitset::new_empty(len_bits);
+            for (i, dst) in bits.as_words_mut().iter_mut().enumerate() {
+                let rhs = bitset_word(b, i);
+                *dst = bitset_word(&a, i) & if negate { !rhs } else { rhs };
+            }
+            FastSet::Bits(Arc::new(bits))
+        }
+    }
+}
+
+/// Builds the whole-segment match set of a filter-only plan from the shared range / term filter
+/// bitsets, or returns `None` when any node needs the window evaluator (other query types,
+/// `should` clauses, anything that can raise a validation error, fields without postings).
+///
+/// The `filter` clauses of a `bool` are visited by cost class and source order. The window
+/// evaluator only reorders them by document frequency when no clause can raise a validation
+/// error, so both paths report the same errors. A `bool` whose wide range filter the window
+/// evaluator verifies per document sends the whole plan to the window evaluator.
+fn fast_filter_set(
+    query: &Query,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<Option<FastSet>> {
+    match query {
+        Query::MatchAll(_) => Ok(Some(FastSet::All)),
+        Query::MatchNone(_) => Ok(Some(FastSet::Empty)),
+        Query::ConstantScore(q) => fast_filter_set(&q.filter, segment, sec, max_doc, stats),
+        Query::Range(q) => fast_range_set(q, segment, sec, max_doc, stats),
+        Query::Term(q) => fast_term_set(q, segment, sec, max_doc),
+        Query::Bool(b) => {
+            if !b.should.is_empty() || fast_range_prefers_verify(b, segment, sec) {
+                return Ok(None);
+            }
+            let mut acc = FastSet::All;
+            for cost_class in 0..2_u8 {
+                for clause in &b.filter {
+                    if filter_cost_class(clause) != cost_class {
+                        continue;
+                    }
+                    let Some(set) = fast_filter_set(clause, segment, sec, max_doc, stats)? else {
+                        return Ok(None);
+                    };
+                    acc = fast_set_combine(acc, &set, false, max_doc);
+                    if matches!(acc, FastSet::Empty) {
+                        return Ok(Some(FastSet::Empty));
+                    }
+                }
+            }
+            for clause in &b.must {
+                let Some(set) = fast_filter_set(clause, segment, sec, max_doc, stats)? else {
+                    return Ok(None);
+                };
+                acc = fast_set_combine(acc, &set, false, max_doc);
+                if matches!(acc, FastSet::Empty) {
+                    return Ok(Some(FastSet::Empty));
+                }
+            }
+            for clause in &b.must_not {
+                let Some(set) = fast_filter_set(clause, segment, sec, max_doc, stats)? else {
+                    return Ok(None);
+                };
+                acc = fast_set_combine(acc, &set, true, max_doc);
+                if matches!(acc, FastSet::Empty) {
+                    return Ok(Some(FastSet::Empty));
+                }
+            }
+            Ok(Some(acc))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Document frequency of the `term` filter `q` over postings, the bound the window evaluator
+/// compares a range filter against. `None` for every term shape that has no such bound.
+fn fast_term_doc_bound(
+    q: &TermQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> Option<u64> {
+    let fid = segment.field_id_by_name(&q.field, sec)?;
+    let field_type = segment
+        .field_info(fid, sec)
+        .map(|fi| fi.field_type.as_str())
+        .unwrap_or("");
+    if matches!(field_type, "date" | "date_nanos")
+        || crate::float_lit::FloatFamily::from_field_type(field_type).is_some()
+    {
+        return None;
+    }
+    let term_str = q.value.as_term_string();
+    if field_type == "ip" && term_str.contains('/') {
+        return None;
+    }
+    let dict = segment.term_dict(fid, sec)?;
+    segment.postings(fid, sec)?;
+    let meta = dict.seek_exact(term_str.as_bytes()).ok()?;
+    Some(meta.map_or(0, |m| u64::from(m.doc_freq)))
+}
+
+/// `true` when the window evaluator would check a `range` filter of `b` per surviving document
+/// instead of materializing its whole-segment bitset.
+fn fast_range_prefers_verify(
+    b: &BoolQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> bool {
+    if !b.filter.iter().any(|c| matches!(c, Query::Range(_))) {
+        return false;
+    }
+    let Some(min_docs) = b
+        .must
+        .iter()
+        .chain(&b.filter)
+        .filter_map(|c| match c {
+            Query::Term(t) => fast_term_doc_bound(t, segment, sec),
+            _ => None,
+        })
+        .min()
+    else {
+        return false;
+    };
+    let seg_ulid = segment.segment_ulid();
+    b.filter.iter().enumerate().any(|(idx, c)| match c {
+        Query::Range(r) => {
+            range_verify_candidate(r, idx, min_docs, segment, seg_ulid, sec).is_some()
+        }
+        _ => false,
+    })
+}
+
+/// Whole-segment bitset of a range filter, through the same caches and builder as the window
+/// evaluator. `None` when the window evaluator must run (keyword bounds, term dictionary scans).
+fn fast_range_set(
+    q: &RangeQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<Option<FastSet>> {
+    let Some(fid) = segment.field_id_by_name(&q.field, sec) else {
+        return Ok(Some(FastSet::Empty));
+    };
+    let keyword_bound = [&q.lower, &q.upper].into_iter().any(|bound| {
+        matches!(
+            bound,
+            RangeBound::Included(crate::dsl::RangeValue::Keyword(_))
+                | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(_))
+        )
+    });
+    if keyword_bound {
+        return Ok(None);
+    }
+    let key = RangeCacheKey::from_query(q);
+    if let Some(cached) = segment_filter_cache_get(
+        segment.segment_ulid(),
+        FilterCacheKey::Range(key.clone()),
+        sec,
+    ) {
+        return Ok(Some(FastSet::Bits(cached)));
+    }
+    let (bitset, bkd_leaves) = range_filter_bitset(q, fid, segment, sec, max_doc)?;
+    stats.bkd_cells_visited = stats.bkd_cells_visited.saturating_add(bkd_leaves);
+    let Some(bitset) = bitset else {
+        return Ok(None);
+    };
+    let bitset = Arc::new(bitset);
+    segment_filter_cache_insert(
+        segment.segment_ulid(),
+        FilterCacheKey::Range(key),
+        Arc::clone(&bitset),
+        sec,
+    );
+    Ok(Some(FastSet::Bits(bitset)))
+}
+
+/// Whole-segment bitset of a `term` filter backed by postings, through the same caches and
+/// builder as the window evaluator. `None` for every term shape the window evaluator resolves
+/// differently (dates, float family, CIDR, fields without postings).
+fn fast_term_set(
+    q: &TermQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+) -> QuorixResult<Option<FastSet>> {
+    let Some(fid) = segment.field_id_by_name(&q.field, sec) else {
+        return Ok(Some(FastSet::Empty));
+    };
+    let field_type = segment
+        .field_info(fid, sec)
+        .map(|fi| fi.field_type.as_str())
+        .unwrap_or("");
+    if matches!(field_type, "date" | "date_nanos")
+        || crate::float_lit::FloatFamily::from_field_type(field_type).is_some()
+    {
+        return Ok(None);
+    }
+    let term_str = q.value.as_term_string();
+    if field_type == "ip" && term_str.contains('/') {
+        return Ok(None);
+    }
+    let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    else {
+        return Ok(None);
+    };
+    let key = TermFilterCacheKey {
+        field: q.field.clone(),
+        term: term_str.as_ref().to_owned(),
+    };
+    if let Some(cached) = segment_filter_cache_get(
+        segment.segment_ulid(),
+        FilterCacheKey::Term(key.clone()),
+        sec,
+    ) {
+        return Ok(Some(FastSet::Bits(cached)));
+    }
+    let Some(meta) = dict.seek_exact(term_str.as_bytes())? else {
+        return Ok(Some(FastSet::Empty));
+    };
+    let bitset = Arc::new(term_postings_bitset(&postings, &meta, max_doc)?);
+    segment_filter_cache_insert(
+        segment.segment_ulid(),
+        FilterCacheKey::Term(key),
+        Arc::clone(&bitset),
+        sec,
+    );
+    Ok(Some(FastSet::Bits(bitset)))
+}
+
+/// Intersects `set` with the effective live documents and returns the result bitset of
+/// `len_bits` bits. Documents `>= max_doc` are never part of the result.
+fn materialize_fast_set(
+    set: FastSet,
+    live: &quorix_common::EffectiveLiveDocs<'_>,
+    max_doc: u32,
+    len_bits: u32,
+) -> QuorixResult<Arc<FixedBitset>> {
+    let all_live = matches!(live, quorix_common::EffectiveLiveDocs::AllLive { .. });
+    let words_len = words_for_bits(len_bits);
+    match set {
+        FastSet::Empty => Ok(Arc::new(FixedBitset::new_empty(len_bits))),
+        FastSet::Bits(bits)
+            if all_live
+                && live.max_doc() == max_doc
+                && bits.len_bits() == len_bits
+                && len_bits == max_doc =>
+        {
+            Ok(bits)
+        }
+        FastSet::Bits(bits) => {
+            let mut words = vec![0_u64; words_len];
+            live.fill_words(0, &mut words);
+            for (i, word) in words.iter_mut().enumerate() {
+                *word &= bitset_word(&bits, i);
+            }
+            clear_words_from(&mut words, max_doc);
+            Ok(Arc::new(FixedBitset::from_words(words, len_bits)?))
+        }
+        FastSet::All => {
+            let mut words = vec![0_u64; words_len];
+            live.fill_words(0, &mut words);
+            clear_words_from(&mut words, max_doc);
+            Ok(Arc::new(FixedBitset::from_words(words, len_bits)?))
+        }
+    }
+}
+
+fn lower_multi_field_queries(
+    query: Query,
+    shard_stats: &mut ShardStatsView<'_>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<Query> {
+    match query {
+        Query::MultiMatch(ref q) => {
+            crate::multi_field::check_numeric_fields_accept_text(q, segments, sec)?;
+            if q.query_type == MultiMatchType::CrossFields {
+                return Ok(query);
+            }
+            Ok(rewrite_multi_match(q, segments, sec)?.unwrap_or(query))
+        }
+        Query::CommonTerms(ref q) => rewrite_common_terms(q, shard_stats, segments, sec, analyzers),
+        Query::QueryString(ref q) => {
+            let lowered = crate::query_string::parse_query_string(q, segments, sec, analyzers)
+                .map_err(|e| match e {
+                    QuorixError::Parsing { .. } => QuorixError::IllegalArgument {
+                        reason: format!("Failed to parse query [{}]", q.query),
+                    },
+                    other => other,
+                })?;
+            lower_multi_field_queries(lowered, shard_stats, segments, sec, analyzers)
+        }
+        Query::SimpleQueryString(ref q) => {
+            let lowered =
+                crate::query_string::parse_simple_query_string(q, segments, sec, analyzers)?;
+            lower_multi_field_queries(lowered, shard_stats, segments, sec, analyzers)
+        }
+        Query::Bool(mut b) => {
+            b.must = b
+                .must
+                .into_iter()
+                .map(|c| lower_multi_field_queries(c, shard_stats, segments, sec, analyzers))
+                .collect::<QuorixResult<_>>()?;
+            b.filter = b
+                .filter
+                .into_iter()
+                .map(|c| lower_multi_field_queries(c, shard_stats, segments, sec, analyzers))
+                .collect::<QuorixResult<_>>()?;
+            b.should = b
+                .should
+                .into_iter()
+                .map(|c| lower_multi_field_queries(c, shard_stats, segments, sec, analyzers))
+                .collect::<QuorixResult<_>>()?;
+            b.must_not = b
+                .must_not
+                .into_iter()
+                .map(|c| lower_multi_field_queries(c, shard_stats, segments, sec, analyzers))
+                .collect::<QuorixResult<_>>()?;
+            Ok(Query::Bool(b))
+        }
+        Query::ConstantScore(mut q) => {
+            *q.filter =
+                lower_multi_field_queries(*q.filter, shard_stats, segments, sec, analyzers)?;
+            Ok(Query::ConstantScore(q))
+        }
+        Query::Boosting(mut q) => {
+            *q.positive =
+                lower_multi_field_queries(*q.positive, shard_stats, segments, sec, analyzers)?;
+            *q.negative =
+                lower_multi_field_queries(*q.negative, shard_stats, segments, sec, analyzers)?;
+            Ok(Query::Boosting(q))
+        }
+        Query::DisMax(mut q) => {
+            q.queries = q
+                .queries
+                .into_iter()
+                .map(|c| lower_multi_field_queries(c, shard_stats, segments, sec, analyzers))
+                .collect::<QuorixResult<_>>()?;
+            Ok(Query::DisMax(q))
+        }
+        Query::FunctionScore(mut q) => {
+            *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            for func in &mut q.functions {
+                if let Some(filter) = func.filter.take() {
+                    func.filter = Some(lower_multi_field_queries(
+                        filter,
+                        shard_stats,
+                        segments,
+                        sec,
+                        analyzers,
+                    )?);
+                }
+            }
+            Ok(Query::FunctionScore(q))
+        }
+        Query::Term(_)
+        | Query::Terms(_)
+        | Query::Match(_)
+        | Query::MatchPhrase(_)
+        | Query::MatchBoolPrefix(_)
+        | Query::Range(_) => crate::typed_lower::lower_typed_leaf(query, segments, sec),
+        Query::MoreLikeThis(ref q) => {
+            let rewritten = crate::specialized::rewrite_more_like_this(
+                q,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+            )?;
+            lower_multi_field_queries(rewritten, shard_stats, segments, sec, analyzers)
+        }
+        Query::Pinned(mut q) => {
+            *q.organic =
+                lower_multi_field_queries(*q.organic, shard_stats, segments, sec, analyzers)?;
+            Ok(Query::Pinned(q))
+        }
+        Query::Nested(mut q) => {
+            *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            Ok(Query::Nested(q))
+        }
+        Query::HasChild(mut q) => {
+            *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            Ok(Query::HasChild(q))
+        }
+        Query::HasParent(mut q) => {
+            *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            Ok(Query::HasParent(q))
+        }
+        other => Ok(other),
+    }
+}
+
+fn collect_plan_stats(
+    query: &Query,
+    shard_stats: &mut ShardStatsView<'_>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    field_stat_cache: &mut HashMap<String, ShardFieldStats>,
+    cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<()> {
+    match query {
+        Query::Term(q) => {
+            let term = q.value.as_term_string();
+            cache_term_stat(&q.field, term.as_bytes(), shard_stats, cache)?;
+        }
+        Query::Match(q) => {
+            let analyzer_name = resolve_analyzer_name(q, segments, sec);
+            let tokens = analyze_query_text(analyzers, &analyzer_name, &q.query)?;
+            for tok in tokens {
+                cache_term_stat(&q.field, tok.as_bytes(), shard_stats, cache)?;
+            }
+        }
+        Query::Bool(b) => {
+            for c in &b.must {
+                collect_plan_stats(
+                    c,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+            for c in &b.should {
+                collect_plan_stats(
+                    c,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+            for c in &b.filter {
+                collect_plan_stats(
+                    c,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+            for c in &b.must_not {
+                collect_plan_stats(
+                    c,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+        }
+        Query::ConstantScore(q) => {
+            collect_plan_stats(
+                &q.filter,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::Boosting(q) => {
+            collect_plan_stats(
+                &q.positive,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+            collect_plan_stats(
+                &q.negative,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::DisMax(q) => {
+            for c in &q.queries {
+                collect_plan_stats(
+                    c,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+        }
+        Query::FunctionScore(q) => {
+            collect_plan_stats(
+                &q.query,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+            for func in &q.functions {
+                if let Some(filter) = &func.filter {
+                    collect_plan_stats(
+                        filter,
+                        shard_stats,
+                        segments,
+                        sec,
+                        analyzers,
+                        field_stat_cache,
+                        cache,
+                    )?;
+                }
+            }
+        }
+        Query::Script(_) => {}
+        Query::ScriptScore(q) => {
+            collect_plan_stats(
+                &q.query,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::MatchPhrase(q) => {
+            collect_phrase_stats(
+                &q.field,
+                &q.query,
+                q.analyzer.as_deref(),
+                false,
+                0,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                cache,
+            )?;
+        }
+        Query::MatchPhrasePrefix(q) => {
+            collect_phrase_stats(
+                &q.field,
+                &q.query,
+                q.analyzer.as_deref(),
+                true,
+                q.max_expansions,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                cache,
+            )?;
+        }
+        Query::Intervals(_) => {
+            // Intervals use Lucene 10 saturating frequency scoring (no BM25 IDF cache needed).
+        }
+        Query::Span(q) => {
+            crate::span::collect_span_stats(q, shard_stats, segments, sec, cache)?;
+        }
+        Query::MatchBoolPrefix(q) => {
+            let expanded = expand_match_bool_prefix(q, segments, sec, analyzers)?;
+            collect_plan_stats(
+                &expanded,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::MultiMatch(q) => {
+            let fields = expand_fields(&q.fields, segments, sec)?;
+            collect_multi_field_stats(
+                &fields,
+                &q.query,
+                q.analyzer.as_deref(),
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::CombinedFields(q) => {
+            let fields = expand_fields(&q.fields, segments, sec)?;
+            collect_multi_field_stats(
+                &fields,
+                &q.query,
+                None,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::CommonTerms(q) => {
+            let lowered = rewrite_common_terms(q, shard_stats, segments, sec, analyzers)?;
+            collect_plan_stats(
+                &lowered,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::TermsSet(q) => {
+            let fs = shard_stats.field_stats(&q.field);
+            field_stat_cache.entry(q.field.clone()).or_insert(fs);
+            for term in &q.terms {
+                cache_term_stat(&q.field, term.as_bytes(), shard_stats, cache)?;
+            }
+        }
+        Query::Wildcard(q) => {
+            // Fail fast on pathological wildcard DFAs even when the shard is empty.
+            let _ = compile_wildcard(&q.value, q.case_insensitive, q.max_determinized_states)?;
+            let mut fs = shard_stats.field_stats(&q.field);
+            if fs.doc_count == 0 && shard_stats.root_doc_count() > 0 {
+                let n = shard_stats.root_doc_count();
+                fs = ShardFieldStats::new(n, i64::try_from(n).unwrap_or(i64::MAX));
+            }
+            field_stat_cache.entry(q.field.clone()).or_insert(fs);
+        }
+        Query::Regexp(q) => {
+            // Fail fast on pathological regexp DFAs even when the shard is empty.
+            let _ = compile_regexp(
+                &q.value,
+                q.flags,
+                q.case_insensitive,
+                q.max_determinized_states,
+            )?;
+            let mut fs = shard_stats.field_stats(&q.field);
+            if fs.doc_count == 0 && shard_stats.root_doc_count() > 0 {
+                let n = shard_stats.root_doc_count();
+                fs = ShardFieldStats::new(n, i64::try_from(n).unwrap_or(i64::MAX));
+            }
+            field_stat_cache.entry(q.field.clone()).or_insert(fs);
+        }
+        Query::Fuzzy(q) => {
+            let mut fs = shard_stats.field_stats(&q.field);
+            if fs.doc_count == 0 && shard_stats.root_doc_count() > 0 {
+                let n = shard_stats.root_doc_count();
+                fs = ShardFieldStats::new(n, i64::try_from(n).unwrap_or(i64::MAX));
+            }
+            field_stat_cache.entry(q.field.clone()).or_insert(fs);
+        }
+        Query::QueryString(q) => {
+            let lowered = crate::query_string::parse_query_string(q, segments, sec, analyzers)?;
+            collect_plan_stats(
+                &lowered,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::SimpleQueryString(q) => {
+            let lowered =
+                crate::query_string::parse_simple_query_string(q, segments, sec, analyzers)?;
+            collect_plan_stats(
+                &lowered,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::MoreLikeThis(q) => {
+            let lowered = crate::specialized::rewrite_more_like_this(
+                q,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+            )?;
+            collect_plan_stats(
+                &lowered,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::Pinned(q) => {
+            collect_plan_stats(
+                &q.organic,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::Nested(q) => {
+            collect_plan_stats(
+                &q.query,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::HasChild(q) => {
+            collect_plan_stats(
+                &q.query,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::HasParent(q) => {
+            collect_plan_stats(
+                &q.query,
+                shard_stats,
+                segments,
+                sec,
+                analyzers,
+                field_stat_cache,
+                cache,
+            )?;
+        }
+        Query::ParentId(_) => {}
+        Query::Knn(q) => {
+            if let Some(filter) = q.filter.as_deref() {
+                collect_plan_stats(
+                    filter,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+        }
+        Query::Neural(q) => {
+            if let Some(filter) = q.filter.as_deref() {
+                collect_plan_stats(
+                    filter,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+        }
+        Query::Hybrid(q) => {
+            for sub in &q.queries {
+                collect_plan_stats(
+                    sub,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+            if let Some(filter) = q.filter.as_deref() {
+                collect_plan_stats(
+                    filter,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+        }
+        Query::MatchAll(_)
+        | Query::MatchNone(_)
+        | Query::Terms(_)
+        | Query::Ids(_)
+        | Query::Exists(_)
+        | Query::Prefix(_)
+        | Query::Range(_)
+        | Query::GeoBoundingBox(_)
+        | Query::GeoDistance(_)
+        | Query::GeoPolygon(_)
+        | Query::GeoGrid(_)
+        | Query::GeoShape(_)
+        | Query::XyShape(_)
+        | Query::DistanceFeature(_)
+        | Query::RankFeature(_)
+        | Query::RankFeatures(_)
+        | Query::NeuralSparse(_) => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn cache_term_stat(
+    field: &str,
+    term: &[u8],
+    shard_stats: &mut ShardStatsView<'_>,
+    cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<()> {
+    let key = (field.to_owned(), term.to_vec());
+    if cache.contains_key(&key) {
+        return Ok(());
+    }
+    let fs = shard_stats.field_stats(field);
+    let df = shard_stats.term_doc_freq_exact_caching(field, term)?;
+    // When a field omits BM25 stats (e.g. `boolean`), prefer the true per-field document count
+    // for boolean fields and otherwise fall back to root-level doc count so `df` is not clamped
+    // to 0 and BM25 IDF stays aligned with OpenSearch 3.10.1.
+    let (eff_field, clamped_df) = if fs.doc_count == 0 {
+        let fallback_n = shard_stats
+            .boolean_field_doc_count(field)?
+            .unwrap_or_else(|| shard_stats.root_doc_count())
+            .max(df);
+        if fallback_n > 0 {
+            (
+                ShardFieldStats::new(fallback_n, i64::try_from(fallback_n).unwrap_or(i64::MAX)),
+                df.min(fallback_n),
+            )
+        } else {
+            (fs, 0)
+        }
+    } else {
+        (fs, df.min(fs.doc_count))
+    };
+    cache.insert(key, (eff_field, clamped_df));
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RangeValueKey {
+    Int(i64),
+    Uint(u64),
+    Float(u64),
+    DateMillis(i64),
+    Keyword(Vec<u8>),
+}
+
+impl RangeValueKey {
+    fn from_value(v: &crate::dsl::RangeValue) -> Self {
+        match v {
+            crate::dsl::RangeValue::Int(x) => Self::Int(*x),
+            crate::dsl::RangeValue::Uint(x) => Self::Uint(*x),
+            // The two zeros are distinct for floating point fields (`-0.0 < +0.0`).
+            crate::dsl::RangeValue::Float(x) => Self::Float(x.to_bits()),
+            crate::dsl::RangeValue::DateMillis(x) => Self::DateMillis(*x),
+            crate::dsl::RangeValue::Keyword(s) => Self::Keyword(s.as_bytes().to_vec()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RangeBoundKey {
+    Unbounded,
+    Included(RangeValueKey),
+    Excluded(RangeValueKey),
+}
+
+impl RangeBoundKey {
+    fn from_bound(b: &RangeBound) -> Self {
+        match b {
+            RangeBound::Unbounded => Self::Unbounded,
+            RangeBound::Included(v) => Self::Included(RangeValueKey::from_value(v)),
+            RangeBound::Excluded(v) => Self::Excluded(RangeValueKey::from_value(v)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RangeCacheKey {
+    field: String,
+    lower: RangeBoundKey,
+    upper: RangeBoundKey,
+}
+
+impl RangeCacheKey {
+    fn from_query(q: &RangeQuery) -> Self {
+        Self {
+            field: q.field.clone(),
+            lower: RangeBoundKey::from_bound(&q.lower),
+            upper: RangeBoundKey::from_bound(&q.upper),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MatchCacheKey {
+    field: String,
+    query: String,
+    operator: u8,
+    minimum_should_match: Option<String>,
+    analyzer: Option<String>,
+    zero_terms_all: bool,
+    boost_bits: u32,
+}
+
+/// Minimum document count inside a single segment before intra-segment parallel Top-K
+/// window evaluation is enabled.
+const INTRA_SEGMENT_PARALLEL_MIN_DOCS: u32 = 65_536;
+
+/// Maximum worker threads used for intra-segment parallel window evaluation.
+const INTRA_SEGMENT_PARALLEL_MAX_WORKERS: usize = 4;
+
+/// Reusable posting cursor scoped to a single segment that stays open across ascending
+/// 1024-doc micro-batch windows, buffering any block tail decoded past `win_end` so
+/// consecutive windows never drop or double-count boundary documents.
+pub(crate) struct PersistentPostingCursor<'seg> {
+    cursor: quorix_index::ScopedPostingCursor<'seg>,
+    meta: TermMeta,
+    last_base_doc: Option<u32>,
+    pending_docs: [u32; BLOCK_LEN],
+    pending_tfs: [u32; BLOCK_LEN],
+    pending_pos: usize,
+    pending_len: usize,
+}
+
+impl<'seg> PersistentPostingCursor<'seg> {
+    #[inline]
+    pub(crate) fn open(postings: ScopedPostings<'seg>, meta: TermMeta) -> QuorixResult<Self> {
+        let cursor = postings.open_cursor(meta.to_term_posting_meta())?;
+        Ok(Self {
+            cursor,
+            meta,
+            last_base_doc: None,
+            pending_docs: [0_u32; BLOCK_LEN],
+            pending_tfs: [0_u32; BLOCK_LEN],
+            pending_pos: 0,
+            pending_len: 0,
+        })
+    }
+
+    #[inline]
+    fn ensure_monotonic(
+        &mut self,
+        postings: ScopedPostings<'seg>,
+        base_doc: u32,
+    ) -> QuorixResult<()> {
+        if self.last_base_doc.is_some_and(|last| base_doc <= last) {
+            self.cursor = postings.open_cursor(self.meta.to_term_posting_meta())?;
+            self.pending_pos = 0;
+            self.pending_len = 0;
+        }
+        self.last_base_doc = Some(base_doc);
+        Ok(())
+    }
+
+    /// Largest `scorer` bound over the postings that may lie in `[base_doc, last]`, read from the
+    /// skip-list impacts without decoding a posting block; `None` when there is none.
+    ///
+    /// Returns `Some(f32::INFINITY)` while the cursor holds a decoding error, so a failing term
+    /// is never skipped and the error surfaces when the window is evaluated.
+    fn window_score_bound(&self, scorer: &Bm25Scorer, base_doc: u32, last: u32) -> Option<f32> {
+        if self.cursor.error().is_some() {
+            return Some(f32::INFINITY);
+        }
+        let mut best: Option<f32> = None;
+        self.cursor.for_each_impact_in_range(base_doc, last, |imp| {
+            let s = scorer.tight_upper_bound(imp.freq, imp.norm);
+            best = Some(best.map_or(s, |b| b.max(s)));
+        });
+        best
+    }
+
+    /// Visits every live posting `(doc_id, freq)` in `[base_doc, win_end)`.
+    pub(crate) fn for_each_in_window(
+        &mut self,
+        postings: ScopedPostings<'seg>,
+        base_doc: u32,
+        win_end: u32,
+        dense_enough: bool,
+        mut visit: impl FnMut(u32, u32),
+    ) -> QuorixResult<()> {
+        self.ensure_monotonic(postings, base_doc)?;
+
+        if dense_enough {
+            let mut continued_from_pending = false;
+            if self.pending_pos < self.pending_len {
+                let mut i = self.pending_pos;
+                while i < self.pending_len {
+                    let d = self.pending_docs[i];
+                    if d < base_doc {
+                        i += 1;
+                        continue;
+                    }
+                    if d >= win_end {
+                        self.pending_pos = i;
+                        return Ok(());
+                    }
+                    continued_from_pending = true;
+                    visit(d, self.pending_tfs[i]);
+                    i += 1;
+                }
+                self.pending_pos = 0;
+                self.pending_len = 0;
+            }
+
+            if !continued_from_pending {
+                let landed = self.cursor.advance(base_doc);
+                if let Some(err) = self.cursor.error() {
+                    return Err(err.clone().into());
+                }
+                if landed == NO_MORE_DOCS || landed >= win_end {
+                    return Ok(());
+                }
+            }
+
+            let mut block_docs = [0_u32; BLOCK_LEN];
+            let mut block_tfs = [0_u32; BLOCK_LEN];
+            loop {
+                let n = self
+                    .cursor
+                    .decode_live_block(&mut block_docs, &mut block_tfs);
+                if n == 0 {
+                    break;
+                }
+                for i in 0..n {
+                    let d = block_docs[i];
+                    if d < base_doc {
+                        continue;
+                    }
+                    if d >= win_end {
+                        self.pending_docs[..n].copy_from_slice(&block_docs[..n]);
+                        self.pending_tfs[..n].copy_from_slice(&block_tfs[..n]);
+                        self.pending_pos = i;
+                        self.pending_len = n;
+                        if let Some(err) = self.cursor.error() {
+                            return Err(err.clone().into());
+                        }
+                        return Ok(());
+                    }
+                    visit(d, block_tfs[i]);
+                }
+            }
+            if let Some(err) = self.cursor.error() {
+                return Err(err.clone().into());
+            }
+            return Ok(());
+        }
+
+        self.pending_pos = 0;
+        self.pending_len = 0;
+        let mut d = self.cursor.advance(base_doc);
+        if let Some(err) = self.cursor.error() {
+            return Err(err.clone().into());
+        }
+        while d < win_end {
+            visit(d, self.cursor.freq());
+            d = self.cursor.next_doc();
+        }
+        if let Some(err) = self.cursor.error() {
+            return Err(err.clone().into());
+        }
+        Ok(())
+    }
+}
+
+struct MatchState<'seg> {
+    fid: Option<quorix_common::FieldId>,
+    no_match: bool,
+    tokens_empty: bool,
+    constant_score: bool,
+    tokens: Vec<String>,
+    /// Weight of every token (parallel to `tokens`); see [`plan_match_tokens`].
+    mults: Vec<u32>,
+    metas: Vec<Option<TermMeta>>,
+    cursors: Vec<Option<PersistentPostingCursor<'seg>>>,
+    scorers: Vec<Option<Bm25Scorer>>,
+    /// Position-grouped indices into `tokens` when the query analyzer emits synonyms
+    /// (`pos_inc == 0`). Empty on the standard non-synonym fast path.
+    synonym_groups: Vec<Vec<usize>>,
+    /// Cached blended BM25 scorer per synonym group (parallel to `synonym_groups`).
+    synonym_scorers: Vec<Option<Bm25Scorer>>,
+    required: usize,
+    norms: Option<&'seg [u8]>,
+}
+
+struct MatchCursorCache<'seg> {
+    states: FastHashMap<MatchCacheKey, MatchState<'seg>>,
+    /// Per-worker cursors indexed by [`ResolvedSegmentPlan::match_slots`] ordinal.
+    resolved_cursors: Vec<Vec<Option<PersistentPostingCursor<'seg>>>>,
+    /// Analyzed `(token, pos_inc)` lists keyed by `(analyzer_name, query_text)` so `multi_match`
+    /// analyzes shared query text once per unique analyzer across all fields.
+    analyzed_cache: FastHashMap<(String, String), Vec<AnalyzedTerm>>,
+    /// Per-worker numeric doc-values columns opened for [`RangeVerify`] filters, so the column's
+    /// block cache survives across windows.
+    range_columns: FastHashMap<quorix_common::FieldId, ScopedDocValues<'seg>>,
+}
+
+impl<'seg> MatchCursorCache<'seg> {
+    fn new() -> Self {
+        Self {
+            states: FastHashMap::new(),
+            resolved_cursors: Vec::new(),
+            analyzed_cache: FastHashMap::new(),
+            range_columns: FastHashMap::new(),
+        }
+    }
+}
+
+/// Read-only per-(segment, term) resolution shared across all windows and worker threads.
+#[derive(Clone, Copy)]
+struct ResolvedTermEntry<'seg> {
+    meta: TermMeta,
+    dense: Option<ScopedDenseBitset<'seg>>,
+}
+
+/// Read-only per-segment resolution for a `Query::Match` AST node.
+struct ResolvedMatchEntry<'seg> {
+    fid: Option<quorix_common::FieldId>,
+    postings: Option<ScopedPostings<'seg>>,
+    no_match: bool,
+    tokens_empty: bool,
+    constant_score: bool,
+    tokens: Vec<String>,
+    /// Weight of every token (parallel to `tokens`); see [`plan_match_tokens`].
+    mults: Vec<u32>,
+    terms: Vec<Option<ResolvedTermEntry<'seg>>>,
+    scorers: Vec<Option<Bm25Scorer>>,
+    synonym_groups: Vec<Vec<usize>>,
+    synonym_scorers: Vec<Option<Bm25Scorer>>,
+    required: usize,
+    norms: Option<&'seg [u8]>,
+}
+
+/// Read-only per-segment resolution for a `Query::Term` AST node.
+struct ResolvedTermNodeEntry<'seg> {
+    postings: Option<ScopedPostings<'seg>>,
+    resolved: Option<ResolvedTermEntry<'seg>>,
+    scorer: Option<Bm25Scorer>,
+    norms: Option<&'seg [u8]>,
+    is_const_score: bool,
+}
+
+/// Pre-resolved term dictionaries, `DENSE_BITSET` readers, BM25 scorers, and norms for a single
+/// `(plan, segment)` pair, created once before the window loop and shared read-only across all
+/// micro-batches and intra-segment worker threads.
+pub(crate) struct ResolvedSegmentPlan<'seg> {
+    match_slots: FastHashMap<usize, usize>,
+    matches: Vec<ResolvedMatchEntry<'seg>>,
+    term_nodes: FastHashMap<usize, ResolvedTermNodeEntry<'seg>>,
+    phrase_slots: FastHashMap<usize, usize>,
+    phrases: Vec<ResolvedPhraseEntry<'seg>>,
+    /// Per-segment evaluation plan of every `bool` node that has `filter` clauses, keyed by the
+    /// node address.
+    bool_entries: FastHashMap<usize, ResolvedBoolEntry>,
+    /// Addresses of the `range` nodes in [`Self::bool_entries`] that are verified against doc
+    /// values and therefore need no segment-wide bitset.
+    verified_ranges: FastHashSet<usize>,
+}
+
+/// Range filter that is checked against the numeric doc-values column of the documents that
+/// survive the other clauses of a window, instead of being materialized as a segment-wide bitset.
+struct RangeVerify {
+    /// Index of the range clause in [`BoolQuery::filter`].
+    filter_idx: usize,
+    fid: quorix_common::FieldId,
+    /// Bounds the column is compared against (float-family bounds normalized like the bitset path).
+    query: RangeQuery,
+}
+
+/// Evaluation plan of one `bool` node for one segment, decided once before the first window.
+struct ResolvedBoolEntry {
+    /// Indices into [`BoolQuery::filter`] in evaluation order, without the verified range.
+    filter_order: Vec<usize>,
+    verify: Option<RangeVerify>,
+}
+
+impl<'seg> ResolvedSegmentPlan<'seg> {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        plan: &Query,
+        segment: &'seg dyn SegmentReader,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        needs_score: bool,
+        term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+        seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+        bm25: Bm25Params,
+    ) -> QuorixResult<Self> {
+        let mut resolved = Self {
+            match_slots: FastHashMap::new(),
+            matches: Vec::new(),
+            term_nodes: FastHashMap::new(),
+            phrase_slots: FastHashMap::new(),
+            phrases: Vec::new(),
+            bool_entries: FastHashMap::new(),
+            verified_ranges: FastHashSet::default(),
+        };
+        let mut analyzed_cache: FastHashMap<(String, String), Vec<AnalyzedTerm>> =
+            FastHashMap::new();
+        let mut term_memo: FastHashMap<
+            (quorix_common::FieldId, Vec<u8>),
+            Option<ResolvedTermEntry<'seg>>,
+        > = FastHashMap::new();
+        let seg_ulid = segment.segment_ulid();
+        resolve_plan_node(
+            plan,
+            segment,
+            seg_ulid,
+            sec,
+            analyzers,
+            needs_score,
+            term_stat_cache,
+            seg_term_metas,
+            bm25,
+            &mut analyzed_cache,
+            &mut term_memo,
+            &mut resolved,
+        )?;
+        Ok(resolved)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_term<'seg>(
+    seg_ulid: SegmentUlid,
+    field: &str,
+    fid: quorix_common::FieldId,
+    dict: Option<&ScopedTermDict<'seg>>,
+    postings: Option<ScopedPostings<'seg>>,
+    term_bytes: &[u8],
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    term_memo: &mut FastHashMap<(quorix_common::FieldId, Vec<u8>), Option<ResolvedTermEntry<'seg>>>,
+) -> QuorixResult<Option<ResolvedTermEntry<'seg>>> {
+    let memo_key = (fid, term_bytes.to_vec());
+    if let Some(&cached) = term_memo.get(&memo_key) {
+        return Ok(cached);
+    }
+    let meta = if let Some(cached_meta) =
+        lookup_seg_term_meta(seg_term_metas, seg_ulid, field, term_bytes)
+    {
+        cached_meta
+    } else if let Some(d) = dict {
+        d.seek_exact(term_bytes)?
+    } else {
+        None
+    };
+    let entry = if let Some(m) = meta {
+        let dense = if m.container_mode == CONTAINER_MODE_DENSE_BITSET {
+            match postings {
+                Some(p) => Some(p.open_dense_bitset(m.to_term_posting_meta())?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        Some(ResolvedTermEntry { meta: m, dense })
+    } else {
+        None
+    };
+    term_memo.insert(memo_key, entry);
+    Ok(entry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_match_entry<'seg>(
+    q: &MatchQuery,
+    segment: &'seg dyn SegmentReader,
+    seg_ulid: SegmentUlid,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    needs_score: bool,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+    analyzed_cache: &mut FastHashMap<(String, String), Vec<AnalyzedTerm>>,
+    term_memo: &mut FastHashMap<(quorix_common::FieldId, Vec<u8>), Option<ResolvedTermEntry<'seg>>>,
+) -> QuorixResult<ResolvedMatchEntry<'seg>> {
+    let empty = |fid: Option<quorix_common::FieldId>, constant_score: bool| ResolvedMatchEntry {
+        fid,
+        postings: None,
+        no_match: true,
+        tokens_empty: false,
+        constant_score,
+        tokens: Vec::new(),
+        mults: Vec::new(),
+        terms: Vec::new(),
+        scorers: Vec::new(),
+        synonym_groups: Vec::new(),
+        synonym_scorers: Vec::new(),
+        required: 0,
+        norms: None,
+    };
+    let Some(fid) = segment.field_id_by_name(&q.field, sec) else {
+        return Ok(empty(None, false));
+    };
+    let field_info = segment.field_info(fid, sec);
+    let constant_score = field_info.is_some_and(|fi| is_constant_score_field_type(&fi.field_type));
+    let analyzer_name = q
+        .analyzer
+        .as_deref()
+        .or_else(|| field_info.and_then(|fi| fi.analyzer.as_deref()))
+        .unwrap_or(if constant_score {
+            "keyword"
+        } else {
+            "standard"
+        });
+    let tokens_with_pos =
+        analyze_and_dedup_cached(analyzers, analyzer_name, &q.query, analyzed_cache)?;
+    if tokens_with_pos.is_empty() {
+        let mut entry = empty(Some(fid), constant_score);
+        entry.no_match = false;
+        entry.tokens_empty = true;
+        return Ok(entry);
+    }
+    let PlannedMatchTokens {
+        tokens: unique_tokens,
+        mults,
+        synonym_groups,
+        clause_count,
+        required,
+    } = plan_match_tokens(tokens_with_pos, q);
+
+    let (Some(dict), Some(postings_view)) =
+        (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    else {
+        let mut entry = empty(Some(fid), constant_score);
+        if constant_score {
+            entry.no_match = false;
+        }
+        return Ok(entry);
+    };
+
+    let mut terms = Vec::with_capacity(unique_tokens.len());
+    for tok in &unique_tokens {
+        terms.push(resolve_single_term(
+            seg_ulid,
+            &q.field,
+            fid,
+            Some(&dict),
+            Some(postings_view),
+            tok.as_bytes(),
+            seg_term_metas,
+            term_memo,
+        )?);
+    }
+
+    let mut no_match = q.operator == MatchOperator::And && terms.iter().any(Option::is_none);
+    if required > clause_count.max(1) {
+        no_match = true;
+    }
+
+    let scorers = if needs_score && !constant_score && !no_match {
+        let mut out = Vec::with_capacity(unique_tokens.len());
+        for (idx, tok) in unique_tokens.iter().enumerate() {
+            if terms[idx].is_some() {
+                out.push(Some(bm25_scorer_from_cache(
+                    &q.field,
+                    tok.as_bytes(),
+                    weighted_boost(q.boost, mults[idx]),
+                    term_stat_cache,
+                    bm25,
+                )?));
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    } else {
+        vec![None; unique_tokens.len()]
+    };
+
+    let synonym_scorers =
+        if needs_score && !constant_score && !no_match && !synonym_groups.is_empty() {
+            let mut out = Vec::with_capacity(synonym_groups.len());
+            for group in &synonym_groups {
+                let mut blended_df = 0_u64;
+                let mut blended_field = ShardFieldStats::new(0, 0);
+                let mut any_present = false;
+                for &tok_idx in group {
+                    let Some(t_entry) = terms[tok_idx] else {
+                        continue;
+                    };
+                    any_present = true;
+                    let key = (q.field.clone(), unique_tokens[tok_idx].as_bytes().to_vec());
+                    if let Some(&(fs, df)) = term_stat_cache.get(&key) {
+                        blended_df = blended_df.max(df);
+                        if fs.doc_count > blended_field.doc_count {
+                            blended_field = fs;
+                        }
+                    } else {
+                        blended_df = blended_df.max(u64::from(t_entry.meta.doc_freq));
+                    }
+                }
+                if any_present {
+                    let safe_field = if blended_field.doc_count == 0 {
+                        ShardFieldStats::new(1, 1)
+                    } else {
+                        blended_field
+                    };
+                    let safe_df = blended_df.min(safe_field.doc_count);
+                    let bm25_stats = TermBm25Stats::new(safe_field, safe_df, q.boost);
+                    out.push(Some(Bm25Scorer::new(bm25, bm25_stats)?));
+                } else {
+                    out.push(None);
+                }
+            }
+            out
+        } else {
+            vec![None; synonym_groups.len()]
+        };
+
+    let norms = if constant_score {
+        None
+    } else {
+        segment.norms(fid, sec)
+    };
+    Ok(ResolvedMatchEntry {
+        fid: Some(fid),
+        postings: Some(postings_view),
+        no_match,
+        tokens_empty: false,
+        constant_score,
+        tokens: unique_tokens,
+        mults,
+        terms,
+        scorers,
+        synonym_groups,
+        synonym_scorers,
+        required,
+        norms,
+    })
+}
+
+/// Number of documents a resolved required clause can match in the segment at most, or `None`
+/// when the clause is not a plain `term` / `match` over postings.
+fn required_clause_doc_bound(clause: &Query, resolved: &ResolvedSegmentPlan<'_>) -> Option<u64> {
+    match clause {
+        Query::Term(t) => {
+            let entry = resolved.term_nodes.get(&std::ptr::from_ref(t).addr())?;
+            entry.postings?;
+            Some(entry.resolved.map_or(0, |r| u64::from(r.meta.doc_freq)))
+        }
+        Query::Match(m) => {
+            let slot = *resolved.match_slots.get(&std::ptr::from_ref(m).addr())?;
+            let entry = &resolved.matches[slot];
+            if entry.no_match {
+                return Some(0);
+            }
+            if entry.tokens_empty || !entry.synonym_groups.is_empty() || entry.postings.is_none() {
+                return None;
+            }
+            let dfs = entry
+                .terms
+                .iter()
+                .map(|t| t.map_or(0, |r| u64::from(r.meta.doc_freq)));
+            match m.operator {
+                MatchOperator::And => dfs.min(),
+                MatchOperator::Or if entry.required <= 1 => Some(dfs.sum()),
+                MatchOperator::Or => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `true` when a range bound is a raw string, which numeric and date fields reject (or coerce)
+/// while the range is evaluated.
+fn range_has_keyword_bound(q: &RangeQuery) -> bool {
+    matches!(
+        q.lower,
+        RangeBound::Included(crate::dsl::RangeValue::Keyword(_))
+            | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(_))
+    ) || matches!(
+        q.upper,
+        RangeBound::Included(crate::dsl::RangeValue::Keyword(_))
+            | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(_))
+    )
+}
+
+/// Decides whether the range filter `q` is cheaper to check per surviving document than to
+/// materialize: the numeric column must be single-valued, the BKD point count of the range must
+/// be exact and at least `8 * min_required_docs`, and no bitset for the range may be cached yet.
+/// Every other case keeps the bitset path, so its results and errors stay the reference.
+fn range_verify_candidate(
+    q: &RangeQuery,
+    filter_idx: usize,
+    min_required_docs: u64,
+    segment: &dyn SegmentReader,
+    seg_ulid: SegmentUlid,
+    sec: &SecurityContext,
+) -> Option<RangeVerify> {
+    use quorix_index::BkdKeyKind;
+
+    if range_has_keyword_bound(q) {
+        return None;
+    }
+    let fid = segment.field_id_by_name(&q.field, sec)?;
+    let family =
+        crate::float_lit::FloatFamily::from_field_type(&segment.field_info(fid, sec)?.field_type);
+    let query = match family {
+        Some(f) => crate::float_lit::normalize_range(f, q).ok()?,
+        None => q.clone(),
+    };
+    if family.is_some() && crate::float_lit::range_touches_zero(&query) {
+        // The bitset path scans these with the total order (`-0.0 < +0.0`).
+        return None;
+    }
+    let dv = segment
+        .doc_values(fid, sec)
+        .filter(ScopedDocValues::is_numeric)?;
+    if dv.is_multi_valued() {
+        return None;
+    }
+    let bkd = segment.bkd_tree(fid, sec)?;
+    // Only without deletions or DLS is the exact count an O(log n) tree walk.
+    bkd.point_count_shortcut()?;
+    let paired = matches!(
+        (bkd.key_kind(), dv.raw_column_kind()),
+        (BkdKeyKind::I64, ColumnKind::NumericI64)
+            | (BkdKeyKind::U64, ColumnKind::NumericU64)
+            | (BkdKeyKind::F64, ColumnKind::NumericF64)
+            | (BkdKeyKind::DateMillis, ColumnKind::DateMillis)
+    );
+    if !paired {
+        return None;
+    }
+    let bkd_q = query.to_bkd_query(bkd.key_kind())?;
+    let matched = bkd.count_range(&bkd_q).ok()?;
+    if min_required_docs.saturating_mul(8) > matched {
+        return None;
+    }
+    let cached = segment_filter_cache_get(
+        seg_ulid,
+        FilterCacheKey::Range(RangeCacheKey::from_query(q)),
+        sec,
+    );
+    if cached.is_some() {
+        return None;
+    }
+    Some(RangeVerify {
+        filter_idx,
+        fid,
+        query,
+    })
+}
+
+/// `true` when `clause` is a `term` or `range` over a float-family field whose literal the
+/// window evaluator rejects with a validation error (non-finite bound, non-numeric term).
+fn float_clause_fails_validation(
+    clause: &Query,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> bool {
+    let field = match clause {
+        Query::Term(t) => &t.field,
+        Query::Range(r) => &r.field,
+        _ => return false,
+    };
+    let Some(family) = segment
+        .field_id_by_name(field, sec)
+        .and_then(|fid| segment.field_info(fid, sec))
+        .and_then(|fi| crate::float_lit::FloatFamily::from_field_type(&fi.field_type))
+    else {
+        return false;
+    };
+    match clause {
+        Query::Term(t) => crate::float_lit::term_target(family, &t.value).is_err(),
+        Query::Range(r) => crate::float_lit::normalize_range(family, r).is_err(),
+        _ => false,
+    }
+}
+
+/// Builds the per-segment evaluation plan of `b`: the order of its `filter` clauses and the range
+/// filter (if any) to verify against doc values.
+///
+/// Bitset-backed clauses run first, `term` clauses by ascending document frequency so the
+/// rarest one empties a window earliest. The order is only changed when every such clause is a
+/// `term` over postings or a range without string bounds that cannot raise a validation error
+/// (a float-family bound or term literal that `float_lit` rejects); any other clause could raise
+/// one that an earlier empty window would hide.
+fn resolve_bool_entry(
+    b: &BoolQuery,
+    segment: &dyn SegmentReader,
+    seg_ulid: SegmentUlid,
+    sec: &SecurityContext,
+    resolved: &ResolvedSegmentPlan<'_>,
+) -> Option<ResolvedBoolEntry> {
+    if b.filter.is_empty() {
+        return None;
+    }
+    let mut bitset_backed: Vec<(usize, u8, u64)> = Vec::new();
+    let mut other: Vec<usize> = Vec::new();
+    let mut reorder = true;
+    for (idx, clause) in b.filter.iter().enumerate() {
+        if filter_cost_class(clause) != 0 {
+            other.push(idx);
+            continue;
+        }
+        if float_clause_fails_validation(clause, segment, sec) {
+            reorder = false;
+        }
+        match clause {
+            Query::Term(t) => match resolved.term_nodes.get(&std::ptr::from_ref(t).addr()) {
+                Some(entry) => {
+                    let est = if entry.postings.is_some() {
+                        entry.resolved.map_or(0, |r| u64::from(r.meta.doc_freq))
+                    } else {
+                        u64::MAX
+                    };
+                    bitset_backed.push((idx, 0, est));
+                }
+                None => {
+                    reorder = false;
+                    bitset_backed.push((idx, 1, 0));
+                }
+            },
+            Query::Range(r) if !range_has_keyword_bound(r) => bitset_backed.push((idx, 1, 0)),
+            _ => {
+                reorder = false;
+                bitset_backed.push((idx, 1, 0));
+            }
+        }
+    }
+    if reorder {
+        bitset_backed.sort_by_key(|&(idx, group, est)| (group, est, idx));
+    }
+
+    let min_required_docs = b
+        .must
+        .iter()
+        .chain(&b.filter)
+        .filter_map(|c| required_clause_doc_bound(c, resolved))
+        .min();
+    let verify = min_required_docs.and_then(|min_docs| {
+        b.filter
+            .iter()
+            .enumerate()
+            .find_map(|(idx, clause)| match clause {
+                Query::Range(r) => range_verify_candidate(r, idx, min_docs, segment, seg_ulid, sec),
+                _ => None,
+            })
+    });
+    let verified_idx = verify.as_ref().map(|v| v.filter_idx);
+    let filter_order = bitset_backed
+        .into_iter()
+        .map(|(idx, _, _)| idx)
+        .chain(other)
+        .filter(|&idx| Some(idx) != verified_idx)
+        .collect();
+    Some(ResolvedBoolEntry {
+        filter_order,
+        verify,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_plan_node<'seg>(
+    query: &Query,
+    segment: &'seg dyn SegmentReader,
+    seg_ulid: SegmentUlid,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    needs_score: bool,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+    analyzed_cache: &mut FastHashMap<(String, String), Vec<AnalyzedTerm>>,
+    term_memo: &mut FastHashMap<(quorix_common::FieldId, Vec<u8>), Option<ResolvedTermEntry<'seg>>>,
+    out: &mut ResolvedSegmentPlan<'seg>,
+) -> QuorixResult<()> {
+    match query {
+        Query::Match(q) => {
+            let addr = std::ptr::from_ref(q).addr();
+            if !out.match_slots.contains_key(&addr) {
+                let entry = resolve_match_entry(
+                    q,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    needs_score,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                )?;
+                let slot = out.matches.len();
+                out.matches.push(entry);
+                out.match_slots.insert(addr, slot);
+            }
+        }
+        Query::Term(q) => {
+            let addr = std::ptr::from_ref(q).addr();
+            if !out.term_nodes.contains_key(&addr)
+                && let Some(fid) = segment.field_id_by_name(&q.field, sec)
+            {
+                let field_type = segment
+                    .field_info(fid, sec)
+                    .map(|fi| fi.field_type.as_str())
+                    .unwrap_or("");
+                if !matches!(field_type, "date" | "date_nanos") {
+                    let is_const_score = is_constant_score_field_type(field_type);
+                    let term_str = q.value.as_term_string();
+                    let is_cidr = field_type == "ip" && term_str.contains('/');
+                    if !is_cidr {
+                        let dict = segment.term_dict(fid, sec);
+                        let postings = segment.postings(fid, sec);
+                        let resolved = if dict.is_some() && postings.is_some() {
+                            resolve_single_term(
+                                seg_ulid,
+                                &q.field,
+                                fid,
+                                dict.as_ref(),
+                                postings,
+                                term_str.as_bytes(),
+                                seg_term_metas,
+                                term_memo,
+                            )?
+                        } else {
+                            None
+                        };
+                        let scorer = if needs_score && !is_const_score && resolved.is_some() {
+                            Some(bm25_scorer_from_cache(
+                                &q.field,
+                                term_str.as_bytes(),
+                                q.boost,
+                                term_stat_cache,
+                                bm25,
+                            )?)
+                        } else {
+                            None
+                        };
+                        let norms = if needs_score && !is_const_score && resolved.is_some() {
+                            segment.norms(fid, sec)
+                        } else {
+                            None
+                        };
+                        out.term_nodes.insert(
+                            addr,
+                            ResolvedTermNodeEntry {
+                                postings,
+                                resolved,
+                                scorer,
+                                norms,
+                                is_const_score,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Query::MatchPhrase(q) => {
+            let trimmed = q.query.trim();
+            let is_single_numeric = !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_whitespace)
+                && segment
+                    .field_id_by_name(&q.field, sec)
+                    .and_then(|fid| segment.field_info(fid, sec))
+                    .is_some_and(|fi| is_numeric_field_type(&fi.field_type));
+            if !is_single_numeric {
+                let addr = std::ptr::from_ref(q).addr();
+                if !out.phrase_slots.contains_key(&addr) {
+                    let entry = resolve_match_phrase_entry(
+                        q,
+                        segment,
+                        sec,
+                        analyzers,
+                        bm25,
+                        term_stat_cache,
+                    )?;
+                    let slot = out.phrases.len();
+                    out.phrases.push(entry);
+                    out.phrase_slots.insert(addr, slot);
+                }
+            }
+        }
+        Query::MatchPhrasePrefix(q) => {
+            let addr = std::ptr::from_ref(q).addr();
+            if !out.phrase_slots.contains_key(&addr) {
+                let entry = resolve_match_phrase_prefix_entry(
+                    q,
+                    segment,
+                    sec,
+                    analyzers,
+                    bm25,
+                    term_stat_cache,
+                )?;
+                let slot = out.phrases.len();
+                out.phrases.push(entry);
+                out.phrase_slots.insert(addr, slot);
+            }
+        }
+        Query::Bool(b) => {
+            for c in &b.must {
+                resolve_plan_node(
+                    c,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    needs_score,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                    out,
+                )?;
+            }
+            for c in &b.should {
+                resolve_plan_node(
+                    c,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    needs_score,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                    out,
+                )?;
+            }
+            for c in &b.filter {
+                resolve_plan_node(
+                    c,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    false,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                    out,
+                )?;
+            }
+            for c in &b.must_not {
+                resolve_plan_node(
+                    c,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    false,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                    out,
+                )?;
+            }
+            let addr = std::ptr::from_ref(b).addr();
+            if !out.bool_entries.contains_key(&addr)
+                && let Some(entry) = resolve_bool_entry(b, segment, seg_ulid, sec, out)
+            {
+                if let Some(v) = &entry.verify
+                    && let Some(Query::Range(r)) = b.filter.get(v.filter_idx)
+                {
+                    out.verified_ranges.insert(std::ptr::from_ref(r).addr());
+                }
+                out.bool_entries.insert(addr, entry);
+            }
+        }
+        Query::ConstantScore(q) => {
+            resolve_plan_node(
+                &q.filter,
+                segment,
+                seg_ulid,
+                sec,
+                analyzers,
+                false,
+                term_stat_cache,
+                seg_term_metas,
+                bm25,
+                analyzed_cache,
+                term_memo,
+                out,
+            )?;
+        }
+        Query::Boosting(q) => {
+            resolve_plan_node(
+                &q.positive,
+                segment,
+                seg_ulid,
+                sec,
+                analyzers,
+                needs_score,
+                term_stat_cache,
+                seg_term_metas,
+                bm25,
+                analyzed_cache,
+                term_memo,
+                out,
+            )?;
+            resolve_plan_node(
+                &q.negative,
+                segment,
+                seg_ulid,
+                sec,
+                analyzers,
+                needs_score,
+                term_stat_cache,
+                seg_term_metas,
+                bm25,
+                analyzed_cache,
+                term_memo,
+                out,
+            )?;
+        }
+        Query::DisMax(q) => {
+            for c in &q.queries {
+                resolve_plan_node(
+                    c,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    needs_score,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                    out,
+                )?;
+            }
+        }
+        Query::FunctionScore(q) => {
+            let child_score = needs_score || q.min_score.is_some();
+            resolve_plan_node(
+                &q.query,
+                segment,
+                seg_ulid,
+                sec,
+                analyzers,
+                child_score,
+                term_stat_cache,
+                seg_term_metas,
+                bm25,
+                analyzed_cache,
+                term_memo,
+                out,
+            )?;
+            for f in &q.functions {
+                if let Some(filter) = &f.filter {
+                    resolve_plan_node(
+                        filter,
+                        segment,
+                        seg_ulid,
+                        sec,
+                        analyzers,
+                        false,
+                        term_stat_cache,
+                        seg_term_metas,
+                        bm25,
+                        analyzed_cache,
+                        term_memo,
+                        out,
+                    )?;
+                }
+            }
+        }
+        Query::ScriptScore(q) => {
+            resolve_plan_node(
+                &q.query,
+                segment,
+                seg_ulid,
+                sec,
+                analyzers,
+                needs_score,
+                term_stat_cache,
+                seg_term_metas,
+                bm25,
+                analyzed_cache,
+                term_memo,
+                out,
+            )?;
+        }
+        Query::Pinned(q) => {
+            resolve_plan_node(
+                &q.organic,
+                segment,
+                seg_ulid,
+                sec,
+                analyzers,
+                needs_score,
+                term_stat_cache,
+                seg_term_metas,
+                bm25,
+                analyzed_cache,
+                term_memo,
+                out,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reusable per-worker scratch buffers that eliminate per-window/per-term stack zeroing.
+struct WindowScratch {
+    tfs: [u32; MICRO_BATCH_DOCS],
+    active_docs: ActiveDocIds,
+    active_tfs: [u32; MICRO_BATCH_DOCS],
+    norms_tail: [u8; MICRO_BATCH_DOCS],
+    norms_tail_dirty: bool,
+    score_pool: Vec<ScoreBuffer>,
+    dummy_pool: Vec<ScoreBuffer>,
+    /// Boxed score buffers whose content is irrelevant (filter / `must_not` / non-scoring runs).
+    dummy_boxes: Vec<Box<ScoreBuffer>>,
+    /// Boxed score buffers that are all zero while they sit in the pool.
+    clean_boxes: Vec<Box<ScoreBuffer>>,
+    /// Per-segment memo of resolved filter bitsets, looked up without hashing or allocating.
+    filter_memo: FilterMemo,
+}
+
+/// Maximum entries per [`FilterMemo`] list; further filters use the regular caches.
+const FILTER_MEMO_MAX: usize = 16;
+
+/// Small linear memo in front of the hashed filter caches: the same range / term filter is
+/// evaluated once per 1024-doc window, and building its cache key (string clones plus hashing)
+/// per window cost more than slicing the cached bitset. Entries are compared structurally, so a
+/// temporary rewritten query node that reuses an address can never alias another filter.
+#[derive(Default)]
+struct FilterMemo {
+    ranges: Vec<(RangeCacheKey, Arc<FixedBitset>)>,
+    terms: Vec<(String, TermValue, Arc<FixedBitset>)>,
+    float_terms: Vec<(String, TermValue, quorix_common::FieldId, f64)>,
+}
+
+fn range_value_matches(k: &RangeValueKey, v: &crate::dsl::RangeValue) -> bool {
+    match (k, v) {
+        (RangeValueKey::Int(a), crate::dsl::RangeValue::Int(b)) => a == b,
+        (RangeValueKey::Uint(a), crate::dsl::RangeValue::Uint(b)) => a == b,
+        (RangeValueKey::Float(a), crate::dsl::RangeValue::Float(b)) => *a == b.to_bits(),
+        (RangeValueKey::DateMillis(a), crate::dsl::RangeValue::DateMillis(b)) => a == b,
+        (RangeValueKey::Keyword(a), crate::dsl::RangeValue::Keyword(b)) => {
+            a.as_slice() == b.as_bytes()
+        }
+        _ => false,
+    }
+}
+
+fn range_bound_matches(k: &RangeBoundKey, b: &RangeBound) -> bool {
+    match (k, b) {
+        (RangeBoundKey::Unbounded, RangeBound::Unbounded) => true,
+        (RangeBoundKey::Included(a), RangeBound::Included(v))
+        | (RangeBoundKey::Excluded(a), RangeBound::Excluded(v)) => range_value_matches(a, v),
+        _ => false,
+    }
+}
+
+/// Bit-exact structural equality (so `-0.0` and `+0.0` stay distinct).
+fn term_value_same(a: &TermValue, b: &TermValue) -> bool {
+    match (a, b) {
+        (TermValue::String(x), TermValue::String(y)) => x == y,
+        (TermValue::Int(x), TermValue::Int(y)) => x == y,
+        (TermValue::Uint(x), TermValue::Uint(y)) => x == y,
+        (TermValue::Float(x), TermValue::Float(y)) => x.to_bits() == y.to_bits(),
+        (TermValue::Bool(x), TermValue::Bool(y)) => x == y,
+        _ => false,
+    }
+}
+
+impl FilterMemo {
+    #[inline]
+    fn range_lookup(&self, q: &RangeQuery) -> Option<&Arc<FixedBitset>> {
+        self.ranges
+            .iter()
+            .find(|(k, _)| {
+                k.field == q.field
+                    && range_bound_matches(&k.lower, &q.lower)
+                    && range_bound_matches(&k.upper, &q.upper)
+            })
+            .map(|(_, bs)| bs)
+    }
+
+    fn range_insert(&mut self, key: &RangeCacheKey, bitset: &Arc<FixedBitset>) {
+        if self.ranges.len() < FILTER_MEMO_MAX && !self.ranges.iter().any(|(k, _)| k == key) {
+            self.ranges.push((key.clone(), Arc::clone(bitset)));
+        }
+    }
+
+    #[inline]
+    fn term_lookup(&self, field: &str, value: &TermValue) -> Option<&Arc<FixedBitset>> {
+        self.terms
+            .iter()
+            .find(|(f, v, _)| f == field && term_value_same(v, value))
+            .map(|(_, _, bs)| bs)
+    }
+
+    fn term_insert(&mut self, field: &str, value: &TermValue, bitset: &Arc<FixedBitset>) {
+        if self.terms.len() < FILTER_MEMO_MAX && self.term_lookup(field, value).is_none() {
+            self.terms
+                .push((field.to_owned(), value.clone(), Arc::clone(bitset)));
+        }
+    }
+
+    #[inline]
+    fn float_lookup(
+        &self,
+        field: &str,
+        value: &TermValue,
+    ) -> Option<(quorix_common::FieldId, f64)> {
+        self.float_terms
+            .iter()
+            .find(|(f, v, _, _)| f == field && term_value_same(v, value))
+            .map(|&(_, _, fid, target)| (fid, target))
+    }
+
+    fn float_insert(
+        &mut self,
+        field: &str,
+        value: &TermValue,
+        fid: quorix_common::FieldId,
+        target: f64,
+    ) {
+        if self.float_terms.len() < FILTER_MEMO_MAX && self.float_lookup(field, value).is_none() {
+            self.float_terms
+                .push((field.to_owned(), value.clone(), fid, target));
+        }
+    }
+}
+
+impl WindowScratch {
+    fn new() -> Self {
+        Self {
+            tfs: [0_u32; MICRO_BATCH_DOCS],
+            active_docs: ActiveDocIds::new(),
+            active_tfs: [0_u32; MICRO_BATCH_DOCS],
+            norms_tail: [OMITTED_NORM_BYTE; MICRO_BATCH_DOCS],
+            norms_tail_dirty: false,
+            score_pool: Vec::new(),
+            dummy_pool: Vec::new(),
+            dummy_boxes: Vec::new(),
+            clean_boxes: Vec::new(),
+            filter_memo: FilterMemo::default(),
+        }
+    }
+
+    /// Takes a score buffer whose content must not be read (no zeroing, no 4 KiB copy).
+    #[inline]
+    fn take_dummy_box(&mut self) -> Box<ScoreBuffer> {
+        self.dummy_boxes
+            .pop()
+            .unwrap_or_else(|| Box::new(ScoreBuffer::new()))
+    }
+
+    #[inline]
+    fn give_dummy_box(&mut self, buf: Box<ScoreBuffer>) {
+        self.dummy_boxes.push(buf);
+    }
+
+    /// Takes an all-zero score buffer.
+    #[inline]
+    fn take_clean_box(&mut self) -> Box<ScoreBuffer> {
+        self.clean_boxes
+            .pop()
+            .unwrap_or_else(|| Box::new(ScoreBuffer::new()))
+    }
+
+    /// Returns a buffer to the clean pool after zeroing only the slots that may have been
+    /// written: the active slots of `written_within` when the writers are known to touch only
+    /// masked slots, otherwise the whole buffer.
+    #[inline]
+    fn give_clean_box(
+        &mut self,
+        mut buf: Box<ScoreBuffer>,
+        written_within: Option<&SelectionMask>,
+    ) {
+        match written_within {
+            Some(mask) => mask.for_each_active(|rel| buf.0[rel as usize] = 0.0),
+            None => buf.clear(),
+        }
+        self.clean_boxes.push(buf);
+    }
+
+    #[inline]
+    fn take_score_buf(&mut self) -> ScoreBuffer {
+        self.score_pool.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    fn return_score_buf(&mut self, buf: ScoreBuffer) {
+        self.score_pool.push(buf);
+    }
+
+    #[inline]
+    fn take_dummy_buf(&mut self) -> ScoreBuffer {
+        self.dummy_pool.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    fn return_dummy_buf(&mut self, buf: ScoreBuffer) {
+        self.dummy_pool.push(buf);
+    }
+}
+
+#[inline]
+fn query_only_writes_masked_scores(q: &Query) -> bool {
+    match q {
+        Query::MatchAll(_) | Query::MatchNone(_) | Query::Term(_) | Query::Match(_) => true,
+        Query::DisMax(d) => d.queries.iter().all(query_only_writes_masked_scores),
+        Query::Bool(b) => {
+            b.must.iter().all(query_only_writes_masked_scores)
+                && b.should.iter().all(query_only_writes_masked_scores)
+        }
+        _ => false,
+    }
+}
+
+/// One analyzed query term: `mult` counts how often the term occurs in the query text (`1` for
+/// the members of a synonym group, which are never merged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnalyzedTerm {
+    text: String,
+    pos_inc: u32,
+    mult: u32,
+}
+
+/// `boost * mult` for a term that occurs `mult` times in a `match` query. A repeated `SHOULD` /
+/// `MUST` clause is merged by Lucene's `BooleanQuery` rewrite into one clause with the summed
+/// boost, which is also the score of `mult` separate identical clauses.
+#[inline]
+fn weighted_boost(boost: f32, mult: u32) -> f32 {
+    if mult <= 1 {
+        boost
+    } else {
+        boost * mult as f32
+    }
+}
+
+/// Query tokens of a `match` query after duplicate handling.
+struct PlannedMatchTokens {
+    tokens: Vec<String>,
+    /// Weight of every token: the number of query-text occurrences merged into it.
+    mults: Vec<u32>,
+    /// Position-grouped indices into `tokens` when the analyzer emits synonyms.
+    synonym_groups: Vec<Vec<usize>>,
+    /// Number of Lucene clauses the query text produces (duplicates included).
+    clause_count: usize,
+    /// Resolved `minimum_should_match` (`1` for `operator: and`, `usize::MAX` if unsatisfiable).
+    required: usize,
+}
+
+/// Applies Lucene's `BooleanQuery` duplicate-clause semantics to the analyzed tokens of `q`:
+/// repeated terms keep counting (`clause_count` includes them), and
+/// * `operator: and`, or `or` with `required <= 1`: duplicates merge into one clause whose boost is
+///   multiplied by the number of occurrences (`mults`),
+/// * `or` with `required > 1`: duplicates stay separate clauses so each one counts towards
+///   `minimum_should_match` and adds its own score.
+fn plan_match_tokens(analyzed: Vec<AnalyzedTerm>, q: &MatchQuery) -> PlannedMatchTokens {
+    let has_synonym_groups = analyzed.iter().skip(1).any(|t| t.pos_inc == 0);
+    let mut tokens: Vec<String> = Vec::with_capacity(analyzed.len());
+    let mut mults: Vec<u32> = Vec::with_capacity(analyzed.len());
+    let mut synonym_groups: Vec<Vec<usize>> = Vec::new();
+    if has_synonym_groups {
+        for t in analyzed {
+            let idx = tokens.len();
+            tokens.push(t.text);
+            mults.push(1);
+            if t.pos_inc == 0 && !synonym_groups.is_empty() {
+                synonym_groups.last_mut().unwrap().push(idx);
+            } else {
+                synonym_groups.push(vec![idx]);
+            }
+        }
+        let clause_count = synonym_groups.len();
+        let required = resolve_match_required(q, clause_count);
+        return PlannedMatchTokens {
+            tokens,
+            mults,
+            synonym_groups,
+            clause_count,
+            required,
+        };
+    }
+    let clause_count: usize = analyzed.iter().map(|t| t.mult as usize).sum();
+    let required = resolve_match_required(q, clause_count);
+    let separate = q.operator == MatchOperator::Or && required > 1;
+    for t in analyzed {
+        if separate {
+            for _ in 1..t.mult {
+                tokens.push(t.text.clone());
+                mults.push(1);
+            }
+            tokens.push(t.text);
+            mults.push(1);
+        } else {
+            tokens.push(t.text);
+            mults.push(t.mult);
+        }
+    }
+    PlannedMatchTokens {
+        tokens,
+        mults,
+        synonym_groups,
+        clause_count,
+        required,
+    }
+}
+
+/// Required clause count of `q` (`1` for `operator: and`); `usize::MAX` when nothing can match.
+fn resolve_match_required(q: &MatchQuery, clause_count: usize) -> usize {
+    match required_text_clauses(q.minimum_should_match.as_ref(), q.operator, clause_count) {
+        None => usize::MAX,
+        Some(required) if q.operator == MatchOperator::Or => required,
+        Some(_) => 1,
+    }
+}
+
+/// Analyzes `query_text`. Without synonyms the tokens are merged per distinct text in first-seen
+/// order and carry their occurrence count in `mult`; synonym groups keep their structure.
+fn analyze_and_dedup_cached(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    query_text: &str,
+    analyzed_cache: &mut FastHashMap<(String, String), Vec<AnalyzedTerm>>,
+) -> QuorixResult<Vec<AnalyzedTerm>> {
+    if let Some(cached) = analyzed_cache.get(&(analyzer_name.to_owned(), query_text.to_owned())) {
+        return Ok(cached.clone());
+    }
+    let tokens = analyze_query_tokens_with_pos(analyzers, analyzer_name, query_text)?;
+    let has_synonyms = tokens.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0);
+    let analyzed: Vec<AnalyzedTerm> = if has_synonyms {
+        let mut out: Vec<AnalyzedTerm> = Vec::with_capacity(tokens.len());
+        let mut group_seen: FastHashSet<String> = FastHashSet::new();
+        for (tok, pos_inc) in tokens {
+            if pos_inc != 0 || out.is_empty() {
+                group_seen.clear();
+                group_seen.insert(tok.clone());
+                out.push(AnalyzedTerm {
+                    text: tok,
+                    pos_inc: 1,
+                    mult: 1,
+                });
+            } else if group_seen.insert(tok.clone()) {
+                out.push(AnalyzedTerm {
+                    text: tok,
+                    pos_inc: 0,
+                    mult: 1,
+                });
+            }
+        }
+        out
+    } else {
+        let mut out: Vec<AnalyzedTerm> = Vec::with_capacity(tokens.len());
+        let mut seen: FastHashMap<String, usize> = FastHashMap::default();
+        for (tok, _) in tokens {
+            if let Some(&idx) = seen.get(&tok) {
+                out[idx].mult = out[idx].mult.saturating_add(1);
+            } else {
+                seen.insert(tok.clone(), out.len());
+                out.push(AnalyzedTerm {
+                    text: tok,
+                    pos_inc: 1,
+                    mult: 1,
+                });
+            }
+        }
+        out
+    };
+    analyzed_cache.insert(
+        (analyzer_name.to_owned(), query_text.to_owned()),
+        analyzed.clone(),
+    );
+    Ok(analyzed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TermFilterCacheKey {
+    field: String,
+    term: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FilterCacheKey {
+    Range(RangeCacheKey),
+    Term(TermFilterCacheKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SegmentFilterCacheKey {
+    segment_ulid: SegmentUlid,
+    filter_key: FilterCacheKey,
+}
+
+const SEGMENT_FILTER_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Total bitset payload the process-wide segment filter cache may retain (64 MiB).
+const SEGMENT_FILTER_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// A single bitset larger than `1/8` of the byte budget (8 MiB) is never cached, so one huge
+/// segment cannot evict the whole cache.
+const SEGMENT_FILTER_CACHE_MAX_ENTRY_BYTES: usize = SEGMENT_FILTER_CACHE_MAX_BYTES / 8;
+
+#[inline]
+fn bitset_payload_bytes(bitset: &FixedBitset) -> usize {
+    std::mem::size_of_val(bitset.as_words())
+}
+
+/// Bounded Lucene-style segment filter bitset cache keyed by `(SegmentUlid, FilterCacheKey)`.
+///
+/// Bounded both by entry count and by total bitset bytes (FIFO eviction), and it refuses
+/// bitsets above a per-entry byte limit.
+///
+/// Immutable `.qseg` postings, BKD trees, and DocValues do not bake deletions in (tombstones are
+/// masked via `effective_live_docs` prior to query evaluation). Read/write access is strictly
+/// gated by `!sec.has_dls()` so DLS-scoped requests fail closed without touching shared state.
+struct SegmentFilterBitsetCache {
+    order: VecDeque<SegmentFilterCacheKey>,
+    entries: FastHashMap<SegmentFilterCacheKey, Arc<FixedBitset>>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl SegmentFilterBitsetCache {
+    fn new() -> Self {
+        Self::with_limits(
+            SEGMENT_FILTER_CACHE_MAX_ENTRIES,
+            SEGMENT_FILTER_CACHE_MAX_BYTES,
+            SEGMENT_FILTER_CACHE_MAX_ENTRY_BYTES,
+        )
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: FastHashMap::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            max_entry_bytes: max_entry_bytes.min(max_bytes),
+        }
+    }
+
+    fn get(&self, key: &SegmentFilterCacheKey) -> Option<Arc<FixedBitset>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: SegmentFilterCacheKey, bitset: Arc<FixedBitset>) {
+        let size = bitset_payload_bytes(&bitset);
+        if size > self.max_entry_bytes || self.entries.contains_key(&key) {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= self.max_entries || self.bytes + size > self.max_bytes)
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evicted) {
+                self.bytes -= bitset_payload_bytes(&old);
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, bitset);
+    }
+}
+
+fn segment_filter_cache() -> &'static RwLock<SegmentFilterBitsetCache> {
+    static CACHE: OnceLock<RwLock<SegmentFilterBitsetCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(SegmentFilterBitsetCache::new()))
+}
+
+#[inline]
+fn segment_filter_cache_get(
+    segment_ulid: SegmentUlid,
+    filter_key: FilterCacheKey,
+    sec: &SecurityContext,
+) -> Option<Arc<FixedBitset>> {
+    if sec.has_dls() {
+        return None;
+    }
+    let key = SegmentFilterCacheKey {
+        segment_ulid,
+        filter_key,
+    };
+    let guard = segment_filter_cache().read().ok()?;
+    guard.get(&key)
+}
+
+#[inline]
+fn segment_filter_cache_insert(
+    segment_ulid: SegmentUlid,
+    filter_key: FilterCacheKey,
+    bitset: Arc<FixedBitset>,
+    sec: &SecurityContext,
+) {
+    if sec.has_dls() {
+        return;
+    }
+    let key = SegmentFilterCacheKey {
+        segment_ulid,
+        filter_key,
+    };
+    if let Ok(mut guard) = segment_filter_cache().write() {
+        guard.insert(key, bitset);
+    }
+}
+
+/// Atomics and key space shared by every [`CompetitivePruningState`] view of one query.
+struct PruningShared {
+    packed_threshold: AtomicU64,
+    global_hits: AtomicU64,
+    total_hits_cap: u64,
+    /// Set when the caller proved that more than `total_hits_cap` documents match, so the
+    /// published threshold is usable before `global_hits` exceeds the cap.
+    total_proven: std::sync::atomic::AtomicBool,
+    /// Per-segment first global doc key (sum of the `max_doc` of all earlier segments), or `None`
+    /// when that sum does not fit in `u32` and ties must not prune (strict score comparison).
+    doc_bases: Option<Box<[u32]>>,
+}
+
+/// Competitive-score state shared across all workers and segments of one query when
+/// `TrackTotalHits::Count(cap)` is active and `k > 0`.
+///
+/// Packs `(score_bits: u32, u32::MAX - bottom_key: u32)` into an `AtomicU64` updated with
+/// `fetch_max`. For finite non-negative `f32` scores, larger packed values strictly represent
+/// tighter bounds: higher score, or equal score with a lower key.
+///
+/// The key of a hit is `doc_base(segment) + doc_id`, where `doc_base` is the sum of the `max_doc`
+/// of all earlier segments, so key order equals the final collector tie order
+/// `(segment_index ASC, doc_id ASC)`. A full local heap of `k` entries proves that a candidate
+/// `(s, key)` with `s < bottom_s`, or `s == bottom_s && key > bottom_key`, cannot be in the global
+/// top-k, independent of processing order. When the key space would overflow `u32` the published
+/// key is `u32::MAX`, so only strictly lower scores are ever skipped.
+///
+/// A value is a cheap per-segment view (`Arc` clone plus the segment's key base); all views of a
+/// query share the same threshold and hit counter.
+pub(crate) struct CompetitivePruningState {
+    shared: Arc<PruningShared>,
+    doc_base: u32,
+}
+
+/// Snapshot of the shared threshold translated to one segment's doc id space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PruneBound {
+    score: f32,
+    key: u32,
+    doc_base: u32,
+}
+
+impl PruneBound {
+    /// Minimum score a window whose first candidate has segment-local doc id `first_doc` must
+    /// exceed to matter (`ub <= result` proves the window cannot enter the global top-k).
+    ///
+    /// Candidates tying the bound lose only when their key sorts after the bound's key, which
+    /// holds for every candidate of the window when `first_doc` does; otherwise the largest
+    /// score below the bound is returned.
+    #[inline]
+    pub(crate) fn min_score_for(self, first_doc: u32) -> f32 {
+        if first_doc.saturating_add(self.doc_base) > self.key {
+            self.score
+        } else {
+            crate::top_k::prev_score(self.score)
+        }
+    }
+
+    /// Returns `true` when a candidate with score at most `upper_bound` and first segment-local
+    /// doc id `first_doc` cannot enter the global top-k.
+    #[inline]
+    pub(crate) fn can_skip(self, upper_bound: f32, first_doc: u32) -> bool {
+        upper_bound < self.score
+            || (upper_bound == self.score && first_doc.saturating_add(self.doc_base) > self.key)
+    }
+}
+
+impl CompetitivePruningState {
+    /// State for a single segment (key base `0`).
+    #[cfg(test)]
+    pub(crate) fn new(total_hits_cap: u64) -> Self {
+        Self::for_segments(total_hits_cap, &[0])
+    }
+
+    /// State for a query over segments with the given `max_doc` values, in collector order.
+    pub(crate) fn for_segments(total_hits_cap: u64, max_docs: &[u32]) -> Self {
+        let mut acc = 0_u32;
+        let mut bases = Vec::with_capacity(max_docs.len());
+        let mut fits = true;
+        for &m in max_docs {
+            bases.push(acc);
+            match acc.checked_add(m) {
+                Some(next) => acc = next,
+                None => {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        Self {
+            shared: Arc::new(PruningShared {
+                packed_threshold: AtomicU64::new(0),
+                global_hits: AtomicU64::new(0),
+                total_hits_cap,
+                total_proven: std::sync::atomic::AtomicBool::new(false),
+                doc_bases: fits.then(|| bases.into_boxed_slice()),
+            }),
+            doc_base: 0,
+        }
+    }
+
+    /// View of the same shared state for segment `seg_idx`.
+    pub(crate) fn segment_view(&self, seg_idx: usize) -> Self {
+        let doc_base = self
+            .shared
+            .doc_bases
+            .as_deref()
+            .and_then(|b| b.get(seg_idx).copied())
+            .unwrap_or(0);
+        Self {
+            shared: Arc::clone(&self.shared),
+            doc_base,
+        }
+    }
+
+    #[inline]
+    fn pack(score: f32, bottom_key: u32) -> u64 {
+        (u64::from(score.to_bits()) << 32) | u64::from(u32::MAX - bottom_key)
+    }
+
+    #[inline]
+    fn unpack(packed: u64) -> (f32, u32) {
+        let score = f32::from_bits((packed >> 32) as u32);
+        let bottom_key = u32::MAX - (packed as u32);
+        (score, bottom_key)
+    }
+
+    /// Declares that more than the hit cap of documents match, enabling the shared threshold
+    /// from the first published bottom.
+    pub(crate) fn mark_total_proven(&self) {
+        self.shared.total_proven.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the hit cap is known to be exceeded, by proof or by the recorded hit count.
+    #[inline]
+    pub(crate) fn total_exceeds_cap(&self) -> bool {
+        self.shared.total_proven.load(Ordering::Relaxed)
+            || self.shared.global_hits.load(Ordering::Relaxed) > self.shared.total_hits_cap
+    }
+
+    #[inline]
+    pub(crate) fn record_hits(&self, count: u64) {
+        if count > 0 {
+            self.shared.global_hits.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn global_hits(&self) -> u64 {
+        self.shared.global_hits.load(Ordering::Relaxed)
+    }
+
+    /// Publishes the worst entry `(score, seg_idx, doc_id)` of a full local top-k heap.
+    #[inline]
+    pub(crate) fn publish_bottom(&self, score: f32, seg_idx: usize, doc_id: u32) {
+        let key = match self.shared.doc_bases.as_deref() {
+            Some(bases) => bases
+                .get(seg_idx)
+                .and_then(|b| b.checked_add(doc_id))
+                .unwrap_or(u32::MAX),
+            None => u32::MAX,
+        };
+        self.publish_min_competitive_score(score, key);
+    }
+
+    #[inline]
+    pub(crate) fn publish_min_competitive_score(&self, score: f32, bottom_key: u32) {
+        if !score.is_finite() || score <= 0.0 {
+            return;
+        }
+        let packed = Self::pack(score, bottom_key);
+        self.shared
+            .packed_threshold
+            .fetch_max(packed, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn min_competitive_bound(&self) -> Option<PruneBound> {
+        if self.shared.global_hits.load(Ordering::Relaxed) <= self.shared.total_hits_cap
+            && !self.shared.total_proven.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let packed = self.shared.packed_threshold.load(Ordering::Relaxed);
+        if packed == 0 {
+            return None;
+        }
+        let (score, key) = Self::unpack(packed);
+        (score > 0.0).then_some(PruneBound {
+            score,
+            key,
+            doc_base: self.doc_base,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn min_competitive_score(&self) -> Option<f32> {
+        self.min_competitive_bound().map(|b| b.score)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_tuple(&self) -> Option<(f32, u32)> {
+        self.min_competitive_bound().map(|b| (b.score, b.key))
+    }
+
+    #[inline]
+    pub(crate) fn bound_can_skip(bound: PruneBound, upper_bound: f32, first_doc: u32) -> bool {
+        bound.can_skip(upper_bound, first_doc)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn can_skip(&self, upper_bound: f32, first_doc: u32) -> bool {
+        self.min_competitive_bound()
+            .is_some_and(|bound| bound.can_skip(upper_bound, first_doc))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SharedFilterCaches {
+    range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>>,
+    term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>>,
+    bkd_cells_visited: u64,
+    /// Addresses of `range` nodes that are verified against doc values and need no bitset.
+    skip_ranges: FastHashSet<usize>,
+}
+
+impl SharedFilterCaches {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.range_bitsets.is_empty() && self.term_bitsets.is_empty()
+    }
+}
+
+struct ExecCtx<'a, 'seg> {
+    segment: &'seg dyn SegmentReader,
+    sec: &'a SecurityContext,
+    analyzers: &'a AnalyzerRegistry,
+    bm25: Bm25Params,
+    field_stat_cache: &'a HashMap<String, ShardFieldStats>,
+    term_stat_cache: &'a HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    knn_cache: &'a mut Vec<(KnnQuery, HashMap<u32, f32>)>,
+    shared_range_bitsets: Option<&'a FastHashMap<RangeCacheKey, Arc<FixedBitset>>>,
+    shared_term_bitsets: Option<&'a FastHashMap<TermFilterCacheKey, Arc<FixedBitset>>>,
+    range_bitsets: &'a mut FastHashMap<RangeCacheKey, Arc<FixedBitset>>,
+    term_bitsets: &'a mut FastHashMap<TermFilterCacheKey, Arc<FixedBitset>>,
+    phrase_cache: &'a mut PhraseCursorCache<'seg>,
+    match_cache: &'a mut MatchCursorCache<'seg>,
+    resolved_plan: Option<&'a ResolvedSegmentPlan<'seg>>,
+    scratch: &'a mut WindowScratch,
+    competitive_pruning: Option<&'a CompetitivePruningState>,
+    max_doc: u32,
+    stats: &'a mut QueryExecutionStats,
+}
+
+fn eval_query_window(
+    query: &Query,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    out_mask.clear_all();
+    if active_mask.is_empty() {
+        return Ok(());
+    }
+
+    match query {
+        Query::MatchAll(q) => {
+            *out_mask = *active_mask;
+            if needs_score && q.boost != 0.0 {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            Ok(())
+        }
+        Query::MatchNone(_) => Ok(()),
+        Query::Term(q) => eval_term_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Terms(q) => eval_terms_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Ids(q) => eval_ids_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Exists(q) => eval_exists_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Prefix(q) => eval_prefix_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Range(q) => eval_range_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Match(q) => eval_match_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Bool(q) => eval_bool_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::ConstantScore(q) => eval_constant_score_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Boosting(q) => eval_boosting_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::DisMax(q) => eval_dis_max_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::FunctionScore(q) => eval_function_score_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Script(q) => eval_script_query_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::ScriptScore(q) => eval_script_score_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::MatchPhrase(q) => {
+            let trimmed = q.query.trim();
+            if !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_whitespace)
+                && let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec)
+                && let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
+                && is_numeric_field_type(&fi.field_type)
+            {
+                let term_q = TermQuery {
+                    field: q.field.clone(),
+                    value: TermValue::String(trimmed.to_owned()),
+                    boost: q.boost,
+                };
+                return eval_term_window(
+                    &term_q,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx,
+                );
+            }
+            let resolved = ctx.resolved_plan.and_then(|rp| {
+                rp.phrase_slots
+                    .get(&std::ptr::from_ref(q).addr())
+                    .map(|&slot| (slot, &rp.phrases[slot]))
+            });
+            eval_match_phrase_window(
+                q,
+                ctx.segment,
+                ctx.sec,
+                ctx.analyzers,
+                ctx.bm25,
+                ctx.term_stat_cache,
+                base_doc,
+                active_mask,
+                needs_score,
+                ctx.competitive_pruning,
+                resolved,
+                out_mask,
+                out_scores,
+                ctx.phrase_cache,
+                ctx.stats,
+            )
+        }
+        Query::MatchPhrasePrefix(q) => {
+            let resolved = ctx.resolved_plan.and_then(|rp| {
+                rp.phrase_slots
+                    .get(&std::ptr::from_ref(q).addr())
+                    .map(|&slot| (slot, &rp.phrases[slot]))
+            });
+            eval_match_phrase_prefix_window(
+                q,
+                ctx.segment,
+                ctx.sec,
+                ctx.analyzers,
+                ctx.bm25,
+                ctx.term_stat_cache,
+                base_doc,
+                active_mask,
+                needs_score,
+                ctx.competitive_pruning,
+                resolved,
+                out_mask,
+                out_scores,
+                ctx.phrase_cache,
+                ctx.stats,
+            )
+        }
+        Query::Intervals(q) => crate::intervals::eval_intervals_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            ctx.analyzers,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::Span(q) => crate::span::eval_span_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            ctx.analyzers,
+            ctx.bm25,
+            ctx.term_stat_cache,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::GeoBoundingBox(q) => {
+            crate::geo::eval_geo_bounding_box_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            out_mask.and_assign(active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            Ok(())
+        }
+        Query::GeoDistance(q) => {
+            crate::geo::eval_geo_distance_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            out_mask.and_assign(active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            Ok(())
+        }
+        Query::GeoPolygon(q) => {
+            crate::geo::eval_geo_polygon_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            out_mask.and_assign(active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            Ok(())
+        }
+        Query::GeoGrid(q) => {
+            crate::geo::eval_geo_grid_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            out_mask.and_assign(active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            Ok(())
+        }
+        Query::GeoShape(q) => {
+            crate::geo::eval_geo_shape_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            out_mask.and_assign(active_mask);
+            // OpenSearch 3.10.1 / Lucene 10 `geo_shape` (`ShapeQuery`) scores 0.0.
+            Ok(())
+        }
+        Query::XyShape(q) => {
+            crate::geo::eval_xy_shape_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            out_mask.and_assign(active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            Ok(())
+        }
+        Query::MoreLikeThis(q) => {
+            let mut local_stats = ShardStatsView::from_segments(&[ctx.segment], ctx.sec);
+            let rewritten = crate::specialized::rewrite_more_like_this(
+                q,
+                &mut local_stats,
+                &[ctx.segment],
+                ctx.sec,
+                ctx.analyzers,
+            )?;
+            eval_query_window(
+                &rewritten,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            )
+        }
+        Query::Pinned(q) => {
+            eval_query_window(
+                &q.organic,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            )?;
+            let id_index = ctx.segment.id_primary_index(ctx.sec);
+            if !id_index.is_present() {
+                return Ok(());
+            }
+            let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+            let ids = q.pinned_ids();
+            for (rank, id) in ids.iter().enumerate() {
+                if let Some(entry) = id_index.lookup(id)
+                    && entry.doc_id >= base_doc
+                    && entry.doc_id < win_end
+                {
+                    let rel = (entry.doc_id - base_doc) as usize;
+                    if active_mask.is_set(rel) {
+                        out_mask.set(rel);
+                        if needs_score {
+                            out_scores.0[rel] = crate::specialized::pinned_rank_score(rank);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Query::DistanceFeature(q) => crate::specialized::eval_distance_feature_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::RankFeature(q) => crate::specialized::eval_rank_feature_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::RankFeatures(q) => crate::specialized::eval_rank_features_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::NeuralSparse(q) => crate::neural_sparse::eval_neural_sparse_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::MatchBoolPrefix(q) => {
+            let expanded = expand_match_bool_prefix(q, &[ctx.segment], ctx.sec, ctx.analyzers)?;
+            eval_query_window(
+                &expanded,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            )
+        }
+        Query::MultiMatch(q) => {
+            if let Some(rewritten) = rewrite_multi_match(q, &[ctx.segment], ctx.sec)? {
+                eval_query_window(
+                    &rewritten,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx,
+                )
+            } else {
+                eval_cross_fields_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    ctx.field_stat_cache,
+                    ctx.term_stat_cache,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            }
+        }
+        Query::CombinedFields(q) => eval_combined_fields_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            ctx.analyzers,
+            ctx.bm25,
+            ctx.field_stat_cache,
+            ctx.term_stat_cache,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::CommonTerms(q) => {
+            let mut local_stats = ShardStatsView::from_segments(&[ctx.segment], ctx.sec);
+            let lowered =
+                rewrite_common_terms(q, &mut local_stats, &[ctx.segment], ctx.sec, ctx.analyzers)?;
+            eval_query_window(
+                &lowered,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            )
+        }
+        Query::TermsSet(q) => eval_terms_set_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Wildcard(q) => eval_wildcard_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Regexp(q) => eval_regexp_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Fuzzy(q) => eval_fuzzy_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::QueryString(q) => {
+            let lowered =
+                crate::query_string::parse_query_string(q, &[ctx.segment], ctx.sec, ctx.analyzers)?;
+            eval_query_window(
+                &lowered,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            )
+        }
+        Query::SimpleQueryString(q) => {
+            let lowered = crate::query_string::parse_simple_query_string(
+                q,
+                &[ctx.segment],
+                ctx.sec,
+                ctx.analyzers,
+            )?;
+            eval_query_window(
+                &lowered,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            )
+        }
+        Query::Nested(q) => crate::joining::eval_nested_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            ctx.analyzers,
+            ctx.bm25,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::HasChild(q) => crate::joining::eval_has_child_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            ctx.analyzers,
+            ctx.bm25,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::HasParent(q) => crate::joining::eval_has_parent_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            ctx.analyzers,
+            ctx.bm25,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx.stats,
+        ),
+        Query::ParentId(q) => crate::joining::eval_parent_id_window(
+            q,
+            ctx.segment,
+            ctx.sec,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+        ),
+        Query::Knn(q) => eval_knn_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Neural(_) => Err(QuorixError::IllegalArgument {
+            reason:
+                "[neural] query requires an EmbeddingProvider rewrite to [knn] before execution"
+                    .to_owned(),
+        }),
+        Query::Hybrid(q) => {
+            // In window-evaluation contexts (aggregations, count, post_filter), a hybrid query
+            // matches the union of its sub-queries restricted by `q.filter` (if present).
+            let effective_active = if let Some(filter) = q.filter.as_deref() {
+                let mut f_mask = SelectionMask::new_empty();
+                let mut f_scores = ScoreBuffer::new();
+                eval_query_window(
+                    filter,
+                    base_doc,
+                    active_mask,
+                    false,
+                    &mut f_mask,
+                    &mut f_scores,
+                    ctx,
+                )?;
+                if f_mask.is_empty() {
+                    *out_mask = SelectionMask::new_empty();
+                    return Ok(());
+                }
+                f_mask
+            } else {
+                *active_mask
+            };
+
+            let mut union_mask = SelectionMask::new_empty();
+            let mut max_scores = ScoreBuffer::new();
+            let mut sub_mask = SelectionMask::new_empty();
+            let mut sub_scores = ScoreBuffer::new();
+            for sub in &q.queries {
+                sub_mask.clear_all();
+                if needs_score {
+                    sub_scores.clear();
+                }
+                eval_query_window(
+                    sub,
+                    base_doc,
+                    &effective_active,
+                    needs_score,
+                    &mut sub_mask,
+                    &mut sub_scores,
+                    ctx,
+                )?;
+                if needs_score {
+                    sub_mask.for_each_active(|rel| {
+                        let idx = rel as usize;
+                        let s = sub_scores.0[idx] * q.boost;
+                        if !union_mask.is_set(idx) || s > max_scores.0[idx] {
+                            max_scores.0[idx] = s;
+                        }
+                    });
+                }
+                union_mask.or_assign(&sub_mask);
+            }
+            *out_mask = union_mask;
+            if needs_score {
+                *out_scores = max_scores;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn eval_knn_window(
+    q: &KnnQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let cache_pos = if let Some(idx) = ctx
+        .knn_cache
+        .iter()
+        .position(|(cached_q, _)| cached_q.canonical_eq(q))
+    {
+        idx
+    } else {
+        let mut hits_map = HashMap::new();
+        if let Some(field_id) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
+            if let Some(fi) = ctx.segment.field_info(field_id, ctx.sec)
+                && fi.field_type != "knn_vector"
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Field '{}' is not knn_vector type.", q.field),
+                });
+            }
+            if let Some(scoped_vec) = ctx.segment.vector_index(field_id, ctx.sec) {
+                let filter_bitmap = if let Some(filter_q) = q.filter.as_deref() {
+                    let mut bm = RoaringBitmap::new();
+                    let priv_token = InternalSystemPrivilege::acquire_audited_internal(
+                        "quorix-query::knn_filter",
+                    );
+                    let max_doc = ctx.segment.doc_count_internal(&priv_token);
+                    let live_docs = ctx.segment.effective_live_docs(ctx.sec);
+                    let mut nested_cache = Vec::new();
+                    let mut nested_range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> =
+                        FastHashMap::new();
+                    let mut nested_term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
+                        FastHashMap::new();
+                    let mut nested_phrase_cache = PhraseCursorCache::new();
+                    let mut nested_match_cache = MatchCursorCache::new();
+                    let mut f_base = 0_u32;
+                    while f_base < max_doc {
+                        let mut live_w = SelectionMask::new_empty();
+                        let valid = valid_docs_in_window(f_base, max_doc);
+                        if live_w.fill_from_effective_live_docs(&live_docs, f_base) > 0 {
+                            live_w.and_assign(&valid_tail_mask(valid));
+                            if !live_w.is_empty() {
+                                let mut f_out = SelectionMask::new_empty();
+                                let mut f_scores = ScoreBuffer::new();
+                                let mut f_ctx = ExecCtx {
+                                    segment: ctx.segment,
+                                    sec: ctx.sec,
+                                    analyzers: ctx.analyzers,
+                                    bm25: ctx.bm25,
+                                    field_stat_cache: ctx.field_stat_cache,
+                                    term_stat_cache: ctx.term_stat_cache,
+                                    knn_cache: &mut nested_cache,
+                                    shared_range_bitsets: None,
+                                    shared_term_bitsets: None,
+                                    range_bitsets: &mut nested_range_bitsets,
+                                    term_bitsets: &mut nested_term_bitsets,
+                                    phrase_cache: &mut nested_phrase_cache,
+                                    match_cache: &mut nested_match_cache,
+                                    resolved_plan: None,
+                                    scratch: ctx.scratch,
+                                    competitive_pruning: None,
+                                    max_doc: ctx.max_doc,
+                                    stats: ctx.stats,
+                                };
+                                eval_query_window(
+                                    filter_q,
+                                    f_base,
+                                    &live_w,
+                                    false,
+                                    &mut f_out,
+                                    &mut f_scores,
+                                    &mut f_ctx,
+                                )?;
+                                f_out.for_each_active(|rel| {
+                                    bm.insert(f_base + u32::from(rel));
+                                });
+                            }
+                        }
+                        let Some(next) = f_base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                            break;
+                        };
+                        f_base = next;
+                    }
+                    Some(bm)
+                } else {
+                    None
+                };
+
+                let metric = scoped_vec.metric();
+                let has_score_transform = scoped_vec.score_transform().is_some();
+                let radial = if let Some(min_s) = q.min_score {
+                    if !min_s.is_finite() || min_s <= 0.0_f32 {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "[knn] min_score must be > 0".to_owned(),
+                        });
+                    }
+                    if has_score_transform {
+                        Some(RadialConstraint::MinScore(min_s))
+                    } else {
+                        let internal_min = match metric {
+                            Some(DistanceMetric::L2) => -((1.0_f32 / min_s) - 1.0_f32),
+                            Some(DistanceMetric::Cosine) => 2.0_f32 * min_s - 1.0_f32,
+                            Some(DistanceMetric::InnerProduct) => {
+                                if min_s > 1.0_f32 {
+                                    min_s - 1.0_f32
+                                } else {
+                                    1.0_f32 - (1.0_f32 / min_s)
+                                }
+                            }
+                            None => min_s,
+                        };
+                        Some(RadialConstraint::MinScore(internal_min))
+                    }
+                } else if let Some(max_d) = q.max_distance {
+                    if has_score_transform {
+                        Some(RadialConstraint::MaxDistance(max_d))
+                    } else {
+                        match metric {
+                            Some(DistanceMetric::InnerProduct) => {
+                                Some(RadialConstraint::MinScore(max_d))
+                            }
+                            _ => Some(RadialConstraint::MaxDistance(max_d)),
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut params = match (q.k, radial) {
+                    (Some(k), Some(r)) => FilteredSearchParams::new(k).with_radial(r),
+                    (Some(k), None) => FilteredSearchParams::new(k),
+                    (None, Some(r)) => FilteredSearchParams::radial_only(r),
+                    (None, None) => FilteredSearchParams::new(0),
+                };
+                if let Some(ef) = q.ef_search {
+                    params = params.with_ef_search(ef);
+                }
+                params = params.with_oversample_factor(q.oversample_factor.unwrap_or(1.0));
+
+                let (hits, _stats) =
+                    scoped_vec.search_filtered(&q.vector, filter_bitmap.as_ref(), &params)?;
+                for (doc_id, score) in hits {
+                    let final_score = if has_score_transform {
+                        score
+                    } else {
+                        to_opensearch_knn_score(metric, score)
+                    };
+                    hits_map.insert(doc_id, final_score);
+                }
+            }
+        }
+        ctx.knn_cache.push((q.clone(), hits_map));
+        ctx.knn_cache.len() - 1
+    };
+
+    let hits = &ctx.knn_cache[cache_pos].1;
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let window_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+    for (&doc_id, &raw_score) in hits {
+        if doc_id >= base_doc && doc_id < window_end {
+            let rel = (doc_id - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                out_mask.set(rel);
+                if needs_score {
+                    out_scores.as_mut_array()[rel] += raw_score * q.boost;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_constant_score_window(
+    q: &ConstantScoreQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let mut dummy_scores = ctx.scratch.take_dummy_box();
+    let outer_pruning = ctx.competitive_pruning.take();
+    let res = eval_query_window(
+        &q.filter,
+        base_doc,
+        active_mask,
+        false,
+        out_mask,
+        &mut dummy_scores,
+        ctx,
+    );
+    ctx.scratch.give_dummy_box(dummy_scores);
+    ctx.competitive_pruning = outer_pruning;
+    res?;
+    if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, q.boost);
+    }
+    Ok(())
+}
+
+fn eval_boosting_window(
+    q: &BoostingQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let mut local_scores = ScoreBuffer::new();
+    let outer_pruning = ctx.competitive_pruning.take();
+    let res = eval_query_window(
+        &q.positive,
+        base_doc,
+        active_mask,
+        needs_score,
+        out_mask,
+        &mut local_scores,
+        ctx,
+    );
+    ctx.competitive_pruning = outer_pruning;
+    res?;
+    if out_mask.is_empty() {
+        return Ok(());
+    }
+    if needs_score {
+        let mut neg_mask = SelectionMask::new_empty();
+        let mut dummy_scores = ScoreBuffer::new();
+        let outer_pruning = ctx.competitive_pruning.take();
+        let neg_res = eval_query_window(
+            &q.negative,
+            base_doc,
+            out_mask,
+            false,
+            &mut neg_mask,
+            &mut dummy_scores,
+            ctx,
+        );
+        ctx.competitive_pruning = outer_pruning;
+        neg_res?;
+        if !neg_mask.is_empty() {
+            local_scores.scale_masked(&neg_mask, q.negative_boost);
+        }
+        if (q.boost - 1.0).abs() > f32::EPSILON {
+            local_scores.scale_masked(out_mask, q.boost);
+        }
+        out_scores.add_assign_masked(out_mask, &local_scores);
+    }
+    Ok(())
+}
+
+/// Verdict of a per-window gate (see `eval_segment_window_range_gated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowGate {
+    /// Evaluate the window normally.
+    Run,
+    /// Skip this window without touching any posting or filter.
+    Skip,
+    /// Stop the whole window range.
+    Stop,
+}
+
+/// Rounds an `f64` bound up to the next representable `f32`.
+fn round_bound_up(bound: f64) -> f32 {
+    let rounded = bound as f32;
+    if f64::from(rounded) < bound && rounded.is_finite() {
+        f32::from_bits(rounded.to_bits() + 1)
+    } else {
+        rounded
+    }
+}
+
+/// Upper bound on the `f32` score of a document matching any subset of `scorers`: the sum of
+/// their [`Bm25Scorer::score_cap`]s. A single scorer needs no slack; for several, the document's
+/// `f32` accumulation order may differ from this one, so the `f64` sum is inflated by
+/// [`sum_bound_slack`] and rounded up to `f32`.
+fn sum_score_caps<'a>(scorers: impl Iterator<Item = &'a Bm25Scorer>) -> f32 {
+    let mut count = 0_usize;
+    let mut sum = 0.0_f64;
+    for s in scorers {
+        count += 1;
+        sum += f64::from(s.score_cap().max(0.0));
+    }
+    match count {
+        0 => 0.0,
+        1 => sum as f32,
+        _ => round_bound_up(sum * sum_bound_slack(count)),
+    }
+}
+
+/// Returns an exact, conservative upper bound on the score `clause` can produce for any
+/// single document, using only in-memory cached stats (never performs I/O or analysis).
+fn clause_max_score(clause: &Query, ctx: &ExecCtx<'_, '_>) -> Option<f32> {
+    match clause {
+        Query::MatchAll(m) => Some(m.boost.max(0.0)),
+        Query::MatchNone(_) => Some(0.0),
+        Query::ConstantScore(cs) => Some(cs.boost.max(0.0)),
+        Query::Term(t) => {
+            if let Some(rp) = ctx.resolved_plan
+                && let Some(entry) = rp.term_nodes.get(&std::ptr::from_ref(t).addr())
+            {
+                if entry.is_const_score {
+                    return Some(t.boost.max(0.0));
+                }
+                if entry.resolved.is_none() {
+                    return Some(0.0);
+                }
+                if let Some(s) = entry.scorer.as_ref() {
+                    return Some(s.score_cap().max(0.0));
+                }
+            }
+            let fid = ctx.segment.field_id_by_name(&t.field, ctx.sec)?;
+            let field_type = ctx
+                .segment
+                .field_info(fid, ctx.sec)
+                .map(|fi| fi.field_type.as_str())
+                .unwrap_or("");
+            if is_constant_score_field_type(field_type) {
+                return Some(t.boost.max(0.0));
+            }
+            let term_str = t.value.as_term_string();
+            let scorer = make_bm25_scorer(&t.field, term_str.as_bytes(), t.boost, ctx).ok()?;
+            Some(scorer.score_cap().max(0.0))
+        }
+        Query::Match(m) => {
+            if let Some(rp) = ctx.resolved_plan
+                && let Some(&slot) = rp.match_slots.get(&std::ptr::from_ref(m).addr())
+            {
+                let entry = &rp.matches[slot];
+                if entry.no_match {
+                    return Some(0.0);
+                }
+                if entry.tokens_empty {
+                    return Some(if matches!(m.zero_terms_query, ZeroTermsQuery::All) {
+                        m.boost.max(0.0)
+                    } else {
+                        0.0
+                    });
+                }
+                if entry.constant_score {
+                    return Some(m.boost.max(0.0));
+                }
+                let sum = if !entry.synonym_groups.is_empty() {
+                    sum_score_caps(entry.synonym_scorers.iter().flatten())
+                } else {
+                    sum_score_caps(entry.scorers.iter().flatten())
+                };
+                return Some(sum);
+            }
+            let key = MatchCacheKey {
+                field: m.field.clone(),
+                query: m.query.clone(),
+                operator: match m.operator {
+                    MatchOperator::And => 1,
+                    MatchOperator::Or => 0,
+                },
+                minimum_should_match: m.minimum_should_match.as_ref().map(|v| format!("{v:?}")),
+                analyzer: m.analyzer.clone(),
+                zero_terms_all: matches!(m.zero_terms_query, ZeroTermsQuery::All),
+                boost_bits: m.boost.to_bits(),
+            };
+            let state = ctx.match_cache.states.get(&key)?;
+            if state.no_match {
+                return Some(0.0);
+            }
+            if state.tokens_empty {
+                return Some(if matches!(m.zero_terms_query, ZeroTermsQuery::All) {
+                    m.boost.max(0.0)
+                } else {
+                    0.0
+                });
+            }
+            if state.constant_score {
+                return Some(m.boost.max(0.0));
+            }
+            let sum = if !state.synonym_groups.is_empty() {
+                sum_score_caps(state.synonym_scorers.iter().flatten())
+            } else {
+                sum_score_caps(state.scorers.iter().flatten())
+            };
+            Some(sum)
+        }
+        Query::MatchPhrase(q) => {
+            let rp = ctx.resolved_plan?;
+            let slot = *rp.phrase_slots.get(&std::ptr::from_ref(q).addr())?;
+            let entry = &rp.phrases[slot];
+            if !q.boost.is_finite() || q.boost < 0.0 {
+                return None;
+            }
+            entry.score_cap(q.boost, matches!(q.zero_terms_query, ZeroTermsQuery::All))
+        }
+        Query::Bool(b) => {
+            if !b.boost.is_finite() || b.boost < 0.0 {
+                return None;
+            }
+            let mut caps = Vec::with_capacity(b.must.len() + b.should.len());
+            for clause in b.must.iter().chain(&b.should) {
+                let cap = clause_max_score(clause, ctx)?;
+                if !cap.is_finite() || cap < 0.0 {
+                    return None;
+                }
+                caps.push(f64::from(cap));
+            }
+            // Filter-only (and must_not-only) bools never write a score: the cap is constant 0.
+            let sum: f64 = caps.iter().sum();
+            let slack = if caps.len() > 1 {
+                sum_bound_slack(caps.len())
+            } else {
+                1.0
+            };
+            // Scaling by the boost is one more `f32` operation.
+            let boost_slack = if (b.boost - 1.0).abs() > f32::EPSILON {
+                sum_bound_slack(1)
+            } else {
+                1.0
+            };
+            Some(round_bound_up(
+                sum * slack * f64::from(b.boost) * boost_slack,
+            ))
+        }
+        Query::DisMax(d) => {
+            if !d.boost.is_finite()
+                || d.boost < 0.0
+                || !d.tie_breaker.is_finite()
+                || d.tie_breaker < 0.0
+            {
+                return None;
+            }
+            let mut max = 0.0_f64;
+            let mut sum = 0.0_f64;
+            for clause in &d.queries {
+                let cap = clause_max_score(clause, ctx)?;
+                if !cap.is_finite() || cap < 0.0 {
+                    return None;
+                }
+                let cap = f64::from(cap);
+                max = max.max(cap);
+                sum += cap;
+            }
+            // `max + tie_breaker * (sum - max)`, with slack for the extra `f32` operations.
+            let bound = (max + f64::from(d.tie_breaker) * (sum - max).max(0.0))
+                * sum_bound_slack(d.queries.len() + 2)
+                * f64::from(d.boost)
+                * sum_bound_slack(1);
+            Some(round_bound_up(bound))
+        }
+        _ => None,
+    }
+}
+
+fn eval_dis_max_window(
+    q: &DisMaxQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if q.queries.is_empty() || active_mask.is_empty() {
+        return Ok(());
+    }
+    let use_tie_breaker = needs_score && q.tie_breaker != 0.0;
+    let outer_pruning = ctx.competitive_pruning;
+    let prune_bound = if needs_score && q.tie_breaker == 0.0 {
+        outer_pruning.and_then(CompetitivePruningState::min_competitive_bound)
+    } else {
+        None
+    };
+    let propagate_pruning = if q.tie_breaker == 0.0 && (q.boost - 1.0).abs() <= f32::EPSILON {
+        outer_pruning
+    } else {
+        None
+    };
+    let mut max_scores = needs_score.then(|| ctx.scratch.take_score_buf());
+    let mut other_scores = use_tie_breaker.then(|| ctx.scratch.take_score_buf());
+    let mut clause_scores = needs_score.then(|| ctx.scratch.take_score_buf());
+    let mut dummy_scores = (!needs_score).then(|| ctx.scratch.take_dummy_buf());
+    let mut matched_any = SelectionMask::new_empty();
+
+    for clause in &q.queries {
+        if let Some(bound) = prune_bound
+            && let Some(max_s) = clause_max_score(clause, ctx)
+            && CompetitivePruningState::bound_can_skip(bound, max_s * q.boost, base_doc)
+        {
+            continue;
+        }
+        let clause_active = if needs_score {
+            *active_mask
+        } else {
+            let mut remaining = *active_mask;
+            remaining.and_not_assign(&matched_any);
+            if remaining.is_empty() {
+                break;
+            }
+            remaining
+        };
+        let mut clause_mask = SelectionMask::new_empty();
+        if needs_score {
+            let masked_only = query_only_writes_masked_scores(clause);
+            let scores_buf = clause_scores.as_mut().expect("allocated when needs_score");
+            ctx.competitive_pruning = propagate_pruning;
+            let eval_res = eval_query_window(
+                clause,
+                base_doc,
+                &clause_active,
+                true,
+                &mut clause_mask,
+                scores_buf,
+                ctx,
+            );
+            ctx.competitive_pruning = outer_pruning;
+            eval_res?;
+            if clause_mask.is_empty() {
+                if !masked_only {
+                    scores_buf.clear();
+                }
+                continue;
+            }
+            let max_buf = max_scores.as_mut().expect("allocated when needs_score");
+            if matched_any.is_empty() {
+                clause_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    max_buf.0[idx] = scores_buf.0[idx];
+                    if masked_only {
+                        scores_buf.0[idx] = 0.0;
+                    }
+                });
+            } else if let Some(other_buf) = other_scores.as_mut() {
+                clause_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    let s = scores_buf.0[idx];
+                    if !matched_any.is_set(idx) {
+                        max_buf.0[idx] = s;
+                    } else if s > max_buf.0[idx] {
+                        other_buf.0[idx] += max_buf.0[idx];
+                        max_buf.0[idx] = s;
+                    } else {
+                        other_buf.0[idx] += s;
+                    }
+                    if masked_only {
+                        scores_buf.0[idx] = 0.0;
+                    }
+                });
+            } else {
+                clause_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    let s = scores_buf.0[idx];
+                    if !matched_any.is_set(idx) || s > max_buf.0[idx] {
+                        max_buf.0[idx] = s;
+                    }
+                    if masked_only {
+                        scores_buf.0[idx] = 0.0;
+                    }
+                });
+            }
+            if !masked_only {
+                scores_buf.clear();
+            }
+        } else {
+            let dummy = dummy_scores.as_mut().expect("allocated when !needs_score");
+            eval_query_window(
+                clause,
+                base_doc,
+                &clause_active,
+                false,
+                &mut clause_mask,
+                dummy,
+                ctx,
+            )?;
+            if clause_mask.is_empty() {
+                continue;
+            }
+        }
+        matched_any.or_assign(&clause_mask);
+    }
+
+    *out_mask = matched_any;
+    if let Some(mut max_buf) = max_scores {
+        if !out_mask.is_empty() {
+            let boost = q.boost;
+            if let Some(mut other_buf) = other_scores {
+                let tb = q.tie_breaker;
+                out_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    out_scores.0[idx] += (max_buf.0[idx] + tb * other_buf.0[idx]) * boost;
+                    max_buf.0[idx] = 0.0;
+                    other_buf.0[idx] = 0.0;
+                });
+                ctx.scratch.return_score_buf(other_buf);
+            } else {
+                out_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    out_scores.0[idx] += max_buf.0[idx] * boost;
+                    max_buf.0[idx] = 0.0;
+                });
+            }
+        } else if let Some(other_buf) = other_scores {
+            ctx.scratch.return_score_buf(other_buf);
+        }
+        ctx.scratch.return_score_buf(max_buf);
+    } else if let Some(other_buf) = other_scores {
+        ctx.scratch.return_score_buf(other_buf);
+    }
+    if let Some(scores_buf) = clause_scores {
+        ctx.scratch.return_score_buf(scores_buf);
+    }
+    if let Some(dummy) = dummy_scores {
+        ctx.scratch.return_dummy_buf(dummy);
+    }
+    Ok(())
+}
+
+fn eval_function_score_window(
+    q: &FunctionScoreQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    // When min_score is set, we must compute scores even if caller didn't request them.
+    let compute_score = needs_score || q.min_score.is_some();
+    let mut base_scores = ScoreBuffer::new();
+    let mut surviving = SelectionMask::new_empty();
+    let outer_pruning = ctx.competitive_pruning.take();
+    let eval_res = eval_query_window(
+        &q.query,
+        base_doc,
+        active_mask,
+        compute_score,
+        &mut surviving,
+        &mut base_scores,
+        ctx,
+    );
+    ctx.competitive_pruning = outer_pruning;
+    eval_res?;
+    if surviving.is_empty() {
+        return Ok(());
+    }
+    if !compute_score {
+        *out_mask = surviving;
+        return Ok(());
+    }
+
+    let num_funcs = q.functions.len();
+    if num_funcs == 0 {
+        let mut final_mask = SelectionMask::new_empty();
+        surviving.for_each_active(|rel| {
+            let idx = rel as usize;
+            let s = base_scores.0[idx] * q.boost;
+            if q.min_score.is_none_or(|min_s| s >= min_s) {
+                final_mask.set(idx);
+                if needs_score {
+                    out_scores.0[idx] += s;
+                }
+            }
+        });
+        *out_mask = final_mask;
+        return Ok(());
+    }
+
+    let mut accums = [ScoreModeAccum::new(q.score_mode); MICRO_BATCH_DOCS];
+    let mut func_scores = ScoreBuffer::new();
+
+    for func in &q.functions {
+        let mut func_mask = surviving;
+        if let Some(filter) = &func.filter {
+            let mut fm = SelectionMask::new_empty();
+            let mut dummy = ScoreBuffer::new();
+            eval_query_window(
+                filter, base_doc, &surviving, false, &mut fm, &mut dummy, ctx,
+            )?;
+            func_mask = fm;
+        }
+        if func_mask.is_empty() {
+            continue;
+        }
+
+        let weight = func.weight.unwrap_or(1.0);
+        match &func.kind {
+            None => {
+                func_mask.for_each_active(|rel| {
+                    accums[rel as usize].push(weight);
+                });
+            }
+            Some(ScoreFunctionKind::RandomScore(rs)) => {
+                eval_random_score_window(
+                    rs,
+                    ctx.segment,
+                    ctx.sec,
+                    base_doc,
+                    &func_mask,
+                    &mut func_scores,
+                )?;
+                func_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    accums[idx].push(func_scores.0[idx] * weight);
+                });
+            }
+            Some(ScoreFunctionKind::FieldValueFactor(fvf)) => {
+                eval_fvf_window(
+                    fvf,
+                    ctx.segment,
+                    ctx.sec,
+                    base_doc,
+                    &func_mask,
+                    &mut func_scores,
+                )?;
+                func_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    accums[idx].push(func_scores.0[idx] * weight);
+                });
+            }
+            Some(ScoreFunctionKind::Decay(decay)) => {
+                eval_decay_window(
+                    decay,
+                    ctx.segment,
+                    ctx.sec,
+                    base_doc,
+                    &func_mask,
+                    &mut func_scores,
+                )?;
+                func_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    accums[idx].push(func_scores.0[idx] * weight);
+                });
+            }
+            Some(ScoreFunctionKind::ScriptScore(script)) => {
+                let mut bridge = crate::script_exec::SegmentDocValuesBridge::new(
+                    ctx.segment,
+                    ctx.sec,
+                    &crate::script_exec::extract_doc_field_refs(&script.source),
+                );
+                let live_count = bridge.live_doc_count();
+                let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(
+                    script,
+                    quorix_painless::ScriptContext::Score,
+                    live_count,
+                )?;
+                let mut script_err: Option<QuorixError> = None;
+                func_mask.for_each_active(|rel| {
+                    if script_err.is_some() {
+                        return;
+                    }
+                    let idx = rel as usize;
+                    let doc_id = base_doc + u32::from(rel);
+                    if !bridge.load_doc(doc_id) {
+                        return;
+                    }
+                    match compiled.eval_score_on_bridge(&bridge, ctx.sec, base_scores.0[idx], false)
+                    {
+                        Ok(s) => accums[idx].push((s as f32) * weight),
+                        Err(e) => script_err = Some(e),
+                    }
+                });
+                if let Some(err) = script_err {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let mut final_mask = SelectionMask::new_empty();
+    surviving.for_each_active(|rel| {
+        let idx = rel as usize;
+        let query_score = base_scores.0[idx];
+        let combined = match accums[idx].finish() {
+            Some(raw_fn_score) => {
+                let capped = match q.max_boost {
+                    Some(max_b) => raw_fn_score.min(max_b),
+                    None => raw_fn_score,
+                };
+                combine_boost_mode(query_score, capped, q.boost_mode)
+            }
+            // No function matched this document: preserve query score unchanged (OpenSearch 3.10.1).
+            None => query_score,
+        };
+        let final_score = combined * q.boost;
+        if q.min_score.is_none_or(|min_s| final_score >= min_s) {
+            final_mask.set(idx);
+            if needs_score {
+                out_scores.0[idx] += final_score;
+            }
+        }
+    });
+    *out_mask = final_mask;
+    Ok(())
+}
+
+fn eval_script_query_window(
+    q: &crate::dsl::ScriptQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let field_refs = crate::script_exec::extract_doc_field_refs(&q.script.source);
+    let mut bridge =
+        crate::script_exec::SegmentDocValuesBridge::new(ctx.segment, ctx.sec, &field_refs);
+    let live_count = bridge.live_doc_count();
+    let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(
+        &q.script,
+        quorix_painless::ScriptContext::Filter,
+        live_count,
+    )?;
+
+    let mut script_err: Option<QuorixError> = None;
+    active_mask.for_each_active(|rel| {
+        if script_err.is_some() {
+            return;
+        }
+        let doc_id = base_doc + u32::from(rel);
+        if !bridge.load_doc(doc_id) {
+            return;
+        }
+        match compiled.eval_filter_on_bridge(&bridge, ctx.sec) {
+            Ok(true) => {
+                let idx = rel as usize;
+                out_mask.set(idx);
+                if needs_score {
+                    out_scores.0[idx] += q.boost;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => script_err = Some(e),
+        }
+    });
+    if let Some(err) = script_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[inline]
+fn to_opensearch_knn_score(metric: Option<DistanceMetric>, score: f32) -> f32 {
+    match metric {
+        Some(DistanceMetric::L2) => {
+            let d_sq = (-score).max(0.0_f32);
+            1.0_f32 / (1.0_f32 + d_sq)
+        }
+        Some(DistanceMetric::Cosine) => ((1.0_f32 + score) / 2.0_f32).max(0.0_f32),
+        Some(DistanceMetric::InnerProduct) => {
+            if score >= 0.0_f32 {
+                1.0_f32 + score
+            } else {
+                1.0_f32 / (1.0_f32 - score)
+            }
+        }
+        None => score,
+    }
+}
+
+fn eval_knn_score_script_window(
+    q: &crate::dsl::ScriptScoreQuery,
+    base_doc: u32,
+    surviving: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let field_name = match q.script.params.get("field") {
+        Some(crate::script_exec::ScriptParam::String(s)) if !s.is_empty() => s.as_str(),
+        _ => {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[knn_score] requires string parameter [field]".to_owned(),
+            });
+        }
+    };
+    let query_vec_f64 = q
+        .script
+        .params
+        .get("query_value")
+        .and_then(crate::script_exec::ScriptParam::to_f64_vec)
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[knn_score] requires numeric array parameter [query_value]".to_owned(),
+        })?;
+    let query_vec: Vec<f32> = query_vec_f64.into_iter().map(|v| v as f32).collect();
+
+    let requested_metric = match q.script.params.get("space_type") {
+        Some(crate::script_exec::ScriptParam::String(s)) => match s.as_str() {
+            "l2" => Some(DistanceMetric::L2),
+            "cosinesimil" | "cosine" => Some(DistanceMetric::Cosine),
+            "innerproduct" | "inner_product" => Some(DistanceMetric::InnerProduct),
+            other => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("unsupported [knn_score] space_type [{other}]"),
+                });
+            }
+        },
+        _ => None,
+    };
+
+    let Some(field_id) = ctx.segment.field_id_by_name(field_name, ctx.sec) else {
+        return Ok(());
+    };
+    if let Some(fi) = ctx.segment.field_info(field_id, ctx.sec)
+        && fi.field_type != "knn_vector"
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("Field '{field_name}' is not knn_vector type."),
+        });
+    }
+    let Some(scoped_vec) = ctx.segment.vector_index(field_id, ctx.sec) else {
+        return Ok(());
+    };
+    let k = (ctx.max_doc as usize).max(1);
+    let params = FilteredSearchParams::new(k).with_ef_search(k);
+    let (hits, _stats) = scoped_vec.search_filtered(&query_vec, None, &params)?;
+    let metric = requested_metric.or_else(|| scoped_vec.metric());
+    let window_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+    let mut final_mask = SelectionMask::new_empty();
+    for (doc_id, raw_score) in hits {
+        if doc_id >= base_doc && doc_id < window_end {
+            let rel = (doc_id - base_doc) as usize;
+            if surviving.is_set(rel) {
+                let s = to_opensearch_knn_score(metric, raw_score) * q.boost;
+                if q.min_score.is_none_or(|min_s| s >= min_s) {
+                    final_mask.set(rel);
+                    if needs_score {
+                        out_scores.0[rel] += s;
+                    }
+                }
+            }
+        }
+    }
+    *out_mask = final_mask;
+    Ok(())
+}
+
+fn eval_script_score_window(
+    q: &crate::dsl::ScriptScoreQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let mut base_scores = ScoreBuffer::new();
+    let mut surviving = SelectionMask::new_empty();
+    eval_query_window(
+        &q.query,
+        base_doc,
+        active_mask,
+        true,
+        &mut surviving,
+        &mut base_scores,
+        ctx,
+    )?;
+    if surviving.is_empty() {
+        return Ok(());
+    }
+
+    if q.script.lang.eq_ignore_ascii_case("knn") && q.script.source.trim() == "knn_score" {
+        return eval_knn_score_script_window(
+            q,
+            base_doc,
+            &surviving,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        );
+    }
+
+    let mut compiled = crate::script_exec::CompiledSearchScript::compile(
+        &q.script,
+        quorix_painless::ScriptContext::Score,
+    )?;
+    let mut bridge = crate::script_exec::SegmentDocValuesBridge::new(
+        ctx.segment,
+        ctx.sec,
+        compiled.referenced_fields(),
+    );
+    let live_count = bridge.live_doc_count();
+    compiled.maybe_promote_tier1(live_count);
+
+    let mut final_mask = SelectionMask::new_empty();
+    let mut script_err: Option<QuorixError> = None;
+    surviving.for_each_active(|rel| {
+        if script_err.is_some() {
+            return;
+        }
+        let idx = rel as usize;
+        let doc_id = base_doc + u32::from(rel);
+        if !bridge.load_doc(doc_id) {
+            return;
+        }
+        match compiled.eval_score_on_bridge(&bridge, ctx.sec, base_scores.0[idx], false) {
+            Ok(raw_score) => {
+                let s = (raw_score as f32) * q.boost;
+                if q.min_score.is_none_or(|min_s| s >= min_s) {
+                    final_mask.set(idx);
+                    if needs_score {
+                        out_scores.0[idx] += s;
+                    }
+                }
+            }
+            Err(e) => script_err = Some(e),
+        }
+    });
+    if let Some(err) = script_err {
+        return Err(err);
+    }
+    *out_mask = final_mask;
+    Ok(())
+}
+
+#[inline]
+fn is_numeric_field_type(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "long"
+            | "integer"
+            | "short"
+            | "byte"
+            | "float"
+            | "double"
+            | "half_float"
+            | "scaled_float"
+            | "unsigned_long"
+            | "token_count"
+    )
+}
+
+#[inline]
+fn is_constant_score_field_type(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "keyword"
+            | "constant_keyword"
+            | "ip"
+            | "long"
+            | "integer"
+            | "short"
+            | "byte"
+            | "unsigned_long"
+            | "double"
+            | "float"
+            | "half_float"
+            | "scaled_float"
+            | "date"
+            | "date_nanos"
+            | "token_count"
+            | "wildcard"
+            | "flat_object"
+    )
+}
+
+/// Field types that answer no prefix, wildcard, regexp or fuzzy query: only string fields do.
+#[inline]
+fn rejects_term_pattern_queries(field_type: &str) -> bool {
+    is_numeric_field_type(field_type)
+        || matches!(field_type, "date" | "date_nanos" | "ip" | "boolean")
+}
+
+fn term_pattern_type_error(kind: &str, field: &str, field_type: &str) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: format!(
+            "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{field_type}]"
+        ),
+    }
+}
+
+/// Integral value of a `term` literal on an integer field: `6.0` and `"6.0"` name `6`, a literal
+/// with a decimal part names no value.
+fn integral_literal(value: &TermValue) -> Option<i128> {
+    fn from_f64(v: f64) -> Option<i128> {
+        (v.is_finite() && v.fract() == 0.0 && v.abs() < 1.0e38).then_some(v as i128)
+    }
+    match value {
+        TermValue::Int(v) => Some(i128::from(*v)),
+        TermValue::Uint(v) => Some(i128::from(*v)),
+        TermValue::Float(v) => from_f64(*v),
+        TermValue::String(s) => {
+            let s = s.trim();
+            s.parse::<i128>()
+                .ok()
+                .or_else(|| s.parse::<f64>().ok().and_then(from_f64))
+        }
+        TermValue::Bool(_) => None,
+    }
+}
+
+fn eval_term_window(
+    q: &TermQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if let Some(rp) = ctx.resolved_plan
+        && let Some(entry) = rp.term_nodes.get(&std::ptr::from_ref(q).addr())
+        && let Some(postings) = entry.postings
+    {
+        let Some(resolved_term) = entry.resolved else {
+            return Ok(());
+        };
+        let is_const_score = entry.is_const_score;
+        let cache_eligible = is_const_score || !needs_score;
+        if cache_eligible {
+            if let Some(bitset) = ctx.scratch.filter_memo.term_lookup(&q.field, &q.value) {
+                *out_mask = slice_cached_bitset(bitset, base_doc, active_mask);
+                if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+            let term_str = q.value.as_term_string();
+            let key = TermFilterCacheKey {
+                field: q.field.clone(),
+                term: term_str.as_ref().to_owned(),
+            };
+            if let Some(bitset) = ctx
+                .shared_term_bitsets
+                .and_then(|m| m.get(&key))
+                .or_else(|| ctx.term_bitsets.get(&key))
+            {
+                ctx.scratch
+                    .filter_memo
+                    .term_insert(&q.field, &q.value, bitset);
+                *out_mask = slice_cached_bitset(bitset, base_doc, active_mask);
+                if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+            if let Some(cached) = segment_filter_cache_get(
+                ctx.segment.segment_ulid(),
+                FilterCacheKey::Term(key.clone()),
+                ctx.sec,
+            ) {
+                ctx.scratch
+                    .filter_memo
+                    .term_insert(&q.field, &q.value, &cached);
+                ctx.term_bitsets.insert(key, Arc::clone(&cached));
+                *out_mask = slice_cached_bitset(&cached, base_doc, active_mask);
+                if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+            let bitset = Arc::new(term_postings_bitset(
+                &postings,
+                &resolved_term.meta,
+                ctx.max_doc,
+            )?);
+            segment_filter_cache_insert(
+                ctx.segment.segment_ulid(),
+                FilterCacheKey::Term(key.clone()),
+                Arc::clone(&bitset),
+                ctx.sec,
+            );
+            ctx.scratch
+                .filter_memo
+                .term_insert(&q.field, &q.value, &bitset);
+            ctx.term_bitsets.insert(key, Arc::clone(&bitset));
+            *out_mask = slice_cached_bitset(&bitset, base_doc, active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+        let fallback_scorer;
+        let scorer = if !needs_score {
+            None
+        } else if let Some(s) = entry.scorer.as_ref() {
+            Some(s)
+        } else {
+            let term_str = q.value.as_term_string();
+            fallback_scorer = bm25_scorer_from_cache(
+                &q.field,
+                term_str.as_bytes(),
+                q.boost,
+                ctx.term_stat_cache,
+                ctx.bm25,
+            )?;
+            Some(&fallback_scorer)
+        };
+        let norms = if needs_score { entry.norms } else { None };
+        eval_resolved_posting_term_window(
+            postings,
+            resolved_term,
+            ctx.max_doc,
+            base_doc,
+            active_mask,
+            scorer,
+            norms,
+            None,
+            out_mask,
+            out_scores,
+            ctx.stats,
+            ctx.scratch,
+        )?;
+        return Ok(());
+    }
+    if let Some((fid, target)) = ctx.scratch.filter_memo.float_lookup(&q.field, &q.value) {
+        return eval_float_family_term_window(
+            fid,
+            target,
+            q.boost,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        );
+    }
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+    let term_str = q.value.as_term_string();
+    let field_type = ctx
+        .segment
+        .field_info(fid, ctx.sec)
+        .map(|fi| fi.field_type.as_str())
+        .unwrap_or("");
+    if matches!(field_type, "date" | "date_nanos") {
+        let mapped_format = ctx.segment.date_format(fid, ctx.sec);
+        let valid_date = match (&q.value, mapped_format.as_deref()) {
+            (TermValue::Int(_) | TermValue::Uint(_), _) => true,
+            (TermValue::String(s), Some(format)) => {
+                quorix_index::parse_date_with_format(s, format).is_some()
+            }
+            (TermValue::String(s), None) => {
+                quorix_index::parse_explicit_date_str(s).is_some()
+                    || quorix_index::parse_explicit_date_epoch_millis(s).is_some()
+            }
+            (TermValue::Float(_) | TermValue::Bool(_), _) => false,
+        };
+        if !valid_date {
+            let format = mapped_format
+                .as_deref()
+                .unwrap_or("strict_date_optional_time||epoch_millis");
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("failed to parse date field [{term_str}] with format [{format}]"),
+            });
+        }
+    }
+    if let Some(family) = crate::float_lit::FloatFamily::from_field_type(field_type) {
+        let target = crate::float_lit::term_target(family, &q.value)?;
+        ctx.scratch
+            .filter_memo
+            .float_insert(&q.field, &q.value, fid, target);
+        return eval_float_family_term_window(
+            fid,
+            target,
+            q.boost,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        );
+    }
+    let is_const_score = is_constant_score_field_type(field_type);
+
+    // CIDR subnet matching for `term` queries on `ip` fields (e.g. `10.0.0.0/8`).
+    if field_type == "ip"
+        && term_str.contains('/')
+        && let Ok(ip_range) = quorix_index::IpRange::parse_cidr(&term_str)
+    {
+        if let (Some(dict), Some(postings)) = (
+            ctx.segment.term_dict(fid, ctx.sec),
+            ctx.segment.postings(fid, ctx.sec),
+        ) {
+            let mut remaining = *active_mask;
+            let mut iter = dict.iter_all();
+            while let Some((term_bytes, meta)) = iter.next_ref()? {
+                if remaining.is_empty() {
+                    break;
+                }
+                if let Ok(s) = std::str::from_utf8(term_bytes)
+                    && let Ok(addr) = s.parse::<std::net::IpAddr>()
+                    && ip_range.contains_addr(addr)
+                {
+                    let mut sub_mask = SelectionMask::new_empty();
+                    let mut dummy = ScoreBuffer::new();
+                    eval_posting_term_window(
+                        postings,
+                        &meta,
+                        ctx.max_doc,
+                        base_doc,
+                        &remaining,
+                        None,
+                        None,
+                        &mut sub_mask,
+                        &mut dummy,
+                        ctx.stats,
+                    )?;
+                    out_mask.or_assign(&sub_mask);
+                    remaining.and_not_assign(&sub_mask);
+                }
+            }
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+        if let Some(dv) = ctx.segment.doc_values(fid, ctx.sec)
+            && dv.raw_column_kind() == ColumnKind::SortedKeyword
+        {
+            dv.for_each_batch_1024_ordinals(base_doc, active_mask.as_words(), |doc_id, ord| {
+                if let Ok(Some(bytes)) = dv.get_term_owned(ord)
+                    && let Ok(s) = std::str::from_utf8(&bytes)
+                    && let Ok(addr) = s.parse::<std::net::IpAddr>()
+                    && ip_range.contains_addr(addr)
+                {
+                    out_mask.set((doc_id - base_doc) as usize);
+                }
+            })?;
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+    }
+
+    let cache_eligible = is_const_score || !needs_score;
+    let cache_key = cache_eligible.then(|| TermFilterCacheKey {
+        field: q.field.clone(),
+        term: term_str.as_ref().to_owned(),
+    });
+    if let Some(key) = &cache_key {
+        if let Some(bitset) = ctx.scratch.filter_memo.term_lookup(&q.field, &q.value) {
+            *out_mask = slice_cached_bitset(bitset, base_doc, active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+        if let Some(bitset) = ctx
+            .shared_term_bitsets
+            .and_then(|m| m.get(key))
+            .or_else(|| ctx.term_bitsets.get(key))
+        {
+            ctx.scratch
+                .filter_memo
+                .term_insert(&q.field, &q.value, bitset);
+            *out_mask = slice_cached_bitset(bitset, base_doc, active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+        if let Some(cached) = segment_filter_cache_get(
+            ctx.segment.segment_ulid(),
+            FilterCacheKey::Term(key.clone()),
+            ctx.sec,
+        ) {
+            ctx.scratch
+                .filter_memo
+                .term_insert(&q.field, &q.value, &cached);
+            ctx.term_bitsets.insert(key.clone(), Arc::clone(&cached));
+            *out_mask = slice_cached_bitset(&cached, base_doc, active_mask);
+            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+    }
+
+    // Primary path: inverted index (TERM_DICT_FST + POSTINGS / DENSE_BITSET).
+    if let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) {
+        if let Some(meta) = dict.seek_exact(term_str.as_bytes())? {
+            if let Some(key) = cache_key {
+                // Evaluate the full-segment term bitset once per segment and slice it per
+                // 1024-doc window; filter terms are never re-seeked per window.
+                let bitset = Arc::new(term_postings_bitset(&postings, &meta, ctx.max_doc)?);
+                segment_filter_cache_insert(
+                    ctx.segment.segment_ulid(),
+                    FilterCacheKey::Term(key.clone()),
+                    Arc::clone(&bitset),
+                    ctx.sec,
+                );
+                ctx.scratch
+                    .filter_memo
+                    .term_insert(&q.field, &q.value, &bitset);
+                ctx.term_bitsets.insert(key, Arc::clone(&bitset));
+                *out_mask = slice_cached_bitset(&bitset, base_doc, active_mask);
+                if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+            if is_const_score {
+                // OpenSearch 3.10.1 / Lucene 10 executes `term` queries on non-text fields
+                // (`keyword`, `boolean`, `ip`, numeric, `date`) as `ConstantScore(boost)`.
+                eval_posting_term_window(
+                    postings,
+                    &meta,
+                    ctx.max_doc,
+                    base_doc,
+                    active_mask,
+                    None,
+                    None,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )?;
+                if needs_score && q.boost != 0.0 {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+            let scorer = if needs_score {
+                Some(make_bm25_scorer(
+                    &q.field,
+                    term_str.as_bytes(),
+                    q.boost,
+                    ctx,
+                )?)
+            } else {
+                None
+            };
+            let norms = if needs_score {
+                ctx.segment.norms(fid, ctx.sec)
+            } else {
+                None
+            };
+            eval_posting_term_window(
+                postings,
+                &meta,
+                ctx.max_doc,
+                base_doc,
+                active_mask,
+                scorer.as_ref(),
+                norms,
+                out_mask,
+                out_scores,
+                ctx.stats,
+            )?;
+            return Ok(());
+        }
+        return Ok(());
+    }
+
+    // Fallback 1: 1D BKD exact lookup for numeric/date values.
+    if let Some(bkd) = ctx.segment.bkd_tree(fid, ctx.sec) {
+        let maybe_bkd_q = term_value_to_bkd_exact(&q.value, bkd.key_kind());
+        if let Some(bkd_q) = maybe_bkd_q {
+            let mut win = [0_u64; MICRO_BATCH_WORDS];
+            let bkd_stats = bkd.intersect_range_window_1024(&bkd_q, base_doc, &mut win)?;
+            ctx.stats.bkd_cells_visited = ctx
+                .stats
+                .bkd_cells_visited
+                .saturating_add(bkd_stats.leaves_visited);
+            let mut mask = SelectionMask::from_words(win);
+            mask.and_assign(active_mask);
+            *out_mask = mask;
+            if needs_score && q.boost != 0.0 {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback 2: Doc Values exact lookup for numeric/date/bool/sorted_keyword.
+    if let Some(dv) = ctx.segment.doc_values(fid, ctx.sec) {
+        eval_doc_values_term_window(&dv, &q.value, base_doc, active_mask, out_mask)?;
+        if needs_score && q.boost != 0.0 {
+            out_scores.add_assign_const_masked(out_mask, q.boost);
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_posting_term_tfs_window(
+    postings: ScopedPostings<'_>,
+    meta: &TermMeta,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    out_tfs: &mut [u32; MICRO_BATCH_DOCS],
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    let posting_meta = meta.to_term_posting_meta();
+    if meta.container_mode == CONTAINER_MODE_DENSE_BITSET {
+        let mut out_words = [0_u64; MICRO_BATCH_WORDS];
+        let matched = postings.extract_dense_window_tfs_1024(
+            posting_meta,
+            base_doc,
+            active_mask.as_words(),
+            &mut out_words,
+            out_tfs,
+        )?;
+        stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+        *out_mask = SelectionMask::from_words(out_words);
+        return Ok(());
+    }
+
+    let window_end = base_doc
+        .saturating_add(MICRO_BATCH_DOCS as u32)
+        .min(max_doc);
+    let mut cursor = postings.open_cursor(posting_meta)?;
+    let mut doc = cursor.advance(base_doc);
+    let mut visited = 0_u64;
+    while doc < window_end && doc != NO_MORE_DOCS {
+        visited = visited.saturating_add(1);
+        let rel = (doc - base_doc) as usize;
+        if active_mask.is_set(rel) {
+            out_mask.set(rel);
+            out_tfs[rel] = cursor.freq().max(1);
+        }
+        doc = cursor.next_doc();
+    }
+    if let Some(err) = cursor.error() {
+        return Err(err.clone().into());
+    }
+    stats.visited_postings = stats.visited_postings.saturating_add(visited);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_posting_term_window<'seg>(
+    postings: ScopedPostings<'seg>,
+    meta: &TermMeta,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    scorer: Option<&Bm25Scorer>,
+    segment_norms: Option<&[u8]>,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    eval_posting_term_window_cached(
+        postings,
+        meta,
+        max_doc,
+        base_doc,
+        active_mask,
+        scorer,
+        segment_norms,
+        None,
+        out_mask,
+        out_scores,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_posting_term_window_cached<'seg>(
+    postings: ScopedPostings<'seg>,
+    meta: &TermMeta,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    scorer: Option<&Bm25Scorer>,
+    segment_norms: Option<&[u8]>,
+    cursor_slot: Option<&mut Option<PersistentPostingCursor<'seg>>>,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    let posting_meta = meta.to_term_posting_meta();
+
+    if meta.container_mode == CONTAINER_MODE_DENSE_BITSET {
+        let mut out_words = [0_u64; MICRO_BATCH_WORDS];
+        if let Some(bm25) = scorer {
+            let mut tfs = [0_u32; MICRO_BATCH_DOCS];
+            let matched = postings.extract_dense_window_tfs_1024(
+                posting_meta,
+                base_doc,
+                active_mask.as_words(),
+                &mut out_words,
+                &mut tfs,
+            )?;
+            stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+            *out_mask = SelectionMask::from_words(out_words);
+            if matched > 0 {
+                score_dense_tfs_window(bm25, segment_norms, base_doc, out_mask, &tfs, out_scores);
+            }
+        } else {
+            let mut mask = *active_mask;
+            let matched = postings.intersect_dense_window_1024(
+                posting_meta,
+                base_doc,
+                mask.as_words_mut(),
+            )?;
+            stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+            *out_mask = mask;
+        }
+        return Ok(());
+    }
+
+    let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+    let mut active_docs = ActiveDocIds::new();
+    let mut active_tfs = [0_u32; MICRO_BATCH_DOCS];
+    let mut active_len = 0_usize;
+    let dense_enough = u64::from(meta.doc_freq).saturating_mul(16) >= u64::from(max_doc.max(1));
+
+    if let Some(slot) = cursor_slot {
+        if slot.is_none() {
+            *slot = Some(PersistentPostingCursor::open(postings, *meta)?);
+        }
+        let persistent = slot.as_mut().expect("initialized above");
+        persistent.for_each_in_window(postings, base_doc, win_end, dense_enough, |d, tf| {
+            let rel = (d - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                stats.visited_postings = stats.visited_postings.saturating_add(1);
+                out_mask.set(rel);
+                if scorer.is_some() {
+                    active_docs.0[active_len] = rel as u16;
+                    active_tfs[active_len] = tf.max(1);
+                    active_len += 1;
+                }
+            }
+        })?;
+    } else {
+        // Standard SIMD_BP128 / VINT_TAIL posting cursor enumerated in decoded 128-doc blocks,
+        // filtered to the current 1024-doc window (O(postings in window) with bulk block decode).
+        let mut cursor = postings.open_cursor(posting_meta)?;
+        let mut block_docs = [0_u32; BLOCK_LEN];
+        let mut block_tfs = [0_u32; BLOCK_LEN];
+
+        let landed = cursor.advance(base_doc);
+        if let Some(err) = cursor.error() {
+            return Err(err.clone().into());
+        }
+        if landed != NO_MORE_DOCS && dense_enough {
+            loop {
+                let n = cursor.decode_live_block(&mut block_docs, &mut block_tfs);
+                if n == 0 {
+                    break;
+                }
+                let mut past_window = false;
+                for i in 0..n {
+                    let d = block_docs[i];
+                    if d < base_doc {
+                        continue;
+                    }
+                    if d >= win_end {
+                        past_window = true;
+                        break;
+                    }
+                    let rel = (d - base_doc) as usize;
+                    if active_mask.is_set(rel) {
+                        stats.visited_postings = stats.visited_postings.saturating_add(1);
+                        out_mask.set(rel);
+                        if scorer.is_some() {
+                            active_docs.0[active_len] = rel as u16;
+                            active_tfs[active_len] = block_tfs[i].max(1);
+                            active_len += 1;
+                        }
+                    }
+                }
+                if past_window || block_docs[n - 1] >= win_end {
+                    break;
+                }
+            }
+        } else if landed != NO_MORE_DOCS {
+            let mut d = landed;
+            while d < win_end {
+                let rel = (d - base_doc) as usize;
+                if active_mask.is_set(rel) {
+                    stats.visited_postings = stats.visited_postings.saturating_add(1);
+                    out_mask.set(rel);
+                    if scorer.is_some() {
+                        active_docs.0[active_len] = rel as u16;
+                        active_tfs[active_len] = cursor.freq().max(1);
+                        active_len += 1;
+                    }
+                }
+                d = cursor.next_doc();
+            }
+        }
+        if let Some(err) = cursor.error() {
+            return Err(err.clone().into());
+        }
+    }
+
+    if let Some(bm25) = scorer
+        && active_len > 0
+    {
+        let window_norms = load_window_norms(segment_norms, base_doc);
+        bm25.score_window_1024_masked_accum(
+            &active_docs,
+            active_len,
+            &window_norms,
+            &active_tfs[..active_len],
+            out_scores,
+        );
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_resolved_posting_term_window<'seg>(
+    postings: ScopedPostings<'seg>,
+    resolved: ResolvedTermEntry<'seg>,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    scorer: Option<&Bm25Scorer>,
+    segment_norms: Option<&[u8]>,
+    cursor_slot: Option<&mut Option<PersistentPostingCursor<'seg>>>,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+    scratch: &mut WindowScratch,
+) -> QuorixResult<()> {
+    let meta = &resolved.meta;
+    if let Some(dense) = resolved.dense {
+        let mut out_words = [0_u64; MICRO_BATCH_WORDS];
+        if let Some(bm25) = scorer {
+            let matched = dense.extract_window_tfs_1024(
+                base_doc,
+                active_mask.as_words(),
+                &mut out_words,
+                &mut scratch.tfs,
+            )?;
+            stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+            *out_mask = SelectionMask::from_words(out_words);
+            if matched > 0 {
+                score_dense_tfs_window_scratch(
+                    bm25,
+                    segment_norms,
+                    base_doc,
+                    out_mask,
+                    scratch,
+                    out_scores,
+                );
+            }
+        } else {
+            let mut mask = *active_mask;
+            let matched = dense.intersect_window_1024(base_doc, mask.as_words_mut());
+            stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+            *out_mask = mask;
+        }
+        return Ok(());
+    }
+
+    let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+    let mut active_len = 0_usize;
+    let dense_enough = u64::from(meta.doc_freq).saturating_mul(16) >= u64::from(max_doc.max(1));
+
+    if let Some(slot) = cursor_slot {
+        if slot.is_none() {
+            *slot = Some(PersistentPostingCursor::open(postings, *meta)?);
+        }
+        let persistent = slot.as_mut().expect("initialized above");
+        persistent.for_each_in_window(postings, base_doc, win_end, dense_enough, |d, tf| {
+            let rel = (d - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                stats.visited_postings = stats.visited_postings.saturating_add(1);
+                out_mask.set(rel);
+                if scorer.is_some() {
+                    scratch.active_docs.0[active_len] = rel as u16;
+                    scratch.active_tfs[active_len] = tf.max(1);
+                    active_len += 1;
+                }
+            }
+        })?;
+    } else {
+        let mut cursor = postings.open_cursor(meta.to_term_posting_meta())?;
+        let mut block_docs = [0_u32; BLOCK_LEN];
+        let mut block_tfs = [0_u32; BLOCK_LEN];
+
+        let landed = cursor.advance(base_doc);
+        if let Some(err) = cursor.error() {
+            return Err(err.clone().into());
+        }
+        if landed != NO_MORE_DOCS && dense_enough {
+            loop {
+                let n = cursor.decode_live_block(&mut block_docs, &mut block_tfs);
+                if n == 0 {
+                    break;
+                }
+                let mut past_window = false;
+                for i in 0..n {
+                    let d = block_docs[i];
+                    if d < base_doc {
+                        continue;
+                    }
+                    if d >= win_end {
+                        past_window = true;
+                        break;
+                    }
+                    let rel = (d - base_doc) as usize;
+                    if active_mask.is_set(rel) {
+                        stats.visited_postings = stats.visited_postings.saturating_add(1);
+                        out_mask.set(rel);
+                        if scorer.is_some() {
+                            scratch.active_docs.0[active_len] = rel as u16;
+                            scratch.active_tfs[active_len] = block_tfs[i].max(1);
+                            active_len += 1;
+                        }
+                    }
+                }
+                if past_window || block_docs[n - 1] >= win_end {
+                    break;
+                }
+            }
+        } else if landed != NO_MORE_DOCS {
+            let mut d = landed;
+            while d < win_end {
+                let rel = (d - base_doc) as usize;
+                if active_mask.is_set(rel) {
+                    stats.visited_postings = stats.visited_postings.saturating_add(1);
+                    out_mask.set(rel);
+                    if scorer.is_some() {
+                        scratch.active_docs.0[active_len] = rel as u16;
+                        scratch.active_tfs[active_len] = cursor.freq().max(1);
+                        active_len += 1;
+                    }
+                }
+                d = cursor.next_doc();
+            }
+        }
+        if let Some(err) = cursor.error() {
+            return Err(err.clone().into());
+        }
+    }
+
+    if let Some(bm25) = scorer
+        && active_len > 0
+    {
+        let window_norms = load_window_norms_ref(
+            segment_norms,
+            base_doc,
+            &mut scratch.norms_tail,
+            &mut scratch.norms_tail_dirty,
+        );
+        bm25.score_window_1024_masked_accum(
+            &scratch.active_docs,
+            active_len,
+            window_norms,
+            &scratch.active_tfs[..active_len],
+            out_scores,
+        );
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn score_dense_tfs_window_scratch(
+    bm25: &Bm25Scorer,
+    segment_norms: Option<&[u8]>,
+    base_doc: u32,
+    mask: &SelectionMask,
+    scratch: &mut WindowScratch,
+    out_scores: &mut ScoreBuffer,
+) {
+    let active_len = mask.materialize_active(&mut scratch.active_docs);
+    for i in 0..active_len {
+        let rel = scratch.active_docs.0[i] as usize;
+        scratch.active_tfs[i] = scratch.tfs[rel].max(1);
+    }
+    let window_norms = load_window_norms_ref(
+        segment_norms,
+        base_doc,
+        &mut scratch.norms_tail,
+        &mut scratch.norms_tail_dirty,
+    );
+    bm25.score_window_1024_masked_accum(
+        &scratch.active_docs,
+        active_len,
+        window_norms,
+        &scratch.active_tfs[..active_len],
+        out_scores,
+    );
+}
+
+#[inline]
+fn load_window_norms_ref<'a>(
+    segment_norms: Option<&'a [u8]>,
+    base_doc: u32,
+    tail_buf: &'a mut [u8; MICRO_BATCH_DOCS],
+    tail_dirty: &mut bool,
+) -> &'a [u8; MICRO_BATCH_DOCS] {
+    if let Some(src) = segment_norms {
+        let start = base_doc as usize;
+        if let Some(full) = src
+            .get(start..start.saturating_add(MICRO_BATCH_DOCS))
+            .and_then(|slice| slice.try_into().ok())
+        {
+            return full;
+        }
+        if start < src.len() {
+            let take = (src.len() - start).min(MICRO_BATCH_DOCS);
+            tail_buf[..take].copy_from_slice(&src[start..start + take]);
+            if take < MICRO_BATCH_DOCS {
+                tail_buf[take..].fill(OMITTED_NORM_BYTE);
+            }
+            *tail_dirty = true;
+            return tail_buf;
+        }
+    }
+    if *tail_dirty {
+        tail_buf.fill(OMITTED_NORM_BYTE);
+        *tail_dirty = false;
+    }
+    tail_buf
+}
+
+fn load_window_norms(segment_norms: Option<&[u8]>, base_doc: u32) -> [u8; MICRO_BATCH_DOCS] {
+    let mut norms = [OMITTED_NORM_BYTE; MICRO_BATCH_DOCS];
+    if let Some(src) = segment_norms {
+        let start = base_doc as usize;
+        if start < src.len() {
+            let take = (src.len() - start).min(MICRO_BATCH_DOCS);
+            norms[..take].copy_from_slice(&src[start..start + take]);
+        }
+    }
+    norms
+}
+
+fn score_dense_tfs_window(
+    bm25: &Bm25Scorer,
+    segment_norms: Option<&[u8]>,
+    base_doc: u32,
+    mask: &SelectionMask,
+    tfs: &[u32; MICRO_BATCH_DOCS],
+    out_scores: &mut ScoreBuffer,
+) {
+    let mut active_docs = ActiveDocIds::new();
+    let active_len = mask.materialize_active(&mut active_docs);
+    let mut active_tfs = [0_u32; MICRO_BATCH_DOCS];
+    for i in 0..active_len {
+        let rel = active_docs.0[i] as usize;
+        active_tfs[i] = tfs[rel].max(1);
+    }
+    let mut tail_buf = [OMITTED_NORM_BYTE; MICRO_BATCH_DOCS];
+    let mut tail_dirty = false;
+    let window_norms =
+        load_window_norms_ref(segment_norms, base_doc, &mut tail_buf, &mut tail_dirty);
+    bm25.score_window_1024_masked_accum(
+        &active_docs,
+        active_len,
+        window_norms,
+        &active_tfs[..active_len],
+        out_scores,
+    );
+}
+
+fn eval_terms_window(
+    q: &TermsQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if q.values.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = *active_mask;
+    for val in &q.values {
+        if remaining.is_empty() {
+            break;
+        }
+        let sub = TermQuery {
+            field: q.field.clone(),
+            value: val.clone(),
+            boost: 1.0,
+        };
+        let mut sub_mask = SelectionMask::new_empty();
+        let mut dummy_scores = ScoreBuffer::new();
+        eval_term_window(
+            &sub,
+            base_doc,
+            &remaining,
+            false,
+            &mut sub_mask,
+            &mut dummy_scores,
+            ctx,
+        )?;
+        out_mask.or_assign(&sub_mask);
+        remaining.and_not_assign(&sub_mask);
+    }
+    if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, q.boost);
+    }
+    Ok(())
+}
+
+fn eval_ids_window(
+    q: &IdsQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if q.values.is_empty() {
+        return Ok(());
+    }
+    let id_index = ctx.segment.id_primary_index(ctx.sec);
+    if !id_index.is_present() {
+        return Ok(());
+    }
+    let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+    for id in &q.values {
+        if let Some(entry) = id_index.lookup(id)
+            && entry.doc_id >= base_doc
+            && entry.doc_id < win_end
+        {
+            let rel = (entry.doc_id - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                out_mask.set(rel);
+            }
+        }
+    }
+    if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, q.boost);
+    }
+    Ok(())
+}
+
+fn eval_exists_single_field_window(
+    fid: quorix_common::FieldId,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    // Primary path: DocValues presence bitmap / visitor.
+    if let Some(dv) = ctx.segment.doc_values(fid, ctx.sec) {
+        eval_doc_values_exists_window(&dv, base_doc, active_mask, out_mask)?;
+    } else if let Some(bkd) = ctx.segment.bkd_tree(fid, ctx.sec) {
+        // Fallback 1: BKD full-range scan.
+        let mut win = [0_u64; MICRO_BATCH_WORDS];
+        let bkd_stats =
+            bkd.intersect_range_window_1024(&BkdRangeQuery::all(), base_doc, &mut win)?;
+        ctx.stats.bkd_cells_visited = ctx
+            .stats
+            .bkd_cells_visited
+            .saturating_add(bkd_stats.leaves_visited);
+        let mut mask = SelectionMask::from_words(win);
+        mask.and_assign(active_mask);
+        *out_mask = mask;
+    } else if let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) {
+        // Fallback 2: Inverted TermDict union.
+        let mut remaining = *active_mask;
+        let mut iter = dict.iter_all();
+        while let Some((_, meta)) = iter.next_ref()? {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut sub_mask = SelectionMask::new_empty();
+            let mut dummy = ScoreBuffer::new();
+            eval_posting_term_window(
+                postings,
+                &meta,
+                ctx.max_doc,
+                base_doc,
+                &remaining,
+                None,
+                None,
+                &mut sub_mask,
+                &mut dummy,
+                ctx.stats,
+            )?;
+            out_mask.or_assign(&sub_mask);
+            remaining.and_not_assign(&sub_mask);
+        }
+    }
+    Ok(())
+}
+
+fn eval_exists_window(
+    q: &ExistsQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
+        eval_exists_single_field_window(fid, base_doc, active_mask, out_mask, ctx)?;
+    } else {
+        // Object field fallback: match any document that has a value in any FLS-visible
+        // subfield with prefix `"{field}."`.
+        let prefix = format!("{}.", q.field);
+        let mut remaining = *active_mask;
+        let mut misses = 0_u32;
+        for id in 0..4096_u32 {
+            if remaining.is_empty() {
+                break;
+            }
+            let fid = quorix_common::FieldId::new(id);
+            if let Some(info) = ctx.segment.field_info(fid, ctx.sec) {
+                misses = 0;
+                if info.name.starts_with(&prefix) {
+                    let mut sub_mask = SelectionMask::new_empty();
+                    eval_exists_single_field_window(fid, base_doc, &remaining, &mut sub_mask, ctx)?;
+                    out_mask.or_assign(&sub_mask);
+                    remaining.and_not_assign(&sub_mask);
+                }
+            } else {
+                misses += 1;
+                if misses >= 128 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, q.boost);
+    }
+    Ok(())
+}
+
+fn eval_prefix_window(
+    q: &PrefixQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+    if let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
+        && rejects_term_pattern_queries(&fi.field_type)
+    {
+        return Err(term_pattern_type_error("prefix", &q.field, &fi.field_type));
+    }
+    let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) else {
+        return Ok(());
+    };
+
+    let mut remaining = *active_mask;
+    let mut iter = dict.prefix_iter(q.value.as_bytes());
+    while let Some((_, meta)) = iter.next_ref()? {
+        if remaining.is_empty() {
+            break;
+        }
+        let mut sub_mask = SelectionMask::new_empty();
+        let mut dummy = ScoreBuffer::new();
+        eval_posting_term_window(
+            postings,
+            &meta,
+            ctx.max_doc,
+            base_doc,
+            &remaining,
+            None,
+            None,
+            &mut sub_mask,
+            &mut dummy,
+            ctx.stats,
+        )?;
+        out_mask.or_assign(&sub_mask);
+        remaining.and_not_assign(&sub_mask);
+    }
+
+    if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, q.boost);
+    }
+    Ok(())
+}
+
+/// Evaluates `terms_set` requiring per-document matched distinct term count `>= required`,
+/// reading `required` from numeric Doc Values (`minimum_should_match_field`).
+/// Fails closed if `minimum_should_match_field` is restricted by FLS.
+fn eval_terms_set_window(
+    q: &TermsSetQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if q.terms.is_empty() {
+        return Ok(());
+    }
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+
+    // Load per-document required match counts from numeric Doc Values (if specified).
+    let mut required_counts: Option<Vec<i64>> = None;
+    let mut has_required_mask = SelectionMask::new_empty();
+    if let Some(msm_field) = &q.minimum_should_match_field {
+        // Fail closed when FLS blocks access to `minimum_should_match_field`.
+        let Some(msm_fid) = ctx.segment.field_id_by_name(msm_field, ctx.sec) else {
+            return Ok(());
+        };
+        let Some(dv) = ctx.segment.doc_values(msm_fid, ctx.sec) else {
+            return Ok(());
+        };
+        let mut req = vec![0_i64; MICRO_BATCH_DOCS];
+        match dv.raw_column_kind() {
+            ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+                dv.for_each_batch_1024_i64(base_doc, &active_mask.0, |doc_id, vals| {
+                    if let Some(&v) = vals.first() {
+                        let rel = (doc_id - base_doc) as usize;
+                        req[rel] = v;
+                        has_required_mask.set(rel);
+                    }
+                })?;
+            }
+            ColumnKind::NumericU64 => {
+                dv.for_each_batch_1024_u64(base_doc, &active_mask.0, |doc_id, vals| {
+                    if let Some(&v) = vals.first() {
+                        let rel = (doc_id - base_doc) as usize;
+                        req[rel] = i64::try_from(v).unwrap_or(i64::MAX);
+                        has_required_mask.set(rel);
+                    }
+                })?;
+            }
+            ColumnKind::NumericF64 => {
+                dv.for_each_batch_1024_f64(base_doc, &active_mask.0, |doc_id, vals| {
+                    if let Some(&v) = vals.first() {
+                        let rel = (doc_id - base_doc) as usize;
+                        req[rel] = if v.is_finite() { v as i64 } else { i64::MAX };
+                        has_required_mask.set(rel);
+                    }
+                })?;
+            }
+            _ => return Ok(()),
+        }
+        if has_required_mask.is_empty() {
+            return Ok(());
+        }
+        required_counts = Some(req);
+    }
+
+    let eff_active = if required_counts.is_some() {
+        has_required_mask
+    } else {
+        *active_mask
+    };
+
+    // Deduplicate terms so duplicate entries in `terms` are not double-counted.
+    let mut seen: FastHashSet<&str> = FastHashSet::with_capacity(q.terms.len());
+    let mut match_counts = vec![0_u32; MICRO_BATCH_DOCS];
+    let mut acc_scores = ScoreBuffer::new();
+
+    for term in &q.terms {
+        if !seen.insert(term.as_str()) {
+            continue;
+        }
+        let sub = TermQuery {
+            field: q.field.clone(),
+            value: TermValue::String(term.clone()),
+            boost: q.boost,
+        };
+        let mut sub_mask = SelectionMask::new_empty();
+        let mut sub_scores = ScoreBuffer::new();
+        eval_term_window(
+            &sub,
+            base_doc,
+            &eff_active,
+            needs_score,
+            &mut sub_mask,
+            &mut sub_scores,
+            ctx,
+        )?;
+        sub_mask.for_each_active(|rel| {
+            let idx = rel as usize;
+            match_counts[idx] = match_counts[idx].saturating_add(1);
+            if needs_score {
+                acc_scores.0[idx] += sub_scores.0[idx];
+            }
+        });
+    }
+
+    let _ = fid;
+    eff_active.for_each_active(|rel| {
+        let idx = rel as usize;
+        let matched = i64::from(match_counts[idx]);
+        let req = match &required_counts {
+            Some(counts) => counts[idx],
+            None => 1,
+        };
+        if req > 0 && matched >= req {
+            out_mask.set(idx);
+            if needs_score {
+                out_scores.0[idx] += acc_scores.0[idx];
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Shared multi-term expansion candidate for `wildcard`, `regexp`, and `fuzzy` rewrite modes.
+struct ExpandedTermCandidate {
+    meta: TermMeta,
+    live_df: u32,
+    term_boost: f32,
+    term_bytes: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_expanded_terms_window(
+    field: &str,
+    postings: ScopedPostings<'_>,
+    mut candidates: Vec<ExpandedTermCandidate>,
+    rewrite: RewriteMode,
+    boost: f32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Apply `top_terms_*` truncation sorted by (live_df DESC, term_bytes ASC).
+    let top_limit = match rewrite {
+        RewriteMode::TopTerms(n)
+        | RewriteMode::TopTermsBoost(n)
+        | RewriteMode::TopTermsBlendedFreqs(n) => Some(n),
+        RewriteMode::ConstantScore
+        | RewriteMode::ConstantScoreBoolean
+        | RewriteMode::ScoringBoolean => None,
+    };
+    if let Some(n) = top_limit
+        && candidates.len() > n
+    {
+        candidates.sort_by(|a, b| {
+            b.live_df
+                .cmp(&a.live_df)
+                .then_with(|| a.term_bytes.cmp(&b.term_bytes))
+        });
+        candidates.truncate(n);
+    }
+
+    match rewrite {
+        RewriteMode::ConstantScore | RewriteMode::ConstantScoreBoolean => {
+            let mut remaining = *active_mask;
+            for cand in &candidates {
+                if remaining.is_empty() {
+                    break;
+                }
+                let mut sub_mask = SelectionMask::new_empty();
+                let mut dummy = ScoreBuffer::new();
+                eval_posting_term_window(
+                    postings,
+                    &cand.meta,
+                    ctx.max_doc,
+                    base_doc,
+                    &remaining,
+                    None,
+                    None,
+                    &mut sub_mask,
+                    &mut dummy,
+                    ctx.stats,
+                )?;
+                out_mask.or_assign(&sub_mask);
+                remaining.and_not_assign(&sub_mask);
+            }
+            if needs_score && boost != 0.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, boost);
+            }
+        }
+        RewriteMode::TopTermsBoost(_) => {
+            for cand in &candidates {
+                let mut sub_mask = SelectionMask::new_empty();
+                let mut dummy = ScoreBuffer::new();
+                eval_posting_term_window(
+                    postings,
+                    &cand.meta,
+                    ctx.max_doc,
+                    base_doc,
+                    active_mask,
+                    None,
+                    None,
+                    &mut sub_mask,
+                    &mut dummy,
+                    ctx.stats,
+                )?;
+                out_mask.or_assign(&sub_mask);
+                if needs_score && !sub_mask.is_empty() {
+                    let s = boost * cand.term_boost;
+                    if s != 0.0 {
+                        out_scores.add_assign_const_masked(&sub_mask, s);
+                    }
+                }
+            }
+        }
+        RewriteMode::ScoringBoolean
+        | RewriteMode::TopTerms(_)
+        | RewriteMode::TopTermsBlendedFreqs(_) => {
+            let field_stats = ctx
+                .field_stat_cache
+                .get(field)
+                .copied()
+                .filter(|fs| fs.doc_count > 0)
+                .unwrap_or_else(|| {
+                    let n = ctx
+                        .segment
+                        .block_join(ctx.sec)
+                        .and_then(|bj| {
+                            bj.parent_bitset(0)
+                                .map(|pb| u64::from(pb.as_view().count_ones()))
+                        })
+                        .unwrap_or_else(|| u64::from(ctx.max_doc.max(1)))
+                        .max(1);
+                    ShardFieldStats::new(n, i64::try_from(n).unwrap_or(i64::MAX))
+                });
+            let norms_buf = needs_score.then(|| {
+                let raw = ctx
+                    .segment
+                    .field_id_by_name(field, ctx.sec)
+                    .and_then(|fid| ctx.segment.norms(fid, ctx.sec));
+                load_window_norms(raw, base_doc)
+            });
+            let blended_df = if matches!(rewrite, RewriteMode::TopTermsBlendedFreqs(_)) {
+                candidates
+                    .iter()
+                    .map(|c| u64::from(c.live_df))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+            } else {
+                0
+            };
+
+            for cand in &candidates {
+                let scorer = if needs_score {
+                    let df = if matches!(rewrite, RewriteMode::TopTermsBlendedFreqs(_)) {
+                        blended_df
+                    } else {
+                        u64::from(cand.live_df.max(1))
+                    };
+                    let doc_count = field_stats.doc_count.max(df);
+                    let eff_field =
+                        ShardFieldStats::new(doc_count, field_stats.sum_total_term_freq);
+                    let term_stats = TermBm25Stats::new(eff_field, df, boost * cand.term_boost);
+                    Some(Bm25Scorer::new(ctx.bm25, term_stats)?)
+                } else {
+                    None
+                };
+                let norms_ref = norms_buf.as_ref().map(|arr| arr.as_slice());
+                let mut sub_mask = SelectionMask::new_empty();
+                let mut sub_scores = ScoreBuffer::new();
+                eval_posting_term_window(
+                    postings,
+                    &cand.meta,
+                    ctx.max_doc,
+                    base_doc,
+                    active_mask,
+                    scorer.as_ref(),
+                    norms_ref,
+                    &mut sub_mask,
+                    &mut sub_scores,
+                    ctx.stats,
+                )?;
+                out_mask.or_assign(&sub_mask);
+                if needs_score && !sub_mask.is_empty() {
+                    sub_mask.for_each_active(|rel| {
+                        out_scores.0[rel as usize] += sub_scores.0[rel as usize];
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn eval_wildcard_window(
+    q: &WildcardQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let dfa = compile_wildcard(&q.value, q.case_insensitive, q.max_determinized_states)?;
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+    if let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
+        && rejects_term_pattern_queries(&fi.field_type)
+    {
+        return Err(term_pattern_type_error(
+            "wildcard",
+            &q.field,
+            &fi.field_type,
+        ));
+    }
+    let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) else {
+        return Ok(());
+    };
+
+    // Wildcard field type trigram prefilter fast-path when available.
+    let mut effective_active = *active_mask;
+    if let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
+        && fi.field_type == "wildcard"
+    {
+        let trigrams = extract_wildcard_pattern_trigrams(&q.value, q.case_insensitive);
+        if !trigrams.is_empty() {
+            let all_present = trigrams
+                .iter()
+                .all(|g| dict.seek_exact(g.as_bytes()).ok().flatten().is_some());
+            if all_present {
+                for g in &trigrams {
+                    if let Some(meta) = dict.seek_exact(g.as_bytes())? {
+                        let mut g_mask = SelectionMask::new_empty();
+                        let mut dummy = ScoreBuffer::new();
+                        eval_posting_term_window(
+                            postings,
+                            &meta,
+                            ctx.max_doc,
+                            base_doc,
+                            &effective_active,
+                            None,
+                            None,
+                            &mut g_mask,
+                            &mut dummy,
+                            ctx.stats,
+                        )?;
+                        effective_active.and_assign(&g_mask);
+                        if effective_active.is_empty() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let matched = dfa.intersect_term_dict(&dict, None)?;
+    let mut candidates = Vec::with_capacity(matched.len());
+    for (term_bytes, meta) in matched {
+        let live_df = dict.live_doc_freq(&meta)?;
+        candidates.push(ExpandedTermCandidate {
+            meta,
+            live_df,
+            term_boost: 1.0,
+            term_bytes,
+        });
+    }
+
+    eval_expanded_terms_window(
+        &q.field,
+        postings,
+        candidates,
+        q.rewrite,
+        q.boost,
+        base_doc,
+        &effective_active,
+        needs_score,
+        out_mask,
+        out_scores,
+        ctx,
+    )
+}
+
+fn eval_regexp_window(
+    q: &RegexpQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+    let field_info = ctx.segment.field_info(fid, ctx.sec);
+    if let Some(fi) = field_info
+        && rejects_term_pattern_queries(&fi.field_type)
+    {
+        return Err(term_pattern_type_error("regexp", &q.field, &fi.field_type));
+    }
+    // A `wildcard` field narrows regexp candidates through its case-sensitive n-gram index, so
+    // the `case_insensitive` flag never widens the match there.
+    let case_insensitive =
+        q.case_insensitive && field_info.is_none_or(|fi| fi.field_type != "wildcard");
+    let dfa = compile_regexp(
+        &q.value,
+        q.flags,
+        case_insensitive,
+        q.max_determinized_states,
+    )?;
+    let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) else {
+        return Ok(());
+    };
+
+    let matched = dfa.intersect_term_dict(&dict, None)?;
+    let mut candidates = Vec::with_capacity(matched.len());
+    for (term_bytes, meta) in matched {
+        let live_df = dict.live_doc_freq(&meta)?;
+        candidates.push(ExpandedTermCandidate {
+            meta,
+            live_df,
+            term_boost: 1.0,
+            term_bytes,
+        });
+    }
+
+    eval_expanded_terms_window(
+        &q.field,
+        postings,
+        candidates,
+        q.rewrite,
+        q.boost,
+        base_doc,
+        active_mask,
+        needs_score,
+        out_mask,
+        out_scores,
+        ctx,
+    )
+}
+
+fn eval_fuzzy_window(
+    q: &FuzzyQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+    if let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
+        && (rejects_term_pattern_queries(&fi.field_type) || fi.field_type == "wildcard")
+    {
+        return Err(term_pattern_type_error("fuzzy", &q.field, &fi.field_type));
+    }
+    let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) else {
+        return Ok(());
+    };
+
+    let expanded = expand_fuzzy_terms(
+        &dict,
+        &q.value,
+        q.fuzziness,
+        q.prefix_length,
+        q.max_expansions,
+        q.transpositions,
+    )?;
+    let mut candidates = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        let live_df = dict.live_doc_freq(&item.meta)?;
+        candidates.push(ExpandedTermCandidate {
+            meta: item.meta,
+            live_df,
+            term_boost: item.term_boost,
+            term_bytes: item.term,
+        });
+    }
+
+    eval_expanded_terms_window(
+        &q.field,
+        postings,
+        candidates,
+        q.rewrite,
+        q.boost,
+        base_doc,
+        active_mask,
+        needs_score,
+        out_mask,
+        out_scores,
+        ctx,
+    )
+}
+
+fn eval_range_window(
+    q: &RangeQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if let Some(bitset) = ctx.scratch.filter_memo.range_lookup(q) {
+        *out_mask = slice_cached_bitset(bitset, base_doc, active_mask);
+        if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+            out_scores.add_assign_const_masked(out_mask, q.boost);
+        }
+        return Ok(());
+    }
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(());
+    };
+    if let Some(fi) = ctx.segment.field_info(fid, ctx.sec) {
+        // Float family bounds are parsed (and rejected) by `float_lit` with the same message.
+        if is_numeric_field_type(&fi.field_type)
+            && crate::float_lit::FloatFamily::from_field_type(&fi.field_type).is_none()
+        {
+            for bound in [&q.lower, &q.upper] {
+                if let RangeBound::Included(crate::dsl::RangeValue::Keyword(s))
+                | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(s)) = bound
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("failed to create query: For input string: \"{s}\""),
+                    });
+                }
+            }
+        } else if matches!(fi.field_type.as_str(), "date" | "date_nanos") {
+            for bound in [&q.lower, &q.upper] {
+                if let RangeBound::Included(crate::dsl::RangeValue::Keyword(s))
+                | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(s)) = bound
+                {
+                    let format = ctx.segment.date_format(fid, ctx.sec);
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "failed to parse date field [{s}] with format [{}]",
+                            format
+                                .as_deref()
+                                .unwrap_or("strict_date_optional_time||epoch_millis")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let key = RangeCacheKey::from_query(q);
+    if let Some(bitset) = ctx
+        .shared_range_bitsets
+        .and_then(|m| m.get(&key))
+        .or_else(|| ctx.range_bitsets.get(&key))
+    {
+        ctx.scratch.filter_memo.range_insert(&key, bitset);
+        *out_mask = slice_cached_bitset(bitset, base_doc, active_mask);
+        if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+            out_scores.add_assign_const_masked(out_mask, q.boost);
+        }
+        return Ok(());
+    }
+    if let Some(cached) = segment_filter_cache_get(
+        ctx.segment.segment_ulid(),
+        FilterCacheKey::Range(key.clone()),
+        ctx.sec,
+    ) {
+        ctx.scratch.filter_memo.range_insert(&key, &cached);
+        ctx.range_bitsets.insert(key, Arc::clone(&cached));
+        *out_mask = slice_cached_bitset(&cached, base_doc, active_mask);
+        if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+            out_scores.add_assign_const_masked(out_mask, q.boost);
+        }
+        return Ok(());
+    }
+
+    // Shared with `precompute_range_filter_bitset`: float bounds are normalized and zero bounds
+    // use the total order, so the sequential and the parallel path agree on every boundary.
+    let (cached_bitset, bkd_leaves) =
+        range_filter_bitset(q, fid, ctx.segment, ctx.sec, ctx.max_doc)?;
+    ctx.stats.bkd_cells_visited = ctx.stats.bkd_cells_visited.saturating_add(bkd_leaves);
+
+    if let Some(bitset) = cached_bitset {
+        let bitset = Arc::new(bitset);
+        segment_filter_cache_insert(
+            ctx.segment.segment_ulid(),
+            FilterCacheKey::Range(key.clone()),
+            Arc::clone(&bitset),
+            ctx.sec,
+        );
+        ctx.scratch.filter_memo.range_insert(&key, &bitset);
+        ctx.range_bitsets.insert(key, Arc::clone(&bitset));
+        *out_mask = slice_cached_bitset(&bitset, base_doc, active_mask);
+    } else if let (Some(dict), Some(postings)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) {
+        let is_ip_field = ctx
+            .segment
+            .field_info(fid, ctx.sec)
+            .is_some_and(|fi| fi.field_type == "ip");
+        if is_ip_field {
+            eval_ip_term_dict_range_window(
+                &dict,
+                postings,
+                &q.lower,
+                &q.upper,
+                ctx.max_doc,
+                base_doc,
+                active_mask,
+                out_mask,
+                ctx.stats,
+            )?;
+        } else {
+            // Lexicographical keyword TermDict scan (evaluated directly into the active window).
+            eval_keyword_term_dict_range_window(
+                &dict,
+                postings,
+                &q.lower,
+                &q.upper,
+                ctx.max_doc,
+                base_doc,
+                active_mask,
+                out_mask,
+                ctx.stats,
+            )?;
+        }
+    }
+
+    if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, q.boost);
+    }
+    Ok(())
+}
+
+#[inline]
+fn slice_cached_bitset(
+    bitset: &FixedBitset,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+) -> SelectionMask {
+    let words = bitset.as_words();
+    let start_word = (base_doc >> 6) as usize;
+    let mut mask = SelectionMask::new_empty();
+    if start_word < words.len() {
+        let take = (words.len() - start_word).min(MICRO_BATCH_WORDS);
+        mask.0[..take].copy_from_slice(&words[start_word..start_word + take]);
+    }
+    mask.and_assign(active_mask);
+    mask
+}
+
+/// Returns `true` when `query` covers at most 50% of the segment's `[min, max]` key domain.
+/// Estimate used only when the exact point count is unavailable (deletions or DLS active).
+fn bkd_range_is_selective(bkd: &quorix_index::ScopedBkdReader<'_>, query: &BkdRangeQuery) -> bool {
+    let (Some(min_packed), Some(max_packed)) = (bkd.min_packed(), bkd.max_packed()) else {
+        // Under active DLS the segment-level min/max shortcut is intentionally hidden; prefer
+        // the BKD tree since it still yields the tightest candidate set.
+        return true;
+    };
+    let Some((lo, hi)) = query.to_inclusive_u64() else {
+        return true;
+    };
+    let seg_min = u128::from(u64::from_be_bytes(min_packed));
+    let seg_max = u128::from(u64::from_be_bytes(max_packed));
+    if seg_max < seg_min {
+        return true;
+    }
+    let q_lo = u128::from(lo).max(seg_min);
+    let q_hi = u128::from(hi).min(seg_max);
+    if q_lo > q_hi {
+        return true;
+    }
+    let domain_width = seg_max - seg_min + 1;
+    let overlap_width = q_hi - q_lo + 1;
+    overlap_width.saturating_mul(2) <= domain_width
+}
+
+fn eval_doc_values_range_full_bitset(
+    dv: &ScopedDocValues<'_>,
+    q: &RangeQuery,
+    max_doc: u32,
+) -> QuorixResult<FixedBitset> {
+    let word_count = (max_doc as usize).div_ceil(64);
+    let mut words = vec![0_u64; word_count];
+    let all_active = SelectionMask::new_all();
+    let mut base_doc = 0_u32;
+    while base_doc < max_doc {
+        let mut win_mask = SelectionMask::new_empty();
+        eval_doc_values_range_window(dv, q, base_doc, &all_active, &mut win_mask)?;
+        let remaining = (max_doc - base_doc) as usize;
+        if remaining < MICRO_BATCH_DOCS {
+            win_mask.mask_tail(remaining);
+        }
+        let start_word = (base_doc >> 6) as usize;
+        let take = (word_count - start_word).min(MICRO_BATCH_WORDS);
+        for (dst, src) in words[start_word..start_word + take]
+            .iter_mut()
+            .zip(win_mask.as_words()[..take].iter())
+        {
+            *dst |= *src;
+        }
+        let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+            break;
+        };
+        base_doc = next;
+    }
+    FixedBitset::from_words(words, max_doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_posting_term_tfs_window_resolved(
+    postings: ScopedPostings<'_>,
+    resolved: ResolvedTermEntry<'_>,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    out_tfs: &mut [u32; MICRO_BATCH_DOCS],
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    if let Some(dense) = resolved.dense {
+        let mut out_words = [0_u64; MICRO_BATCH_WORDS];
+        let matched = dense.extract_window_tfs_1024(
+            base_doc,
+            active_mask.as_words(),
+            &mut out_words,
+            out_tfs,
+        )?;
+        stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+        *out_mask = SelectionMask::from_words(out_words);
+        return Ok(());
+    }
+    collect_posting_term_tfs_window(
+        postings,
+        &resolved.meta,
+        max_doc,
+        base_doc,
+        active_mask,
+        out_mask,
+        out_tfs,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_resolved_match_window<'seg>(
+    q: &MatchQuery,
+    slot: usize,
+    entry: &ResolvedMatchEntry<'seg>,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, 'seg>,
+) -> QuorixResult<()> {
+    if entry.no_match {
+        return Ok(());
+    }
+    if entry.tokens_empty {
+        if matches!(q.zero_terms_query, ZeroTermsQuery::All) {
+            *out_mask = *active_mask;
+            if needs_score && q.boost != 0.0 {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+        }
+        return Ok(());
+    }
+    if entry.fid.is_none() {
+        return Ok(());
+    }
+    let Some(postings) = entry.postings else {
+        if entry.constant_score {
+            let sub = TermQuery {
+                field: q.field.clone(),
+                value: TermValue::String(q.query.clone()),
+                boost: q.boost,
+            };
+            return eval_term_window(
+                &sub,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            );
+        }
+        return Ok(());
+    };
+
+    let bm25 = ctx.bm25;
+    let term_stat_cache = ctx.term_stat_cache;
+    let max_doc = ctx.max_doc;
+    let stats = &mut *ctx.stats;
+    let scratch = &mut *ctx.scratch;
+    let cursors = &mut ctx.match_cache.resolved_cursors[slot];
+    let use_const_score = entry.constant_score;
+
+    match q.operator {
+        MatchOperator::And => {
+            let mut running_mask = *active_mask;
+            let mut dirty_mask = SelectionMask::new_empty();
+            let mut local_scores = scratch.take_score_buf();
+            for idx in 0..entry.terms.len() {
+                if running_mask.is_empty() {
+                    if needs_score && !use_const_score {
+                        dirty_mask.for_each_active(|rel| {
+                            local_scores.0[rel as usize] = 0.0;
+                        });
+                    }
+                    scratch.return_score_buf(local_scores);
+                    return Ok(());
+                }
+                let Some(resolved_term) = entry.terms[idx] else {
+                    if needs_score && !use_const_score {
+                        dirty_mask.for_each_active(|rel| {
+                            local_scores.0[rel as usize] = 0.0;
+                        });
+                    }
+                    scratch.return_score_buf(local_scores);
+                    return Ok(());
+                };
+                let fallback_scorer;
+                let scorer = if use_const_score || !needs_score {
+                    None
+                } else if let Some(s) = entry.scorers[idx].as_ref() {
+                    Some(s)
+                } else {
+                    fallback_scorer = bm25_scorer_from_cache(
+                        &q.field,
+                        entry.tokens[idx].as_bytes(),
+                        weighted_boost(q.boost, entry.mults[idx]),
+                        term_stat_cache,
+                        bm25,
+                    )?;
+                    Some(&fallback_scorer)
+                };
+                let cursor_slot = if resolved_term.dense.is_some() {
+                    None
+                } else {
+                    if cursors.is_empty() {
+                        cursors.resize_with(entry.terms.len(), || None);
+                    }
+                    Some(&mut cursors[idx])
+                };
+                let mut term_mask = SelectionMask::new_empty();
+                eval_resolved_posting_term_window(
+                    postings,
+                    resolved_term,
+                    max_doc,
+                    base_doc,
+                    &running_mask,
+                    scorer,
+                    if use_const_score { None } else { entry.norms },
+                    cursor_slot,
+                    &mut term_mask,
+                    &mut local_scores,
+                    stats,
+                    scratch,
+                )?;
+                if needs_score && !use_const_score {
+                    dirty_mask.or_assign(&term_mask);
+                }
+                running_mask.and_assign(&term_mask);
+            }
+            *out_mask = running_mask;
+            if needs_score && !out_mask.is_empty() {
+                if use_const_score {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                } else {
+                    out_scores.add_assign_masked(out_mask, &local_scores);
+                }
+            }
+            if needs_score && !use_const_score {
+                dirty_mask.for_each_active(|rel| {
+                    local_scores.0[rel as usize] = 0.0;
+                });
+            }
+            scratch.return_score_buf(local_scores);
+        }
+        MatchOperator::Or => {
+            if !entry.synonym_groups.is_empty() {
+                let group_count = entry.synonym_groups.len();
+                let required = entry.required;
+                if required > group_count {
+                    return Ok(());
+                }
+                let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
+                let mut dirty_mask = SelectionMask::new_empty();
+                let mut local_scores = scratch.take_score_buf();
+                for g_idx in 0..group_count {
+                    let mut group_mask = SelectionMask::new_empty();
+                    let mut group_tfs = [0_u32; MICRO_BATCH_DOCS];
+                    let mut blended_df = 0_u64;
+                    let mut blended_field = ShardFieldStats::new(0, 0);
+                    let mut any_present = false;
+                    for &tok_idx in &entry.synonym_groups[g_idx] {
+                        let Some(resolved_term) = entry.terms[tok_idx] else {
+                            continue;
+                        };
+                        any_present = true;
+                        if needs_score && !use_const_score && entry.synonym_scorers[g_idx].is_none()
+                        {
+                            let key = (q.field.clone(), entry.tokens[tok_idx].as_bytes().to_vec());
+                            if let Some(&(fs, df)) = term_stat_cache.get(&key) {
+                                blended_df = blended_df.max(df);
+                                if fs.doc_count > blended_field.doc_count {
+                                    blended_field = fs;
+                                }
+                            } else {
+                                blended_df = blended_df.max(u64::from(resolved_term.meta.doc_freq));
+                            }
+                        }
+                        let mut term_mask = SelectionMask::new_empty();
+                        collect_posting_term_tfs_window_resolved(
+                            postings,
+                            resolved_term,
+                            max_doc,
+                            base_doc,
+                            active_mask,
+                            &mut term_mask,
+                            &mut scratch.tfs,
+                            stats,
+                        )?;
+                        term_mask.for_each_active(|rel| {
+                            let idx = rel as usize;
+                            group_mask.set(idx);
+                            group_tfs[idx] = group_tfs[idx].saturating_add(scratch.tfs[idx].max(1));
+                        });
+                    }
+                    if !any_present {
+                        continue;
+                    }
+                    group_mask.for_each_active(|rel| {
+                        match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
+                    });
+                    if needs_score && !use_const_score && !group_mask.is_empty() {
+                        let fallback_scorer;
+                        let scorer = if let Some(s) = entry.synonym_scorers[g_idx].as_ref() {
+                            s
+                        } else {
+                            let safe_field = if blended_field.doc_count == 0 {
+                                ShardFieldStats::new(1, 1)
+                            } else {
+                                blended_field
+                            };
+                            let safe_df = blended_df.min(safe_field.doc_count);
+                            let bm25_stats = TermBm25Stats::new(safe_field, safe_df, q.boost);
+                            fallback_scorer = Bm25Scorer::new(bm25, bm25_stats)?;
+                            &fallback_scorer
+                        };
+                        score_dense_tfs_window(
+                            scorer,
+                            entry.norms,
+                            base_doc,
+                            &group_mask,
+                            &group_tfs,
+                            &mut local_scores,
+                        );
+                        dirty_mask.or_assign(&group_mask);
+                    }
+                }
+                let req_u16 = required as u16;
+                active_mask.for_each_active(|rel| {
+                    if match_counts[rel as usize] >= req_u16 {
+                        out_mask.set(rel as usize);
+                    }
+                });
+                if needs_score && !out_mask.is_empty() {
+                    if use_const_score {
+                        out_scores.add_assign_const_masked(out_mask, q.boost);
+                    } else {
+                        out_scores.add_assign_masked(out_mask, &local_scores);
+                    }
+                }
+                if needs_score && !use_const_score {
+                    dirty_mask.for_each_active(|rel| {
+                        local_scores.0[rel as usize] = 0.0;
+                    });
+                }
+                scratch.return_score_buf(local_scores);
+                return Ok(());
+            }
+
+            let required = entry.required;
+            if required > entry.terms.len() {
+                return Ok(());
+            }
+            if required == 1 {
+                for idx in 0..entry.terms.len() {
+                    let Some(resolved_term) = entry.terms[idx] else {
+                        continue;
+                    };
+                    let fallback_scorer;
+                    let scorer = if use_const_score || !needs_score {
+                        None
+                    } else if let Some(s) = entry.scorers[idx].as_ref() {
+                        Some(s)
+                    } else {
+                        fallback_scorer = bm25_scorer_from_cache(
+                            &q.field,
+                            entry.tokens[idx].as_bytes(),
+                            weighted_boost(q.boost, entry.mults[idx]),
+                            term_stat_cache,
+                            bm25,
+                        )?;
+                        Some(&fallback_scorer)
+                    };
+                    let cursor_slot = if resolved_term.dense.is_some() {
+                        None
+                    } else {
+                        if cursors.is_empty() {
+                            cursors.resize_with(entry.terms.len(), || None);
+                        }
+                        Some(&mut cursors[idx])
+                    };
+                    let mut term_mask = SelectionMask::new_empty();
+                    eval_resolved_posting_term_window(
+                        postings,
+                        resolved_term,
+                        max_doc,
+                        base_doc,
+                        active_mask,
+                        scorer,
+                        if use_const_score { None } else { entry.norms },
+                        cursor_slot,
+                        &mut term_mask,
+                        out_scores,
+                        stats,
+                        scratch,
+                    )?;
+                    out_mask.or_assign(&term_mask);
+                }
+                if needs_score && use_const_score && !out_mask.is_empty() {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+
+            let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
+            let mut dirty_mask = SelectionMask::new_empty();
+            let mut local_scores = scratch.take_score_buf();
+            for idx in 0..entry.terms.len() {
+                let Some(resolved_term) = entry.terms[idx] else {
+                    continue;
+                };
+                let fallback_scorer;
+                let scorer = if use_const_score || !needs_score {
+                    None
+                } else if let Some(s) = entry.scorers[idx].as_ref() {
+                    Some(s)
+                } else {
+                    fallback_scorer = bm25_scorer_from_cache(
+                        &q.field,
+                        entry.tokens[idx].as_bytes(),
+                        weighted_boost(q.boost, entry.mults[idx]),
+                        term_stat_cache,
+                        bm25,
+                    )?;
+                    Some(&fallback_scorer)
+                };
+                let cursor_slot = if resolved_term.dense.is_some() {
+                    None
+                } else {
+                    if cursors.is_empty() {
+                        cursors.resize_with(entry.terms.len(), || None);
+                    }
+                    Some(&mut cursors[idx])
+                };
+                let mut term_mask = SelectionMask::new_empty();
+                eval_resolved_posting_term_window(
+                    postings,
+                    resolved_term,
+                    max_doc,
+                    base_doc,
+                    active_mask,
+                    scorer,
+                    if use_const_score { None } else { entry.norms },
+                    cursor_slot,
+                    &mut term_mask,
+                    &mut local_scores,
+                    stats,
+                    scratch,
+                )?;
+                if needs_score && !use_const_score {
+                    dirty_mask.or_assign(&term_mask);
+                }
+                term_mask.for_each_active(|rel| {
+                    match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
+                });
+            }
+            let req_u16 = required as u16;
+            active_mask.for_each_active(|rel| {
+                if match_counts[rel as usize] >= req_u16 {
+                    out_mask.set(rel as usize);
+                }
+            });
+            if needs_score && !out_mask.is_empty() {
+                if use_const_score {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                } else {
+                    out_scores.add_assign_masked(out_mask, &local_scores);
+                }
+            }
+            if needs_score && !use_const_score {
+                dirty_mask.for_each_active(|rel| {
+                    local_scores.0[rel as usize] = 0.0;
+                });
+            }
+            scratch.return_score_buf(local_scores);
+        }
+    }
+    Ok(())
+}
+
+fn eval_match_window(
+    q: &MatchQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    if let Some(rp) = ctx.resolved_plan
+        && let Some(&slot) = rp.match_slots.get(&std::ptr::from_ref(q).addr())
+    {
+        return eval_resolved_match_window(
+            q,
+            slot,
+            &rp.matches[slot],
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        );
+    }
+    let key = MatchCacheKey {
+        field: q.field.clone(),
+        query: q.query.clone(),
+        operator: match q.operator {
+            MatchOperator::Or => 0,
+            MatchOperator::And => 1,
+        },
+        minimum_should_match: q.minimum_should_match.as_ref().map(|m| format!("{m:?}")),
+        analyzer: q.analyzer.clone(),
+        zero_terms_all: matches!(q.zero_terms_query, ZeroTermsQuery::All),
+        boost_bits: q.boost.to_bits(),
+    };
+    if !ctx.match_cache.states.contains_key(&key) {
+        let state = prepare_match_state(q, &key, ctx)?;
+        ctx.match_cache.states.insert(key.clone(), state);
+    }
+
+    let segment = ctx.segment;
+    let sec = ctx.sec;
+    let term_stat_cache = ctx.term_stat_cache;
+    let bm25 = ctx.bm25;
+    let max_doc = ctx.max_doc;
+    let stats = &mut *ctx.stats;
+    let state = ctx
+        .match_cache
+        .states
+        .get_mut(&key)
+        .expect("inserted above");
+
+    if state.no_match {
+        return Ok(());
+    }
+    if state.tokens_empty {
+        if matches!(q.zero_terms_query, ZeroTermsQuery::All) {
+            *out_mask = *active_mask;
+            if needs_score && q.boost != 0.0 {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+        }
+        return Ok(());
+    }
+    let Some(fid) = state.fid else {
+        return Ok(());
+    };
+    let Some(postings) = segment.postings(fid, sec) else {
+        // Non-text fields (numeric, date, boolean, ip, keyword) may lack postings and live in
+        // BKD or Doc Values. Fall back to exact `term` lookup with constant score `q.boost`.
+        if state.constant_score {
+            let sub = TermQuery {
+                field: q.field.clone(),
+                value: TermValue::String(q.query.clone()),
+                boost: q.boost,
+            };
+            return eval_term_window(
+                &sub,
+                base_doc,
+                active_mask,
+                needs_score,
+                out_mask,
+                out_scores,
+                ctx,
+            );
+        }
+        return Ok(());
+    };
+
+    let use_const_score = state.constant_score;
+    match q.operator {
+        MatchOperator::And => {
+            let mut running_mask = *active_mask;
+            let mut local_scores = ScoreBuffer::new();
+            for idx in 0..state.tokens.len() {
+                if running_mask.is_empty() {
+                    return Ok(());
+                }
+                let Some(meta) = state.metas[idx] else {
+                    return Ok(());
+                };
+                if needs_score && !use_const_score && state.scorers[idx].is_none() {
+                    let scorer = bm25_scorer_from_cache(
+                        &q.field,
+                        state.tokens[idx].as_bytes(),
+                        weighted_boost(q.boost, state.mults[idx]),
+                        term_stat_cache,
+                        bm25,
+                    )?;
+                    state.scorers[idx] = Some(scorer);
+                }
+                let scorer = if use_const_score {
+                    None
+                } else {
+                    state.scorers[idx].as_ref()
+                };
+                let mut term_mask = SelectionMask::new_empty();
+                eval_posting_term_window_cached(
+                    postings,
+                    &meta,
+                    max_doc,
+                    base_doc,
+                    &running_mask,
+                    scorer,
+                    if use_const_score { None } else { state.norms },
+                    Some(&mut state.cursors[idx]),
+                    &mut term_mask,
+                    &mut local_scores,
+                    stats,
+                )?;
+                running_mask.and_assign(&term_mask);
+            }
+            *out_mask = running_mask;
+            if needs_score && !out_mask.is_empty() {
+                if use_const_score {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                } else {
+                    out_scores.add_assign_masked(out_mask, &local_scores);
+                }
+            }
+        }
+        MatchOperator::Or => {
+            if !state.synonym_groups.is_empty() {
+                let group_count = state.synonym_groups.len();
+                let required = state.required;
+                if required > group_count {
+                    return Ok(());
+                }
+                let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
+                let mut local_scores = ScoreBuffer::new();
+                for g_idx in 0..group_count {
+                    let mut group_mask = SelectionMask::new_empty();
+                    let mut group_tfs = [0_u32; MICRO_BATCH_DOCS];
+                    let mut blended_df = 0_u64;
+                    let mut blended_field = ShardFieldStats::new(0, 0);
+                    let mut any_present = false;
+                    for &tok_idx in &state.synonym_groups[g_idx] {
+                        let Some(meta) = state.metas[tok_idx] else {
+                            continue;
+                        };
+                        any_present = true;
+                        let key = (q.field.clone(), state.tokens[tok_idx].as_bytes().to_vec());
+                        if let Some(&(fs, df)) = term_stat_cache.get(&key) {
+                            blended_df = blended_df.max(df);
+                            if fs.doc_count > blended_field.doc_count {
+                                blended_field = fs;
+                            }
+                        } else {
+                            blended_df = blended_df.max(u64::from(meta.doc_freq));
+                        }
+                        let mut term_mask = SelectionMask::new_empty();
+                        let mut term_tfs = [0_u32; MICRO_BATCH_DOCS];
+                        collect_posting_term_tfs_window(
+                            postings,
+                            &meta,
+                            max_doc,
+                            base_doc,
+                            active_mask,
+                            &mut term_mask,
+                            &mut term_tfs,
+                            stats,
+                        )?;
+                        term_mask.for_each_active(|rel| {
+                            let idx = rel as usize;
+                            group_mask.set(idx);
+                            group_tfs[idx] = group_tfs[idx].saturating_add(term_tfs[idx].max(1));
+                        });
+                    }
+                    if !any_present {
+                        continue;
+                    }
+                    group_mask.for_each_active(|rel| {
+                        match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
+                    });
+                    if needs_score && !use_const_score && !group_mask.is_empty() {
+                        if state.synonym_scorers[g_idx].is_none() {
+                            let safe_field = if blended_field.doc_count == 0 {
+                                ShardFieldStats::new(1, 1)
+                            } else {
+                                blended_field
+                            };
+                            let safe_df = blended_df.min(safe_field.doc_count);
+                            let bm25_stats = TermBm25Stats::new(safe_field, safe_df, q.boost);
+                            state.synonym_scorers[g_idx] = Some(Bm25Scorer::new(bm25, bm25_stats)?);
+                        }
+                        if let Some(scorer) = state.synonym_scorers[g_idx].as_ref() {
+                            score_dense_tfs_window(
+                                scorer,
+                                state.norms,
+                                base_doc,
+                                &group_mask,
+                                &group_tfs,
+                                &mut local_scores,
+                            );
+                        }
+                    }
+                }
+                let req_u16 = required as u16;
+                active_mask.for_each_active(|rel| {
+                    if match_counts[rel as usize] >= req_u16 {
+                        out_mask.set(rel as usize);
+                    }
+                });
+                if needs_score && !out_mask.is_empty() {
+                    if use_const_score {
+                        out_scores.add_assign_const_masked(out_mask, q.boost);
+                    } else {
+                        out_scores.add_assign_masked(out_mask, &local_scores);
+                    }
+                }
+                return Ok(());
+            }
+            let required = state.required;
+            if required > state.tokens.len() {
+                return Ok(());
+            }
+            if required == 1 {
+                for idx in 0..state.tokens.len() {
+                    let Some(meta) = state.metas[idx] else {
+                        continue;
+                    };
+                    if needs_score && !use_const_score && state.scorers[idx].is_none() {
+                        let scorer = bm25_scorer_from_cache(
+                            &q.field,
+                            state.tokens[idx].as_bytes(),
+                            weighted_boost(q.boost, state.mults[idx]),
+                            term_stat_cache,
+                            bm25,
+                        )?;
+                        state.scorers[idx] = Some(scorer);
+                    }
+                    let scorer = if use_const_score {
+                        None
+                    } else {
+                        state.scorers[idx].as_ref()
+                    };
+                    let mut term_mask = SelectionMask::new_empty();
+                    eval_posting_term_window_cached(
+                        postings,
+                        &meta,
+                        max_doc,
+                        base_doc,
+                        active_mask,
+                        scorer,
+                        if use_const_score { None } else { state.norms },
+                        Some(&mut state.cursors[idx]),
+                        &mut term_mask,
+                        out_scores,
+                        stats,
+                    )?;
+                    out_mask.or_assign(&term_mask);
+                }
+                if needs_score && use_const_score && !out_mask.is_empty() {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                }
+                return Ok(());
+            }
+            let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
+            let mut local_scores = ScoreBuffer::new();
+            for idx in 0..state.tokens.len() {
+                let Some(meta) = state.metas[idx] else {
+                    continue;
+                };
+                if needs_score && !use_const_score && state.scorers[idx].is_none() {
+                    let scorer = bm25_scorer_from_cache(
+                        &q.field,
+                        state.tokens[idx].as_bytes(),
+                        weighted_boost(q.boost, state.mults[idx]),
+                        term_stat_cache,
+                        bm25,
+                    )?;
+                    state.scorers[idx] = Some(scorer);
+                }
+                let scorer = if use_const_score {
+                    None
+                } else {
+                    state.scorers[idx].as_ref()
+                };
+                let mut term_mask = SelectionMask::new_empty();
+                eval_posting_term_window_cached(
+                    postings,
+                    &meta,
+                    max_doc,
+                    base_doc,
+                    active_mask,
+                    scorer,
+                    if use_const_score { None } else { state.norms },
+                    Some(&mut state.cursors[idx]),
+                    &mut term_mask,
+                    &mut local_scores,
+                    stats,
+                )?;
+                term_mask.for_each_active(|rel| {
+                    match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
+                });
+            }
+            let req_u16 = required as u16;
+            active_mask.for_each_active(|rel| {
+                if match_counts[rel as usize] >= req_u16 {
+                    out_mask.set(rel as usize);
+                }
+            });
+            if needs_score && !out_mask.is_empty() {
+                if use_const_score {
+                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                } else {
+                    out_scores.add_assign_masked(out_mask, &local_scores);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_match_state<'seg>(
+    q: &MatchQuery,
+    key: &MatchCacheKey,
+    ctx: &mut ExecCtx<'_, 'seg>,
+) -> QuorixResult<MatchState<'seg>> {
+    let empty_state = |fid: Option<quorix_common::FieldId>, constant_score: bool| MatchState {
+        fid,
+        no_match: true,
+        tokens_empty: false,
+        constant_score,
+        tokens: Vec::new(),
+        mults: Vec::new(),
+        metas: Vec::new(),
+        cursors: Vec::new(),
+        scorers: Vec::new(),
+        synonym_groups: Vec::new(),
+        synonym_scorers: Vec::new(),
+        required: 0,
+        norms: None,
+    };
+    let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) else {
+        return Ok(empty_state(None, false));
+    };
+    let field_info = ctx.segment.field_info(fid, ctx.sec);
+    let constant_score = field_info.is_some_and(|fi| is_constant_score_field_type(&fi.field_type));
+    let analyzer_name = q
+        .analyzer
+        .as_deref()
+        .or_else(|| field_info.and_then(|fi| fi.analyzer.as_deref()))
+        .unwrap_or(if constant_score {
+            "keyword"
+        } else {
+            "standard"
+        });
+    let tokens_with_pos = analyze_and_dedup_cached(
+        ctx.analyzers,
+        analyzer_name,
+        &q.query,
+        &mut ctx.match_cache.analyzed_cache,
+    )?;
+    if tokens_with_pos.is_empty() {
+        let mut state = empty_state(Some(fid), constant_score);
+        state.no_match = false;
+        state.tokens_empty = true;
+        return Ok(state);
+    }
+    let PlannedMatchTokens {
+        tokens: unique_tokens,
+        mults,
+        synonym_groups,
+        clause_count,
+        required,
+    } = plan_match_tokens(tokens_with_pos, q);
+
+    let (Some(dict), Some(_)) = (
+        ctx.segment.term_dict(fid, ctx.sec),
+        ctx.segment.postings(fid, ctx.sec),
+    ) else {
+        let mut state = empty_state(Some(fid), constant_score);
+        if constant_score {
+            // Allow `eval_match_window` to fall back to BKD / DocValues exact match.
+            state.no_match = false;
+        }
+        return Ok(state);
+    };
+    let mut metas = Vec::with_capacity(unique_tokens.len());
+    for tok in &unique_tokens {
+        metas.push(dict.seek_exact(tok.as_bytes())?);
+    }
+    let mut no_match = q.operator == MatchOperator::And && metas.iter().any(Option::is_none);
+    if required > clause_count.max(1) {
+        no_match = true;
+    }
+    let _ = key;
+    let synonym_scorers = (0..synonym_groups.len()).map(|_| None).collect();
+    Ok(MatchState {
+        fid: Some(fid),
+        no_match,
+        tokens_empty: false,
+        constant_score,
+        scorers: (0..unique_tokens.len()).map(|_| None).collect(),
+        cursors: (0..unique_tokens.len()).map(|_| None).collect(),
+        synonym_groups,
+        synonym_scorers,
+        tokens: unique_tokens,
+        mults,
+        metas,
+        required,
+        norms: if constant_score {
+            None
+        } else {
+            ctx.segment.norms(fid, ctx.sec)
+        },
+    })
+}
+
+/// Relative cost class of a non-scoring `filter` clause: bitset-backed leaves slice a cached
+/// per-segment bitset and narrow `surviving` almost for free, so they run before anything that
+/// has to open cursors or recurse.
+#[inline]
+fn filter_cost_class(q: &Query) -> u8 {
+    match q {
+        Query::MatchAll(_)
+        | Query::MatchNone(_)
+        | Query::Range(_)
+        | Query::Term(_)
+        | Query::Terms(_)
+        | Query::Exists(_)
+        | Query::Ids(_) => 0,
+        _ => 1,
+    }
+}
+
+/// Upper bound on the scores one window can produce for a clause.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowScoreBound {
+    /// No bound is known (the clause is not a single resolved term or the data is missing).
+    Unknown,
+    /// The clause has no posting in the window, so it matches nothing there.
+    NoPostings,
+    /// Every document of the window scores at most this much.
+    Max(f32),
+}
+
+/// Bound for the window at `base_doc` of the only scoring clause of `q`: a `must` `match` over one
+/// resolved term, or a resolved text `term`. Only impact metadata is read, no posting is decoded.
+fn single_must_window_bound<'seg>(
+    q: &BoolQuery,
+    base_doc: u32,
+    ctx: &mut ExecCtx<'_, 'seg>,
+) -> QuorixResult<WindowScoreBound> {
+    if q.must.len() != 1 || !q.should.is_empty() || !q.boost.is_finite() || q.boost < 0.0 {
+        return Ok(WindowScoreBound::Unknown);
+    }
+    let Some(rp) = ctx.resolved_plan else {
+        return Ok(WindowScoreBound::Unknown);
+    };
+    let last = base_doc
+        .saturating_add(MICRO_BATCH_DOCS as u32 - 1)
+        .min(ctx.max_doc.saturating_sub(1));
+    match &q.must[0] {
+        Query::Match(m) => {
+            let Some(&slot) = rp.match_slots.get(&std::ptr::from_ref(m).addr()) else {
+                return Ok(WindowScoreBound::Unknown);
+            };
+            let entry = &rp.matches[slot];
+            if entry.no_match
+                || entry.tokens_empty
+                || entry.constant_score
+                || entry.fid.is_none()
+                || entry.terms.len() != 1
+                || entry.required > 1
+                || !entry.synonym_groups.is_empty()
+            {
+                return Ok(WindowScoreBound::Unknown);
+            }
+            let Some(postings) = entry.postings else {
+                return Ok(WindowScoreBound::Unknown);
+            };
+            let Some(resolved) = entry.terms[0] else {
+                return Ok(WindowScoreBound::NoPostings);
+            };
+            let Some(scorer) = entry.scorers[0].as_ref() else {
+                return Ok(WindowScoreBound::Unknown);
+            };
+            if let Some(dense) = resolved.dense {
+                return Ok(match dense.window_impact_bound(base_doc) {
+                    None => WindowScoreBound::NoPostings,
+                    Some((tf, norm)) => WindowScoreBound::Max(scorer.tight_upper_bound(tf, norm)),
+                });
+            }
+            let cursors = &mut ctx.match_cache.resolved_cursors[slot];
+            if cursors.is_empty() {
+                cursors.resize_with(entry.terms.len(), || None);
+            }
+            if cursors[0].is_none() {
+                cursors[0] = Some(PersistentPostingCursor::open(postings, resolved.meta)?);
+            }
+            let cursor = cursors[0].as_ref().expect("opened above");
+            Ok(match cursor.window_score_bound(scorer, base_doc, last) {
+                None => WindowScoreBound::NoPostings,
+                Some(ub) => WindowScoreBound::Max(ub),
+            })
+        }
+        Query::Term(t) => {
+            let Some(entry) = rp.term_nodes.get(&std::ptr::from_ref(t).addr()) else {
+                return Ok(WindowScoreBound::Unknown);
+            };
+            if entry.postings.is_none() {
+                return Ok(WindowScoreBound::Unknown);
+            }
+            let Some(resolved) = entry.resolved else {
+                return Ok(WindowScoreBound::NoPostings);
+            };
+            let (Some(scorer), Some(dense)) = (entry.scorer.as_ref(), resolved.dense) else {
+                return Ok(WindowScoreBound::Unknown);
+            };
+            Ok(match dense.window_impact_bound(base_doc) {
+                None => WindowScoreBound::NoPostings,
+                Some((tf, norm)) => WindowScoreBound::Max(scorer.tight_upper_bound(tf, norm)),
+            })
+        }
+        _ => Ok(WindowScoreBound::Unknown),
+    }
+}
+
+/// Scoring clauses for which every score slot written lies inside the mask the clause returns,
+/// so a caller can reset exactly the returned mask afterwards.
+#[inline]
+fn query_writes_only_returned_mask(q: &Query) -> bool {
+    matches!(
+        q,
+        Query::MatchAll(_) | Query::MatchNone(_) | Query::Term(_) | Query::Match(_)
+    )
+}
+
+/// Intersects `mask` with the window of `bitset` starting at `base_doc` (words past the end of
+/// the bitset count as empty).
+#[inline]
+fn and_bitset_window(mask: &mut SelectionMask, bitset: &FixedBitset, base_doc: u32) {
+    let words = bitset.as_words();
+    let window = words.get((base_doc >> 6) as usize..).unwrap_or(&[]);
+    let avail = window.len().min(MICRO_BATCH_WORDS);
+    let dst = mask.as_words_mut();
+    for (d, w) in dst[..avail].iter_mut().zip(&window[..avail]) {
+        *d &= *w;
+    }
+    for d in &mut dst[avail..] {
+        *d = 0;
+    }
+}
+
+/// Narrows `surviving` by one non-scoring clause. A `term` / `range` whose bitset is already in
+/// the per-worker memo is ANDed word by word; everything else goes through the generic window
+/// evaluation, which also fills the memo.
+fn narrow_by_filter(
+    clause: &Query,
+    base_doc: u32,
+    surviving: &mut SelectionMask,
+    scratch_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let memoized = match clause {
+        Query::Term(t) => ctx.scratch.filter_memo.term_lookup(&t.field, &t.value),
+        Query::Range(r) => ctx.scratch.filter_memo.range_lookup(r),
+        _ => None,
+    };
+    if let Some(bitset) = memoized {
+        and_bitset_window(surviving, bitset, base_doc);
+        return Ok(());
+    }
+    let mut clause_mask = SelectionMask::new_empty();
+    eval_query_window(
+        clause,
+        base_doc,
+        surviving,
+        false,
+        &mut clause_mask,
+        scratch_scores,
+        ctx,
+    )?;
+    surviving.and_assign(&clause_mask);
+    Ok(())
+}
+
+/// Checks the surviving documents of a window against the numeric column of a verified range
+/// filter. Falls back to evaluating the range clause normally when the column cannot be opened.
+fn verify_range_window<'seg>(
+    verify: &RangeVerify,
+    clause: &Query,
+    base_doc: u32,
+    surviving: &mut SelectionMask,
+    scratch_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, 'seg>,
+) -> QuorixResult<()> {
+    let segment: &'seg dyn SegmentReader = ctx.segment;
+    let sec = ctx.sec;
+    let column = match ctx.match_cache.range_columns.entry(verify.fid) {
+        hashbrown::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+        hashbrown::hash_map::Entry::Vacant(e) => {
+            segment.doc_values(verify.fid, sec).map(|dv| e.insert(dv))
+        }
+    };
+    let Some(column) = column else {
+        return narrow_by_filter(clause, base_doc, surviving, scratch_scores, ctx);
+    };
+    let mut matched = SelectionMask::new_empty();
+    eval_doc_values_range_window(column, &verify.query, base_doc, surviving, &mut matched)?;
+    surviving.and_assign(&matched);
+    Ok(())
+}
+
+fn eval_bool_window<'seg>(
+    q: &BoolQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, 'seg>,
+) -> QuorixResult<()> {
+    // Once the hit cap is passed, a window whose single scoring clause cannot reach the shared
+    // threshold produces no competitive document, so none of its filters has to run.
+    if needs_score
+        && let Some(bound) = ctx
+            .competitive_pruning
+            .and_then(CompetitivePruningState::min_competitive_bound)
+    {
+        match single_must_window_bound(q, base_doc, ctx)? {
+            WindowScoreBound::NoPostings => return Ok(()),
+            WindowScoreBound::Max(ub) if bound.can_skip(ub * q.boost, base_doc) => {
+                return Ok(());
+            }
+            WindowScoreBound::Max(_) | WindowScoreBound::Unknown => {}
+        }
+    }
+
+    // Scores are only accumulated for scoring clauses; filter-only and non-scoring runs use
+    // pooled buffers instead of zeroing a fresh 4 KiB buffer per window and per clause.
+    let scoring = needs_score && (!q.must.is_empty() || !q.should.is_empty());
+    let mut dummy = ctx.scratch.take_dummy_box();
+    let mut local = if scoring {
+        ctx.scratch.take_clean_box()
+    } else {
+        ctx.scratch.take_dummy_box()
+    };
+    let mut written = SelectionMask::new_empty();
+    let res = eval_bool_window_inner(
+        q,
+        base_doc,
+        active_mask,
+        needs_score,
+        scoring,
+        out_mask,
+        out_scores,
+        &mut dummy,
+        &mut local,
+        &mut written,
+        ctx,
+    );
+    if scoring {
+        let exact = res.is_ok()
+            && q.must
+                .iter()
+                .chain(&q.should)
+                .all(query_writes_only_returned_mask);
+        if exact {
+            ctx.scratch.give_clean_box(local, Some(&written));
+        } else {
+            let masked_only = q
+                .must
+                .iter()
+                .chain(&q.should)
+                .all(query_only_writes_masked_scores);
+            ctx.scratch
+                .give_clean_box(local, masked_only.then_some(active_mask));
+        }
+    } else {
+        ctx.scratch.give_dummy_box(local);
+    }
+    ctx.scratch.give_dummy_box(dummy);
+    res
+}
+
+/// Runs the clauses of `q` for one window and restores `ctx.competitive_pruning` afterwards.
+///
+/// `written` receives the union of the masks returned by the scoring clauses: the only slots of
+/// `local_scores` that can hold a non-zero score.
+#[allow(clippy::too_many_arguments)]
+fn eval_bool_window_inner<'a, 'seg>(
+    q: &BoolQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    scoring: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    dummy: &mut ScoreBuffer,
+    local_scores: &mut ScoreBuffer,
+    written: &mut SelectionMask,
+    ctx: &mut ExecCtx<'a, 'seg>,
+) -> QuorixResult<()> {
+    let outer_pruning = ctx.competitive_pruning;
+    let res = eval_bool_window_steps(
+        q,
+        base_doc,
+        active_mask,
+        needs_score,
+        scoring,
+        out_mask,
+        out_scores,
+        dummy,
+        local_scores,
+        written,
+        outer_pruning,
+        ctx,
+    );
+    ctx.competitive_pruning = outer_pruning;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_bool_window_steps<'a, 'seg>(
+    q: &BoolQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    scoring: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    dummy: &mut ScoreBuffer,
+    local_scores: &mut ScoreBuffer,
+    written: &mut SelectionMask,
+    outer_pruning: Option<&'a CompetitivePruningState>,
+    ctx: &mut ExecCtx<'a, 'seg>,
+) -> QuorixResult<()> {
+    let required_should = q.effective_minimum_should_match();
+    if required_should > q.should.len() {
+        return Ok(());
+    }
+    let mut surviving = *active_mask;
+    let plan = ctx
+        .resolved_plan
+        .and_then(|rp| rp.bool_entries.get(&std::ptr::from_ref(q).addr()));
+
+    // 1. Evaluate non-scoring `filter` clauses first to narrow `surviving` cheaply.
+    ctx.competitive_pruning = None;
+    if let Some(plan) = plan {
+        for &idx in &plan.filter_order {
+            if surviving.is_empty() {
+                return Ok(());
+            }
+            narrow_by_filter(&q.filter[idx], base_doc, &mut surviving, dummy, ctx)?;
+        }
+    } else {
+        for cost_class in 0..2_u8 {
+            for clause in &q.filter {
+                if filter_cost_class(clause) != cost_class {
+                    continue;
+                }
+                if surviving.is_empty() {
+                    return Ok(());
+                }
+                narrow_by_filter(clause, base_doc, &mut surviving, dummy, ctx)?;
+            }
+        }
+    }
+
+    // 2. Evaluate scoring `must` clauses in CBO leader-first order, narrowing `surviving` each step.
+    let can_propagate_must = needs_score
+        && q.must.len() == 1
+        && q.should.is_empty()
+        && (q.boost - 1.0).abs() <= f32::EPSILON;
+    ctx.competitive_pruning = if can_propagate_must {
+        outer_pruning
+    } else {
+        None
+    };
+    for clause in &q.must {
+        if surviving.is_empty() {
+            return Ok(());
+        }
+        let mut clause_mask = SelectionMask::new_empty();
+        eval_query_window(
+            clause,
+            base_doc,
+            &surviving,
+            needs_score,
+            &mut clause_mask,
+            local_scores,
+            ctx,
+        )?;
+        if scoring {
+            written.or_assign(&clause_mask);
+        }
+        surviving.and_assign(&clause_mask);
+    }
+
+    // 3. Push down `must_not` exclusions onto the active bitset before running `should`.
+    ctx.competitive_pruning = None;
+    for clause in &q.must_not {
+        if surviving.is_empty() {
+            return Ok(());
+        }
+        let mut excl_mask = SelectionMask::new_empty();
+        eval_query_window(
+            clause,
+            base_doc,
+            &surviving,
+            false,
+            &mut excl_mask,
+            dummy,
+            ctx,
+        )?;
+        surviving.and_not_assign(&excl_mask);
+    }
+
+    // The range filter that is verified per document runs last, on the few documents left.
+    if let Some(plan) = plan
+        && let Some(verify) = &plan.verify
+        && !surviving.is_empty()
+    {
+        verify_range_window(
+            verify,
+            &q.filter[verify.filter_idx],
+            base_doc,
+            &mut surviving,
+            dummy,
+            ctx,
+        )?;
+    }
+
+    if surviving.is_empty() {
+        return Ok(());
+    }
+
+    // 4. Evaluate `should` clauses and enforce `minimum_should_match`.
+    if !q.should.is_empty() {
+        let mut match_counts = if required_should > 0 {
+            Some([0_u16; MICRO_BATCH_DOCS])
+        } else {
+            None
+        };
+        for clause in &q.should {
+            let mut clause_mask = SelectionMask::new_empty();
+            eval_query_window(
+                clause,
+                base_doc,
+                &surviving,
+                needs_score,
+                &mut clause_mask,
+                local_scores,
+                ctx,
+            )?;
+            if scoring {
+                written.or_assign(&clause_mask);
+            }
+            if let Some(counts) = match_counts.as_mut() {
+                clause_mask.for_each_active(|rel| {
+                    counts[rel as usize] = counts[rel as usize].saturating_add(1);
+                });
+            }
+        }
+        if let Some(counts) = match_counts.as_ref() {
+            let req_u16 = required_should as u16;
+            let mut matched_should = SelectionMask::new_empty();
+            surviving.for_each_active(|rel| {
+                if counts[rel as usize] >= req_u16 {
+                    matched_should.set(rel as usize);
+                }
+            });
+            surviving = matched_should;
+        }
+    }
+
+    *out_mask = surviving;
+    if scoring && !out_mask.is_empty() {
+        if (q.boost - 1.0).abs() > f32::EPSILON {
+            local_scores.scale_masked(out_mask, q.boost);
+        }
+        out_scores.add_assign_masked(out_mask, local_scores);
+    }
+
+    Ok(())
+}
+
+fn make_bm25_scorer(
+    field: &str,
+    term: &[u8],
+    boost: f32,
+    ctx: &ExecCtx<'_, '_>,
+) -> QuorixResult<Bm25Scorer> {
+    bm25_scorer_from_cache(field, term, boost, ctx.term_stat_cache, ctx.bm25)
+}
+
+fn bm25_scorer_from_cache(
+    field: &str,
+    term: &[u8],
+    boost: f32,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    bm25: Bm25Params,
+) -> QuorixResult<Bm25Scorer> {
+    let key = (field.to_owned(), term.to_vec());
+    let (field_stats, doc_freq) = term_stat_cache
+        .get(&key)
+        .copied()
+        .unwrap_or_else(|| (ShardFieldStats::new(1, 1), 1));
+    let safe_field = if field_stats.doc_count == 0 {
+        ShardFieldStats::new(1, 1)
+    } else {
+        field_stats
+    };
+    let safe_df = doc_freq.min(safe_field.doc_count);
+    let stats = TermBm25Stats::new(safe_field, safe_df, boost);
+    Bm25Scorer::new(bm25, stats)
+}
+
+fn resolve_analyzer_name(
+    q: &MatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> String {
+    if let Some(name) = &q.analyzer {
+        return name.clone();
+    }
+    for seg in segments {
+        if let Some(fid) = seg.field_id_by_name(&q.field, sec)
+            && let Some(info) = seg.field_info(fid, sec)
+            && let Some(name) = &info.analyzer
+        {
+            return name.clone();
+        }
+    }
+    "standard".to_owned()
+}
+
+fn analyze_query_tokens_with_pos(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> QuorixResult<Vec<(String, u32)>> {
+    let analyzer = analyzers
+        .resolve(analyzer_name)
+        .map_err(|_| QuorixError::Parsing {
+            reason: format!("unknown analyzer [{analyzer_name}]"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    let mut scratch = AnalysisScratch::with_capacity(
+        text.len(),
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut tokens = Vec::new();
+    while let Some(tok) = stream.next_token() {
+        tokens.push((tok.text.to_owned(), tok.pos_inc));
+    }
+    Ok(tokens)
+}
+
+fn analyze_query_text(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> QuorixResult<Vec<String>> {
+    let analyzer = analyzers
+        .resolve(analyzer_name)
+        .map_err(|_| QuorixError::Parsing {
+            reason: format!("unknown analyzer [{analyzer_name}]"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    let mut scratch = AnalysisScratch::with_capacity(
+        text.len(),
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut tokens = Vec::new();
+    while let Some(tok) = stream.next_token() {
+        tokens.push(tok.text.to_owned());
+    }
+    Ok(tokens)
+}
+
+fn term_value_to_bkd_exact(
+    value: &TermValue,
+    kind: quorix_index::BkdKeyKind,
+) -> Option<BkdRangeQuery> {
+    match kind {
+        quorix_index::BkdKeyKind::I64 => integral_literal(value)
+            .and_then(|v| i64::try_from(v).ok())
+            .map(BkdRangeQuery::exact_i64),
+        quorix_index::BkdKeyKind::U64 => integral_literal(value)
+            .and_then(|v| u64::try_from(v).ok())
+            .map(BkdRangeQuery::exact_u64),
+        quorix_index::BkdKeyKind::F64 => match value {
+            TermValue::Float(v) => Some(BkdRangeQuery::exact_f64(*v)),
+            TermValue::Int(v) => Some(BkdRangeQuery::exact_f64(*v as f64)),
+            TermValue::Uint(v) => Some(BkdRangeQuery::exact_f64(*v as f64)),
+            TermValue::String(s) => s.parse::<f64>().ok().map(BkdRangeQuery::exact_f64),
+            TermValue::Bool(_) => None,
+        },
+        quorix_index::BkdKeyKind::DateMillis => match value {
+            TermValue::Int(v) => Some(BkdRangeQuery::exact_date_millis(*v)),
+            TermValue::String(s) => quorix_index::parse_strict_date_optional_time(s)
+                .or_else(|| quorix_index::parse_slash_date(s))
+                .or_else(|| quorix_index::parse_explicit_date_epoch_millis(s))
+                .map(BkdRangeQuery::exact_date_millis),
+            TermValue::Uint(_) | TermValue::Float(_) | TermValue::Bool(_) => None,
+        },
+    }
+}
+
+/// Exact match on a `float` / `half_float` / `double` field for a literal already converted to
+/// the stored value. Equality is bitwise so `-0.0` and `+0.0` stay distinct, like Lucene points;
+/// the BKD keys canonicalize the two zeros, so a zero target is answered from doc values.
+#[allow(clippy::too_many_arguments)]
+fn eval_float_family_term_window(
+    fid: quorix_common::FieldId,
+    target: f64,
+    boost: f32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    let dv = ctx
+        .segment
+        .doc_values(fid, ctx.sec)
+        .filter(|dv| dv.raw_column_kind() == ColumnKind::NumericF64);
+    let bkd = if target == 0.0 && dv.is_some() {
+        None
+    } else {
+        ctx.segment.bkd_tree(fid, ctx.sec)
+    };
+    if let Some(bkd) = bkd {
+        let bkd_q = BkdRangeQuery::exact_f64(target);
+        let mut win = [0_u64; MICRO_BATCH_WORDS];
+        let bkd_stats = bkd.intersect_range_window_1024(&bkd_q, base_doc, &mut win)?;
+        ctx.stats.bkd_cells_visited = ctx
+            .stats
+            .bkd_cells_visited
+            .saturating_add(bkd_stats.leaves_visited);
+        let mut mask = SelectionMask::from_words(win);
+        mask.and_assign(active_mask);
+        *out_mask = mask;
+    } else if let Some(dv) = dv {
+        let bits = target.to_bits();
+        dv.for_each_batch_1024_f64(base_doc, active_mask.as_words(), |doc_id, vals| {
+            if vals.iter().any(|v| v.to_bits() == bits) {
+                out_mask.set((doc_id - base_doc) as usize);
+            }
+        })?;
+    }
+    if needs_score && boost != 0.0 && !out_mask.is_empty() {
+        out_scores.add_assign_const_masked(out_mask, boost);
+    }
+    Ok(())
+}
+
+/// Full-segment doc values scan with a scalar predicate (used where the SIMD range kernels and
+/// the BKD keys cannot express the required comparison).
+fn eval_doc_values_f64_predicate_bitset(
+    dv: &ScopedDocValues<'_>,
+    max_doc: u32,
+    pred: impl Fn(f64) -> bool,
+) -> QuorixResult<FixedBitset> {
+    let mut bitset = FixedBitset::new_empty(max_doc);
+    let all_active = SelectionMask::new_all();
+    let mut base_doc = 0_u32;
+    while base_doc < max_doc {
+        dv.for_each_batch_1024_f64(base_doc, all_active.as_words(), |doc_id, vals| {
+            if doc_id < max_doc && vals.iter().any(|&v| pred(v)) {
+                bitset.set(doc_id);
+            }
+        })?;
+        let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+            break;
+        };
+        base_doc = next;
+    }
+    Ok(bitset)
+}
+
+fn eval_doc_values_term_window(
+    dv: &ScopedDocValues<'_>,
+    value: &TermValue,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+) -> QuorixResult<()> {
+    match dv.raw_column_kind() {
+        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+            let target = integral_literal(value)
+                .and_then(|v| i64::try_from(v).ok())
+                .or_else(|| match value {
+                    TermValue::String(s) => quorix_index::parse_strict_date_optional_time(s),
+                    _ => None,
+                });
+            if let Some(t) = target {
+                dv.for_each_batch_1024_i64(base_doc, active_mask.as_words(), |doc_id, vals| {
+                    if vals.contains(&t) {
+                        out_mask.set((doc_id - base_doc) as usize);
+                    }
+                })?;
+            }
+        }
+        ColumnKind::NumericU64 => {
+            let target = integral_literal(value).and_then(|v| u64::try_from(v).ok());
+            if let Some(t) = target {
+                dv.for_each_batch_1024_u64(base_doc, active_mask.as_words(), |doc_id, vals| {
+                    if vals.contains(&t) {
+                        out_mask.set((doc_id - base_doc) as usize);
+                    }
+                })?;
+            }
+        }
+        ColumnKind::NumericF64 => {
+            let target = match value {
+                TermValue::Float(v) => Some(*v),
+                TermValue::Int(v) => Some(*v as f64),
+                TermValue::Uint(v) => Some(*v as f64),
+                TermValue::String(s) => s.parse::<f64>().ok(),
+                _ => None,
+            };
+            if let Some(t) = target {
+                dv.for_each_batch_1024_f64(base_doc, active_mask.as_words(), |doc_id, vals| {
+                    if vals.contains(&t) {
+                        out_mask.set((doc_id - base_doc) as usize);
+                    }
+                })?;
+            }
+        }
+        ColumnKind::Boolean => {
+            let target = match value {
+                TermValue::Bool(b) => Some(*b),
+                TermValue::String(s) => match s.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(t) = target {
+                dv.for_each_batch_1024_bool(base_doc, active_mask.as_words(), |doc_id, vals| {
+                    if vals.contains(&t) {
+                        out_mask.set((doc_id - base_doc) as usize);
+                    }
+                })?;
+            }
+        }
+        ColumnKind::SortedKeyword => {
+            let term = value.as_term_string();
+            if let Some(target_ord) = dv.lookup_term(term.as_bytes())? {
+                dv.for_each_batch_1024_ordinals(
+                    base_doc,
+                    active_mask.as_words(),
+                    |doc_id, ord| {
+                        if ord == target_ord {
+                            out_mask.set((doc_id - base_doc) as usize);
+                        }
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_doc_values_exists_window(
+    dv: &ScopedDocValues<'_>,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+) -> QuorixResult<()> {
+    match dv.raw_column_kind() {
+        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+            dv.for_each_batch_1024_i64(base_doc, active_mask.as_words(), |doc_id, vals| {
+                if !vals.is_empty() {
+                    out_mask.set((doc_id - base_doc) as usize);
+                }
+            })?;
+        }
+        ColumnKind::NumericU64 => {
+            dv.for_each_batch_1024_u64(base_doc, active_mask.as_words(), |doc_id, vals| {
+                if !vals.is_empty() {
+                    out_mask.set((doc_id - base_doc) as usize);
+                }
+            })?;
+        }
+        ColumnKind::NumericF64 => {
+            dv.for_each_batch_1024_f64(base_doc, active_mask.as_words(), |doc_id, vals| {
+                if !vals.is_empty() {
+                    out_mask.set((doc_id - base_doc) as usize);
+                }
+            })?;
+        }
+        ColumnKind::Boolean => {
+            dv.for_each_batch_1024_bool(base_doc, active_mask.as_words(), |doc_id, vals| {
+                if !vals.is_empty() {
+                    out_mask.set((doc_id - base_doc) as usize);
+                }
+            })?;
+        }
+        ColumnKind::SortedKeyword => {
+            dv.for_each_batch_1024_ordinals(base_doc, active_mask.as_words(), |doc_id, _ord| {
+                out_mask.set((doc_id - base_doc) as usize);
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn eval_doc_values_range_window(
+    dv: &ScopedDocValues<'_>,
+    q: &RangeQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+) -> QuorixResult<()> {
+    let mut win = [0_u64; MICRO_BATCH_WORDS];
+    match dv.raw_column_kind() {
+        ColumnKind::NumericI64 => {
+            let (lo, lo_inc) = split_range_bound(&q.lower, crate::dsl::RangeValue::as_i64);
+            let (hi, hi_inc) = split_range_bound(&q.upper, crate::dsl::RangeValue::as_i64);
+            dv.eval_range_1024_i64(
+                base_doc,
+                active_mask.as_words(),
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+                &mut win,
+            )?;
+        }
+        ColumnKind::DateMillis => {
+            let (lo, lo_inc) = split_range_bound(&q.lower, crate::dsl::RangeValue::as_date_millis);
+            let (hi, hi_inc) = split_range_bound(&q.upper, crate::dsl::RangeValue::as_date_millis);
+            dv.eval_range_1024_i64(
+                base_doc,
+                active_mask.as_words(),
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+                &mut win,
+            )?;
+        }
+        ColumnKind::NumericU64 => {
+            let (lo, lo_inc) = split_range_bound(&q.lower, crate::dsl::RangeValue::as_u64);
+            let (hi, hi_inc) = split_range_bound(&q.upper, crate::dsl::RangeValue::as_u64);
+            dv.eval_range_1024_u64(
+                base_doc,
+                active_mask.as_words(),
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+                &mut win,
+            )?;
+        }
+        ColumnKind::NumericF64 => {
+            let (lo, lo_inc) = split_range_bound(&q.lower, crate::dsl::RangeValue::as_f64);
+            let (hi, hi_inc) = split_range_bound(&q.upper, crate::dsl::RangeValue::as_f64);
+            dv.eval_range_1024_f64(
+                base_doc,
+                active_mask.as_words(),
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+                &mut win,
+            )?;
+        }
+        ColumnKind::Boolean | ColumnKind::SortedKeyword => {}
+    }
+    *out_mask = SelectionMask::from_words(win);
+    Ok(())
+}
+
+fn split_range_bound<T>(
+    bound: &RangeBound,
+    convert: impl FnOnce(&crate::dsl::RangeValue) -> Option<T>,
+) -> (Option<T>, bool) {
+    match bound {
+        RangeBound::Unbounded => (None, true),
+        RangeBound::Included(v) => (convert(v), true),
+        RangeBound::Excluded(v) => (convert(v), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_keyword_term_dict_range_window(
+    dict: &ScopedTermDict<'_>,
+    postings: ScopedPostings<'_>,
+    lower: &RangeBound,
+    upper: &RangeBound,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    let lo_bytes = match lower {
+        RangeBound::Unbounded => None,
+        RangeBound::Included(v) => Some((v.as_keyword_string().into_owned().into_bytes(), true)),
+        RangeBound::Excluded(v) => Some((v.as_keyword_string().into_owned().into_bytes(), false)),
+    };
+    let hi_bytes = match upper {
+        RangeBound::Unbounded => None,
+        RangeBound::Included(v) => Some((v.as_keyword_string().into_owned().into_bytes(), true)),
+        RangeBound::Excluded(v) => Some((v.as_keyword_string().into_owned().into_bytes(), false)),
+    };
+
+    let mut remaining = *active_mask;
+    let mut iter = dict.iter_all();
+    while let Some((term, meta)) = iter.next_ref()? {
+        if remaining.is_empty() {
+            break;
+        }
+        if let Some((ref lo, inc)) = lo_bytes {
+            match term.cmp(lo.as_slice()) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal if !inc => continue,
+                _ => {}
+            }
+        }
+        if let Some((ref hi, inc)) = hi_bytes {
+            match term.cmp(hi.as_slice()) {
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal if !inc => break,
+                _ => {}
+            }
+        }
+        let mut sub_mask = SelectionMask::new_empty();
+        let mut dummy = ScoreBuffer::new();
+        eval_posting_term_window(
+            postings,
+            &meta,
+            max_doc,
+            base_doc,
+            &remaining,
+            None,
+            None,
+            &mut sub_mask,
+            &mut dummy,
+            stats,
+        )?;
+        out_mask.or_assign(&sub_mask);
+        remaining.and_not_assign(&sub_mask);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_ip_term_dict_range_window(
+    dict: &ScopedTermDict<'_>,
+    postings: ScopedPostings<'_>,
+    lower: &RangeBound,
+    upper: &RangeBound,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    let parse_bound = |bound: &RangeBound| -> QuorixResult<Option<([u8; 16], bool)>> {
+        match bound {
+            RangeBound::Unbounded => Ok(None),
+            RangeBound::Included(v) => {
+                let s = v.as_keyword_string();
+                let addr: std::net::IpAddr =
+                    s.parse().map_err(|_| QuorixError::IllegalArgument {
+                        reason: format!(
+                            "failed to create query: '{s}' is not an IP string literal."
+                        ),
+                    })?;
+                Ok(Some((quorix_index::encode_ip_key(addr), true)))
+            }
+            RangeBound::Excluded(v) => {
+                let s = v.as_keyword_string();
+                let addr: std::net::IpAddr =
+                    s.parse().map_err(|_| QuorixError::IllegalArgument {
+                        reason: format!(
+                            "failed to create query: '{s}' is not an IP string literal."
+                        ),
+                    })?;
+                Ok(Some((quorix_index::encode_ip_key(addr), false)))
+            }
+        }
+    };
+    let lo_key = parse_bound(lower)?;
+    let hi_key = parse_bound(upper)?;
+
+    let mut remaining = *active_mask;
+    let mut iter = dict.iter_all();
+    while let Some((term, meta)) = iter.next_ref()? {
+        if remaining.is_empty() {
+            break;
+        }
+        let Ok(s) = std::str::from_utf8(term) else {
+            continue;
+        };
+        let Ok(addr) = s.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let key = quorix_index::encode_ip_key(addr);
+        if let Some((lo, inc)) = lo_key {
+            match key.cmp(&lo) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal if !inc => continue,
+                _ => {}
+            }
+        }
+        if let Some((hi, inc)) = hi_key {
+            match key.cmp(&hi) {
+                std::cmp::Ordering::Greater => continue,
+                std::cmp::Ordering::Equal if !inc => continue,
+                _ => {}
+            }
+        }
+        let mut sub_mask = SelectionMask::new_empty();
+        let mut dummy = ScoreBuffer::new();
+        eval_posting_term_window(
+            postings,
+            &meta,
+            max_doc,
+            base_doc,
+            &remaining,
+            None,
+            None,
+            &mut sub_mask,
+            &mut dummy,
+            stats,
+        )?;
+        out_mask.or_assign(&sub_mask);
+        remaining.and_not_assign(&sub_mask);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Top-K routing (Block-Max WAND / MaxScore bulk / exhaustive)
+// ============================================================================
+
+/// Disjunction execution strategy chosen by [`execute_top_k_on_shard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisjunctionStrategy {
+    /// Pivot-driven Block-Max WAND (`1..=BMW_MAX_TERMS` clauses).
+    BlockMaxWand,
+    /// 1024-doc windowed MaxScore (`> BMW_MAX_TERMS` clauses).
+    MaxScoreBulk,
+    /// Existing vectorized micro-batch engine (zero pruning).
+    Exhaustive,
+}
+
+/// Pre-optimized shard query plan with cached shard-level BM25 term statistics.
+///
+/// Designed to be prepared once per shard search and shared across concurrent per-segment tasks
+/// running on the `search` CPU pool (`quorix-search`).
+#[derive(Debug, Clone)]
+pub struct PreparedShardPlan {
+    plan: Query,
+    bm25: Bm25Params,
+    field_stat_cache: HashMap<String, ShardFieldStats>,
+    term_stat_cache: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+}
+
+impl PreparedShardPlan {
+    /// Optimizes `query` (when `options.enable_cbo` is `true`) and caches shard-level BM25
+    /// statistics across `segments`.
+    pub fn prepare(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        options: QueryExecOptions,
+    ) -> QuorixResult<Self> {
+        let mut shard_stats = ShardStatsView::from_segments(segments, sec);
+        let optimized = if options.enable_cbo {
+            optimize_query(query.clone(), &shard_stats)
+        } else {
+            query.clone()
+        };
+        let plan =
+            lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
+        Self::from_lowered(
+            plan,
+            &mut shard_stats,
+            segments,
+            sec,
+            analyzers,
+            options.bm25,
+        )
+    }
+
+    fn from_lowered(
+        plan: Query,
+        shard_stats: &mut ShardStatsView<'_>,
+        segments: &[&dyn SegmentReader],
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        bm25: Bm25Params,
+    ) -> QuorixResult<Self> {
+        let mut field_stat_cache: HashMap<String, ShardFieldStats> = HashMap::new();
+        let mut term_stat_cache: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)> =
+            HashMap::new();
+        collect_plan_stats(
+            &plan,
+            shard_stats,
+            segments,
+            sec,
+            analyzers,
+            &mut field_stat_cache,
+            &mut term_stat_cache,
+        )?;
+        let seg_term_metas = std::mem::take(&mut shard_stats.seg_term_metas);
+        Ok(Self {
+            plan,
+            bm25,
+            field_stat_cache,
+            term_stat_cache,
+            seg_term_metas,
+        })
+    }
+
+    /// Returns the CBO-optimized query AST executed against each segment.
+    #[must_use]
+    pub const fn optimized_query(&self) -> &Query {
+        &self.plan
+    }
+
+    /// Returns the BM25 parameters bound to this plan.
+    #[must_use]
+    pub const fn bm25(&self) -> Bm25Params {
+        self.bm25
+    }
+
+    /// Returns the cached shard-level `(field_stats, doc_freq)` for `(field, term)`, if present.
+    #[must_use]
+    pub fn cached_term_stats(&self, field: &str, term: &[u8]) -> Option<(ShardFieldStats, u64)> {
+        self.term_stat_cache
+            .get(&(field.to_owned(), term.to_vec()))
+            .copied()
+    }
+
+    /// Whole-segment match set of this plan as a bitset of live, DLS-permitted documents, built
+    /// from the cached filter bitsets without evaluating any window.
+    ///
+    /// Returns `Ok(None)` when the plan is not a pure range / term / `match_all` filter
+    /// combination, needs scores or per-hit state, or a clause must run through the window
+    /// evaluator. The set equals the union of the windows [`Self::eval_segment_windows`] reports.
+    /// Errors a clause raises are returned as is; callers that need the window evaluator's
+    /// error behavior retry through it.
+    pub fn segment_match_bitset(
+        &self,
+        segment: &dyn SegmentReader,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<Arc<FixedBitset>>> {
+        if query_needs_scored_execution(&self.plan) {
+            return Ok(None);
+        }
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-query::match_bitset");
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let live_docs = segment.effective_live_docs(sec);
+        let len_bits = max_doc.max(live_docs.max_doc());
+        if max_doc == 0 {
+            return Ok(Some(Arc::new(FixedBitset::new_empty(len_bits))));
+        }
+        let mut stats = QueryExecutionStats::default();
+        let Some(set) = fast_filter_set(&self.plan, segment, sec, max_doc, &mut stats)? else {
+            return Ok(None);
+        };
+        Ok(Some(materialize_fast_set(
+            set, &live_docs, max_doc, len_bits,
+        )?))
+    }
+
+    /// Streams 1024-doc micro-batch matches for `segment`, polling `cancel` at every 1024-doc
+    /// window boundary before evaluating the window.
+    pub fn eval_segment_windows(
+        &self,
+        segment: &dyn SegmentReader,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        needs_score: bool,
+        cancel: Option<&CancellationToken>,
+        on_window: impl FnMut(u32, &SelectionMask, &ScoreBuffer) -> QuorixResult<()>,
+    ) -> QuorixResult<QueryExecutionStats> {
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-query::prepared_windows");
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let window_count = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+        self.eval_segment_window_range(
+            segment,
+            sec,
+            analyzers,
+            needs_score,
+            cancel,
+            0,
+            window_count,
+            None,
+            None,
+            None,
+            None,
+            on_window,
+        )
+    }
+
+    /// Public wrapper over [`Self::eval_segment_window_range`] for intra-segment parallel
+    /// execution of a contiguous window range `[start_win..end_win)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_segment_window_range_public<F>(
+        &self,
+        segment: &dyn SegmentReader,
+        seg_idx: usize,
+        start_win: usize,
+        end_win: usize,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        cancel: &CancellationToken,
+        need_scores: bool,
+        on_window: F,
+    ) -> QuorixResult<QueryExecutionStats>
+    where
+        F: FnMut(u32, &SelectionMask, &ScoreBuffer) -> QuorixResult<()>,
+    {
+        let _ = seg_idx;
+        self.eval_segment_window_range(
+            segment,
+            sec,
+            analyzers,
+            need_scores,
+            Some(cancel),
+            start_win,
+            end_win,
+            None,
+            None,
+            None,
+            None,
+            on_window,
+        )
+    }
+
+    /// Like [`Self::eval_segment_window_range_public`], but `window_gate` is consulted with the
+    /// first doc id of every window before any posting, filter or score state of that window is
+    /// touched, so callers can skip a single window or stop the whole range cheaply.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_segment_window_range_gated<F>(
+        &self,
+        segment: &dyn SegmentReader,
+        seg_idx: usize,
+        start_win: usize,
+        end_win: usize,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        cancel: &CancellationToken,
+        need_scores: bool,
+        window_gate: Option<&mut dyn FnMut(u32) -> WindowGate>,
+        on_window: F,
+    ) -> QuorixResult<QueryExecutionStats>
+    where
+        F: FnMut(u32, &SelectionMask, &ScoreBuffer) -> QuorixResult<()>,
+    {
+        let _ = seg_idx;
+        self.eval_segment_window_range(
+            segment,
+            sec,
+            analyzers,
+            need_scores,
+            Some(cancel),
+            start_win,
+            end_win,
+            None,
+            None,
+            None,
+            window_gate,
+            on_window,
+        )
+    }
+
+    /// Evaluates a contiguous window range `[start_window..end_window)` of 1024-doc micro-batches
+    /// for `segment` so intra-segment parallel workers keep posting/position cursors warm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_segment_window_range(
+        &self,
+        segment: &dyn SegmentReader,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        needs_score: bool,
+        cancel: Option<&CancellationToken>,
+        start_window: usize,
+        end_window: usize,
+        shared_filters: Option<&SharedFilterCaches>,
+        competitive_pruning: Option<&CompetitivePruningState>,
+        resolved_plan: Option<&ResolvedSegmentPlan<'_>>,
+        mut window_gate: Option<&mut dyn FnMut(u32) -> WindowGate>,
+        mut on_window: impl FnMut(u32, &SelectionMask, &ScoreBuffer) -> QuorixResult<()>,
+    ) -> QuorixResult<QueryExecutionStats> {
+        let mut stats = QueryExecutionStats {
+            segments_searched: 1,
+            ..QueryExecutionStats::default()
+        };
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-query::prepared_windows");
+        let max_doc = segment.doc_count_internal(&priv_token);
+        if max_doc == 0 || start_window >= end_window {
+            return Ok(stats);
+        }
+        let local_resolved = if resolved_plan.is_none() {
+            Some(ResolvedSegmentPlan::resolve(
+                &self.plan,
+                segment,
+                sec,
+                analyzers,
+                needs_score,
+                &self.term_stat_cache,
+                &self.seg_term_metas,
+                self.bm25,
+            )?)
+        } else {
+            None
+        };
+        let active_resolved = resolved_plan.or(local_resolved.as_ref());
+        let live_docs = segment.effective_live_docs(sec);
+        let mut knn_cache = Vec::new();
+        let mut range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
+        let mut term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
+            FastHashMap::new();
+        let mut phrase_cache = PhraseCursorCache::new();
+        let mut match_cache = MatchCursorCache::new();
+        if let Some(rp) = active_resolved {
+            match_cache
+                .resolved_cursors
+                .resize_with(rp.matches.len(), Vec::new);
+            phrase_cache.resize_resolved(rp.phrases.len());
+        }
+        let mut scratch = WindowScratch::new();
+        let mut live_mask = SelectionMask::new_empty();
+        let mut out_mask = SelectionMask::new_empty();
+        let mut out_scores = ScoreBuffer::new();
+        let clean_masked_scores = query_only_writes_masked_scores(&self.plan);
+        let const_score_bound = needs_score
+            .then(|| query_constant_score(&self.plan))
+            .flatten();
+        // The plan-wide cap is derived from the resolved plan before the first window so that
+        // later segments and tasks that cannot compete stop before touching any posting.
+        let mut plan_score_cap: Option<f32> = None;
+        let mut plan_score_cap_known = false;
+        if needs_score && competitive_pruning.is_some() && const_score_bound.is_none() {
+            let ctx = ExecCtx {
+                segment,
+                sec,
+                analyzers,
+                bm25: self.bm25,
+                field_stat_cache: &self.field_stat_cache,
+                term_stat_cache: &self.term_stat_cache,
+                knn_cache: &mut knn_cache,
+                shared_range_bitsets: shared_filters.map(|c| &c.range_bitsets),
+                shared_term_bitsets: shared_filters.map(|c| &c.term_bitsets),
+                range_bitsets: &mut range_bitsets,
+                term_bitsets: &mut term_bitsets,
+                phrase_cache: &mut phrase_cache,
+                match_cache: &mut match_cache,
+                resolved_plan: active_resolved,
+                scratch: &mut scratch,
+                competitive_pruning,
+                max_doc,
+                stats: &mut stats,
+            };
+            plan_score_cap = clause_max_score(&self.plan, &ctx);
+            plan_score_cap_known = plan_score_cap.is_some();
+        }
+        for win_idx in start_window..end_window {
+            let Some(base_doc) = u32::try_from(win_idx.saturating_mul(MICRO_BATCH_DOCS)).ok()
+            else {
+                break;
+            };
+            if base_doc >= max_doc {
+                break;
+            }
+            // Once the hit cap is passed and even the best score any remaining document can reach
+            // cannot beat the shared bottom, every later window (higher doc ids) is skipped too.
+            if let Some(score_cap) = const_score_bound.or(plan_score_cap)
+                && let Some(p) = competitive_pruning
+                && let Some(bound) = p.min_competitive_bound()
+                && CompetitivePruningState::bound_can_skip(bound, score_cap, base_doc)
+            {
+                break;
+            }
+            if let Some(tok) = cancel {
+                tok.check()?;
+            }
+            if let Some(gate) = window_gate.as_deref_mut() {
+                match gate(base_doc) {
+                    WindowGate::Run => {}
+                    WindowGate::Skip => continue,
+                    WindowGate::Stop => break,
+                }
+            }
+            stats.windows_evaluated = stats.windows_evaluated.saturating_add(1);
+            live_mask.clear_all();
+            let valid = valid_docs_in_window(base_doc, max_doc);
+            let active_live = live_mask.fill_from_effective_live_docs(&live_docs, base_doc);
+            if active_live > 0 {
+                live_mask.and_assign(&valid_tail_mask(valid));
+                if !live_mask.is_empty() {
+                    out_mask.clear_all();
+                    let mut ctx = ExecCtx {
+                        segment,
+                        sec,
+                        analyzers,
+                        bm25: self.bm25,
+                        field_stat_cache: &self.field_stat_cache,
+                        term_stat_cache: &self.term_stat_cache,
+                        knn_cache: &mut knn_cache,
+                        shared_range_bitsets: shared_filters.map(|c| &c.range_bitsets),
+                        shared_term_bitsets: shared_filters.map(|c| &c.term_bitsets),
+                        range_bitsets: &mut range_bitsets,
+                        term_bitsets: &mut term_bitsets,
+                        phrase_cache: &mut phrase_cache,
+                        match_cache: &mut match_cache,
+                        resolved_plan: active_resolved,
+                        scratch: &mut scratch,
+                        competitive_pruning,
+                        max_doc,
+                        stats: &mut stats,
+                    };
+                    eval_query_window(
+                        &self.plan,
+                        base_doc,
+                        &live_mask,
+                        needs_score,
+                        &mut out_mask,
+                        &mut out_scores,
+                        &mut ctx,
+                    )?;
+                    if needs_score && !plan_score_cap_known && competitive_pruning.is_some() {
+                        // Cursor caches are filled by the first evaluated window, so the plan-wide
+                        // cap is derived from them once per segment range.
+                        plan_score_cap = clause_max_score(&self.plan, &ctx);
+                        plan_score_cap_known = true;
+                    }
+                    if !out_mask.is_empty() {
+                        stats.docs_matched = stats
+                            .docs_matched
+                            .saturating_add(u64::from(out_mask.count_ones()));
+                        on_window(base_doc, &out_mask, &out_scores)?;
+                        if needs_score {
+                            if clean_masked_scores {
+                                out_mask.for_each_active(|rel| {
+                                    out_scores.0[rel as usize] = 0.0;
+                                });
+                            } else {
+                                out_scores.clear();
+                            }
+                        }
+                    } else if needs_score && !clean_masked_scores {
+                        out_scores.clear();
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+}
+
+fn precompute_shared_filter_caches(
+    query: &Query,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+    skip_ranges: &FastHashSet<usize>,
+) -> QuorixResult<SharedFilterCaches> {
+    let mut caches = SharedFilterCaches {
+        skip_ranges: skip_ranges.clone(),
+        ..SharedFilterCaches::default()
+    };
+    collect_shared_filter_caches(query, false, segment, sec, max_doc, &mut caches)?;
+    Ok(caches)
+}
+
+fn collect_shared_filter_caches(
+    query: &Query,
+    in_filter_context: bool,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+    caches: &mut SharedFilterCaches,
+) -> QuorixResult<()> {
+    match query {
+        Query::Bool(b) => {
+            for q in &b.must {
+                collect_shared_filter_caches(q, in_filter_context, segment, sec, max_doc, caches)?;
+            }
+            for q in &b.filter {
+                collect_shared_filter_caches(q, true, segment, sec, max_doc, caches)?;
+            }
+            for q in &b.must_not {
+                collect_shared_filter_caches(q, true, segment, sec, max_doc, caches)?;
+            }
+            for q in &b.should {
+                collect_shared_filter_caches(q, in_filter_context, segment, sec, max_doc, caches)?;
+            }
+        }
+        Query::ConstantScore(q) => {
+            collect_shared_filter_caches(&q.filter, true, segment, sec, max_doc, caches)?;
+        }
+        Query::Boosting(q) => {
+            collect_shared_filter_caches(
+                &q.positive,
+                in_filter_context,
+                segment,
+                sec,
+                max_doc,
+                caches,
+            )?;
+            collect_shared_filter_caches(
+                &q.negative,
+                in_filter_context,
+                segment,
+                sec,
+                max_doc,
+                caches,
+            )?;
+        }
+        Query::DisMax(q) => {
+            for sub in &q.queries {
+                collect_shared_filter_caches(
+                    sub,
+                    in_filter_context,
+                    segment,
+                    sec,
+                    max_doc,
+                    caches,
+                )?;
+            }
+        }
+        Query::FunctionScore(q) => {
+            collect_shared_filter_caches(
+                &q.query,
+                in_filter_context,
+                segment,
+                sec,
+                max_doc,
+                caches,
+            )?;
+            for f in &q.functions {
+                if let Some(filter) = &f.filter {
+                    collect_shared_filter_caches(filter, true, segment, sec, max_doc, caches)?;
+                }
+            }
+        }
+        Query::Pinned(q) => {
+            collect_shared_filter_caches(
+                &q.organic,
+                in_filter_context,
+                segment,
+                sec,
+                max_doc,
+                caches,
+            )?;
+        }
+        Query::Range(q) => {
+            if !caches.skip_ranges.contains(&std::ptr::from_ref(q).addr()) {
+                precompute_range_filter_bitset(q, segment, sec, max_doc, caches)?;
+            }
+        }
+        Query::Term(q) => {
+            precompute_term_filter_bitset(
+                &q.field,
+                &q.value,
+                in_filter_context,
+                segment,
+                sec,
+                max_doc,
+                caches,
+            )?;
+        }
+        Query::Terms(q) => {
+            for val in &q.values {
+                precompute_term_filter_bitset(&q.field, val, true, segment, sec, max_doc, caches)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Evaluates a numeric/date range filter over the whole segment into a bitset, or `None` when the
+/// field has neither a numeric doc values column nor a usable BKD tree. Returns the BKD leaves
+/// visited. This is the single implementation behind both the per-window path and the shared
+/// (intra-segment parallel) precompute, so float-family bounds are normalized like OpenSearch and
+/// zero bounds use the total order in both.
+fn range_filter_bitset(
+    q: &RangeQuery,
+    fid: quorix_common::FieldId,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+) -> QuorixResult<(Option<FixedBitset>, u64)> {
+    let float_family = segment
+        .field_info(fid, sec)
+        .and_then(|fi| crate::float_lit::FloatFamily::from_field_type(&fi.field_type));
+    let normalized_range;
+    let q = match float_family {
+        Some(family) => {
+            normalized_range = crate::float_lit::normalize_range(family, q)?;
+            &normalized_range
+        }
+        None => q,
+    };
+    let zero_bound = float_family.is_some() && crate::float_lit::range_touches_zero(q);
+
+    let dv_opt = segment
+        .doc_values(fid, sec)
+        .filter(ScopedDocValues::is_numeric);
+    let has_numeric_dv = dv_opt.is_some();
+    let mut leaves_visited = 0_u64;
+    let mut cached_bitset: Option<FixedBitset> = None;
+
+    if zero_bound
+        && let Some(dv) = dv_opt.as_ref()
+        && dv.raw_column_kind() == ColumnKind::NumericF64
+    {
+        // The BKD keys and the SIMD range kernels treat `-0.0 == +0.0`; a bound at zero needs the
+        // total order, so scan the doc values with a scalar predicate instead.
+        let pred = crate::float_lit::total_order_range(q);
+        cached_bitset = Some(eval_doc_values_f64_predicate_bitset(dv, max_doc, pred)?);
+    } else if let Some(bkd) = segment.bkd_tree(fid, sec)
+        && let Some(bkd_q) = q.to_bkd_query(bkd.key_kind())
+    {
+        // Without deletions or DLS the exact number of matching points is an O(log n) tree walk;
+        // with them the segment-level `[min, max]` domain heuristic stands in for it.
+        let counts = match bkd.point_count_shortcut() {
+            Some(total) => Some((total, bkd.count_range(&bkd_q)?)),
+            None => None,
+        };
+        let selective = match counts {
+            Some((total, matched)) => matched.saturating_mul(2) <= total,
+            None => bkd_range_is_selective(&bkd, &bkd_q),
+        };
+        // Use the persisted 1D BKD tree whenever it is available and the query matches <= 50% of
+        // its points. Wide (majority) ranges fall through to a single full-column SIMD Doc Values
+        // scan when one exists.
+        let use_bkd = !has_numeric_dv || selective;
+        if let Some((total, matched)) = counts
+            && matched.saturating_mul(2) > total
+        {
+            // Majority range over a single-valued field: clear the minority outside the range
+            // instead of setting the majority inside it. Against a Doc Values scan (which reads
+            // every document) it is only taken when at most a quarter of the points lie outside.
+            let max_outside = if has_numeric_dv { total / 4 } else { total / 2 };
+            if let Some((bitset, bkd_stats)) =
+                bkd.intersect_range_bitset_by_complement(&bkd_q, max_doc, max_outside)?
+            {
+                leaves_visited = bkd_stats.leaves_visited;
+                cached_bitset = Some(bitset);
+            }
+        }
+        if cached_bitset.is_none() && use_bkd {
+            let mut bitset = FixedBitset::new_empty(max_doc);
+            let bkd_stats = bkd.intersect_range_bitset(&bkd_q, &mut bitset)?;
+            leaves_visited = bkd_stats.leaves_visited;
+            cached_bitset = Some(bitset);
+        }
+    }
+
+    if cached_bitset.is_none()
+        && let Some(dv) = dv_opt
+    {
+        cached_bitset = Some(eval_doc_values_range_full_bitset(&dv, q, max_doc)?);
+    }
+    Ok((cached_bitset, leaves_visited))
+}
+
+fn precompute_range_filter_bitset(
+    q: &RangeQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+    caches: &mut SharedFilterCaches,
+) -> QuorixResult<()> {
+    let Some(fid) = segment.field_id_by_name(&q.field, sec) else {
+        return Ok(());
+    };
+    if let Some(fi) = segment.field_info(fid, sec)
+        && (is_numeric_field_type(&fi.field_type)
+            || matches!(fi.field_type.as_str(), "date" | "date_nanos"))
+    {
+        for bound in [&q.lower, &q.upper] {
+            if matches!(
+                bound,
+                RangeBound::Included(crate::dsl::RangeValue::Keyword(_))
+                    | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(_))
+            ) {
+                // Defer validation error to normal window evaluation.
+                return Ok(());
+            }
+        }
+    }
+    let key = RangeCacheKey::from_query(q);
+    if caches.range_bitsets.contains_key(&key) {
+        return Ok(());
+    }
+    if let Some(cached) = segment_filter_cache_get(
+        segment.segment_ulid(),
+        FilterCacheKey::Range(key.clone()),
+        sec,
+    ) {
+        caches.range_bitsets.insert(key, cached);
+        return Ok(());
+    }
+    let (cached_bitset, bkd_leaves) = range_filter_bitset(q, fid, segment, sec, max_doc)?;
+    caches.bkd_cells_visited = caches.bkd_cells_visited.saturating_add(bkd_leaves);
+    if let Some(bitset) = cached_bitset {
+        let bitset = Arc::new(bitset);
+        segment_filter_cache_insert(
+            segment.segment_ulid(),
+            FilterCacheKey::Range(key.clone()),
+            Arc::clone(&bitset),
+            sec,
+        );
+        caches.range_bitsets.insert(key, bitset);
+    }
+    Ok(())
+}
+
+/// Full-segment bitset of every document in the posting list of `meta`. The single builder behind
+/// the per-window term filter cache and the shared (intra-segment parallel) precompute.
+fn term_postings_bitset(
+    postings: &quorix_index::ScopedPostings<'_>,
+    meta: &TermMeta,
+    max_doc: u32,
+) -> QuorixResult<FixedBitset> {
+    postings.term_bitset(meta.to_term_posting_meta(), max_doc)
+}
+
+fn precompute_term_filter_bitset(
+    field: &str,
+    value: &TermValue,
+    in_filter_context: bool,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+    caches: &mut SharedFilterCaches,
+) -> QuorixResult<()> {
+    let Some(fid) = segment.field_id_by_name(field, sec) else {
+        return Ok(());
+    };
+    let term_str = value.as_term_string();
+    let field_type = segment
+        .field_info(fid, sec)
+        .map(|fi| fi.field_type.as_str())
+        .unwrap_or("");
+    if matches!(field_type, "date" | "date_nanos") {
+        let valid_date = match value {
+            TermValue::Int(_) | TermValue::Uint(_) => true,
+            TermValue::String(s) => {
+                quorix_index::parse_explicit_date_str(s).is_some()
+                    || quorix_index::parse_explicit_date_epoch_millis(s).is_some()
+            }
+            TermValue::Float(_) | TermValue::Bool(_) => false,
+        };
+        if !valid_date {
+            // Defer validation error to normal window evaluation.
+            return Ok(());
+        }
+    }
+    if field_type == "ip" && term_str.contains('/') {
+        return Ok(());
+    }
+    if crate::float_lit::FloatFamily::from_field_type(field_type).is_some() {
+        // Float-family terms match by total-order target (`eval_float_family_term_window`), never
+        // by the analyzed string, so no posting bitset may stand in for them.
+        return Ok(());
+    }
+    let is_const_score = is_constant_score_field_type(field_type);
+    if !is_const_score && !in_filter_context {
+        return Ok(());
+    }
+    let key = TermFilterCacheKey {
+        field: field.to_owned(),
+        term: term_str.as_ref().to_owned(),
+    };
+    if caches.term_bitsets.contains_key(&key) {
+        return Ok(());
+    }
+    if let Some(cached) = segment_filter_cache_get(
+        segment.segment_ulid(),
+        FilterCacheKey::Term(key.clone()),
+        sec,
+    ) {
+        caches.term_bitsets.insert(key, cached);
+        return Ok(());
+    }
+    if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+        && let Some(meta) = dict.seek_exact(term_str.as_bytes())?
+    {
+        let bitset = Arc::new(term_postings_bitset(&postings, &meta, max_doc)?);
+        segment_filter_cache_insert(
+            segment.segment_ulid(),
+            FilterCacheKey::Term(key.clone()),
+            Arc::clone(&bitset),
+            sec,
+        );
+        caches.term_bitsets.insert(key, bitset);
+    }
+    Ok(())
+}
+
+fn plan_has_knn(query: &Query) -> bool {
+    match query {
+        Query::Knn(_) => true,
+        Query::Bool(b) => {
+            b.must.iter().any(plan_has_knn)
+                || b.filter.iter().any(plan_has_knn)
+                || b.should.iter().any(plan_has_knn)
+                || b.must_not.iter().any(plan_has_knn)
+        }
+        Query::ConstantScore(q) => plan_has_knn(&q.filter),
+        Query::Boosting(q) => plan_has_knn(&q.positive) || plan_has_knn(&q.negative),
+        Query::DisMax(q) => q.queries.iter().any(plan_has_knn),
+        Query::FunctionScore(q) => {
+            plan_has_knn(&q.query)
+                || q.functions
+                    .iter()
+                    .any(|f| f.filter.as_ref().is_some_and(plan_has_knn))
+        }
+        Query::Nested(q) => plan_has_knn(&q.query),
+        Query::HasChild(q) => plan_has_knn(&q.query),
+        Query::HasParent(q) => plan_has_knn(&q.query),
+        Query::Pinned(q) => plan_has_knn(&q.organic),
+        _ => false,
+    }
+}
+
+/// Options for [`execute_top_k_on_shard`] / [`execute_top_k_on_segment`].
+#[derive(Debug, Clone, Copy)]
+pub struct TopKSearchOptions<'a> {
+    /// Number of leading hits to skip.
+    pub from: usize,
+    /// Number of hits to return.
+    pub size: usize,
+    /// `track_total_hits` mode (default `Count(10_000)`).
+    pub track_total_hits: TrackTotalHits,
+    /// Okapi BM25 parameters.
+    pub bm25: Bm25Params,
+    /// Whether to run the cost-based optimizer first.
+    pub enable_cbo: bool,
+    /// Forces a strategy when the query shape is eligible (tests/benchmarks).
+    pub force_strategy: Option<DisjunctionStrategy>,
+    /// Optional cooperative cancellation token polled on micro-batch / BMW boundaries.
+    pub cancel: Option<&'a CancellationToken>,
+    /// Analyzer registry used for `match` queries.
+    pub analyzers: &'a AnalyzerRegistry,
+    /// Caller security context (DLS/FLS/tombstones enforced fail-closed).
+    pub security: &'a SecurityContext,
+}
+
+impl<'a> TopKSearchOptions<'a> {
+    /// Defaults: `from = 0`, `size = 10`, `track_total_hits = 10_000`, CBO on.
+    #[must_use]
+    pub fn new(analyzers: &'a AnalyzerRegistry, security: &'a SecurityContext) -> Self {
+        Self {
+            from: 0,
+            size: 10,
+            track_total_hits: TrackTotalHits::DEFAULT,
+            bm25: Bm25Params::default(),
+            enable_cbo: true,
+            force_strategy: None,
+            cancel: None,
+            analyzers,
+            security,
+        }
+    }
+}
+
+/// Top-K search output.
+#[derive(Debug, Clone)]
+pub struct TopKSearchResult {
+    /// Page of hits (`from..from + size`) in `(score DESC, segment_index ASC, doc_id ASC)` order.
+    pub hits: Vec<SearchHit>,
+    /// `hits.total`.
+    pub total_hits: TotalHits,
+    /// Best score among retained hits (`None` when nothing was retained).
+    pub max_score: Option<f32>,
+    /// Strategy that executed the query.
+    pub strategy: DisjunctionStrategy,
+    /// Block-Max WAND telemetry (when used).
+    pub bmw_stats: Option<BmwStats>,
+    /// MaxScore telemetry (when used).
+    pub max_score_stats: Option<MaxScoreStats>,
+    /// Generic execution counters.
+    pub exec_stats: QueryExecutionStats,
+}
+
+struct DisjClause {
+    field: String,
+    term: String,
+    boost: f32,
+}
+
+struct DisjPlan {
+    clauses: Vec<DisjClause>,
+    msm: usize,
+    boost: f32,
+}
+
+struct DisMaxPlan {
+    fields: Vec<DisjPlan>,
+    tie_breaker: f32,
+    boost: f32,
+}
+
+fn plan_dismax(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<Option<DisMaxPlan>> {
+    let Query::DisMax(dm) = query else {
+        return Ok(None);
+    };
+    if dm.queries.is_empty()
+        || !dm.tie_breaker.is_finite()
+        || dm.tie_breaker < 0.0
+        || !dm.boost.is_finite()
+        || dm.boost < 0.0
+    {
+        return Ok(None);
+    }
+    let mut fields = Vec::with_capacity(dm.queries.len());
+    for c in &dm.queries {
+        let Some(sub) = plan_disjunction(c, segments, sec, analyzers)? else {
+            return Ok(None);
+        };
+        fields.push(sub);
+    }
+    Ok(Some(DisMaxPlan {
+        fields,
+        tie_breaker: dm.tie_breaker,
+        boost: dm.boost,
+    }))
+}
+
+/// The only distinct token of `q` and how often it occurs (a repeated term scores once per
+/// occurrence), or `None` for several distinct tokens.
+fn single_token(
+    q: &MatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<Option<(String, u32)>> {
+    if q.minimum_should_match.is_some() {
+        return Ok(None);
+    }
+    let name = resolve_analyzer_name(q, segments, sec);
+    let toks = analyze_query_text(analyzers, &name, &q.query)?;
+    let Some(first) = toks.first() else {
+        return Ok(None);
+    };
+    if toks.iter().any(|t| t != first) {
+        return Ok(None);
+    }
+    Ok(Some((first.clone(), toks.len() as u32)))
+}
+
+fn plan_disjunction(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<Option<DisjPlan>> {
+    let plan = match query {
+        Query::Term(q) => DisjPlan {
+            clauses: vec![DisjClause {
+                field: q.field.clone(),
+                term: q.value.as_term_string().into_owned(),
+                boost: q.boost,
+            }],
+            msm: 1,
+            boost: 1.0,
+        },
+        Query::Match(q) => {
+            if q.operator != MatchOperator::Or {
+                return Ok(None);
+            }
+            let name = resolve_analyzer_name(q, segments, sec);
+            let toks_with_pos = analyze_query_tokens_with_pos(analyzers, &name, &q.query)?;
+            // Synonym expansions (`pos_inc == 0`) must route through `eval_match_window`
+            // so they are scored as a blended Lucene `SynonymQuery` rather than summed as
+            // independent disjunction terms.
+            if toks_with_pos
+                .iter()
+                .skip(1)
+                .any(|(_, pos_inc)| *pos_inc == 0)
+            {
+                return Ok(None);
+            }
+            let total_tokens = toks_with_pos.len();
+            let mut uniq: Vec<(String, u32)> = Vec::with_capacity(total_tokens);
+            for (t, _) in toks_with_pos {
+                if let Some(entry) = uniq.iter_mut().find(|(u, _)| *u == t) {
+                    entry.1 = entry.1.saturating_add(1);
+                } else {
+                    uniq.push((t, 1));
+                }
+            }
+            if uniq.is_empty() {
+                return Ok(None);
+            }
+            // Repeated terms are clauses too: `minimum_should_match` resolves against all of
+            // them. At `msm <= 1` Lucene merges them into one clause with the summed boost; above
+            // that they count separately, which the exhaustive engine handles.
+            let Some(msm) =
+                required_text_clauses(q.minimum_should_match.as_ref(), q.operator, total_tokens)
+            else {
+                return Ok(None);
+            };
+            if msm > 1 && uniq.len() < total_tokens {
+                return Ok(None);
+            }
+            // Per-segment analyzer resolution must agree with the shard-level choice.
+            for seg in segments {
+                if let Some(fid) = seg.field_id_by_name(&q.field, sec) {
+                    let seg_name = q
+                        .analyzer
+                        .as_deref()
+                        .or_else(|| {
+                            seg.field_info(fid, sec)
+                                .and_then(|fi| fi.analyzer.as_deref())
+                        })
+                        .unwrap_or("standard");
+                    if seg_name != name {
+                        return Ok(None);
+                    }
+                }
+            }
+            DisjPlan {
+                clauses: uniq
+                    .into_iter()
+                    .map(|(term, mult)| DisjClause {
+                        field: q.field.clone(),
+                        term,
+                        boost: weighted_boost(q.boost, mult),
+                    })
+                    .collect(),
+                msm,
+                boost: 1.0,
+            }
+        }
+        Query::Bool(b) => {
+            if !b.must.is_empty()
+                || !b.filter.is_empty()
+                || !b.must_not.is_empty()
+                || b.should.is_empty()
+            {
+                return Ok(None);
+            }
+            let msm = b.effective_minimum_should_match();
+            if msm == 0 || msm > b.should.len() {
+                return Ok(None);
+            }
+            let mut clauses = Vec::with_capacity(b.should.len());
+            for c in &b.should {
+                match c {
+                    Query::Term(t) => clauses.push(DisjClause {
+                        field: t.field.clone(),
+                        term: t.value.as_term_string().into_owned(),
+                        boost: t.boost,
+                    }),
+                    Query::Match(m) => {
+                        let Some((tok, mult)) = single_token(m, segments, sec, analyzers)? else {
+                            return Ok(None);
+                        };
+                        clauses.push(DisjClause {
+                            field: m.field.clone(),
+                            term: tok,
+                            boost: weighted_boost(m.boost, mult),
+                        });
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            DisjPlan {
+                clauses,
+                msm,
+                boost: b.boost,
+            }
+        }
+        _ => return Ok(None),
+    };
+    if plan.clauses.is_empty() {
+        return Ok(None);
+    }
+    // Every referenced field must be a BM25-scored text field served by the inverted index in
+    // every segment; non-text fields (`keyword`, `boolean`, `ip`, numeric, `date`) use
+    // ConstantScore(boost) parity and/or BKD/DocValues via the exhaustive engine.
+    for seg in segments {
+        for c in &plan.clauses {
+            if let Some(fid) = seg.field_id_by_name(&c.field, sec) {
+                if seg
+                    .field_info(fid, sec)
+                    .is_some_and(|fi| is_constant_score_field_type(&fi.field_type))
+                {
+                    return Ok(None);
+                }
+                if seg.term_dict(fid, sec).is_none() || seg.postings(fid, sec).is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(plan))
+}
+
+/// Executes a Top-K search on a single segment (see [`execute_top_k_on_shard`]).
+pub fn execute_top_k_on_segment(
+    query: &Query,
+    segment: &dyn SegmentReader,
+    options: TopKSearchOptions<'_>,
+) -> QuorixResult<TopKSearchResult> {
+    execute_top_k_on_shard(query, &[segment], options)
+}
+
+struct DisjunctionSegmentOutcome {
+    hits: Vec<TopKHit>,
+    total_hits: TotalHits,
+    bmw: Option<BmwStats>,
+    max_score_stats: Option<MaxScoreStats>,
+}
+
+fn accumulate_exec_stats(dst: &mut QueryExecutionStats, src: &QueryExecutionStats) {
+    dst.visited_postings = dst.visited_postings.saturating_add(src.visited_postings);
+    dst.windows_evaluated = dst.windows_evaluated.saturating_add(src.windows_evaluated);
+    dst.bkd_cells_visited = dst.bkd_cells_visited.saturating_add(src.bkd_cells_visited);
+    dst.segments_searched = dst.segments_searched.saturating_add(src.segments_searched);
+    dst.positions_decoded_docs = dst
+        .positions_decoded_docs
+        .saturating_add(src.positions_decoded_docs);
+}
+
+struct ExhaustiveSegmentOutcome {
+    hits: Vec<TopKHit>,
+    total_hits: TotalHits,
+    stats: QueryExecutionStats,
+}
+
+/// Opened clause cursor with its scorer and segment norms.
+type DisjPart<'seg> = (
+    quorix_index::ScopedPostingCursor<'seg>,
+    Bm25Scorer,
+    Option<&'seg [u8]>,
+    ClauseBoundsKey,
+);
+
+fn open_disj_parts<'seg>(
+    plan: &DisjPlan,
+    segment: &'seg dyn SegmentReader,
+    sec: &SecurityContext,
+    cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+) -> QuorixResult<Vec<DisjPart<'seg>>> {
+    let seg_ulid = segment.segment_ulid();
+    let mut parts = Vec::with_capacity(plan.clauses.len());
+    for c in &plan.clauses {
+        let Some(fid) = segment.field_id_by_name(&c.field, sec) else {
+            continue;
+        };
+        let (Some(dict), Some(postings)) =
+            (segment.term_dict(fid, sec), segment.postings(fid, sec))
+        else {
+            continue;
+        };
+        let meta = if let Some(cached) =
+            lookup_seg_term_meta(seg_term_metas, seg_ulid, &c.field, c.term.as_bytes())
+        {
+            match cached {
+                Some(m) => m,
+                None => continue,
+            }
+        } else {
+            match dict.seek_exact(c.term.as_bytes())? {
+                Some(m) => m,
+                None => continue,
+            }
+        };
+        let cursor = postings.open_cursor(meta.to_term_posting_meta())?;
+        let scorer = bm25_scorer_from_cache(&c.field, c.term.as_bytes(), c.boost, cache, bm25)?;
+        let key = ClauseBoundsKey::new(seg_ulid, &c.field, c.term.as_bytes(), &scorer);
+        parts.push((cursor, scorer, segment.norms(fid, sec), key));
+    }
+    Ok(parts)
+}
+
+/// Opens the field sub-disjunctions of `plan` over `segment`, skipping fields with fewer
+/// resolvable terms than their `minimum_should_match`.
+fn open_dismax_fields<'seg>(
+    plan: &DisMaxPlan,
+    segment: &'seg dyn SegmentReader,
+    sec: &SecurityContext,
+    cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+) -> QuorixResult<Vec<DisMaxField<'seg>>> {
+    let mut fields = Vec::with_capacity(plan.fields.len());
+    for fp in &plan.fields {
+        let parts = open_disj_parts(fp, segment, sec, cache, seg_term_metas, bm25)?;
+        if parts.len() < fp.msm {
+            continue;
+        }
+        let clauses = parts
+            .into_iter()
+            .map(|(cur, sc, norms, key)| MaxScoreClause::new(cur, sc, norms).with_bounds_key(key))
+            .collect();
+        fields.push(DisMaxField::new(clauses, fp.msm, fp.boost));
+    }
+    Ok(fields)
+}
+
+/// Runs the windowed DisMax driver over one segment into `collector`.
+#[allow(clippy::too_many_arguments)]
+fn run_dismax_into(
+    plan: &DisMaxPlan,
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    max_doc: u32,
+    sec: &SecurityContext,
+    cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+    collector: &mut TopKCollector,
+    cancel: Option<&CancellationToken>,
+    shared: Option<&CompetitivePruningState>,
+) -> QuorixResult<Option<MaxScoreStats>> {
+    if max_doc == 0 {
+        return Ok(None);
+    }
+    let fields = open_dismax_fields(plan, segment, sec, cache, seg_term_metas, bm25)?;
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    let live = segment.effective_live_docs(sec);
+    let mut reopen = || open_dismax_fields(plan, segment, sec, cache, seg_term_metas, bm25);
+    let stats = execute_max_score_dismax_shared(
+        fields,
+        Some(&mut reopen),
+        plan.tie_breaker,
+        plan.boost,
+        seg_idx,
+        max_doc,
+        &live,
+        collector,
+        cancel,
+        shared,
+    )?;
+    Ok(Some(stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dismax_segment(
+    plan: &DisMaxPlan,
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    max_doc: u32,
+    sec: &SecurityContext,
+    cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+    k: usize,
+    track_total_hits: TrackTotalHits,
+    total_proven: bool,
+    cancel: Option<&CancellationToken>,
+    shared: Option<&CompetitivePruningState>,
+) -> QuorixResult<DisjunctionSegmentOutcome> {
+    let mut collector = TopKCollector::new(k, track_total_hits);
+    if total_proven {
+        collector.assume_total_exceeds_cap();
+    }
+    let max_score_stats = run_dismax_into(
+        plan,
+        seg_idx,
+        segment,
+        max_doc,
+        sec,
+        cache,
+        seg_term_metas,
+        bm25,
+        &mut collector,
+        cancel,
+        shared,
+    )?;
+    let result = collector.finish();
+    Ok(DisjunctionSegmentOutcome {
+        hits: result.hits,
+        total_hits: result.total_hits,
+        bmw: None,
+        max_score_stats,
+    })
+}
+
+/// Runs Block-Max WAND or windowed MaxScore over one segment into `collector`.
+#[allow(clippy::too_many_arguments)]
+fn run_disjunction_into<'seg>(
+    strategy: DisjunctionStrategy,
+    plan: &DisjPlan,
+    seg_idx: usize,
+    segment: &'seg dyn SegmentReader,
+    max_doc: u32,
+    sec: &SecurityContext,
+    cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+    collector: &mut TopKCollector,
+    cancel: Option<&CancellationToken>,
+    shared: Option<&CompetitivePruningState>,
+) -> QuorixResult<(Option<BmwStats>, Option<MaxScoreStats>)> {
+    if max_doc == 0 {
+        return Ok((None, None));
+    }
+    let parts = open_disj_parts(plan, segment, sec, cache, seg_term_metas, bm25)?;
+    if parts.len() < plan.msm {
+        return Ok((None, None));
+    }
+    if strategy == DisjunctionStrategy::BlockMaxWand {
+        let terms: Vec<_> = parts
+            .into_iter()
+            .map(|(cur, sc, norms, _)| TermBlockMaxIterator::new(cur, sc, norms))
+            .collect();
+        let st = execute_bmw_disjunction_cancellable(
+            terms, plan.msm, plan.boost, seg_idx, collector, cancel,
+        )?;
+        return Ok((Some(st), None));
+    }
+    let clauses: Vec<_> = parts
+        .into_iter()
+        .map(|(cur, sc, norms, key)| MaxScoreClause::new(cur, sc, norms).with_bounds_key(key))
+        .collect();
+    let live = segment.effective_live_docs(sec);
+    let mut reopen = || -> QuorixResult<Vec<MaxScoreClause<'seg>>> {
+        Ok(
+            open_disj_parts(plan, segment, sec, cache, seg_term_metas, bm25)?
+                .into_iter()
+                .map(|(cur, sc, norms, key)| {
+                    MaxScoreClause::new(cur, sc, norms).with_bounds_key(key)
+                })
+                .collect(),
+        )
+    };
+    let st = execute_max_score_disjunction_shared(
+        clauses,
+        Some(&mut reopen),
+        plan.msm,
+        plan.boost,
+        seg_idx,
+        max_doc,
+        &live,
+        collector,
+        cancel,
+        shared,
+    )?;
+    Ok((None, Some(st)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_disjunction_segment(
+    strategy: DisjunctionStrategy,
+    plan: &DisjPlan,
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    max_doc: u32,
+    sec: &SecurityContext,
+    cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    bm25: Bm25Params,
+    k: usize,
+    track_total_hits: TrackTotalHits,
+    total_proven: bool,
+    cancel: Option<&CancellationToken>,
+    shared: Option<&CompetitivePruningState>,
+) -> QuorixResult<DisjunctionSegmentOutcome> {
+    let mut collector = TopKCollector::new(k, track_total_hits);
+    if total_proven {
+        collector.assume_total_exceeds_cap();
+    }
+    let (bmw, max_score_stats) = run_disjunction_into(
+        strategy,
+        plan,
+        seg_idx,
+        segment,
+        max_doc,
+        sec,
+        cache,
+        seg_term_metas,
+        bm25,
+        &mut collector,
+        cancel,
+        shared,
+    )?;
+    let result = collector.finish();
+    Ok(DisjunctionSegmentOutcome {
+        hits: result.hits,
+        total_hits: result.total_hits,
+        bmw,
+        max_score_stats,
+    })
+}
+
+/// Live-document count a term disjunction is guaranteed to match, as a lower bound, or `None`
+/// when deletions are not a plain tombstone bitmap (DLS, or a mask combination).
+fn plain_deleted_docs(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    max_doc: u32,
+) -> Option<u32> {
+    if sec.has_dls() {
+        return None;
+    }
+    let live = segment.effective_live_docs(sec);
+    match live {
+        quorix_common::EffectiveLiveDocs::AllLive { .. } => Some(0),
+        quorix_common::EffectiveLiveDocs::SingleMask { .. } => {
+            Some(max_doc.saturating_sub(live.count_ones()))
+        }
+        quorix_common::EffectiveLiveDocs::Intersected { .. } => None,
+    }
+}
+
+/// Returns `true` when more than `cap` live documents provably match a term disjunction.
+///
+/// Per segment, any single clause matches `doc_freq - deleted_docs` live documents at least,
+/// and the disjunction matches every document of every clause, so the largest such value
+/// summed over the segments bounds the match count from below. Every plan in `plans` must
+/// match a document as soon as one of its terms does (`msm <= 1`); plans that do not are
+/// ignored, which keeps the bound valid for a union of plans. Returns `false` whenever the
+/// bound cannot be established, in particular under DLS.
+fn disjunction_total_exceeds_cap(
+    plans: &[&DisjPlan],
+    segments: &[&dyn SegmentReader],
+    max_docs: &[u32],
+    sec: &SecurityContext,
+    seg_term_metas: &FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    cap: u64,
+) -> QuorixResult<bool> {
+    if sec.has_dls() {
+        return Ok(false);
+    }
+    let mut best_df = Vec::with_capacity(segments.len());
+    let mut upper = 0_u64;
+    for &segment in segments {
+        let mut best = 0_u32;
+        let seg_ulid = segment.segment_ulid();
+        for plan in plans.iter().filter(|p| p.msm <= 1) {
+            for c in &plan.clauses {
+                let Some(fid) = segment.field_id_by_name(&c.field, sec) else {
+                    continue;
+                };
+                let Some(dict) = segment.term_dict(fid, sec) else {
+                    continue;
+                };
+                let meta = match lookup_seg_term_meta(
+                    seg_term_metas,
+                    seg_ulid,
+                    &c.field,
+                    c.term.as_bytes(),
+                ) {
+                    Some(cached) => cached,
+                    None => dict.seek_exact(c.term.as_bytes())?,
+                };
+                if let Some(meta) = meta {
+                    best = best.max(meta.doc_freq);
+                }
+            }
+        }
+        upper = upper.saturating_add(u64::from(best));
+        best_df.push(best);
+    }
+    if upper <= cap {
+        return Ok(false);
+    }
+    // Deleted documents are counted by a popcount of the tombstone mask, so the segments with the
+    // largest clause frequency go first and the proof stops as soon as the cap is cleared.
+    let mut order: Vec<usize> = (0..segments.len()).filter(|&i| best_df[i] > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(best_df[i]));
+    let mut lower = 0_u64;
+    for seg_idx in order {
+        let Some(deleted) = plain_deleted_docs(segments[seg_idx], sec, max_docs[seg_idx]) else {
+            return Ok(false);
+        };
+        lower = lower.saturating_add(u64::from(best_df[seg_idx].saturating_sub(deleted)));
+        if lower > cap {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Shared competitive threshold for the parallel per-segment drivers (`Count` tracking only).
+fn shared_pruning_state(
+    track_total_hits: TrackTotalHits,
+    max_docs: &[u32],
+    total_proven: bool,
+    drivers_share: bool,
+) -> Option<CompetitivePruningState> {
+    let TrackTotalHits::Count(cap) = track_total_hits else {
+        return None;
+    };
+    if !drivers_share {
+        return None;
+    }
+    let state = CompetitivePruningState::for_segments(cap, max_docs);
+    if total_proven {
+        state.mark_total_proven();
+    }
+    Some(state)
+}
+
+/// Total hits of the parallel per-segment drivers: `(cap, Gte)` when the cap is known to be
+/// exceeded (by proof or by the recorded hits), else the merge of the per-segment totals.
+fn merge_parallel_total_hits(
+    values: impl IntoIterator<Item = TotalHits>,
+    track_total_hits: TrackTotalHits,
+    total_proven: bool,
+    pruning: Option<&CompetitivePruningState>,
+) -> TotalHits {
+    if let TrackTotalHits::Count(cap) = track_total_hits
+        && (total_proven || pruning.is_some_and(CompetitivePruningState::total_exceeds_cap))
+    {
+        return TotalHits {
+            value: cap,
+            relation: TotalHitsRelation::Gte,
+        };
+    }
+    merge_outcome_total_hits(values, track_total_hits)
+}
+
+fn merge_outcome_hits<'a, I>(outcomes: I, k: usize) -> (Vec<TopKHit>, Option<f32>)
+where
+    I: IntoIterator<Item = &'a [TopKHit]>,
+{
+    let mut collector = TopKCollector::new(k, TrackTotalHits::Accurate);
+    if k > 0 {
+        for hits in outcomes {
+            for hit in hits {
+                collector.collect_hit(hit.segment_index, hit.doc_id, hit.score);
+            }
+        }
+    }
+    let result = collector.finish();
+    (result.hits, result.max_score)
+}
+
+fn merge_outcome_total_hits(
+    values: impl IntoIterator<Item = TotalHits>,
+    track_total_hits: TrackTotalHits,
+) -> TotalHits {
+    let parts: Vec<TotalHits> = values.into_iter().collect();
+    match track_total_hits {
+        TrackTotalHits::Accurate => {
+            let mut total = 0_u64;
+            let mut relation = TotalHitsRelation::Eq;
+            for part in parts {
+                total = total.saturating_add(part.value);
+                if part.relation == TotalHitsRelation::Gte {
+                    relation = TotalHitsRelation::Gte;
+                }
+            }
+            TotalHits {
+                value: total,
+                relation,
+            }
+        }
+        TrackTotalHits::Count(cap) => {
+            let mut total = 0_u64;
+            let mut any_gte = false;
+            for part in parts {
+                if part.relation == TotalHitsRelation::Gte {
+                    any_gte = true;
+                } else {
+                    total = total.saturating_add(part.value);
+                }
+            }
+            if any_gte || total > cap {
+                TotalHits {
+                    value: cap,
+                    relation: TotalHitsRelation::Gte,
+                }
+            } else {
+                TotalHits {
+                    value: total,
+                    relation: TotalHitsRelation::Eq,
+                }
+            }
+        }
+    }
+}
+
+fn match_all_constant_boost(query: &Query) -> Option<f32> {
+    match query {
+        Query::MatchAll(q) if q.boost.is_finite() => Some(q.boost),
+        Query::ConstantScore(q) if q.boost.is_finite() => match q.filter.as_ref() {
+            Query::MatchAll(_) => Some(q.boost),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn query_constant_score(query: &Query) -> Option<f32> {
+    match query {
+        Query::MatchAll(q) if q.boost.is_finite() => Some(q.boost),
+        Query::ConstantScore(q) if q.boost.is_finite() => Some(q.boost),
+        _ => None,
+    }
+}
+
+fn execute_match_all_top_k(
+    boost: f32,
+    segments: &[&dyn SegmentReader],
+    options: TopKSearchOptions<'_>,
+) -> QuorixResult<TopKSearchResult> {
+    if let Some(tok) = options.cancel {
+        tok.check()?;
+    }
+    let sec = options.security;
+    let dls_active = sec.has_dls();
+    let k = options.from.saturating_add(options.size);
+    let stop_after_cap = match options.track_total_hits {
+        TrackTotalHits::Count(cap) => Some(cap),
+        TrackTotalHits::Accurate => None,
+    };
+    let mut hits: Vec<TopKHit> = Vec::with_capacity(k.min(4096));
+    let mut total_seen = 0_u64;
+    let mut exec_stats = QueryExecutionStats::default();
+    let mut relation_gte = false;
+
+    for (seg_idx, &segment) in segments.iter().enumerate() {
+        if let Some(tok) = options.cancel {
+            tok.check()?;
+        }
+        exec_stats.segments_searched = exec_stats.segments_searched.saturating_add(1);
+        let live_docs = segment.effective_live_docs(sec);
+
+        // Constant score: top-k in `(score DESC, segment_index ASC, doc_id ASC)` order is the
+        // first `k` live/permitted docs in ascending `(segment_index, doc_id)` order.
+        let mut seg_hits = 0_u64;
+        let mut next_after_hits = Some(0_u32);
+        while hits.len() < k {
+            if (seg_hits & 1023) == 0
+                && let Some(tok) = options.cancel
+            {
+                tok.check()?;
+            }
+            let Some(from_doc) = next_after_hits else {
+                break;
+            };
+            let Some(doc_id) = live_docs.next_live(from_doc) else {
+                next_after_hits = None;
+                break;
+            };
+            hits.push(TopKHit {
+                segment_index: seg_idx,
+                doc_id,
+                score: boost,
+            });
+            seg_hits = seg_hits.saturating_add(1);
+            next_after_hits = doc_id.checked_add(1);
+        }
+
+        if !dls_active {
+            // Unrestricted DLS with no filter: take exact live doc count directly
+            // (O(1) for `AllLive`, word-level POPCNT for tombstones only).
+            let seg_live = u64::from(live_docs.count_ones());
+            total_seen = total_seen.saturating_add(seg_live);
+        } else {
+            // Fail closed under DLS: count only visible docs from `effective_live_docs(sec)`.
+            let mut seg_seen = seg_hits;
+            if let Some(d) = next_after_hits {
+                let word_count = live_docs.word_count();
+                let start_word = (d >> 6) as usize;
+                if stop_after_cap.is_none_or(|cap| total_seen.saturating_add(seg_seen) <= cap)
+                    && start_word < word_count
+                {
+                    let first_mask = u64::MAX << (d & 63);
+                    seg_seen = seg_seen.saturating_add(u64::from(
+                        (live_docs.word(start_word) & first_mask).count_ones(),
+                    ));
+                    for w in (start_word + 1)..word_count {
+                        if (w & 15) == 0
+                            && let Some(tok) = options.cancel
+                        {
+                            tok.check()?;
+                        }
+                        if let Some(cap) = stop_after_cap
+                            && total_seen.saturating_add(seg_seen) > cap
+                        {
+                            break;
+                        }
+                        seg_seen =
+                            seg_seen.saturating_add(u64::from(live_docs.word(w).count_ones()));
+                    }
+                }
+            }
+            total_seen = total_seen.saturating_add(seg_seen);
+        }
+
+        if let Some(cap) = stop_after_cap
+            && total_seen > cap
+            && hits.len() >= k
+        {
+            relation_gte = true;
+            break;
+        }
+    }
+
+    let total_hits = match options.track_total_hits {
+        TrackTotalHits::Accurate => TotalHits {
+            value: total_seen,
+            relation: TotalHitsRelation::Eq,
+        },
+        TrackTotalHits::Count(cap) => {
+            if total_seen > cap || relation_gte {
+                TotalHits {
+                    value: cap,
+                    relation: TotalHitsRelation::Gte,
+                }
+            } else {
+                TotalHits {
+                    value: total_seen,
+                    relation: TotalHitsRelation::Eq,
+                }
+            }
+        }
+    };
+    let max_score = hits.first().map(|h| h.score);
+    exec_stats.docs_matched = total_hits.value;
+    let out_hits = hits
+        .iter()
+        .skip(options.from)
+        .take(options.size)
+        .map(|h| SearchHit {
+            segment_index: h.segment_index,
+            segment_ulid: segments[h.segment_index].segment_ulid(),
+            doc_id: h.doc_id,
+            score: h.score,
+        })
+        .collect();
+    Ok(TopKSearchResult {
+        hits: out_hits,
+        total_hits,
+        max_score,
+        strategy: DisjunctionStrategy::Exhaustive,
+        bmw_stats: None,
+        max_score_stats: None,
+        exec_stats,
+    })
+}
+
+/// Executes a Top-K search across a shard, routing eligible scored disjunctions to Block-Max
+/// WAND (`<= 12` clauses) or windowed MaxScore (`> 12` clauses) and everything else (filters,
+/// ranges, nested bools, `track_total_hits: true`, `size == 0 && from == 0`) to the exhaustive
+/// vectorized micro-batch engine. Segments are searched in ascending order so the Top-K threshold
+/// tightened on early segments accelerates later ones.
+pub fn execute_top_k_on_shard(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    options: TopKSearchOptions<'_>,
+) -> QuorixResult<TopKSearchResult> {
+    let sec = options.security;
+    let k = options.from.saturating_add(options.size);
+    if let Query::Pinned(p) = query {
+        let res = crate::specialized::execute_pinned_on_shard(
+            p,
+            segments,
+            sec,
+            options.analyzers,
+            QueryExecOptions {
+                bm25: options.bm25,
+                enable_cbo: options.enable_cbo,
+            },
+        )?;
+        let (_in_flight_guard, _) = InFlightSearchGuard::enter();
+        let mut collector = TopKCollector::new(k, options.track_total_hits);
+        for hit in &res.hits {
+            collector.collect_hit(hit.segment_index, hit.doc_id, hit.score);
+        }
+        let result = collector.finish();
+        let hits = result
+            .hits
+            .iter()
+            .skip(options.from)
+            .take(options.size)
+            .map(|h| SearchHit {
+                segment_index: h.segment_index,
+                segment_ulid: segments[h.segment_index].segment_ulid(),
+                doc_id: h.doc_id,
+                score: h.score,
+            })
+            .collect();
+        return Ok(TopKSearchResult {
+            hits,
+            total_hits: result.total_hits,
+            max_score: result.max_score,
+            strategy: DisjunctionStrategy::Exhaustive,
+            bmw_stats: None,
+            max_score_stats: None,
+            exec_stats: res.stats,
+        });
+    }
+    let (_in_flight_guard, in_flight) = InFlightSearchGuard::enter();
+    let mut collector = TopKCollector::new(k, options.track_total_hits);
+    let mut merged_result: Option<(Vec<TopKHit>, TotalHits, Option<f32>)> = None;
+    let mut shard_stats = ShardStatsView::from_segments(segments, sec);
+    let optimized_query = if options.enable_cbo {
+        optimize_query(query.clone(), &shard_stats)
+    } else {
+        query.clone()
+    };
+    let plan_query = lower_multi_field_queries(
+        optimized_query,
+        &mut shard_stats,
+        segments,
+        sec,
+        options.analyzers,
+    )?;
+    if options.force_strategy != Some(DisjunctionStrategy::Exhaustive)
+        && let Some(const_boost) = match_all_constant_boost(&plan_query)
+    {
+        return execute_match_all_top_k(const_boost, segments, options);
+    }
+    let disj = plan_disjunction(&plan_query, segments, sec, options.analyzers)?;
+    let dismax = if disj.is_none() {
+        plan_dismax(&plan_query, segments, sec, options.analyzers)?
+    } else {
+        None
+    };
+
+    let strategy = match (&disj, &dismax) {
+        (Some(plan), _) => {
+            let default = if k == 0 || options.track_total_hits == TrackTotalHits::Accurate {
+                DisjunctionStrategy::Exhaustive
+            } else if plan.clauses.len() <= 2 {
+                // Windowed SIMD MaxScore bulk-scoring is faster for 1-2 clause disjunctions
+                // while Block-Max WAND wins on selective 3..=12 clause pivots.
+                DisjunctionStrategy::MaxScoreBulk
+            } else if plan.clauses.len() <= BMW_MAX_TERMS {
+                DisjunctionStrategy::BlockMaxWand
+            } else {
+                DisjunctionStrategy::MaxScoreBulk
+            };
+            options.force_strategy.unwrap_or(default)
+        }
+        (None, Some(_)) => {
+            let default = if k == 0 || options.track_total_hits == TrackTotalHits::Accurate {
+                DisjunctionStrategy::Exhaustive
+            } else {
+                DisjunctionStrategy::MaxScoreBulk
+            };
+            match options.force_strategy.unwrap_or(default) {
+                DisjunctionStrategy::MaxScoreBulk => DisjunctionStrategy::MaxScoreBulk,
+                _ => DisjunctionStrategy::Exhaustive,
+            }
+        }
+        (None, None) => DisjunctionStrategy::Exhaustive,
+    };
+
+    let mut bmw_stats = None;
+    let mut max_score_stats = None;
+    let mut exec_stats = QueryExecutionStats::default();
+    let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-query::exec_top_k");
+    let max_docs: Vec<u32> = segments
+        .iter()
+        .map(|segment| segment.doc_count_internal(&priv_token))
+        .collect();
+    let total_docs: u64 = max_docs.iter().map(|&d| u64::from(d)).sum();
+    let should_parallel = segments.len() > 1
+        && total_docs >= PARALLEL_MIN_SEGMENT_DOCS
+        && !crate::parallel::sequential_forced();
+
+    match (strategy, &disj, &dismax) {
+        (DisjunctionStrategy::BlockMaxWand | DisjunctionStrategy::MaxScoreBulk, Some(plan), _) => {
+            let mut field_stat_cache: HashMap<String, ShardFieldStats> = HashMap::new();
+            let mut cache: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)> = HashMap::new();
+            collect_plan_stats(
+                &plan_query,
+                &mut shard_stats,
+                segments,
+                sec,
+                options.analyzers,
+                &mut field_stat_cache,
+                &mut cache,
+            )?;
+            let total_proven = match options.track_total_hits {
+                TrackTotalHits::Count(cap) if k > 0 && plan.msm <= 1 => {
+                    disjunction_total_exceeds_cap(
+                        &[plan],
+                        segments,
+                        &max_docs,
+                        sec,
+                        &shard_stats.seg_term_metas,
+                        cap,
+                    )?
+                }
+                _ => false,
+            };
+            if should_parallel {
+                let bm25 = options.bm25;
+                let track_total_hits = options.track_total_hits;
+                let cancel = options.cancel;
+                let seg_term_metas = &shard_stats.seg_term_metas;
+                let pruning = shared_pruning_state(
+                    track_total_hits,
+                    &max_docs,
+                    total_proven,
+                    strategy == DisjunctionStrategy::MaxScoreBulk,
+                );
+                let pruning_ref = pruning.as_ref();
+                let results = parallel_map_indices(segments.len(), |seg_idx| {
+                    let view = pruning_ref.map(|p| p.segment_view(seg_idx));
+                    run_disjunction_segment(
+                        strategy,
+                        plan,
+                        seg_idx,
+                        segments[seg_idx],
+                        max_docs[seg_idx],
+                        sec,
+                        &cache,
+                        seg_term_metas,
+                        bm25,
+                        k,
+                        track_total_hits,
+                        total_proven,
+                        cancel,
+                        view.as_ref(),
+                    )
+                });
+                let mut outcomes = Vec::with_capacity(segments.len());
+                for result in results {
+                    outcomes.push(result?);
+                }
+                exec_stats.segments_searched = exec_stats
+                    .segments_searched
+                    .saturating_add(segments.len() as u64);
+                let mut bmw_total = BmwStats::default();
+                let mut ms_total = MaxScoreStats::default();
+                for outcome in &outcomes {
+                    if let Some(stats) = outcome.bmw {
+                        bmw_total.merge(&stats);
+                    }
+                    if let Some(stats) = outcome.max_score_stats {
+                        ms_total.merge(&stats);
+                    }
+                }
+                let (hits, max_score) =
+                    merge_outcome_hits(outcomes.iter().map(|o| o.hits.as_slice()), k);
+                let total_hits = merge_parallel_total_hits(
+                    outcomes.iter().map(|o| o.total_hits),
+                    track_total_hits,
+                    total_proven,
+                    pruning_ref,
+                );
+                merged_result = Some((hits, total_hits, max_score));
+                if strategy == DisjunctionStrategy::BlockMaxWand {
+                    bmw_stats = Some(bmw_total);
+                } else {
+                    max_score_stats = Some(ms_total);
+                }
+            } else {
+                if total_proven {
+                    collector.assume_total_exceeds_cap();
+                }
+                let mut bmw_total = BmwStats::default();
+                let mut ms_total = MaxScoreStats::default();
+                for (seg_idx, &segment) in segments.iter().enumerate() {
+                    exec_stats.segments_searched += 1;
+                    let (bmw, ms) = run_disjunction_into(
+                        strategy,
+                        plan,
+                        seg_idx,
+                        segment,
+                        max_docs[seg_idx],
+                        sec,
+                        &cache,
+                        &shard_stats.seg_term_metas,
+                        options.bm25,
+                        &mut collector,
+                        options.cancel,
+                        None,
+                    )?;
+                    if let Some(st) = bmw {
+                        bmw_total.merge(&st);
+                    }
+                    if let Some(st) = ms {
+                        ms_total.merge(&st);
+                    }
+                }
+                if strategy == DisjunctionStrategy::BlockMaxWand {
+                    bmw_stats = Some(bmw_total);
+                } else {
+                    max_score_stats = Some(ms_total);
+                }
+            }
+        }
+        (DisjunctionStrategy::MaxScoreBulk, None, Some(dm_plan)) => {
+            let mut field_stat_cache: HashMap<String, ShardFieldStats> = HashMap::new();
+            let mut cache: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)> = HashMap::new();
+            collect_plan_stats(
+                &plan_query,
+                &mut shard_stats,
+                segments,
+                sec,
+                options.analyzers,
+                &mut field_stat_cache,
+                &mut cache,
+            )?;
+            let dm_field_plans: Vec<&DisjPlan> = dm_plan.fields.iter().collect();
+            let total_proven = match options.track_total_hits {
+                TrackTotalHits::Count(cap) if k > 0 => disjunction_total_exceeds_cap(
+                    &dm_field_plans,
+                    segments,
+                    &max_docs,
+                    sec,
+                    &shard_stats.seg_term_metas,
+                    cap,
+                )?,
+                _ => false,
+            };
+            if should_parallel {
+                let bm25 = options.bm25;
+                let track_total_hits = options.track_total_hits;
+                let cancel = options.cancel;
+                let seg_term_metas = &shard_stats.seg_term_metas;
+                let pruning = shared_pruning_state(track_total_hits, &max_docs, total_proven, true);
+                let pruning_ref = pruning.as_ref();
+                let results = parallel_map_indices(segments.len(), |seg_idx| {
+                    let view = pruning_ref.map(|p| p.segment_view(seg_idx));
+                    run_dismax_segment(
+                        dm_plan,
+                        seg_idx,
+                        segments[seg_idx],
+                        max_docs[seg_idx],
+                        sec,
+                        &cache,
+                        seg_term_metas,
+                        bm25,
+                        k,
+                        track_total_hits,
+                        total_proven,
+                        cancel,
+                        view.as_ref(),
+                    )
+                });
+                let mut outcomes = Vec::with_capacity(segments.len());
+                for result in results {
+                    outcomes.push(result?);
+                }
+                exec_stats.segments_searched = exec_stats
+                    .segments_searched
+                    .saturating_add(segments.len() as u64);
+                let mut ms_total = MaxScoreStats::default();
+                for outcome in &outcomes {
+                    if let Some(stats) = outcome.max_score_stats {
+                        ms_total.merge(&stats);
+                    }
+                }
+                let (hits, max_score) =
+                    merge_outcome_hits(outcomes.iter().map(|o| o.hits.as_slice()), k);
+                let total_hits = merge_parallel_total_hits(
+                    outcomes.iter().map(|o| o.total_hits),
+                    track_total_hits,
+                    total_proven,
+                    pruning_ref,
+                );
+                merged_result = Some((hits, total_hits, max_score));
+                max_score_stats = Some(ms_total);
+            } else {
+                if total_proven {
+                    collector.assume_total_exceeds_cap();
+                }
+                let mut ms_total = MaxScoreStats::default();
+                for (seg_idx, &segment) in segments.iter().enumerate() {
+                    exec_stats.segments_searched += 1;
+                    if let Some(st) = run_dismax_into(
+                        dm_plan,
+                        seg_idx,
+                        segment,
+                        max_docs[seg_idx],
+                        sec,
+                        &cache,
+                        &shard_stats.seg_term_metas,
+                        options.bm25,
+                        &mut collector,
+                        options.cancel,
+                        None,
+                    )? {
+                        ms_total.merge(&st);
+                    }
+                }
+                max_score_stats = Some(ms_total);
+            }
+        }
+        _ => {
+            let prepared = PreparedShardPlan::from_lowered(
+                plan_query,
+                &mut shard_stats,
+                segments,
+                sec,
+                options.analyzers,
+                options.bm25,
+            )?;
+            let track_total_hits = options.track_total_hits;
+            let cancel = options.cancel;
+            let analyzers = options.analyzers;
+            let needs_score = k > 0;
+            let sequential_only = crate::parallel::sequential_forced();
+
+            // One driver for every shape: a list of window-range tasks over segments, executed by
+            // `workers` workers that pull tasks from a shared counter. Competitive pruning and
+            // per-segment term resolution apply to all of them, including one worker.
+            let (workers, split_single_segment) = if sequential_only {
+                (1, false)
+            } else if segments.len() > 1 {
+                let w = if should_parallel {
+                    adaptive_worker_count(
+                        segments.len(),
+                        crate::parallel::PARALLEL_MAX_THREADS,
+                        in_flight,
+                    )
+                } else {
+                    1
+                };
+                (w, false)
+            } else if segments.len() == 1
+                && max_docs[0] >= INTRA_SEGMENT_PARALLEL_MIN_DOCS
+                && !plan_has_knn(&prepared.plan)
+            {
+                let window_count = (max_docs[0] as usize).div_ceil(MICRO_BATCH_DOCS);
+                let w = adaptive_worker_count(
+                    window_count,
+                    INTRA_SEGMENT_PARALLEL_MAX_WORKERS,
+                    in_flight,
+                );
+                (w, w > 1)
+            } else {
+                (1, false)
+            };
+
+            let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+            if split_single_segment {
+                let window_count = (max_docs[0] as usize).div_ceil(MICRO_BATCH_DOCS);
+                let chunk_size = window_count.div_ceil(workers);
+                let mut start = 0;
+                while start < window_count {
+                    let end = (start + chunk_size).min(window_count);
+                    tasks.push((0, start, end));
+                    start = end;
+                }
+            } else {
+                for (seg_idx, &max_doc) in max_docs.iter().enumerate() {
+                    tasks.push((seg_idx, 0, (max_doc as usize).div_ceil(MICRO_BATCH_DOCS)));
+                }
+            }
+            let active_workers = workers.min(tasks.len()).max(1);
+
+            // Shared filter caches and one pre-resolved plan only pay off when several workers
+            // walk windows of the same segment; otherwise the lazy per-segment caches are used.
+            let (shared_filters, resolved_plan) = if split_single_segment {
+                // Resolved first: range filters verified against doc values need no bitset.
+                let resolved = ResolvedSegmentPlan::resolve(
+                    &prepared.plan,
+                    segments[0],
+                    sec,
+                    analyzers,
+                    needs_score,
+                    &prepared.term_stat_cache,
+                    &prepared.seg_term_metas,
+                    prepared.bm25,
+                )?;
+                let shared = precompute_shared_filter_caches(
+                    &prepared.plan,
+                    segments[0],
+                    sec,
+                    max_docs[0],
+                    &resolved.verified_ranges,
+                )?;
+                exec_stats.bkd_cells_visited = exec_stats
+                    .bkd_cells_visited
+                    .saturating_add(shared.bkd_cells_visited);
+                ((!shared.is_empty()).then_some(shared), Some(resolved))
+            } else {
+                (None, None)
+            };
+            let shared_ref = shared_filters.as_ref();
+            let resolved_ref = resolved_plan.as_ref();
+            let pruning = match (needs_score, track_total_hits) {
+                (true, TrackTotalHits::Count(cap)) => {
+                    Some(CompetitivePruningState::for_segments(cap, &max_docs))
+                }
+                _ => None,
+            };
+            let pruning_ref = pruning.as_ref();
+            let next_task = std::sync::atomic::AtomicUsize::new(0);
+            let prepared_ref = &prepared;
+            let tasks_ref = &tasks;
+            let outcomes: Vec<QuorixResult<ExhaustiveSegmentOutcome>> =
+                parallel_run_workers(active_workers, |_worker| {
+                    let mut local = TopKCollector::new(k, track_total_hits);
+                    let mut stats = QueryExecutionStats::default();
+                    loop {
+                        let t = next_task.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(seg_idx, start_win, end_win)) = tasks_ref.get(t) else {
+                            break;
+                        };
+                        let view = pruning_ref.map(|p| p.segment_view(seg_idx));
+                        let view_ref = view.as_ref();
+                        let st = prepared_ref.eval_segment_window_range(
+                            segments[seg_idx],
+                            sec,
+                            analyzers,
+                            needs_score,
+                            cancel,
+                            start_win,
+                            end_win,
+                            shared_ref,
+                            view_ref,
+                            resolved_ref,
+                            None,
+                            |base_doc, out_mask, out_scores| {
+                                if let Some(p) = view_ref {
+                                    p.record_hits(u64::from(out_mask.count_ones()));
+                                }
+                                out_mask.for_each_active(|rel| {
+                                    local.collect_hit(
+                                        seg_idx,
+                                        base_doc + u32::from(rel),
+                                        out_scores.0[rel as usize],
+                                    );
+                                });
+                                if let Some(p) = view_ref
+                                    && let Some((score, bottom_seg, bottom_doc)) =
+                                        local.heap_bottom_hit()
+                                {
+                                    p.publish_bottom(score, bottom_seg, bottom_doc);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        accumulate_exec_stats(&mut stats, &st);
+                    }
+                    let result = local.finish();
+                    Ok(ExhaustiveSegmentOutcome {
+                        hits: result.hits,
+                        total_hits: result.total_hits,
+                        stats,
+                    })
+                });
+            let mut valid_outcomes = Vec::with_capacity(outcomes.len());
+            for outcome in outcomes {
+                valid_outcomes.push(outcome?);
+            }
+            let mut merged_stats = QueryExecutionStats::default();
+            for outcome in &valid_outcomes {
+                accumulate_exec_stats(&mut merged_stats, &outcome.stats);
+            }
+            if split_single_segment {
+                merged_stats.segments_searched = 1;
+            }
+            accumulate_exec_stats(&mut exec_stats, &merged_stats);
+            let (hits, max_score) =
+                merge_outcome_hits(valid_outcomes.iter().map(|o| o.hits.as_slice()), k);
+            let total_hits = match (track_total_hits, pruning_ref) {
+                (TrackTotalHits::Count(cap), Some(p)) if p.global_hits() > cap => TotalHits {
+                    value: cap,
+                    relation: TotalHitsRelation::Gte,
+                },
+                _ => merge_outcome_total_hits(
+                    valid_outcomes.iter().map(|o| o.total_hits),
+                    track_total_hits,
+                ),
+            };
+            merged_result = Some((hits, total_hits, max_score));
+        }
+    }
+
+    let (result_hits, total_hits, max_score) = if let Some(merged) = merged_result {
+        merged
+    } else {
+        let result = collector.finish();
+        (result.hits, result.total_hits, result.max_score)
+    };
+    let total_hits = if let Query::Knn(knn) = query
+        && let Some(knn_k) = knn.k
+    {
+        let capped = total_hits.value.min(knn_k as u64);
+        match options.track_total_hits {
+            TrackTotalHits::Accurate => TotalHits {
+                value: capped,
+                relation: TotalHitsRelation::Eq,
+            },
+            TrackTotalHits::Count(cap) => {
+                if capped > cap {
+                    TotalHits {
+                        value: cap,
+                        relation: TotalHitsRelation::Gte,
+                    }
+                } else {
+                    TotalHits {
+                        value: capped,
+                        relation: TotalHitsRelation::Eq,
+                    }
+                }
+            }
+        }
+    } else {
+        total_hits
+    };
+    exec_stats.docs_matched = total_hits.value;
+    let hits = result_hits
+        .iter()
+        .skip(options.from)
+        .take(options.size)
+        .map(|h| SearchHit {
+            segment_index: h.segment_index,
+            segment_ulid: segments[h.segment_index].segment_ulid(),
+            doc_id: h.doc_id,
+            score: h.score,
+        })
+        .collect();
+    Ok(TopKSearchResult {
+        hits,
+        total_hits,
+        max_score,
+        strategy: if matches!(strategy, DisjunctionStrategy::Exhaustive)
+            || (disj.is_none()
+                && (dismax.is_none() || strategy != DisjunctionStrategy::MaxScoreBulk))
+        {
+            DisjunctionStrategy::Exhaustive
+        } else {
+            strategy
+        },
+        bmw_stats,
+        max_score_stats,
+        exec_stats,
+    })
+}
+
+#[cfg(test)]
+mod filter_cache_tests {
+    use super::*;
+
+    fn key(i: u32) -> SegmentFilterCacheKey {
+        SegmentFilterCacheKey {
+            segment_ulid: SegmentUlid::from_bytes([1; 16]),
+            filter_key: FilterCacheKey::Term(TermFilterCacheKey {
+                field: "f".to_owned(),
+                term: i.to_string(),
+            }),
+        }
+    }
+
+    fn bitset(bits: u32) -> Arc<FixedBitset> {
+        Arc::new(FixedBitset::new_empty(bits))
+    }
+
+    #[test]
+    fn evicts_by_bytes_and_rejects_oversized_entries() {
+        // 4096 bits = 512 bytes per bitset; budget 2048 bytes, per-entry limit 1024 bytes.
+        let mut cache = SegmentFilterBitsetCache::with_limits(512, 2048, 1024);
+        for i in 0..10 {
+            cache.insert(key(i), bitset(4096));
+            assert!(cache.bytes <= 2048);
+        }
+        assert_eq!(cache.entries.len(), 4);
+        assert_eq!(cache.bytes, 4 * 512);
+        assert!(cache.get(&key(9)).is_some());
+        assert!(cache.get(&key(0)).is_none());
+
+        cache.insert(key(100), bitset(16_384));
+        assert!(
+            cache.get(&key(100)).is_none(),
+            "oversized bitset must not be cached"
+        );
+        assert_eq!(cache.entries.len(), 4);
+
+        // A larger accepted entry evicts several older ones to stay within budget.
+        cache.insert(key(101), bitset(8192));
+        assert!(cache.bytes <= 2048);
+        assert!(cache.get(&key(101)).is_some());
+        assert_eq!(
+            cache.bytes,
+            cache
+                .entries
+                .values()
+                .map(|b| bitset_payload_bytes(b))
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn production_limits_cap_entry_size() {
+        let mut cache = SegmentFilterBitsetCache::new();
+        let huge_bits = (SEGMENT_FILTER_CACHE_MAX_ENTRY_BYTES * 8 + 64) as u32;
+        cache.insert(key(1), bitset(huge_bits));
+        assert!(cache.entries.is_empty());
+        cache.insert(key(2), bitset(1 << 20));
+        assert_eq!(cache.entries.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use quorix_index::{QsegReader, QsegSegmentReader, QsegWriter};
+
+    #[test]
+    fn prepared_plan_and_top_k_abort_when_cancelled() {
+        let ulid = SegmentUlid::from_bytes([7; 16]);
+        let qseg = QsegWriter::new(ulid, 64).expect("qseg writer");
+        let (bytes, _) = qseg.into_bytes().expect("into_bytes");
+        let seg = QsegSegmentReader::from_qseg(
+            std::sync::Arc::new(QsegReader::open_bytes(bytes).expect("open")),
+            None,
+            None,
+        )
+        .expect("segment reader");
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let query = Query::match_all();
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let prepared = PreparedShardPlan::prepare(
+            &query,
+            &[&seg],
+            &sec,
+            &analyzers,
+            QueryExecOptions::default(),
+        )
+        .expect("prepare");
+        let res = prepared.eval_segment_windows(
+            &seg,
+            &sec,
+            &analyzers,
+            false,
+            Some(&token),
+            |_base, _mask, _scores| Ok(()),
+        );
+        assert!(matches!(res, Err(QuorixError::TaskCancelled { .. })));
+
+        let mut opts = TopKSearchOptions::new(&analyzers, &sec);
+        opts.cancel = Some(&token);
+        let top_k = execute_top_k_on_segment(&query, &seg, opts);
+        assert!(matches!(top_k, Err(QuorixError::TaskCancelled { .. })));
+    }
+}
+
+#[cfg(test)]
+mod parallel_parity_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use quorix_index::{
+        BkdFieldBuilder, BkdKeyKind, BkdSectionWriter, DocValuesSectionWriter, FieldBm25Stats,
+        FieldInfoEntry, FieldInfosProto, NormsWriter, PostingInput, PostingsSectionWriter,
+        QsegReader, QsegSegmentReader, QsegWriter, SectionKind, TermDictSectionWriter, TermMeta,
+        int_to_byte4,
+    };
+
+    use super::*;
+    use crate::parse_query_dsl;
+
+    const SEGMENTS: usize = 8;
+    const DOCS_PER_SEG: u32 = 2_600;
+
+    fn field_entry(
+        fid: u32,
+        name: &str,
+        field_type: &str,
+        indexed: bool,
+        doc_values: bool,
+        norms: bool,
+    ) -> FieldInfoEntry {
+        FieldInfoEntry {
+            field_id: fid,
+            name: name.to_owned(),
+            field_type: field_type.to_owned(),
+            multi_valued: false,
+            indexed,
+            doc_values,
+            stored: false,
+            norms,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: if field_type == "text" {
+                Some("standard".to_owned())
+            } else {
+                None
+            },
+            similarity: if field_type == "text" {
+                Some("BM25".to_owned())
+            } else {
+                None
+            },
+        }
+    }
+
+    pub(super) fn build_multi_segment_fixture() -> Vec<QsegSegmentReader> {
+        let mut segments = Vec::with_capacity(SEGMENTS);
+        for seg_idx in 0..SEGMENTS {
+            let base = (seg_idx as u32) * DOCS_PER_SEG;
+            let ulid = SegmentUlid::from_bytes([(seg_idx + 1) as u8; 16]);
+            let mut qseg = QsegWriter::new(ulid, DOCS_PER_SEG).expect("qseg writer");
+            qseg.add_field_infos(&FieldInfosProto {
+                schema_version: 1,
+                fields: vec![
+                    field_entry(1, "title", "text", true, false, true),
+                    field_entry(2, "status", "keyword", true, false, false),
+                    field_entry(3, "price", "long", true, true, false),
+                ],
+            })
+            .expect("field infos");
+
+            let mut title_map: BTreeMap<&'static str, Vec<PostingInput>> = BTreeMap::new();
+            let mut status_map: BTreeMap<&'static str, Vec<PostingInput>> = BTreeMap::new();
+            let mut norms = Vec::with_capacity(DOCS_PER_SEG as usize);
+            let mut prices: Vec<Option<i64>> = Vec::with_capacity(DOCS_PER_SEG as usize);
+            let mut title_dc = 0_u64;
+            let mut title_ttf = 0_u64;
+            for local in 0..DOCS_PER_SEG {
+                let g = base + local;
+                let mut terms: Vec<&'static str> = Vec::with_capacity(4);
+                if g.is_multiple_of(2) {
+                    terms.push("espresso");
+                }
+                if g.is_multiple_of(3) {
+                    terms.push("machine");
+                }
+                terms.push(match g % 4 {
+                    0 => "gear",
+                    1 => "grinder",
+                    2 => "barista",
+                    _ => "roaster",
+                });
+                let len = terms.len() as u32;
+                norms.push(int_to_byte4(len));
+                title_dc += 1;
+                title_ttf += u64::from(len);
+                for term in &terms {
+                    title_map.entry(*term).or_default().push(PostingInput::new(
+                        local,
+                        1,
+                        norms[local as usize],
+                    ));
+                }
+                let status = if g.is_multiple_of(2) {
+                    "active"
+                } else {
+                    "archived"
+                };
+                status_map
+                    .entry(status)
+                    .or_default()
+                    .push(PostingInput::new(local, 1, 0));
+                prices.push(Some(i64::from((g * 37) % 1_000)));
+            }
+
+            let mut posts = PostingsSectionWriter::new();
+            let mut dict = TermDictSectionWriter::new();
+            let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+            for (term, inputs) in &title_map {
+                let meta = posts.write_term(inputs, true).expect("title postings");
+                entries.push((term.as_bytes().to_vec(), TermMeta::from(&meta)));
+            }
+            dict.write_field(
+                1,
+                u64::from(DOCS_PER_SEG),
+                entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+            )
+            .expect("title dict");
+            let mut status_entries: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+            for (term, inputs) in &status_map {
+                let meta = posts.write_term(inputs, false).expect("status postings");
+                status_entries.push((term.as_bytes().to_vec(), TermMeta::from(&meta)));
+            }
+            dict.write_field(
+                2,
+                u64::from(DOCS_PER_SEG),
+                status_entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+            )
+            .expect("status dict");
+            let (dict_bytes, _) = dict.finish().expect("dict finish");
+
+            let mut norms_writer = NormsWriter::new(DOCS_PER_SEG).expect("norms writer");
+            norms_writer
+                .add_field(quorix_common::FieldId::new(1), norms)
+                .expect("norms add");
+            let mut dv_writer = DocValuesSectionWriter::new(DOCS_PER_SEG).expect("dv writer");
+            dv_writer
+                .add_i64_column(quorix_common::FieldId::new(3), &prices)
+                .expect("price dv");
+            let (dv_bytes, _) = dv_writer.finish().expect("dv finish");
+
+            let mut bkd_writer = BkdSectionWriter::new();
+            let mut price_bkd = BkdFieldBuilder::with_max_points_in_leaf(
+                quorix_common::FieldId::new(3),
+                BkdKeyKind::I64,
+                16,
+            )
+            .expect("price bkd");
+            for (local, price) in prices.iter().enumerate() {
+                if let Some(v) = price {
+                    price_bkd.add_i64(local as u32, *v).expect("add price");
+                }
+            }
+            bkd_writer
+                .add_field_builder(price_bkd)
+                .expect("add price bkd");
+            let bkd_bytes = bkd_writer.finish().expect("bkd finish");
+
+            qseg.set_field_stats(vec![FieldBm25Stats {
+                field_id: 1,
+                doc_count: title_dc,
+                sum_total_term_freq: title_ttf,
+                sum_doc_freq: title_map.values().map(|v| v.len() as u64).sum(),
+            }]);
+            qseg.add_section(SectionKind::TermDictFst, dict_bytes)
+                .expect("term dict section");
+            qseg.add_section(SectionKind::Postings, posts.finish())
+                .expect("postings section");
+            qseg.add_section(SectionKind::DocValues, dv_bytes)
+                .expect("dv section");
+            qseg.add_section(SectionKind::BkdPoints, bkd_bytes)
+                .expect("bkd section");
+            norms_writer
+                .finish_into_qseg(&mut qseg)
+                .expect("norms finish");
+            let (raw, _) = qseg.into_bytes().expect("qseg bytes");
+            let reader = Arc::new(QsegReader::open_bytes(raw).expect("open qseg"));
+            segments
+                .push(QsegSegmentReader::from_qseg(reader, None, None).expect("segment reader"));
+        }
+        segments
+    }
+
+    #[test]
+    fn parallel_top_k_matches_sequential_for_match_multi_match_and_bool_filter() {
+        let segments = build_multi_segment_fixture();
+        let seg_refs: Vec<&dyn SegmentReader> =
+            segments.iter().map(|s| s as &dyn SegmentReader).collect();
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let queries = [
+            ("match", r#"{"match":{"title":"espresso machine"}}"#),
+            (
+                "multi_match",
+                r#"{"multi_match":{"query":"espresso machine","fields":["title^2"]}}"#,
+            ),
+            (
+                "bool_filter_range",
+                r#"{"bool":{"must":[{"match":{"title":"espresso"}}],"filter":[{"term":{"status":"active"}},{"range":{"price":{"gte":100,"lte":800}}}]}}"#,
+            ),
+            (
+                "bool_should",
+                r#"{"bool":{"should":[{"term":{"title":"espresso"}},{"term":{"title":"machine"}},{"term":{"title":"gear"}}]}}"#,
+            ),
+        ];
+
+        for (name, json) in queries {
+            let query = parse_query_dsl(json).expect("parse query");
+            let run_with = |force_seq: bool| {
+                crate::parallel::set_force_sequential(force_seq);
+                let mut opts = TopKSearchOptions::new(&analyzers, &sec);
+                opts.size = 10;
+                let result = execute_top_k_on_shard(&query, &seg_refs, opts).expect("exec");
+                crate::parallel::set_force_sequential(false);
+                result
+            };
+            let parallel = run_with(false);
+            let sequential = run_with(true);
+            let p_hits: Vec<_> = parallel
+                .hits
+                .iter()
+                .map(|h| (h.segment_index, h.doc_id, h.score.to_bits()))
+                .collect();
+            let s_hits: Vec<_> = sequential
+                .hits
+                .iter()
+                .map(|h| (h.segment_index, h.doc_id, h.score.to_bits()))
+                .collect();
+            assert_eq!(p_hits, s_hits, "hits parity for {name}");
+            assert_eq!(
+                parallel.total_hits, sequential.total_hits,
+                "total parity for {name}"
+            );
+            assert_eq!(
+                parallel.max_score.map(f32::to_bits),
+                sequential.max_score.map(f32::to_bits),
+                "max_score parity for {name}"
+            );
+            if name == "match" || name == "bool_should" {
+                assert_ne!(
+                    parallel.strategy,
+                    DisjunctionStrategy::Exhaustive,
+                    "default TrackTotalHits::Count(10_000) must activate pruning for {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_memo_matches_structurally_and_keeps_float_zero_signs_apart() {
+        use crate::dsl::RangeValue;
+        let range = |lower: RangeBound, upper: RangeBound| RangeQuery {
+            relation: crate::dsl::RangeRelation::Intersects,
+            field: "price".to_owned(),
+            lower,
+            upper,
+            boost: 1.0,
+        };
+        let q = range(
+            RangeBound::Included(RangeValue::Int(5)),
+            RangeBound::Excluded(RangeValue::Float(0.0)),
+        );
+        let key = RangeCacheKey::from_query(&q);
+        let bitset = Arc::new(FixedBitset::new_empty(2048));
+        let mut memo = FilterMemo::default();
+        assert!(memo.range_lookup(&q).is_none());
+        memo.range_insert(&key, &bitset);
+        memo.range_insert(&key, &bitset);
+        assert_eq!(memo.ranges.len(), 1);
+        assert!(memo.range_lookup(&q).is_some());
+        // Different bound kind, value, or float zero sign must not alias.
+        let excl = range(
+            RangeBound::Excluded(RangeValue::Int(5)),
+            RangeBound::Excluded(RangeValue::Float(0.0)),
+        );
+        let neg_zero = range(
+            RangeBound::Included(RangeValue::Int(5)),
+            RangeBound::Excluded(RangeValue::Float(-0.0)),
+        );
+        assert!(memo.range_lookup(&excl).is_none());
+        assert!(memo.range_lookup(&neg_zero).is_none());
+
+        memo.term_insert("tag", &TermValue::Float(0.0), &bitset);
+        assert!(memo.term_lookup("tag", &TermValue::Float(0.0)).is_some());
+        assert!(memo.term_lookup("tag", &TermValue::Float(-0.0)).is_none());
+        assert!(memo.term_lookup("other", &TermValue::Float(0.0)).is_none());
+        assert!(memo.term_lookup("tag", &TermValue::Int(0)).is_none());
+
+        let fid = quorix_common::FieldId::new(3);
+        memo.float_insert("score", &TermValue::String("1.5".to_owned()), fid, 1.5);
+        assert_eq!(
+            memo.float_lookup("score", &TermValue::String("1.5".to_owned())),
+            Some((fid, 1.5))
+        );
+        assert!(memo.float_lookup("score", &TermValue::Int(1)).is_none());
+    }
+
+    #[test]
+    fn clean_score_boxes_stay_zero_after_masked_writes() {
+        let mut scratch = WindowScratch::new();
+        let mut mask = SelectionMask::new_empty();
+        mask.set(3);
+        mask.set(700);
+        let mut buf = scratch.take_clean_box();
+        buf.0[3] = 2.0;
+        buf.0[700] = 5.0;
+        scratch.give_clean_box(buf, Some(&mask));
+        let again = scratch.take_clean_box();
+        assert!(again.0.iter().all(|&v| v == 0.0));
+        let mut again = again;
+        again.0[9] = 1.0;
+        scratch.give_clean_box(again, None);
+        assert!(scratch.take_clean_box().0.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn filter_cost_class_runs_bitset_leaves_first() {
+        use crate::dsl::MatchPhraseQuery;
+        let range = Query::Range(RangeQuery {
+            relation: crate::dsl::RangeRelation::Intersects,
+            field: "price".to_owned(),
+            lower: RangeBound::Unbounded,
+            upper: RangeBound::Unbounded,
+            boost: 1.0,
+        });
+        let phrase = Query::MatchPhrase(MatchPhraseQuery::new("title", "a b"));
+        assert_eq!(filter_cost_class(&range), 0);
+        assert_eq!(filter_cost_class(&phrase), 1);
+    }
+
+    #[test]
+    fn competitive_pruning_orders_ties_by_segment_then_doc() {
+        let state = CompetitivePruningState::for_segments(0, &[100, 50, 70]);
+        state.record_hits(1);
+        // Bottom of a full heap is (segment 1, doc 10) -> global key 110.
+        state.publish_bottom(2.0, 1, 10);
+        let seg0 = state.segment_view(0);
+        let seg1 = state.segment_view(1);
+        let seg2 = state.segment_view(2);
+        // Earlier segment wins equal-score ties whatever its doc id is.
+        assert!(!seg0.can_skip(2.0, 99));
+        // Same segment: only higher doc ids lose.
+        assert!(!seg1.can_skip(2.0, 10));
+        assert!(seg1.can_skip(2.0, 11));
+        // Later segment loses every equal-score tie, even with doc id 0.
+        assert!(seg2.can_skip(2.0, 0));
+        // Lower scores always lose, higher scores never.
+        assert!(seg0.can_skip(1.9, 0));
+        assert!(!seg2.can_skip(2.1, 69));
+        // A bottom from an earlier segment tightens, a later one does not loosen.
+        state.publish_bottom(2.0, 0, 5);
+        assert!(seg1.can_skip(2.0, 0));
+        state.publish_bottom(2.0, 2, 0);
+        assert!(seg1.can_skip(2.0, 0));
+        assert!(!seg0.can_skip(2.0, 5));
+        assert!(seg0.can_skip(2.0, 6));
+    }
+
+    #[test]
+    fn proven_total_enables_the_shared_bound_without_recorded_hits() {
+        let state = CompetitivePruningState::for_segments(1_000, &[100, 50]);
+        state.publish_bottom(2.0, 0, 10);
+        let seg1 = state.segment_view(1);
+        assert!(seg1.min_competitive_bound().is_none());
+        assert!(!state.total_exceeds_cap());
+        state.mark_total_proven();
+        assert!(state.total_exceeds_cap());
+        assert!(seg1.min_competitive_bound().is_some());
+        // Segment 1 sorts after the bottom (segment 0, doc 10): ties lose for every doc.
+        let bound = seg1.min_competitive_bound().unwrap();
+        assert_eq!(bound.min_score_for(0), 2.0);
+        // Segment 0 windows at or before the bottom doc may hold a winning tie.
+        let seg0 = state.segment_view(0);
+        let bound0 = seg0.min_competitive_bound().unwrap();
+        assert_eq!(bound0.min_score_for(10), crate::top_k::prev_score(2.0));
+        assert_eq!(bound0.min_score_for(0), crate::top_k::prev_score(2.0));
+        assert_eq!(bound0.min_score_for(11), 2.0);
+        // The recorded hit count alone also proves the cap is exceeded.
+        let counted = CompetitivePruningState::for_segments(3, &[10]);
+        counted.record_hits(3);
+        assert!(!counted.total_exceeds_cap());
+        counted.record_hits(1);
+        assert!(counted.total_exceeds_cap());
+    }
+
+    #[test]
+    fn shared_bound_min_score_is_strict_when_keys_overflow() {
+        let state = CompetitivePruningState::for_segments(0, &[u32::MAX, 10]);
+        state.mark_total_proven();
+        state.publish_bottom(2.0, 0, 7);
+        let bound = state.segment_view(1).min_competitive_bound().unwrap();
+        assert_eq!(bound.min_score_for(0), crate::top_k::prev_score(2.0));
+        assert_eq!(bound.min_score_for(u32::MAX), crate::top_k::prev_score(2.0));
+    }
+
+    #[test]
+    fn competitive_pruning_key_overflow_falls_back_to_strict_scores() {
+        let state = CompetitivePruningState::for_segments(0, &[u32::MAX, 10]);
+        state.record_hits(1);
+        state.publish_bottom(2.0, 0, 7);
+        let seg1 = state.segment_view(1);
+        assert!(seg1.can_skip(1.9, 0));
+        // Ties are never pruned when segment keys cannot be ordered in u32.
+        assert!(!seg1.can_skip(2.0, 0));
+        assert!(!state.segment_view(0).can_skip(2.0, u32::MAX - 1));
+    }
+
+    #[test]
+    fn competitive_pruning_can_skip_handles_ties_and_doc_order() {
+        let state = CompetitivePruningState::new(10);
+
+        // Inactive until hits exceed cap and a positive finite score is published.
+        assert!(!state.can_skip(0.1, u32::MAX));
+        state.publish_min_competitive_score(2.0, 500);
+        assert_eq!(state.global_hits(), 0);
+        assert!(!state.can_skip(1.0, 999));
+
+        state.record_hits(10);
+        assert!(!state.can_skip(1.0, 999));
+
+        state.record_hits(1);
+        assert_eq!(state.min_competitive_score(), Some(2.0));
+        assert_eq!(state.bound_tuple(), Some((2.0, 500)));
+
+        // Lower score always skips regardless of doc key.
+        assert!(state.can_skip(1.9, 0));
+        assert!(state.can_skip(1.9, 500));
+        assert!(state.can_skip(1.9, 900));
+
+        // Equal score skips only strictly higher doc keys.
+        assert!(!state.can_skip(2.0, 499));
+        assert!(!state.can_skip(2.0, 500));
+        assert!(state.can_skip(2.0, 501));
+
+        // Higher score never skips regardless of doc key.
+        assert!(!state.can_skip(2.1, u32::MAX));
+
+        // Equal score with lower doc key tightens the bound; higher doc key does not loosen it.
+        state.publish_min_competitive_score(2.0, 100);
+        assert_eq!(state.bound_tuple(), Some((2.0, 100)));
+        assert!(state.can_skip(2.0, 101));
+        assert!(!state.can_skip(2.0, 100));
+        state.publish_min_competitive_score(2.0, 900);
+        assert_eq!(state.bound_tuple(), Some((2.0, 100)));
+
+        // Higher score supersedes even with a larger doc key.
+        state.publish_min_competitive_score(3.0, 999);
+        assert_eq!(state.bound_tuple(), Some((3.0, 999)));
+        assert!(state.can_skip(2.0, 0));
+        assert!(!state.can_skip(3.0, 999));
+        assert!(state.can_skip(3.0, 1_000));
+
+        // Edge case: bottom_doc == u32::MAX must still encode a non-zero packed value.
+        let edge = CompetitivePruningState::new(0);
+        edge.record_hits(1);
+        edge.publish_min_competitive_score(1.5, u32::MAX);
+        assert_eq!(edge.bound_tuple(), Some((1.5, u32::MAX)));
+        assert!(!edge.can_skip(1.5, u32::MAX));
+        assert!(edge.can_skip(1.4, u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod window_gate_tests {
+    use quorix_index::QsegSegmentReader;
+
+    use super::parallel_parity_tests::build_multi_segment_fixture;
+    use super::*;
+    use crate::parse_query_dsl;
+
+    fn prepare(json: &str, seg: &QsegSegmentReader) -> (PreparedShardPlan, AnalyzerRegistry) {
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let query = parse_query_dsl(json).expect("parse");
+        let refs: Vec<&dyn SegmentReader> = vec![seg];
+        let plan = PreparedShardPlan::prepare(
+            &query,
+            &refs,
+            &sec,
+            &analyzers,
+            QueryExecOptions::default(),
+        )
+        .expect("prepare");
+        (plan, analyzers)
+    }
+
+    #[test]
+    fn window_gate_skips_and_stops_before_any_window_is_evaluated() {
+        let segments = build_multi_segment_fixture();
+        let seg = &segments[0];
+        let (plan, analyzers) = prepare(r#"{"term":{"status":"active"}}"#, seg);
+        let sec = SecurityContext::unrestricted();
+        let cancel = CancellationToken::new();
+        let window_count = 2_600_usize.div_ceil(MICRO_BATCH_DOCS);
+        assert!(window_count >= 3);
+
+        let mut seen_windows: Vec<u32> = Vec::new();
+        let mut gate_calls: Vec<u32> = Vec::new();
+        let mut gate = |base_doc: u32| {
+            gate_calls.push(base_doc);
+            match base_doc / MICRO_BATCH_DOCS as u32 {
+                1 => WindowGate::Skip,
+                2 => WindowGate::Stop,
+                _ => WindowGate::Run,
+            }
+        };
+        let stats = plan
+            .eval_segment_window_range_gated(
+                seg,
+                0,
+                0,
+                window_count,
+                &sec,
+                &analyzers,
+                &cancel,
+                false,
+                Some(&mut gate),
+                |base_doc, mask, _| {
+                    assert!(!mask.is_empty());
+                    seen_windows.push(base_doc);
+                    Ok(())
+                },
+            )
+            .expect("gated eval");
+        assert_eq!(gate_calls, vec![0, 1024, 2048]);
+        assert_eq!(seen_windows, vec![0]);
+        assert_eq!(stats.windows_evaluated, 1);
+    }
+
+    /// The plan-wide cap is known before the first window: a bound above every possible score
+    /// stops the range without evaluating any window, a bound below the best score does not.
+    #[test]
+    fn plan_wide_cap_stops_before_first_window_for_bool_and_dis_max_roots() {
+        let segments = build_multi_segment_fixture();
+        let seg = &segments[0];
+        let sec = SecurityContext::unrestricted();
+        let queries = [
+            r#"{"bool":{"should":[{"term":{"title":"espresso"}},{"term":{"title":"machine"}}],"boost":2.0}}"#,
+            r#"{"bool":{"must":[{"term":{"title":"espresso"}}],"should":[{"term":{"title":"gear"}}]}}"#,
+            r#"{"dis_max":{"queries":[{"term":{"title":"espresso"}},{"term":{"title":"machine"}}],"tie_breaker":0.3}}"#,
+        ];
+        for json in queries {
+            let (plan, analyzers) = prepare(json, seg);
+            let query = parse_query_dsl(json).expect("parse");
+            let refs: Vec<&dyn SegmentReader> = vec![seg];
+            let mut opts = TopKSearchOptions::new(&analyzers, &sec);
+            opts.size = 1;
+            let best = execute_top_k_on_shard(&query, &refs, opts)
+                .expect("exec")
+                .hits[0]
+                .score;
+            assert!(best > 0.0, "{json}");
+
+            let run = |bound_score: f32| {
+                let pruning = CompetitivePruningState::for_segments(0, &[2_600]);
+                pruning.record_hits(10);
+                pruning.publish_min_competitive_score(bound_score, 0);
+                plan.eval_segment_window_range(
+                    seg,
+                    &sec,
+                    &analyzers,
+                    true,
+                    None,
+                    0,
+                    2_600_usize.div_ceil(MICRO_BATCH_DOCS),
+                    None,
+                    Some(&pruning),
+                    None,
+                    None,
+                    |_, _, _| Ok(()),
+                )
+                .expect("eval")
+            };
+            // Far above the cap of any possible document.
+            assert_eq!(run(best * 100.0).windows_evaluated, 0, "{json}");
+            // At or below the best real score the cap must not stop the range.
+            assert!(run(best * 0.5).windows_evaluated > 0, "{json}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod range_filter_parity_tests {
+    use std::cmp::Ordering as CmpOrdering;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use quorix_index::{
+        BkdFieldBuilder, BkdKeyKind, BkdSectionWriter, DocValuesSectionWriter, FieldInfoEntry,
+        FieldInfosProto, PostingInput, PostingsSectionWriter, QsegReader, QsegSegmentReader,
+        QsegWriter, SectionKind, TermDictSectionWriter, TermMeta, quantize_half_float,
+    };
+
+    use super::*;
+    use crate::parse_query_dsl;
+
+    /// Above `INTRA_SEGMENT_PARALLEL_MIN_DOCS`, so the shared filter caches are precomputed.
+    const DOCS: u32 = 70_000;
+    /// Every `RARE_STEP`-th document carries the `rare` status term.
+    const RARE_STEP: u32 = 997;
+    const VALUES: [f64; 8] = [543.78, 543.77, 543.79, 0.0, -0.0, 1.5, -2.25, 1000.1];
+    const FIELDS: [(u32, &str); 3] = [(1, "price_f"), (2, "price_h"), (3, "price_d")];
+
+    fn field_entry(fid: u32, name: &str, field_type: &str, doc_values: bool) -> FieldInfoEntry {
+        FieldInfoEntry {
+            field_id: fid,
+            name: name.to_owned(),
+            field_type: field_type.to_owned(),
+            multi_valued: false,
+            indexed: true,
+            doc_values,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: None,
+            similarity: None,
+        }
+    }
+
+    /// Value stored for document `d` in the field of `family` (the precision the field keeps).
+    fn stored(field: &str, d: u32) -> f64 {
+        let v = VALUES[(d as usize) % VALUES.len()];
+        match field {
+            "price_f" => f64::from(v as f32),
+            "price_h" => f64::from(quantize_half_float(v as f32)),
+            _ => v,
+        }
+    }
+
+    fn build_segment(seed: u8) -> QsegSegmentReader {
+        let mut qseg =
+            QsegWriter::new(SegmentUlid::from_bytes([seed; 16]), DOCS).expect("qseg writer");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![
+                field_entry(1, "price_f", "float", true),
+                field_entry(2, "price_h", "half_float", true),
+                field_entry(3, "price_d", "double", true),
+                field_entry(4, "status", "keyword", false),
+            ],
+        })
+        .expect("field infos");
+
+        let mut status_map: BTreeMap<&'static str, Vec<PostingInput>> = BTreeMap::new();
+        for d in 0..DOCS {
+            let status = if d % 2 == 0 { "active" } else { "archived" };
+            status_map
+                .entry(status)
+                .or_default()
+                .push(PostingInput::new(d, 1, 0));
+        }
+        // A rare term next to the two dense ones: its few documents make a wide range filter
+        // cheaper to verify per document than to materialize.
+        for d in (0..DOCS).step_by(RARE_STEP as usize) {
+            status_map
+                .entry("rare")
+                .or_default()
+                .push(PostingInput::new(d, 1, 0));
+        }
+        let mut posts = PostingsSectionWriter::new();
+        let mut dict = TermDictSectionWriter::new();
+        let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+        for (term, inputs) in &status_map {
+            let meta = posts.write_term(inputs, false).expect("status postings");
+            entries.push((term.as_bytes().to_vec(), TermMeta::from(&meta)));
+        }
+        dict.write_field(
+            4,
+            u64::from(DOCS),
+            entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+        )
+        .expect("status dict");
+        let (dict_bytes, _) = dict.finish().expect("dict finish");
+
+        let mut dv_writer = DocValuesSectionWriter::new(DOCS).expect("dv writer");
+        let mut bkd_writer = BkdSectionWriter::new();
+        for (fid, name) in FIELDS {
+            let values: Vec<Option<f64>> = (0..DOCS).map(|d| Some(stored(name, d))).collect();
+            dv_writer
+                .add_f64_column(quorix_common::FieldId::new(fid), &values)
+                .expect("float dv");
+            let mut bkd = BkdFieldBuilder::with_max_points_in_leaf(
+                quorix_common::FieldId::new(fid),
+                BkdKeyKind::F64,
+                16,
+            )
+            .expect("float bkd");
+            for (d, v) in values.iter().enumerate() {
+                bkd.add_f64(d as u32, v.expect("present")).expect("add");
+            }
+            bkd_writer.add_field_builder(bkd).expect("add bkd");
+        }
+        let (dv_bytes, _) = dv_writer.finish().expect("dv finish");
+        let bkd_bytes = bkd_writer.finish().expect("bkd finish");
+
+        qseg.add_section(SectionKind::TermDictFst, dict_bytes)
+            .expect("term dict section");
+        qseg.add_section(SectionKind::Postings, posts.finish())
+            .expect("postings section");
+        qseg.add_section(SectionKind::DocValues, dv_bytes)
+            .expect("dv section");
+        qseg.add_section(SectionKind::BkdPoints, bkd_bytes)
+            .expect("bkd section");
+        let (raw, _) = qseg.into_bytes().expect("qseg bytes");
+        let reader = Arc::new(QsegReader::open_bytes(raw).expect("open qseg"));
+        QsegSegmentReader::from_qseg(reader, None, None).expect("segment reader")
+    }
+
+    /// Reference semantics: the bound is widened to `float` for `float` / `half_float` fields and
+    /// compared against the stored value in the IEEE total order (`-0.0 < +0.0`).
+    fn expected_total(field: &str, op: &str, literal: f64) -> u64 {
+        let bound = if field == "price_d" {
+            literal
+        } else {
+            f64::from(literal as f32)
+        };
+        (0..DOCS)
+            .filter(|&d| {
+                let ord = stored(field, d).total_cmp(&bound);
+                match op {
+                    "lte" => ord != CmpOrdering::Greater,
+                    "lt" => ord == CmpOrdering::Less,
+                    "gte" => ord != CmpOrdering::Less,
+                    _ => ord == CmpOrdering::Greater,
+                }
+            })
+            .count() as u64
+    }
+
+    #[test]
+    fn float_range_filters_agree_between_parallel_and_sequential_paths_at_boundaries() {
+        // Separate segment ids keep the process-wide segment filter cache from letting one path
+        // reuse the bitset the other path computed.
+        let seg_seq = build_segment(77);
+        let seg_par = build_segment(78);
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let run = |json: &str, force_seq: bool| {
+            let seg = if force_seq { &seg_seq } else { &seg_par };
+            let refs: Vec<&dyn SegmentReader> = vec![seg];
+            let query = parse_query_dsl(json).expect("parse");
+            crate::parallel::set_force_sequential(force_seq);
+            let mut opts = TopKSearchOptions::new(&analyzers, &sec);
+            opts.size = 1;
+            opts.track_total_hits = TrackTotalHits::Accurate;
+            let result = execute_top_k_on_shard(&query, &refs, opts);
+            crate::parallel::set_force_sequential(false);
+            result.expect("exec").total_hits.value
+        };
+        let boundaries = [543.78_f64, 543.77, 0.0, -0.0, 1.5, -2.25];
+        for (_, field) in FIELDS {
+            for op in ["lte", "lt", "gte", "gt"] {
+                for lit in boundaries {
+                    let json = format!(
+                        r#"{{"bool":{{"filter":[{{"range":{{"{field}":{{"{op}":{lit:?}}}}}}}]}}}}"#
+                    );
+                    let sequential = run(&json, true);
+                    let parallel = run(&json, false);
+                    assert_eq!(parallel, sequential, "parallel vs sequential: {json}");
+                    assert_eq!(
+                        sequential,
+                        expected_total(field, op, lit),
+                        "reference total: {json}"
+                    );
+                }
+            }
+        }
+        // The reported case: docs holding exactly 543.78 are part of `lte 543.78`.
+        let json = r#"{"bool":{"filter":[{"range":{"price_f":{"lte":543.78}}}]}}"#;
+        let exact_docs = (0..DOCS).filter(|d| (d % 8) == 0).count() as u64;
+        assert!(run(json, false) >= exact_docs);
+    }
+
+    #[test]
+    fn term_and_range_filters_share_one_bitset_builder_per_field_kind() {
+        let seg = build_segment(79);
+        let sec = SecurityContext::unrestricted();
+        let q = parse_query_dsl(r#"{"range":{"price_f":{"lte":543.78}}}"#).expect("parse");
+        let Query::Range(range) = q else {
+            panic!("range query expected");
+        };
+        let fid = seg.field_id_by_name("price_f", &sec).expect("field");
+        let (bitset, _) = range_filter_bitset(&range, fid, &seg, &sec, DOCS).expect("bitset");
+        let bitset = bitset.expect("float range yields a bitset");
+        let mut caches = SharedFilterCaches::default();
+        precompute_range_filter_bitset(&range, &seg, &sec, DOCS, &mut caches).expect("precompute");
+        let shared = caches
+            .range_bitsets
+            .get(&RangeCacheKey::from_query(&range))
+            .expect("shared bitset");
+        assert_eq!(shared.as_words(), bitset.as_words());
+        // `term` on a float field never goes through a posting-list bitset.
+        let mut term_caches = SharedFilterCaches::default();
+        precompute_term_filter_bitset(
+            "price_f",
+            &TermValue::Float(543.78),
+            true,
+            &seg,
+            &sec,
+            DOCS,
+            &mut term_caches,
+        )
+        .expect("term precompute");
+        assert!(term_caches.term_bitsets.is_empty());
+    }
+
+    fn range_json(field: &str, op: &str, lit: f64) -> String {
+        format!(r#"{{"range":{{"{field}":{{"{op}":{lit:?}}}}}}}"#)
+    }
+
+    /// Number of `rare` documents whose stored value satisfies the bound.
+    fn expected_rare(field: &str, op: &str, literal: f64) -> u64 {
+        let bound = if field == "price_d" {
+            literal
+        } else {
+            f64::from(literal as f32)
+        };
+        (0..DOCS)
+            .step_by(RARE_STEP as usize)
+            .filter(|&d| {
+                let ord = stored(field, d).total_cmp(&bound);
+                match op {
+                    "lte" => ord != CmpOrdering::Greater,
+                    "lt" => ord == CmpOrdering::Less,
+                    "gte" => ord != CmpOrdering::Less,
+                    _ => ord == CmpOrdering::Greater,
+                }
+            })
+            .count() as u64
+    }
+
+    /// Resolves `json` against `seg` and reports whether its first `bool` verifies a range
+    /// against doc values.
+    fn verifies_range(seg: &QsegSegmentReader, json: &str) -> bool {
+        let query = parse_query_dsl(json).expect("parse");
+        let resolved = ResolvedSegmentPlan::resolve(
+            &query,
+            seg,
+            &SecurityContext::unrestricted(),
+            &AnalyzerRegistry::with_builtins(),
+            false,
+            &HashMap::new(),
+            &FastHashMap::new(),
+            Bm25Params::default(),
+        )
+        .expect("resolve");
+        let verified = resolved.bool_entries.values().any(|e| e.verify.is_some());
+        assert_eq!(
+            verified,
+            !resolved.verified_ranges.is_empty(),
+            "verified range nodes are tracked for the shared precompute"
+        );
+        verified
+    }
+
+    #[test]
+    fn wide_range_behind_a_rare_term_is_verified_against_doc_values() {
+        let seg = build_segment(80);
+        let rare = r#"{"term":{"status":"rare"}}"#;
+        let wide = range_json("price_f", "gte", 0.5);
+        assert!(verifies_range(
+            &seg,
+            &format!(r#"{{"bool":{{"filter":[{rare},{wide}]}}}}"#)
+        ));
+        // A dense term is not selective enough compared with the range.
+        assert!(!verifies_range(
+            &seg,
+            &format!(r#"{{"bool":{{"filter":[{{"term":{{"status":"active"}}}},{wide}]}}}}"#)
+        ));
+        // No required term clause to compare against.
+        assert!(!verifies_range(
+            &seg,
+            &format!(r#"{{"bool":{{"filter":[{wide}]}}}}"#)
+        ));
+        // A range that matches (almost) nothing is cheaper as a bitset.
+        let empty = range_json("price_f", "gte", 5000.0);
+        assert!(!verifies_range(
+            &seg,
+            &format!(r#"{{"bool":{{"filter":[{rare},{empty}]}}}}"#)
+        ));
+        // Zero bounds need the total-order scan of the bitset path.
+        let zero = range_json("price_d", "gte", 0.0);
+        assert!(!verifies_range(
+            &seg,
+            &format!(r#"{{"bool":{{"filter":[{rare},{zero}]}}}}"#)
+        ));
+        // String bounds keep their validation error path.
+        assert!(!verifies_range(
+            &seg,
+            &format!(r#"{{"bool":{{"filter":[{rare},{{"range":{{"price_d":{{"gte":"x"}}}}}}]}}}}"#)
+        ));
+        // A cached bitset is reused instead.
+        let cached_range = range_json("price_d", "gte", 1.25);
+        let json = format!(r#"{{"bool":{{"filter":[{rare},{cached_range}]}}}}"#);
+        assert!(verifies_range(&seg, &json));
+        let Query::Range(r) = parse_query_dsl(&cached_range).expect("parse") else {
+            panic!("range expected");
+        };
+        let sec = SecurityContext::unrestricted();
+        let fid = seg.field_id_by_name("price_d", &sec).expect("field");
+        let (bitset, _) = range_filter_bitset(&r, fid, &seg, &sec, DOCS).expect("bitset");
+        segment_filter_cache_insert(
+            seg.segment_ulid(),
+            FilterCacheKey::Range(RangeCacheKey::from_query(&r)),
+            Arc::new(bitset.expect("bitset")),
+            &sec,
+        );
+        assert!(!verifies_range(&seg, &json));
+    }
+
+    /// Resolves `json` against `seg` and returns the filter order of its first `bool`.
+    fn filter_order_of(seg: &QsegSegmentReader, json: &str) -> Vec<usize> {
+        let query = parse_query_dsl(json).expect("parse");
+        let resolved = ResolvedSegmentPlan::resolve(
+            &query,
+            seg,
+            &SecurityContext::unrestricted(),
+            &AnalyzerRegistry::with_builtins(),
+            false,
+            &HashMap::new(),
+            &FastHashMap::new(),
+            Bm25Params::default(),
+        )
+        .expect("resolve");
+        resolved
+            .bool_entries
+            .values()
+            .next()
+            .expect("bool entry")
+            .filter_order
+            .clone()
+    }
+
+    #[test]
+    fn filter_order_keeps_source_order_when_a_float_literal_is_rejected() {
+        let seg = build_segment(90);
+        let absent = r#"{"term":{"status":"zzz"}}"#;
+        let bool_of = |range: &str| format!(r#"{{"bool":{{"filter":[{range},{absent}]}}}}"#);
+        // The absent term has frequency 0 and would sort first; the range stays ahead of it
+        // when its bound is rejected, so the validation error is still reported.
+        let bad_bound = range_json("price_f", "gte", 1e39);
+        assert_eq!(filter_order_of(&seg, &bool_of(&bad_bound)), vec![0, 1]);
+        let bad_term = r#"{"term":{"price_f":true}}"#;
+        assert_eq!(
+            filter_order_of(
+                &seg,
+                &format!(r#"{{"bool":{{"filter":[{bad_term},{absent}]}}}}"#)
+            ),
+            vec![0, 1]
+        );
+        // A valid bound keeps the frequency order (the zero bound is never verified per document).
+        let ok_range = range_json("price_d", "gte", 0.0);
+        assert_eq!(filter_order_of(&seg, &bool_of(&ok_range)), vec![1, 0]);
+    }
+
+    #[test]
+    fn rejected_float_literal_errors_on_the_window_and_bitset_paths() {
+        let seg = build_segment(91);
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let opts = QueryExecOptions {
+            bm25: Bm25Params::default(),
+            enable_cbo: false,
+        };
+        let bad_bound = range_json("price_f", "lt", 1e40);
+        let json =
+            format!(r#"{{"bool":{{"filter":[{bad_bound},{{"term":{{"status":"zzz"}}}}]}}}}"#);
+        let query = parse_query_dsl(&json).expect("parse");
+        assert!(execute_query_on_segment(&query, &seg, &sec, &analyzers, opts).is_err());
+        assert!(execute_query_to_bitset(&query, &seg, &sec, &analyzers, opts).is_err());
+    }
+
+    #[test]
+    fn bitset_path_defers_to_windows_for_a_range_it_would_verify() {
+        let seg = build_segment(92);
+        let sec = SecurityContext::unrestricted();
+        let rare = r#"{"term":{"status":"rare"}}"#;
+        let bool_of = |term: &str, range: &str| {
+            let json = format!(r#"{{"bool":{{"filter":[{term},{range}]}}}}"#);
+            let Query::Bool(b) = parse_query_dsl(&json).expect("parse") else {
+                panic!("bool expected");
+            };
+            b
+        };
+        let wide = range_json("price_f", "gte", 0.5);
+        assert!(fast_range_prefers_verify(&bool_of(rare, &wide), &seg, &sec));
+        let dense = r#"{"term":{"status":"active"}}"#;
+        assert!(!fast_range_prefers_verify(
+            &bool_of(dense, &wide),
+            &seg,
+            &sec
+        ));
+        let empty = range_json("price_f", "gte", 5000.0);
+        assert!(!fast_range_prefers_verify(
+            &bool_of(rare, &empty),
+            &seg,
+            &sec
+        ));
+    }
+
+    #[test]
+    fn verified_range_filters_give_the_reference_totals_on_every_path() {
+        let seg_seq = build_segment(82);
+        let seg_par = build_segment(83);
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let run = |json: &str, force_seq: bool| {
+            let seg = if force_seq { &seg_seq } else { &seg_par };
+            let refs: Vec<&dyn SegmentReader> = vec![seg];
+            let query = parse_query_dsl(json).expect("parse");
+            crate::parallel::set_force_sequential(force_seq);
+            let mut opts = TopKSearchOptions::new(&analyzers, &sec);
+            opts.size = 1;
+            opts.track_total_hits = TrackTotalHits::Accurate;
+            let result = execute_top_k_on_shard(&query, &refs, opts);
+            crate::parallel::set_force_sequential(false);
+            result.expect("exec").total_hits.value
+        };
+        let boundaries = [543.78_f64, 543.77, 1.5, -2.25, 1000.1, 0.0, -0.0, 5000.0];
+        for (_, field) in FIELDS {
+            for op in ["lte", "lt", "gte", "gt"] {
+                for lit in boundaries {
+                    let range = range_json(field, op, lit);
+                    for json in [
+                        format!(
+                            r#"{{"bool":{{"filter":[{{"term":{{"status":"rare"}}}},{range}]}}}}"#
+                        ),
+                        format!(
+                            r#"{{"bool":{{"filter":[{range},{{"term":{{"status":"rare"}}}}]}}}}"#
+                        ),
+                        format!(
+                            r#"{{"bool":{{"must":[{{"term":{{"status":"rare"}}}}],"filter":[{range}]}}}}"#
+                        ),
+                    ] {
+                        let expected = expected_rare(field, op, lit);
+                        assert_eq!(run(&json, true), expected, "sequential: {json}");
+                        assert_eq!(run(&json, false), expected, "parallel: {json}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn and_bitset_window_equals_slice_then_and() {
+        let mut words = vec![0_u64; 40];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 0x9E37_79B9_7F4A_7C15_u64.rotate_left(i as u32 * 3) ^ (i as u64 * 0x1234_5678);
+        }
+        // 2300 bits: the last window (base 2048) is cut short, a base past the end is empty.
+        let bitset = FixedBitset::from_words(words[..36].to_vec(), 2300).expect("bitset");
+        for base in [0_u32, 1024, 2048, 4096] {
+            let mut active = SelectionMask::new_all();
+            active.0[3] = 0x0F0F_0F0F_0F0F_0F0F;
+            active.0[9] = 0;
+            let expected = slice_cached_bitset(&bitset, base, &active);
+            let mut actual = active;
+            and_bitset_window(&mut actual, &bitset, base);
+            assert_eq!(actual.0, expected.0, "base {base}");
+        }
+    }
+
+    #[test]
+    fn only_term_like_clauses_write_inside_their_returned_mask() {
+        let term = parse_query_dsl(r#"{"term":{"status":"rare"}}"#).expect("parse");
+        let matched = parse_query_dsl(r#"{"match":{"status":"rare"}}"#).expect("parse");
+        let all = parse_query_dsl(r#"{"match_all":{}}"#).expect("parse");
+        let dis = parse_query_dsl(r#"{"dis_max":{"queries":[{"term":{"status":"rare"}}]}}"#)
+            .expect("parse");
+        let nested =
+            parse_query_dsl(r#"{"bool":{"must":[{"term":{"status":"rare"}}]}}"#).expect("parse");
+        assert!(query_writes_only_returned_mask(&term));
+        assert!(query_writes_only_returned_mask(&matched));
+        assert!(query_writes_only_returned_mask(&all));
+        assert!(!query_writes_only_returned_mask(&dis));
+        assert!(!query_writes_only_returned_mask(&nested));
+    }
+}
+
+#[cfg(test)]
+mod duplicate_term_tests {
+    use std::collections::BTreeMap;
+
+    use super::parallel_parity_tests::build_multi_segment_fixture;
+    use super::*;
+    use crate::parse_query_dsl;
+
+    const DOCS_PER_SEG: usize = 2_600;
+
+    /// `(segment, doc) -> score` of every hit of `json`, executed with `track_total_hits` and an
+    /// optional forced strategy.
+    fn hits_of(
+        segments: &[quorix_index::QsegSegmentReader],
+        json: &str,
+        size: usize,
+        track: TrackTotalHits,
+        strategy: Option<DisjunctionStrategy>,
+    ) -> BTreeMap<(usize, u32), f32> {
+        let refs: Vec<&dyn SegmentReader> =
+            segments.iter().map(|s| s as &dyn SegmentReader).collect();
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let query = parse_query_dsl(json).expect("parse");
+        let mut opts = TopKSearchOptions::new(&analyzers, &sec);
+        opts.size = size;
+        opts.track_total_hits = track;
+        opts.force_strategy = strategy;
+        execute_top_k_on_shard(&query, &refs, opts)
+            .expect("exec")
+            .hits
+            .into_iter()
+            .map(|h| ((h.segment_index, h.doc_id), h.score))
+            .collect()
+    }
+
+    fn all_hits(
+        segments: &[quorix_index::QsegSegmentReader],
+        json: &str,
+    ) -> BTreeMap<(usize, u32), f32> {
+        hits_of(
+            segments,
+            json,
+            segments.len() * DOCS_PER_SEG,
+            TrackTotalHits::Accurate,
+            Some(DisjunctionStrategy::Exhaustive),
+        )
+    }
+
+    fn global_doc(key: (usize, u32)) -> usize {
+        key.0 * DOCS_PER_SEG + key.1 as usize
+    }
+
+    fn assert_exact_ratio(
+        single: &BTreeMap<(usize, u32), f32>,
+        dup: &BTreeMap<(usize, u32), f32>,
+        ratio: f32,
+        what: &str,
+    ) {
+        assert!(!single.is_empty(), "{what}: no hits");
+        assert_eq!(
+            single.keys().collect::<Vec<_>>(),
+            dup.keys().collect::<Vec<_>>(),
+            "{what}: hit sets differ"
+        );
+        for (key, &s) in single {
+            assert_eq!(
+                dup[key].to_bits(),
+                (s * ratio).to_bits(),
+                "{what}: score of {key:?} is not exactly {ratio}x"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_match_term_counts_twice_on_every_path() {
+        let segments = build_multi_segment_fixture();
+        let single = r#"{"match":{"title":"espresso"}}"#;
+        let dup = r#"{"match":{"title":"Espresso espresso"}}"#;
+        let base = all_hits(&segments, single);
+        assert_exact_ratio(&base, &all_hits(&segments, dup), 2.0, "match or");
+        // The same query through the pruned disjunction engine (small `track_total_hits` cap).
+        let pruned = hits_of(&segments, dup, 10, TrackTotalHits::Count(5), None);
+        let exhaustive = hits_of(&segments, dup, 10, TrackTotalHits::Accurate, None);
+        assert_eq!(pruned.len(), 10);
+        let mut top: Vec<_> = all_hits(&segments, dup).into_iter().collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        top.truncate(10);
+        let expected: BTreeMap<_, _> = top.into_iter().collect();
+        assert_eq!(
+            pruned, expected,
+            "pruned top-10 must equal the exhaustive top-10"
+        );
+        assert_eq!(exhaustive, expected);
+        // Three occurrences triple the score exactly only when 3 is representable: compare to
+        // the boosted term instead.
+        let triple = all_hits(
+            &segments,
+            r#"{"match":{"title":"espresso espresso espresso"}}"#,
+        );
+        let boosted = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso","boost":3.0}}}"#,
+        );
+        assert_exact_ratio(&boosted, &triple, 1.0, "three occurrences vs boost 3");
+    }
+
+    #[test]
+    fn repeated_match_term_with_operator_and_merges_into_one_boosted_clause() {
+        let segments = build_multi_segment_fixture();
+        let single = r#"{"match":{"title":{"query":"espresso machine","operator":"and"}}}"#;
+        let dup = r#"{"match":{"title":{"query":"espresso machine espresso","operator":"and"}}}"#;
+        let reference = r#"{"bool":{"must":[{"term":{"title":{"value":"espresso","boost":2.0}}},{"term":{"title":"machine"}}]}}"#;
+        let a = all_hits(&segments, single);
+        let b = all_hits(&segments, dup);
+        let c = all_hits(&segments, reference);
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        assert_eq!(b.keys().collect::<Vec<_>>(), c.keys().collect::<Vec<_>>());
+        for (key, &s) in &b {
+            assert!(s > a[key], "{key:?}: doubled clause must score higher");
+            assert!((s - c[key]).abs() <= s * 1e-6, "{key:?}: {s} vs {}", c[key]);
+        }
+        // "Smart Smart" on a one-term and-match doubles exactly.
+        let one = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso","operator":"and"}}}"#,
+        );
+        let two = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso espresso","operator":"and"}}}"#,
+        );
+        assert_exact_ratio(&one, &two, 2.0, "match and");
+    }
+
+    #[test]
+    fn repeated_match_term_counts_towards_minimum_should_match_above_one() {
+        let segments = build_multi_segment_fixture();
+        let espresso: Vec<usize> = (0..segments.len() * DOCS_PER_SEG)
+            .filter(|g| g % 2 == 0)
+            .collect();
+        // Two identical SHOULD clauses with msm 2: a document with the term satisfies both.
+        let msm2 = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso espresso","minimum_should_match":2}}}"#,
+        );
+        let single = all_hits(&segments, r#"{"match":{"title":"espresso"}}"#);
+        assert_exact_ratio(&single, &msm2, 2.0, "msm 2 on a repeated term");
+        assert_eq!(
+            msm2.keys().map(|&k| global_doc(k)).collect::<Vec<_>>(),
+            espresso
+        );
+        // More clauses required than the text has: nothing can match.
+        let msm3 = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso espresso","minimum_should_match":3}}}"#,
+        );
+        assert!(msm3.is_empty());
+        // espresso (x2) + machine with msm 3 needs both terms; msm 2 needs espresso.
+        let both = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso machine espresso","minimum_should_match":3}}}"#,
+        );
+        let expected_both: Vec<usize> = (0..segments.len() * DOCS_PER_SEG)
+            .filter(|g| g % 2 == 0 && g % 3 == 0)
+            .collect();
+        assert_eq!(
+            both.keys().map(|&k| global_doc(k)).collect::<Vec<_>>(),
+            expected_both
+        );
+        let two = all_hits(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso machine espresso","minimum_should_match":2}}}"#,
+        );
+        assert_eq!(
+            two.keys().map(|&k| global_doc(k)).collect::<Vec<_>>(),
+            espresso
+        );
+        // The pruned engine must not fall back to merged counting for msm > 1.
+        let pruned = hits_of(
+            &segments,
+            r#"{"match":{"title":{"query":"espresso machine espresso","minimum_should_match":3}}}"#,
+            10,
+            TrackTotalHits::Count(5),
+            None,
+        );
+        assert!(
+            pruned
+                .keys()
+                .all(|&k| expected_both.contains(&global_doc(k)))
+        );
+    }
+
+    /// Expected documents were recorded from OpenSearch 3.10.1 for the same clause shapes.
+    #[test]
+    fn minimum_should_match_edge_cases_match_opensearch() {
+        let segments = build_multi_segment_fixture();
+        let select = |keep: &dyn Fn(usize) -> bool| -> Vec<usize> {
+            (0..segments.len() * DOCS_PER_SEG)
+                .filter(|g| keep(*g))
+                .collect()
+        };
+        let espresso = select(&|g| g % 2 == 0);
+        let either = select(&|g| g % 2 == 0 || g % 3 == 0);
+        let both = select(&|g| g % 6 == 0);
+        let none = Vec::new();
+        let e = r#"{"term":{"title":"espresso"}}"#;
+        let m = r#"{"term":{"title":"machine"}}"#;
+        let no = r#"{"match_none":{}}"#;
+        let text = |kind: &str, rest: &str| format!(r#"{{"{kind}":{{{rest}}}}}"#);
+        let cases: Vec<(String, &Vec<usize>)> = vec![
+            // Requirements above the clause count match nothing; percentages may exceed 100 %.
+            (
+                format!(r#"{{"bool":{{"should":[{e},{m}],"minimum_should_match":3}}}}"#),
+                &none,
+            ),
+            (
+                format!(r#"{{"bool":{{"should":[{e},{m}],"minimum_should_match":"200%"}}}}"#),
+                &none,
+            ),
+            // A disjunction always needs one match, whatever the requirement resolves to.
+            (
+                format!(r#"{{"bool":{{"should":[{e},{m}],"minimum_should_match":0}}}}"#),
+                &either,
+            ),
+            (
+                format!(r#"{{"bool":{{"should":[{e},{m}],"minimum_should_match":-5}}}}"#),
+                &either,
+            ),
+            // Next to required clauses it applies to the (possibly empty) `should` list.
+            (
+                format!(r#"{{"bool":{{"must":[{e}],"should":[{m}],"minimum_should_match":0}}}}"#),
+                &espresso,
+            ),
+            (
+                format!(r#"{{"bool":{{"must":[{e}],"minimum_should_match":1}}}}"#),
+                &none,
+            ),
+            (
+                format!(r#"{{"bool":{{"must":[{e}],"minimum_should_match":"50%"}}}}"#),
+                &espresso,
+            ),
+            // Clauses that never match still count.
+            (
+                format!(r#"{{"bool":{{"should":[{no},{m},{e}],"minimum_should_match":-1}}}}"#),
+                &both,
+            ),
+            (format!(r#"{{"bool":{{"should":[{no},{no}]}}}}"#), &none),
+            (
+                format!(
+                    r#"{{"bool":{{"filter":[{{"match_all":{{}}}}],"should":[{e},{no}],"must_not":[{m}]}}}}"#
+                ),
+                &none,
+            ),
+            // A single analyzed term ignores the requirement; `and` has no optional clause.
+            (
+                text(
+                    "match",
+                    r#""title":{"query":"espresso","minimum_should_match":4}"#,
+                ),
+                &espresso,
+            ),
+            (
+                text(
+                    "match",
+                    r#""title":{"query":"espresso machine","operator":"and","minimum_should_match":1}"#,
+                ),
+                &none,
+            ),
+            (
+                text(
+                    "match",
+                    r#""title":{"query":"espresso machine","operator":"and","minimum_should_match":"50%"}"#,
+                ),
+                &both,
+            ),
+            (
+                text(
+                    "query_string",
+                    r#""query":"espresso machine","fields":["title"],"minimum_should_match":2"#,
+                ),
+                &both,
+            ),
+            (
+                text(
+                    "query_string",
+                    r#""query":"espresso OR machine","fields":["title"],"minimum_should_match":3"#,
+                ),
+                &none,
+            ),
+            (
+                text(
+                    "simple_query_string",
+                    r#""query":"espresso machine","fields":["title"],"minimum_should_match":3"#,
+                ),
+                &none,
+            ),
+        ];
+        for (json, expected) in cases {
+            let hits: Vec<usize> = all_hits(&segments, &json)
+                .keys()
+                .map(|&k| global_doc(k))
+                .collect();
+            if json.contains("match_all") {
+                // The match-all filter keeps the disjunction optional: everything but `machine`.
+                assert_eq!(hits, select(&|g| g % 3 != 0), "{json}");
+            } else {
+                assert_eq!(&hits, expected, "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_term_counts_twice_in_multi_match_and_query_string() {
+        let segments = build_multi_segment_fixture();
+        for (what, single, dup) in [
+            (
+                "best_fields",
+                r#"{"multi_match":{"query":"espresso","fields":["title"]}}"#,
+                r#"{"multi_match":{"query":"espresso espresso","fields":["title"]}}"#,
+            ),
+            (
+                "most_fields",
+                r#"{"multi_match":{"query":"espresso","fields":["title"],"type":"most_fields"}}"#,
+                r#"{"multi_match":{"query":"espresso espresso","fields":["title"],"type":"most_fields"}}"#,
+            ),
+            (
+                "cross_fields",
+                r#"{"multi_match":{"query":"espresso","fields":["title"],"type":"cross_fields"}}"#,
+                r#"{"multi_match":{"query":"espresso espresso","fields":["title"],"type":"cross_fields"}}"#,
+            ),
+            (
+                "query_string",
+                r#"{"query_string":{"query":"espresso","default_field":"title"}}"#,
+                r#"{"query_string":{"query":"espresso espresso","default_field":"title"}}"#,
+            ),
+        ] {
+            assert_exact_ratio(
+                &all_hits(&segments, single),
+                &all_hits(&segments, dup),
+                2.0,
+                what,
+            );
+        }
+        // cross_fields with msm 2 counts each occurrence.
+        let cross_msm = all_hits(
+            &segments,
+            r#"{"multi_match":{"query":"espresso espresso","fields":["title"],"type":"cross_fields","minimum_should_match":2}}"#,
+        );
+        assert_eq!(cross_msm.len(), segments.len() * DOCS_PER_SEG / 2);
+    }
+}
+
+#[cfg(test)]
+mod bitset_execution_tests {
+    use super::*;
+    use crate::parse_query_dsl;
+
+    fn bits(len: u32, set: &[u32]) -> Arc<FixedBitset> {
+        let mut b = FixedBitset::new_empty(len);
+        for &d in set {
+            b.set(d);
+        }
+        Arc::new(b)
+    }
+
+    fn docs(set: &FastSet, len: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        match set {
+            FastSet::All => out.extend(0..len),
+            FastSet::Empty => {}
+            FastSet::Bits(b) => b.for_each_set_bit(|d| out.push(d)),
+        }
+        out
+    }
+
+    #[test]
+    fn clear_words_from_zeroes_everything_at_or_after_max_doc() {
+        let mut words = [u64::MAX; 4];
+        clear_words_from(&mut words, 70);
+        assert_eq!(words, [u64::MAX, (1_u64 << 6) - 1, 0, 0]);
+        let mut words = [u64::MAX; 3];
+        clear_words_from(&mut words, 128);
+        assert_eq!(words, [u64::MAX, u64::MAX, 0]);
+        let mut words = [u64::MAX; 2];
+        clear_words_from(&mut words, 500);
+        assert_eq!(words, [u64::MAX; 2]);
+    }
+
+    #[test]
+    fn fast_set_combine_covers_every_operand_pairing() {
+        let len = 130;
+        let a = || FastSet::Bits(bits(len, &[1, 64, 65, 129]));
+        let b = FastSet::Bits(bits(len, &[1, 65, 100]));
+        assert_eq!(docs(&fast_set_combine(a(), &b, false, len), len), [1, 65]);
+        assert_eq!(docs(&fast_set_combine(a(), &b, true, len), len), [64, 129]);
+        assert_eq!(
+            docs(&fast_set_combine(FastSet::All, &b, false, len), len),
+            [1, 65, 100]
+        );
+        let not_b = docs(&fast_set_combine(FastSet::All, &b, true, len), len);
+        assert_eq!(not_b.len(), 127);
+        assert!(!not_b.contains(&1) && !not_b.contains(&65) && !not_b.contains(&100));
+        assert!(not_b.iter().all(|&d| d < len));
+        assert!(matches!(
+            fast_set_combine(a(), &FastSet::Empty, false, len),
+            FastSet::Empty
+        ));
+        assert_eq!(
+            docs(&fast_set_combine(a(), &FastSet::Empty, true, len), len),
+            [1, 64, 65, 129]
+        );
+        assert!(matches!(
+            fast_set_combine(a(), &FastSet::All, true, len),
+            FastSet::Empty
+        ));
+        assert_eq!(
+            docs(&fast_set_combine(a(), &FastSet::All, false, len), len),
+            [1, 64, 65, 129]
+        );
+        assert!(matches!(
+            fast_set_combine(FastSet::Empty, &b, true, len),
+            FastSet::Empty
+        ));
+        // A shorter operand counts as zero beyond its length.
+        let short = FastSet::Bits(bits(64, &[1, 2]));
+        assert_eq!(docs(&fast_set_combine(a(), &short, false, len), len), [1]);
+    }
+
+    #[test]
+    fn materialize_masks_with_live_docs_and_shares_only_untouched_bitsets() {
+        let mut live_words = FixedBitset::new_all_set(100);
+        live_words.clear(5);
+        let live = quorix_common::EffectiveLiveDocs::SingleMask {
+            max_doc: 100,
+            mask: live_words.as_view(),
+        };
+        let set = FastSet::Bits(bits(100, &[4, 5, 6]));
+        let out = materialize_fast_set(set, &live, 100, 100).unwrap();
+        assert_eq!(docs(&FastSet::Bits(out), 100), [4, 6]);
+
+        let all_live = quorix_common::EffectiveLiveDocs::AllLive { max_doc: 100 };
+        let shared = bits(100, &[1, 99]);
+        let out =
+            materialize_fast_set(FastSet::Bits(Arc::clone(&shared)), &all_live, 100, 100).unwrap();
+        assert!(Arc::ptr_eq(&out, &shared));
+
+        // A live view narrower than the doc count hides the documents past it.
+        let narrow = quorix_common::EffectiveLiveDocs::AllLive { max_doc: 64 };
+        let out =
+            materialize_fast_set(FastSet::Bits(Arc::clone(&shared)), &narrow, 100, 100).unwrap();
+        assert!(!Arc::ptr_eq(&out, &shared));
+        assert_eq!(docs(&FastSet::Bits(out), 100), [1]);
+
+        let out = materialize_fast_set(FastSet::All, &all_live, 90, 100).unwrap();
+        assert_eq!(out.len_bits(), 100);
+        assert_eq!(out.count_ones(), 90);
+        let out = materialize_fast_set(FastSet::Empty, &all_live, 100, 100).unwrap();
+        assert_eq!(out.count_ones(), 0);
+    }
+
+    #[test]
+    fn score_dependent_queries_take_the_scoring_path() {
+        let needs = |json: &str| query_needs_scored_execution(&parse_query_dsl(json).unwrap());
+        assert!(!needs(r#"{"match_all":{}}"#));
+        assert!(!needs(r#"{"term":{"a":"b"}}"#));
+        assert!(!needs(
+            r#"{"bool":{"filter":[{"range":{"p":{"gte":1}}}],"must_not":[{"term":{"a":"b"}}]}}"#
+        ));
+        assert!(!needs(
+            r#"{"function_score":{"query":{"match_all":{}},"boost":2.0}}"#
+        ));
+        assert!(needs(
+            r#"{"function_score":{"query":{"match_all":{}},"min_score":1.0}}"#
+        ));
+        assert!(needs(
+            r#"{"bool":{"must":[{"function_score":{"query":{"match_all":{}},"min_score":1.0}}]}}"#
+        ));
+        assert!(needs(
+            r#"{"pinned":{"ids":["a"],"organic":{"match_all":{}}}}"#
+        ));
+        assert!(needs(
+            r#"{"script_score":{"query":{"match_all":{}},"script":{"source":"_score"}}}"#
+        ));
+        assert!(needs(
+            r#"{"nested":{"path":"n","query":{"match_all":{}},"inner_hits":{"name":"h"}}}"#
+        ));
+    }
+
+    #[test]
+    fn stat_free_plans_are_filter_shaped() {
+        let free = |json: &str| plan_is_stat_free(&parse_query_dsl(json).unwrap());
+        assert!(free(r#"{"match_all":{}}"#));
+        assert!(free(
+            r#"{"bool":{"filter":[{"term":{"a":"b"}},{"range":{"p":{"gte":1}}}]}}"#
+        ));
+        assert!(!free(r#"{"match":{"title":"x"}}"#));
+        assert!(!free(
+            r#"{"bool":{"filter":[{"term":{"a":"b"}}],"must":[{"match":{"t":"x"}}]}}"#
+        ));
+    }
+}

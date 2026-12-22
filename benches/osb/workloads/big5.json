@@ -1,0 +1,30 @@
+{
+  "track": "big5",
+  "description": "Canonical OSB big5 log and telemetry workload",
+  "index": "big5",
+  "mappings": {
+    "properties": {
+      "@timestamp": { "type": "date" },
+      "message": { "type": "text" },
+      "cloud": { "properties": { "region": { "type": "keyword" } } },
+      "metrics": { "properties": { "size": { "type": "long" } } },
+      "process": { "properties": { "name": { "type": "keyword" } } }
+    }
+  },
+  "operations": [
+    "bulk",
+    "default_match_all",
+    "term_cloud_region",
+    "range_metrics_size",
+    "date_histogram",
+    "composite_and_terms",
+    "desc_sort_timestamp",
+    "query_string_error"
+  ],
+  "kpi_targets": {
+    "min_qps_speedup": 2.0,
+    "min_bulk_speedup": 2.0,
+    "max_rss_ratio": 0.3333333333,
+    "max_p99_ratio": 0.5
+  }
+}

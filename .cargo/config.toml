@@ -1,0 +1,8 @@
+[alias]
+xtask = "run --package xtask --"
+
+# jemalloc builds (`allocator-jemalloc`): return dirty and muzzy pages to the OS within about a
+# second; the `background_threads` feature of the jemalloc crate purges them even while the
+# process is idle. Consumed only by the jemalloc build script.
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:1000,muzzy_decay_ms:0"

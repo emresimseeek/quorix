@@ -1,0 +1,64 @@
+[package]
+name = "quorix-http"
+description = "Raw hyper 1.x HTTP server, priority OpenAPI DFA router, sonic-rs SAX, and response encoders."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["all-plugins"]
+all-plugins = ["quorix-plugins/all-plugins"]
+plugin-ism = ["quorix-plugins/plugin-ism"]
+plugin-alerting = ["quorix-plugins/plugin-alerting"]
+plugin-ad = ["quorix-plugins/plugin-ad"]
+plugin-rollups = ["quorix-plugins/plugin-rollups"]
+plugin-ltr = ["quorix-plugins/plugin-ltr"]
+plugin-relevance = ["quorix-plugins/plugin-relevance"]
+plugin-flow = ["quorix-plugins/plugin-flow"]
+plugin-geo = ["quorix-plugins/plugin-geo"]
+plugin-obs = ["quorix-plugins/plugin-obs"]
+plugin-secana = ["quorix-plugins/plugin-secana"]
+plugin-wasm = ["quorix-plugins/plugin-wasm"]
+
+[dependencies]
+quorix-common.workspace = true
+quorix-analysis.workspace = true
+quorix-index.workspace = true
+quorix-query.workspace = true
+quorix-agg.workspace = true
+quorix-search.workspace = true
+quorix-cluster.workspace = true
+quorix-security.workspace = true
+quorix-plugins = { workspace = true, default-features = false }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "server-auto", "http1", "http2"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+sonic-rs.workspace = true
+ciborium.workspace = true
+bumpalo = { workspace = true, features = ["collections"] }
+hashbrown.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+regex.workspace = true
+flate2 = "1.1.11"
+rustls = { workspace = true, default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+zstd = "0.14.5"
+
+[dev-dependencies]
+criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[[bench]]
+name = "dfa_routing"
+harness = false
+
+[lints]
+workspace = true

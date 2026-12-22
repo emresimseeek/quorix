@@ -1,0 +1,11 @@
+{
+  "threshold_pct": 5.0,
+  "benchmarks": {
+    "dwpt_indexing/ingest_64_multifield_docs": 76292.81813441188,
+    "lucene10_bm25_scoring/score_dense_1024_simd": 195.68024862999377,
+    "priority_dfa_routing/route_mixed_8_requests": 453.7619944703458,
+    "simd_bp128_decode/decode_blocks_bw_3_8_16": 23.97295908642876,
+    "wal_group_commit/frame_roundtrip_4k": 1123.62974202207,
+    "wal_group_commit/group_commit_single_record_sim": 20967.04730946752
+  }
+}

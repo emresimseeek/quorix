@@ -1,0 +1,51 @@
+# git-cliff configuration for Quorix
+# Matches `<scope>: <summary>` and `type(scope): <summary>` commit conventions.
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to Quorix will be documented in this file.
+
+"""
+body = """
+{% if version %}\
+    ## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+    ## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+    ### {{ group | striptags | trim | upper_first }}
+    {% for commit in commits %}
+        - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
+    {% endfor %}
+{% endfor %}\n
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = false
+filter_unconventional = false
+split_commits = false
+commit_preprocessors = [
+  { pattern = '^Merge (branch|commit|pull request) .*', replace = "" },
+]
+commit_parsers = [
+  { message = '^fix(\([^)]+\))?:', group = "Fixed" },
+  { message = '^perf(\([^)]+\))?:', group = "Performance" },
+  { message = '^feat(\([^)]+\))?:', group = "Added" },
+  { message = '^security(\([^)]+\))?:', group = "Security" },
+  { message = '^(docs|repo)(\([^)]+\))?:', group = "Documentation & Repository" },
+  { message = '^([a-z0-9_,-]+):\s+.*[Ff]ix', group = "Fixed" },
+  { message = '^([a-z0-9_,-]+):\s+.*[Pp]arallel|.*[Oo]ptimiz|.*[Cc]ache|.*[Ss]peedup|.*[Ss]kip', group = "Performance" },
+  { message = '^([a-z0-9_,-]+):\s+.*[Aa]dd|.*[Ii]mplement|.*[Ss]upport', group = "Added" },
+  { message = '^([a-z0-9_,-]+):\s+', group = "Changed" },
+]
+protect_breaking_commits = false
+filter_commits = true
+tag_pattern = "v[0-9].*"
+skip_tags = ""
+ignore_tags = ""
+topo_order = false
+sort_commits = "oldest"

@@ -1,0 +1,130 @@
+# Containerized CI harness running Fluent Bit, Logstash, Data Prepper and Grafana against a TLS + security enabled Quorix node.
+#
+# Usage:
+#   export QUORIX_ADMIN_PASSWORD=...  # choose any password
+#   docker compose -f docker/shippers/docker-compose.yml up --abort-on-container-exit
+#
+# Security and TLS are enabled: `certs` creates a throwaway self-signed certificate for the
+# isolated compose network, and the first admin is created from QUORIX_INITIAL_ADMIN_PASSWORD
+# (set it in the environment; there is no default). Nothing is published beyond loopback.
+
+services:
+  certs:
+    image: debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl >/dev/null
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=quorix \
+          -addext "subjectAltName=DNS:quorix,DNS:localhost,IP:127.0.0.1" \
+          -keyout /certs/node.key -out /certs/node.crt
+        chmod 644 /certs/node.key /certs/node.crt
+    volumes:
+      - certs:/certs
+
+  quorix:
+    image: ${QUORIX_IMAGE:-quorix:1.0.0}
+    hostname: quorix
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    environment:
+      node.name: quorix-shippers-ci
+      plugins.security.disabled: "false"
+      http.tls.cert: /certs/node.crt
+      http.tls.key: /certs/node.key
+      QUORIX_INITIAL_ADMIN_PASSWORD: ${QUORIX_ADMIN_PASSWORD:?set QUORIX_ADMIN_PASSWORD}
+    volumes:
+      - certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/quorix", "health", "--url", "https://127.0.0.1:9200", "--insecure"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    ports:
+      - "127.0.0.1:9200:9200"
+
+  fluent-bit:
+    image: cr.fluentbit.io/fluent/fluent-bit:3.2
+    depends_on:
+      quorix:
+        condition: service_healthy
+    environment:
+      - QUORIX_HOST=quorix
+      - QUORIX_PORT=9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    volumes:
+      - ./fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+    command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.conf"]
+
+  logstash:
+    image: opensearchproject/logstash-oss-with-opensearch-output-plugin:8.9.0
+    depends_on:
+      quorix:
+        condition: service_healthy
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+      - LS_JAVA_OPTS=-Xms256m -Xmx256m
+    volumes:
+      - ./logstash/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+
+  data-prepper:
+    image: opensearchproject/data-prepper:2.11.0
+    depends_on:
+      quorix:
+        condition: service_healthy
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    volumes:
+      - ./data-prepper/pipelines.yaml:/usr/share/data-prepper/pipelines/pipelines.yaml:ro
+    ports:
+      - "127.0.0.1:21890:21890"
+      - "127.0.0.1:2021:2021"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    depends_on:
+      quorix:
+        condition: service_healthy
+    environment:
+      - GF_INSTALL_PLUGINS=grafana-opensearch-datasource
+      - GF_SECURITY_ADMIN_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    volumes:
+      - ./grafana/provisioning/datasources/quorix.yaml:/etc/grafana/provisioning/datasources/quorix.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  grafana-verify:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      quorix:
+        condition: service_healthy
+      grafana:
+        condition: service_healthy
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+      - GRAFANA_URL=http://grafana:3000
+    volumes:
+      - ./grafana/verify-panels.sh:/verify-panels.sh:ro
+    command: ["sh", "/verify-panels.sh"]
+
+volumes:
+  certs:

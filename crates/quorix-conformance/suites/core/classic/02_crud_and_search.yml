@@ -1,0 +1,142 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: p1_crud_idx
+---
+"document crud, conflict catch, stash, and search assertions":
+  - do:
+      create:
+        index: p1_crud_idx
+        id: "doc-1"
+        body:
+          title: "Quorix Rust Search Engine"
+          score: 10
+  - match:
+      _index: p1_crud_idx
+      _id: doc-1
+      result: created
+  - set:
+      _id: saved_id
+  - do:
+      catch: conflict
+      create:
+        index: p1_crud_idx
+        id: $saved_id
+        body:
+          title: "Duplicate"
+  - match:
+      status: 409
+  - do:
+      index:
+        index: p1_crud_idx
+        id: "doc-2"
+        body:
+          title: "Lucene compatible BM25"
+          score: 20
+  - match:
+      result: created
+  - do:
+      exists:
+        index: p1_crud_idx
+        id: $saved_id
+  - is_true: ""
+  - do:
+      exists_source:
+        index: p1_crud_idx
+        id: $saved_id
+  - is_true: ""
+  - do:
+      get:
+        index: p1_crud_idx
+        id: $saved_id
+  - is_true: found
+  - match:
+      _source.title: "Quorix Rust Search Engine"
+  - do:
+      get_source:
+        index: p1_crud_idx
+        id: $saved_id
+  - match:
+      score: 10
+  - do:
+      update:
+        index: p1_crud_idx
+        id: $saved_id
+        body:
+          doc:
+            score: 15
+  - match:
+      result: updated
+  - do:
+      bulk:
+        body:
+          - { index: { _index: p1_crud_idx, _id: "doc-3" } }
+          - { title: "Bulk indexed rust document", score: 30 }
+          - { index: { _index: p1_crud_idx, _id: "doc-4" } }
+          - { title: "Second bulk document", score: 40 }
+  - is_false: errors
+  - length:
+      items: 2
+  - do:
+      indices.refresh:
+        index: p1_crud_idx
+  - do:
+      mget:
+        index: p1_crud_idx
+        body:
+          ids: ["doc-1", "doc-3"]
+  - length:
+      docs: 2
+  - do:
+      msearch:
+        index: p1_crud_idx
+        body:
+          - {}
+          - { query: { match_all: {} } }
+          - {}
+          - { query: { match: { title: "rust" } } }
+  - length:
+      responses: 2
+  - do:
+      count:
+        index: p1_crud_idx
+        body:
+          query:
+            match_all: {}
+  - match:
+      count: 4
+  - do:
+      search:
+        index: p1_crud_idx
+        body:
+          query:
+            match:
+              title: "rust"
+  - is_false: timed_out
+  - gt:
+      hits.total.value: 0
+  - gte:
+      hits.total.value: 1
+  - lt:
+      hits.total.value: 10
+  - lte:
+      hits.total.value: 4
+  - do:
+      delete:
+        index: p1_crud_idx
+        id: "doc-4"
+  - match:
+      result: deleted
+  - do:
+      catch: missing
+      get:
+        index: p1_crud_idx
+        id: "doc-4"
+  - match:
+      found: false
+---
+teardown:
+  - do:
+      indices.delete:
+        index: p1_crud_idx

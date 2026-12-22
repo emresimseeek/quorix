@@ -1,0 +1,29 @@
+{
+  "target_index_name": "cohere_10m_on_disk",
+  "dimension": 768,
+  "space_type": "cosinesimil",
+  "mode": "on_disk",
+  "corpus_size": 10000000,
+  "query_count": 1000,
+  "bulk_size": 500,
+  "engine": "qvec_diskann_rabitq",
+  "diskann_parameters": {
+    "max_degree": 32,
+    "ef_search": 128,
+    "beam_width": 64,
+    "prefetch": 16,
+    "ram_fast_path_max_selectivity": 0.20
+  },
+  "queries": [
+    { "name": "unfiltered_k10", "k": 10 },
+    { "name": "unfiltered_k100", "k": 100 },
+    { "name": "filtered_10pct_k10", "k": 10, "filter_selectivity": 0.10 },
+    { "name": "hybrid_rrf_k10", "k": 10, "fusion": "rrf" }
+  ],
+  "kpi_targets": {
+    "min_recall_at_10": 0.95,
+    "min_qps_speedup": 2.0,
+    "max_rss_ratio": 0.333,
+    "max_p99_ratio": 0.50
+  }
+}

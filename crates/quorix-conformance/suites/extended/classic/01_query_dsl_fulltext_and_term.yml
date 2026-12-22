@@ -1,0 +1,285 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: p2_query_idx
+        body:
+          mappings:
+            properties:
+              title: { type: text }
+              body: { type: text }
+              category: { type: keyword }
+              tags: { type: keyword }
+              price: { type: long }
+              rating: { type: double }
+              boost_val: { type: double }
+              created: { type: date }
+---
+"full-text phrase, multi_match, combined_fields, and query_string":
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { index: { _index: p2_query_idx, _id: "1" } }
+          - { title: "quick brown fox", body: "rust search engine delivers blazing speed", category: "engine", tags: ["rust", "search", "simd"], price: 100, rating: 4.9, boost_val: 10.0, created: "2026-01-10T00:00:00Z" }
+          - { index: { _index: p2_query_idx, _id: "2" } }
+          - { title: "brown lazy dog", body: "distributed storage engine with wal durability", category: "storage", tags: ["rust", "wal"], price: 200, rating: 4.5, boost_val: 5.0, created: "2026-02-15T00:00:00Z" }
+          - { index: { _index: p2_query_idx, _id: "3" } }
+          - { title: "fast vector fox", body: "quantized rabitq vectors and hnsw graphs", category: "vector", tags: ["knn", "simd"], price: 300, rating: 4.7, boost_val: 8.0, created: "2026-03-20T00:00:00Z" }
+          - { index: { _index: p2_query_idx, _id: "4" } }
+          - { title: "analytics fox engine", body: "streaming kway terms aggregations", category: "agg", tags: ["agg", "simd", "rust"], price: 150, rating: 4.8, boost_val: 6.0, created: "2026-04-25T00:00:00Z" }
+  - is_false: errors
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            match_phrase:
+              title: "quick brown"
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            match_phrase_prefix:
+              title: "quick bro"
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            match_bool_prefix:
+              title: "fast vec"
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "3"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            multi_match:
+              query: "fox wal"
+              fields: ["title", "body"]
+              type: best_fields
+  - gte:
+      hits.total.value: 3
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            combined_fields:
+              query: "rust fox"
+              fields: ["title", "body"]
+  - gte:
+      hits.total.value: 1
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            query_string:
+              query: "title:fox AND body:streaming"
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "4"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            simple_query_string:
+              query: "fox +simd"
+              fields: ["title", "tags"]
+  - match:
+      hits.total.value: 3
+---
+"term-level wildcard, regexp, fuzzy, terms_set, and compound scorers":
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { index: { _index: p2_query_idx, _id: "1" } }
+          - { title: "alpha search engine", body: "fast rust indexing", category: "engine", tags: ["rust", "search", "simd"], price: 100, rating: 4.9, boost_val: 10.0 }
+          - { index: { _index: p2_query_idx, _id: "2" } }
+          - { title: "beta storage engine", body: "durable wal log", category: "storage", tags: ["rust", "wal"], price: 200, rating: 4.5, boost_val: 5.0 }
+          - { index: { _index: p2_query_idx, _id: "3" } }
+          - { title: "gamma vector engine", body: "hnsw rabitq knn", category: "vector", tags: ["knn"], price: 300, rating: 4.7, boost_val: 8.0 }
+  - is_false: errors
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            wildcard:
+              category: "eng*"
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            regexp:
+              category: "(eng|stor).*"
+  - match:
+      hits.total.value: 2
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            fuzzy:
+              title:
+                value: "alpa"
+                fuzziness: 1
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            terms_set:
+              tags:
+                terms: ["rust", "search", "simd"]
+                minimum_should_match_field: price
+  - gte:
+      hits.total.value: 0
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            constant_score:
+              filter:
+                term:
+                  category: "engine"
+              boost: 2.5
+  - match:
+      hits.total.value: 1
+      hits.hits.0._score: 2.5
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            boosting:
+              positive:
+                match:
+                  title: "engine"
+              negative:
+                term:
+                  category: "storage"
+              negative_boost: 0.2
+  - match:
+      hits.total.value: 3
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            dis_max:
+              queries:
+                - { term: { category: "engine" } }
+                - { term: { category: "vector" } }
+              tie_breaker: 0.1
+  - match:
+      hits.total.value: 2
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            function_score:
+              query:
+                match_all: {}
+              functions:
+                - filter:
+                    term:
+                      category: "vector"
+                  weight: 10.0
+              boost_mode: multiply
+  - match:
+      hits.hits.0._id: "3"
+---
+"span, intervals, pinned, and more_like_this queries":
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { index: { _index: p2_query_idx, _id: "1" } }
+          - { title: "red fox jumps high", body: "rust search engine lucene parity", category: "a", price: 10 }
+          - { index: { _index: p2_query_idx, _id: "2" } }
+          - { title: "blue fox sleeps late", body: "storage engine durable wal", category: "b", price: 20 }
+          - { index: { _index: p2_query_idx, _id: "3" } }
+          - { title: "green bird flies", body: "distributed raft cluster", category: "c", price: 30 }
+  - is_false: errors
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            span_near:
+              clauses:
+                - { span_term: { title: "fox" } }
+                - { span_term: { title: "high" } }
+              slop: 1
+              in_order: true
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            intervals:
+              title:
+                all_of:
+                  ordered: true
+                  intervals:
+                    - { match: { query: "red" } }
+                    - { match: { query: "jumps" } }
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            pinned:
+              ids: ["3"]
+              organic:
+                match:
+                  title: "fox"
+  - match:
+      hits.total.value: 3
+      hits.hits.0._id: "3"
+  - do:
+      search:
+        index: p2_query_idx
+        body:
+          query:
+            more_like_this:
+              fields: ["body"]
+              like: "rust search lucene"
+              min_term_freq: 1
+              min_doc_freq: 1
+  - gte:
+      hits.total.value: 1
+---
+teardown:
+  - do:
+      indices.delete:
+        index: p2_query_idx

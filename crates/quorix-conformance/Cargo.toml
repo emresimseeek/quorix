@@ -1,0 +1,33 @@
+[package]
+name = "quorix-conformance"
+description = "Rust YAML conformance runner, OpenSearch 3.10.1 differential diff, and DST/chaos harness."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quorix-common.workspace = true
+quorix-storage.workspace = true
+quorix-index.workspace = true
+quorix-search.workspace = true
+quorix-cluster.workspace = true
+quorix-transport.workspace = true
+quorix-raft.workspace = true
+quorix-http.workspace = true
+quorix-cli.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+openraft = { workspace = true, features = ["serde"] }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "macros", "io-util", "fs"] }
+turmoil.workspace = true
+
+[lints]
+workspace = true

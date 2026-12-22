@@ -1,0 +1,53 @@
+name: OpenSearch Compatibility Gap
+description: Report a behavioral or REST API difference between Quorix and OpenSearch.
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to report differences between Quorix and OpenSearch REST APIs, query semantics, mappings, aggregations, or client SDK behavior.
+
+  - type: input
+    id: quorix_version
+    attributes:
+      label: Quorix Version
+      description: Release version or git commit SHA.
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: opensearch_version
+    attributes:
+      label: OpenSearch Version Compared
+      description: Exact OpenSearch version used as the reference.
+      placeholder: "3.10.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: request_response
+    attributes:
+      label: Request & Response
+      description: Minimal HTTP request(s) and relevant JSON responses (or client SDK snippet).
+      render: text
+      placeholder: |
+        POST /my-index/_search
+        {"query": {"match": {"title": "example"}}}
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected (OpenSearch) vs Actual (Quorix)
+      description: Summarize the difference in status code, response schema, scoring, or error envelope.
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client / Tool (Optional)
+      description: If triggered via an SDK or tool (e.g., opensearch-py, OpenSearch Dashboards), list its version.

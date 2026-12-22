@@ -1,0 +1,780 @@
+//! Plan-time lowering of leaf queries whose meaning depends on the mapped field type.
+//!
+//! OpenSearch turns the text of `match`, `match_phrase`, `match_bool_prefix`, `term` and `terms`
+//! into one field-type specific query when the query is built: non-text fields analyze the
+//! literal as a single keyword and ask the field type for its term query, date fields answer a
+//! literal with the range of instants it names, boolean ranges compare the two indexed terms.
+//! This pass makes that decision once per query (never per document) and leaves the executor
+//! with `term` / `range` leaves it already evaluates with bitsets, windows and filter caches.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use quorix_common::{QuorixResult, SecurityContext};
+use quorix_index::SegmentReader;
+
+use crate::dsl::{
+    BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchPhraseQuery, MatchQuery, Query,
+    RangeBound, RangeQuery, RangeRelation, RangeValue, TermQuery, TermValue, TermsQuery,
+};
+
+const NS_PER_MS: i128 = 1_000_000;
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Field type name of `field` in the first segment that maps it.
+fn field_type_of(
+    field: &str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Option<String> {
+    segments.iter().find_map(|segment| {
+        let fid = segment.field_id_by_name(field, sec)?;
+        segment
+            .field_info(fid, sec)
+            .map(|info| info.field_type.clone())
+    })
+}
+
+/// Explicit mapped `format` of the date field `field` in the first segment that maps it. Query
+/// literals on that field are read with this format instead of the default date format.
+fn date_format_of(
+    field: &str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Option<String> {
+    segments.iter().find_map(|segment| {
+        let fid = segment.field_id_by_name(field, sec)?;
+        segment.field_info(fid, sec)?;
+        segment.date_format(fid, sec)
+    })
+}
+
+fn is_date_type(field_type: &str) -> bool {
+    matches!(field_type, "date" | "date_nanos")
+}
+
+fn is_numeric_type(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "long"
+            | "integer"
+            | "short"
+            | "byte"
+            | "float"
+            | "double"
+            | "half_float"
+            | "scaled_float"
+            | "unsigned_long"
+            | "token_count"
+    )
+}
+
+/// Keyword-like types whose whole literal is the single term.
+fn is_keyword_like(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "keyword" | "constant_keyword" | "wildcard" | "flat_object"
+    )
+}
+
+/// `true` when the analyzer override does not change the single-keyword reading of the literal.
+fn keyword_reading(analyzer: Option<&String>) -> bool {
+    analyzer.is_none_or(|a| a == "keyword")
+}
+
+fn term_leaf(field: &str, text: &str, boost: f32) -> Query {
+    Query::Term(TermQuery {
+        field: field.to_owned(),
+        value: TermValue::String(text.to_owned()),
+        boost,
+    })
+}
+
+/// Range leaf over the instants a date literal names, in the unit of the field.
+fn date_point_leaf(
+    field: &str,
+    text: &str,
+    nanos: bool,
+    format: Option<&str>,
+    boost: f32,
+) -> Option<Query> {
+    let (lo, hi) = date_literal_bounds(text, nanos, format)?;
+    Some(Query::Range(RangeQuery {
+        relation: crate::dsl::RangeRelation::Intersects,
+        field: field.to_owned(),
+        lower: RangeBound::Included(date_value(lo, nanos)),
+        upper: RangeBound::Included(date_value(hi, nanos)),
+        boost,
+    }))
+}
+
+fn date_value(point: i128, nanos: bool) -> RangeValue {
+    if nanos {
+        RangeValue::Int(i64::try_from(point).unwrap_or(if point < 0 { i64::MIN } else { i64::MAX }))
+    } else {
+        RangeValue::DateMillis(i64::try_from(point).unwrap_or(if point < 0 {
+            i64::MIN
+        } else {
+            i64::MAX
+        }))
+    }
+}
+
+/// Inclusive `(lo, hi)` of a date literal (a date, a partial date, or date math) in the unit of
+/// the field: epoch nanoseconds for `date_nanos`, epoch milliseconds for `date`. `format` is the
+/// explicit mapped format of the field; without it the default date formats apply.
+fn date_literal_bounds(text: &str, nanos: bool, format: Option<&str>) -> Option<(i128, i128)> {
+    let text = text.trim();
+    if text.contains("||") || text.starts_with("now") {
+        let lo = crate::dsl::parser::eval_date_math_millis(text, format, false)?;
+        let hi = crate::dsl::parser::eval_date_math_millis(text, format, true)?;
+        return Some(if nanos {
+            (
+                i128::from(lo) * NS_PER_MS,
+                i128::from(hi) * NS_PER_MS + (NS_PER_MS - 1),
+            )
+        } else {
+            (i128::from(lo), i128::from(hi))
+        });
+    }
+    if let Some(format) = format {
+        return mapped_format_bounds(text, nanos, format);
+    }
+    let bounds = quorix_index::parse_date_literal_bounds(text).or_else(|| {
+        // Dynamically detected `yyyy/MM/dd` fields carry no explicit format.
+        let lo = quorix_index::parse_slash_date(text)?;
+        let span = if text.len() == 10 { MS_PER_DAY } else { 1_000 };
+        Some((
+            i128::from(lo) * NS_PER_MS,
+            i128::from(lo + span - 1) * NS_PER_MS + (NS_PER_MS - 1),
+        ))
+    })?;
+    Some(if nanos {
+        bounds
+    } else {
+        (
+            bounds.0.div_euclid(NS_PER_MS),
+            bounds.1.div_euclid(NS_PER_MS),
+        )
+    })
+}
+
+/// Bounds of `text` read with a mapped date `format`, in the unit of the field.
+fn mapped_format_bounds(text: &str, nanos: bool, format: &str) -> Option<(i128, i128)> {
+    let (lo, hi) = quorix_index::parse_date_format_bounds(text, format)?;
+    Some(if nanos {
+        (lo, hi)
+    } else {
+        (lo.div_euclid(NS_PER_MS), hi.div_euclid(NS_PER_MS))
+    })
+}
+
+/// A date bound of a `range` query in the unit of the field, or `None` to keep it unchanged.
+fn date_range_bound(
+    bound: &RangeBound,
+    is_upper: bool,
+    nanos: bool,
+    format: Option<&str>,
+) -> Option<RangeBound> {
+    let (value, inclusive) = match bound {
+        RangeBound::Included(v) => (v, true),
+        RangeBound::Excluded(v) => (v, false),
+        RangeBound::Unbounded => return None,
+    };
+    let converted = match value {
+        RangeValue::Keyword(text) => {
+            // A bound that must not be reached rounds a partial date to the far edge of the
+            // period it names: `gt` and `lte` round up, `gte` and `lt` round down.
+            let (lo, hi) = date_literal_bounds(text, nanos, format)?;
+            date_value(if is_upper == inclusive { hi } else { lo }, nanos)
+        }
+        // A bare number is read as text with the mapped format (`epoch_second`, `yyyyMMdd`, ...);
+        // by default four digits are a year and anything else is epoch milliseconds.
+        RangeValue::Int(n) => match date_literal_bounds(&n.to_string(), nanos, format) {
+            Some((lo, hi)) => date_value(if is_upper == inclusive { hi } else { lo }, nanos),
+            None if nanos => date_value(i128::from(*n) * NS_PER_MS, true),
+            None => return None,
+        },
+        // Epoch text with a fraction, such as `"1700265599.5"`.
+        RangeValue::Float(n) => {
+            let (lo, hi) = date_literal_bounds(&n.to_string(), nanos, format)?;
+            date_value(if is_upper == inclusive { hi } else { lo }, nanos)
+        }
+        RangeValue::DateMillis(ms) if nanos => date_value(i128::from(*ms) * NS_PER_MS, true),
+        _ => return None,
+    };
+    Some(if inclusive {
+        RangeBound::Included(converted)
+    } else {
+        RangeBound::Excluded(converted)
+    })
+}
+
+/// Index of a boolean term in the indexed order (`false` before `true`).
+fn bool_ordinal(value: &RangeValue) -> Option<u8> {
+    match value {
+        RangeValue::Keyword(text) => match text.as_str() {
+            "false" => Some(0),
+            "true" => Some(1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn lower_boolean_range(q: &RangeQuery) -> Option<Query> {
+    let bound_ordinal = |bound: &RangeBound| -> Option<Option<(u8, bool)>> {
+        match bound {
+            RangeBound::Unbounded => Some(None),
+            RangeBound::Included(v) => bool_ordinal(v).map(|o| Some((o, true))),
+            RangeBound::Excluded(v) => bool_ordinal(v).map(|o| Some((o, false))),
+        }
+    };
+    let lower = bound_ordinal(&q.lower)?;
+    let upper = bound_ordinal(&q.upper)?;
+    let mut should = Vec::new();
+    for (ordinal, text) in [(0_u8, "false"), (1_u8, "true")] {
+        let above_lower =
+            lower.is_none_or(|(o, inclusive)| ordinal > o || (inclusive && ordinal == o));
+        let below_upper =
+            upper.is_none_or(|(o, inclusive)| ordinal < o || (inclusive && ordinal == o));
+        if above_lower && below_upper {
+            should.push(term_leaf(&q.field, text, 1.0));
+        }
+    }
+    if should.is_empty() {
+        return Some(Query::match_none());
+    }
+    Some(Query::ConstantScore(ConstantScoreQuery {
+        filter: Box::new(Query::Bool(BoolQuery {
+            should,
+            ..BoolQuery::default()
+        })),
+        boost: q.boost,
+    }))
+}
+
+/// Lowers one leaf query by the type of its field; any other query is returned unchanged.
+pub(crate) fn lower_typed_leaf(
+    query: Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Query> {
+    if let Some(lowered) = lower_range_field_leaf(&query, segments, sec)? {
+        return Ok(lowered);
+    }
+    match &query {
+        Query::Term(q) => {
+            let Some(field_type) = field_type_of(&q.field, segments, sec) else {
+                return Ok(query);
+            };
+            if is_date_type(&field_type) {
+                let format = date_format_of(&q.field, segments, sec);
+                if let Some(text) = date_term_text(&q.value)
+                    && let Some(leaf) = date_point_leaf(
+                        &q.field,
+                        &text,
+                        field_type == "date_nanos",
+                        format.as_deref(),
+                        q.boost,
+                    )
+                {
+                    return Ok(leaf);
+                }
+            }
+        }
+        Query::Terms(q) => {
+            let Some(field_type) = field_type_of(&q.field, segments, sec) else {
+                return Ok(query);
+            };
+            if is_date_type(&field_type) {
+                let format = date_format_of(&q.field, segments, sec);
+                return Ok(
+                    lower_date_terms(q, field_type == "date_nanos", format.as_deref())
+                        .unwrap_or(query),
+                );
+            }
+            if field_type == "boolean" && !q.values.is_empty() {
+                let should = q
+                    .values
+                    .iter()
+                    .map(|v| {
+                        Query::Term(TermQuery {
+                            field: q.field.clone(),
+                            value: v.clone(),
+                            boost: 1.0,
+                        })
+                    })
+                    .collect();
+                return Ok(Query::Bool(BoolQuery {
+                    should,
+                    boost: q.boost,
+                    ..BoolQuery::default()
+                }));
+            }
+        }
+        Query::Match(q) => return Ok(lower_match(q, &query, segments, sec)),
+        Query::MatchPhrase(q) => return Ok(lower_match_phrase(q, &query, segments, sec)),
+        Query::MatchBoolPrefix(q) => return Ok(lower_bool_prefix(q, &query, segments, sec)),
+        Query::Range(q) => {
+            let Some(field_type) = field_type_of(&q.field, segments, sec) else {
+                return Ok(query);
+            };
+            if is_date_type(&field_type) {
+                let nanos = field_type == "date_nanos";
+                let format = date_format_of(&q.field, segments, sec);
+                let lower = date_range_bound(&q.lower, false, nanos, format.as_deref());
+                let upper = date_range_bound(&q.upper, true, nanos, format.as_deref());
+                if lower.is_some() || upper.is_some() {
+                    let mut out = q.clone();
+                    out.lower = lower.unwrap_or_else(|| q.lower.clone());
+                    out.upper = upper.unwrap_or_else(|| q.upper.clone());
+                    return Ok(Query::Range(out));
+                }
+            } else if field_type == "boolean"
+                && let Some(lowered) = lower_boolean_range(q)
+            {
+                return Ok(lowered);
+            }
+        }
+        _ => {}
+    }
+    Ok(query)
+}
+
+/// Text of a `term` / `terms` value on a date field. Numbers are read as text with the format of
+/// the field (`epoch_second`, `yyyyMMdd`, ...).
+fn date_term_text(value: &TermValue) -> Option<String> {
+    match value {
+        TermValue::String(text) => Some(text.clone()),
+        TermValue::Int(n) => Some(n.to_string()),
+        TermValue::Uint(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn lower_date_terms(q: &TermsQuery, nanos: bool, format: Option<&str>) -> Option<Query> {
+    let mut leaves = Vec::with_capacity(q.values.len());
+    let mut changed = false;
+    for value in &q.values {
+        let leaf = match date_term_text(value) {
+            Some(text) => {
+                let leaf = date_point_leaf(&q.field, &text, nanos, format, 1.0)?;
+                changed = true;
+                leaf
+            }
+            None => Query::Term(TermQuery {
+                field: q.field.clone(),
+                value: value.clone(),
+                boost: 1.0,
+            }),
+        };
+        leaves.push(leaf);
+    }
+    if !changed {
+        return None;
+    }
+    Some(Query::ConstantScore(ConstantScoreQuery {
+        filter: Box::new(Query::Bool(BoolQuery {
+            should: leaves,
+            ..BoolQuery::default()
+        })),
+        boost: q.boost,
+    }))
+}
+
+/// Mapped date format of `field` when it is a date field, `None` otherwise.
+fn mapped_format(
+    field: &str,
+    field_type: &str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Option<String> {
+    if is_date_type(field_type) {
+        date_format_of(field, segments, sec)
+    } else {
+        None
+    }
+}
+
+/// The single-term reading of a literal on a non-text field: the term query of the field type.
+fn exact_leaf(
+    field: &str,
+    field_type: &str,
+    text: &str,
+    format: Option<&str>,
+    boost: f32,
+) -> Option<Query> {
+    if is_date_type(field_type) {
+        return date_point_leaf(field, text, field_type == "date_nanos", format, boost);
+    }
+    let token = text.trim();
+    if field_type == "ip" && token.contains('/') {
+        return Some(term_leaf(field, token, boost));
+    }
+    None
+}
+
+fn lower_match(
+    q: &MatchQuery,
+    original: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Query {
+    if !keyword_reading(q.analyzer.as_ref()) {
+        return original.clone();
+    }
+    let Some(field_type) = field_type_of(&q.field, segments, sec) else {
+        return original.clone();
+    };
+    let format = mapped_format(&q.field, &field_type, segments, sec);
+    exact_leaf(&q.field, &field_type, &q.query, format.as_deref(), q.boost)
+        .unwrap_or_else(|| original.clone())
+}
+
+fn lower_match_phrase(
+    q: &MatchPhraseQuery,
+    original: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Query {
+    if !keyword_reading(q.analyzer.as_ref()) {
+        return original.clone();
+    }
+    let Some(field_type) = field_type_of(&q.field, segments, sec) else {
+        return original.clone();
+    };
+    if is_keyword_like(&field_type) {
+        return term_leaf(&q.field, &q.query, q.boost);
+    }
+    if matches!(field_type.as_str(), "boolean" | "ip") || is_numeric_type(&field_type) {
+        let token = q.query.trim();
+        if !token.is_empty() && !token.contains(char::is_whitespace) {
+            let format = mapped_format(&q.field, &field_type, segments, sec);
+            return exact_leaf(&q.field, &field_type, token, format.as_deref(), q.boost)
+                .unwrap_or_else(|| term_leaf(&q.field, token, q.boost));
+        }
+        return original.clone();
+    }
+    let format = mapped_format(&q.field, &field_type, segments, sec);
+    exact_leaf(&q.field, &field_type, &q.query, format.as_deref(), q.boost)
+        .unwrap_or_else(|| original.clone())
+}
+
+fn lower_bool_prefix(
+    q: &MatchBoolPrefixQuery,
+    original: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Query {
+    if !keyword_reading(q.analyzer.as_ref()) {
+        return original.clone();
+    }
+    let Some(field_type) = field_type_of(&q.field, segments, sec) else {
+        return original.clone();
+    };
+    if matches!(field_type.as_str(), "boolean" | "ip")
+        || is_numeric_type(&field_type)
+        || is_date_type(&field_type)
+    {
+        let token = q.query.trim();
+        if token.is_empty() {
+            return original.clone();
+        }
+        let format = mapped_format(&q.field, &field_type, segments, sec);
+        return exact_leaf(&q.field, &field_type, token, format.as_deref(), q.boost)
+            .unwrap_or_else(|| term_leaf(&q.field, token, q.boost));
+    }
+    original.clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Range-typed fields (`integer_range`, `long_range`, `float_range`, `double_range`,
+// `date_range`, `ip_range`)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeFieldKind {
+    Integer,
+    Float,
+    Date,
+    Ip,
+}
+
+fn range_field_kind(field_type: &str) -> Option<RangeFieldKind> {
+    match field_type {
+        "integer_range" | "long_range" => Some(RangeFieldKind::Integer),
+        "float_range" | "double_range" => Some(RangeFieldKind::Float),
+        "date_range" => Some(RangeFieldKind::Date),
+        "ip_range" => Some(RangeFieldKind::Ip),
+        _ => None,
+    }
+}
+
+/// Order-preserving integer key of a double (consecutive keys are consecutive doubles).
+fn float_key(v: f64) -> i128 {
+    let bits = v.to_bits();
+    i128::from(if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    })
+}
+
+fn ip_key(addr: IpAddr) -> i128 {
+    let key = u128::from_be_bytes(quorix_index::encode_ip_key(addr));
+    (key ^ (1_u128 << 127)) as i128
+}
+
+/// Key of a stored bound text; dates take the earliest instant of a lower bound and the latest
+/// of an upper bound.
+fn stored_bound_key(kind: RangeFieldKind, text: &str, is_upper: bool) -> Option<i128> {
+    match kind {
+        RangeFieldKind::Integer => text.trim().parse::<i64>().ok().map(i128::from),
+        RangeFieldKind::Float => text.trim().parse::<f64>().ok().map(float_key),
+        RangeFieldKind::Date => {
+            let (lo, hi) = date_literal_bounds(text, false, None)?;
+            Some(if is_upper { hi } else { lo })
+        }
+        RangeFieldKind::Ip => text.trim().parse::<IpAddr>().ok().map(ip_key),
+    }
+}
+
+/// Inclusive `(lo, hi)` keys of a stored `[lo,hi)` term; `*` is unbounded.
+fn parse_stored_range(kind: RangeFieldKind, term: &str) -> Option<(i128, i128)> {
+    let open = term.chars().next()?;
+    let close = term.chars().last()?;
+    if term.len() < 3 {
+        return None;
+    }
+    let (lo, hi) = term[1..term.len() - 1].split_once(',')?;
+    let lo = if lo == "*" {
+        i128::MIN
+    } else {
+        stored_bound_key(kind, lo, false)? + i128::from(open == '(')
+    };
+    let hi = if hi == "*" {
+        i128::MAX
+    } else {
+        stored_bound_key(kind, hi, true)? - i128::from(close == ')')
+    };
+    Some((lo, hi))
+}
+
+/// Key of a query literal; `round_up` picks the latest instant of a partial date.
+fn query_bound_key(kind: RangeFieldKind, value: &RangeValue, round_up: bool) -> Option<i128> {
+    let text_key = |text: &str| -> Option<i128> {
+        match kind {
+            RangeFieldKind::Date => {
+                let (lo, hi) = date_literal_bounds(text, false, None)?;
+                Some(if round_up { hi } else { lo })
+            }
+            _ => stored_bound_key(kind, text, round_up),
+        }
+    };
+    let number = |v: f64| -> Option<i128> {
+        match kind {
+            RangeFieldKind::Float => Some(float_key(v)),
+            RangeFieldKind::Integer | RangeFieldKind::Date => {
+                let rounded = if round_up { v.floor() } else { v.ceil() };
+                (rounded.is_finite() && rounded.abs() < 1.0e38).then_some(rounded as i128)
+            }
+            RangeFieldKind::Ip => None,
+        }
+    };
+    match value {
+        RangeValue::Int(v) | RangeValue::DateMillis(v) if kind != RangeFieldKind::Float => {
+            Some(i128::from(*v))
+        }
+        RangeValue::Int(v) => number(*v as f64),
+        RangeValue::DateMillis(v) => Some(i128::from(*v)),
+        RangeValue::Uint(v) => match kind {
+            RangeFieldKind::Float => number(*v as f64),
+            _ => Some(i128::from(*v)),
+        },
+        RangeValue::Float(v) => number(*v),
+        RangeValue::Keyword(text) => text_key(text),
+    }
+}
+
+fn relation_holds(relation: RangeRelation, stored: (i128, i128), query: (i128, i128)) -> bool {
+    match relation {
+        RangeRelation::Intersects => stored.0 <= query.1 && query.0 <= stored.1,
+        RangeRelation::Contains => stored.0 <= query.0 && stored.1 >= query.1,
+        RangeRelation::Within => stored.0 >= query.0 && stored.1 <= query.1,
+    }
+}
+
+/// Stored `[lo,hi)` terms of `field` whose range relates to `query` as `relation` demands.
+fn matching_range_terms(
+    field: &str,
+    kind: RangeFieldKind,
+    relation: RangeRelation,
+    query: (i128, i128),
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<TermValue>> {
+    let mut found = BTreeSet::new();
+    for segment in segments {
+        let Some(fid) = segment.field_id_by_name(field, sec) else {
+            continue;
+        };
+        let Some(dict) = segment.term_dict(fid, sec) else {
+            continue;
+        };
+        let mut iter = dict.iter_all();
+        while let Some((bytes, _meta)) = iter.next_ref()? {
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && let Some(stored) = parse_stored_range(kind, text)
+                && relation_holds(relation, stored, query)
+            {
+                found.insert(text.to_owned());
+            }
+        }
+    }
+    Ok(found.into_iter().map(TermValue::String).collect())
+}
+
+fn range_field_answer(
+    field: &str,
+    kind: RangeFieldKind,
+    relation: RangeRelation,
+    query: (i128, i128),
+    boost: f32,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Query> {
+    if query.0 > query.1 {
+        return Ok(Query::match_none());
+    }
+    let values = matching_range_terms(field, kind, relation, query, segments, sec)?;
+    if values.is_empty() {
+        return Ok(Query::match_none());
+    }
+    Ok(Query::ConstantScore(ConstantScoreQuery {
+        filter: Box::new(Query::Terms(TermsQuery {
+            field: field.to_owned(),
+            values,
+            boost: 1.0,
+        })),
+        boost,
+    }))
+}
+
+fn point_literal(value: &TermValue) -> RangeValue {
+    match value {
+        TermValue::String(text) => RangeValue::Keyword(text.clone()),
+        TermValue::Int(v) => RangeValue::Int(*v),
+        TermValue::Uint(v) => RangeValue::Uint(*v),
+        TermValue::Float(v) => RangeValue::Float(*v),
+        TermValue::Bool(b) => RangeValue::Keyword(b.to_string()),
+    }
+}
+
+/// Answers `term`, `match` and `range` leaves on a range-typed field: a point query asks for the
+/// stored ranges that contain it, a `range` query relates the queried range to the stored ones.
+fn lower_range_field_leaf(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Option<Query>> {
+    let (field, boost) = match query {
+        Query::Term(q) => (&q.field, q.boost),
+        Query::Match(q) if keyword_reading(q.analyzer.as_ref()) => (&q.field, q.boost),
+        Query::MatchPhrase(q) if keyword_reading(q.analyzer.as_ref()) => (&q.field, q.boost),
+        Query::Range(q) => (&q.field, q.boost),
+        _ => return Ok(None),
+    };
+    let Some(kind) = field_type_of(field, segments, sec)
+        .as_deref()
+        .and_then(range_field_kind)
+    else {
+        return Ok(None);
+    };
+    let bounds = match query {
+        Query::Term(q) => {
+            let point = point_literal(&q.value);
+            query_bound_key(kind, &point, false).zip(query_bound_key(kind, &point, true))
+        }
+        Query::Match(MatchQuery { query: text, .. })
+        | Query::MatchPhrase(MatchPhraseQuery { query: text, .. }) => {
+            let point = RangeValue::Keyword(text.trim().to_owned());
+            query_bound_key(kind, &point, false).zip(query_bound_key(kind, &point, true))
+        }
+        Query::Range(q) => {
+            let side = |bound: &RangeBound, is_upper: bool| -> Option<i128> {
+                let (value, inclusive) = match bound {
+                    RangeBound::Unbounded => {
+                        return Some(if is_upper { i128::MAX } else { i128::MIN });
+                    }
+                    RangeBound::Included(v) => (v, true),
+                    RangeBound::Excluded(v) => (v, false),
+                };
+                let key = query_bound_key(kind, value, is_upper == inclusive)?;
+                Some(match (inclusive, is_upper) {
+                    (true, _) => key,
+                    (false, false) => key.saturating_add(1),
+                    (false, true) => key.saturating_sub(1),
+                })
+            };
+            side(&q.lower, false).zip(side(&q.upper, true))
+        }
+        _ => None,
+    };
+    let Some(bounds) = bounds else {
+        return Ok(None);
+    };
+    let relation = match query {
+        Query::Range(q) => q.relation,
+        _ => RangeRelation::Contains,
+    };
+    range_field_answer(field, kind, relation, bounds, boost, segments, sec).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMAT: &str = "epoch_second||yyyy/MM/dd";
+
+    #[test]
+    fn mapped_pattern_names_the_whole_day() {
+        let (lo, hi) = date_literal_bounds("2023/11/14", false, Some(FORMAT)).unwrap();
+        assert_eq!(lo, 1_699_920_000_000);
+        assert_eq!(hi - lo, MS_PER_DAY as i128 - 1);
+    }
+
+    #[test]
+    fn mapped_epoch_second_is_one_exact_instant() {
+        let (lo, hi) = date_literal_bounds("1700086400", false, Some(FORMAT)).unwrap();
+        assert_eq!((lo, hi), (1_700_086_400_000, 1_700_086_400_000));
+        let (lo, hi) = date_literal_bounds("1700086400", true, Some(FORMAT)).unwrap();
+        assert_eq!(lo, 1_700_086_400_000 * NS_PER_MS);
+        assert_eq!(hi, lo + NS_PER_MS - 1);
+    }
+
+    #[test]
+    fn unparseable_text_is_rejected_by_the_mapped_format() {
+        assert!(date_literal_bounds("2023-11-14", false, Some(FORMAT)).is_none());
+    }
+
+    #[test]
+    fn mapped_format_reads_numeric_range_bounds() {
+        let bound = RangeBound::Included(RangeValue::Int(1_700_086_400));
+        let lowered = date_range_bound(&bound, false, false, Some(FORMAT)).unwrap();
+        assert_eq!(
+            lowered,
+            RangeBound::Included(RangeValue::DateMillis(1_700_086_400_000))
+        );
+    }
+
+    #[test]
+    fn exclusive_slash_bound_rounds_to_the_end_of_the_day() {
+        let bound = RangeBound::Excluded(RangeValue::Keyword("2023/11/14".to_owned()));
+        let lowered = date_range_bound(&bound, false, false, Some(FORMAT)).unwrap();
+        assert_eq!(
+            lowered,
+            RangeBound::Excluded(RangeValue::DateMillis(1_699_920_000_000 + 86_399_999))
+        );
+    }
+}

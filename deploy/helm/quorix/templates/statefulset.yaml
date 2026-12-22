@@ -1,0 +1,125 @@
+{{- $full := include "quorix.fullname" . -}}
+{{- $healthArgs := ternary (printf "https://127.0.0.1:%v" .Values.network.httpPort) (printf "http://127.0.0.1:%v" .Values.network.httpPort) .Values.security.enabled -}}
+{{- if and .Values.security.enabled (not .Values.security.tlsSecretName) -}}
+{{- fail "security.enabled=true requires security.tlsSecretName" -}}
+{{- end -}}
+{{- if and .Values.security.enabled (not .Values.security.adminPasswordSecret.name) -}}
+{{- fail "security.enabled=true requires security.adminPasswordSecret.name" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $full }}-headless
+  replicas: 1
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "quorix.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "quorix.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name | default $full }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: quorix
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/quorix/config/quorix.yml
+            - -E
+            - "node.name=$(POD_NAME)"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if .Values.security.enabled }}
+            - name: QUORIX_INITIAL_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.adminPasswordSecret.name }}
+                  key: {{ .Values.security.adminPasswordSecret.key }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.network.httpPort }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/quorix", "health", "--url", {{ $healthArgs | quote }}{{ if .Values.security.enabled }}, "--insecure"{{ end }}]
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/quorix", "health", "--url", {{ $healthArgs | quote }}{{ if .Values.security.enabled }}, "--insecure"{{ end }}]
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/quorix/config
+              readOnly: true
+            {{- if .Values.security.enabled }}
+            - name: tls
+              mountPath: /etc/quorix/tls
+              readOnly: true
+            {{- end }}
+            - name: data
+              mountPath: /var/lib/quorix/data
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $full }}-config
+        {{- if .Values.security.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.security.tlsSecretName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

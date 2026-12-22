@@ -1,0 +1,81 @@
+description: OpenAPI story covering handshake, CRUD, stash substitution, bulk NDJSON, search, and 501 fallback.
+prologues:
+  - synopsis: Create story index
+    path: /{index}
+    method: PUT
+    parameters:
+      index: p1_story_idx
+    status: 200
+chapters:
+  - synopsis: Root handshake reports OpenSearch 3.10.1 and Lucene 10.6.0
+    path: /
+    method: GET
+    response:
+      status: 200
+      content_type: application/json
+      payload:
+        version:
+          distribution: opensearch
+          number: "3.10.1"
+          lucene_version: "/^10\\.6\\.0$/"
+  - synopsis: Index a document and stash its id
+    path: /p1_story_idx/_doc/s1
+    method: PUT
+    payload:
+      title: "OpenAPI Story Document"
+      tag: rust
+    response:
+      status: 201
+      payload:
+        result: created
+    stash:
+      stashed_id: _id
+  - synopsis: Fetch stashed document using ${stashed_id}
+    path: /p1_story_idx/_doc/${stashed_id}
+    method: GET
+    response:
+      status: [200]
+      payload:
+        found: true
+        _source:
+          tag: rust
+  - synopsis: Bulk ingest NDJSON records
+    path: /_bulk
+    method: POST
+    payload:
+      - { index: { _index: p1_story_idx, _id: s2 } }
+      - { title: "Second story doc", tag: quorix }
+    response:
+      status: 200
+      payload:
+        errors: false
+  - synopsis: Refresh story index
+    path: /p1_story_idx/_refresh
+    method: POST
+    status: 200
+  - synopsis: Search returns indexed documents
+    path: /p1_story_idx/_search
+    method: POST
+    payload:
+      query:
+        match_all: {}
+    response:
+      status: 200
+      payload:
+        timed_out: false
+        hits:
+          total:
+            value: 2
+  - synopsis: Unimplemented route returns 501 not_implemented_exception
+    path: /_plugins/_unimplemented_test
+    method: GET
+    response:
+      status: 501
+      payload:
+        status: 501
+        error:
+          type: not_implemented_exception
+epilogues:
+  - synopsis: Delete story index
+    path: /p1_story_idx
+    method: DELETE

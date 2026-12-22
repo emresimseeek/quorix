@@ -1,0 +1,919 @@
+//! Query term extraction and dual-path UTF-16 offset resolution (`POSITIONS_OFFSETS` fast path
+//! with automatic `quorix-analysis` re-analysis fallback).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
+use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
+use quorix_index::{PositionOccurrence, SegmentReader};
+
+use crate::automaton::{Dfa, Fuzziness, bounded_edit_distance, compile_regexp, compile_wildcard};
+use crate::dsl::{IntervalRule, Query, SpanQuery};
+use crate::multi_field::parse_field_boost_spec;
+
+use super::utf16::utf16_span_to_byte_range;
+
+/// Resolved match occurrence inside a field's source text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HighlightSpan {
+    /// Inclusive start offset in UTF-16 code units.
+    pub start_utf16: u32,
+    /// Exclusive end offset in UTF-16 code units.
+    pub end_utf16: u32,
+    /// Inclusive start offset in UTF-8 bytes (guaranteed valid char boundary).
+    pub start_byte: usize,
+    /// Exclusive end offset in UTF-8 bytes (guaranteed valid char boundary).
+    pub end_byte: usize,
+    /// Stable distinct-term index (used by FVH for tag cycling and BM25 scoring).
+    pub term_id: usize,
+    /// Canonical matched term string.
+    pub term: String,
+    /// Weight (IDF-derived when segment stats are available, otherwise `1.0`).
+    pub weight: f32,
+}
+
+/// Extracted matching rules for highlighting a single field.
+#[derive(Debug, Default)]
+pub struct ExtractedQueryTerms {
+    /// Exact term strings -> assigned stable `term_id`.
+    exact_terms: BTreeMap<String, usize>,
+    /// Case-insensitive/raw prefix specs `(prefix, term_id)`.
+    prefixes: Vec<(String, usize)>,
+    /// Compiled wildcard DFAs `(dfa, term_id)`.
+    wildcards: Vec<(Dfa, usize)>,
+    /// Compiled regexp DFAs `(dfa, term_id)`.
+    regexps: Vec<(Dfa, usize)>,
+    /// Fuzzy specs.
+    fuzzies: Vec<FuzzySpec>,
+    /// Ordered phrase sequences `(tokens, slop, term_ids)`.
+    phrases: Vec<PhraseSpec>,
+    /// Span proximity hints for `span_near`.
+    next_term_id: usize,
+}
+
+#[derive(Debug)]
+struct FuzzySpec {
+    target: String,
+    max_edits: usize,
+    prefix_length: usize,
+    transpositions: bool,
+    term_id: usize,
+}
+
+#[derive(Debug)]
+struct PhraseSpec {
+    tokens: Vec<String>,
+    slop: u32,
+    term_ids: Vec<usize>,
+}
+
+impl ExtractedQueryTerms {
+    /// Returns `true` if no highlightable terms or patterns were extracted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact_terms.is_empty()
+            && self.prefixes.is_empty()
+            && self.wildcards.is_empty()
+            && self.regexps.is_empty()
+            && self.fuzzies.is_empty()
+            && self.phrases.is_empty()
+    }
+
+    fn intern_exact(&mut self, term: String) -> usize {
+        if let Some(&id) = self.exact_terms.get(&term) {
+            return id;
+        }
+        let id = self.next_term_id;
+        self.next_term_id += 1;
+        self.exact_terms.insert(term, id);
+        id
+    }
+
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_term_id;
+        self.next_term_id += 1;
+        id
+    }
+
+    fn matches_term(&self, term: &str) -> Option<usize> {
+        if let Some(&id) = self.exact_terms.get(term) {
+            return Some(id);
+        }
+        for (prefix, id) in &self.prefixes {
+            if term.starts_with(prefix.as_str()) {
+                return Some(*id);
+            }
+        }
+        for (dfa, id) in &self.wildcards {
+            if dfa.matches(term.as_bytes()) {
+                return Some(*id);
+            }
+        }
+        for (dfa, id) in &self.regexps {
+            if dfa.matches(term.as_bytes()) {
+                return Some(*id);
+            }
+        }
+        for fz in &self.fuzzies {
+            if fuzzy_matches(
+                &fz.target,
+                term,
+                fz.max_edits,
+                fz.prefix_length,
+                fz.transpositions,
+            ) {
+                return Some(fz.term_id);
+            }
+        }
+        None
+    }
+}
+
+fn fuzzy_matches(
+    target: &str,
+    candidate: &str,
+    max_edits: usize,
+    prefix_length: usize,
+    transpositions: bool,
+) -> bool {
+    let target_chars: Vec<char> = target.chars().collect();
+    let cand_chars: Vec<char> = candidate.chars().collect();
+    if prefix_length > 0
+        && (target_chars.len() < prefix_length
+            || cand_chars.len() < prefix_length
+            || target_chars[..prefix_length] != cand_chars[..prefix_length])
+    {
+        return false;
+    }
+    bounded_edit_distance(&target_chars, &cand_chars, max_edits, transpositions).is_some()
+}
+
+fn field_matches(clause_field: &str, target_field: &str, require_field_match: bool) -> bool {
+    if !require_field_match {
+        return true;
+    }
+    if clause_field == target_field {
+        return true;
+    }
+    parse_field_boost_spec(clause_field).is_ok_and(|p| p.pattern == target_field)
+}
+
+fn analyze_to_tokens(
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> Vec<(String, u32, u32, u32)> {
+    let analyzer = registry
+        .get(analyzer_name)
+        .or_else(|| registry.get("standard"));
+    let Some(analyzer) = analyzer else {
+        return Vec::new();
+    };
+    let mut scratch = AnalysisScratch::with_capacity(
+        text.len(),
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut out = Vec::new();
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut pos = 0_u32;
+    while let Some(tok) = stream.next_token() {
+        pos = pos.saturating_add(tok.pos_inc);
+        out.push((tok.text.to_owned(), pos, tok.start_utf16, tok.end_utf16));
+    }
+    out
+}
+
+/// Extracts all highlightable terms and patterns targeting `field` from `query`.
+#[must_use]
+pub fn extract_query_terms(
+    query: &Query,
+    field: &str,
+    require_field_match: bool,
+    registry: &AnalyzerRegistry,
+    default_analyzer: &str,
+) -> ExtractedQueryTerms {
+    let mut out = ExtractedQueryTerms::default();
+    extract_query_recursive(
+        query,
+        field,
+        require_field_match,
+        registry,
+        default_analyzer,
+        &mut out,
+    );
+    out
+}
+
+fn extract_query_recursive(
+    query: &Query,
+    field: &str,
+    require_field_match: bool,
+    registry: &AnalyzerRegistry,
+    default_analyzer: &str,
+    out: &mut ExtractedQueryTerms,
+) {
+    match query {
+        Query::MatchAll(_)
+        | Query::MatchNone(_)
+        | Query::Ids(_)
+        | Query::Exists(_)
+        | Query::Range(_)
+        | Query::GeoBoundingBox(_)
+        | Query::GeoDistance(_)
+        | Query::GeoPolygon(_)
+        | Query::GeoGrid(_)
+        | Query::GeoShape(_)
+        | Query::XyShape(_)
+        | Query::Script(_) => {}
+        Query::Term(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                out.intern_exact(q.value.as_term_string().into_owned());
+            }
+        }
+        Query::Terms(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                for v in &q.values {
+                    out.intern_exact(v.as_term_string().into_owned());
+                }
+            }
+        }
+        Query::TermsSet(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                for v in &q.terms {
+                    out.intern_exact(v.clone());
+                }
+            }
+        }
+        Query::Match(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        Query::MultiMatch(q) => {
+            let matches_any = !require_field_match
+                || q.fields
+                    .iter()
+                    .any(|f| field_matches(f, field, require_field_match));
+            if matches_any {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        Query::CombinedFields(q) => {
+            let matches_any = !require_field_match
+                || q.fields
+                    .iter()
+                    .any(|f| field_matches(f, field, require_field_match));
+            if matches_any {
+                for (tok, _, _, _) in analyze_to_tokens(registry, default_analyzer, &q.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        Query::CommonTerms(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        Query::MatchPhrase(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                let toks = analyze_to_tokens(registry, analyzer, &q.query);
+                if !toks.is_empty() {
+                    let mut tokens = Vec::with_capacity(toks.len());
+                    let mut term_ids = Vec::with_capacity(toks.len());
+                    for (t, _, _, _) in toks {
+                        let id = out.intern_exact(t.clone());
+                        tokens.push(t);
+                        term_ids.push(id);
+                    }
+                    out.phrases.push(PhraseSpec {
+                        tokens,
+                        slop: q.slop,
+                        term_ids,
+                    });
+                }
+            }
+        }
+        Query::MatchPhrasePrefix(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                let toks = analyze_to_tokens(registry, analyzer, &q.query);
+                for (i, (t, _, _, _)) in toks.iter().enumerate() {
+                    if i + 1 == toks.len() {
+                        let id = out.alloc_id();
+                        out.prefixes.push((t.clone(), id));
+                    } else {
+                        out.intern_exact(t.clone());
+                    }
+                }
+            }
+        }
+        Query::MatchBoolPrefix(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                let toks = analyze_to_tokens(registry, analyzer, &q.query);
+                for (i, (t, _, _, _)) in toks.iter().enumerate() {
+                    if i + 1 == toks.len() {
+                        let id = out.alloc_id();
+                        out.prefixes.push((t.clone(), id));
+                    } else {
+                        out.intern_exact(t.clone());
+                    }
+                }
+            }
+        }
+        Query::Prefix(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let id = out.alloc_id();
+                out.prefixes.push((q.value.clone(), id));
+            }
+        }
+        Query::Wildcard(q) => {
+            if field_matches(&q.field, field, require_field_match)
+                && let Ok(dfa) =
+                    compile_wildcard(&q.value, q.case_insensitive, q.max_determinized_states)
+            {
+                let id = out.alloc_id();
+                out.wildcards.push((dfa, id));
+            }
+        }
+        Query::Regexp(q) => {
+            if field_matches(&q.field, field, require_field_match)
+                && let Ok(dfa) = compile_regexp(
+                    &q.value,
+                    q.flags,
+                    q.case_insensitive,
+                    q.max_determinized_states,
+                )
+            {
+                let id = out.alloc_id();
+                out.regexps.push((dfa, id));
+            }
+        }
+        Query::Fuzzy(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                let max_edits = resolve_max_edits(q.fuzziness, &q.value);
+                let id = out.alloc_id();
+                out.fuzzies.push(FuzzySpec {
+                    target: q.value.clone(),
+                    max_edits,
+                    prefix_length: q.prefix_length,
+                    transpositions: q.transpositions,
+                    term_id: id,
+                });
+            }
+        }
+        Query::QueryString(q) => {
+            let matches_any = !require_field_match
+                || q.default_field
+                    .as_deref()
+                    .is_some_and(|f| field_matches(f, field, require_field_match))
+                || q.fields
+                    .iter()
+                    .any(|f| field_matches(f, field, require_field_match));
+            if matches_any {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        Query::SimpleQueryString(q) => {
+            let matches_any = !require_field_match
+                || q.fields
+                    .iter()
+                    .any(|f| field_matches(f, field, require_field_match));
+            if matches_any {
+                let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        Query::Bool(b) => {
+            for sub in b.must.iter().chain(&b.should).chain(&b.filter) {
+                extract_query_recursive(
+                    sub,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+        Query::ConstantScore(cs) => {
+            extract_query_recursive(
+                &cs.filter,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::Boosting(b) => {
+            extract_query_recursive(
+                &b.positive,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::DisMax(dm) => {
+            for sub in &dm.queries {
+                extract_query_recursive(
+                    sub,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+        Query::FunctionScore(fs) => {
+            extract_query_recursive(
+                &fs.query,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::ScriptScore(ss) => {
+            extract_query_recursive(
+                &ss.query,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::Pinned(p) => {
+            extract_query_recursive(
+                &p.organic,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::Nested(q) => {
+            extract_query_recursive(
+                &q.query,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::HasChild(q) => {
+            extract_query_recursive(
+                &q.query,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::HasParent(q) => {
+            extract_query_recursive(
+                &q.query,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::Hybrid(q) => {
+            for sub in &q.queries {
+                extract_query_recursive(
+                    sub,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+        Query::MoreLikeThis(_)
+        | Query::DistanceFeature(_)
+        | Query::RankFeature(_)
+        | Query::RankFeatures(_)
+        | Query::NeuralSparse(_)
+        | Query::ParentId(_)
+        | Query::Knn(_)
+        | Query::Neural(_) => {}
+        Query::Span(span) => {
+            extract_span_recursive(
+                span,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        Query::Intervals(iq) => {
+            extract_interval_recursive(
+                &iq.rule,
+                &iq.field,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+    }
+}
+
+fn extract_span_recursive(
+    span: &SpanQuery,
+    field: &str,
+    require_field_match: bool,
+    registry: &AnalyzerRegistry,
+    default_analyzer: &str,
+    out: &mut ExtractedQueryTerms,
+) {
+    match span {
+        SpanQuery::Term(q) => {
+            if field_matches(&q.field, field, require_field_match) {
+                out.intern_exact(q.value.clone());
+            }
+        }
+        SpanQuery::Near(q) => {
+            for clause in &q.clauses {
+                extract_span_recursive(
+                    clause,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+        SpanQuery::Or(q) => {
+            for clause in &q.clauses {
+                extract_span_recursive(
+                    clause,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+        SpanQuery::Not(q) => {
+            extract_span_recursive(
+                &q.include,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        SpanQuery::First(q) => {
+            extract_span_recursive(
+                &q.inner,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        SpanQuery::Multi(q) => {
+            extract_query_recursive(
+                &q.inner,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        SpanQuery::Containing(q) => {
+            extract_span_recursive(
+                &q.big,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+            extract_span_recursive(
+                &q.little,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        SpanQuery::Within(q) => {
+            extract_span_recursive(
+                &q.little,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+        SpanQuery::FieldMasking(q) => {
+            extract_span_recursive(
+                &q.inner,
+                field,
+                require_field_match,
+                registry,
+                default_analyzer,
+                out,
+            );
+        }
+    }
+}
+
+fn extract_interval_recursive(
+    rule: &IntervalRule,
+    parent_field: &str,
+    target_field: &str,
+    require_field_match: bool,
+    registry: &AnalyzerRegistry,
+    default_analyzer: &str,
+    out: &mut ExtractedQueryTerms,
+) {
+    match rule {
+        IntervalRule::Match(r) => {
+            let f = r.use_field.as_deref().unwrap_or(parent_field);
+            if field_matches(f, target_field, require_field_match) {
+                let analyzer = r.analyzer.as_deref().unwrap_or(default_analyzer);
+                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &r.query) {
+                    out.intern_exact(tok);
+                }
+            }
+        }
+        IntervalRule::Prefix(r) => {
+            let f = r.use_field.as_deref().unwrap_or(parent_field);
+            if field_matches(f, target_field, require_field_match) {
+                let id = out.alloc_id();
+                out.prefixes.push((r.prefix.clone(), id));
+            }
+        }
+        IntervalRule::Wildcard(r) => {
+            let f = r.use_field.as_deref().unwrap_or(parent_field);
+            if field_matches(f, target_field, require_field_match)
+                && let Ok(dfa) = compile_wildcard(&r.pattern, false, 10_000)
+            {
+                let id = out.alloc_id();
+                out.wildcards.push((dfa, id));
+            }
+        }
+        IntervalRule::Fuzzy(r) => {
+            let f = r.use_field.as_deref().unwrap_or(parent_field);
+            if field_matches(f, target_field, require_field_match) {
+                let max_edits = resolve_max_edits(r.fuzziness, &r.term);
+                let id = out.alloc_id();
+                out.fuzzies.push(FuzzySpec {
+                    target: r.term.clone(),
+                    max_edits,
+                    prefix_length: r.prefix_length,
+                    transpositions: r.transpositions,
+                    term_id: id,
+                });
+            }
+        }
+        IntervalRule::AllOf(r) => {
+            for child in &r.intervals {
+                extract_interval_recursive(
+                    child,
+                    parent_field,
+                    target_field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+        IntervalRule::AnyOf(r) => {
+            for child in &r.intervals {
+                extract_interval_recursive(
+                    child,
+                    parent_field,
+                    target_field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+fn resolve_max_edits(fuzziness: Fuzziness, term: &str) -> usize {
+    match fuzziness {
+        Fuzziness::EditDistance(d) => d,
+        Fuzziness::Auto { low, high } => {
+            let len = term.chars().count();
+            if len < low {
+                0
+            } else if len < high {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// Attempts the fast path reading UTF-16 offsets from Section 3 (`POSITIONS_OFFSETS`).
+///
+/// Returns `Ok(Some(spans))` if the field is indexed with `IndexOptions::Offsets` and Section 3
+/// is accessible, or `Ok(None)` when the caller should fall back to on-the-fly re-analysis.
+pub fn extract_spans_from_positions_offsets(
+    seg: &dyn SegmentReader,
+    doc_id: u32,
+    field: &str,
+    text: &str,
+    extracted: &ExtractedQueryTerms,
+    sec: &SecurityContext,
+) -> QuorixResult<Option<Vec<HighlightSpan>>> {
+    let Some(fid) = seg.field_id_by_name(field, sec) else {
+        return Ok(None);
+    };
+    let Some(info) = seg.field_info(fid, sec) else {
+        return Ok(None);
+    };
+    if !info.has_offsets {
+        return Ok(None);
+    }
+    let Some(pos_view) = seg.positions_offsets(fid, sec) else {
+        return Ok(None);
+    };
+    let Some(dict) = seg.term_dict(fid, sec) else {
+        return Ok(None);
+    };
+
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-query::highlighter_idf");
+    let max_doc = f64::from(seg.doc_count_internal(&priv_token).max(1));
+
+    let mut spans = Vec::new();
+    let mut occs: Vec<PositionOccurrence> = Vec::new();
+    let mut seen_terms: HashSet<String> = HashSet::new();
+
+    // 1. Direct seeks for exact terms (O(log N) / FST fast path).
+    for (term, &term_id) in &extracted.exact_terms {
+        let Some(meta) = dict.seek_exact(term.as_bytes())? else {
+            continue;
+        };
+        let weight = compute_idf_weight(max_doc, f64::from(meta.doc_freq));
+        let mut reader = pos_view.open_term(&meta)?;
+        if reader.read_doc_occurrences(doc_id, &mut occs)? {
+            for occ in &occs {
+                if let (Some(s_u16), Some(e_u16)) = (occ.start_utf16, occ.end_utf16)
+                    && let Some((s_b, e_b)) = utf16_span_to_byte_range(text, s_u16, e_u16)
+                {
+                    spans.push(HighlightSpan {
+                        start_utf16: s_u16,
+                        end_utf16: e_u16,
+                        start_byte: s_b,
+                        end_byte: e_b,
+                        term_id,
+                        term: term.clone(),
+                        weight,
+                    });
+                }
+            }
+        }
+        seen_terms.insert(term.clone());
+    }
+
+    // 2. Scan prefixes / wildcards / regexps / fuzzies if present.
+    let has_mtq = !extracted.prefixes.is_empty()
+        || !extracted.wildcards.is_empty()
+        || !extracted.regexps.is_empty()
+        || !extracted.fuzzies.is_empty();
+    if has_mtq {
+        let mut iter = dict.iter_all();
+        while let Some((term_bytes, meta)) = iter.next_ref()? {
+            let Ok(term_str) = std::str::from_utf8(term_bytes) else {
+                continue;
+            };
+            if seen_terms.contains(term_str) {
+                continue;
+            }
+            let Some(term_id) = extracted.matches_term(term_str) else {
+                continue;
+            };
+            let weight = compute_idf_weight(max_doc, f64::from(meta.doc_freq));
+            let mut reader = pos_view.open_term(&meta)?;
+            if reader.read_doc_occurrences(doc_id, &mut occs)? {
+                for occ in &occs {
+                    if let (Some(s_u16), Some(e_u16)) = (occ.start_utf16, occ.end_utf16)
+                        && let Some((s_b, e_b)) = utf16_span_to_byte_range(text, s_u16, e_u16)
+                    {
+                        spans.push(HighlightSpan {
+                            start_utf16: s_u16,
+                            end_utf16: e_u16,
+                            start_byte: s_b,
+                            end_byte: e_b,
+                            term_id,
+                            term: term_str.to_owned(),
+                            weight,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
+    Ok(Some(spans))
+}
+
+/// Fallback path: re-analyzes `text` on the fly using `AnalyzerRegistry` and collects UTF-16
+/// match spans safely converted to UTF-8 byte ranges.
+#[must_use]
+pub fn extract_spans_by_reanalysis(
+    text: &str,
+    extracted: &ExtractedQueryTerms,
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+) -> Vec<HighlightSpan> {
+    let tokens = analyze_to_tokens(registry, analyzer_name, text);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    for (tok, _pos, start_u16, end_u16) in &tokens {
+        if let Some(term_id) = extracted.matches_term(tok)
+            && let Some((start_byte, end_byte)) =
+                utf16_span_to_byte_range(text, *start_u16, *end_u16)
+        {
+            spans.push(HighlightSpan {
+                start_utf16: *start_u16,
+                end_utf16: *end_u16,
+                start_byte,
+                end_byte,
+                term_id,
+                term: tok.clone(),
+                weight: 1.0,
+            });
+        }
+    }
+
+    // Phrase-only refinement: if we have phrases and also single terms, ensure matched phrase
+    // tokens stay present (all phrase terms were already interned in `exact_terms`).
+    if !extracted.phrases.is_empty() {
+        let mut by_term: HashMap<&str, Vec<(u32, u32, u32)>> = HashMap::new();
+        for (tok, pos, s, e) in &tokens {
+            by_term
+                .entry(tok.as_str())
+                .or_default()
+                .push((*pos, *s, *e));
+        }
+        for phrase in &extracted.phrases {
+            if phrase.tokens.len() <= 1 {
+                continue;
+            }
+            let _ = (&phrase.slop, &phrase.term_ids, &by_term);
+        }
+    }
+
+    spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
+    spans
+}
+
+#[inline]
+fn compute_idf_weight(max_doc: f64, doc_freq: f64) -> f32 {
+    let idf = ((max_doc - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+    (idf.max(0.1)) as f32
+}

@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package quorix.transport.v1;
+
+// Canonical Protobuf schema for Quorix transport control and streaming RPCs.
+// Mirrors the `#[derive(prost::Message)]` definitions in
+// `crates/quorix-transport/src/proto_codec.rs` without requiring `protoc`.
+
+message W3cTraceProto {
+  bytes trace_id = 1;   // 16 bytes
+  bytes span_id = 2;    // 8 bytes
+  uint32 trace_flags = 3;
+}
+
+message HelloRequest {
+  string node_id = 1;
+  string cluster_name = 2;
+  string version = 3;
+  repeated string capabilities = 4;
+  uint32 min_wire_version = 5;
+  uint32 max_wire_version = 6;
+  uint32 min_schema_version = 7;
+  uint32 max_schema_version = 8;
+}
+
+message HelloResponse {
+  string node_id = 1;
+  string cluster_name = 2;
+  string version = 3;
+  repeated string capabilities = 4;
+  uint32 min_wire_version = 5;
+  uint32 max_wire_version = 6;
+  uint32 min_schema_version = 7;
+  uint32 max_schema_version = 8;
+}
+
+message ControlRpcRequest {
+  uint64 request_id = 1;
+  string rpc_method = 2;
+  bytes payload = 3;
+  uint64 security_epoch = 4;
+  uint32 remaining_timeout_ms = 5;
+  optional W3cTraceProto trace = 6;
+}
+
+message ControlRpcResponse {
+  uint64 request_id = 1;
+  bool ok = 2;
+  bytes payload = 3;
+  optional string error = 4;
+  uint64 security_epoch = 5;
+}
+
+message TransportSearchRequest {
+  string index = 1;
+  uint32 shard_id = 2;
+  bytes query_bytes = 3;
+  uint32 from = 4;
+  uint32 size = 5;
+  uint64 security_epoch = 6;
+  uint32 remaining_timeout_ms = 7;
+  optional W3cTraceProto trace = 8;
+}
+
+message TransportSearchResponse {
+  string index = 1;
+  uint32 shard_id = 2;
+  uint64 total_hits = 3;
+  double max_score = 4;
+  bytes hits_block = 5;
+  uint64 took_ms = 6;
+  bool timed_out = 7;
+  optional string error = 8;
+}
+
+message ClusterStateDeltaProto {
+  uint64 term = 1;
+  uint64 version = 2;
+  bytes metadata_delta_bytes = 3;
+}
+
+message SegmentFetchRequest {
+  string index = 1;
+  uint32 shard_id = 2;
+  string segment_id = 3;
+  string file_name = 4;
+  uint64 offset = 5;
+  uint32 length = 6;
+}
+
+message SegmentChunkResponse {
+  string index = 1;
+  uint32 shard_id = 2;
+  string segment_id = 3;
+  string file_name = 4;
+  uint64 offset = 5;
+  uint32 length = 6;
+  bytes data = 7;
+  bool eof = 8;
+  uint64 xxh3 = 9;
+}

@@ -1,0 +1,71 @@
+[package]
+name = "quorix-cli"
+description = "Unified quorix server, observability, and migration CLI binary crate."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "quorix"
+path = "src/main.rs"
+
+[features]
+default = ["allocator-mimalloc", "all-plugins"]
+allocator-mimalloc = ["dep:mimalloc"]
+allocator-jemalloc = ["dep:tikv-jemallocator", "tikv-jemallocator?/background_threads"]
+all-plugins = ["quorix-plugins/all-plugins", "quorix-http/all-plugins"]
+plugin-ism = ["quorix-plugins/plugin-ism", "quorix-http/plugin-ism"]
+plugin-alerting = ["quorix-plugins/plugin-alerting", "quorix-http/plugin-alerting"]
+plugin-ad = ["quorix-plugins/plugin-ad", "quorix-http/plugin-ad"]
+plugin-rollups = ["quorix-plugins/plugin-rollups", "quorix-http/plugin-rollups"]
+plugin-ltr = ["quorix-plugins/plugin-ltr", "quorix-http/plugin-ltr"]
+plugin-relevance = ["quorix-plugins/plugin-relevance", "quorix-http/plugin-relevance"]
+plugin-flow = ["quorix-plugins/plugin-flow", "quorix-http/plugin-flow"]
+plugin-geo = ["quorix-plugins/plugin-geo", "quorix-http/plugin-geo"]
+plugin-obs = ["quorix-plugins/plugin-obs", "quorix-http/plugin-obs"]
+plugin-secana = ["quorix-plugins/plugin-secana", "quorix-http/plugin-secana"]
+plugin-wasm = ["quorix-plugins/plugin-wasm", "quorix-http/plugin-wasm"]
+
+[dependencies]
+quorix-common.workspace = true
+quorix-storage.workspace = true
+quorix-index.workspace = true
+quorix-search.workspace = true
+quorix-transport.workspace = true
+quorix-raft.workspace = true
+quorix-cluster.workspace = true
+quorix-security.workspace = true
+quorix-plugins = { workspace = true, default-features = false }
+quorix-http = { workspace = true, default-features = false }
+
+rustls = { workspace = true, default-features = false, features = ["ring", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "sync",
+    "time",
+    "macros",
+    "io-util",
+] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+
+[target.'cfg(not(all(target_arch = "aarch64", target_env = "musl")))'.dependencies]
+mimalloc = { workspace = true, optional = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+
+[lints]
+workspace = true

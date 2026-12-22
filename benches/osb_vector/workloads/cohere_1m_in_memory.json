@@ -1,0 +1,27 @@
+{
+  "target_index_name": "cohere_1m_in_memory",
+  "dimension": 768,
+  "space_type": "cosinesimil",
+  "mode": "in_memory",
+  "corpus_size": 1000000,
+  "query_count": 1000,
+  "bulk_size": 500,
+  "engine": "hnsw_rabitq_osq",
+  "hnsw_parameters": {
+    "m": 16,
+    "ef_construction": 200,
+    "ef_search": 128
+  },
+  "queries": [
+    { "name": "unfiltered_k10", "k": 10 },
+    { "name": "unfiltered_k100", "k": 100 },
+    { "name": "filtered_10pct_k10", "k": 10, "filter_selectivity": 0.10 },
+    { "name": "hybrid_rrf_k10", "k": 10, "fusion": "rrf" }
+  ],
+  "kpi_targets": {
+    "min_recall_at_10": 0.95,
+    "min_qps_speedup": 2.0,
+    "max_rss_ratio": 0.333,
+    "max_p99_ratio": 0.50
+  }
+}

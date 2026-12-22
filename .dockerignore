@@ -1,0 +1,14 @@
+# Build context for the Docker images: skip VCS data, build output and local files.
+.git
+.github
+/target
+/dist
+/tmp
+/docs
+/spec
+/fuzz
+.DS_Store
+.env
+.env.*
+.idea
+.vscode

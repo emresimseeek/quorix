@@ -1,0 +1,1450 @@
+//! Lightweight 3-plane TCP+TLS 1.3 stream multiplexer.
+//!
+//! A single TLS 1.3 connection carries many logical stream IDs. Every frame has a
+//! fixed 12-byte little-endian header:
+//!
+//! | Offset | Size | Field                     |
+//! |--------|------|---------------------------|
+//! | 0      | 1    | protocol version (`1`)    |
+//! | 1      | 1    | frame kind                |
+//! | 2..4   | 2    | flags (reserved, `0`)     |
+//! | 4..8   | 4    | `stream_id` (`u32`)       |
+//! | 8..12  | 4    | payload length (`u32`)    |
+//! | 12..   | ..   | payload bytes             |
+//!
+//! DATA frames are sender flow-controlled by a per-stream receive credit window
+//! (default 256 KiB). Receivers replenish credit with `WINDOW_UPDATE` frames only as
+//! the application consumes bytes, so a stalled consumer on one stream never blocks
+//! sibling streams sharing the same TCP+TLS connection. `CANCEL_STREAM` carries a
+//! 32-bit error code and cancels exactly one logical stream without closing the TLS
+//! connection.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use quorix_common::{QuorixError, QuorixResult};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, mpsc, watch};
+
+/// Mux protocol version encoded in every frame header.
+pub const MUX_PROTOCOL_VERSION: u8 = 1;
+
+/// Fixed mux frame header length in bytes.
+pub const MUX_FRAME_HEADER_LEN: usize = 12;
+
+/// Default per-stream credit window (256 KiB).
+pub const DEFAULT_STREAM_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Default maximum DATA payload carried by a single mux frame (64 KiB).
+pub const DEFAULT_MAX_DATA_FRAME_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound on any mux frame payload (1 MiB).
+pub const MAX_MUX_FRAME_PAYLOAD_LEN: usize = 1024 * 1024;
+
+/// Stream cancellation error code: cancelled by the coordinator/user.
+pub const MUX_ERR_CANCELLED: u32 = 0x0051_0001;
+
+/// Stream cancellation error code: monotonic timeout budget expired.
+pub const MUX_ERR_TIMEOUT: u32 = 0x0051_0002;
+
+/// Mux flow-control tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuxConfig {
+    /// Per-stream receive credit window in bytes.
+    pub stream_window_bytes: u32,
+    /// Maximum DATA payload per mux frame.
+    pub max_data_frame_bytes: usize,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            stream_window_bytes: DEFAULT_STREAM_WINDOW_BYTES,
+            max_data_frame_bytes: DEFAULT_MAX_DATA_FRAME_BYTES,
+        }
+    }
+}
+
+/// Stream multiplexer frame kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MuxFrameKind {
+    /// Stream payload bytes (consumes per-stream send credit).
+    Data = 1,
+    /// Replenishes the peer's send credit by the little-endian `u32` payload.
+    WindowUpdate = 2,
+    /// Cancels one stream; payload is the little-endian `u32` error code.
+    CancelStream = 3,
+    /// Clean half-close / end-of-stream.
+    Fin = 4,
+    /// Connection keepalive probe.
+    Ping = 5,
+    /// Connection keepalive reply echoing the PING payload.
+    Pong = 6,
+}
+
+impl MuxFrameKind {
+    /// Parses a wire frame kind byte.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Data),
+            2 => Some(Self::WindowUpdate),
+            3 => Some(Self::CancelStream),
+            4 => Some(Self::Fin),
+            5 => Some(Self::Ping),
+            6 => Some(Self::Pong),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded multiplexer frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxFrame {
+    /// Frame kind.
+    pub kind: MuxFrameKind,
+    /// Logical stream identifier (`0` for connection-level PING/PONG).
+    pub stream_id: u32,
+    /// Frame payload bytes.
+    pub payload: Vec<u8>,
+}
+
+impl MuxFrame {
+    /// Creates a mux frame.
+    #[must_use]
+    pub fn new(kind: MuxFrameKind, stream_id: u32, payload: Vec<u8>) -> Self {
+        Self {
+            kind,
+            stream_id,
+            payload,
+        }
+    }
+
+    /// Creates a `WINDOW_UPDATE` frame carrying `credited_bytes`.
+    #[must_use]
+    pub fn window_update(stream_id: u32, credited_bytes: u32) -> Self {
+        Self::new(
+            MuxFrameKind::WindowUpdate,
+            stream_id,
+            credited_bytes.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Creates a `CANCEL_STREAM` frame carrying `error_code`.
+    #[must_use]
+    pub fn cancel_stream(stream_id: u32, error_code: u32) -> Self {
+        Self::new(
+            MuxFrameKind::CancelStream,
+            stream_id,
+            error_code.to_le_bytes().to_vec(),
+        )
+    }
+
+    /// Returns the little-endian `u32` payload for control frames carrying one.
+    pub fn u32_payload(&self) -> QuorixResult<u32> {
+        let bytes: [u8; 4] = self.payload.as_slice().try_into().map_err(|_| {
+            protocol_error(format!(
+                "mux frame {:?} requires a 4-byte payload, got {} bytes",
+                self.kind,
+                self.payload.len()
+            ))
+        })?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// Encodes this frame into its wire representation.
+    pub fn encode(&self) -> QuorixResult<Vec<u8>> {
+        encode_mux_frame(self)
+    }
+}
+
+fn protocol_error(reason: impl Into<String>) -> QuorixError {
+    QuorixError::Parsing {
+        reason: reason.into(),
+        line: None,
+        col: None,
+        caused_by: None,
+    }
+}
+
+fn io_error(reason: impl Into<String>) -> QuorixError {
+    QuorixError::Io {
+        reason: reason.into(),
+        caused_by: None,
+    }
+}
+
+fn would_block(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::WouldBlock
+}
+
+fn validate_frame_fields(kind: MuxFrameKind, stream_id: u32, payload: &[u8]) -> QuorixResult<()> {
+    match kind {
+        MuxFrameKind::Data => {
+            if stream_id == 0 {
+                return Err(protocol_error("DATA frame must carry a non-zero stream_id"));
+            }
+        }
+        MuxFrameKind::Fin => {
+            if stream_id == 0 {
+                return Err(protocol_error("FIN frame must carry a non-zero stream_id"));
+            }
+            if !payload.is_empty() {
+                return Err(protocol_error("FIN frame must not carry a payload"));
+            }
+        }
+        MuxFrameKind::WindowUpdate | MuxFrameKind::CancelStream => {
+            if stream_id == 0 {
+                return Err(protocol_error(format!(
+                    "{kind:?} frame must carry a non-zero stream_id"
+                )));
+            }
+            if payload.len() != 4 {
+                return Err(protocol_error(format!(
+                    "{kind:?} frame requires a 4-byte payload, got {} bytes",
+                    payload.len()
+                )));
+            }
+        }
+        MuxFrameKind::Ping | MuxFrameKind::Pong => {
+            if stream_id != 0 {
+                return Err(protocol_error(format!(
+                    "{kind:?} frame must use stream_id 0, got {stream_id}"
+                )));
+            }
+        }
+    }
+    if payload.len() > MAX_MUX_FRAME_PAYLOAD_LEN {
+        return Err(protocol_error(format!(
+            "mux frame payload ({} bytes) exceeds maximum ({MAX_MUX_FRAME_PAYLOAD_LEN} bytes)",
+            payload.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Encodes a [`MuxFrame`] into its exact wire bytes.
+pub fn encode_mux_frame(frame: &MuxFrame) -> QuorixResult<Vec<u8>> {
+    validate_frame_fields(frame.kind, frame.stream_id, &frame.payload)?;
+    let payload_len = u32::try_from(frame.payload.len()).map_err(|_| {
+        protocol_error(format!(
+            "mux frame payload ({} bytes) exceeds u32::MAX",
+            frame.payload.len()
+        ))
+    })?;
+    let mut out = Vec::with_capacity(MUX_FRAME_HEADER_LEN + frame.payload.len());
+    out.push(MUX_PROTOCOL_VERSION);
+    out.push(frame.kind as u8);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&frame.stream_id.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&frame.payload);
+    Ok(out)
+}
+
+/// Decodes a complete wire mux frame, rejecting trailing bytes.
+pub fn decode_mux_frame(bytes: &[u8]) -> QuorixResult<MuxFrame> {
+    let (frame, used) =
+        parse_mux_frame(bytes)?.ok_or_else(|| protocol_error("truncated mux frame header"))?;
+    if used != bytes.len() {
+        return Err(protocol_error(format!(
+            "unexpected trailing mux frame bytes: {} extra bytes",
+            bytes.len().saturating_sub(used)
+        )));
+    }
+    Ok(frame)
+}
+
+/// Parses one mux frame from `bytes`, returning `None` when more bytes are needed.
+pub fn parse_mux_frame(bytes: &[u8]) -> QuorixResult<Option<(MuxFrame, usize)>> {
+    if bytes.len() < MUX_FRAME_HEADER_LEN {
+        return Ok(None);
+    }
+    if bytes[0] != MUX_PROTOCOL_VERSION {
+        return Err(protocol_error(format!(
+            "unsupported mux protocol version {}",
+            bytes[0]
+        )));
+    }
+    let kind = MuxFrameKind::from_u8(bytes[1])
+        .ok_or_else(|| protocol_error(format!("unknown mux frame kind {}", bytes[1])))?;
+    let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
+    if flags != 0 {
+        return Err(protocol_error(format!(
+            "unsupported mux frame flags 0x{flags:04x}"
+        )));
+    }
+    let stream_id = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let payload_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if payload_len > MAX_MUX_FRAME_PAYLOAD_LEN {
+        return Err(protocol_error(format!(
+            "mux frame payload ({payload_len} bytes) exceeds maximum ({MAX_MUX_FRAME_PAYLOAD_LEN} bytes)"
+        )));
+    }
+    let total = MUX_FRAME_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| protocol_error("mux frame length overflow"))?;
+    if bytes.len() < total {
+        return Ok(None);
+    }
+    let payload = bytes[MUX_FRAME_HEADER_LEN..total].to_vec();
+    validate_frame_fields(kind, stream_id, &payload)?;
+    Ok(Some((
+        MuxFrame {
+            kind,
+            stream_id,
+            payload,
+        },
+        total,
+    )))
+}
+
+fn cancel_error(code: u32) -> QuorixError {
+    if code == MUX_ERR_TIMEOUT {
+        QuorixError::Timeout {
+            reason: "TCP+TLS stream timed out".to_owned(),
+        }
+    } else {
+        QuorixError::TaskCancelled {
+            reason: format!("TCP+TLS stream cancelled (code 0x{code:08x})"),
+        }
+    }
+}
+
+/// Returns whether stream `stream_id` is client-initiated (odd).
+const fn is_client_stream(stream_id: u32) -> bool {
+    stream_id % 2 == 1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuxRole {
+    Client,
+    Server,
+}
+
+struct StreamInner {
+    inbound: VecDeque<u8>,
+    inbound_finished: bool,
+    cancelled: Option<u32>,
+    closed: Option<String>,
+    send_credit: u32,
+    local_finished: bool,
+    local_cancel_sent: bool,
+}
+
+struct StreamState {
+    inner: Mutex<StreamInner>,
+    notify: Notify,
+}
+
+impl StreamState {
+    fn new(window_bytes: u32) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(StreamInner {
+                inbound: VecDeque::new(),
+                inbound_finished: false,
+                cancelled: None,
+                closed: None,
+                send_credit: window_bytes.max(1),
+                local_finished: false,
+                local_cancel_sent: false,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct SessionStreams {
+    active: HashMap<u32, Arc<StreamState>>,
+    tombstones: HashSet<u32>,
+}
+
+struct SessionCore {
+    role: MuxRole,
+    config: MuxConfig,
+    next_stream_id: AtomicU32,
+    streams: Mutex<SessionStreams>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    incoming_tx: mpsc::UnboundedSender<MuxStream>,
+    shutdown_tx: watch::Sender<bool>,
+    closed: AtomicBool,
+    closed_reason: Mutex<Option<String>>,
+    closed_notify: Notify,
+}
+
+impl SessionCore {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn closed_reason(&self) -> String {
+        self.closed_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| "connection closed".to_owned())
+    }
+
+    fn send_frame(&self, frame: MuxFrame) -> QuorixResult<()> {
+        if self.is_closed() {
+            return Err(io_error(format!(
+                "TCP+TLS connection closed: {}",
+                self.closed_reason()
+            )));
+        }
+        let encoded = frame.encode()?;
+        self.out_tx.send(encoded).map_err(|_| {
+            io_error(format!(
+                "TCP+TLS connection actor stopped: {}",
+                self.closed_reason()
+            ))
+        })
+    }
+
+    fn mark_closed(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        {
+            let mut slot = self
+                .closed_reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason.clone());
+            }
+        }
+        self.closed.store(true, Ordering::Release);
+        let states: Vec<Arc<StreamState>> = {
+            let streams = self
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            streams.active.values().map(Arc::clone).collect::<Vec<_>>()
+        };
+        for state in states {
+            {
+                let mut inner = state.lock();
+                if inner.closed.is_none() {
+                    inner.closed = Some(reason.clone());
+                }
+            }
+            state.notify.notify_waiters();
+        }
+        self.closed_notify.notify_waiters();
+    }
+
+    fn release_stream(&self, stream_id: u32) {
+        let state = {
+            let mut streams = self
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            streams.tombstones.insert(stream_id);
+            streams.active.remove(&stream_id)
+        };
+        if let Some(state) = state {
+            state.notify.notify_waiters();
+        }
+    }
+}
+
+/// A multiplexed, flow-controlled bidirectional byte stream over TLS 1.3.
+pub struct MuxStream {
+    core: Arc<SessionCore>,
+    id: u32,
+    state: Arc<StreamState>,
+}
+
+impl std::fmt::Debug for MuxStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuxStream")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Cloneable cancellation observer for a [`MuxStream`].
+pub struct StreamControl {
+    state: Arc<StreamState>,
+}
+
+impl StreamControl {
+    /// Waits until the peer sends `CANCEL_STREAM` for this stream (or the
+    /// connection closes) and returns the cancellation error code.
+    pub async fn wait_remote_cancel(&self) -> u32 {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let inner = self.state.lock();
+                if let Some(code) = inner.cancelled {
+                    return code;
+                }
+                if inner.closed.is_some() {
+                    return MUX_ERR_CANCELLED;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl MuxStream {
+    fn new(core: Arc<SessionCore>, id: u32, state: Arc<StreamState>) -> Self {
+        Self { core, id, state }
+    }
+
+    /// Returns this logical stream's identifier.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Returns a cloneable cancellation observer for this stream.
+    #[must_use]
+    pub fn control(&self) -> StreamControl {
+        StreamControl {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Sends `CANCEL_STREAM` for this stream only, leaving the TLS connection intact.
+    pub fn cancel(&self, error_code: u32) {
+        let should_send = {
+            let mut inner = self.state.lock();
+            if inner.cancelled.is_none() {
+                inner.cancelled = Some(error_code);
+            }
+            let send = !inner.local_cancel_sent;
+            inner.local_cancel_sent = true;
+            send
+        };
+        self.state.notify.notify_waiters();
+        if should_send {
+            let _ = self
+                .core
+                .send_frame(MuxFrame::cancel_stream(self.id, error_code));
+        }
+    }
+
+    /// Returns `true` when this stream was cancelled locally or by the peer.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.state.lock().cancelled.is_some()
+    }
+
+    /// Returns the cancellation code when this stream was cancelled.
+    #[must_use]
+    pub fn cancel_code(&self) -> Option<u32> {
+        self.state.lock().cancelled
+    }
+
+    /// Sends FIN on the outbound half of this stream (idempotent).
+    pub fn finish(&self) -> QuorixResult<()> {
+        {
+            let mut inner = self.state.lock();
+            if inner.local_finished {
+                return Ok(());
+            }
+            inner.local_finished = true;
+        }
+        self.core
+            .send_frame(MuxFrame::new(MuxFrameKind::Fin, self.id, Vec::new()))
+    }
+
+    /// Writes all of `data`, chunked and paced by the per-stream credit window.
+    pub async fn write_all(&self, data: &[u8]) -> QuorixResult<()> {
+        let max_frame = self.core.config.max_data_frame_bytes.max(1);
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let available = {
+                let mut inner = self.state.lock();
+                if let Some(code) = inner.cancelled {
+                    return Err(cancel_error(code));
+                }
+                if let Some(reason) = &inner.closed {
+                    return Err(io_error(format!("TCP+TLS stream closed: {reason}")));
+                }
+                if inner.send_credit == 0 {
+                    None
+                } else {
+                    let chunk = (data.len() - offset)
+                        .min(max_frame)
+                        .min(inner.send_credit as usize);
+                    inner.send_credit -= chunk as u32;
+                    Some(chunk)
+                }
+            };
+
+            let Some(chunk_len) = available else {
+                notified.await;
+                continue;
+            };
+
+            let payload = data[offset..offset + chunk_len].to_vec();
+            self.core
+                .send_frame(MuxFrame::new(MuxFrameKind::Data, self.id, payload))?;
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Reads available plaintext bytes, returning `0` after the peer's FIN.
+    pub async fn read(&self, buf: &mut [u8]) -> QuorixResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (read_len, window_credit) = loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.state.lock();
+                if let Some(code) = inner.cancelled {
+                    return Err(cancel_error(code));
+                }
+                if !inner.inbound.is_empty() {
+                    let n = buf.len().min(inner.inbound.len());
+                    let (front, back) = inner.inbound.as_slices();
+                    if n <= front.len() {
+                        buf[..n].copy_from_slice(&front[..n]);
+                    } else {
+                        let first = front.len();
+                        buf[..first].copy_from_slice(front);
+                        buf[first..n].copy_from_slice(&back[..n - first]);
+                    }
+                    inner.inbound.drain(..n);
+                    drop(inner);
+                    break (n, u32::try_from(n).unwrap_or(u32::MAX));
+                }
+                if inner.inbound_finished {
+                    return Ok(0);
+                }
+                if let Some(reason) = &inner.closed {
+                    return Err(io_error(format!("TCP+TLS stream closed: {reason}")));
+                }
+            }
+            notified.await;
+        };
+        if window_credit > 0 {
+            // Credit is replenished only once the application consumes bytes.
+            let _ = self
+                .core
+                .send_frame(MuxFrame::window_update(self.id, window_credit));
+        }
+        Ok(read_len)
+    }
+
+    /// Reads exactly `buf.len()` bytes, returning an error on premature EOF.
+    pub async fn read_exact(&self, mut buf: &mut [u8]) -> QuorixResult<()> {
+        while !buf.is_empty() {
+            let n = self.read(buf).await?;
+            if n == 0 {
+                return Err(io_error(
+                    "TCP+TLS mux stream reached FIN before expected bytes",
+                ));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        self.core.release_stream(self.id);
+    }
+}
+
+/// Multiplexed client/server connection over a single TCP+TLS 1.3 socket.
+pub struct MuxConnection {
+    core: Arc<SessionCore>,
+    incoming_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<MuxStream>>>,
+    remote_addr: SocketAddr,
+    alpn: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for MuxConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuxConnection")
+            .field("remote_addr", &self.remote_addr)
+            .field("alpn", &self.alpn)
+            .field("closed", &self.core.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MuxConnection {
+    fn build(
+        tls: TlsStream,
+        role: MuxRole,
+        config: MuxConfig,
+        remote_addr: SocketAddr,
+    ) -> Arc<Self> {
+        let alpn = tls.alpn_protocol();
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let first_id = match role {
+            MuxRole::Client => 1,
+            MuxRole::Server => 2,
+        };
+        let core = Arc::new(SessionCore {
+            role,
+            config,
+            next_stream_id: AtomicU32::new(first_id),
+            streams: Mutex::new(SessionStreams {
+                active: HashMap::new(),
+                tombstones: HashSet::new(),
+            }),
+            out_tx,
+            incoming_tx,
+            shutdown_tx,
+            closed: AtomicBool::new(false),
+            closed_reason: Mutex::new(None),
+            closed_notify: Notify::new(),
+        });
+        let connection = Arc::new(Self {
+            core: Arc::clone(&core),
+            incoming_rx: tokio::sync::Mutex::new(Some(incoming_rx)),
+            remote_addr,
+            alpn,
+        });
+        tokio::spawn(run_mux_actor(tls, core, out_rx, shutdown_rx));
+        connection
+    }
+
+    /// Returns the remote peer socket address.
+    #[must_use]
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    /// Returns the ALPN protocol negotiated by the TLS 1.3 handshake.
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.alpn.clone()
+    }
+
+    /// Returns `true` once the connection actor has stopped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.core.is_closed()
+    }
+
+    /// Returns the mux configuration for this connection.
+    #[must_use]
+    pub fn mux_config(&self) -> MuxConfig {
+        self.core.config
+    }
+
+    /// Opens a new client-initiated logical stream.
+    pub fn open_stream(&self) -> QuorixResult<MuxStream> {
+        if self.core.is_closed() {
+            return Err(io_error(format!(
+                "TCP+TLS connection closed: {}",
+                self.core.closed_reason()
+            )));
+        }
+        let id = self.core.next_stream_id.fetch_add(2, Ordering::Relaxed);
+        if id == 0 || id > u32::MAX - 1 {
+            return Err(QuorixError::Internal {
+                reason: "TCP+TLS stream identifier space exhausted".to_owned(),
+                caused_by: None,
+            });
+        }
+        let state = StreamState::new(self.core.config.stream_window_bytes);
+        {
+            let mut streams = self
+                .core
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.core.is_closed() {
+                return Err(io_error(format!(
+                    "TCP+TLS connection closed: {}",
+                    self.core.closed_reason()
+                )));
+            }
+            streams.active.insert(id, Arc::clone(&state));
+        }
+        Ok(MuxStream::new(Arc::clone(&self.core), id, state))
+    }
+
+    /// Accepts the next peer-initiated logical stream (server role only).
+    pub async fn accept(&self) -> Option<MuxStream> {
+        if self.core.role != MuxRole::Server {
+            return None;
+        }
+        let mut guard = self.incoming_rx.lock().await;
+        let receiver = guard.as_mut()?;
+        loop {
+            let notified = self.core.closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match receiver.try_recv() {
+                Ok(stream) => return Some(stream),
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            if self.core.is_closed() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                stream = receiver.recv() => return stream,
+                () = &mut notified => {
+                    if self.core.is_closed() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Closes the underlying TLS connection and wakes all waiting streams.
+    pub fn close(&self) {
+        let _ = self.core.shutdown_tx.send(true);
+        self.core.mark_closed("connection closed locally");
+    }
+}
+
+fn dispatch_frame(core: &Arc<SessionCore>, frame: MuxFrame) -> QuorixResult<()> {
+    match frame.kind {
+        MuxFrameKind::Data => {
+            let mut newly_accepted = None;
+            {
+                let mut streams = core
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(state) = streams.active.get(&frame.stream_id) {
+                    {
+                        let mut inner = state.lock();
+                        inner.inbound.extend(frame.payload.iter().copied());
+                    }
+                    state.notify.notify_waiters();
+                } else if core.role == MuxRole::Server
+                    && is_client_stream(frame.stream_id)
+                    && !streams.tombstones.contains(&frame.stream_id)
+                {
+                    let state = StreamState::new(core.config.stream_window_bytes);
+                    {
+                        let mut inner = state.lock();
+                        inner.inbound.extend(frame.payload.iter().copied());
+                    }
+                    streams.active.insert(frame.stream_id, Arc::clone(&state));
+                    newly_accepted = Some(MuxStream::new(Arc::clone(core), frame.stream_id, state));
+                }
+            }
+            if let Some(stream) = newly_accepted {
+                let _ = core.incoming_tx.send(stream);
+            }
+        }
+        MuxFrameKind::Fin => {
+            let mut newly_accepted = None;
+            {
+                let mut streams = core
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(state) = streams.active.get(&frame.stream_id) {
+                    state.lock().inbound_finished = true;
+                    state.notify.notify_waiters();
+                } else if core.role == MuxRole::Server
+                    && is_client_stream(frame.stream_id)
+                    && !streams.tombstones.contains(&frame.stream_id)
+                {
+                    let state = StreamState::new(core.config.stream_window_bytes);
+                    state.lock().inbound_finished = true;
+                    streams.active.insert(frame.stream_id, Arc::clone(&state));
+                    newly_accepted = Some(MuxStream::new(Arc::clone(core), frame.stream_id, state));
+                }
+            }
+            if let Some(stream) = newly_accepted {
+                let _ = core.incoming_tx.send(stream);
+            }
+        }
+        MuxFrameKind::WindowUpdate => {
+            let delta = frame.u32_payload()?;
+            let streams = core
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = streams.active.get(&frame.stream_id) {
+                {
+                    let mut inner = state.lock();
+                    inner.send_credit = inner
+                        .send_credit
+                        .saturating_add(delta)
+                        .min(core.config.stream_window_bytes.max(1));
+                }
+                state.notify.notify_waiters();
+            }
+        }
+        MuxFrameKind::CancelStream => {
+            let code = frame.u32_payload()?;
+            let streams = core
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = streams.active.get(&frame.stream_id) {
+                {
+                    let mut inner = state.lock();
+                    if inner.cancelled.is_none() {
+                        inner.cancelled = Some(code);
+                    }
+                }
+                state.notify.notify_waiters();
+            }
+        }
+        MuxFrameKind::Ping => {
+            core.send_frame(MuxFrame::new(MuxFrameKind::Pong, 0, frame.payload))?;
+        }
+        MuxFrameKind::Pong => {}
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TLS 1.3 stream driver (rustls `Connection` + non-blocking `TcpStream`)
+// ---------------------------------------------------------------------------
+
+struct SocketReader<'a> {
+    sock: &'a TcpStream,
+}
+
+impl Read for SocketReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sock.try_read(buf)
+    }
+}
+
+struct SocketWriter<'a> {
+    sock: &'a TcpStream,
+}
+
+impl Write for SocketWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.sock.try_write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct TlsStream {
+    sock: TcpStream,
+    conn: rustls::Connection,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlushState {
+    wrote: bool,
+    would_block: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReadState {
+    read_any: bool,
+    would_block: bool,
+    eof: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrainState {
+    wrote: bool,
+    closed: bool,
+}
+
+enum ReadOnce {
+    Data,
+    WouldBlock,
+    Eof,
+}
+
+impl TlsStream {
+    fn new_client(
+        sock: TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+    ) -> QuorixResult<Self> {
+        let name = ServerName::try_from(server_name.to_owned()).map_err(|err| {
+            QuorixError::IllegalArgument {
+                reason: format!("invalid TLS server name {server_name:?}: {err}"),
+            }
+        })?;
+        let conn =
+            rustls::ClientConnection::new(config, name).map_err(|err| QuorixError::Internal {
+                reason: format!("failed to create TLS 1.3 client connection: {err}"),
+                caused_by: None,
+            })?;
+        Ok(Self {
+            sock,
+            conn: rustls::Connection::Client(conn),
+        })
+    }
+
+    fn new_server(sock: TcpStream, config: Arc<rustls::ServerConfig>) -> QuorixResult<Self> {
+        let conn = rustls::ServerConnection::new(config).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to create TLS 1.3 server connection: {err}"),
+            caused_by: None,
+        })?;
+        Ok(Self {
+            sock,
+            conn: rustls::Connection::Server(conn),
+        })
+    }
+
+    fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        match &self.conn {
+            rustls::Connection::Client(conn) => conn.alpn_protocol().map(<[u8]>::to_vec),
+            rustls::Connection::Server(conn) => conn.alpn_protocol().map(<[u8]>::to_vec),
+        }
+    }
+
+    fn read_tls_once(&mut self) -> io::Result<ReadOnce> {
+        loop {
+            let mut reader = SocketReader { sock: &self.sock };
+            match self.conn.read_tls(&mut reader) {
+                Ok(0) => return Ok(ReadOnce::Eof),
+                Ok(_) => {
+                    self.conn
+                        .process_new_packets()
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    return Ok(ReadOnce::Data);
+                }
+                Err(err) if would_block(&err) => return Ok(ReadOnce::WouldBlock),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn drain_plaintext(&mut self, out: &mut Vec<u8>) -> io::Result<DrainState> {
+        let mut buf = [0u8; 16 * 1024];
+        let mut wrote = false;
+        loop {
+            let result: io::Result<usize> = {
+                let mut reader = self.conn.reader();
+                reader.read(&mut buf)
+            };
+            match result {
+                Ok(0) => {
+                    return Ok(DrainState {
+                        wrote,
+                        closed: true,
+                    });
+                }
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    wrote = true;
+                }
+                Err(err) if would_block(&err) => {
+                    return Ok(DrainState {
+                        wrote,
+                        closed: false,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn encrypt_plaintext(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut writer = self.conn.writer();
+        writer.write(data)
+    }
+
+    fn flush_nonblocking(&mut self) -> io::Result<FlushState> {
+        let mut wrote = false;
+        loop {
+            let mut writer = SocketWriter { sock: &self.sock };
+            match self.conn.write_tls(&mut writer) {
+                Ok(0) => {
+                    return Ok(FlushState {
+                        wrote,
+                        would_block: false,
+                    });
+                }
+                Ok(_) => wrote = true,
+                Err(err) if would_block(&err) => {
+                    return Ok(FlushState {
+                        wrote,
+                        would_block: true,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn handshake(&mut self) -> QuorixResult<()> {
+        loop {
+            let mut progressed = false;
+            let need_read = loop {
+                match self
+                    .read_tls_once()
+                    .map_err(|err| io_error(format!("TCP+TLS handshake read failed: {err}")))?
+                {
+                    ReadOnce::Data => progressed = true,
+                    ReadOnce::WouldBlock => break true,
+                    ReadOnce::Eof => {
+                        return Err(io_error(
+                            "peer closed TCP connection during TLS 1.3 handshake",
+                        ));
+                    }
+                }
+            };
+            let flush = self
+                .flush_nonblocking()
+                .map_err(|err| io_error(format!("TCP+TLS handshake write failed: {err}")))?;
+            progressed |= flush.wrote;
+            if !self.conn.is_handshaking() && !flush.would_block {
+                return Ok(());
+            }
+            let need_write = flush.would_block;
+            if !progressed && !need_read && !need_write {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            if need_read && need_write {
+                tokio::select! {
+                    result = self.sock.readable() => {
+                        result.map_err(|err| io_error(format!("TCP readable wait failed: {err}")))?;
+                    }
+                    result = self.sock.writable() => {
+                        result.map_err(|err| io_error(format!("TCP writable wait failed: {err}")))?;
+                    }
+                }
+            } else if need_read {
+                self.sock
+                    .readable()
+                    .await
+                    .map_err(|err| io_error(format!("TCP readable wait failed: {err}")))?;
+            } else if need_write {
+                self.sock
+                    .writable()
+                    .await
+                    .map_err(|err| io_error(format!("TCP writable wait failed: {err}")))?;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+async fn run_mux_actor(
+    mut tls: TlsStream,
+    core: Arc<SessionCore>,
+    mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut out_plain: Vec<u8> = Vec::new();
+    let mut in_buf: Vec<u8> = Vec::new();
+    let mut in_offset: usize = 0;
+    let close_reason: String;
+
+    'outer: loop {
+        if *shutdown_rx.borrow() {
+            close_reason = "local shutdown".to_owned();
+            break;
+        }
+        let mut progressed = false;
+
+        loop {
+            match out_rx.try_recv() {
+                Ok(bytes) => {
+                    out_plain.extend_from_slice(&bytes);
+                    progressed = true;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    close_reason = "session dropped".to_owned();
+                    break 'outer;
+                }
+            }
+        }
+
+        if !out_plain.is_empty() {
+            match tls.encrypt_plaintext(&out_plain) {
+                Ok(0) => {}
+                Ok(n) => {
+                    out_plain.drain(..n);
+                    progressed = true;
+                }
+                Err(err) => {
+                    close_reason = format!("TLS encrypt failed: {err}");
+                    break;
+                }
+            }
+        }
+
+        let flush = match tls.flush_nonblocking() {
+            Ok(state) => state,
+            Err(err) => {
+                close_reason = format!("TLS socket write failed: {err}");
+                break;
+            }
+        };
+        progressed |= flush.wrote;
+
+        let read_state = match tls.read_tls_once() {
+            Ok(ReadOnce::Data) => ReadState {
+                read_any: true,
+                would_block: false,
+                eof: false,
+            },
+            Ok(ReadOnce::WouldBlock) => ReadState {
+                read_any: false,
+                would_block: true,
+                eof: false,
+            },
+            Ok(ReadOnce::Eof) => ReadState {
+                read_any: false,
+                would_block: false,
+                eof: true,
+            },
+            Err(err) => {
+                close_reason = format!("TLS socket read failed: {err}");
+                break;
+            }
+        };
+        progressed |= read_state.read_any;
+
+        let drain = match tls.drain_plaintext(&mut in_buf) {
+            Ok(state) => state,
+            Err(err) => {
+                close_reason = format!("TLS plaintext read failed: {err}");
+                break;
+            }
+        };
+        progressed |= drain.wrote;
+
+        let flush_after = match tls.flush_nonblocking() {
+            Ok(state) => state,
+            Err(err) => {
+                close_reason = format!("TLS socket write failed: {err}");
+                break;
+            }
+        };
+        progressed |= flush_after.wrote;
+
+        if in_buf.len() > in_offset {
+            loop {
+                match parse_mux_frame(&in_buf[in_offset..]) {
+                    Ok(Some((frame, used))) => {
+                        in_offset += used;
+                        if let Err(err) = dispatch_frame(&core, frame) {
+                            close_reason = format!("mux protocol error: {err}");
+                            break 'outer;
+                        }
+                        progressed = true;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        close_reason = format!("mux protocol error: {err}");
+                        break 'outer;
+                    }
+                }
+            }
+            if in_offset == in_buf.len() {
+                in_buf.clear();
+                in_offset = 0;
+            } else if in_offset > 8192 {
+                in_buf.drain(..in_offset);
+                in_offset = 0;
+            }
+        }
+
+        if read_state.eof || drain.closed {
+            close_reason = "peer closed TCP+TLS connection".to_owned();
+            break;
+        }
+
+        let need_write = !out_plain.is_empty() || flush_after.would_block;
+        let need_read = read_state.would_block;
+        if progressed {
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    close_reason = "local shutdown".to_owned();
+                    break;
+                }
+            }
+            maybe = out_rx.recv() => {
+                match maybe {
+                    Some(bytes) => out_plain.extend_from_slice(&bytes),
+                    None => {
+                        close_reason = "session dropped".to_owned();
+                        break;
+                    }
+                }
+            }
+            result = tls.sock.readable(), if need_read => {
+                let _ = result;
+            }
+            result = tls.sock.writable(), if need_write => {
+                let _ = result;
+            }
+        }
+    }
+
+    core.mark_closed(close_reason);
+    tls.conn.send_close_notify();
+    let _ = tls.flush_nonblocking();
+}
+
+/// Handshake timeout for a newly accepted or dialed TCP+TLS 1.3 connection.
+pub const DEFAULT_TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Dials `addr`, completes a TLS 1.3 handshake limited to `client_config`, and
+/// starts the stream multiplexer in client role.
+pub(crate) async fn connect_tls_client(
+    addr: SocketAddr,
+    client_config: Arc<rustls::ClientConfig>,
+    server_name: &str,
+    mux_config: MuxConfig,
+) -> QuorixResult<Arc<MuxConnection>> {
+    let sock = TcpStream::connect(addr)
+        .await
+        .map_err(|err| io_error(format!("TCP connect to {addr} failed: {err}")))?;
+    let _ = sock.set_nodelay(true);
+    let mut tls = TlsStream::new_client(sock, client_config, server_name)?;
+    tokio::time::timeout(DEFAULT_TCP_HANDSHAKE_TIMEOUT, tls.handshake())
+        .await
+        .map_err(|_| QuorixError::Timeout {
+            reason: format!("TCP+TLS handshake with {addr} timed out"),
+        })??;
+    let remote_addr = tls.sock.peer_addr().unwrap_or(addr);
+    Ok(MuxConnection::build(
+        tls,
+        MuxRole::Client,
+        mux_config,
+        remote_addr,
+    ))
+}
+
+/// Accepts `sock`, completes a TLS 1.3 server handshake with `server_config`,
+/// validates the negotiated ALPN against `required_alpn`, and starts the stream
+/// multiplexer in server role.
+pub(crate) async fn accept_tls_server(
+    sock: TcpStream,
+    server_config: Arc<rustls::ServerConfig>,
+    required_alpn: Option<&[u8]>,
+    mux_config: MuxConfig,
+) -> QuorixResult<Arc<MuxConnection>> {
+    let _ = sock.set_nodelay(true);
+    let remote_addr = sock
+        .peer_addr()
+        .map_err(|err| io_error(format!("failed to read accepted TCP peer address: {err}")))?;
+    let mut tls = TlsStream::new_server(sock, server_config)?;
+    tokio::time::timeout(DEFAULT_TCP_HANDSHAKE_TIMEOUT, tls.handshake())
+        .await
+        .map_err(|_| QuorixError::Timeout {
+            reason: format!("TCP+TLS handshake with {remote_addr} timed out"),
+        })??;
+    if let Some(required) = required_alpn
+        && tls.alpn_protocol().as_deref() != Some(required)
+    {
+        tls.conn.send_close_notify();
+        let _ = tls.flush_nonblocking();
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "TCP+TLS client did not negotiate required ALPN {:?}",
+                String::from_utf8_lossy(required)
+            ),
+        });
+    }
+    Ok(MuxConnection::build(
+        tls,
+        MuxRole::Server,
+        mux_config,
+        remote_addr,
+    ))
+}
+
+/// Returns the process-wide default TCP mux configuration.
+#[must_use]
+pub const fn default_mux_config() -> MuxConfig {
+    MuxConfig {
+        stream_window_bytes: DEFAULT_STREAM_WINDOW_BYTES,
+        max_data_frame_bytes: DEFAULT_MAX_DATA_FRAME_BYTES,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mux_frame_roundtrip_and_validation() {
+        let frame = MuxFrame::new(MuxFrameKind::Data, 7, vec![1, 2, 3, 4]);
+        let encoded = encode_mux_frame(&frame).expect("encode");
+        assert_eq!(encoded.len(), MUX_FRAME_HEADER_LEN + 4);
+        assert_eq!(encoded[0], MUX_PROTOCOL_VERSION);
+        assert_eq!(encoded[1], MuxFrameKind::Data as u8);
+        assert_eq!(&encoded[4..8], &7u32.to_le_bytes());
+        assert_eq!(&encoded[8..12], &4u32.to_le_bytes());
+        assert_eq!(decode_mux_frame(&encoded).expect("decode"), frame);
+
+        let wu = MuxFrame::window_update(9, 65536);
+        assert_eq!(
+            decode_mux_frame(&wu.encode().expect("wu")).expect("decode"),
+            wu
+        );
+        let cancel = MuxFrame::cancel_stream(11, MUX_ERR_TIMEOUT);
+        assert_eq!(
+            decode_mux_frame(&cancel.encode().expect("cancel")).expect("decode"),
+            cancel
+        );
+        assert_eq!(cancel.u32_payload().expect("code"), MUX_ERR_TIMEOUT);
+
+        // Partial frame returns None.
+        assert!(parse_mux_frame(&encoded[..5]).expect("partial").is_none());
+        assert!(
+            parse_mux_frame(&encoded[..MUX_FRAME_HEADER_LEN + 2])
+                .expect("partial")
+                .is_none()
+        );
+        // Zero stream id is rejected for DATA.
+        let mut bad = encoded.clone();
+        bad[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_mux_frame(&bad).is_err());
+        // Trailing bytes are rejected.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_mux_frame(&trailing).is_err());
+    }
+
+    #[test]
+    fn default_stream_window_is_256_kib() {
+        let config = default_mux_config();
+        assert_eq!(config.stream_window_bytes, 256 * 1024);
+        assert_eq!(config.max_data_frame_bytes, 64 * 1024);
+        assert!(config.stream_window_bytes >= config.max_data_frame_bytes as u32);
+    }
+}

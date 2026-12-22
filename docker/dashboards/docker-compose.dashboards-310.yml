@@ -1,0 +1,74 @@
+# Official OpenSearch Dashboards 3.10.0 E2E verification stack: one TLS + security enabled
+# Quorix node and unmodified `opensearchproject/opensearch-dashboards:3.10.0`.
+#
+# Usage:
+#   export QUORIX_ADMIN_PASSWORD=...  # becomes the password of the first admin (user: admin)
+#   docker compose -f docker/dashboards/docker-compose.dashboards-310.yml up -d
+#   cd docker/dashboards/e2e && npm install && npx playwright test
+#   docker compose -f docker/dashboards/docker-compose.dashboards-310.yml down -v
+#
+# `certs` creates a throwaway self-signed certificate. Only loopback ports are published.
+
+services:
+  certs:
+    image: debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl >/dev/null
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=quorix-node-1 \
+          -addext "subjectAltName=DNS:quorix-node-1,DNS:localhost,IP:127.0.0.1" \
+          -keyout /certs/node.key -out /certs/node.crt
+        chmod 644 /certs/node.key /certs/node.crt
+    volumes:
+      - certs:/certs
+
+  quorix-node-1:
+    image: ${QUORIX_IMAGE:-quorix:1.0.0}
+    container_name: quorix-dashboards-node-1
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    environment:
+      cluster.name: quorix-dashboards-e2e
+      node.name: quorix-node-1
+      plugins.security.disabled: "false"
+      http.tls.cert: /certs/node.crt
+      http.tls.key: /certs/node.key
+      QUORIX_INITIAL_ADMIN_PASSWORD: ${QUORIX_ADMIN_PASSWORD:?set QUORIX_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - quorix-node-1-data:/var/lib/quorix/data
+      - certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/quorix", "health", "--url", "https://127.0.0.1:9200", "--insecure"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:3.10.0
+    container_name: quorix-opensearch-dashboards-310
+    environment:
+      - OPENSEARCH_HOSTS=["https://quorix-node-1:9200"]
+      - QUORIX_ADMIN_PASSWORD=${QUORIX_ADMIN_PASSWORD:?set QUORIX_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:5601:5601"
+    volumes:
+      - ./opensearch_dashboards.yml:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml:ro
+    depends_on:
+      quorix-node-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:5601/api/status >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+volumes:
+  certs:
+  quorix-node-1-data:

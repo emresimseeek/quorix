@@ -1,0 +1,60 @@
+# Contributing to Quorix
+
+Thank you for your interest in contributing to Quorix. Every contribution — bug reports, tests, benchmarks, documentation, and code — is welcome.
+
+---
+
+## Prerequisites
+
+- **Rust `1.100.1` (Edition `2024`)**: automatically selected via [`rust-toolchain.toml`](rust-toolchain.toml) when using `rustup`.
+- **Nightly toolchain**: required locally for Miri checks (`rustup toolchain install nightly --component miri`).
+- **Developer tools**: [`cargo-nextest`](https://nexte.st/) and [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/).
+
+---
+
+## Engineering Invariants
+
+Before submitting changes, review [`ARCHITECTURE.md`](ARCHITECTURE.md) for the workspace layout and engineering invariants. The core principles are:
+
+- **Memory Safety:** `#![deny(unsafe_code)]` and `clippy::undocumented_unsafe_blocks = "deny"` apply workspace-wide. `#![allow(unsafe_code)]` is restricted to audited low-level modules and requires `// SAFETY:` comments plus Miri coverage.
+- **Zero Hot-Path JSON DOM:** Do not allocate `sonic_rs::Value` or `serde_json::Value` on hot ingestion or query paths; use streaming `sonic-rs` SAX parsing or typed DTOs.
+- **Fail-Closed Security:** Never expose raw unscoped segment readers. All data accessors must accept `&SecurityContext`.
+- **Acyclic 19-Crate DAG:** Zero dependency cycles are allowed, and `quorix-agg -> quorix-query` remains strictly one-way (`cargo xtask check-dag`).
+- **Permissive Licenses Only:** Dependencies must comply with [`deny.toml`](deny.toml) (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unlicense`, `BSL-1.0`, `Unicode-3.0`, `Zlib`). Copyleft and `MPL-2.0` crates are forbidden.
+
+---
+
+## Verification Checklist
+
+Run all checks locally before opening a pull request:
+
+```bash
+cargo fmt --all -- --check
+cargo xtask check-dag
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace
+cargo deny check
+cargo +nightly miri nextest run -p quorix-common -p quorix-storage
+cargo xtask ci   # runs check-dag, fmt, clippy, nextest, deny
+```
+
+---
+
+## Questions & Discussions
+
+For questions, design discussions, or help getting started, use [GitHub Discussions](https://github.com/emresimseeek/quorix/discussions).
+
+---
+
+## Pull Requests & Commits
+
+- Keep pull requests focused on a single feature, fix, or refactor.
+- Include unit or integration tests demonstrating the behavior change.
+- Use clear, imperative commit messages (e.g., `query: fix fuzzy edit distance boundary handling`).
+- Do not commit local scratch files, credentials, or large binary fixtures.
+
+---
+
+## License
+
+By contributing to Quorix, you agree that your contributions will be dual-licensed under both the [MIT License](LICENSE-MIT) and the [Apache License, Version 2.0](LICENSE-APACHE).

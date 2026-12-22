@@ -1,0 +1,2 @@
+{"index":{"_index":"logs","_id":"1"}}
+{"message":"hello","count":42}

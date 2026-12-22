@@ -1,0 +1,1418 @@
+//! Anomaly detector definitions, bounded multi-entity RCF cache, task lifecycle,
+//! and virtual-bucket scheduler integration.
+
+#![deny(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use quorix_common::{BreakerKind, BreakerLimits, CircuitBreakerRegistry, MemoryReservation};
+
+use super::json::AdJson;
+use super::rcf::{AnomalyResult, ImputationMethod, RandomCutForest, RcfConfig};
+use crate::scheduler::{DistributedJobScheduler, JobSpec};
+
+/// Default memory cap (`128 MiB`) for the multi-entity RCF cache.
+pub const DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES: usize = 128 * 1024 * 1024;
+/// Default maximum number of hot entity models retained before LRU checkpoint eviction.
+pub const DEFAULT_MAX_HOT_ENTITIES: usize = 16_384;
+/// Default maximum stored anomaly result records retained in memory.
+pub const DEFAULT_MAX_STORED_RESULTS: usize = 50_000;
+
+/// Lifecycle state for an Anomaly Detection task (OpenSearch 3.10.1 compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskState {
+    /// Task has been created and queued.
+    Created,
+    /// Task is actively executing.
+    Running,
+    /// Task finished normally.
+    Finished,
+    /// Task was explicitly stopped by a caller.
+    Stopped,
+    /// Task terminated with an error.
+    Failed,
+}
+
+impl TaskState {
+    /// Returns the OpenSearch-compatible uppercase state string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "CREATED",
+            Self::Running => "RUNNING",
+            Self::Finished => "FINISHED",
+            Self::Stopped => "STOPPED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+/// Detector execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectorType {
+    /// Single-entity real-time streaming detector.
+    RealTimeSingleEntity,
+    /// High-cardinality multi-entity real-time detector (`category_field` set).
+    RealTimeMultiEntity,
+    /// Historical batch detector (`detection_date_range` set).
+    HistoricalSingleEntity,
+    /// Historical batch multi-entity detector.
+    HistoricalMultiEntity,
+}
+
+impl DetectorType {
+    /// OpenSearch-compatible detector type name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RealTimeSingleEntity => "REALTIME_SINGLE_ENTITY",
+            Self::RealTimeMultiEntity => "REALTIME_MULTI_ENTITY",
+            Self::HistoricalSingleEntity => "HISTORICAL_SINGLE_ENTITY",
+            Self::HistoricalMultiEntity => "HISTORICAL_MULTI_ENTITY",
+        }
+    }
+}
+
+/// Time range for historical batch anomaly detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectionDateRange {
+    /// Start timestamp in epoch milliseconds (inclusive).
+    pub start_time_ms: u64,
+    /// End timestamp in epoch milliseconds (exclusive).
+    pub end_time_ms: u64,
+}
+
+impl DetectionDateRange {
+    /// Serializes to OpenSearch JSON representation.
+    #[must_use]
+    pub fn to_json(self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("start_time", AdJson::u64(self.start_time_ms));
+        obj.insert("end_time", AdJson::u64(self.end_time_ms));
+        obj
+    }
+}
+
+/// Feature attribute definition inside an anomaly detector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureAttribute {
+    /// Unique feature identifier.
+    pub feature_id: String,
+    /// Display name of the feature.
+    pub feature_name: String,
+    /// Whether this feature is enabled for scoring.
+    pub feature_enabled: bool,
+    /// Aggregation field hint (e.g., `"cpu_pct"`).
+    pub field: String,
+}
+
+impl FeatureAttribute {
+    /// Serializes to OpenSearch JSON representation.
+    #[must_use]
+    pub fn to_json(&self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("feature_id", AdJson::string(&self.feature_id));
+        obj.insert("feature_name", AdJson::string(&self.feature_name));
+        obj.insert("feature_enabled", AdJson::Bool(self.feature_enabled));
+        obj.insert("field", AdJson::string(&self.field));
+        obj
+    }
+}
+
+/// Anomaly detector configuration document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnomalyDetector {
+    /// Assigned detector ID.
+    pub detector_id: String,
+    /// Unique detector name.
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Source indices scanned by this detector.
+    pub indices: Vec<String>,
+    /// Timestamp field name in source indices.
+    pub time_field: String,
+    /// Optional high-cardinality entity grouping field(s).
+    pub category_field: Vec<String>,
+    /// Configured features (ordered).
+    pub features: Vec<FeatureAttribute>,
+    /// Detection interval in minutes (`>= 1`).
+    pub detection_interval_minutes: u64,
+    /// Window delay in minutes.
+    pub window_delay_minutes: u64,
+    /// Shingle size (`1..=128`).
+    pub shingle_size: usize,
+    /// Imputation method for missing intervals.
+    pub imputation: ImputationMethod,
+    /// Optional custom result index name.
+    pub result_index: Option<String>,
+    /// Optional date range for historical batch runs.
+    pub detection_date_range: Option<DetectionDateRange>,
+    /// Last update timestamp in epoch milliseconds.
+    pub last_update_time_ms: u64,
+    /// Schema version.
+    pub schema_version: u64,
+    /// Optimistic concurrency sequence number.
+    pub seq_no: u64,
+    /// Optimistic concurrency primary term.
+    pub primary_term: u64,
+    /// Whether this detector is currently active (started).
+    pub running: bool,
+}
+
+impl AnomalyDetector {
+    /// Determines the effective [`DetectorType`].
+    #[must_use]
+    pub fn detector_type(&self) -> DetectorType {
+        let multi = !self.category_field.is_empty();
+        let hist = self.detection_date_range.is_some();
+        match (hist, multi) {
+            (false, false) => DetectorType::RealTimeSingleEntity,
+            (false, true) => DetectorType::RealTimeMultiEntity,
+            (true, false) => DetectorType::HistoricalSingleEntity,
+            (true, true) => DetectorType::HistoricalMultiEntity,
+        }
+    }
+
+    /// Number of enabled features (`>= 1`).
+    #[must_use]
+    pub fn enabled_feature_count(&self) -> usize {
+        self.features
+            .iter()
+            .filter(|f| f.feature_enabled)
+            .count()
+            .max(1)
+    }
+
+    /// Builds an [`RcfConfig`] matching this detector's mode and feature count.
+    #[must_use]
+    pub fn rcf_config(&self) -> RcfConfig {
+        let nf = self.enabled_feature_count();
+        let mut cfg = if self.category_field.is_empty() {
+            RcfConfig::single_entity(nf)
+        } else {
+            RcfConfig::multi_entity(nf)
+        };
+        if self.category_field.is_empty() {
+            cfg.shingle_size = self.shingle_size.clamp(1, 128);
+        } else {
+            // Keep multi-entity detectors compact by default while respecting explicit small overrides.
+            cfg.shingle_size = self.shingle_size.clamp(1, 8);
+        }
+        cfg.imputation = self.imputation;
+        cfg
+    }
+
+    /// Serializes detector metadata as OpenSearch JSON.
+    #[must_use]
+    pub fn to_json(&self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("name", AdJson::string(&self.name));
+        obj.insert("description", AdJson::string(&self.description));
+        obj.insert("time_field", AdJson::string(&self.time_field));
+        obj.insert(
+            "indices",
+            AdJson::Array(self.indices.iter().map(AdJson::string).collect()),
+        );
+        if !self.category_field.is_empty() {
+            obj.insert(
+                "category_field",
+                AdJson::Array(self.category_field.iter().map(AdJson::string).collect()),
+            );
+        }
+        obj.insert(
+            "feature_attributes",
+            AdJson::Array(
+                self.features
+                    .iter()
+                    .map(FeatureAttribute::to_json)
+                    .collect(),
+            ),
+        );
+        let mut interval_period = AdJson::object();
+        interval_period.insert("interval", AdJson::u64(self.detection_interval_minutes));
+        interval_period.insert("unit", AdJson::string("Minutes"));
+        let mut interval = AdJson::object();
+        interval.insert("period", interval_period);
+        obj.insert("detection_interval", interval);
+        let mut delay_period = AdJson::object();
+        delay_period.insert("interval", AdJson::u64(self.window_delay_minutes));
+        delay_period.insert("unit", AdJson::string("Minutes"));
+        let mut delay = AdJson::object();
+        delay.insert("period", delay_period);
+        obj.insert("window_delay", delay);
+        obj.insert("shingle_size", AdJson::u64(self.shingle_size as u64));
+        obj.insert(
+            "detector_type",
+            AdJson::string(self.detector_type().as_str()),
+        );
+        obj.insert("schema_version", AdJson::u64(self.schema_version));
+        obj.insert("last_update_time", AdJson::u64(self.last_update_time_ms));
+        if let Some(ref ri) = self.result_index {
+            obj.insert("result_index", AdJson::string(ri));
+        }
+        if let Some(range) = self.detection_date_range {
+            obj.insert("detection_date_range", range.to_json());
+        }
+        obj
+    }
+
+    /// Wraps detector metadata in the OpenSearch `_id`/`anomaly_detector` envelope.
+    #[must_use]
+    pub fn to_envelope_json(&self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("_id", AdJson::string(&self.detector_id));
+        obj.insert("_version", AdJson::u64(self.seq_no + 1));
+        obj.insert("_seq_no", AdJson::u64(self.seq_no));
+        obj.insert("_primary_term", AdJson::u64(self.primary_term));
+        obj.insert("anomaly_detector", self.to_json());
+        obj
+    }
+}
+
+/// Execution task record for real-time or historical batch detectors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdTask {
+    /// Task identifier.
+    pub task_id: String,
+    /// Owning detector ID.
+    pub detector_id: String,
+    /// Current lifecycle state.
+    pub state: TaskState,
+    /// Task type string (e.g., `"REALTIME_HC_DETECTOR"`, `"HISTORICAL_SINGLE_ENTITY"`).
+    pub task_type: String,
+    /// Whether this is the latest task for the detector.
+    pub is_latest: bool,
+    /// Execution start time in epoch ms.
+    pub execution_start_time_ms: u64,
+    /// Execution end time in epoch ms (if completed/stopped/failed).
+    pub execution_end_time_ms: Option<u64>,
+    /// Optional historical date range.
+    pub detection_date_range: Option<DetectionDateRange>,
+    /// Number of anomaly result documents written by this task.
+    pub results_written: u64,
+    /// Error message when `state == TaskState::Failed`.
+    pub error: Option<String>,
+}
+
+impl AdTask {
+    /// Serializes task metadata to OpenSearch JSON.
+    #[must_use]
+    pub fn to_json(&self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("task_id", AdJson::string(&self.task_id));
+        obj.insert("detector_id", AdJson::string(&self.detector_id));
+        obj.insert("state", AdJson::string(self.state.as_str()));
+        obj.insert("task_type", AdJson::string(&self.task_type));
+        obj.insert("is_latest", AdJson::Bool(self.is_latest));
+        obj.insert(
+            "execution_start_time",
+            AdJson::u64(self.execution_start_time_ms),
+        );
+        if let Some(end) = self.execution_end_time_ms {
+            obj.insert("execution_end_time", AdJson::u64(end));
+        }
+        if let Some(range) = self.detection_date_range {
+            obj.insert("detection_date_range", range.to_json());
+        }
+        obj.insert("results_written", AdJson::u64(self.results_written));
+        if let Some(ref err) = self.error {
+            obj.insert("error", AdJson::string(err));
+        }
+        obj
+    }
+}
+
+/// Persisted anomaly result document returned by `results/_search` and `_topAnomalies`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnomalyResultRecord {
+    /// Detector ID that emitted this result.
+    pub detector_id: String,
+    /// Task ID associated with this run.
+    pub task_id: Option<String>,
+    /// Optional entity key (for multi-entity detectors).
+    pub entity: Option<String>,
+    /// Result index name.
+    pub result_index: String,
+    /// Window start timestamp in epoch ms.
+    pub data_start_time_ms: u64,
+    /// Window end timestamp in epoch ms.
+    pub data_end_time_ms: u64,
+    /// Raw RCF CoDisp anomaly score.
+    pub anomaly_score: f64,
+    /// Calibrated anomaly grade in `[0.0, 1.0]`.
+    pub anomaly_grade: f64,
+    /// Model confidence in `[0.0, 1.0]`.
+    pub confidence: f64,
+    /// Raw observed feature values.
+    pub feature_values: Vec<f64>,
+    /// Baseline expected values per feature.
+    pub expected_values: Vec<f64>,
+    /// Feature attribution weights.
+    pub attribution: Vec<f64>,
+}
+
+impl AnomalyResultRecord {
+    /// Serializes to OpenSearch anomaly result document JSON.
+    #[must_use]
+    pub fn to_json(&self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("detector_id", AdJson::string(&self.detector_id));
+        if let Some(ref tid) = self.task_id {
+            obj.insert("task_id", AdJson::string(tid));
+        }
+        if let Some(ref entity) = self.entity {
+            let mut e = AdJson::object();
+            e.insert("value", AdJson::string(entity));
+            obj.insert("entity", AdJson::Array(vec![e]));
+        }
+        obj.insert("data_start_time", AdJson::u64(self.data_start_time_ms));
+        obj.insert("data_end_time", AdJson::u64(self.data_end_time_ms));
+        obj.insert("anomaly_score", AdJson::f64(self.anomaly_score));
+        obj.insert("anomaly_grade", AdJson::f64(self.anomaly_grade));
+        obj.insert("confidence", AdJson::f64(self.confidence));
+        obj.insert(
+            "feature_data",
+            AdJson::Array(
+                self.feature_values
+                    .iter()
+                    .copied()
+                    .map(AdJson::f64)
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "expected_values",
+            AdJson::Array(
+                self.expected_values
+                    .iter()
+                    .copied()
+                    .map(AdJson::f64)
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "attribution",
+            AdJson::Array(self.attribution.iter().copied().map(AdJson::f64).collect()),
+        );
+        obj
+    }
+}
+
+struct EntityEntry {
+    forest: RandomCutForest,
+    last_access_tick: u64,
+    tracked_bytes: usize,
+    _reservation: Option<MemoryReservation>,
+}
+
+/// Bounded LRU multi-entity RCF model cache enforced by [`CircuitBreakerRegistry`].
+pub struct MultiEntityCache {
+    max_memory_bytes: usize,
+    max_hot_entities: usize,
+    breaker: Arc<CircuitBreakerRegistry>,
+    entries: HashMap<String, EntityEntry>,
+    /// Compact binary checkpoints of evicted entities for seamless restart/rehydration.
+    checkpoints: HashMap<String, Vec<u8>>,
+    total_tracked_bytes: usize,
+    access_tick: u64,
+    evictions: u64,
+}
+
+impl std::fmt::Debug for MultiEntityCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiEntityCache")
+            .field("hot_entities", &self.entries.len())
+            .field("checkpoints", &self.checkpoints.len())
+            .field("total_tracked_bytes", &self.total_tracked_bytes)
+            .field("max_memory_bytes", &self.max_memory_bytes)
+            .field("evictions", &self.evictions)
+            .finish()
+    }
+}
+
+impl MultiEntityCache {
+    /// Creates a new bounded multi-entity cache with `max_memory_bytes` cap.
+    #[must_use]
+    pub fn new(
+        max_memory_bytes: usize,
+        max_hot_entities: usize,
+        breaker: Arc<CircuitBreakerRegistry>,
+    ) -> Self {
+        Self {
+            max_memory_bytes,
+            max_hot_entities,
+            breaker,
+            entries: HashMap::new(),
+            checkpoints: HashMap::new(),
+            total_tracked_bytes: 0,
+            access_tick: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Number of live in-memory entity forests.
+    #[must_use]
+    pub fn hot_entity_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of checkpointed (cold/evicted) entities.
+    #[must_use]
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    /// Current tracked RAM footprint of all hot entity forests in bytes.
+    #[must_use]
+    pub const fn tracked_bytes(&self) -> usize {
+        self.total_tracked_bytes
+    }
+
+    /// Total number of LRU evictions performed.
+    #[must_use]
+    pub const fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    /// Maximum allowed hot memory bytes.
+    #[must_use]
+    pub const fn max_memory_bytes(&self) -> usize {
+        self.max_memory_bytes
+    }
+
+    /// Processes an observation for `entity_key`, creating or rehydrating its RCF model
+    /// and evicting LRU models if the memory budget or entity cap would be exceeded.
+    pub fn process_entity(
+        &mut self,
+        entity_key: &str,
+        config: &RcfConfig,
+        values: &[f64],
+    ) -> Result<AnomalyResult, String> {
+        self.access_tick += 1;
+        let tick = self.access_tick;
+
+        if !self.entries.contains_key(entity_key) {
+            let forest = if let Some(cp) = self.checkpoints.remove(entity_key) {
+                RandomCutForest::from_checkpoint_bytes(&cp)?
+            } else {
+                RandomCutForest::new(config.clone())?
+            };
+            let est = forest.estimated_bytes();
+            self.ensure_capacity(est);
+            let reservation = self.breaker.reserve(BreakerKind::Request, est as u64).ok();
+            self.total_tracked_bytes += est;
+            self.entries.insert(
+                entity_key.to_owned(),
+                EntityEntry {
+                    forest,
+                    last_access_tick: tick,
+                    tracked_bytes: est,
+                    _reservation: reservation,
+                },
+            );
+        }
+
+        let entry = self
+            .entries
+            .get_mut(entity_key)
+            .ok_or_else(|| "entity missing after insert".to_owned())?;
+        entry.last_access_tick = tick;
+        let result = entry.forest.process(values);
+        let new_est = entry.forest.estimated_bytes();
+        let old_est = entry.tracked_bytes;
+        if new_est > old_est {
+            let delta = new_est - old_est;
+            entry.tracked_bytes = new_est;
+            self.total_tracked_bytes += delta;
+        } else if old_est > new_est {
+            let delta = old_est - new_est;
+            entry.tracked_bytes = new_est;
+            self.total_tracked_bytes = self.total_tracked_bytes.saturating_sub(delta);
+        }
+
+        // Enforce cap strictly after tree node growth.
+        if self.total_tracked_bytes > self.max_memory_bytes {
+            self.ensure_capacity_excluding(0, Some(entity_key));
+        }
+
+        Ok(result)
+    }
+
+    /// Serializes all hot entity models into binary checkpoints keyed by entity ID.
+    #[must_use]
+    pub fn checkpoint_all(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for (key, bytes) in &self.checkpoints {
+            out.insert(key.clone(), bytes.clone());
+        }
+        for (key, entry) in &self.entries {
+            out.insert(key.clone(), entry.forest.to_checkpoint_bytes());
+        }
+        out
+    }
+
+    /// Restores entity models from checkpoints into the cold checkpoint store (lazy rehydration).
+    pub fn restore_checkpoints(&mut self, checkpoints: BTreeMap<String, Vec<u8>>) {
+        self.entries.clear();
+        self.total_tracked_bytes = 0;
+        self.checkpoints = checkpoints.into_iter().collect();
+    }
+
+    /// Forces checkpointing and clearing of a single entity model.
+    pub fn checkpoint_entity(&mut self, entity_key: &str) -> Option<Vec<u8>> {
+        if let Some(entry) = self.entries.get(entity_key) {
+            return Some(entry.forest.to_checkpoint_bytes());
+        }
+        self.checkpoints.get(entity_key).cloned()
+    }
+
+    fn ensure_capacity(&mut self, needed_bytes: usize) {
+        self.ensure_capacity_excluding(needed_bytes, None);
+    }
+
+    fn ensure_capacity_excluding(&mut self, needed_bytes: usize, exclude_key: Option<&str>) {
+        while !self.entries.is_empty()
+            && (self.total_tracked_bytes.saturating_add(needed_bytes) > self.max_memory_bytes
+                || self.entries.len() >= self.max_hot_entities)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| exclude_key != Some(k.as_str()))
+                .min_by_key(|(_, entry)| entry.last_access_tick)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_tracked_bytes = self
+                    .total_tracked_bytes
+                    .saturating_sub(removed.tracked_bytes);
+                self.checkpoints
+                    .insert(victim_key, removed.forest.to_checkpoint_bytes());
+                self.evictions += 1;
+            }
+        }
+    }
+}
+
+struct DetectorState {
+    detector: AnomalyDetector,
+    cache: MultiEntityCache,
+}
+
+struct AdEngineInner {
+    detectors: BTreeMap<String, DetectorState>,
+    tasks: BTreeMap<String, AdTask>,
+    results: Vec<AnomalyResultRecord>,
+    total_anomalies_detected: u64,
+    total_windows_processed: u64,
+}
+
+/// Thread-safe Anomaly Detection engine orchestrating detectors, RCF caches, tasks,
+/// stored results, and virtual-bucket job scheduling.
+pub struct AdEngine {
+    inner: RwLock<AdEngineInner>,
+    breaker: Arc<CircuitBreakerRegistry>,
+    scheduler: Option<Arc<DistributedJobScheduler>>,
+    next_id: AtomicU64,
+    clock_ms: Mutex<u64>,
+    max_memory_bytes: usize,
+    max_hot_entities: usize,
+}
+
+impl std::fmt::Debug for AdEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .len();
+        f.debug_struct("AdEngine")
+            .field("detectors", &count)
+            .field("max_memory_bytes", &self.max_memory_bytes)
+            .finish()
+    }
+}
+
+impl Default for AdEngine {
+    fn default() -> Self {
+        Self::new_in_memory()
+    }
+}
+
+impl AdEngine {
+    /// Creates an in-memory [`AdEngine`] with a `128 MiB` circuit-breaker budget.
+    #[must_use]
+    pub fn new_in_memory() -> Self {
+        let limit = (DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES * 2) as u64;
+        let limits = BreakerLimits {
+            parent: limit * 2,
+            request: limit,
+            in_flight_requests: limit,
+            fielddata: limit,
+            knn: limit,
+            script: limit,
+        };
+        let breaker = Arc::new(CircuitBreakerRegistry::from_limits(limits));
+        Self::with_dependencies(
+            breaker,
+            None,
+            DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES,
+            DEFAULT_MAX_HOT_ENTITIES,
+        )
+    }
+
+    /// Creates an [`AdEngine`] wired to a caller-supplied [`CircuitBreakerRegistry`]
+    /// and optional [`DistributedJobScheduler`].
+    #[must_use]
+    pub fn with_dependencies(
+        breaker: Arc<CircuitBreakerRegistry>,
+        scheduler: Option<Arc<DistributedJobScheduler>>,
+        max_memory_bytes: usize,
+        max_hot_entities: usize,
+    ) -> Self {
+        Self {
+            inner: RwLock::new(AdEngineInner {
+                detectors: BTreeMap::new(),
+                tasks: BTreeMap::new(),
+                results: Vec::new(),
+                total_anomalies_detected: 0,
+                total_windows_processed: 0,
+            }),
+            breaker,
+            scheduler,
+            next_id: AtomicU64::new(1),
+            clock_ms: Mutex::new(1_700_000_000_000),
+            max_memory_bytes,
+            max_hot_entities,
+        }
+    }
+
+    /// Returns the shared circuit breaker registry.
+    #[must_use]
+    pub fn circuit_breaker(&self) -> Arc<CircuitBreakerRegistry> {
+        Arc::clone(&self.breaker)
+    }
+
+    /// Returns the current engine clock in epoch milliseconds.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        let mut guard = self
+            .clock_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard += 1;
+        *guard
+    }
+
+    /// Creates a new detector and returns its persisted metadata.
+    pub fn create_detector(
+        &self,
+        mut detector: AnomalyDetector,
+    ) -> Result<AnomalyDetector, String> {
+        validate_detector(&detector)?;
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner
+            .detectors
+            .values()
+            .any(|s| s.detector.name == detector.name)
+        {
+            return Err(format!(
+                "Cannot create anomaly detector with name [{}] as it's already used by another detector",
+                detector.name
+            ));
+        }
+        let id = if detector.detector_id.is_empty() {
+            format!("ad-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+        } else {
+            detector.detector_id.clone()
+        };
+        detector.detector_id = id.clone();
+        detector.last_update_time_ms = now;
+        detector.seq_no = 0;
+        detector.primary_term = 1;
+        detector.running = false;
+        let cache = MultiEntityCache::new(
+            self.max_memory_bytes,
+            self.max_hot_entities,
+            Arc::clone(&self.breaker),
+        );
+        inner.detectors.insert(
+            id,
+            DetectorState {
+                detector: detector.clone(),
+                cache,
+            },
+        );
+        Ok(detector)
+    }
+
+    /// Fetches a detector by ID.
+    #[must_use]
+    pub fn get_detector(&self, detector_id: &str) -> Option<AnomalyDetector> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .get(detector_id)
+            .map(|s| s.detector.clone())
+    }
+
+    /// Lists all registered detectors sorted by ID.
+    #[must_use]
+    pub fn list_detectors(&self) -> Vec<AnomalyDetector> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .values()
+            .map(|s| s.detector.clone())
+            .collect()
+    }
+
+    /// Updates an existing detector definition.
+    pub fn update_detector(
+        &self,
+        detector_id: &str,
+        mut updated: AnomalyDetector,
+    ) -> Result<AnomalyDetector, String> {
+        validate_detector(&updated)?;
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = inner
+            .detectors
+            .get_mut(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        updated.detector_id = detector_id.to_owned();
+        updated.last_update_time_ms = now;
+        updated.seq_no = state.detector.seq_no + 1;
+        updated.primary_term = state.detector.primary_term;
+        updated.running = state.detector.running;
+        state.detector = updated.clone();
+        Ok(updated)
+    }
+
+    /// Deletes a detector and its associated jobs/state.
+    pub fn delete_detector(&self, detector_id: &str) -> Result<AnomalyDetector, String> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = inner
+            .detectors
+            .remove(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        if let Some(ref sched) = self.scheduler {
+            let mut disabled = JobSpec::new(
+                detector_job_id(detector_id),
+                "opensearch-anomaly-detection",
+                removed.detector.detection_interval_minutes.max(1) * 60_000,
+            );
+            disabled.enabled = false;
+            let _ = sched.register_job(disabled);
+        }
+        Ok(removed.detector)
+    }
+
+    /// Starts a real-time detector (registering it with the virtual-bucket scheduler if wired)
+    /// or launches a historical batch task when `detection_date_range` is provided.
+    pub fn start_detector(
+        &self,
+        detector_id: &str,
+        date_range: Option<DetectionDateRange>,
+    ) -> Result<AdTask, String> {
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = inner
+            .detectors
+            .get_mut(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+
+        let effective_range = date_range.or(state.detector.detection_date_range);
+        let is_historical = effective_range.is_some();
+        let task_id = format!("task-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let task_type = match (is_historical, !state.detector.category_field.is_empty()) {
+            (false, false) => "REALTIME_SINGLE_ENTITY",
+            (false, true) => "REALTIME_HC_DETECTOR",
+            (true, false) => "HISTORICAL_SINGLE_ENTITY",
+            (true, true) => "HISTORICAL_HC_DETECTOR",
+        };
+        state.detector.running = true;
+        let interval_ms = state.detector.detection_interval_minutes.max(1) * 60_000;
+
+        if !is_historical && let Some(ref sched) = self.scheduler {
+            let _ = sched.register_job(JobSpec::new(
+                detector_job_id(detector_id),
+                "opensearch-anomaly-detection",
+                interval_ms,
+            ));
+        }
+
+        // Mark previous tasks for this detector as not latest.
+        for t in inner.tasks.values_mut() {
+            if t.detector_id == detector_id {
+                t.is_latest = false;
+            }
+        }
+
+        let task = AdTask {
+            task_id: task_id.clone(),
+            detector_id: detector_id.to_owned(),
+            state: TaskState::Running,
+            task_type: task_type.to_owned(),
+            is_latest: true,
+            execution_start_time_ms: now,
+            execution_end_time_ms: None,
+            detection_date_range: effective_range,
+            results_written: 0,
+            error: None,
+        };
+        inner.tasks.insert(task_id, task.clone());
+        Ok(task)
+    }
+
+    /// Stops a running detector and transitions its active tasks to [`TaskState::Stopped`].
+    pub fn stop_detector(&self, detector_id: &str) -> Result<AnomalyDetector, String> {
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = inner
+            .detectors
+            .get_mut(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        state.detector.running = false;
+        let snapshot = state.detector.clone();
+        if let Some(ref sched) = self.scheduler {
+            let mut disabled = JobSpec::new(
+                detector_job_id(detector_id),
+                "opensearch-anomaly-detection",
+                snapshot.detection_interval_minutes.max(1) * 60_000,
+            );
+            disabled.enabled = false;
+            let _ = sched.register_job(disabled);
+        }
+        for task in inner.tasks.values_mut() {
+            if task.detector_id == detector_id
+                && matches!(task.state, TaskState::Created | TaskState::Running)
+            {
+                task.state = TaskState::Stopped;
+                task.execution_end_time_ms = Some(now);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Ingests one observation window for a detector (optionally scoped to an `entity` key)
+    /// and stores the resulting [`AnomalyResultRecord`].
+    pub fn ingest_window(
+        &self,
+        detector_id: &str,
+        entity: Option<&str>,
+        data_start_time_ms: u64,
+        data_end_time_ms: u64,
+        values: &[f64],
+    ) -> Result<AnomalyResultRecord, String> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest_task_id = inner
+            .tasks
+            .values()
+            .find(|t| t.detector_id == detector_id && t.is_latest)
+            .map(|t| t.task_id.clone());
+        let state = inner
+            .detectors
+            .get_mut(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        let rcf_cfg = state.detector.rcf_config();
+        let result_index = state
+            .detector
+            .result_index
+            .clone()
+            .unwrap_or_else(|| ".opendistro-anomaly-results".to_owned());
+        let entity_key = entity.unwrap_or("__single_entity__");
+        let res = state.cache.process_entity(entity_key, &rcf_cfg, values)?;
+
+        let record = AnomalyResultRecord {
+            detector_id: detector_id.to_owned(),
+            task_id: latest_task_id.clone(),
+            entity: entity.map(str::to_owned),
+            result_index,
+            data_start_time_ms,
+            data_end_time_ms,
+            anomaly_score: res.anomaly_score,
+            anomaly_grade: res.anomaly_grade,
+            confidence: res.confidence,
+            feature_values: values.to_vec(),
+            expected_values: res.expected_values,
+            attribution: res.attribution,
+        };
+
+        inner.total_windows_processed += 1;
+        if res.is_anomaly {
+            inner.total_anomalies_detected += 1;
+        }
+        if let Some(ref tid) = latest_task_id
+            && let Some(task) = inner.tasks.get_mut(tid)
+        {
+            task.results_written += 1;
+        }
+        if inner.results.len() >= DEFAULT_MAX_STORED_RESULTS {
+            inner.results.remove(0);
+        }
+        inner.results.push(record.clone());
+        Ok(record)
+    }
+
+    /// Runs a historical batch analysis over `(timestamp_ms, entity, values)` points and marks
+    /// the task [`TaskState::Finished`].
+    pub fn run_historical_batch(
+        &self,
+        detector_id: &str,
+        date_range: DetectionDateRange,
+        series: &[(u64, Option<String>, Vec<f64>)],
+    ) -> Result<AdTask, String> {
+        let task = self.start_detector(detector_id, Some(date_range))?;
+        for (ts, entity, vals) in series {
+            if *ts >= date_range.start_time_ms && *ts < date_range.end_time_ms {
+                let _ = self.ingest_window(
+                    detector_id,
+                    entity.as_deref(),
+                    *ts,
+                    ts.saturating_add(60_000),
+                    vals,
+                )?;
+            }
+        }
+        let end = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated = inner
+            .tasks
+            .get_mut(&task.task_id)
+            .ok_or_else(|| "historical task vanished".to_owned())?;
+        updated.state = TaskState::Finished;
+        updated.execution_end_time_ms = Some(end);
+        Ok(updated.clone())
+    }
+
+    /// Returns a preview of anomaly scoring over synthetic or supplied samples without
+    /// mutating persistent detector state.
+    pub fn preview_detector(
+        &self,
+        config: &RcfConfig,
+        samples: &[Vec<f64>],
+    ) -> Result<Vec<AnomalyResult>, String> {
+        let mut forest = RandomCutForest::new(config.clone())?;
+        Ok(samples.iter().map(|v| forest.process(v)).collect())
+    }
+
+    /// Searches stored anomaly results, optionally filtered by `detector_id` and `result_index`.
+    #[must_use]
+    pub fn search_results(
+        &self,
+        detector_id: Option<&str>,
+        result_index: Option<&str>,
+        size: usize,
+    ) -> Vec<AnomalyResultRecord> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .results
+            .iter()
+            .rev()
+            .filter(|r| detector_id.is_none_or(|id| r.detector_id == id))
+            .filter(|r| result_index.is_none_or(|idx| r.result_index == idx))
+            .take(size.max(1))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns top anomalies for `detector_id` sorted descending by `anomaly_grade`.
+    #[must_use]
+    pub fn top_anomalies(&self, detector_id: &str, size: usize) -> Vec<AnomalyResultRecord> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matches: Vec<AnomalyResultRecord> = inner
+            .results
+            .iter()
+            .filter(|r| r.detector_id == detector_id && r.anomaly_grade > 0.0)
+            .cloned()
+            .collect();
+        matches.sort_by(|a, b| {
+            b.anomaly_grade
+                .partial_cmp(&a.anomaly_grade)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        matches.truncate(size.max(1));
+        matches
+    }
+
+    /// Fetches a task by ID.
+    #[must_use]
+    pub fn get_task(&self, task_id: &str) -> Option<AdTask> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .get(task_id)
+            .cloned()
+    }
+
+    /// Lists all tasks sorted by ID.
+    #[must_use]
+    pub fn list_tasks(&self) -> Vec<AdTask> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Deletes a task by ID.
+    pub fn delete_task(&self, task_id: &str) -> Result<AdTask, String> {
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .remove(task_id)
+            .ok_or_else(|| format!("Can't find task with id: {task_id}"))
+    }
+
+    /// Snapshots runtime statistics for `/_plugins/_anomaly_detection/stats`.
+    #[must_use]
+    pub fn stats(&self) -> AdStats {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active_detectors = 0usize;
+        let mut hot_entities = 0usize;
+        let mut checkpointed_entities = 0usize;
+        let mut tracked_memory_bytes = 0usize;
+        let mut evictions = 0u64;
+        for state in inner.detectors.values() {
+            if state.detector.running {
+                active_detectors += 1;
+            }
+            hot_entities += state.cache.hot_entity_count();
+            checkpointed_entities += state.cache.checkpoint_count();
+            tracked_memory_bytes += state.cache.tracked_bytes();
+            evictions += state.cache.evictions();
+        }
+        AdStats {
+            detector_count: inner.detectors.len(),
+            active_detectors,
+            task_count: inner.tasks.len(),
+            result_count: inner.results.len(),
+            total_windows_processed: inner.total_windows_processed,
+            total_anomalies_detected: inner.total_anomalies_detected,
+            hot_entities,
+            checkpointed_entities,
+            tracked_memory_bytes,
+            evictions,
+        }
+    }
+
+    /// Checkpoints all entity models for a detector.
+    pub fn checkpoint_detector(
+        &self,
+        detector_id: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, String> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = inner
+            .detectors
+            .get(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        Ok(state.cache.checkpoint_all())
+    }
+
+    /// Restores checkpointed entity models into a detector.
+    pub fn restore_detector_checkpoints(
+        &self,
+        detector_id: &str,
+        checkpoints: BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = inner
+            .detectors
+            .get_mut(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        state.cache.restore_checkpoints(checkpoints);
+        Ok(())
+    }
+
+    /// Returns tracked RAM bytes for a single detector's multi-entity cache.
+    #[must_use]
+    pub fn detector_tracked_bytes(&self, detector_id: &str) -> Option<usize> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .get(detector_id)
+            .map(|s| s.cache.tracked_bytes())
+    }
+
+    /// Post-restore hook invoked after snapshot restore.
+    ///
+    /// When `.opendistro-anomaly-detectors` is restored, all registered detectors are marked
+    /// running so they resume real-time detection. Returns the number of reactivated detectors.
+    pub fn post_restore_reactivate(&self, index_name: &str) -> usize {
+        if index_name != ".opendistro-anomaly-detectors"
+            && !index_name.starts_with(".opendistro-anomaly-")
+        {
+            return 0;
+        }
+        let now_ms = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = 0usize;
+        for state in inner.detectors.values_mut() {
+            state.detector.running = true;
+            state.detector.last_update_time_ms = now_ms;
+            count += 1;
+        }
+        count
+    }
+}
+
+/// Aggregated statistics snapshot for Anomaly Detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdStats {
+    /// Total detectors registered.
+    pub detector_count: usize,
+    /// Number of running detectors.
+    pub active_detectors: usize,
+    /// Total tasks stored.
+    pub task_count: usize,
+    /// Total anomaly result records stored.
+    pub result_count: usize,
+    /// Total observation windows processed.
+    pub total_windows_processed: u64,
+    /// Total anomalous windows flagged.
+    pub total_anomalies_detected: u64,
+    /// Total hot entity RCF models in RAM.
+    pub hot_entities: usize,
+    /// Total evicted/checkpointed entity RCF models.
+    pub checkpointed_entities: usize,
+    /// Total tracked heap footprint in bytes across all RCF caches.
+    pub tracked_memory_bytes: usize,
+    /// Total LRU evictions across all caches.
+    pub evictions: u64,
+}
+
+impl AdStats {
+    /// Serializes to OpenSearch stats JSON object.
+    #[must_use]
+    pub fn to_json(self) -> AdJson {
+        let mut obj = AdJson::object();
+        obj.insert("ad_detector_count", AdJson::u64(self.detector_count as u64));
+        obj.insert(
+            "ad_active_detector_count",
+            AdJson::u64(self.active_detectors as u64),
+        );
+        obj.insert("ad_task_count", AdJson::u64(self.task_count as u64));
+        obj.insert("ad_result_count", AdJson::u64(self.result_count as u64));
+        obj.insert(
+            "ad_total_windows_processed",
+            AdJson::u64(self.total_windows_processed),
+        );
+        obj.insert(
+            "ad_total_anomalies_detected",
+            AdJson::u64(self.total_anomalies_detected),
+        );
+        obj.insert("ad_hot_entity_count", AdJson::u64(self.hot_entities as u64));
+        obj.insert(
+            "ad_checkpointed_entity_count",
+            AdJson::u64(self.checkpointed_entities as u64),
+        );
+        obj.insert(
+            "ad_tracked_memory_bytes",
+            AdJson::u64(self.tracked_memory_bytes as u64),
+        );
+        obj.insert("ad_cache_evictions", AdJson::u64(self.evictions));
+        obj
+    }
+}
+
+/// Validates detector configuration invariants.
+pub fn validate_detector(detector: &AnomalyDetector) -> Result<(), String> {
+    if detector.name.trim().is_empty() {
+        return Err("Detector name must not be empty".to_owned());
+    }
+    if detector.indices.is_empty() {
+        return Err("Detector indices must contain at least one index".to_owned());
+    }
+    if detector.time_field.trim().is_empty() {
+        return Err("Detector time_field must not be empty".to_owned());
+    }
+    if detector.detection_interval_minutes == 0 {
+        return Err("detection_interval must be >= 1 minute".to_owned());
+    }
+    if detector.shingle_size == 0 || detector.shingle_size > 128 {
+        return Err("shingle_size must be in 1..=128".to_owned());
+    }
+    if let Some(range) = detector.detection_date_range
+        && range.end_time_ms <= range.start_time_ms
+    {
+        return Err("detection_date_range.end_time must be > start_time".to_owned());
+    }
+    Ok(())
+}
+
+/// Returns the deterministic virtual-bucket scheduler job ID for a detector.
+#[must_use]
+pub fn detector_job_id(detector_id: &str) -> String {
+    format!("ad.detector.{detector_id}")
+}
+
+/// Parses an [`AnomalyDetector`] from an OpenSearch JSON payload.
+pub fn parse_detector_json(
+    value: &AdJson,
+    default_id: Option<&str>,
+) -> Result<AnomalyDetector, String> {
+    let name = value
+        .get_str("name")
+        .ok_or_else(|| "missing required field 'name'".to_owned())?
+        .to_owned();
+    let description = value.get_str("description").unwrap_or("").to_owned();
+    let time_field = value
+        .get_str("time_field")
+        .unwrap_or("@timestamp")
+        .to_owned();
+    let indices = value
+        .get("indices")
+        .and_then(AdJson::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(AdJson::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let category_field = value
+        .get("category_field")
+        .and_then(AdJson::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(AdJson::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let features = value
+        .get("feature_attributes")
+        .and_then(AdJson::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let fname = f.get_str("feature_name").unwrap_or("feature").to_owned();
+                    let fid = f
+                        .get_str("feature_id")
+                        .map_or_else(|| format!("f-{idx}"), str::to_owned);
+                    let enabled = f
+                        .get("feature_enabled")
+                        .and_then(AdJson::as_bool)
+                        .unwrap_or(true);
+                    let field = f.get_str("field").unwrap_or(&fname).to_owned();
+                    FeatureAttribute {
+                        feature_id: fid,
+                        feature_name: fname,
+                        feature_enabled: enabled,
+                        field,
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let detection_interval_minutes = value
+        .get("detection_interval")
+        .and_then(|v| v.get("period"))
+        .and_then(|v| v.get("interval"))
+        .and_then(AdJson::as_u64)
+        .unwrap_or(1);
+    let window_delay_minutes = value
+        .get("window_delay")
+        .and_then(|v| v.get("period"))
+        .and_then(|v| v.get("interval"))
+        .and_then(AdJson::as_u64)
+        .unwrap_or(1);
+    let shingle_size = value
+        .get("shingle_size")
+        .and_then(AdJson::as_u64)
+        .unwrap_or(8) as usize;
+    let imputation = match value
+        .get("imputation_option")
+        .and_then(|v| v.get_str("method"))
+        .unwrap_or("PREVIOUS")
+    {
+        "ZERO" | "zero" => ImputationMethod::Zero,
+        "FIXED_VALUES" | "linear" => ImputationMethod::Linear,
+        _ => ImputationMethod::ForwardFill,
+    };
+    let result_index = value.get_str("result_index").map(str::to_owned);
+    let detection_date_range = value.get("detection_date_range").and_then(|r| {
+        let start = r.get("start_time").and_then(AdJson::as_u64)?;
+        let end = r.get("end_time").and_then(AdJson::as_u64)?;
+        Some(DetectionDateRange {
+            start_time_ms: start,
+            end_time_ms: end,
+        })
+    });
+
+    Ok(AnomalyDetector {
+        detector_id: default_id.unwrap_or("").to_owned(),
+        name,
+        description,
+        indices,
+        time_field,
+        category_field,
+        features,
+        detection_interval_minutes,
+        window_delay_minutes,
+        shingle_size,
+        imputation,
+        result_index,
+        detection_date_range,
+        last_update_time_ms: 0,
+        schema_version: 1,
+        seq_no: 0,
+        primary_term: 1,
+        running: false,
+    })
+}

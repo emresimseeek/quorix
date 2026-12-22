@@ -1,0 +1,49 @@
+//! OpenSearch 3.10.1 Dynamic Mapping engine, explicit mapping schema parser/validator/renderer,
+//! zero-dependency ISO-8601 date parser, deterministic [`FieldIdRegistry`], and `MetadataStore`
+//! `PutMappingDelta` commit helpers.
+//!
+//! Strictly 100% safe Rust (`#![deny(unsafe_code)]`) with zero hot-path JSON DOM allocations.
+
+#![deny(unsafe_code)]
+
+pub mod codecs;
+pub mod date;
+mod date_pattern;
+pub mod derived;
+pub mod engine;
+pub mod schema;
+
+pub use codecs::{
+    RangeBoundsSpec, SearchAsYouTypeTokens, SemVer, compare_semver, decode_base64_rfc4648,
+    decode_scaled_float, encode_scaled_float, encode_version_sortable, extract_wildcard_trigrams,
+    generate_search_as_you_type_tokens, is_flat_object_ancestor, is_range_field_type,
+    parse_date_nanos, parse_semver, quantize_half_float, resolve_field_alias,
+    scaled_float_cursor_long, validate_base64_rfc4648,
+};
+
+pub use date_pattern::{
+    format_epoch_millis_at_offset, format_epoch_nanos_at_offset, parse_date_format_bounds,
+};
+
+pub use date::{
+    days_from_civil, days_in_month, format_epoch_millis_with_format, format_has_epoch_millis,
+    format_has_epoch_second, is_default_dynamic_date, is_leap_year, parse_date_literal_bounds,
+    parse_date_with_format, parse_explicit_date_epoch_millis, parse_explicit_date_str,
+    parse_slash_date, parse_strict_date_optional_time, parse_strict_iso_date,
+};
+pub use derived::{
+    DerivedFieldSpec, DerivedFieldType, DerivedParamValue, DerivedScriptDef,
+    parse_derived_mappings_from_body,
+};
+pub use engine::{
+    BulkDocOutcome, BulkMappingBatchResult, DEFAULT_KEYWORD_IGNORE_ABOVE, FieldIdRegistry,
+    MAX_JSON_DEPTH, MappedFieldValue, MappedValue, MappingEngine, MappingScratch, PreparedDocument,
+    commit_dynamic_mapping, prepare_and_commit_bulk_batch,
+};
+pub use schema::{
+    FIELD_META_DATE_FORMAT, FIELD_META_NORMALIZER, FIELD_META_SEARCH_ANALYZER,
+    apply_normalizer_filters, field_date_format, field_normalizer, field_search_analyzer,
+    field_term_vector, mapping_with_normalizer_filters, normalize_keyword_query_value,
+    parse_create_index_mapping, parse_mapping_body, parse_put_mapping_delta,
+    render_index_mapping_response, render_mapping_json,
+};

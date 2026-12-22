@@ -1,0 +1,546 @@
+//! Integration tests for highlighters:
+//! `unified`, `fvh`, and `plain` highlighters using UTF-16 `POSITIONS_OFFSETS` (with automatic
+//! `quorix-analysis` re-analysis fallback), ICU4X sentence breaking, BM25 passage scoring,
+//! zero-DOM highlight request parsing, and fail-closed `SecurityContext` FLS/masking gates.
+
+#![deny(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
+use quorix_common::{
+    FieldId, FieldMaskingRule, FlsPolicy, MaskingAlgorithm, SecurityContext, SegmentUlid,
+};
+use quorix_index::{
+    DocValuesSectionWriter, FieldBm25Stats, FieldInfoEntry, FieldInfosProto, IndexOptions,
+    NormsWriter, PositionOccurrence, PositionsSectionWriter, PostingInput, PostingsSectionWriter,
+    QsegReader, QsegSegmentReader, QsegWriter, SectionKind, TermDictSectionWriter, TermMeta,
+    int_to_byte4,
+};
+use quorix_query::{
+    BoundaryScanner, HighlightContext, HighlightFieldConfig, HighlightOrder, HighlightRequest,
+    HighlightResult, HighlightType, Query, compute_boundaries, highlight_document, highlight_field,
+    parse_highlight_request, parse_query_dsl, truncate_utf16_safe, utf16_len,
+    utf16_span_to_byte_range,
+};
+
+fn ulid_from_seed(seed: u64) -> SegmentUlid {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&seed.to_be_bytes());
+    bytes[8..].copy_from_slice(&seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+    SegmentUlid::from_bytes(bytes)
+}
+
+/// Builds a real immutable `.qseg` segment where `body` is indexed with `IndexOptions::Offsets`
+/// (or `IndexOptions::Positions` when `with_offsets == false`) using `AnalyzerRegistry`.
+fn build_highlight_segment(
+    docs: &[&str],
+    analyzer_name: &str,
+    with_offsets: bool,
+) -> QsegSegmentReader {
+    let registry = AnalyzerRegistry::with_builtins();
+    let analyzer = registry.get(analyzer_name).expect("analyzer");
+    let doc_count = docs.len() as u32;
+    let mut qseg = QsegWriter::new(ulid_from_seed(160_001), doc_count).expect("QsegWriter::new");
+
+    let field_infos = FieldInfosProto {
+        schema_version: 1,
+        fields: vec![FieldInfoEntry {
+            field_id: 1,
+            name: "body".to_owned(),
+            field_type: "text".to_owned(),
+            multi_valued: false,
+            indexed: true,
+            doc_values: false,
+            stored: false,
+            norms: true,
+            has_positions: true,
+            has_offsets: with_offsets,
+            analyzer: Some(analyzer_name.to_owned()),
+            similarity: Some("BM25".to_owned()),
+        }],
+    };
+    qseg.add_field_infos(&field_infos).expect("add_field_infos");
+
+    let mut postings_writer = PostingsSectionWriter::new();
+    let mut positions_writer = PositionsSectionWriter::new();
+    let mut td_writer = TermDictSectionWriter::new();
+    let dv_writer = DocValuesSectionWriter::new(doc_count).expect("dv_writer");
+    let mut norms_writer = NormsWriter::new(doc_count).expect("norms_writer");
+
+    let mut body_terms: BTreeMap<String, BTreeMap<u32, Vec<PositionOccurrence>>> = BTreeMap::new();
+    let mut body_norms: Vec<u8> = Vec::with_capacity(docs.len());
+    let mut body_sum_ttf = 0_u64;
+    let mut body_doc_count = 0_u64;
+
+    for (doc_id, text) in docs.iter().enumerate() {
+        let doc_id = doc_id as u32;
+        let mut scratch = AnalysisScratch::with_capacity(
+            text.len(),
+            16,
+            analyzer.char_filter_count(),
+            analyzer.token_filter_count(),
+        );
+        let mut stream = analyzer.pipeline(text, &mut scratch);
+        let mut pos = 0_u32;
+        let mut token_count = 0_u32;
+        while let Some(tok) = stream.next_token() {
+            pos = pos.saturating_add(tok.pos_inc);
+            token_count += 1;
+            let occ = if with_offsets {
+                PositionOccurrence::with_offsets(pos, tok.start_utf16, tok.end_utf16)
+            } else {
+                PositionOccurrence::position_only(pos)
+            };
+            body_terms
+                .entry(tok.text.to_owned())
+                .or_default()
+                .entry(doc_id)
+                .or_default()
+                .push(occ);
+        }
+        if token_count > 0 {
+            body_doc_count += 1;
+        }
+        let dl = token_count.max(1);
+        body_norms.push(int_to_byte4(dl));
+        body_sum_ttf += u64::from(dl);
+    }
+
+    let index_opts = if with_offsets {
+        IndexOptions::Offsets
+    } else {
+        IndexOptions::Positions
+    };
+
+    let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::with_capacity(body_terms.len());
+    let mut sum_df = 0_u64;
+    for (term, per_doc) in &body_terms {
+        let mut posting_inputs = Vec::with_capacity(per_doc.len());
+        let mut pos_inputs: Vec<(u32, Vec<PositionOccurrence>)> = Vec::with_capacity(per_doc.len());
+        for (&doc_id, occs) in per_doc {
+            posting_inputs.push(PostingInput::new(
+                doc_id,
+                occs.len() as u32,
+                body_norms[doc_id as usize],
+            ));
+            pos_inputs.push((doc_id, occs.clone()));
+        }
+        sum_df += posting_inputs.len() as u64;
+        let p_meta = postings_writer
+            .write_term(&posting_inputs, true)
+            .expect("write postings");
+        let pos_meta = positions_writer
+            .write_term(
+                index_opts,
+                pos_inputs.iter().map(|(d, v)| (*d, v.as_slice())),
+            )
+            .expect("write positions");
+        let t_meta = TermMeta::from(&p_meta)
+            .with_positions_meta(&pos_meta)
+            .expect("with_positions_meta");
+        entries.push((term.as_bytes().to_vec(), t_meta));
+    }
+
+    td_writer
+        .write_field(
+            1,
+            u64::from(doc_count),
+            entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+        )
+        .expect("write_field");
+    norms_writer
+        .add_field(FieldId::new(1), body_norms)
+        .expect("norms");
+
+    let (td_bytes, _) = td_writer.finish().expect("td finish");
+    let postings_bytes = postings_writer.finish();
+    let positions_bytes = positions_writer.finish().expect("positions finish");
+    let (dv_bytes, _) = dv_writer.finish().expect("dv finish");
+
+    qseg.add_section(SectionKind::TermDictFst, td_bytes)
+        .expect("add td");
+    qseg.add_section(SectionKind::Postings, postings_bytes)
+        .expect("add postings");
+    qseg.add_section(SectionKind::PositionsOffsets, positions_bytes)
+        .expect("add positions");
+    qseg.add_section(SectionKind::DocValues, dv_bytes)
+        .expect("add dv");
+    norms_writer.finish_into_qseg(&mut qseg).expect("add norms");
+
+    qseg.set_field_stats(vec![FieldBm25Stats {
+        field_id: 1,
+        doc_count: body_doc_count,
+        sum_doc_freq: sum_df,
+        sum_total_term_freq: body_sum_ttf,
+    }]);
+
+    let (bytes, _) = qseg.into_bytes().expect("into_bytes");
+    let reader = Arc::new(QsegReader::open_bytes(bytes).expect("open_bytes"));
+    QsegSegmentReader::from_qseg(reader, None, None).expect("from_qseg")
+}
+
+#[test]
+fn utf16_surrogate_pair_and_multibyte_boundaries_never_split() {
+    let text = "🚀 İstanbul 東京タワー 👨‍👩‍👧‍👦 ok";
+    // Rocket is 2 UTF-16 code units (4 UTF-8 bytes). Landing inside its surrogate pair (1)
+    // must snap cleanly to char boundaries without panicking or splitting bytes.
+    let (s_b, e_b) = utf16_span_to_byte_range(text, 1, 2).expect("valid snapped span");
+    assert_eq!(&text[s_b..e_b], "🚀");
+
+    // Truncating inside the surrogate pair yields empty string rather than invalid UTF-8.
+    assert_eq!(truncate_utf16_safe(text, 1), "");
+    assert_eq!(truncate_utf16_safe(text, 2), "🚀");
+
+    let total = utf16_len(text);
+    assert_eq!(total as usize, text.encode_utf16().count());
+}
+
+#[test]
+fn all_three_highlighters_ascii_turkish_cjk_emoji() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+
+    // 1. ASCII + Turkish (İ/ı)
+    let tr_text = "İstanbul boğazı çok güzel. Iğdır ovası güneşli.";
+    let tr_query = parse_query_dsl(r#"{"match":{"body":"istanbul"}}"#).unwrap();
+    let tr_seg = build_highlight_segment(&[tr_text], "turkish", true);
+    let tr_ctx = HighlightContext {
+        analyzer_registry: &registry,
+        sec: &sec,
+        segment: None,
+        doc_id: None,
+        default_analyzer: "turkish",
+        offset_term_vectors: None,
+    };
+    let tr_fvh_ctx = HighlightContext {
+        analyzer_registry: &registry,
+        sec: &sec,
+        segment: Some(&tr_seg),
+        doc_id: Some(0),
+        default_analyzer: "turkish",
+        offset_term_vectors: None,
+    };
+
+    for htype in [
+        HighlightType::Unified,
+        HighlightType::Fvh,
+        HighlightType::Plain,
+    ] {
+        let req = HighlightRequest {
+            highlight_type: htype,
+            ..Default::default()
+        };
+        let active_ctx = if htype == HighlightType::Fvh {
+            &tr_fvh_ctx
+        } else {
+            &tr_ctx
+        };
+        let frags = highlight_field("body", tr_text, &tr_query, &req, active_ctx).unwrap();
+        assert!(!frags.is_empty(), "expected highlight for {htype:?}");
+        assert!(
+            frags[0].contains("<em>İstanbul</em>"),
+            "unexpected Turkish highlight for {htype:?}: {:?}",
+            frags[0]
+        );
+    }
+
+    // 2. CJK (東京タワー)
+    let cjk_text = "今日は東京タワーを見に行きました。とても綺麗でした。";
+    let cjk_query = parse_query_dsl(r#"{"match":{"body":"東京"}}"#).unwrap();
+    let cjk_seg = build_highlight_segment(&[cjk_text], "standard", true);
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let cjk_fvh_ctx = HighlightContext::with_segment(&registry, &sec, &cjk_seg, 0);
+    for htype in [
+        HighlightType::Unified,
+        HighlightType::Fvh,
+        HighlightType::Plain,
+    ] {
+        let req = HighlightRequest {
+            highlight_type: htype,
+            ..Default::default()
+        };
+        let active_ctx = if htype == HighlightType::Fvh {
+            &cjk_fvh_ctx
+        } else {
+            &ctx
+        };
+        let frags = highlight_field("body", cjk_text, &cjk_query, &req, active_ctx).unwrap();
+        assert!(!frags.is_empty(), "expected CJK highlight for {htype:?}");
+        assert!(frags[0].contains("<em>東</em>") || frags[0].contains("<em>東京</em>"));
+    }
+
+    // 3. 4-byte emoji + ZWJ sequence before match term
+    let emoji_text = "🚀👨‍👩‍👧‍👦 Search engine rust speed test.";
+    let emoji_query = parse_query_dsl(r#"{"match":{"body":"rust"}}"#).unwrap();
+    let emoji_seg = build_highlight_segment(&[emoji_text], "standard", true);
+    let emoji_fvh_ctx = HighlightContext::with_segment(&registry, &sec, &emoji_seg, 0);
+    for htype in [
+        HighlightType::Unified,
+        HighlightType::Fvh,
+        HighlightType::Plain,
+    ] {
+        let req = HighlightRequest {
+            highlight_type: htype,
+            ..Default::default()
+        };
+        let active_ctx = if htype == HighlightType::Fvh {
+            &emoji_fvh_ctx
+        } else {
+            &ctx
+        };
+        let frags = highlight_field("body", emoji_text, &emoji_query, &req, active_ctx).unwrap();
+        assert!(!frags.is_empty(), "expected emoji highlight for {htype:?}");
+        assert!(
+            frags[0].contains("<em>rust</em>"),
+            "expected <em>rust</em> after emoji/ZWJ for {htype:?}: {:?}",
+            frags[0]
+        );
+        assert!(frags[0].contains("🚀") && frags[0].contains("👨‍👩‍👧‍👦"));
+    }
+}
+
+#[test]
+fn indexed_positions_offsets_fast_path_and_reanalysis_fallback() {
+    let docs = [
+        "🚀 Quorix delivers fast search. Rust powers zero JVM overhead.",
+        "Another document without the target term.",
+    ];
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let query = parse_query_dsl(r#"{"match":{"body":"rust"}}"#).unwrap();
+
+    // Fast path: indexed with IndexOptions::Offsets.
+    let seg_offsets = build_highlight_segment(&docs, "standard", true);
+    let ctx_fast = HighlightContext::with_segment(&registry, &sec, &seg_offsets, 0);
+    let req = HighlightRequest::default();
+    let fast_frags = highlight_field("body", docs[0], &query, &req, &ctx_fast).unwrap();
+    assert_eq!(fast_frags.len(), 1);
+    assert_eq!(fast_frags[0], "<em>Rust</em> powers zero JVM overhead.");
+
+    // Fallback path: indexed with IndexOptions::Positions (no offsets stored).
+    let seg_pos_only = build_highlight_segment(&docs, "standard", false);
+    let ctx_fallback = HighlightContext::with_segment(&registry, &sec, &seg_pos_only, 0);
+    let fb_frags = highlight_field("body", docs[0], &query, &req, &ctx_fallback).unwrap();
+    assert_eq!(fb_frags, fast_frags);
+}
+
+#[test]
+fn fvh_rejects_field_without_term_vectors_and_unified_cycles_tags() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+
+    let text = "Quorix search engine runs fast in Rust.";
+    let query = parse_query_dsl(r#"{"match":{"body":"quorix rust"}}"#).unwrap();
+    let fvh_req = parse_highlight_request(
+        r#"{
+            "type": "fvh",
+            "pre_tags": ["<b class='t1'>", "<b class='t2'>"],
+            "post_tags": ["</b>", "</b>"],
+            "number_of_fragments": 0,
+            "fields": { "body": {} }
+        }"#,
+    )
+    .unwrap();
+
+    let err = highlight_document(|f| (f == "body").then_some(text), &query, &fvh_req, &ctx)
+        .expect_err("fvh without term vector offsets must fail");
+    assert!(
+        err.to_string()
+            .contains("term vector with position offsets"),
+        "unexpected error: {err}"
+    );
+
+    let unified_req = parse_highlight_request(
+        r#"{
+            "type": "unified",
+            "pre_tags": ["<b class='t1'>", "<b class='t2'>"],
+            "post_tags": ["</b>", "</b>"],
+            "number_of_fragments": 0,
+            "fields": { "body": {} }
+        }"#,
+    )
+    .unwrap();
+    let res: HighlightResult = highlight_document(
+        |f| (f == "body").then_some(text),
+        &query,
+        &unified_req,
+        &ctx,
+    )
+    .unwrap();
+    let frag = &res.get("body").unwrap()[0];
+    // OpenSearch 3.10.1 parity: unified highlighter uses pre_tags[0]/post_tags[0] for all terms.
+    assert!(frag.contains("<b class='t1'>Quorix</b>"), "got: {frag}");
+    assert!(frag.contains("<b class='t1'>Rust</b>"), "got: {frag}");
+}
+
+#[test]
+fn boundary_scanners_number_of_fragments_zero_and_no_match_size() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+
+    let text = "First sentence here. Second sentence mentions quorix. Third sentence is plain.";
+    let b_sent = compute_boundaries(text, BoundaryScanner::Sentence);
+    let b_word = compute_boundaries(text, BoundaryScanner::Word);
+    let b_chars = compute_boundaries(text, BoundaryScanner::Chars);
+    assert!(b_sent.len() < b_word.len());
+    assert!(b_word.len() < b_chars.len());
+
+    let query = parse_query_dsl(r#"{"match":{"body":"quorix"}}"#).unwrap();
+
+    // number_of_fragments = 0 returns the entire field with highlights.
+    let req_full = HighlightRequest {
+        number_of_fragments: 0,
+        ..Default::default()
+    };
+    let frags = highlight_field("body", text, &query, &req_full, &ctx).unwrap();
+    assert_eq!(frags.len(), 1);
+    assert_eq!(
+        frags[0],
+        "First sentence here. Second sentence mentions <em>quorix</em>. Third sentence is plain."
+    );
+
+    // Sentence boundary returns the matching sentence.
+    let req_sent = HighlightRequest {
+        fragment_size: 20,
+        boundary_scanner: BoundaryScanner::Sentence,
+        ..Default::default()
+    };
+    let frags = highlight_field("body", text, &query, &req_sent, &ctx).unwrap();
+    assert_eq!(frags[0], "Second sentence mentions <em>quorix</em>.");
+
+    // no_match_size returns a safe prefix when nothing matches.
+    let miss_query = parse_query_dsl(r#"{"match":{"body":"nonexistent"}}"#).unwrap();
+    let req_miss = HighlightRequest {
+        no_match_size: 14,
+        ..Default::default()
+    };
+    let frags = highlight_field("body", text, &miss_query, &req_miss, &ctx).unwrap();
+    assert_eq!(frags, vec!["First sentence"]);
+}
+
+#[test]
+fn require_field_match_highlight_query_and_order() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+
+    let text = "Intro sentence mentions alpha once. High score sentence has alpha and beta alpha.";
+    let title_query = parse_query_dsl(r#"{"match":{"title":"alpha"}}"#).unwrap();
+
+    // require_field_match = true (default): title query does NOT highlight body.
+    let req_strict = HighlightRequest::default();
+    assert!(
+        highlight_field("body", text, &title_query, &req_strict, &ctx)
+            .unwrap()
+            .is_empty()
+    );
+
+    // require_field_match = false: title query DOES highlight body.
+    let req_loose = HighlightRequest {
+        require_field_match: false,
+        ..Default::default()
+    };
+    let frags = highlight_field("body", text, &title_query, &req_loose, &ctx).unwrap();
+    assert!(!frags.is_empty());
+    assert!(frags[0].contains("<em>alpha</em>"));
+
+    // highlight_query overrides the search query.
+    let req_override = HighlightRequest {
+        highlight_query: Some(Box::new(
+            parse_query_dsl(r#"{"match":{"body":"beta"}}"#).unwrap(),
+        )),
+        ..Default::default()
+    };
+    let frags = highlight_field("body", text, &title_query, &req_override, &ctx).unwrap();
+    assert_eq!(frags.len(), 1);
+    assert!(frags[0].contains("<em>beta</em>"));
+
+    // order = score puts the higher-scoring second sentence first.
+    let multi_query = parse_query_dsl(r#"{"match":{"body":"alpha beta"}}"#).unwrap();
+    let req_score = HighlightRequest {
+        fragment_size: 30,
+        order: HighlightOrder::Score,
+        ..Default::default()
+    };
+    let frags = highlight_field("body", text, &multi_query, &req_score, &ctx).unwrap();
+    assert_eq!(frags.len(), 2);
+    assert!(frags[0].contains("<em>beta</em>"), "got: {:?}", frags);
+}
+
+#[test]
+fn query_types_prefix_wildcard_fuzzy_phrase_span_intervals() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let text = "Distributed search engine supports fast indexing and fuzzy matching.";
+    let req = HighlightRequest::default();
+
+    let queries = [
+        r#"{"term":{"body":"engine"}}"#,
+        r#"{"terms":{"body":["search","indexing"]}}"#,
+        r#"{"prefix":{"body":"distr"}}"#,
+        r#"{"wildcard":{"body":"ind*ing"}}"#,
+        r#"{"fuzzy":{"body":{"value":"engne","fuzziness":1}}}"#,
+        r#"{"match_phrase":{"body":"search engine"}}"#,
+        r#"{"multi_match":{"query":"fast","fields":["body^2","title"]}}"#,
+        r#"{"span_term":{"body":"supports"}}"#,
+        r#"{"intervals":{"body":{"match":{"query":"fuzzy matching"}}}}"#,
+    ];
+
+    for q_json in queries {
+        let q: Query = parse_query_dsl(q_json).unwrap();
+        let frags = highlight_field("body", text, &q, &req, &ctx).unwrap();
+        assert!(!frags.is_empty(), "expected highlight for {q_json}");
+        assert!(
+            frags[0].contains("<em>"),
+            "missing <em> for {q_json}: {:?}",
+            frags[0]
+        );
+    }
+}
+
+#[test]
+fn fail_closed_fls_and_masking_suppress_highlights() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let query = parse_query_dsl(r#"{"match":{"secret":"password"}}"#).unwrap();
+    let mut req = HighlightRequest::default();
+    req.fields
+        .insert("secret".to_owned(), HighlightFieldConfig::default());
+    req.fields
+        .insert("public".to_owned(), HighlightFieldConfig::default());
+
+    let fields = |name: &str| match name {
+        "secret" => Some("my secret password token"),
+        "public" => Some("public password documentation"),
+        _ => None,
+    };
+
+    // FLS denies "secret".
+    let sec_fls =
+        SecurityContext::unrestricted().with_fls(FlsPolicy::Include(vec!["public".to_owned()]));
+    let ctx_fls = HighlightContext::without_segment(&registry, &sec_fls);
+    let res_fls = highlight_document(fields, &query, &req, &ctx_fls).unwrap();
+    assert!(res_fls.get("secret").is_none());
+
+    // Masking rule covers "secret".
+    let sec_mask = SecurityContext::unrestricted().with_masking(vec![FieldMaskingRule::new(
+        "secret",
+        MaskingAlgorithm::Sha256Hash,
+    )]);
+    let ctx_mask = HighlightContext::without_segment(&registry, &sec_mask);
+    assert!(
+        highlight_field(
+            "secret",
+            "my secret password token",
+            &query,
+            &req,
+            &ctx_mask
+        )
+        .unwrap()
+        .is_empty()
+    );
+}

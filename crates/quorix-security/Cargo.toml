@@ -1,0 +1,37 @@
+[package]
+name = "quorix-security"
+description = "rustls mTLS, isolated auth pool, RBAC, and fail-closed SecurityContext FGAC."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+argon2 = "0.5"
+bcrypt = "0.17"
+blake2 = "0.10.6"
+foyer.workspace = true
+quorix-common.workspace = true
+quorix-index.workspace = true
+quorix-query.workspace = true
+regex.workspace = true
+ring.workspace = true
+roaring.workspace = true
+rustls = { workspace = true, default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sonic-rs.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints]
+workspace = true

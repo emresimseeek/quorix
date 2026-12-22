@@ -1,0 +1,43 @@
+[package]
+name = "quorix-storage"
+description = "Storage abstraction, AlignedBuf pool, dual-backed MmapSlice, and StorageIo traits."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crossbeam-queue.workspace = true
+foyer.workspace = true
+futures-util = "0.3"
+hashbrown.workspace = true
+memmap2.workspace = true
+object_store = { workspace = true, features = ["aws-base", "gcp-base", "azure-base", "fs", "reqwest"] }
+prost.workspace = true
+quorix-common.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
+roaring.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+trait-variant.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
+[dev-dependencies]
+criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "wal_group_commit"
+harness = false
+
+[lints]
+workspace = true

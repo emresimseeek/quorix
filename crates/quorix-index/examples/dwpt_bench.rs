@@ -1,0 +1,200 @@
+//! Release benchmark verifying single-core DWPT indexing throughput (`>= 100,000 docs/s`).
+//!
+//! Run with:
+//! `cargo run --release -p quorix-index --example dwpt_bench`
+
+#![deny(unsafe_code)]
+
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::Instant;
+
+use quorix_common::{
+    FieldId, PrimaryTerm, QuorixClock, SegmentUlid, SeqNo, ShardId, SimClock, SimRng,
+};
+use quorix_index::{
+    ConcurrencyCheck, DocOpType, DocumentId, DwptBuffer, DwptDocument, DwptFieldValue,
+    DwptFlushSink, DwptPool, DwptPoolConfig, FlakeIdGenerator, QsegFlushSink,
+};
+
+const DOCS_PER_ROUND: usize = 100_000;
+const ROUNDS: usize = 5;
+const WARMUP_DOCS: usize = 20_000;
+const POOL_BENCH_DOCS: usize = 50_000;
+const MIN_DOCS_PER_SEC: f64 = 100_000.0;
+
+struct LogDoc {
+    id: DocumentId,
+    message: String,
+    service: &'static str,
+    level: &'static str,
+    status_code: i64,
+    latency_ms: f64,
+    timestamp_ms: i64,
+    raw_source: Vec<u8>,
+}
+
+fn generate_docs(count: usize) -> Vec<LogDoc> {
+    const SERVICES: [&str; 4] = ["api-gateway", "auth-service", "billing", "search-core"];
+    const LEVELS: [&str; 3] = ["INFO", "WARN", "ERROR"];
+    const ACTIONS: [&str; 6] = [
+        "request completed successfully on shard",
+        "cache miss triggered segment lookup for",
+        "downstream timeout while querying node",
+        "bulk ingest batch flushed cleanly to",
+        "connection pool refreshed idle socket",
+        "rate limiter allowed burst traffic on",
+    ];
+
+    let flake_gen = FlakeIdGenerator::new(SimClock::new(1_700_000_000_000), SimRng::from_seed(42));
+    let mut docs = Vec::with_capacity(count);
+    for i in 0..count {
+        let service = SERVICES[i % SERVICES.len()];
+        let level = LEVELS[i % LEVELS.len()];
+        let action = ACTIONS[i % ACTIONS.len()];
+        let status_code = match i % 10 {
+            0 => 503,
+            1 => 404,
+            _ => 200,
+        };
+        let latency_ms = 1.25 + (i % 250) as f64 * 0.4;
+        let timestamp_ms = 1_700_000_000_000 + i as i64;
+        let message = format!("{level} {service} {action} cluster-01 req-{i}");
+        let raw_source = format!(
+            r#"{{"@timestamp":{timestamp_ms},"service":"{service}","level":"{level}","status":{status_code},"latency_ms":{latency_ms:.2},"message":"{message}"}}"#
+        )
+        .into_bytes();
+        docs.push(LogDoc {
+            id: DocumentId::auto_generated(flake_gen.next_id()),
+            message,
+            service,
+            level,
+            status_code,
+            latency_ms,
+            timestamp_ms,
+            raw_source,
+        });
+    }
+    docs
+}
+
+fn index_slice_into_dwpt(dwpt: &mut DwptBuffer, docs: &[LogDoc]) {
+    let f_msg = FieldId::new(0);
+    let f_svc = FieldId::new(1);
+    let f_lvl = FieldId::new(2);
+    let f_status = FieldId::new(3);
+    let f_lat = FieldId::new(4);
+    let f_ts = FieldId::new(5);
+
+    for (idx, doc) in docs.iter().enumerate() {
+        let fields = [
+            (f_msg, "message", DwptFieldValue::Text(&doc.message)),
+            (f_svc, "service", DwptFieldValue::Keyword(doc.service)),
+            (f_lvl, "level", DwptFieldValue::Keyword(doc.level)),
+            (f_status, "status", DwptFieldValue::Long(doc.status_code)),
+            (f_lat, "latency_ms", DwptFieldValue::Double(doc.latency_ms)),
+            (
+                f_ts,
+                "@timestamp",
+                DwptFieldValue::DateEpochMillis(doc.timestamp_ms),
+            ),
+        ];
+        let input = DwptDocument {
+            id: doc.id.clone(),
+            op_type: DocOpType::Index,
+            concurrency: ConcurrencyCheck::None,
+            primary_term: PrimaryTerm::INITIAL,
+            fields: &fields,
+            raw_source: &doc.raw_source,
+        };
+        let seq = SeqNo::new(idx as u64).expect("valid seq");
+        black_box(dwpt.index_document(&input, seq, 1).expect("index doc"));
+    }
+}
+
+fn main() {
+    let docs = generate_docs(DOCS_PER_ROUND);
+
+    // Warmup.
+    let mut warmup = DwptBuffer::new(SegmentUlid::from_bytes([0x01; 16]));
+    index_slice_into_dwpt(&mut warmup, &docs[..WARMUP_DOCS]);
+    black_box(warmup.estimated_bytes());
+    drop(warmup);
+
+    // Benchmark 1: single-core raw DwptBuffer indexing (zero locks, reusable AnalysisScratch).
+    let mut samples_docs_per_sec = Vec::with_capacity(ROUNDS);
+    let mut final_bytes = 0usize;
+    for round in 0..ROUNDS {
+        let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([round as u8 + 2; 16]));
+        let start = Instant::now();
+        index_slice_into_dwpt(&mut dwpt, black_box(&docs));
+        let elapsed = start.elapsed();
+        final_bytes = dwpt.estimated_bytes();
+        samples_docs_per_sec.push(DOCS_PER_ROUND as f64 / elapsed.as_secs_f64());
+    }
+    samples_docs_per_sec.sort_by(f64::total_cmp);
+    let median_raw_dps = samples_docs_per_sec[ROUNDS / 2];
+    let median_raw_ns = 1_000_000_000.0 / median_raw_dps;
+
+    // Benchmark 2: single-core DwptPool AutoGenerated fast-path (large buffer, no flush stall).
+    let cfg = DwptPoolConfig::new("bench-logs", ShardId::new(0), 256 * 1024 * 1024)
+        .with_max_active_dwpts(1);
+    let sink = Arc::new(QsegFlushSink::in_memory());
+    let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+    let pool = DwptPool::with_clock_and_rng(
+        cfg,
+        sink as Arc<dyn DwptFlushSink>,
+        clock,
+        Box::new(SimRng::from_seed(7)),
+        Box::new(SimRng::from_seed(9)),
+    )
+    .expect("pool");
+    let pool_start = Instant::now();
+    let f_msg = FieldId::new(0);
+    let f_svc = FieldId::new(1);
+    let f_lvl = FieldId::new(2);
+    let f_status = FieldId::new(3);
+    let f_lat = FieldId::new(4);
+    let f_ts = FieldId::new(5);
+    for doc in &docs[..POOL_BENCH_DOCS] {
+        let fields = [
+            (f_msg, "message", DwptFieldValue::Text(&doc.message)),
+            (f_svc, "service", DwptFieldValue::Keyword(doc.service)),
+            (f_lvl, "level", DwptFieldValue::Keyword(doc.level)),
+            (f_status, "status", DwptFieldValue::Long(doc.status_code)),
+            (f_lat, "latency_ms", DwptFieldValue::Double(doc.latency_ms)),
+            (
+                f_ts,
+                "@timestamp",
+                DwptFieldValue::DateEpochMillis(doc.timestamp_ms),
+            ),
+        ];
+        let input = DwptDocument {
+            id: doc.id.clone(),
+            op_type: DocOpType::Index,
+            concurrency: ConcurrencyCheck::None,
+            primary_term: PrimaryTerm::INITIAL,
+            fields: &fields,
+            raw_source: &doc.raw_source,
+        };
+        black_box(pool.index_document(&input).expect("pool index"));
+    }
+    let pool_elapsed = pool_start.elapsed();
+    let pool_dps = POOL_BENCH_DOCS as f64 / pool_elapsed.as_secs_f64();
+    let pool_ns = 1_000_000_000.0 / pool_dps;
+
+    println!("DWPT Single-Core Indexing Benchmark (structured logs, standard analyzer)");
+    println!("  docs/round:       {DOCS_PER_ROUND}");
+    println!("  dwpt bytes/round: {final_bytes}");
+    println!(
+        "  raw DwptBuffer:   {median_raw_dps:.0} docs/s ({median_raw_ns:.1} ns/doc, median of {ROUNDS} rounds)"
+    );
+    println!(
+        "  DwptPool auto-ID: {pool_dps:.0} docs/s ({pool_ns:.1} ns/doc, {POOL_BENCH_DOCS} docs)"
+    );
+
+    assert!(
+        median_raw_dps >= MIN_DOCS_PER_SEC,
+        "raw DWPT throughput {median_raw_dps:.0} docs/s fell below target {MIN_DOCS_PER_SEC:.0} docs/s"
+    );
+}

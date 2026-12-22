@@ -1,0 +1,31 @@
+otel-trace-pipeline:
+  source:
+    otel_trace_source:
+      port: 21890
+      ssl: false
+  processor:
+    - otel_traces:
+  sink:
+    - opensearch:
+        hosts: ["${QUORIX_URL}"]
+        username: "${QUORIX_USER}"
+        password: "${QUORIX_PASSWORD}"
+        insecure: true
+        index_type: trace-analytics-raw
+        index: "otel-v1-apm-span-%{yyyy.MM.dd}"
+        bulk_size: 100
+
+otel-log-pipeline:
+  source:
+    http:
+      port: 2021
+      ssl: false
+      path: /log/ingest
+  sink:
+    - opensearch:
+        hosts: ["${QUORIX_URL}"]
+        username: "${QUORIX_USER}"
+        password: "${QUORIX_PASSWORD}"
+        insecure: true
+        index: "logs-otel-v1-app"
+        bulk_size: 100

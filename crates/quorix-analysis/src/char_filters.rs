@@ -1,0 +1,798 @@
+//! OpenSearch 3.10.1 / Lucene 10.6.0 character filters with exact cumulative UTF-16
+//! offset correction maps (`html_strip`, Aho-Corasick `mapping`, `pattern_replace`).
+//!
+//! Pure safe Rust (`#![deny(unsafe_code)]`) with zero new external crates.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use quorix_common::{QuorixError, QuorixResult};
+use regex::{Regex, RegexBuilder};
+
+use crate::pipeline::CharFilter;
+use crate::utf16::{OffsetCorrector, utf8_to_utf16_len};
+
+/// Built-in OpenSearch `html_strip` character filter.
+///
+/// Strips HTML comments (`<!-- ... -->`), `<script>`/`<style>` element bodies, declarations
+/// (`<!...>`), processing instructions (`<?...?>`), and HTML tags (respecting `escaped_tags`),
+/// decodes standard named and numeric HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// `&#...;`, `&#x...;`), and records exact cumulative UTF-16 offset corrections.
+#[derive(Debug, Clone, Default)]
+pub struct HtmlStripCharFilter {
+    escaped_tags: Vec<String>,
+}
+
+impl HtmlStripCharFilter {
+    /// Creates an `html_strip` filter with no escaped tags.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            escaped_tags: Vec::new(),
+        }
+    }
+
+    /// Creates an `html_strip` filter preserving tags whose ASCII-lowercased name appears in
+    /// `escaped_tags` (for example `["b", "i"]`).
+    #[must_use]
+    pub fn with_escaped_tags<I, S>(escaped_tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized = escaped_tags
+            .into_iter()
+            .map(|t| t.as_ref().trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        Self {
+            escaped_tags: normalized,
+        }
+    }
+
+    /// Returns the configured lowercase escaped tag names.
+    #[must_use]
+    pub fn escaped_tags(&self) -> &[String] {
+        &self.escaped_tags
+    }
+
+    fn is_escaped(&self, tag_name: &str) -> bool {
+        if self.escaped_tags.is_empty() {
+            return false;
+        }
+        self.escaped_tags
+            .iter()
+            .any(|escaped| escaped.eq_ignore_ascii_case(tag_name))
+    }
+}
+
+impl CharFilter for HtmlStripCharFilter {
+    fn apply(&self, input: &str, out: &mut String, offsets: &mut OffsetCorrector) {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut cursor = 0usize;
+        let mut out_utf16 = 0u32;
+
+        while cursor < len {
+            let b = bytes[cursor];
+            if b == b'<' {
+                let tail = &input[cursor..];
+                // 1. HTML comment: <!-- ... -->
+                if let Some(after_comment) = tail.strip_prefix("<!--") {
+                    let end = after_comment
+                        .find("-->")
+                        .map_or(len, |rel| cursor + 4 + rel + 3);
+                    let orig_utf16 = utf8_to_utf16_len(&input[cursor..end]);
+                    offsets.record_replacement(out_utf16, orig_utf16, 0);
+                    cursor = end;
+                    continue;
+                }
+
+                // 2. CDATA section: <![CDATA[ ... ]]>
+                if let Some(after_cdata) = tail.strip_prefix("<![CDATA[")
+                    && let Some(rel) = after_cdata.find("]]>")
+                {
+                    let cdata_content_start = cursor + 9;
+                    let cdata_content_end = cdata_content_start + rel;
+                    let full_end = cdata_content_end + 3;
+                    // Strip "<![CDATA["
+                    offsets.record_replacement(out_utf16, 9, 0);
+                    let inner = &input[cdata_content_start..cdata_content_end];
+                    out.push_str(inner);
+                    out_utf16 = out_utf16.saturating_add(utf8_to_utf16_len(inner));
+                    // Strip "]]>"
+                    offsets.record_replacement(out_utf16, 3, 0);
+                    cursor = full_end;
+                    continue;
+                }
+
+                // 3. Processing instruction <?...?> or declaration <!...>
+                if let Some(after_pi) = tail.strip_prefix("<?")
+                    && let Some(rel) = after_pi.find("?>")
+                {
+                    let end = cursor + 2 + rel + 2;
+                    let orig_utf16 = utf8_to_utf16_len(&input[cursor..end]);
+                    offsets.record_replacement(out_utf16, orig_utf16, 0);
+                    cursor = end;
+                    continue;
+                }
+                if let Some(after_decl) = tail.strip_prefix("<!")
+                    && let Some(rel) = find_tag_end(after_decl)
+                {
+                    let end = cursor + 2 + rel + 1;
+                    let orig_utf16 = utf8_to_utf16_len(&input[cursor..end]);
+                    offsets.record_replacement(out_utf16, orig_utf16, 0);
+                    cursor = end;
+                    continue;
+                }
+
+                // 4. Opening, closing, or self-closing HTML tag
+                if let Some((tag_name, is_closing, tag_end_rel)) = parse_html_tag(tail) {
+                    if self.is_escaped(tag_name) {
+                        let tag_slice = &input[cursor..cursor + tag_end_rel];
+                        out.push_str(tag_slice);
+                        out_utf16 = out_utf16.saturating_add(utf8_to_utf16_len(tag_slice));
+                        cursor += tag_end_rel;
+                        continue;
+                    }
+
+                    // Consume entire <script>...</script> or <style>...</style> block
+                    if !is_closing
+                        && (tag_name.eq_ignore_ascii_case("script")
+                            || tag_name.eq_ignore_ascii_case("style"))
+                    {
+                        let after_open = cursor + tag_end_rel;
+                        let is_self_closing = input[cursor..after_open].trim_end().ends_with("/>");
+                        let block_end = if is_self_closing {
+                            after_open
+                        } else {
+                            find_closing_raw_text_tag(&input[after_open..], tag_name)
+                                .map_or(len, |rel| after_open + rel)
+                        };
+                        let orig_utf16 = utf8_to_utf16_len(&input[cursor..block_end]);
+                        offsets.record_replacement(out_utf16, orig_utf16, 0);
+                        cursor = block_end;
+                        continue;
+                    }
+
+                    let tag_end = cursor + tag_end_rel;
+                    let orig_utf16 = utf8_to_utf16_len(&input[cursor..tag_end]);
+                    let repl = if is_block_tag(tag_name) { "\n" } else { "" };
+                    let repl_utf16 = u32::try_from(repl.len()).unwrap_or(0);
+                    offsets.record_replacement(out_utf16, orig_utf16, repl_utf16);
+                    out.push_str(repl);
+                    out_utf16 = out_utf16.saturating_add(repl_utf16);
+                    cursor = tag_end;
+                    continue;
+                }
+            } else if b == b'&'
+                && let Some((decoded, consumed_bytes)) = decode_html_entity(&input[cursor..])
+            {
+                let orig_utf16 = utf8_to_utf16_len(&input[cursor..cursor + consumed_bytes]);
+                let repl_utf16 = utf8_to_utf16_len(&decoded);
+                offsets.record_replacement(out_utf16, orig_utf16, repl_utf16);
+                out.push_str(&decoded);
+                out_utf16 = out_utf16.saturating_add(repl_utf16);
+                cursor += consumed_bytes;
+                continue;
+            }
+
+            // Copy a single UTF-8 scalar value verbatim.
+            let ch = input[cursor..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            out_utf16 = out_utf16.saturating_add(u32::try_from(ch.len_utf16()).unwrap_or(1));
+            cursor += ch.len_utf8();
+        }
+    }
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Parses an HTML tag starting at `tail[0] == '<'`.
+///
+/// Returns `(tag_name, is_closing, byte_len_including_gt)`.
+fn parse_html_tag(tail: &str) -> Option<(&str, bool, usize)> {
+    let bytes = tail.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' {
+        return None;
+    }
+    let (is_closing, name_start) = if bytes[1] == b'/' {
+        (true, 2usize)
+    } else {
+        (false, 1usize)
+    };
+    if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut idx = name_start + 1;
+    while idx < bytes.len()
+        && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'-' | b'_' | b':'))
+    {
+        idx += 1;
+    }
+    let tag_name = &tail[name_start..idx];
+    // Next byte must be '>', '/', or ASCII whitespace to be a valid HTML tag.
+    if idx >= bytes.len() {
+        return None;
+    }
+    let after_name = bytes[idx];
+    if !matches!(
+        after_name,
+        b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'
+    ) {
+        return None;
+    }
+    let rel_gt = find_tag_end(&tail[idx..])?;
+    Some((tag_name, is_closing, idx + rel_gt + 1))
+}
+
+/// Finds the byte offset immediately after the matching closing tag (`</script>` / `</style>`).
+fn find_closing_raw_text_tag(s: &str, tag_name: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let tag_len = tag_name.len();
+    let mut i = 0usize;
+    while i + 2 + tag_len < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && s.is_char_boundary(i + 2 + tag_len)
+            && s[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_name)
+        {
+            let mut j = i + 2 + tag_len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                return Some(j + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "br" | "p"
+            | "div"
+            | "li"
+            | "ul"
+            | "ol"
+            | "tr"
+            | "td"
+            | "th"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "header"
+            | "footer"
+            | "section"
+            | "article"
+            | "aside"
+            | "nav"
+            | "main"
+    )
+}
+
+/// Decodes a single HTML entity starting at `s[0] == '&'`.
+///
+/// Returns `(decoded_string, consumed_input_bytes)`.
+fn decode_html_entity(s: &str) -> Option<(String, usize)> {
+    let semi_rel = s[1..].find(';')?;
+    // Limit entity length so a stray '&' doesn't scan the entire document.
+    if semi_rel == 0 || semi_rel > 32 {
+        return None;
+    }
+    let body = &s[1..1 + semi_rel];
+    let consumed = semi_rel + 2;
+
+    if let Some(rest) = body.strip_prefix('#') {
+        let code_point =
+            if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                rest.parse::<u32>().ok()?
+            };
+        let ch = char::from_u32(code_point)?;
+        return Some((ch.to_string(), consumed));
+    }
+
+    let decoded = match body {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00A0}",
+        "copy" => "\u{00A9}",
+        "reg" => "\u{00AE}",
+        "trade" => "\u{2122}",
+        "ndash" => "\u{2013}",
+        "mdash" => "\u{2014}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201C}",
+        "rdquo" => "\u{201D}",
+        "hellip" => "\u{2026}",
+        "euro" => "\u{20AC}",
+        "pound" => "\u{00A3}",
+        "yen" => "\u{00A5}",
+        "cent" => "\u{00A2}",
+        "sect" => "\u{00A7}",
+        "deg" => "\u{00B0}",
+        "times" => "\u{00D7}",
+        "divide" => "\u{00F7}",
+        "plusmn" => "\u{00B1}",
+        "middot" => "\u{00B7}",
+        "bull" => "\u{2022}",
+        "laquo" => "\u{00AB}",
+        "raquo" => "\u{00BB}",
+        _ => return None,
+    };
+    Some((decoded.to_owned(), consumed))
+}
+
+// ============================================================================
+// MappingCharFilter (Pure Safe Rust Aho-Corasick Longest-Leftmost)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct AcNode {
+    /// Transitions stored sorted by byte for compact memory and binary search.
+    edges: Vec<(u8, u32)>,
+    /// Failure link used for linear-time multi-pattern scanning.
+    fail: u32,
+    /// Index of the pattern ending exactly at this node, if any.
+    output: Option<usize>,
+    /// Whether this node (or a failure ancestor) represents a matching pattern.
+    has_match: bool,
+}
+
+impl AcNode {
+    const fn new() -> Self {
+        Self {
+            edges: Vec::new(),
+            fail: 0,
+            output: None,
+            has_match: false,
+        }
+    }
+
+    fn get(&self, byte: u8) -> Option<u32> {
+        self.edges
+            .binary_search_by_key(&byte, |&(b, _)| b)
+            .ok()
+            .map(|idx| self.edges[idx].1)
+    }
+
+    fn get_or_insert(&mut self, byte: u8, next_id: u32) -> (u32, bool) {
+        match self.edges.binary_search_by_key(&byte, |&(b, _)| b) {
+            Ok(idx) => (self.edges[idx].1, false),
+            Err(idx) => {
+                self.edges.insert(idx, (byte, next_id));
+                (next_id, true)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MappingPattern {
+    key_utf8_len: usize,
+    key_utf16_len: u32,
+    value: String,
+    value_utf16_len: u32,
+}
+
+/// Built-in OpenSearch `mapping` character filter backed by a pure safe Rust Aho-Corasick
+/// automaton with longest-leftmost replacement semantics and exact cumulative UTF-16 offsets.
+#[derive(Debug, Clone)]
+pub struct MappingCharFilter {
+    nodes: Vec<AcNode>,
+    patterns: Vec<MappingPattern>,
+}
+
+impl MappingCharFilter {
+    /// Constructs a [`MappingCharFilter`] from `(key, value)` pairs.
+    ///
+    /// Duplicate keys retain the last specified replacement. Empty keys return
+    /// [`QuorixError::IllegalArgument`].
+    pub fn new<I>(mappings: I) -> QuorixResult<Self>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let mut dedup: BTreeMap<String, String> = BTreeMap::new();
+        for (key, val) in mappings {
+            if key.is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "mapping char_filter key must not be empty".to_owned(),
+                });
+            }
+            dedup.insert(key, val);
+        }
+
+        let mut nodes = vec![AcNode::new()];
+        let mut patterns = Vec::with_capacity(dedup.len());
+
+        for (key, val) in dedup {
+            let pat_id = patterns.len();
+            patterns.push(MappingPattern {
+                key_utf8_len: key.len(),
+                key_utf16_len: utf8_to_utf16_len(&key),
+                value_utf16_len: utf8_to_utf16_len(&val),
+                value: val,
+            });
+
+            let mut state = 0usize;
+            for &b in key.as_bytes() {
+                let next_candidate = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                let (next_state, inserted) = nodes[state].get_or_insert(b, next_candidate);
+                if inserted {
+                    nodes.push(AcNode::new());
+                }
+                state = next_state as usize;
+            }
+            nodes[state].output = Some(pat_id);
+            nodes[state].has_match = true;
+        }
+
+        // Build BFS failure links for Aho-Corasick scanning.
+        let mut queue = VecDeque::new();
+        let root_edges: Vec<(u8, u32)> = nodes[0].edges.clone();
+        for &(_, child) in &root_edges {
+            nodes[child as usize].fail = 0;
+            queue.push_back(child);
+        }
+        while let Some(u) = queue.pop_front() {
+            let edges: Vec<(u8, u32)> = nodes[u as usize].edges.clone();
+            let u_fail = nodes[u as usize].fail;
+            for (byte, v) in edges {
+                let mut f = u_fail;
+                while f != 0 && nodes[f as usize].get(byte).is_none() {
+                    f = nodes[f as usize].fail;
+                }
+                let fail_target = nodes[f as usize].get(byte).unwrap_or(0);
+                nodes[v as usize].fail = fail_target;
+                if nodes[fail_target as usize].has_match {
+                    nodes[v as usize].has_match = true;
+                }
+                queue.push_back(v);
+            }
+        }
+
+        Ok(Self { nodes, patterns })
+    }
+
+    /// Parses OpenSearch `"key => value"` mapping rules.
+    ///
+    /// Duplicate keys retain the last specified mapping.
+    pub fn from_rules<I, S>(raw_rules: I) -> QuorixResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut pairs = Vec::new();
+        for rule in raw_rules {
+            let text = rule.as_ref();
+            let Some((raw_key, raw_val)) = text.split_once("=>") else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("invalid mapping rule [{text}]: expected 'key => value'"),
+                });
+            };
+            let key = raw_key.trim();
+            if key.is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("invalid mapping rule [{text}]: key must not be empty"),
+                });
+            }
+            let val = raw_val.trim();
+            pairs.push((key.to_owned(), val.to_owned()));
+        }
+        Self::new(pairs)
+    }
+
+    /// Finds the longest pattern matching strictly at `input[start..]`.
+    #[inline]
+    fn longest_match_at(&self, bytes: &[u8], start: usize) -> Option<&MappingPattern> {
+        let mut state = 0usize;
+        let mut best: Option<usize> = None;
+        for &b in &bytes[start..] {
+            let Some(next) = self.nodes[state].get(b) else {
+                break;
+            };
+            state = next as usize;
+            if let Some(pat_id) = self.nodes[state].output {
+                best = Some(pat_id);
+            }
+        }
+        best.map(|id| &self.patterns[id])
+    }
+
+    /// Returns the earliest leftmost match in `bytes[start..]` using longest-match tie breaking.
+    fn next_leftmost_longest(
+        &self,
+        bytes: &[u8],
+        start: usize,
+    ) -> Option<(usize, &MappingPattern)> {
+        let mut state = 0usize;
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            while state != 0 && self.nodes[state].get(b).is_none() {
+                state = self.nodes[state].fail as usize;
+            }
+            state = self.nodes[state].get(b).map_or(0, |n| n as usize);
+            if self.nodes[state].has_match {
+                // Find the earliest match start <= i that could be ending at or before i.
+                // Check candidate start positions from `start` up to `i`? No: walk backwards only
+                // up to the length of the longest pattern? Better: we only enter here once a match
+                // exists ending at `i`, so the earliest possible start of a match containing `i` is
+                // bounded by `i + 1 - max_pat_len`, and if we verify starting at `match_start`:
+                // Actually checking trie root transitions directly from `start` is O(1) when no
+                // root edge matches, and here we find the exact earliest start.
+                let mut cand = self.earliest_match_start(bytes, start, i);
+                // Re-scan forward from `cand` for the exact longest match starting at `cand`.
+                if let Some(pat) = self.longest_match_at(bytes, cand) {
+                    return Some((cand, pat));
+                }
+                cand += 1;
+                while cand <= i {
+                    if let Some(pat) = self.longest_match_at(bytes, cand) {
+                        return Some((cand, pat));
+                    }
+                    cand += 1;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Finds the earliest start index in `min_start..=end_inclusive` where any pattern starts.
+    fn earliest_match_start(&self, bytes: &[u8], min_start: usize, end_inclusive: usize) -> usize {
+        for pos in min_start..=end_inclusive {
+            if self.longest_match_at(bytes, pos).is_some() {
+                return pos;
+            }
+        }
+        end_inclusive
+    }
+}
+
+impl CharFilter for MappingCharFilter {
+    fn apply(&self, input: &str, out: &mut String, offsets: &mut OffsetCorrector) {
+        if self.patterns.is_empty() || input.is_empty() {
+            out.push_str(input);
+            return;
+        }
+
+        let bytes = input.as_bytes();
+        let mut cursor = 0usize;
+        let mut out_utf16 = 0u32;
+
+        while cursor < bytes.len() {
+            if let Some((match_start, pat)) = self.next_leftmost_longest(bytes, cursor) {
+                if match_start > cursor {
+                    let prefix = &input[cursor..match_start];
+                    out.push_str(prefix);
+                    out_utf16 = out_utf16.saturating_add(utf8_to_utf16_len(prefix));
+                }
+                offsets.record_replacement(out_utf16, pat.key_utf16_len, pat.value_utf16_len);
+                out.push_str(&pat.value);
+                out_utf16 = out_utf16.saturating_add(pat.value_utf16_len);
+                cursor = match_start + pat.key_utf8_len;
+            } else {
+                let tail = &input[cursor..];
+                out.push_str(tail);
+                break;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// PatternReplaceCharFilter
+// ============================================================================
+
+/// Built-in OpenSearch `pattern_replace` character filter using `regex::Regex`.
+///
+/// Replaces every non-overlapping match of `pattern` with `replacement` (supporting `$1`, `$2`,
+/// `${name}` capture group expansion) and records exact cumulative UTF-16 offset corrections.
+#[derive(Debug, Clone)]
+pub struct PatternReplaceCharFilter {
+    regex: Regex,
+    replacement: String,
+    pattern: String,
+}
+
+impl PatternReplaceCharFilter {
+    /// Compiles `pattern` into a [`PatternReplaceCharFilter`] with the given `replacement`.
+    pub fn new(pattern: &str, replacement: &str) -> QuorixResult<Self> {
+        let regex = Regex::new(pattern).map_err(|err| QuorixError::IllegalArgument {
+            reason: format!("invalid pattern_replace regex [{pattern}]: {err}"),
+        })?;
+        Ok(Self {
+            regex,
+            replacement: replacement.to_owned(),
+            pattern: pattern.to_owned(),
+        })
+    }
+
+    /// Compiles `pattern` with optional Java-style regex flags (supports `CASE_INSENSITIVE`,
+    /// `MULTILINE`, `DOTALL`, `UNICODE_CASE`, `COMMENTS`).
+    pub fn with_flags(pattern: &str, replacement: &str, flags: Option<&str>) -> QuorixResult<Self> {
+        let mut builder = RegexBuilder::new(pattern);
+        if let Some(raw_flags) = flags {
+            for flag in raw_flags
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match flag {
+                    "CASE_INSENSITIVE" => {
+                        builder.case_insensitive(true);
+                    }
+                    "MULTILINE" => {
+                        builder.multi_line(true);
+                    }
+                    "DOTALL" => {
+                        builder.dot_matches_new_line(true);
+                    }
+                    "UNICODE_CASE" => {
+                        builder.unicode(true);
+                    }
+                    "COMMENTS" => {
+                        builder.ignore_whitespace(true);
+                    }
+                    other => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("unsupported regex flag [{other}]"),
+                        });
+                    }
+                }
+            }
+        }
+        let regex = builder
+            .build()
+            .map_err(|err| QuorixError::IllegalArgument {
+                reason: format!("invalid pattern_replace regex [{pattern}]: {err}"),
+            })?;
+        Ok(Self {
+            regex,
+            replacement: replacement.to_owned(),
+            pattern: pattern.to_owned(),
+        })
+    }
+
+    /// Returns the source regex pattern string.
+    #[must_use]
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// Returns the replacement template string.
+    #[must_use]
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+}
+
+impl CharFilter for PatternReplaceCharFilter {
+    fn apply(&self, input: &str, out: &mut String, offsets: &mut OffsetCorrector) {
+        let mut cursor = 0usize;
+        let mut out_utf16 = 0u32;
+        let mut expanded = String::new();
+
+        for caps in self.regex.captures_iter(input) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            if m.start() > cursor {
+                let prefix = &input[cursor..m.start()];
+                out.push_str(prefix);
+                out_utf16 = out_utf16.saturating_add(utf8_to_utf16_len(prefix));
+            }
+            expanded.clear();
+            caps.expand(&self.replacement, &mut expanded);
+            let orig_utf16 = utf8_to_utf16_len(m.as_str());
+            let repl_utf16 = utf8_to_utf16_len(&expanded);
+            offsets.record_replacement(out_utf16, orig_utf16, repl_utf16);
+            out.push_str(&expanded);
+            out_utf16 = out_utf16.saturating_add(repl_utf16);
+            cursor = m.end();
+        }
+
+        if cursor < input.len() {
+            out.push_str(&input[cursor..]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_strip_strips_tags_scripts_comments_and_decodes_entities() {
+        let filter = HtmlStripCharFilter::with_escaped_tags(["em"]);
+        let input =
+            "<!--hi--><script>bad()</script><p><b>Hello</b> &amp; <em>world</em> &#x1F600;</p>";
+        let mut out = String::new();
+        let mut corr = OffsetCorrector::new();
+        filter.apply(input, &mut out, &mut corr);
+        assert_eq!(out, "\nHello & <em>world</em> 😀\n");
+
+        // Verify exact UTF-16 offset mapping for "Hello" and "😀".
+        let hello_out = out.find("Hello").unwrap();
+        let hello_orig = input.find("Hello").unwrap();
+        assert_eq!(
+            filter.correct_offset(utf8_to_utf16_len(&out[..hello_out]), &corr),
+            utf8_to_utf16_len(&input[..hello_orig])
+        );
+        let emoji_out = out.find("😀").unwrap();
+        let emoji_orig = input.find("&#x1F600;").unwrap();
+        assert_eq!(
+            filter.correct_offset(utf8_to_utf16_len(&out[..emoji_out]), &corr),
+            utf8_to_utf16_len(&input[..emoji_orig])
+        );
+    }
+
+    #[test]
+    fn mapping_aho_corasick_longest_leftmost() {
+        let filter = MappingCharFilter::from_rules(["a => X", "ab => Y", "abc => Z", "ph => f"])
+            .expect("valid rules");
+        let input = "abc ab a phone";
+        let mut out = String::new();
+        let mut corr = OffsetCorrector::new();
+        filter.apply(input, &mut out, &mut corr);
+        assert_eq!(out, "Z Y X fone");
+
+        let one_out = out.find("one").unwrap();
+        let one_orig = input.find("one").unwrap();
+        assert_eq!(
+            filter.correct_offset(utf8_to_utf16_len(&out[..one_out]), &corr),
+            utf8_to_utf16_len(&input[..one_orig])
+        );
+    }
+
+    #[test]
+    fn pattern_replace_captures_and_offsets() {
+        let filter = PatternReplaceCharFilter::new(r"(\d+)-(\d+)", "${1}_${2}").unwrap();
+        let input = "id: 12-345 done";
+        let mut out = String::new();
+        let mut corr = OffsetCorrector::new();
+        filter.apply(input, &mut out, &mut corr);
+        assert_eq!(out, "id: 12_345 done");
+
+        let done_out = out.find("done").unwrap();
+        let done_orig = input.find("done").unwrap();
+        assert_eq!(
+            filter.correct_offset(utf8_to_utf16_len(&out[..done_out]), &corr),
+            utf8_to_utf16_len(&input[..done_orig])
+        );
+    }
+}

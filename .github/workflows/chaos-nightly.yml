@@ -1,0 +1,81 @@
+name: Tier-2 Kernel Chaos CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: "Number of consecutive chaos cycles"
+        required: false
+        default: "50"
+        type: string
+      seed:
+        description: "Deterministic chaos schedule seed"
+        required: false
+        default: "42"
+        type: string
+      enable_dm_flakey:
+        description: "Enable dm-flakey block-layer faults (drop_writes / corrupt_bio_byte)"
+        required: false
+        default: true
+        type: boolean
+      enable_tc_netem:
+        description: "Enable tc netem packet loss, reorder, and latency faults"
+        required: false
+        default: true
+        type: boolean
+      enable_sigkill:
+        description: "Enable SIGKILL node crash and restart cycles"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+  CHAOS_ARTIFACT_DIR: chaos-artifacts
+
+jobs:
+  tier2-chaos:
+    name: Linux Kernel Chaos (io_uring, quinn, dm-flakey, tc netem, SIGKILL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest
+
+      - name: Execute Tier-2 50-cycle kernel chaos suite
+        env:
+          CHAOS_CYCLES: ${{ inputs.cycles || '50' }}
+          CHAOS_SEED: ${{ inputs.seed || '42' }}
+          ENABLE_DM_FLAKEY: ${{ inputs.enable_dm_flakey }}
+          ENABLE_TC_NETEM: ${{ inputs.enable_tc_netem }}
+          ENABLE_SIGKILL: ${{ inputs.enable_sigkill }}
+        run: |
+          mkdir -p "${CHAOS_ARTIFACT_DIR}"
+          cargo nextest run -p quorix-conformance --test tier2_chaos
+
+      - name: Upload forensic artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier2-chaos-forensics-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            ${{ env.CHAOS_ARTIFACT_DIR }}/failure_summary.json
+            ${{ env.CHAOS_ARTIFACT_DIR }}/acknowledged_ledger.jsonl
+            ${{ env.CHAOS_ARTIFACT_DIR }}/replay_schedule.json
+            ${{ env.CHAOS_ARTIFACT_DIR }}/wal_qmeta_inventory.json
+            ${{ env.CHAOS_ARTIFACT_DIR }}/*.log

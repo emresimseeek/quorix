@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Fails before anything is built if the tag, the workspace version or the changelog disagree.
+  notes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          crate_version="$(awk '/^\[workspace.package\]/{f=1;next} f&&/^version = /{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)"
+          if [ "$crate_version" != "$version" ]; then
+            echo "::error::tag $version does not match the workspace version $crate_version"
+            exit 1
+          fi
+          awk -v head="## [$version]" '
+            index($0, head) == 1 { found = 1; next }
+            found && (/^## / || /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          if ! grep -qE "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
+            echo "::error::the CHANGELOG.md section for $version has no release date"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+
+  # The tests run here only if CI has not passed for this commit already.
+  tested:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      runs: ${{ steps.ci.outputs.runs }}
+    steps:
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          runs="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)"
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: [notes, tested]
+    if: needs.tested.outputs.runs == '0'
+    uses: ./.github/workflows/ci.yml
+
+  # PGO + BOLT optimised binaries for all four targets.
+  build:
+    needs: [notes, tested, checks]
+    if: >-
+      !cancelled() && needs.notes.result == 'success' && needs.tested.result == 'success' &&
+      (needs.checks.result == 'success' || needs.checks.result == 'skipped')
+    uses: ./.github/workflows/release-pgo-bolt.yml
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: quorix-pgo-bolt-*
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: notes
+      # Lists the dependencies of what is being released.
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Archives, checksums, SBOM and notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir dist
+          for dir in artifacts/quorix-pgo-bolt-*; do
+            target="${dir#artifacts/quorix-pgo-bolt-}"
+            if [ "$target" = SHA256SUMS ]; then continue; fi
+            name="quorix_${version}_${target}"
+            mkdir -p "$RUNNER_TEMP/$name"
+            install -m 0755 "$dir/quorix-$target" "$RUNNER_TEMP/$name/quorix"
+            cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "$RUNNER_TEMP/$name/"
+            tar -C "$RUNNER_TEMP/$name" -czf "dist/$name.tar.gz" quorix LICENSE-MIT LICENSE-APACHE NOTICE README.md
+          done
+          cp "$RUNNER_TEMP/sbom.spdx.json" "dist/quorix_${version}_sbom.spdx.json"
+          (cd dist && sha256sum * > SHA256SUMS)
+          cp notes/notes.md dist/notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    needs: package
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A version that is not a pre-release also gets the "latest" tag.
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/quorix
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          build-args: QUORIX_VERSION=${{ steps.meta.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    needs: [package, image]
+    if: ${{ !cancelled() && needs.package.result == 'success' && needs.image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mv dist/notes.md "$RUNNER_TEMP/notes.md"
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"

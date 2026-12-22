@@ -1,0 +1,213 @@
+---
+"component template, index template, legacy template, and filtered aliases":
+  - do:
+      cluster.put_component_template:
+        name: p2_comp_settings
+        body:
+          template:
+            settings:
+              number_of_shards: 1
+              number_of_replicas: 0
+  - is_true: acknowledged
+  - do:
+      cluster.exists_component_template:
+        name: p2_comp_settings
+  - is_true: ""
+  - do:
+      cluster.get_component_template:
+        name: p2_comp_settings
+  - match:
+      component_templates.0.name: p2_comp_settings
+  - do:
+      indices.put_index_template:
+        name: p2_idx_tpl
+        body:
+          index_patterns: ["p2_tpl-*"]
+          composed_of: ["p2_comp_settings"]
+          template:
+            mappings:
+              properties:
+                msg: { type: text }
+                env: { type: keyword }
+  - is_true: acknowledged
+  - do:
+      indices.exists_index_template:
+        name: p2_idx_tpl
+  - is_true: ""
+  - do:
+      indices.create:
+        index: p2_tpl-1
+  - is_true: acknowledged
+  - do:
+      indices.update_aliases:
+        body:
+          actions:
+            - add:
+                index: p2_tpl-1
+                alias: p2_prod_alias
+                filter:
+                  term:
+                    env: prod
+  - is_true: acknowledged
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { index: { _index: p2_tpl-1, _id: "1" } }
+          - { msg: "prod event", env: "prod" }
+          - { index: { _index: p2_tpl-1, _id: "2" } }
+          - { msg: "dev event", env: "dev" }
+  - is_false: errors
+  - do:
+      search:
+        index: p2_prod_alias
+        body:
+          query:
+            match_all: {}
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "1"
+  - do:
+      indices.resolve_index:
+        name: "p2_*"
+  - match:
+      indices.0.attributes.0: "open"
+  - do:
+      field_caps:
+        index: p2_tpl-1
+        fields: "msg,env"
+  - is_true: fields.msg.text.searchable
+  - do:
+      indices.validate_query:
+        index: p2_tpl-1
+        explain: "true"
+        body:
+          query:
+            match:
+              msg: "prod"
+  - is_true: valid
+  - do:
+      explain:
+        index: p2_tpl-1
+        id: "1"
+        body:
+          query:
+            match:
+              msg: "prod"
+  - is_true: matched
+  - do:
+      termvectors:
+        index: p2_tpl-1
+        id: "1"
+        fields: "msg"
+  - is_true: found
+  - do:
+      indices.get_field_mapping:
+        index: p2_tpl-1
+        fields: "msg"
+  - match:
+      p2_tpl-1.mappings.msg.full_name: msg
+  - do:
+      indices.forcemerge:
+        index: p2_tpl-1
+  - gte:
+      _shards.successful: 1
+  - do:
+      indices.clear_cache:
+        index: p2_tpl-1
+  - gte:
+      _shards.successful: 1
+  - do:
+      indices.close:
+        index: p2_tpl-1
+  - is_true: acknowledged
+  - do:
+      catch: bad_request
+      search:
+        index: p2_tpl-1
+        body:
+          query:
+            match_all: {}
+  - do:
+      indices.open:
+        index: p2_tpl-1
+  - is_true: acknowledged
+  - do:
+      indices.delete_alias:
+        index: p2_tpl-1
+        name: p2_prod_alias
+  - is_true: acknowledged
+  - do:
+      indices.delete:
+        index: p2_tpl-1
+  - is_true: acknowledged
+  - do:
+      indices.delete_index_template:
+        name: p2_idx_tpl
+  - is_true: acknowledged
+  - do:
+      cluster.delete_component_template:
+        name: p2_comp_settings
+  - is_true: acknowledged
+---
+"data stream create, ingest, rollover, stats, and delete":
+  - do:
+      indices.put_index_template:
+        name: p2_ds_tpl
+        body:
+          index_patterns: ["p2_logs-*"]
+          data_stream: {}
+          template:
+            mappings:
+              properties:
+                "@timestamp": { type: date }
+                message: { type: text }
+  - is_true: acknowledged
+  - do:
+      indices.create_data_stream:
+        name: p2_logs-app
+  - is_true: acknowledged
+  - do:
+      indices.get_data_stream:
+        name: p2_logs-app
+  - match:
+      data_streams.0.name: p2_logs-app
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { create: { _index: p2_logs-app } }
+          - { "@timestamp": "2026-12-20T00:00:00Z", message: "gen1 log" }
+  - is_false: errors
+  - do:
+      indices.rollover:
+        alias: p2_logs-app
+  - is_true: rolled_over
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { create: { _index: p2_logs-app } }
+          - { "@timestamp": "2026-12-20T00:01:00Z", message: "gen2 log" }
+  - is_false: errors
+  - do:
+      indices.data_streams_stats:
+        name: p2_logs-app
+  - match:
+      data_stream_count: 1
+  - do:
+      search:
+        index: p2_logs-app
+        body:
+          query:
+            match_all: {}
+  - match:
+      hits.total.value: 2
+  - do:
+      indices.delete_data_stream:
+        name: p2_logs-app
+  - is_true: acknowledged
+  - do:
+      indices.delete_index_template:
+        name: p2_ds_tpl
+  - is_true: acknowledged

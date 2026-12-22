@@ -1,0 +1,29 @@
+[package]
+name = "quorix-analysis"
+description = "UTF-8/UTF-16 zero-copy TokenStream, graph token attributes, and reusable analysis pipeline."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fst.workspace = true
+hashbrown.workspace = true
+icu_casemap.workspace = true
+icu_locale_core = "2.4.0"
+icu_normalizer = "2.4.0"
+icu_properties = "2.4.0"
+icu_segmenter.workspace = true
+quorix-common.workspace = true
+regex.workspace = true
+rust-stemmers = "1.2.0"
+serde.workspace = true
+serde_json.workspace = true
+writeable = "0.6.4"
+
+[lints]
+workspace = true

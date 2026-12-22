@@ -1,0 +1,724 @@
+//! Painless scripted aggregations and pipeline aggregations.
+//!
+//! Implements:
+//! - [`ScriptedMetricSpec`] / [`execute_scripted_metric_agg`]: `init_script`, `map_script`,
+//!   `combine_script`, `reduce_script` with automatic Tier-1 Cranelift JIT promotion over
+//!   `> 1_000` live docs.
+//! - [`BucketScriptSpec`] / [`eval_bucket_script_value`]: per-bucket Painless computation over
+//!   `buckets_path` variables.
+//! - [`BucketSelectorSpec`] / [`eval_bucket_selector_keep`]: per-bucket boolean Painless filter
+//!   over `buckets_path` variables.
+//! - [`eval_moving_fn_custom_script`]: custom Painless window script over `values` array.
+//! - [`execute_script_metric_agg`], [`execute_script_terms_agg`], and
+//!   [`execute_script_histogram_agg`]: `script` value sources on metric (`sum`/`avg`/`min`/`max`/
+//!   `stats`), `terms`, and `histogram` aggregations.
+
+#![deny(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_index::SegmentReader;
+use quorix_painless::ScriptContext;
+use quorix_query::{
+    CompiledSearchScript, MICRO_BATCH_DOCS, ScriptParam, ScriptSpec, ScriptValue,
+    SegmentDocValuesBridge, SelectionMask,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::ast::{
+    AsString, BucketKey, GapPolicy, HistogramBucket, HistogramResult, MetricAggSpec, MetricResult,
+    TermsBucket, TermsResult, format_optional_value,
+};
+use crate::metrics::WelfordState;
+
+/// Specification for OpenSearch `scripted_metric` aggregation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptedMetricSpec {
+    /// Optional script initializing per-segment `state` (defaults to empty map `{}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_script: Option<ScriptSpec>,
+    /// Required script executed per live document with `state`, `doc`, and `params`.
+    pub map_script: ScriptSpec,
+    /// Required script combining per-segment `state` into a shard result.
+    pub combine_script: ScriptSpec,
+    /// Required script reducing all combined `states` into the final aggregation value.
+    pub reduce_script: ScriptSpec,
+    /// Optional shared `params` merged into each stage script.
+    #[serde(default)]
+    pub params: BTreeMap<String, ScriptParam>,
+}
+
+/// Specification for OpenSearch `bucket_script` parent pipeline aggregation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketScriptSpec {
+    /// Mapping of script variable names to `buckets_path` selectors.
+    pub buckets_path: BTreeMap<String, String>,
+    /// Painless expression returning a numeric value.
+    pub script: ScriptSpec,
+    /// Gap policy when any referenced metric path is missing (default `skip`).
+    #[serde(default)]
+    pub gap_policy: GapPolicy,
+    /// Optional numeric output format pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+/// Specification for OpenSearch `bucket_selector` parent pipeline aggregation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketSelectorSpec {
+    /// Mapping of script variable names to `buckets_path` selectors.
+    pub buckets_path: BTreeMap<String, String>,
+    /// Boolean Painless expression returning `true` to retain the bucket.
+    pub script: ScriptSpec,
+    /// Gap policy when any referenced metric path is missing (default `skip`).
+    #[serde(default)]
+    pub gap_policy: GapPolicy,
+}
+
+fn agg_err(reason: impl Into<String>) -> QuorixError {
+    QuorixError::AggregationExecution {
+        reason: reason.into(),
+    }
+}
+
+fn merge_params(script: &ScriptSpec, extra: &BTreeMap<String, ScriptParam>) -> ScriptSpec {
+    let mut out = script.clone();
+    for (k, v) in extra {
+        out.params.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    out
+}
+
+/// Rewrites standalone identifier occurrences in `source` (outside string literals and after `.`)
+/// to `params.<prefix><ident>` so Painless `ScriptContext::Aggs` can bind `states`, `values`,
+/// and `bucket_script`/`bucket_selector` variable names without modifying `quorix-painless`.
+fn rewrite_identifiers_to_params(source: &str, names: &[&str], prefix: &str) -> String {
+    let mut out = String::with_capacity(source.len() + 16);
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            if !preceded_by_dot && names.contains(&ident) {
+                out.push_str("params.");
+                out.push_str(prefix);
+                out.push_str(ident);
+            } else {
+                out.push_str(ident);
+            }
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn script_value_to_param(val: &ScriptValue) -> ScriptParam {
+    match val {
+        ScriptValue::Null => ScriptParam::Null,
+        ScriptValue::Bool(b) => ScriptParam::Bool(*b),
+        ScriptValue::Int(i) => ScriptParam::Int(*i),
+        ScriptValue::Float(f) => ScriptParam::Float(*f),
+        ScriptValue::String(s) => ScriptParam::String(s.clone()),
+        ScriptValue::Array(items) => {
+            ScriptParam::Array(items.iter().map(script_value_to_param).collect())
+        }
+        ScriptValue::Object(map) => ScriptParam::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), script_value_to_param(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Executes a `scripted_metric` aggregation over `segments` with caller-supplied doc masks.
+///
+/// Automatically promotes `map_script` to Tier-1 Cranelift JIT on any segment with
+/// `live_doc_count > 1_000`.
+pub fn execute_scripted_metric_agg<F>(
+    spec: &ScriptedMetricSpec,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    mut fill_mask: F,
+) -> QuorixResult<ScriptValue>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let init_spec = spec
+        .init_script
+        .as_ref()
+        .map(|s| merge_params(s, &spec.params));
+    let map_spec = merge_params(&spec.map_script, &spec.params);
+    let combine_spec = merge_params(&spec.combine_script, &spec.params);
+    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params);
+    reduce_spec.source = rewrite_identifiers_to_params(&reduce_spec.source, &["states"], "__q_");
+
+    let mut combined_states: Vec<ScriptParam> = Vec::with_capacity(segments.len());
+
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut state = ScriptValue::Object(BTreeMap::new());
+        if let Some(ref init_s) = init_spec {
+            let mut init_compiled = CompiledSearchScript::compile(init_s, ScriptContext::Aggs)?;
+            state = init_compiled.eval_state_mutating(None, None, &state)?;
+        }
+
+        let mut map_compiled = CompiledSearchScript::compile(&map_spec, ScriptContext::Aggs)?;
+        let mut bridge =
+            SegmentDocValuesBridge::new(segment.as_ref(), sec, map_compiled.referenced_fields());
+        let live_count = bridge.live_doc_count();
+        map_compiled.maybe_promote_tier1(live_count);
+
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-agg::scripted_metric",
+        );
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let mut base = 0_u32;
+        while base < max_doc {
+            let mut mask = SelectionMask::new_empty();
+            fill_mask(seg_idx, base, &mut mask);
+            let mut err: Option<QuorixError> = None;
+            let mut cur_state = state;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc_id = base + u32::from(rel);
+                if !bridge.load_doc(doc_id) {
+                    return;
+                }
+                match bridge.with_provider(|provider| {
+                    map_compiled.eval_state_mutating(Some(provider), Some(sec), &cur_state)
+                }) {
+                    Ok(next) => cur_state = next,
+                    Err(e) => err = Some(e),
+                }
+            });
+            state = cur_state;
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base = next;
+        }
+
+        let mut combine_compiled =
+            CompiledSearchScript::compile(&combine_spec, ScriptContext::Aggs)?;
+        let combined = combine_compiled.eval_with_params(&[], Some(&state))?;
+        combined_states.push(script_value_to_param(&combined));
+    }
+
+    let mut reduce_compiled = CompiledSearchScript::compile(&reduce_spec, ScriptContext::Aggs)?;
+    reduce_compiled.eval_with_params(
+        &[("__q_states".to_owned(), ScriptParam::Array(combined_states))],
+        None,
+    )
+}
+
+/// Evaluates a `bucket_script` expression over resolved `buckets_path` variable values.
+pub fn eval_bucket_script_value(
+    spec: &BucketScriptSpec,
+    vars: &BTreeMap<String, Option<f64>>,
+) -> QuorixResult<Option<f64>> {
+    let mut extra_params = Vec::with_capacity(vars.len());
+    let mut var_names: Vec<&str> = Vec::with_capacity(vars.len());
+    for (name, opt_val) in vars {
+        let val = match opt_val {
+            Some(v) => *v,
+            None => match spec.gap_policy {
+                GapPolicy::Skip | GapPolicy::KeepValues => return Ok(None),
+                GapPolicy::InsertZeros => 0.0,
+            },
+        };
+        var_names.push(name.as_str());
+        extra_params.push((name.clone(), ScriptParam::Float(val)));
+        extra_params.push((format!("__bp_{name}"), ScriptParam::Float(val)));
+    }
+    let mut rewritten = spec.script.clone();
+    rewritten.source = rewrite_identifiers_to_params(&rewritten.source, &var_names, "__bp_");
+    let mut compiled = CompiledSearchScript::compile(&rewritten, ScriptContext::Aggs)?;
+    let result = compiled.eval_with_params(&extra_params, None)?;
+    match result {
+        ScriptValue::Null => Ok(None),
+        other => other
+            .as_f64()
+            .ok_or_else(|| agg_err(format!("bucket_script must return a number, got {other:?}")))
+            .map(Some),
+    }
+}
+
+/// Evaluates a boolean `bucket_selector` expression over resolved `buckets_path` variables.
+/// Returns `true` if the bucket should be kept, `false` if filtered out.
+pub fn eval_bucket_selector_keep(
+    spec: &BucketSelectorSpec,
+    vars: &BTreeMap<String, Option<f64>>,
+) -> QuorixResult<bool> {
+    let mut extra_params = Vec::with_capacity(vars.len() * 2);
+    let mut var_names: Vec<&str> = Vec::with_capacity(vars.len());
+    for (name, opt_val) in vars {
+        let val = match opt_val {
+            Some(v) => *v,
+            None => match spec.gap_policy {
+                GapPolicy::Skip | GapPolicy::KeepValues => return Ok(false),
+                GapPolicy::InsertZeros => 0.0,
+            },
+        };
+        var_names.push(name.as_str());
+        extra_params.push((name.clone(), ScriptParam::Float(val)));
+        extra_params.push((format!("__bp_{name}"), ScriptParam::Float(val)));
+    }
+    let mut rewritten = spec.script.clone();
+    rewritten.source = rewrite_identifiers_to_params(&rewritten.source, &var_names, "__bp_");
+    let mut compiled = CompiledSearchScript::compile(&rewritten, ScriptContext::Aggs)?;
+    let result = compiled.eval_with_params(&extra_params, None)?;
+    result.as_bool().ok_or_else(|| {
+        agg_err(format!(
+            "bucket_selector must return a boolean, got {result:?}"
+        ))
+    })
+}
+
+/// Evaluates a custom Painless `moving_fn` script over the supplied window `values` slice.
+pub fn eval_moving_fn_custom_script(
+    script: &ScriptSpec,
+    values: &[f64],
+) -> QuorixResult<Option<f64>> {
+    let mut rewritten = script.clone();
+    rewritten.source = rewrite_identifiers_to_params(&rewritten.source, &["values"], "__mv_");
+    let mut compiled = CompiledSearchScript::compile(&rewritten, ScriptContext::Aggs)?;
+    let param_vals = ScriptParam::FloatArray(values.iter().map(|&v| v as f32).collect());
+    let result = compiled.eval_with_params(&[("__mv_values".to_owned(), param_vals)], None)?;
+    match result {
+        ScriptValue::Null => Ok(None),
+        other => other
+            .as_f64()
+            .ok_or_else(|| {
+                agg_err(format!(
+                    "moving_fn script must return a number, got {other:?}"
+                ))
+            })
+            .map(Some),
+    }
+}
+
+/// Executes a scripted value-source metric aggregation (`sum`, `avg`, `min`, `max`, `stats`)
+/// over `segments`, promoting to Tier-1 Cranelift JIT on segments with `> 1_000` live docs.
+pub fn execute_script_metric_agg<F>(
+    spec: &MetricAggSpec,
+    script: &ScriptSpec,
+    format: Option<&str>,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    mut fill_mask: F,
+) -> QuorixResult<MetricResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let mut count = 0_u64;
+    let mut sum = 0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut welford = WelfordState::default();
+
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
+        let mut bridge =
+            SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
+        compiled.maybe_promote_tier1(bridge.live_doc_count());
+
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-agg::script_metric",
+        );
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let mut base = 0_u32;
+        while base < max_doc {
+            let mut mask = SelectionMask::new_empty();
+            fill_mask(seg_idx, base, &mut mask);
+            let mut err: Option<QuorixError> = None;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc_id = base + u32::from(rel);
+                if !bridge.load_doc(doc_id) {
+                    return;
+                }
+                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                    Ok(ScriptValue::Null) => {}
+                    Ok(val) => {
+                        let Some(v) = val.as_f64() else {
+                            err = Some(agg_err(format!(
+                                "metric script must return a numeric value, got {val:?}"
+                            )));
+                            return;
+                        };
+                        count += 1;
+                        sum += v;
+                        if v < min {
+                            min = v;
+                        }
+                        if v > max {
+                            max = v;
+                        }
+                        welford.push(v);
+                    }
+                    Err(e) => err = Some(e),
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base = next;
+        }
+    }
+
+    let _ = welford;
+    match spec {
+        MetricAggSpec::Sum(_) => Ok(MetricResult::Single {
+            value: Some(sum),
+            value_as_string: format_optional_value(Some(sum), format),
+        }),
+        MetricAggSpec::Avg(_) => {
+            let v = (count > 0).then_some(sum / count as f64);
+            Ok(MetricResult::Single {
+                value: v,
+                value_as_string: format_optional_value(v, format),
+            })
+        }
+        MetricAggSpec::Min(_) => {
+            let v = (count > 0).then_some(min);
+            Ok(MetricResult::Single {
+                value: v,
+                value_as_string: format_optional_value(v, format),
+            })
+        }
+        MetricAggSpec::Max(_) => {
+            let v = (count > 0).then_some(max);
+            Ok(MetricResult::Single {
+                value: v,
+                value_as_string: format_optional_value(v, format),
+            })
+        }
+        MetricAggSpec::Stats(_) => {
+            let min_v = (count > 0).then_some(min);
+            let max_v = (count > 0).then_some(max);
+            let avg_v = (count > 0).then_some(sum / count as f64);
+            Ok(MetricResult::Stats {
+                count,
+                min: min_v,
+                max: max_v,
+                avg: avg_v,
+                sum,
+                min_as_string: format_optional_value(min_v, format).map(AsString::from),
+                max_as_string: format_optional_value(max_v, format).map(AsString::from),
+                avg_as_string: format_optional_value(avg_v, format).map(AsString::from),
+                sum_as_string: format_optional_value(Some(sum), format).map(AsString::from),
+            })
+        }
+        MetricAggSpec::ValueCount(_) => Ok(MetricResult::ValueCount { value: count }),
+        other => Err(agg_err(format!(
+            "script value source is not supported for metric aggregation [{}]",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Executes a `cardinality` aggregation with a Painless `script` value source.
+pub fn execute_script_cardinality_agg<F>(
+    script: &ScriptSpec,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    mut fill_mask: F,
+) -> QuorixResult<MetricResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
+        let mut bridge =
+            SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
+        compiled.maybe_promote_tier1(bridge.live_doc_count());
+
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-agg::script_cardinality",
+        );
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let mut base = 0_u32;
+        while base < max_doc {
+            let mut mask = SelectionMask::new_empty();
+            fill_mask(seg_idx, base, &mut mask);
+            let mut err: Option<QuorixError> = None;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc_id = base + u32::from(rel);
+                if !bridge.load_doc(doc_id) {
+                    return;
+                }
+                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                    Ok(ScriptValue::Null) => {}
+                    Ok(ScriptValue::Bool(b)) => {
+                        distinct.insert(b.to_string());
+                    }
+                    Ok(ScriptValue::Int(i)) => {
+                        distinct.insert(i.to_string());
+                    }
+                    Ok(ScriptValue::Float(f)) => {
+                        distinct.insert(f.to_string());
+                    }
+                    Ok(ScriptValue::String(s)) => {
+                        distinct.insert(s);
+                    }
+                    Ok(other) => {
+                        distinct.insert(format!("{other:?}"));
+                    }
+                    Err(e) => err = Some(e),
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base = next;
+        }
+    }
+    Ok(MetricResult::Cardinality {
+        value: distinct.len() as u64,
+    })
+}
+
+/// Executes a `terms` aggregation with a Painless `script` value source.
+pub fn execute_script_terms_agg<F>(
+    script: &ScriptSpec,
+    size: usize,
+    min_doc_count: u64,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    fill_mask: F,
+) -> QuorixResult<TermsResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    execute_script_terms_agg_ordered(script, size, min_doc_count, &[], segments, sec, fill_mask)
+}
+
+/// Executes a `terms` aggregation with a Painless `script` value source,
+/// honoring `order` criteria before truncating to `size`.
+pub fn execute_script_terms_agg_ordered<F>(
+    script: &ScriptSpec,
+    size: usize,
+    min_doc_count: u64,
+    order: &[crate::ast::TermsOrderCriterion],
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    mut fill_mask: F,
+) -> QuorixResult<TermsResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
+        let mut bridge =
+            SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
+        compiled.maybe_promote_tier1(bridge.live_doc_count());
+
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-agg::script_terms",
+        );
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let mut base = 0_u32;
+        while base < max_doc {
+            let mut mask = SelectionMask::new_empty();
+            fill_mask(seg_idx, base, &mut mask);
+            let mut err: Option<QuorixError> = None;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc_id = base + u32::from(rel);
+                if !bridge.load_doc(doc_id) {
+                    return;
+                }
+                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                    Ok(ScriptValue::Null) => {}
+                    Ok(val) => {
+                        if let Some(key) = val.to_sort_string() {
+                            *counts.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                    Err(e) => err = Some(e),
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base = next;
+        }
+    }
+
+    let mut entries: Vec<(String, u64)> = counts
+        .into_iter()
+        .filter(|(_, c)| *c >= min_doc_count)
+        .collect();
+    entries.sort_by(|a, b| {
+        if order.is_empty() {
+            return b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        }
+        for c in order {
+            let ord = match (&c.key, c.dir) {
+                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Desc) => {
+                    b.1.cmp(&a.1)
+                }
+                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Asc) => a.1.cmp(&b.1),
+                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Asc) => a.0.cmp(&b.0),
+                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Desc) => b.0.cmp(&a.0),
+                (crate::ast::TermsOrderKey::SubAgg(_), _) => std::cmp::Ordering::Equal,
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.0.cmp(&b.0)
+    });
+
+    let sum_other_doc_count: u64 = entries.iter().skip(size).map(|(_, c)| *c).sum();
+    entries.truncate(size);
+
+    let buckets = entries
+        .into_iter()
+        .map(|(k, doc_count)| TermsBucket {
+            key: BucketKey::String(k),
+            key_as_string: None,
+            doc_count,
+            doc_count_error_upper_bound: None,
+            sub_aggs: BTreeMap::new(),
+        })
+        .collect();
+
+    Ok(TermsResult {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count,
+        buckets,
+    })
+}
+
+/// Executes a `histogram` aggregation with a Painless `script` value source.
+pub fn execute_script_histogram_agg<F>(
+    script: &ScriptSpec,
+    interval: f64,
+    offset: f64,
+    min_doc_count: u64,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    mut fill_mask: F,
+) -> QuorixResult<HistogramResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    if !(interval.is_finite() && interval > 0.0) {
+        return Err(agg_err(format!(
+            "histogram interval must be finite and positive, got {interval}"
+        )));
+    }
+    let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
+        let mut bridge =
+            SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
+        compiled.maybe_promote_tier1(bridge.live_doc_count());
+
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-agg::script_histogram",
+        );
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let mut base = 0_u32;
+        while base < max_doc {
+            let mut mask = SelectionMask::new_empty();
+            fill_mask(seg_idx, base, &mut mask);
+            let mut err: Option<QuorixError> = None;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc_id = base + u32::from(rel);
+                if !bridge.load_doc(doc_id) {
+                    return;
+                }
+                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                    Ok(ScriptValue::Null) => {}
+                    Ok(val) => {
+                        let Some(v) = val.as_f64() else {
+                            err = Some(agg_err(format!(
+                                "histogram script must return a numeric value, got {val:?}"
+                            )));
+                            return;
+                        };
+                        let idx = ((v - offset) / interval).floor() as i64;
+                        *counts.entry(idx).or_insert(0) += 1;
+                    }
+                    Err(e) => err = Some(e),
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base = next;
+        }
+    }
+
+    let buckets = counts
+        .into_iter()
+        .filter(|(_, c)| *c >= min_doc_count)
+        .map(|(idx, doc_count)| HistogramBucket {
+            key: idx as f64 * interval + offset,
+            doc_count,
+            sub_aggs: BTreeMap::new(),
+        })
+        .collect();
+
+    Ok(HistogramResult::Unkeyed { buckets })
+}

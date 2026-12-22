@@ -1,0 +1,1232 @@
+//! Multi-field full-text queries: `multi_match` (all 6 modes), `combined_fields` (Lucene 10
+//! BM25F), and `common` terms queries (`FEATURE-PARITY-INVENTORY §2`).
+//!
+//! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
+//! All segment accesses flow through [`SegmentReader`] with `&SecurityContext` so tombstones
+//! (`.del`), DLS, and FLS are enforced fail-closed at the storage boundary.
+
+use std::collections::{HashMap, HashSet};
+
+use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
+use quorix_common::{FieldId, QuorixError, QuorixResult, SecurityContext};
+use quorix_index::{SegmentReader, byte4_to_int};
+
+use crate::batch::{MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
+use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
+use crate::dsl::{
+    BoolQuery, CombinedFieldsQuery, CommonTermsQuery, DisMaxQuery, MatchBoolPrefixQuery,
+    MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch,
+    MultiMatchQuery, MultiMatchType, Query, TermQuery, TermValue, ZeroTermsQuery,
+    required_text_clauses,
+};
+use crate::exec::{QueryExecutionStats, ShardStatsView};
+
+/// Default relative cutoff frequency for `common` terms queries (matches OpenSearch 3.10.1).
+pub const DEFAULT_COMMON_CUTOFF_FREQUENCY: f64 = 0.001;
+
+/// Maximum consecutive missing `FieldId` slots tolerated when probing `SegmentReader::field_info`
+/// (ensures FLS-denied gaps do not terminate field enumeration prematurely).
+const MAX_CONSECUTIVE_FIELD_MISSES: u32 = 128;
+
+/// Hard upper bound on `FieldId` probing during wildcard/empty field expansion.
+const MAX_FIELD_ID_SCAN: u32 = 4_096;
+
+/// Parsed `"field_pattern^boost"` specification from `multi_match.fields` or
+/// `combined_fields.fields`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedFieldSpec {
+    /// Field name or `*`-wildcard pattern.
+    pub pattern: String,
+    /// Per-field boost multiplier (default `1.0`, finite and `>= 0.0`).
+    pub boost: f32,
+}
+
+/// Concrete resolved field name and effective boost after wildcard expansion and FLS filtering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedField {
+    /// Concrete field name present in at least one searched segment and permitted by FLS.
+    pub name: String,
+    /// Effective boost multiplier (max boost when a field matches multiple specs).
+    pub boost: f32,
+}
+
+/// Parses `"field_pattern^boost"` into a [`ParsedFieldSpec`].
+///
+/// - No `'^'` defaults boost to `1.0`.
+/// - Splits on the last `'^'`.
+/// - Rejects empty patterns, empty boosts, negative boosts, `NaN`/`Infinity`, and unparseable
+///   boosts with [`QuorixError::Parsing`].
+pub fn parse_field_boost_spec(spec: &str) -> QuorixResult<ParsedFieldSpec> {
+    if spec.is_empty() {
+        return Err(QuorixError::Parsing {
+            reason: "field specification must not be empty".to_owned(),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    let Some((pattern, boost_str)) = spec.rsplit_once('^') else {
+        return Ok(ParsedFieldSpec {
+            pattern: spec.to_owned(),
+            boost: 1.0,
+        });
+    };
+    if pattern.is_empty() {
+        return Err(QuorixError::Parsing {
+            reason: format!("field pattern in [{spec}] must not be empty"),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    if boost_str.is_empty() {
+        return Err(QuorixError::Parsing {
+            reason: format!("field boost in [{spec}] must not be empty"),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    let boost = boost_str.parse::<f32>().map_err(|_| QuorixError::Parsing {
+        reason: format!("invalid field boost [{boost_str}] in [{spec}]"),
+        line: None,
+        col: None,
+        caused_by: None,
+    })?;
+    if !boost.is_finite() || boost < 0.0 {
+        return Err(QuorixError::Parsing {
+            reason: format!(
+                "invalid field boost [{boost}] in [{spec}]: must be a non-negative finite number"
+            ),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    Ok(ParsedFieldSpec {
+        pattern: pattern.to_owned(),
+        boost,
+    })
+}
+
+/// Matches a glob pattern where `*` matches zero or more bytes.
+///
+/// Mirrors `quorix_common::security::wildcard_match` (which is `pub(crate)`): because ASCII `*`
+/// (`0x2A`) never appears inside multi-byte UTF-8 sequences, byte-wise matching is UTF-8 safe,
+/// O(1)-space, zero-allocation, and immune to exponential ReDoS backtracking.
+#[must_use]
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pat = pattern.as_bytes();
+    let txt = text.as_bytes();
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0_usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == txt[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+
+    pi == pat.len()
+}
+
+/// Enumerates all FLS-permitted fields present across `segments` using
+/// [`SegmentReader::field_info`], deduplicated by name in deterministic discovery order.
+fn list_permitted_fields(
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Vec<(String, String, bool)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, String, bool)> = Vec::new();
+    for seg in segments {
+        let mut misses = 0_u32;
+        for id in 0..MAX_FIELD_ID_SCAN {
+            if let Some(info) = seg.field_info(FieldId::new(id), sec) {
+                misses = 0;
+                if seen.insert(info.name.clone()) {
+                    out.push((info.name.clone(), info.field_type.clone(), info.indexed));
+                }
+            } else {
+                misses += 1;
+                if misses >= MAX_CONSECUTIVE_FIELD_MISSES {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if a field type is eligible for default empty-`fields` expansion.
+#[inline]
+fn is_searchable_text_or_keyword(field_type: &str, indexed: bool) -> bool {
+    indexed && matches!(field_type, "text" | "keyword" | "match_only_text" | "")
+}
+
+/// Expands field specifications (supporting `^boost`, `*` wildcards, and empty -> all searchable
+/// text/keyword fields) against `segments`, strictly gated by `sec` (FLS).
+///
+/// Unmatched wildcards and FLS-denied fields are ignored gracefully. When a field matches multiple
+/// specs (e.g. `["title^3", "tit*^1"]`), the maximum boost is retained.
+pub fn expand_fields(
+    specs: &[String],
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<ResolvedField>> {
+    let mut order: Vec<String> = Vec::new();
+    let mut boosts: HashMap<String, f32> = HashMap::new();
+
+    let mut insert_field = |name: String, boost: f32| {
+        if let Some(existing) = boosts.get_mut(&name) {
+            if boost > *existing {
+                *existing = boost;
+            }
+        } else {
+            boosts.insert(name.clone(), boost);
+            order.push(name);
+        }
+    };
+
+    if specs.is_empty() {
+        for (name, field_type, indexed) in list_permitted_fields(segments, sec) {
+            if is_searchable_text_or_keyword(&field_type, indexed) {
+                insert_field(name, 1.0);
+            }
+        }
+        return Ok(order
+            .into_iter()
+            .map(|name| ResolvedField {
+                boost: boosts[&name],
+                name,
+            })
+            .collect());
+    }
+
+    // Lazily enumerate permitted fields only if at least one spec contains `*`.
+    let mut cached_fields: Option<Vec<String>> = None;
+
+    for raw_spec in specs {
+        let parsed = parse_field_boost_spec(raw_spec)?;
+        if parsed.pattern.contains('*') {
+            let names = cached_fields.get_or_insert_with(|| {
+                list_permitted_fields(segments, sec)
+                    .into_iter()
+                    .map(|(n, _, _)| n)
+                    .collect()
+            });
+            for name in names.iter() {
+                if wildcard_match(&parsed.pattern, name) {
+                    insert_field(name.clone(), parsed.boost);
+                }
+            }
+        } else {
+            // Exact field lookup — works for any FieldId and enforces FLS via field_id_by_name.
+            let present = segments
+                .iter()
+                .any(|seg| seg.field_id_by_name(&parsed.pattern, sec).is_some());
+            if present {
+                insert_field(parsed.pattern, parsed.boost);
+            }
+        }
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|name| ResolvedField {
+            boost: boosts[&name],
+            name,
+        })
+        .collect())
+}
+
+/// Resolves the effective analyzer name for `field` across `segments` (with optional override).
+#[must_use]
+pub fn resolve_field_analyzer(
+    field: &str,
+    override_analyzer: Option<&str>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> String {
+    if let Some(name) = override_analyzer {
+        return name.to_owned();
+    }
+    for seg in segments {
+        if let Some(fid) = seg.field_id_by_name(field, sec)
+            && let Some(info) = seg.field_info(fid, sec)
+            && let Some(name) = &info.analyzer
+        {
+            return name.clone();
+        }
+    }
+    "standard".to_owned()
+}
+
+/// Analyzes `text` with `analyzer_name` and returns unique tokens preserving first-seen order.
+pub fn analyze_unique_tokens(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> QuorixResult<Vec<String>> {
+    let analyzer = analyzers
+        .resolve(analyzer_name)
+        .map_err(|_| QuorixError::Parsing {
+            reason: format!("unknown analyzer [{analyzer_name}]"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    let mut scratch = AnalysisScratch::with_capacity(
+        text.len(),
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(tok) = stream.next_token() {
+        if seen.insert(tok.text.to_owned()) {
+            out.push(tok.text.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Like [`analyze_unique_tokens`], but also returns how often each distinct token occurs in
+/// `text`. Repeated terms are clauses of their own in Lucene's `BooleanQuery`.
+pub fn analyze_token_counts(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> QuorixResult<Vec<(String, u32)>> {
+    let analyzer = analyzers
+        .resolve(analyzer_name)
+        .map_err(|_| QuorixError::Parsing {
+            reason: format!("unknown analyzer [{analyzer_name}]"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    let mut scratch = AnalysisScratch::with_capacity(
+        text.len(),
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    while let Some(tok) = stream.next_token() {
+        if let Some(&i) = index.get(tok.text) {
+            out[i].1 = out[i].1.saturating_add(1);
+        } else {
+            index.insert(tok.text.to_owned(), out.len());
+            out.push((tok.text.to_owned(), 1));
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrites the 5 rewriteable `multi_match` modes (`best_fields`, `most_fields`, `phrase`,
+/// `phrase_prefix`, `bool_prefix`) into standard compound/leaf [`Query`] nodes.
+///
+/// For [`MultiMatchType::CrossFields`], returns `None` so execution dispatches directly to the
+/// Lucene `BlendedTermQuery` evaluator.
+/// Rejects a `multi_match` whose text cannot be parsed as a number for a numeric field among
+/// its explicit or pattern fields. The match-all pattern (and an empty field list) is lenient and
+/// skips such fields, like OpenSearch.
+pub fn check_numeric_fields_accept_text(
+    q: &MultiMatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    if q.fields.is_empty() || q.fields.iter().any(|f| f.starts_with('*') && f.len() <= 1) {
+        return Ok(());
+    }
+    let text = q.query.trim();
+    if text.parse::<f64>().is_ok() {
+        return Ok(());
+    }
+    for field in expand_fields(&q.fields, segments, sec)? {
+        let numeric = segments.iter().find_map(|segment| {
+            let fid = segment.field_id_by_name(&field.name, sec)?;
+            segment.field_info(fid, sec).map(|info| {
+                matches!(
+                    info.field_type.as_str(),
+                    "long"
+                        | "integer"
+                        | "short"
+                        | "byte"
+                        | "float"
+                        | "double"
+                        | "half_float"
+                        | "scaled_float"
+                        | "unsigned_long"
+                        | "token_count"
+                )
+            })
+        });
+        if numeric == Some(true) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("failed to create query: For input string: \"{}\"", q.query),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn rewrite_multi_match(
+    q: &MultiMatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Option<Query>> {
+    rewrite_multi_match_leaves(q, segments, sec)?
+        .map(|rewritten| crate::scaled::encode_scaled_leaves(rewritten, segments, sec, false))
+        .transpose()
+}
+
+fn rewrite_multi_match_leaves(
+    q: &MultiMatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Option<Query>> {
+    if q.query_type == MultiMatchType::CrossFields {
+        return Ok(None);
+    }
+
+    let fields = expand_fields(&q.fields, segments, sec)?;
+    if fields.is_empty() {
+        return Ok(Some(Query::match_none()));
+    }
+
+    let rewritten = match q.query_type {
+        MultiMatchType::BestFields => {
+            let queries = fields
+                .into_iter()
+                .map(|f| {
+                    Query::Match(MatchQuery {
+                        field: f.name,
+                        query: q.query.clone(),
+                        operator: q.operator,
+                        minimum_should_match: q.minimum_should_match.clone(),
+                        analyzer: q.analyzer.clone(),
+                        zero_terms_query: q.zero_terms_query,
+                        boost: f.boost,
+                    })
+                })
+                .collect();
+            Query::DisMax(DisMaxQuery {
+                queries,
+                tie_breaker: q.tie_breaker,
+                boost: q.boost,
+            })
+        }
+        MultiMatchType::MostFields => {
+            let should = fields
+                .into_iter()
+                .map(|f| {
+                    Query::Match(MatchQuery {
+                        field: f.name,
+                        query: q.query.clone(),
+                        operator: q.operator,
+                        minimum_should_match: q.minimum_should_match.clone(),
+                        analyzer: q.analyzer.clone(),
+                        zero_terms_query: q.zero_terms_query,
+                        boost: f.boost,
+                    })
+                })
+                .collect();
+            Query::Bool(BoolQuery {
+                should,
+                boost: q.boost,
+                ..BoolQuery::default()
+            })
+        }
+        MultiMatchType::Phrase => {
+            let queries = fields
+                .into_iter()
+                .map(|f| {
+                    Query::MatchPhrase(MatchPhraseQuery {
+                        field: f.name,
+                        query: q.query.clone(),
+                        slop: q.slop,
+                        analyzer: q.analyzer.clone(),
+                        zero_terms_query: q.zero_terms_query,
+                        boost: f.boost,
+                    })
+                })
+                .collect();
+            Query::DisMax(DisMaxQuery {
+                queries,
+                tie_breaker: q.tie_breaker,
+                boost: q.boost,
+            })
+        }
+        MultiMatchType::PhrasePrefix => {
+            let queries = fields
+                .into_iter()
+                .map(|f| {
+                    Query::MatchPhrasePrefix(MatchPhrasePrefixQuery {
+                        field: f.name,
+                        query: q.query.clone(),
+                        slop: q.slop,
+                        max_expansions: q.max_expansions,
+                        analyzer: q.analyzer.clone(),
+                        zero_terms_query: q.zero_terms_query,
+                        boost: f.boost,
+                    })
+                })
+                .collect();
+            Query::DisMax(DisMaxQuery {
+                queries,
+                tie_breaker: q.tie_breaker,
+                boost: q.boost,
+            })
+        }
+        MultiMatchType::BoolPrefix => {
+            let should = fields
+                .into_iter()
+                .map(|f| {
+                    Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                        field: f.name,
+                        query: q.query.clone(),
+                        operator: q.operator,
+                        minimum_should_match: q.minimum_should_match.clone(),
+                        max_expansions: q.max_expansions,
+                        analyzer: q.analyzer.clone(),
+                        fuzziness: None,
+                        boost: f.boost,
+                    })
+                })
+                .collect();
+            Query::Bool(BoolQuery {
+                should,
+                minimum_should_match: Some(crate::dsl::MinimumShouldMatch::integer(1)),
+                boost: q.boost,
+                ..BoolQuery::default()
+            })
+        }
+        MultiMatchType::CrossFields => unreachable!("handled above"),
+    };
+    Ok(Some(rewritten))
+}
+
+/// Rewrites a `common` terms query into an exact [`BoolQuery`] / [`TermQuery`] plan after
+/// partitioning analyzed tokens into low-frequency (`df <= cutoff`) and high-frequency
+/// (`df > cutoff`) sets using shard-level statistics.
+pub fn rewrite_common_terms(
+    q: &CommonTermsQuery,
+    shard_stats: &mut ShardStatsView<'_>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<Query> {
+    let field_present = segments
+        .iter()
+        .any(|seg| seg.field_id_by_name(&q.field, sec).is_some());
+    if !field_present {
+        return Ok(Query::match_none());
+    }
+
+    let analyzer_name = resolve_field_analyzer(&q.field, q.analyzer.as_deref(), segments, sec);
+    let tokens = analyze_unique_tokens(analyzers, &analyzer_name, &q.query)?;
+    if tokens.is_empty() {
+        return Ok(Query::match_none());
+    }
+
+    let field_stats = shard_stats.field_stats(&q.field);
+    let total_docs = shard_stats.max_doc().max(field_stats.doc_count).max(1) as f64;
+    let is_relative = q.cutoff_frequency < 1.0;
+
+    let mut low_freq: Vec<String> = Vec::new();
+    let mut high_freq: Vec<String> = Vec::new();
+
+    for tok in tokens {
+        let df = shard_stats.term_doc_freq_exact(&q.field, tok.as_bytes())? as f64;
+        let is_low = if is_relative {
+            (df / total_docs) <= q.cutoff_frequency
+        } else {
+            df <= q.cutoff_frequency
+        };
+        if is_low {
+            low_freq.push(tok);
+        } else {
+            high_freq.push(tok);
+        }
+    }
+
+    let low_msm = q
+        .minimum_should_match
+        .as_ref()
+        .and_then(|m| m.low_freq.clone());
+    let high_msm = q
+        .minimum_should_match
+        .as_ref()
+        .and_then(|m| m.high_freq.clone());
+
+    match (low_freq.is_empty(), high_freq.is_empty()) {
+        (true, true) => Ok(Query::match_none()),
+        (false, true) => Ok(build_common_group(
+            &q.field,
+            low_freq,
+            q.low_freq_operator,
+            low_msm,
+            q.boost,
+        )),
+        (true, false) => Ok(build_common_group(
+            &q.field,
+            high_freq,
+            q.high_freq_operator,
+            high_msm,
+            q.boost,
+        )),
+        (false, false) => {
+            let low_q = build_common_group(&q.field, low_freq, q.low_freq_operator, low_msm, 1.0);
+            let high_q =
+                build_common_group(&q.field, high_freq, q.high_freq_operator, high_msm, 1.0);
+            Ok(Query::Bool(BoolQuery {
+                must: vec![low_q],
+                should: vec![high_q],
+                boost: q.boost,
+                ..BoolQuery::default()
+            }))
+        }
+    }
+}
+
+fn build_common_group(
+    field: &str,
+    tokens: Vec<String>,
+    operator: MatchOperator,
+    msm: Option<MinimumShouldMatch>,
+    boost: f32,
+) -> Query {
+    let clauses: Vec<Query> = tokens
+        .into_iter()
+        .map(|tok| {
+            Query::Term(TermQuery {
+                field: field.to_owned(),
+                value: TermValue::String(tok),
+                boost: 1.0,
+            })
+        })
+        .collect();
+    match operator {
+        MatchOperator::And => Query::Bool(BoolQuery {
+            must: clauses,
+            boost,
+            ..BoolQuery::default()
+        }),
+        MatchOperator::Or => Query::Bool(BoolQuery {
+            should: clauses,
+            minimum_should_match: msm,
+            boost,
+            ..BoolQuery::default()
+        }),
+    }
+}
+
+/// Collects shard-level field and term BM25 statistics required for `cross_fields` and
+/// `combined_fields` queries into the shared caches.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_multi_field_stats(
+    fields: &[ResolvedField],
+    query_text: &str,
+    override_analyzer: Option<&str>,
+    shard_stats: &mut ShardStatsView<'_>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    field_stat_cache: &mut HashMap<String, ShardFieldStats>,
+    term_stat_cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<()> {
+    for f in fields {
+        let fs = shard_stats.field_stats(&f.name);
+        field_stat_cache.entry(f.name.clone()).or_insert(fs);
+        let analyzer_name = resolve_field_analyzer(&f.name, override_analyzer, segments, sec);
+        let tokens = analyze_unique_tokens(analyzers, &analyzer_name, query_text)?;
+        for tok in tokens {
+            let key = (f.name.clone(), tok.as_bytes().to_vec());
+            if let std::collections::hash_map::Entry::Vacant(e) = term_stat_cache.entry(key) {
+                let df = shard_stats
+                    .term_doc_freq_exact(&f.name, tok.as_bytes())?
+                    .min(fs.doc_count);
+                e.insert((fs, df));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Groups fields by their effective analyzer name while preserving first-seen group order.
+fn group_fields_by_analyzer(
+    fields: &[ResolvedField],
+    override_analyzer: Option<&str>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Vec<(String, Vec<ResolvedField>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<ResolvedField>> = HashMap::new();
+    for f in fields {
+        let analyzer_name = resolve_field_analyzer(&f.name, override_analyzer, segments, sec);
+        if let Some(list) = groups.get_mut(&analyzer_name) {
+            list.push(f.clone());
+        } else {
+            order.push(analyzer_name.clone());
+            groups.insert(analyzer_name, vec![f.clone()]);
+        }
+    }
+    order
+        .into_iter()
+        .map(|a| {
+            let fs = groups.remove(&a).unwrap_or_default();
+            (a, fs)
+        })
+        .collect()
+}
+
+/// Blended document frequencies of one term over the fields of a `cross_fields` group, like
+/// Lucene's `BlendedTermQuery`.
+///
+/// Every field containing the term uses the highest document frequency of the group, plus one for
+/// each step down in the ranking by real document frequency. The smallest token count among those
+/// fields and the document count of the field itself bound the value. `0` marks a field without
+/// the term.
+fn blend_doc_freqs(fields: &[(u64, ShardFieldStats)]) -> Vec<u64> {
+    let mut blended = vec![0; fields.len()];
+    let mut ranked: Vec<usize> = (0..fields.len()).filter(|&i| fields[i].0 > 0).collect();
+    ranked.sort_by_key(|&i| std::cmp::Reverse(fields[i].0));
+    let bound = ranked
+        .iter()
+        .map(|&i| u64::try_from(fields[i].1.sum_total_term_freq).unwrap_or(u64::MAX))
+        .min()
+        .unwrap_or(0);
+    let mut previous = ranked.first().map_or(0, |&i| fields[i].0);
+    let mut shared = previous.min(bound);
+    for i in ranked {
+        let (df, stats) = &fields[i];
+        shared += u64::from(previous > *df);
+        previous = *df;
+        blended[i] = shared.min(bound).min(stats.doc_count).max(1);
+    }
+    blended
+}
+
+/// Evaluates a `multi_match` query in `cross_fields` mode on a single 1024-doc micro-batch window
+/// using Lucene `BlendedTermQuery` semantics:
+/// - Fields are grouped by effective analyzer.
+/// - For each term `t` in a group the document frequencies are blended across fields (see
+///   [`blend_doc_freqs`]) so a field where the term is rare does not win by its IDF, while keeping
+///   its own length normalization (`dl_{d,f}`, `avgdl_f`).
+/// - Per-term score across fields: `max_f(score_{d,t,f}) + tie_breaker * sum_other(score_{d,t,f})`.
+/// - Terms within a group are combined via `operator` / `minimum_should_match`.
+/// - Multiple analyzer groups are combined via `dis_max` (`max + tie_breaker * sum_other`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_cross_fields_window(
+    q: &MultiMatchQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    field_stat_cache: &HashMap<String, ShardFieldStats>,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    out_mask.clear_all();
+    if active_mask.is_empty() {
+        return Ok(());
+    }
+
+    let fields = expand_fields(&q.fields, &[segment], sec)?;
+    if fields.is_empty() {
+        return Ok(());
+    }
+
+    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), &[segment], sec);
+    let mut group_max_scores = ScoreBuffer::new();
+    let mut group_other_scores = ScoreBuffer::new();
+    let mut matched_any_group = SelectionMask::new_empty();
+    let use_tb = needs_score && q.tie_breaker != 0.0;
+
+    for (analyzer_name, group_fields) in &groups {
+        let token_counts = analyze_token_counts(analyzers, analyzer_name, &q.query)?;
+        let tokens: Vec<&String> = token_counts.iter().map(|(t, _)| t).collect();
+        if tokens.is_empty() {
+            if q.zero_terms_query == ZeroTermsQuery::All {
+                let group_mask = *active_mask;
+                if needs_score {
+                    group_mask.for_each_active(|rel| {
+                        let idx = rel as usize;
+                        let s = 1.0_f32;
+                        if !matched_any_group.is_set(idx) {
+                            group_max_scores.0[idx] = s;
+                        } else if s > group_max_scores.0[idx] {
+                            if use_tb {
+                                group_other_scores.0[idx] += group_max_scores.0[idx];
+                            }
+                            group_max_scores.0[idx] = s;
+                        } else if use_tb {
+                            group_other_scores.0[idx] += s;
+                        }
+                    });
+                }
+                matched_any_group.or_assign(&group_mask);
+            }
+            continue;
+        }
+
+        // Repeated terms are clauses too: `minimum_should_match` resolves against all of them.
+        // At `required <= 1` (and for `operator: and`) Lucene merges them into one clause whose
+        // boost is multiplied; above that they stay separate clauses, so each occurrence counts
+        // towards the minimum and adds its own score.
+        let total_clauses: usize = token_counts.iter().map(|(_, c)| *c as usize).sum();
+        let Some(required) =
+            required_text_clauses(q.minimum_should_match.as_ref(), q.operator, total_clauses)
+        else {
+            continue;
+        };
+        let required_terms = match q.operator {
+            MatchOperator::And => tokens.len(),
+            MatchOperator::Or => required,
+        };
+        let separate_duplicates = q.operator == MatchOperator::Or && required_terms > 1;
+        let reachable = if separate_duplicates {
+            total_clauses
+        } else {
+            tokens.len()
+        };
+        if required_terms > reachable {
+            continue;
+        }
+
+        let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
+        let mut group_scores = ScoreBuffer::new();
+        let mut group_possible = true;
+
+        for (tok, mult) in &token_counts {
+            let mult = *mult;
+            let field_stats: Vec<(u64, ShardFieldStats)> = group_fields
+                .iter()
+                .map(|f| {
+                    (
+                        lookup_term_df(&f.name, tok.as_bytes(), segment, sec, term_stat_cache),
+                        lookup_field_stats(&f.name, segment, sec, field_stat_cache),
+                    )
+                })
+                .collect();
+            let blended_dfs = blend_doc_freqs(&field_stats);
+            if blended_dfs.iter().all(|df| *df == 0) {
+                if q.operator == MatchOperator::And {
+                    group_possible = false;
+                    break;
+                }
+                continue;
+            }
+
+            let mut term_max = ScoreBuffer::new();
+            let mut term_other = ScoreBuffer::new();
+            let mut term_matched_any = SelectionMask::new_empty();
+
+            for (f_idx, f) in group_fields.iter().enumerate() {
+                let Some(fid) = segment.field_id_by_name(&f.name, sec) else {
+                    continue;
+                };
+                let (Some(dict), Some(postings)) =
+                    (segment.term_dict(fid, sec), segment.postings(fid, sec))
+                else {
+                    continue;
+                };
+                let Some(meta) = dict.seek_exact(tok.as_bytes())? else {
+                    continue;
+                };
+                let mut cursor = postings.open_cursor(meta.to_term_posting_meta())?;
+                let norms = if needs_score {
+                    segment.norms(fid, sec)
+                } else {
+                    None
+                };
+                let fs = &field_stats[f_idx].1;
+                let avgdl = compute_avgdl(fs.sum_total_term_freq, fs.doc_count);
+                let k1 = f64::from(bm25.k1);
+                let b = f64::from(bm25.b);
+                let idf = compute_idf(fs.doc_count.max(1), blended_dfs[f_idx]);
+                let weight = f64::from(f.boost) * idf;
+
+                let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+                let mut doc = cursor.advance(base_doc);
+                while doc < end_doc && doc != quorix_index::NO_MORE_DOCS {
+                    stats.visited_postings = stats.visited_postings.saturating_add(1);
+                    let rel = (doc - base_doc) as usize;
+                    if active_mask.is_set(rel) {
+                        if needs_score {
+                            let tf = f64::from(cursor.freq().max(1));
+                            let dl = norms
+                                .and_then(|n| n.get(doc as usize).copied())
+                                .unwrap_or(OMITTED_NORM_BYTE);
+                            let dl_f64 = f64::from(byte4_to_int(dl));
+                            let norm = k1 * (1.0 - b + b * (dl_f64 / avgdl));
+                            let s = (weight * tf / (tf + norm)) as f32;
+                            if !term_matched_any.is_set(rel) {
+                                term_max.0[rel] = s;
+                            } else if s > term_max.0[rel] {
+                                if use_tb {
+                                    term_other.0[rel] += term_max.0[rel];
+                                }
+                                term_max.0[rel] = s;
+                            } else if use_tb {
+                                term_other.0[rel] += s;
+                            }
+                        }
+                        term_matched_any.set(rel);
+                    }
+                    doc = cursor.advance(doc.saturating_add(1));
+                }
+            }
+
+            if term_matched_any.is_empty() && q.operator == MatchOperator::And {
+                group_possible = false;
+                break;
+            }
+            let count_step = if separate_duplicates {
+                u16::try_from(mult).unwrap_or(u16::MAX)
+            } else {
+                1
+            };
+            term_matched_any.for_each_active(|rel| {
+                let idx = rel as usize;
+                term_match_counts[idx] = term_match_counts[idx].saturating_add(count_step);
+                if needs_score {
+                    let s = if use_tb {
+                        term_max.0[idx] + q.tie_breaker * term_other.0[idx]
+                    } else {
+                        term_max.0[idx]
+                    };
+                    group_scores.0[idx] += if mult > 1 { s * mult as f32 } else { s };
+                }
+            });
+        }
+
+        if !group_possible {
+            continue;
+        }
+
+        let req_u16 = required_terms as u16;
+        let mut group_mask = SelectionMask::new_empty();
+        active_mask.for_each_active(|rel| {
+            let idx = rel as usize;
+            if term_match_counts[idx] >= req_u16 {
+                group_mask.set(idx);
+                if needs_score {
+                    let s = group_scores.0[idx];
+                    if !matched_any_group.is_set(idx) {
+                        group_max_scores.0[idx] = s;
+                    } else if s > group_max_scores.0[idx] {
+                        if use_tb {
+                            group_other_scores.0[idx] += group_max_scores.0[idx];
+                        }
+                        group_max_scores.0[idx] = s;
+                    } else if use_tb {
+                        group_other_scores.0[idx] += s;
+                    }
+                }
+            }
+        });
+        matched_any_group.or_assign(&group_mask);
+    }
+
+    *out_mask = matched_any_group;
+    if needs_score && !out_mask.is_empty() {
+        let boost = q.boost;
+        let tb = q.tie_breaker;
+        out_mask.for_each_active(|rel| {
+            let idx = rel as usize;
+            let combined = if use_tb {
+                group_max_scores.0[idx] + tb * group_other_scores.0[idx]
+            } else {
+                group_max_scores.0[idx]
+            };
+            out_scores.0[idx] += combined * boost;
+        });
+    }
+    Ok(())
+}
+
+/// Evaluates a `combined_fields` query on a single 1024-doc micro-batch window using exact
+/// Lucene 10 BM25F (`CombinedFieldQuery`) scoring in `f64`:
+/// - `pseudo_tf(d, t) = sum_f(weight_f * tf_{d,t,f})`
+/// - `pseudo_dl(d) = sum_f(weight_f * dl_{d,f})`
+/// - `pseudo_avgdl = sum_f(weight_f * avgdl_f)`
+/// - `combined_df(t) = max_f(df_{t,f}).min(pseudo_doc_count)`
+/// - `score = boost * idf * pseudo_tf / (pseudo_tf + k1 * (1 - b + b * pseudo_dl / pseudo_avgdl))`
+#[allow(clippy::too_many_arguments)]
+pub fn eval_combined_fields_window(
+    q: &CombinedFieldsQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    field_stat_cache: &HashMap<String, ShardFieldStats>,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    out_mask.clear_all();
+    if active_mask.is_empty() {
+        return Ok(());
+    }
+
+    let fields = expand_fields(&q.fields, &[segment], sec)?;
+    if fields.is_empty() {
+        return Ok(());
+    }
+
+    let analyzer_name = resolve_field_analyzer(&fields[0].name, None, &[segment], sec);
+    let tokens = analyze_unique_tokens(analyzers, &analyzer_name, &q.query)?;
+    if tokens.is_empty() {
+        if q.zero_terms_query == ZeroTermsQuery::All {
+            *out_mask = *active_mask;
+            if needs_score && q.boost != 0.0 {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(required_terms) =
+        required_text_clauses(q.minimum_should_match.as_ref(), q.operator, tokens.len())
+    else {
+        return Ok(());
+    };
+
+    // Shard-level pseudo statistics across all expanded fields.
+    let mut pseudo_doc_count = 1_u64;
+    let mut pseudo_avgdl = 0.0_f64;
+    let mut field_handles = Vec::with_capacity(fields.len());
+
+    for f in &fields {
+        let fs = lookup_field_stats(&f.name, segment, sec, field_stat_cache);
+        if fs.doc_count > pseudo_doc_count {
+            pseudo_doc_count = fs.doc_count;
+        }
+        let avgdl_f = compute_avgdl(fs.sum_total_term_freq, fs.doc_count);
+        let weight_f = f64::from(f.boost);
+        pseudo_avgdl += weight_f * avgdl_f;
+        let fid = segment.field_id_by_name(&f.name, sec);
+        let norms = fid.and_then(|id| {
+            if needs_score {
+                segment.norms(id, sec)
+            } else {
+                None
+            }
+        });
+        field_handles.push((f, fid, norms, weight_f));
+    }
+    if pseudo_avgdl <= 0.0 || !pseudo_avgdl.is_finite() {
+        pseudo_avgdl = 1.0;
+    }
+
+    // Precompute pseudo_dl[rel] = sum_f(weight_f * dl_{doc,f}) for active docs.
+    let mut pseudo_dl = [0.0_f64; MICRO_BATCH_DOCS];
+    if needs_score {
+        active_mask.for_each_active(|rel| {
+            let doc = base_doc + u32::from(rel);
+            let mut dl_sum = 0.0_f64;
+            for &(_, fid, norms, weight_f) in &field_handles {
+                if fid.is_some() {
+                    let norm_byte = norms
+                        .and_then(|n| n.get(doc as usize).copied())
+                        .unwrap_or(OMITTED_NORM_BYTE);
+                    dl_sum += weight_f * f64::from(byte4_to_int(norm_byte));
+                }
+            }
+            pseudo_dl[rel as usize] = dl_sum;
+        });
+    }
+
+    let k1 = f64::from(bm25.k1);
+    let b = f64::from(bm25.b);
+    let outer_boost = f64::from(q.boost);
+    let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
+    let mut local_scores = ScoreBuffer::new();
+    let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+
+    for tok in &tokens {
+        let mut combined_df = 0_u64;
+        for f in &fields {
+            let df = lookup_term_df(&f.name, tok.as_bytes(), segment, sec, term_stat_cache);
+            if df > combined_df {
+                combined_df = df;
+            }
+        }
+        if combined_df == 0 {
+            if q.operator == MatchOperator::And {
+                return Ok(());
+            }
+            continue;
+        }
+        let idf = compute_idf(pseudo_doc_count, combined_df.min(pseudo_doc_count));
+
+        let mut pseudo_tf = [0.0_f64; MICRO_BATCH_DOCS];
+        let mut term_matched = SelectionMask::new_empty();
+
+        for &(f, fid_opt, _, weight_f) in &field_handles {
+            let Some(fid) = fid_opt else {
+                continue;
+            };
+            let (Some(dict), Some(postings)) =
+                (segment.term_dict(fid, sec), segment.postings(fid, sec))
+            else {
+                continue;
+            };
+            let Some(meta) = dict.seek_exact(tok.as_bytes())? else {
+                continue;
+            };
+            let mut cursor = postings.open_cursor(meta.to_term_posting_meta())?;
+            let mut doc = cursor.advance(base_doc);
+            while doc < end_doc && doc != quorix_index::NO_MORE_DOCS {
+                stats.visited_postings = stats.visited_postings.saturating_add(1);
+                let rel = (doc - base_doc) as usize;
+                if active_mask.is_set(rel) {
+                    if needs_score {
+                        let tf = f64::from(cursor.freq().max(1));
+                        pseudo_tf[rel] += weight_f * tf;
+                    }
+                    term_matched.set(rel);
+                }
+                doc = cursor.advance(doc.saturating_add(1));
+            }
+            let _ = f;
+        }
+
+        if term_matched.is_empty() && q.operator == MatchOperator::And {
+            return Ok(());
+        }
+
+        term_matched.for_each_active(|rel| {
+            let idx = rel as usize;
+            term_match_counts[idx] = term_match_counts[idx].saturating_add(1);
+            if needs_score {
+                let tf = pseudo_tf[idx];
+                let norm = k1 * (1.0 - b + b * (pseudo_dl[idx] / pseudo_avgdl));
+                let s = (outer_boost * idf * tf / (tf + norm)) as f32;
+                local_scores.0[idx] += s;
+            }
+        });
+    }
+
+    let req_u16 = required_terms as u16;
+    active_mask.for_each_active(|rel| {
+        let idx = rel as usize;
+        if term_match_counts[idx] >= req_u16 {
+            out_mask.set(idx);
+            if needs_score {
+                out_scores.0[idx] += local_scores.0[idx];
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Reference f64 BM25F score formula for differential testing against
+/// [`eval_combined_fields_window`].
+#[must_use]
+pub fn combined_fields_score_oracle_f64(
+    bm25: Bm25Params,
+    pseudo_doc_count: u64,
+    combined_df: u64,
+    pseudo_tf: f64,
+    pseudo_dl: f64,
+    pseudo_avgdl: f64,
+    boost: f32,
+) -> f64 {
+    let idf = compute_idf(pseudo_doc_count, combined_df.min(pseudo_doc_count));
+    let safe_avgdl = if pseudo_avgdl > 0.0 && pseudo_avgdl.is_finite() {
+        pseudo_avgdl
+    } else {
+        1.0
+    };
+    let k1 = f64::from(bm25.k1);
+    let b = f64::from(bm25.b);
+    let norm = k1 * (1.0 - b + b * (pseudo_dl / safe_avgdl));
+    f64::from(boost) * idf * pseudo_tf / (pseudo_tf + norm)
+}
+
+fn lookup_field_stats(
+    field: &str,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    field_stat_cache: &HashMap<String, ShardFieldStats>,
+) -> ShardFieldStats {
+    if let Some(&fs) = field_stat_cache.get(field) {
+        return fs;
+    }
+    segment
+        .field_id_by_name(field, sec)
+        .and_then(|fid| segment.field_bm25_stats(fid, sec))
+        .map_or(ShardFieldStats::new(1, 1), |s| {
+            ShardFieldStats::new(
+                s.doc_count,
+                i64::try_from(s.sum_total_term_freq).unwrap_or(i64::MAX),
+            )
+        })
+}
+
+fn lookup_term_df(
+    field: &str,
+    term: &[u8],
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> u64 {
+    if let Some(&(_, df)) = term_stat_cache.get(&(field.to_owned(), term.to_vec())) {
+        return df;
+    }
+    segment
+        .field_id_by_name(field, sec)
+        .and_then(|fid| segment.term_dict(fid, sec))
+        .and_then(|dict| dict.seek_exact(term).ok().flatten())
+        .map_or(0, |meta| u64::from(meta.doc_freq))
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+
+    #[test]
+    fn blended_doc_freqs_step_up_for_rarer_fields() {
+        let stats = |docs, tokens| ShardFieldStats::new(docs, tokens);
+        // Rarer fields rank one above the most frequent one; absent terms stay 0.
+        let fields = [(3, stats(5, 10)), (2, stats(5, 9)), (0, stats(1, 1))];
+        assert_eq!(blend_doc_freqs(&fields), [3, 4, 0]);
+        // The smallest token count and the field's own document count are upper bounds.
+        let fields = [(5, stats(7, 14)), (1, stats(1, 1))];
+        assert_eq!(blend_doc_freqs(&fields), [1, 1]);
+        let fields = [(2, stats(5, 10)), (2, stats(5, 10))];
+        assert_eq!(blend_doc_freqs(&fields), [2, 2]);
+    }
+}

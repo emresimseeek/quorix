@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1.7
+#
+# Production fully static musl scratch image for `ghcr.io/emresimseeek/quorix:<version>-static`.
+#
+# Target: x86_64-unknown-linux-musl
+# Size target: < 25 MB.
+# Note: `ort` (ONNX Runtime dynamic dlopen) MUST remain disabled on musl static builds.
+# Runs as numeric non-root UID/GID 1000:1000 FROM scratch.
+
+ARG QUORIX_VERSION=1.0.0
+
+# ---------------------------------------------------------------------------------------
+# Stage 1: static musl build stage
+# ---------------------------------------------------------------------------------------
+FROM rust:1.100.1-alpine3.21@sha256:ee8a7478373f5dd94e46fdea48778a0f01714a98c87103fe3906613aa39eca35 AS builder
+
+ARG QUORIX_VERSION
+ARG RUST_TARGET=x86_64-unknown-linux-musl
+
+RUN apk add --no-cache musl-dev pkgconfig binutils ca-certificates
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY xtask ./xtask
+COPY proto ./proto
+COPY config ./config
+COPY benches ./benches
+
+RUN mkdir -p /var/lib/quorix /etc/quorix \
+    && chown 1000:1000 /var/lib/quorix /etc/quorix
+
+# Build fully static musl binary with default features disabled where required so `ort`
+# dynamic loading is excluded on musl targets.
+RUN set -eux; \
+    rustup target add "${RUST_TARGET}" || true; \
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
+        cargo build --release --locked \
+            --target "${RUST_TARGET}" \
+            --no-default-features \
+            -p quorix-cli --bin quorix; \
+    cp "/src/target/${RUST_TARGET}/release/quorix" /out-quorix; \
+    strip --strip-unneeded /out-quorix; \
+    if ldd /out-quorix 2>&1 | grep -qvE 'not a dynamic executable|statically linked'; then \
+        echo "ERROR: quorix-static binary must not have dynamic shared library dependencies" >&2; \
+        ldd /out-quorix || true; \
+        exit 1; \
+    fi
+
+# ---------------------------------------------------------------------------------------
+# Stage 2: FROM scratch static runtime (< 25 MB)
+# ---------------------------------------------------------------------------------------
+FROM scratch AS runtime
+
+ARG QUORIX_VERSION
+
+LABEL org.opencontainers.image.title="quorix-static" \
+      org.opencontainers.image.description="Quorix fully static musl scratch image (no dynamic libc or ort)" \
+      org.opencontainers.image.version="${QUORIX_VERSION}" \
+      org.opencontainers.image.ref.name="ghcr.io/emresimseeek/quorix:${QUORIX_VERSION}-static" \
+      org.opencontainers.image.source="https://github.com/emresimseeek/quorix" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      io.quorix.runtime.libc="musl-static" \
+      io.quorix.runtime.ort="disabled" \
+      io.quorix.runtime.seccomp="io_uring-fallback-safe"
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder --chown=1000:1000 /var/lib/quorix /var/lib/quorix
+COPY --from=builder --chown=1000:1000 /etc/quorix /etc/quorix
+COPY --from=builder --chown=1000:1000 /out-quorix /quorix
+
+USER 1000:1000
+WORKDIR /var/lib/quorix
+
+EXPOSE 9200 9300 9301
+
+# The image is `scratch`: the binary probes itself (200 or 401 means up).
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["/quorix", "health"]
+
+ENTRYPOINT ["/quorix"]
+# Listen on the container interface; publish the port to choose who can reach it.
+CMD ["-E", "network.host=0.0.0.0", "-E", "quorix.insecure.allow_remote=true", "-E", "path.data=/var/lib/quorix/data"]

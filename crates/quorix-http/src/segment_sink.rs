@@ -1,0 +1,1130 @@
+//! Search-complete `.qseg` flush sink for the single-node engine.
+//!
+//! [`quorix_index::dwpt::build_qseg_writer`] emits `FIELD_INFOS`, `STORED_FIELDS`, `NORMS`, and
+//! the `ID_PRIMARY_INDEX`. [`SearchSegmentSink`] extends every flushed DWPT with the sections the
+//! query engine reads — `TERM_DICT_FST` + `POSTINGS` (analyzed `text`, `keyword`, `boolean`),
+//! columnar `DOC_VALUES`, and `BKD_POINTS` (numeric / date) — then seals the bundle with
+//! `QsegWriter::into_bytes` and re-opens it as an owned in-memory reader. When a
+//! [`SegmentFileStore`] is attached the bundle is streamed straight to its durable file instead
+//! and the reader maps that file.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+
+use hashbrown::HashMap as HashBrownMap;
+
+use quorix_common::{
+    FieldId, FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult, SegmentUlid,
+};
+use quorix_index::bkd::{
+    BkdKeyKind, BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionWriter, encode_geo_point,
+};
+use quorix_index::doc_values::DocValuesSectionWriter;
+use quorix_index::dwpt::{
+    DocValuesColumn, DwptBuffer, DwptFieldKind, DwptFlushSink, FieldBuffer, FlushedSegmentInfo,
+    encode_norms_section, encode_stored_fields_qstf_shared,
+};
+use quorix_index::id_index::{IdEntry, IdPrimaryIndexWriter};
+use quorix_index::norms_positions::{IndexOptions, PositionOccurrence, PositionsSectionWriter};
+use quorix_index::postings::{PostingInput, PostingsSectionWriter};
+use quorix_index::qseg::{QsegReader, QsegWriteSummary, QsegWriter, SectionKind};
+use quorix_index::stored_fields::StoredDictCache;
+use quorix_index::term_dict::{TermDictSectionWriter, TermMeta};
+use quorix_query::OMITTED_NORM_BYTE;
+
+fn internal(reason: impl std::fmt::Display) -> QuorixError {
+    QuorixError::Internal {
+        reason: reason.to_string(),
+        caused_by: None,
+    }
+}
+
+/// Destination that streams a finished `.qseg` bundle straight to its durable file.
+pub trait SegmentFileStore: Send + Sync {
+    /// Streams `writer` to the segment's file: section payloads are written one by one to a
+    /// temporary file and released as they go, then the file is synced, renamed into place and
+    /// the directory is synced. Returns the write summary and a reader mapped on the final file.
+    ///
+    /// The segment is not part of any commit manifest yet; the caller commits it separately.
+    fn write_segment(
+        &self,
+        writer: QsegWriter,
+    ) -> QuorixResult<(QsegWriteSummary, Arc<QsegReader>)>;
+
+    /// Removes a segment file written by [`Self::write_segment`] that was never committed.
+    fn discard_segment(&self, ulid: SegmentUlid);
+}
+
+#[derive(Default)]
+struct SinkRegistry {
+    order: Vec<SegmentUlid>,
+    readers: BTreeMap<SegmentUlid, Arc<QsegReader>>,
+    captured: BTreeMap<SegmentUlid, (Arc<[u8]>, u128)>,
+    /// `(file_len, file_xxh3_128)` of flushed segments until the engine registers them.
+    flushed_meta: BTreeMap<SegmentUlid, (u64, u128)>,
+    /// Flushed segments whose documents are not yet located in the version map; they are not
+    /// offered for merging (see [`DwptFlushSink::segment_attached`]).
+    attaching: std::collections::BTreeSet<SegmentUlid>,
+    file_store: Option<Arc<dyn SegmentFileStore>>,
+    capture_bytes: bool,
+    field_types: BTreeMap<String, FieldType>,
+    knn_configs: BTreeMap<String, (usize, String)>,
+}
+
+/// [`DwptFlushSink`] producing fully searchable in-memory `.qseg` v1.2 bundles.
+#[derive(Default)]
+pub struct SearchSegmentSink {
+    registry: RwLock<SinkRegistry>,
+    /// Stored-field dictionary shared by every flush of this shard.
+    stored_dicts: StoredDictCache,
+}
+
+impl std::fmt::Debug for SearchSegmentSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchSegmentSink")
+            .field("flushed", &self.flushed_ulids().len())
+            .finish()
+    }
+}
+
+impl SearchSegmentSink {
+    /// Creates an empty sink.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty sink that optionally captures raw `.qseg` bytes until taken by persistence.
+    #[must_use]
+    pub fn with_capture(capture_bytes: bool) -> Self {
+        Self {
+            registry: RwLock::new(SinkRegistry {
+                capture_bytes,
+                ..SinkRegistry::default()
+            }),
+            stored_dicts: StoredDictCache::new(),
+        }
+    }
+
+    /// Creates an empty sink that streams every flushed bundle to `store`.
+    #[must_use]
+    pub fn with_file_store(store: Arc<dyn SegmentFileStore>) -> Self {
+        Self {
+            registry: RwLock::new(SinkRegistry {
+                file_store: Some(store),
+                ..SinkRegistry::default()
+            }),
+            stored_dicts: StoredDictCache::new(),
+        }
+    }
+
+    /// Returns the file store flushed and merged bundles are streamed to, if any.
+    #[must_use]
+    pub fn file_store(&self) -> Option<Arc<dyn SegmentFileStore>> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .file_store
+            .clone()
+    }
+
+    /// Takes the `(file_len, file_xxh3_128)` recorded when `ulid` was flushed.
+    pub fn take_flushed_meta(&self, ulid: SegmentUlid) -> Option<(u64, u128)> {
+        self.registry
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .flushed_meta
+            .remove(&ulid)
+    }
+
+    /// Returns every flushed segment ULID in flush order.
+    #[must_use]
+    pub fn flushed_ulids(&self) -> Vec<SegmentUlid> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .order
+            .clone()
+    }
+
+    /// Returns the flushed segments no refresh has registered yet, in flush order, as
+    /// `(ulid, doc_count, file_len)`. Segments whose documents are not yet located in the
+    /// version map are left out: only the listed ones can be replaced by a merge.
+    #[must_use]
+    pub fn unregistered_segments(&self) -> Vec<(SegmentUlid, u32, u64)> {
+        let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .order
+            .iter()
+            .filter(|ulid| !guard.attaching.contains(ulid))
+            .filter_map(|ulid| {
+                let (len, _) = guard.flushed_meta.get(ulid)?;
+                let reader = guard.readers.get(ulid)?;
+                Some((*ulid, reader.doc_count(), *len))
+            })
+            .collect()
+    }
+
+    /// Whether every segment of `ulids` is flushed, unregistered and mergeable.
+    #[must_use]
+    pub fn all_unregistered(&self, ulids: &[SegmentUlid]) -> bool {
+        let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
+        ulids.iter().all(|ulid| {
+            guard.flushed_meta.contains_key(ulid)
+                && !guard.attaching.contains(ulid)
+                && guard.readers.contains_key(ulid)
+        })
+    }
+
+    /// Replaces the unregistered flushed segments `retired` by the merged segment `ulid`, which
+    /// takes the place of the first of them in the flush order and is registered by the next
+    /// refresh like a flushed segment. `captured` is the raw bundle for persistence layers that
+    /// take it from the sink.
+    ///
+    /// Returns `false` and changes nothing when a segment of `retired` is not (or no longer)
+    /// an unregistered flushed segment.
+    pub fn replace_unregistered(
+        &self,
+        retired: &[SegmentUlid],
+        ulid: SegmentUlid,
+        reader: Arc<QsegReader>,
+        meta: (u64, u128),
+        captured: Option<Arc<[u8]>>,
+    ) -> bool {
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        let mergeable = retired.iter().all(|r| {
+            guard.flushed_meta.contains_key(r)
+                && !guard.attaching.contains(r)
+                && guard.readers.contains_key(r)
+        });
+        if !mergeable || retired.is_empty() {
+            return false;
+        }
+        let slot = guard
+            .order
+            .iter()
+            .position(|id| retired.contains(id))
+            .unwrap_or(guard.order.len());
+        guard.order.retain(|id| !retired.contains(id));
+        let slot = slot.min(guard.order.len());
+        guard.order.insert(slot, ulid);
+        for r in retired {
+            guard.readers.remove(r);
+            guard.captured.remove(r);
+            guard.flushed_meta.remove(r);
+        }
+        guard.readers.insert(ulid, reader);
+        guard.flushed_meta.insert(ulid, meta);
+        if let Some(bytes) = captured {
+            guard.captured.insert(ulid, (bytes, meta.1));
+        }
+        true
+    }
+
+    /// Returns the opened [`QsegReader`] for `ulid`.
+    #[must_use]
+    pub fn reader(&self, ulid: SegmentUlid) -> Option<Arc<QsegReader>> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .readers
+            .get(&ulid)
+            .cloned()
+    }
+
+    /// Takes captured raw `.qseg` bytes and `file_xxh3_128` for `ulid` (if capture is enabled).
+    pub fn take_captured(&self, ulid: SegmentUlid) -> Option<(Arc<[u8]>, u128)> {
+        self.registry
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .captured
+            .remove(&ulid)
+    }
+
+    /// Registers a segment recovered from disk so `flushed_ulids` / `reader` stay consistent.
+    pub fn register_recovered(&self, ulid: SegmentUlid, reader: Arc<QsegReader>) {
+        if let Some(section) = reader.section_bytes(SectionKind::StoredFields) {
+            self.stored_dicts.seed_from_section(section);
+        }
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        guard.order.push(ulid);
+        guard.readers.insert(ulid, reader);
+    }
+
+    /// Replaces the opened [`QsegReader`] for `ulid` (e.g., swapping heap bytes for OS `mmap`).
+    pub fn replace_reader(&self, ulid: SegmentUlid, reader: Arc<QsegReader>) {
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        if guard.readers.contains_key(&ulid) {
+            guard.readers.insert(ulid, reader);
+        }
+    }
+
+    /// Registers a merged/compacted segment reader so subsequent refreshes and searches see it.
+    pub fn register_merged_segment(&self, ulid: SegmentUlid, reader: Arc<QsegReader>) {
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        guard.order.push(ulid);
+        guard.readers.insert(ulid, reader);
+    }
+
+    /// Returns the configured `knn_vector` field `(field_name -> (dimension, space_type))` map.
+    pub fn knn_configs(&self) -> BTreeMap<String, (usize, String)> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .knn_configs
+            .clone()
+    }
+
+    /// Removes retired segment ULIDs from the sink registry after compaction.
+    pub fn retire_segments(&self, ulids: &[SegmentUlid]) {
+        if ulids.is_empty() {
+            return;
+        }
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        for ulid in ulids {
+            guard.readers.remove(ulid);
+            guard.captured.remove(ulid);
+            guard.flushed_meta.remove(ulid);
+            guard.attaching.remove(ulid);
+        }
+        guard.order.retain(|id| !ulids.contains(id));
+    }
+
+    /// Synchronizes canonical dotted `field_name -> FieldType` entries so flushed segments encode
+    /// `geo_point` doc values and `geo_point`/`ip` ND BKD-Tree indices.
+    pub fn sync_mapping(&self, mapping: &IndexMapping) {
+        let mut map = BTreeMap::new();
+        let mut knn_configs = BTreeMap::new();
+        let mut stack: Vec<(String, &FieldMapping)> = mapping
+            .fields
+            .iter()
+            .rev()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        while let Some((path, field)) = stack.pop() {
+            map.insert(path.clone(), field.field_type);
+            if field.field_type == FieldType::KnnVector
+                && let Some(ref cfg) = field.knn
+            {
+                let space = cfg.space_type.to_string();
+                knn_configs.insert(path.clone(), (cfg.dimension as usize, space));
+            }
+            for (sub_name, sub_field) in field.sub_fields.iter().rev() {
+                stack.push((format!("{path}.{sub_name}"), sub_field));
+            }
+        }
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        guard.field_types = map;
+        guard.knn_configs = knn_configs;
+    }
+
+    fn snapshot_mapping_info(
+        &self,
+    ) -> (
+        BTreeMap<String, FieldType>,
+        BTreeMap<String, (usize, String)>,
+    ) {
+        let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
+        (guard.field_types.clone(), guard.knn_configs.clone())
+    }
+}
+
+fn parse_geo_point_lat_lon(raw: &str) -> Option<(f64, f64)> {
+    let (lat_s, lon_s) = raw.split_once(',')?;
+    let lat = lat_s.trim().parse::<f64>().ok()?;
+    let lon = lon_s.trim().parse::<f64>().ok()?;
+    if lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+    {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+fn norm_for(field: &FieldBuffer, doc_id: u32) -> u8 {
+    if field.kind() == DwptFieldKind::Text {
+        field
+            .norms()
+            .get(doc_id as usize)
+            .copied()
+            .unwrap_or(OMITTED_NORM_BYTE)
+    } else {
+        OMITTED_NORM_BYTE
+    }
+}
+
+fn dense<T: Copy>(doc_count: u32, doc_ids: &[u32], values: &[T]) -> Vec<Option<T>> {
+    let mut out = vec![None; doc_count as usize];
+    for (doc_id, value) in doc_ids.iter().zip(values) {
+        if let Some(slot) = out.get_mut(*doc_id as usize) {
+            *slot = Some(*value);
+        }
+    }
+    out
+}
+
+fn multi<T: Copy>(doc_count: u32, doc_ids: &[u32], values: &[T]) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = vec![Vec::new(); doc_count as usize];
+    for (doc_id, value) in doc_ids.iter().zip(values) {
+        if let Some(slot) = out.get_mut(*doc_id as usize) {
+            slot.push(*value);
+        }
+    }
+    out
+}
+
+fn add_inverted_sections(
+    dwpt: &DwptBuffer,
+    writer: &mut quorix_index::qseg::QsegWriter,
+) -> QuorixResult<()> {
+    let doc_count = dwpt.doc_count();
+    let mut postings = PostingsSectionWriter::new();
+    let mut positions = PositionsSectionWriter::new();
+    let mut term_dict = TermDictSectionWriter::new();
+    let mut any = false;
+    let mut flat_occs: Vec<PositionOccurrence> = Vec::new();
+    let mut doc_spans: Vec<(u32, usize, usize)> = Vec::new();
+    let mut inputs: Vec<PostingInput> = Vec::new();
+    for field in dwpt.fields() {
+        if !matches!(
+            field.kind(),
+            DwptFieldKind::Text | DwptFieldKind::Keyword | DwptFieldKind::Boolean
+        ) {
+            continue;
+        }
+        let arena = field.term_dict();
+        if arena.term_count() == 0 {
+            continue;
+        }
+        let emit_positions = field.kind() == DwptFieldKind::Text && arena.position_count() > 0;
+        let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::with_capacity(arena.term_count());
+        for term_id in arena.sorted_term_ids() {
+            let Some(term) = arena.term_str(term_id) else {
+                continue;
+            };
+            inputs.clear();
+            if emit_positions {
+                flat_occs.clear();
+                doc_spans.clear();
+            }
+            arena.for_each_posting_with_positions_by_id(term_id, |doc_id, tf, pos_iter| {
+                inputs.push(PostingInput::new(doc_id, tf, norm_for(field, doc_id)));
+                if emit_positions {
+                    let start = flat_occs.len();
+                    for (pos, start_utf16, end_utf16) in pos_iter {
+                        flat_occs.push(PositionOccurrence {
+                            position: pos,
+                            start_utf16: Some(start_utf16),
+                            end_utf16: Some(end_utf16),
+                        });
+                    }
+                    if flat_occs.len() > start {
+                        doc_spans.push((doc_id, start, flat_occs.len()));
+                    }
+                }
+            });
+            if inputs.is_empty() {
+                continue;
+            }
+            let posting_meta = postings.write_term(&inputs, true).map_err(internal)?;
+            let mut meta = TermMeta::from(&posting_meta);
+            if emit_positions && !doc_spans.is_empty() {
+                let pos_meta = positions
+                    .write_term(
+                        IndexOptions::Offsets,
+                        doc_spans
+                            .iter()
+                            .map(|&(doc_id, s, e)| (doc_id, &flat_occs[s..e])),
+                    )
+                    .map_err(internal)?;
+                meta = meta.with_positions_meta(&pos_meta).map_err(internal)?;
+            }
+            entries.push((term.as_bytes().to_vec(), meta));
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        term_dict
+            .write_field(
+                field.field_id().as_u32(),
+                u64::from(doc_count),
+                entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+            )
+            .map_err(internal)?;
+        any = true;
+    }
+    if any {
+        let postings_bytes = postings.finish();
+        let (term_dict_bytes, _) = term_dict.finish().map_err(internal)?;
+        writer.add_section(SectionKind::Postings, postings_bytes)?;
+        writer.add_section(SectionKind::TermDictFst, term_dict_bytes)?;
+        if !positions.is_empty() {
+            positions.finish_into_qseg(writer)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_doc_values_section(
+    dwpt: &DwptBuffer,
+    field_types: &BTreeMap<String, FieldType>,
+    writer: &mut quorix_index::qseg::QsegWriter,
+) -> QuorixResult<()> {
+    let doc_count = dwpt.doc_count();
+    let mut dv = DocValuesSectionWriter::new(doc_count).map_err(internal)?;
+    let mut any = false;
+    for field in dwpt.fields() {
+        let Some(column) = field.doc_values() else {
+            continue;
+        };
+        let id: FieldId = field.field_id();
+        let multi_valued = field.is_multi_valued();
+        let is_date = field.kind() == DwptFieldKind::Date;
+        match column {
+            DocValuesColumn::Long(nv) if multi_valued => {
+                let rows = multi(doc_count, &nv.doc_ids, &nv.values);
+                if is_date {
+                    dv.add_multi_date_millis_column(id, &rows)
+                } else {
+                    dv.add_multi_i64_column(id, &rows)
+                }
+                .map_err(internal)?;
+            }
+            DocValuesColumn::Long(nv) => {
+                let rows = dense(doc_count, &nv.doc_ids, &nv.values);
+                if is_date {
+                    dv.add_date_millis_column(id, &rows)
+                } else {
+                    dv.add_i64_column(id, &rows)
+                }
+                .map_err(internal)?;
+            }
+            DocValuesColumn::UnsignedLong(nv) if multi_valued => {
+                dv.add_multi_u64_column(id, &multi(doc_count, &nv.doc_ids, &nv.values))
+                    .map_err(internal)?;
+            }
+            DocValuesColumn::UnsignedLong(nv) => {
+                dv.add_u64_column(id, &dense(doc_count, &nv.doc_ids, &nv.values))
+                    .map_err(internal)?;
+            }
+            DocValuesColumn::Double(nv) if multi_valued => {
+                dv.add_multi_f64_column(id, &multi(doc_count, &nv.doc_ids, &nv.values))
+                    .map_err(internal)?;
+            }
+            DocValuesColumn::Double(nv) => {
+                dv.add_f64_column(id, &dense(doc_count, &nv.doc_ids, &nv.values))
+                    .map_err(internal)?;
+            }
+            DocValuesColumn::Boolean(nv) => {
+                let bools: Vec<bool> = nv.values.iter().map(|v| *v != 0).collect();
+                if multi_valued {
+                    dv.add_multi_bool_column(id, &multi(doc_count, &nv.doc_ids, &bools))
+                        .map_err(internal)?;
+                } else {
+                    dv.add_bool_column(id, &dense(doc_count, &nv.doc_ids, &bools))
+                        .map_err(internal)?;
+                }
+            }
+            DocValuesColumn::Keyword(kw) => {
+                if field_types.get(field.name()) == Some(&FieldType::GeoPoint) {
+                    let mut rows: Vec<Vec<u64>> = vec![Vec::new(); doc_count as usize];
+                    for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let (Some(raw), Some(slot)) =
+                            (kw.value_at(idx), rows.get_mut(*doc_id as usize))
+                            && let Some((lat, lon)) = parse_geo_point_lat_lon(raw)
+                            && let Ok(key) = encode_geo_point(lat, lon)
+                        {
+                            slot.push(u64::from_be_bytes(key));
+                        }
+                    }
+                    if multi_valued {
+                        dv.add_multi_u64_column(id, &rows).map_err(internal)?;
+                    } else {
+                        let single: Vec<Option<u64>> =
+                            rows.iter().map(|r| r.first().copied()).collect();
+                        dv.add_u64_column(id, &single).map_err(internal)?;
+                    }
+                } else {
+                    let mut rows: Vec<Vec<&[u8]>> = vec![Vec::new(); doc_count as usize];
+                    for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let (Some(value), Some(slot)) =
+                            (kw.value_at(idx), rows.get_mut(*doc_id as usize))
+                        {
+                            slot.push(value.as_bytes());
+                        }
+                    }
+                    if multi_valued {
+                        dv.add_sorted_keyword_multi_column(id, &rows)
+                            .map_err(internal)?;
+                    } else {
+                        let single: Vec<Option<&[u8]>> =
+                            rows.iter().map(|r| r.first().copied()).collect();
+                        dv.add_sorted_keyword_column(id, &single)
+                            .map_err(internal)?;
+                    }
+                }
+            }
+        }
+        any = true;
+    }
+    if any {
+        dv.write_to_qseg(writer)?;
+    }
+    Ok(())
+}
+
+fn add_bkd_section(
+    dwpt: &DwptBuffer,
+    field_types: &BTreeMap<String, FieldType>,
+    writer: &mut quorix_index::qseg::QsegWriter,
+) -> QuorixResult<()> {
+    let mut bkd = BkdSectionWriter::new();
+    let mut any = false;
+    for field in dwpt.fields() {
+        if let Some(points) = field.bkd_points() {
+            let kind = match field.kind() {
+                DwptFieldKind::Long => BkdKeyKind::I64,
+                DwptFieldKind::Date => BkdKeyKind::DateMillis,
+                DwptFieldKind::UnsignedLong => BkdKeyKind::U64,
+                DwptFieldKind::Double => BkdKeyKind::F64,
+                _ => continue,
+            };
+            bkd.add_dwpt_buffer(field.field_id(), kind, points)
+                .map_err(internal)?;
+            any = true;
+            continue;
+        }
+        if field.kind() == DwptFieldKind::Keyword
+            && let Some(DocValuesColumn::Keyword(kw)) = field.doc_values()
+        {
+            match field_types.get(field.name()) {
+                Some(FieldType::GeoPoint) => {
+                    let mut builder =
+                        BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::GeoPoint)
+                            .map_err(internal)?;
+                    let mut count = 0usize;
+                    for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let Some(raw) = kw.value_at(idx)
+                            && let Some((lat, lon)) = parse_geo_point_lat_lon(raw)
+                        {
+                            builder.add_geo_point(doc_id, lat, lon).map_err(internal)?;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        bkd.add_nd_field_builder(builder).map_err(internal)?;
+                        any = true;
+                    }
+                }
+                Some(FieldType::Ip) => {
+                    let mut builder = BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::Ip)
+                        .map_err(internal)?;
+                    let mut count = 0usize;
+                    for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let Some(raw) = kw.value_at(idx)
+                            && let Ok(ip) = raw.parse::<IpAddr>()
+                        {
+                            builder.add_ip(doc_id, ip).map_err(internal)?;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        bkd.add_nd_field_builder(builder).map_err(internal)?;
+                        any = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if any {
+        let bytes = bkd.finish().map_err(internal)?;
+        writer.add_section(SectionKind::BkdPoints, bytes)?;
+    }
+    Ok(())
+}
+
+fn extract_f32_vector<'a>(
+    obj: &crate::sax::DedupObject<'a>,
+    dotted_path: &str,
+) -> Option<Vec<f32>> {
+    let mut parts = dotted_path.split('.');
+    let first = parts.next()?;
+    let mut cur = obj.get(first)?;
+    for part in parts {
+        let crate::sax::ArenaValue::Object(child) = cur else {
+            return None;
+        };
+        cur = child.get(part)?;
+    }
+    let crate::sax::ArenaValue::Array(items) = cur else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let crate::sax::ArenaValue::Number(num) = item else {
+            return None;
+        };
+        let val = num.as_f64()? as f32;
+        if !val.is_finite() {
+            return None;
+        }
+        out.push(val);
+    }
+    Some(out)
+}
+
+struct FieldVectorBatch<'a> {
+    dimension: usize,
+    space_type: &'a str,
+    entries: Vec<(u32, Vec<f32>)>,
+}
+
+fn add_vector_section(
+    dwpt: &DwptBuffer,
+    knn_configs: &BTreeMap<String, (usize, String)>,
+    writer: &mut quorix_index::qseg::QsegWriter,
+) -> QuorixResult<()> {
+    if knn_configs.is_empty() {
+        return Ok(());
+    }
+    let stored = dwpt.stored_sources();
+    let doc_count = stored.doc_count();
+    if doc_count == 0 {
+        return Ok(());
+    }
+    let mut per_field: BTreeMap<&str, FieldVectorBatch<'_>> = BTreeMap::new();
+    for (field_name, (dim, space_type)) in knn_configs {
+        per_field.insert(
+            field_name.as_str(),
+            FieldVectorBatch {
+                dimension: *dim,
+                space_type: space_type.as_str(),
+                entries: Vec::new(),
+            },
+        );
+    }
+    let mut pool = crate::sax::DocArenaPool::new();
+    for doc_id in 0..doc_count {
+        let Some(raw) = stored.raw_source(doc_id) else {
+            continue;
+        };
+        let Ok(doc) = crate::sax::parse_document_dedup(raw, &mut pool) else {
+            continue;
+        };
+        for (&field_name, batch) in &mut per_field {
+            if let Some(vec) = extract_f32_vector(&doc.root, field_name)
+                && vec.len() == batch.dimension
+            {
+                batch.entries.push((doc_id, vec));
+            }
+        }
+    }
+    let payload: Vec<quorix_query::KnnVectorFieldInput<'_>> = per_field
+        .iter()
+        .filter(|(_, batch)| !batch.entries.is_empty())
+        .map(|(&name, batch)| quorix_query::KnnVectorFieldInput {
+            field_name: name,
+            dimension: batch.dimension,
+            space_type: batch.space_type,
+            docs: batch.entries.as_slice(),
+        })
+        .collect();
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let encoded = quorix_query::encode_knn_vector_section(&payload)?;
+    if !encoded.is_empty() {
+        writer.add_section(SectionKind::Vectors, encoded)?;
+    }
+    Ok(())
+}
+
+/// Vectors of one field collected from the input segments of a merge.
+struct MergeVectorBatch {
+    dimension: usize,
+    space_type: String,
+    entries: Vec<(u32, Vec<f32>)>,
+}
+
+/// Parses `raw` and appends its vector of every configured field to `per_field` under `new_doc`.
+fn push_merged_vectors(
+    raw: &[u8],
+    new_doc: u32,
+    pool: &mut crate::sax::DocArenaPool,
+    per_field: &mut BTreeMap<String, MergeVectorBatch>,
+) {
+    let Ok(doc) = crate::sax::parse_document_dedup(raw, pool) else {
+        return;
+    };
+    for (field_name, batch) in per_field.iter_mut() {
+        if let Some(vec) = extract_f32_vector(&doc.root, field_name)
+            && vec.len() == batch.dimension
+        {
+            batch.entries.push((new_doc, vec));
+        }
+    }
+}
+
+/// Rebuilds Section 6 (`Vectors`) for a compacted `.qseg` writer by reading live source
+/// documents from the input segments and mapping them through `remap`.
+pub(crate) fn add_merged_vectors_section(
+    writer: &mut QsegWriter,
+    inputs: &[quorix_index::MergeSegmentInput],
+    remap: &quorix_index::DocIdRemap,
+    knn_configs: &BTreeMap<String, (usize, String)>,
+) -> QuorixResult<()> {
+    if knn_configs.is_empty() {
+        return Ok(());
+    }
+    let mut per_field: BTreeMap<String, MergeVectorBatch> = knn_configs
+        .iter()
+        .map(|(name, (dimension, space_type))| {
+            (
+                name.clone(),
+                MergeVectorBatch {
+                    dimension: *dimension,
+                    space_type: space_type.clone(),
+                    entries: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let mut pool = crate::sax::DocArenaPool::new();
+    for input in inputs {
+        let qseg = &input.qseg;
+        let Some(stored_bytes) = qseg.section_bytes(SectionKind::StoredFields) else {
+            continue;
+        };
+        let magic = stored_bytes.get(..4);
+        if magic == Some(&quorix_index::STORED_FIELDS_MAGIC) {
+            quorix_index::for_each_source_in_section(
+                stored_bytes,
+                qseg.doc_count(),
+                |old_doc, source| {
+                    if !input.live_docs.is_live(old_doc) {
+                        return Ok(());
+                    }
+                    let Some(new_doc) = remap.map(qseg.segment_ulid(), old_doc) else {
+                        return Ok(());
+                    };
+                    if new_doc == quorix_index::DELETED_DOC_ID {
+                        return Ok(());
+                    }
+                    if let Some(raw) = source {
+                        push_merged_vectors(raw, new_doc, &mut pool, &mut per_field);
+                    }
+                    Ok(())
+                },
+            )?;
+            continue;
+        }
+        let qsfz = if magic == Some(&quorix_index::STORED_FIELDS_LZ4_MAGIC)
+            || magic == Some(&quorix_index::STORED_FIELDS_ZSTD_MAGIC)
+        {
+            quorix_index::QsfzSectionReader::open(stored_bytes).ok()
+        } else {
+            None
+        };
+        let qsrc = if magic == Some(&quorix_index::STORED_FIELDS_SECTION_MAGIC) {
+            quorix_index::StoredFieldsSectionReader::open(stored_bytes).ok()
+        } else {
+            None
+        };
+        if qsfz.is_none() && qsrc.is_none() {
+            continue;
+        }
+        for old_doc in 0..qseg.doc_count() {
+            if !input.live_docs.is_live(old_doc) {
+                continue;
+            }
+            let Some(new_doc) = remap.map(qseg.segment_ulid(), old_doc) else {
+                continue;
+            };
+            if new_doc == quorix_index::DELETED_DOC_ID {
+                continue;
+            }
+            let raw_source: Option<Vec<u8>> = if let Some(ref r) = qsfz {
+                r.source_record_owned(old_doc)?.map(|(_, body)| body)
+            } else if let Some(ref r) = qsrc {
+                r.source_record(old_doc).map(|(_, body)| body.to_vec())
+            } else {
+                None
+            };
+            let Some(raw) = raw_source else {
+                continue;
+            };
+            push_merged_vectors(&raw, new_doc, &mut pool, &mut per_field);
+        }
+    }
+    for batch in per_field.values_mut() {
+        batch.entries.sort_unstable_by_key(|(doc_id, _)| *doc_id);
+    }
+    let payload: Vec<quorix_query::KnnVectorFieldInput<'_>> = per_field
+        .iter()
+        .filter(|(_, batch)| !batch.entries.is_empty())
+        .map(|(name, batch)| quorix_query::KnnVectorFieldInput {
+            field_name: name,
+            dimension: batch.dimension,
+            space_type: batch.space_type.as_str(),
+            docs: batch.entries.as_slice(),
+        })
+        .collect();
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let encoded = quorix_query::encode_knn_vector_section(&payload)?;
+    if !encoded.is_empty() {
+        writer.add_section(SectionKind::Vectors, encoded)?;
+    }
+    Ok(())
+}
+
+fn build_writer_with_mapping_types(
+    dwpt: &DwptBuffer,
+    field_types: &BTreeMap<String, FieldType>,
+    stored_dicts: &StoredDictCache,
+) -> QuorixResult<(
+    QsegWriter,
+    quorix_index::qseg::FieldInfosProto,
+    Vec<quorix_index::qseg::FieldBm25Stats>,
+    Vec<quorix_index::qseg::FieldMinMaxStats>,
+)> {
+    let mut field_infos = dwpt.build_field_infos();
+    for entry in &mut field_infos.fields {
+        match field_types.get(&entry.name) {
+            Some(FieldType::Join) => entry.field_type = "join".to_owned(),
+            Some(kind) => entry.field_type = kind.as_str().to_owned(),
+            None => {}
+        }
+    }
+    let bm25_stats = dwpt.build_bm25_stats();
+    let min_max_stats = dwpt.build_min_max_stats();
+    let mut writer = QsegWriter::new(dwpt.segment_ulid(), dwpt.doc_count())?;
+    writer.add_field_infos(&field_infos)?;
+    writer.add_section(
+        SectionKind::StoredFields,
+        encode_stored_fields_qstf_shared(dwpt, Some(stored_dicts))?,
+    )?;
+    writer.add_section(SectionKind::Norms, encode_norms_section(dwpt)?)?;
+
+    let primary_ids = dwpt.primary_ids();
+    // Last-write-wins dedup in first-seen (document) order so flush output stays deterministic.
+    let mut dedup: Vec<(&str, IdEntry)> = Vec::with_capacity(primary_ids.len());
+    let mut dedup_slots: HashBrownMap<&str, usize> = HashBrownMap::with_capacity(primary_ids.len());
+    for (id, entry) in primary_ids {
+        if let Some(&slot) = dedup_slots.get(id.as_str()) {
+            if (entry.seq_no, entry.doc_id) > (dedup[slot].1.seq_no, dedup[slot].1.doc_id) {
+                dedup[slot].1 = *entry;
+            }
+        } else {
+            dedup_slots.insert(id.as_str(), dedup.len());
+            dedup.push((id.as_str(), *entry));
+        }
+    }
+    let mut id_writer = IdPrimaryIndexWriter::with_capacity(dedup.len());
+    for (id, entry) in dedup {
+        id_writer.add(id, entry)?;
+    }
+    id_writer.write_to_qseg(&mut writer)?;
+    writer.set_field_stats(bm25_stats.clone());
+    writer.set_min_max_stats(min_max_stats.clone());
+    Ok((writer, field_infos, bm25_stats, min_max_stats))
+}
+
+impl DwptFlushSink for SearchSegmentSink {
+    fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+        let bytes_flushed = dwpt.estimated_bytes();
+        let (field_types, knn_configs) = self.snapshot_mapping_info();
+        let (mut writer, field_infos, bm25_stats, min_max_stats) =
+            build_writer_with_mapping_types(&dwpt, &field_types, &self.stored_dicts)?;
+        add_inverted_sections(&dwpt, &mut writer)?;
+        add_doc_values_section(&dwpt, &field_types, &mut writer)?;
+        add_bkd_section(&dwpt, &field_types, &mut writer)?;
+        add_vector_section(&dwpt, &knn_configs, &mut writer)?;
+        if let Some(root_bits) = dwpt.block_join_parent_bitset() {
+            let bj = quorix_index::block_join::BlockJoinWriter::from_root_bitset(root_bits)
+                .map_err(internal)?;
+            bj.write_to_qseg(&mut writer).map_err(internal)?;
+        }
+        let (file_store, capture_bytes) = {
+            let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
+            (guard.file_store.clone(), guard.capture_bytes)
+        };
+        let (summary, reader, captured) = if let Some(store) = file_store {
+            let (summary, reader) = store.write_segment(writer)?;
+            (summary, reader, None)
+        } else if capture_bytes {
+            let (bytes, summary) = writer.into_bytes()?;
+            let shared_bytes: Arc<[u8]> = Arc::from(bytes);
+            let reader = Arc::new(QsegReader::open_bytes(Arc::clone(&shared_bytes))?);
+            (summary, reader, Some(shared_bytes))
+        } else {
+            let (bytes, summary) = writer.into_bytes()?;
+            let reader = Arc::new(QsegReader::open_owned(bytes)?);
+            (summary, reader, None)
+        };
+        {
+            let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+            guard.order.push(summary.segment_ulid);
+            guard.readers.insert(summary.segment_ulid, reader);
+            guard.attaching.insert(summary.segment_ulid);
+            if let Some(shared_bytes) = captured {
+                guard
+                    .captured
+                    .insert(summary.segment_ulid, (shared_bytes, summary.file_xxh3_128));
+            }
+            guard.flushed_meta.insert(
+                summary.segment_ulid,
+                (summary.file_len, summary.file_xxh3_128),
+            );
+        }
+        Ok(FlushedSegmentInfo {
+            segment_ulid: summary.segment_ulid,
+            doc_count: summary.doc_count,
+            bytes_flushed,
+            qseg_bytes_len: summary.file_len,
+            field_infos,
+            bm25_stats,
+            min_max_stats,
+            file_xxh3_128: summary.file_xxh3_128,
+            path: None,
+        })
+    }
+
+    fn segment_attached(&self, segment_ulid: SegmentUlid) {
+        self.registry
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .attaching
+            .remove(&segment_ulid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use quorix_common::{PrimaryTerm, SeqNo};
+    use quorix_index::dwpt::{ConcurrencyCheck, DocOpType, DwptDocument, DwptFieldValue};
+    use quorix_index::id_index::DocumentId;
+
+    use super::*;
+
+    #[test]
+    fn flush_20k_docs_sharing_common_terms_is_linear_time() {
+        let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([1u8; 16]));
+        let fid = FieldId::new(1);
+        let doc_count = 20_000u32;
+        for i in 0..doc_count {
+            let fields = [(
+                fid,
+                "body",
+                DwptFieldValue::Text("common shared token repeated alpha beta"),
+            )];
+            let id = format!("doc-{i}");
+            let doc = DwptDocument {
+                id: DocumentId::user_provided(&id).expect("valid id"),
+                op_type: DocOpType::Index,
+                concurrency: ConcurrencyCheck::None,
+                primary_term: PrimaryTerm::INITIAL,
+                fields: &fields,
+                raw_source: br#"{"body":"common shared token repeated alpha beta"}"#,
+            };
+            dwpt.index_document(&doc, SeqNo::new(u64::from(i)).expect("seq"), 1)
+                .expect("index doc");
+        }
+        let sink = SearchSegmentSink::new();
+        let started = Instant::now();
+        let info = sink.flush_dwpt(dwpt).expect("flush dwpt");
+        let elapsed = started.elapsed();
+        assert_eq!(info.doc_count, doc_count);
+        assert!(
+            elapsed.as_millis() < 500,
+            "expected 20k-doc flush with shared terms in < 500 ms, took {elapsed:?}"
+        );
+    }
+
+    fn flush_small_segment(sink: &SearchSegmentSink, seed: u8, docs: u32) -> SegmentUlid {
+        let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([seed; 16]));
+        let fid = FieldId::new(1);
+        for i in 0..docs {
+            let fields = [(fid, "body", DwptFieldValue::Text("alpha beta"))];
+            let id = format!("doc-{seed}-{i}");
+            let doc = DwptDocument {
+                id: DocumentId::user_provided(&id).expect("valid id"),
+                op_type: DocOpType::Index,
+                concurrency: ConcurrencyCheck::None,
+                primary_term: PrimaryTerm::INITIAL,
+                fields: &fields,
+                raw_source: br#"{"body":"alpha beta"}"#,
+            };
+            dwpt.index_document(&doc, SeqNo::new(u64::from(i)).expect("seq"), 1)
+                .expect("index doc");
+        }
+        sink.flush_dwpt(dwpt).expect("flush dwpt").segment_ulid
+    }
+
+    #[test]
+    fn a_flushed_segment_is_offered_for_merging_once_its_documents_are_attached() {
+        let sink = SearchSegmentSink::new();
+        let first = flush_small_segment(&sink, 1, 3);
+        assert!(
+            sink.unregistered_segments().is_empty(),
+            "a segment whose documents are not located yet must not be merged"
+        );
+        assert!(!sink.all_unregistered(&[first]));
+        sink.segment_attached(first);
+        let listed = sink.unregistered_segments();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].0, listed[0].1), (first, 3));
+        assert!(sink.all_unregistered(&[first]));
+        // Registering takes the metadata: the segment stops being unregistered.
+        assert!(sink.take_flushed_meta(first).is_some());
+        assert!(sink.unregistered_segments().is_empty());
+    }
+
+    #[test]
+    fn replacing_unregistered_segments_keeps_the_place_of_the_first_one() {
+        let sink = SearchSegmentSink::new();
+        let a = flush_small_segment(&sink, 1, 2);
+        let b = flush_small_segment(&sink, 2, 2);
+        let c = flush_small_segment(&sink, 3, 2);
+        let d = flush_small_segment(&sink, 4, 2);
+        for ulid in [a, b, c, d] {
+            sink.segment_attached(ulid);
+        }
+        let merged = SegmentUlid::from_bytes([9u8; 16]);
+        let reader = sink.reader(b).expect("reader");
+        assert!(sink.replace_unregistered(&[b, c], merged, reader, (123, 456), None));
+        assert_eq!(sink.flushed_ulids(), vec![a, merged, d]);
+        assert!(sink.reader(b).is_none() && sink.reader(c).is_none());
+        let listed: Vec<SegmentUlid> = sink
+            .unregistered_segments()
+            .into_iter()
+            .map(|(ulid, _, _)| ulid)
+            .collect();
+        assert_eq!(listed, vec![a, merged, d]);
+        assert_eq!(sink.take_flushed_meta(merged), Some((123, 456)));
+    }
+
+    #[test]
+    fn replacing_segments_that_a_refresh_registered_changes_nothing() {
+        let sink = SearchSegmentSink::new();
+        let a = flush_small_segment(&sink, 1, 2);
+        let b = flush_small_segment(&sink, 2, 2);
+        sink.segment_attached(a);
+        sink.segment_attached(b);
+        // A refresh registers `a` by taking its flush metadata.
+        assert!(sink.take_flushed_meta(a).is_some());
+        let merged = SegmentUlid::from_bytes([9u8; 16]);
+        let reader = sink.reader(b).expect("reader");
+        assert!(!sink.replace_unregistered(&[a, b], merged, reader, (1, 2), None));
+        assert_eq!(sink.flushed_ulids(), vec![a, b]);
+        assert!(sink.reader(merged).is_none());
+    }
+}

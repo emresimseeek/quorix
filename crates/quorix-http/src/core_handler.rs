@@ -1,0 +1,3362 @@
+//! Core HTTP handler: `info`, `index`, `create`, `get`, `exists`,
+//! `get_source`, `exists_source`, `delete`, `update`, `bulk`, `bulk_stream`, `mget`, `search`,
+//! `msearch`, and `count` over a real [`SingleNodeEngine`].
+//!
+//! Dispatch is keyed on the router's `operation_group`, so every Core route in the OpenAPI table
+//! (including `/_bulk/stream`) lands here. Non-Core routes are delegated to a composable
+//! fallback handler (the admin handler wraps this handler and supplies `indices` / `_cat` / `_cluster` /
+//! `_nodes`); the default fallback answers `501 not_implemented_exception`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hyper::body::Bytes;
+use hyper::{Method, Response, StatusCode};
+use quorix_common::FieldMapping;
+use quorix_common::{
+    BoxFuture, FieldType, OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, QuorixResult,
+    RootCause, SecurityContext,
+};
+use quorix_index::{ConcurrencyCheck, VersionType};
+use quorix_query::{Query, RangeBound, RangeValue, TermValue};
+use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
+
+use crate::engine::{
+    DocSnapshot, RefreshPolicy, SingleNodeEngine, UpdateRequest, WriteOptions, WriteOutcome,
+    WriteResult,
+};
+use crate::handshake::NodeHandshakeInfo;
+use crate::json_out::{
+    write_arena_value, write_bool, write_item_error, write_json_str, write_key, write_quorix_error,
+    write_u64,
+};
+use crate::sax::{
+    ArenaValue, BulkOp, DocArenaPool, SourceCodecPath, parse_bulk_ndjson_stream_with_item_errors,
+    parse_document_dedup,
+};
+use crate::search_dsl::{
+    apply_typed_keys_to_aggregations, inject_top_hits_index_in_aggregations,
+    parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
+    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response,
+    write_msearch_error, write_search_response,
+};
+use crate::server::{
+    FullBytesBody, HttpHandler, HttpRequestContext, error_envelope_response, error_response,
+    json_response,
+};
+
+/// Fallback handler answering `501 not_implemented_exception` for non-Core routes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NotImplementedHandler;
+
+impl HttpHandler for NotImplementedHandler {
+    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
+        Box::pin(async move {
+            let reason = format!(
+                "no implementation for [{}] {} (operation [{}])",
+                ctx.method,
+                ctx.uri.path(),
+                ctx.matched.route.operation_id
+            );
+            let envelope = OpenSearchErrorEnvelope {
+                error: OpenSearchErrorBody::from_root_cause(
+                    RootCause::new("not_implemented_exception", reason),
+                    None,
+                ),
+                status: StatusCode::NOT_IMPLEMENTED.as_u16(),
+            };
+            error_envelope_response(&envelope)
+        })
+    }
+}
+
+/// Core handler over a [`SingleNodeEngine`], composable with a `fallback` handler.
+pub struct CoreHttpHandler<F = NotImplementedHandler> {
+    engine: Arc<SingleNodeEngine>,
+    info: NodeHandshakeInfo,
+    fallback: F,
+}
+
+impl<F> std::fmt::Debug for CoreHttpHandler<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreHttpHandler")
+            .field("engine", &self.engine)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CoreHttpHandler<NotImplementedHandler> {
+    /// Creates a Core handler whose non-Core routes answer `501`.
+    #[must_use]
+    pub fn new(engine: Arc<SingleNodeEngine>, info: NodeHandshakeInfo) -> Self {
+        Self {
+            engine,
+            info,
+            fallback: NotImplementedHandler,
+        }
+    }
+}
+
+impl<F> CoreHttpHandler<F> {
+    /// Creates a Core handler delegating every non-Core route to `fallback`.
+    #[must_use]
+    pub const fn with_fallback(
+        engine: Arc<SingleNodeEngine>,
+        info: NodeHandshakeInfo,
+        fallback: F,
+    ) -> Self {
+        Self {
+            engine,
+            info,
+            fallback,
+        }
+    }
+
+    /// Returns the backing engine.
+    #[must_use]
+    pub const fn engine(&self) -> &Arc<SingleNodeEngine> {
+        &self.engine
+    }
+}
+
+type Resp = Response<FullBytesBody>;
+
+async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
+where
+    T: Send + 'static,
+    Fun: FnOnce() -> QuorixResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => Err(QuorixError::Internal {
+            reason: format!("engine task failed: {err}"),
+            caused_by: None,
+        }),
+    }
+}
+
+fn ok_json(status: StatusCode, body: Vec<u8>) -> Resp {
+    json_response(status, Bytes::from(body))
+}
+
+fn empty(status: StatusCode) -> Resp {
+    json_response(status, Bytes::new())
+}
+
+fn param_bool(params: &BTreeMap<String, String>, name: &str, default: bool) -> QuorixResult<bool> {
+    match params.get(name).map(String::as_str) {
+        None => Ok(default),
+        Some("" | "true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [{name}]"
+            ),
+        }),
+    }
+}
+
+fn param_num<T: std::str::FromStr>(
+    params: &BTreeMap<String, String>,
+    name: &str,
+) -> QuorixResult<Option<T>> {
+    match params.get(name) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!("Failed to parse parameter [{name}] with value [{raw}]"),
+            }),
+    }
+}
+
+fn write_options(
+    params: &BTreeMap<String, String>,
+    force_create: bool,
+) -> QuorixResult<WriteOptions> {
+    let create_only = match params.get("op_type").map(String::as_str) {
+        None | Some("index") => force_create,
+        Some("create") => true,
+        Some(other) => {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("opType must be 'create' or 'index', found: [{other}]"),
+            });
+        }
+    };
+    let version: Option<u64> = param_num(params, "version")?;
+    let version_type = params.get("version_type").cloned();
+    if version.is_some() && matches!(version_type.as_deref(), None | Some("internal")) {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;".to_owned(),
+        });
+    }
+    Ok(WriteOptions {
+        create_only,
+        if_seq_no: param_num(params, "if_seq_no")?,
+        if_primary_term: param_num(params, "if_primary_term")?,
+        version,
+        version_type,
+        refresh: RefreshPolicy::parse(params.get("refresh").map(String::as_str))?,
+        routing: params.get("routing").cloned(),
+        pipeline: params.get("pipeline").cloned(),
+    })
+}
+
+fn project(
+    filter: &SourceFilter,
+    source: &Bytes,
+    sec: &SecurityContext,
+) -> QuorixResult<Option<Bytes>> {
+    match filter {
+        SourceFilter::All => Ok(Some(source.clone())),
+        SourceFilter::None => Ok(None),
+        SourceFilter::Filtered { .. } => SourceProjector::compile(filter, sec)?.project(source),
+    }
+}
+
+fn write_shards_ok(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0}");
+}
+
+fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome) {
+    out.push(b'{');
+    write_key(out, "_index");
+    write_json_str(out, &outcome.index);
+    out.push(b',');
+    write_key(out, "_id");
+    write_json_str(out, &outcome.id);
+    out.extend_from_slice(b",\"_version\":");
+    write_u64(out, outcome.version);
+    out.extend_from_slice(b",\"result\":\"");
+    out.extend_from_slice(outcome.result.as_str().as_bytes());
+    out.extend_from_slice(b"\",");
+    if outcome.result == WriteResult::Noop {
+        out.extend_from_slice(b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}");
+    } else {
+        write_shards_ok(out);
+    }
+    if outcome.forced_refresh {
+        out.extend_from_slice(b",\"forced_refresh\":true");
+    }
+    out.extend_from_slice(b",\"_seq_no\":");
+    crate::json_out::write_i64(out, outcome.seq_no);
+    out.extend_from_slice(b",\"_primary_term\":");
+    write_u64(out, outcome.primary_term);
+    out.push(b'}');
+}
+
+fn status_of(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn write_get_doc(out: &mut Vec<u8>, snap: &DocSnapshot, source: Option<&Bytes>) {
+    out.push(b'{');
+    write_key(out, "_index");
+    write_json_str(out, &snap.index);
+    out.push(b',');
+    write_key(out, "_id");
+    write_json_str(out, &snap.id);
+    out.extend_from_slice(b",\"_version\":");
+    write_u64(out, snap.version);
+    out.extend_from_slice(b",\"_seq_no\":");
+    crate::json_out::write_i64(out, snap.seq_no);
+    out.extend_from_slice(b",\"_primary_term\":");
+    write_u64(out, snap.primary_term);
+    out.extend_from_slice(b",\"found\":true");
+    if let Some(source) = source {
+        out.extend_from_slice(b",\"_source\":");
+        out.extend_from_slice(source);
+    }
+    out.push(b'}');
+}
+
+fn write_missing_doc(out: &mut Vec<u8>, index: &str, id: &str) {
+    out.push(b'{');
+    write_key(out, "_index");
+    write_json_str(out, index);
+    out.push(b',');
+    write_key(out, "_id");
+    write_json_str(out, id);
+    out.extend_from_slice(b",\"found\":false}");
+}
+
+/// Returns `true` when `stored_fields` was requested without `_source`.
+fn stored_fields_suppress_source(params: &BTreeMap<String, String>) -> bool {
+    params
+        .get("stored_fields")
+        .is_some_and(|raw| !raw.split(',').any(|f| f.trim() == "_source"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Individual operation groups
+// ---------------------------------------------------------------------------------------------
+
+impl<F> CoreHttpHandler<F> {
+    async fn op_index(&self, ctx: &HttpRequestContext, force_create: bool) -> QuorixResult<Resp> {
+        let index = required_param(ctx, "index")?;
+        let id = ctx.matched.param("id").map(str::to_owned);
+        let opts = write_options(&ctx.query.extra, force_create)?;
+        if ctx.effective_body.trim_ascii().is_empty() {
+            return Err(QuorixError::Parsing {
+                reason: "request body is required".to_owned(),
+                line: None,
+                col: None,
+                caused_by: None,
+            });
+        }
+        if ctx.effective_body.trim_ascii().first() != Some(&b'{') {
+            return Err(QuorixError::MapperParsing {
+                reason: "failed to parse".to_owned(),
+                index: Some(index.clone()),
+                caused_by: None,
+            });
+        }
+        let engine = Arc::clone(&self.engine);
+        let body = ctx.effective_body.clone();
+        let index_for_err = index.clone();
+        let outcome = blocking(move || engine.index_doc(&index, id.as_deref(), &body, &opts))
+            .await
+            .map_err(|err| match err {
+                QuorixError::Parsing { reason, .. } => {
+                    let stripped = reason
+                        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                        .unwrap_or(&reason);
+                    QuorixError::MapperParsing {
+                        reason: format!("failed to parse: {stripped}"),
+                        index: Some(index_for_err),
+                        caused_by: None,
+                    }
+                }
+                other => other,
+            })?;
+        let mut out = Vec::with_capacity(192);
+        write_write_outcome(&mut out, &outcome);
+        Ok(ok_json(status_of(outcome.http_status()), out))
+    }
+
+    async fn op_get(&self, ctx: &HttpRequestContext, head_only: bool) -> QuorixResult<Resp> {
+        let index = required_param(ctx, "index")?;
+        let id = required_param(ctx, "id")?;
+        let params = &ctx.query.extra;
+        let realtime = param_bool(params, "realtime", true)?;
+        let refresh = param_bool(params, "refresh", false)?;
+        let engine = Arc::clone(&self.engine);
+        let (i2, d2) = (index.clone(), id.clone());
+        let sec = ctx.security_context.clone();
+        let snap =
+            blocking(move || engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec))
+                .await?;
+        if head_only {
+            return Ok(empty(if snap.is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }));
+        }
+        let mut out = Vec::with_capacity(256);
+        match snap {
+            None => {
+                write_missing_doc(&mut out, &index, &id);
+                Ok(ok_json(StatusCode::NOT_FOUND, out))
+            }
+            Some(snap) => {
+                let filter = source_filter_from_params(params, SourceFilter::All);
+                let projected = if stored_fields_suppress_source(params) {
+                    None
+                } else {
+                    project(&filter, &snap.source, &ctx.security_context)?
+                };
+                let projected = match (&filter, projected) {
+                    (SourceFilter::None, _) => None,
+                    (_, Some(p)) => Some(p),
+                    (_, None) => None,
+                };
+                write_get_doc(&mut out, &snap, projected.as_ref());
+                Ok(ok_json(StatusCode::OK, out))
+            }
+        }
+    }
+
+    async fn op_get_source(&self, ctx: &HttpRequestContext, head_only: bool) -> QuorixResult<Resp> {
+        let index = required_param(ctx, "index")?;
+        let id = required_param(ctx, "id")?;
+        let params = &ctx.query.extra;
+        let realtime = param_bool(params, "realtime", true)?;
+        let refresh = param_bool(params, "refresh", false)?;
+        let engine = Arc::clone(&self.engine);
+        let (i2, d2) = (index.clone(), id.clone());
+        let sec = ctx.security_context.clone();
+        let snap =
+            blocking(move || engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec))
+                .await?;
+        let Some(snap) = snap else {
+            if head_only {
+                return Ok(empty(StatusCode::NOT_FOUND));
+            }
+            return Err(QuorixError::ResourceNotFound {
+                resource_type: "document".to_owned(),
+                resource_id: id.clone(),
+                reason: format!("Document not found [{index}]/[{id}]"),
+            });
+        };
+        if head_only {
+            return Ok(empty(StatusCode::OK));
+        }
+        let filter = source_filter_from_params(params, SourceFilter::All);
+        let projected = project(&filter, &snap.source, &ctx.security_context)?;
+        Ok(json_response(
+            StatusCode::OK,
+            projected.unwrap_or_else(|| Bytes::from_static(b"{}")),
+        ))
+    }
+
+    async fn op_delete(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let index = required_param(ctx, "index")?;
+        let id = required_param(ctx, "id")?;
+        let opts = write_options(&ctx.query.extra, false)?;
+        let engine = Arc::clone(&self.engine);
+        let outcome = blocking(move || engine.delete_doc(&index, &id, &opts)).await?;
+        let mut out = Vec::with_capacity(192);
+        write_write_outcome(&mut out, &outcome);
+        Ok(ok_json(status_of(outcome.http_status()), out))
+    }
+
+    async fn op_update(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let index = required_param(ctx, "index")?;
+        let id = required_param(ctx, "id")?;
+        let opts = write_options(&ctx.query.extra, false)?;
+        let (request, body_filter) = parse_update_body(&ctx.effective_body)?;
+        let mut request = request;
+        request.retry_on_conflict = param_num(&ctx.query.extra, "retry_on_conflict")?.unwrap_or(0);
+        let filter = match body_filter {
+            Some(f) => f,
+            None => source_filter_from_params(&ctx.query.extra, SourceFilter::None),
+        };
+        let engine = Arc::clone(&self.engine);
+        let (outcome, snapshot) =
+            blocking(move || engine.update_doc(&index, &id, &request, &opts)).await?;
+        let mut out = Vec::with_capacity(256);
+        write_write_outcome(&mut out, &outcome);
+        if !matches!(filter, SourceFilter::None)
+            && let Some(snap) = snapshot
+            && let Some(source) = project(&filter, &snap.source, &ctx.security_context)?
+        {
+            out.pop();
+            out.extend_from_slice(b",\"get\":{\"_seq_no\":");
+            crate::json_out::write_i64(&mut out, snap.seq_no);
+            out.extend_from_slice(b",\"_primary_term\":");
+            write_u64(&mut out, snap.primary_term);
+            out.extend_from_slice(b",\"found\":true,\"_source\":");
+            out.extend_from_slice(&source);
+            out.extend_from_slice(b"}}");
+        }
+        Ok(ok_json(status_of(outcome.http_status()), out))
+    }
+
+    async fn op_bulk(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let default_index = ctx.matched.param("index").map(str::to_owned);
+        let default_pipeline = ctx.query.extra.get("pipeline").cloned();
+        let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
+        let require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
+        let payload = ctx.effective_body.clone();
+        if payload.trim_ascii().is_empty() {
+            return Err(QuorixError::Parsing {
+                reason: "request body is required".to_owned(),
+                line: None,
+                col: None,
+                caused_by: None,
+            });
+        }
+        let engine = Arc::clone(&self.engine);
+        let body = blocking(move || {
+            execute_bulk(
+                &engine,
+                &payload,
+                default_index.as_deref(),
+                default_pipeline.as_deref(),
+                refresh,
+                require_alias,
+            )
+        })
+        .await?;
+        Ok(ok_json(StatusCode::OK, body))
+    }
+
+    async fn op_mget(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let default_index = ctx.matched.param("index").map(str::to_owned);
+        let params = ctx.query.extra.clone();
+        let payload = ctx.effective_body.clone();
+        let engine = Arc::clone(&self.engine);
+        let sec = ctx.security_context.clone();
+        let body = blocking(move || {
+            execute_mget(&engine, &payload, default_index.as_deref(), &params, &sec)
+        })
+        .await?;
+        Ok(ok_json(StatusCode::OK, body))
+    }
+
+    async fn op_search(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let expr = ctx.matched.param("index").map(str::to_owned);
+        let params = ctx.query.extra.clone();
+        let payload = ctx.effective_body.clone();
+        let wlm_group = params
+            .get("wlm_group")
+            .or_else(|| params.get("query_group"))
+            .cloned()
+            .or_else(|| {
+                ctx.headers
+                    .get("x-quorix-wlm-group")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            });
+        let guard = if let Some(group) = wlm_group {
+            let est_cpu = parse_optional_query_f64(&params, "wlm_cpu")?.unwrap_or(0.01);
+            let est_memory = parse_optional_query_f64(&params, "wlm_memory")?.unwrap_or(0.01);
+            Some(
+                self.engine
+                    .wlm()
+                    .admit_query_detailed(&group, est_cpu, est_memory)
+                    .map_err(|detail| detail.into_quorix_error())?,
+            )
+        } else {
+            None
+        };
+        let engine = Arc::clone(&self.engine);
+        let sec = ctx.security_context.clone();
+        let result = blocking(move || {
+            let mut out = Vec::with_capacity(1024);
+            run_search(
+                &engine,
+                expr.as_deref(),
+                &payload,
+                &params,
+                &sec,
+                &mut out,
+                None,
+            )?;
+            Ok(out)
+        })
+        .await;
+        match result {
+            Ok(body) => {
+                drop(guard);
+                Ok(ok_json(StatusCode::OK, body))
+            }
+            Err(err) => {
+                if let Some(guard) = guard {
+                    guard.cancel();
+                }
+                if let QuorixError::CircuitBreaking { ref reason, .. } = err
+                    && let Some(detail) =
+                        reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
+                {
+                    let mut error = OpenSearchErrorBody::from_root_cause(
+                        RootCause::new("too_many_buckets_exception", detail),
+                        None,
+                    );
+                    error.error_type = "search_phase_execution_exception".to_owned();
+                    let envelope = OpenSearchErrorEnvelope {
+                        error,
+                        status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    };
+                    return Ok(error_envelope_response(&envelope));
+                }
+                if let QuorixError::IllegalArgument { ref reason } = err
+                    && (reason.starts_with("painless compile error")
+                        || reason.starts_with("painless runtime error")
+                        || reason.starts_with("Can't load fielddata on [")
+                        || reason.contains("fast vector highlighter")
+                        || reason.starts_with("[nested] failed to find nested object under path [")
+                        || reason.starts_with("failed to find nested object under path [")
+                        || reason.starts_with("search_after has ")
+                        || reason.starts_with("Invalid interval specified,"))
+                {
+                    let mut envelope = err.to_envelope();
+                    envelope.error.error_type = "search_phase_execution_exception".to_owned();
+                    return Ok(error_envelope_response(&envelope));
+                }
+                if let QuorixError::Parsing { ref reason, .. } = err
+                    && reason.contains("in query_string")
+                {
+                    let mut envelope = err.to_envelope();
+                    envelope.error.error_type = "search_phase_execution_exception".to_owned();
+                    return Ok(error_envelope_response(&envelope));
+                }
+                if let QuorixError::Parsing { ref reason, .. } = err
+                    && reason.contains("JSON document root must be an object")
+                {
+                    let mut envelope = err.to_envelope();
+                    let stripped = envelope
+                        .error
+                        .reason
+                        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                        .unwrap_or(&envelope.error.reason)
+                        .to_owned();
+                    envelope.error.error_type = "json_parse_exception".to_owned();
+                    envelope.error.reason = stripped.clone();
+                    for rc in &mut envelope.error.root_cause {
+                        rc.error_type = "json_parse_exception".to_owned();
+                        rc.reason = stripped.clone();
+                    }
+                    return Ok(error_envelope_response(&envelope));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn op_count(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let expr = ctx.matched.param("index").map(str::to_owned);
+        let params = ctx.query.extra.clone();
+        let payload = ctx.effective_body.clone();
+        let engine = Arc::clone(&self.engine);
+        let sec = ctx.security_context.clone();
+        let body = blocking(move || {
+            let ignore = param_bool(&params, "ignore_unavailable", false)?;
+            let allow = param_bool(&params, "allow_no_indices", true)?;
+            let resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
+            let parsed =
+                parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
+            let mut result =
+                engine.count_with_filters_with_security(&resolved, &parsed.request, &sec)?;
+            if let Some(limit) = parsed.terminate_after
+                && limit > 0
+                && result.response.count > limit
+            {
+                result.response.count = limit;
+                result.terminated_early = true;
+            }
+            let mut out = Vec::with_capacity(96);
+            write_count_response(&mut out, &result);
+            Ok(out)
+        })
+        .await?;
+        Ok(ok_json(StatusCode::OK, body))
+    }
+
+    async fn op_msearch(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        let default_expr = ctx.matched.param("index").map(str::to_owned);
+        let params = ctx.query.extra.clone();
+        let payload = ctx.effective_body.clone();
+        let engine = Arc::clone(&self.engine);
+        let sec = ctx.security_context.clone();
+        let result = blocking(move || {
+            let started = Instant::now();
+            let items = match parse_msearch_items(&payload) {
+                Ok(items) => items,
+                Err(err @ QuorixError::Parsing { .. }) => {
+                    let mut envelope = err.to_envelope();
+                    let stripped = envelope
+                        .error
+                        .reason
+                        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                        .unwrap_or(&envelope.error.reason)
+                        .to_owned();
+                    envelope.error.error_type = "json_parse_exception".to_owned();
+                    envelope.error.reason = stripped.clone();
+                    for rc in &mut envelope.error.root_cause {
+                        rc.error_type = "json_parse_exception".to_owned();
+                        rc.reason = stripped.clone();
+                    }
+                    return Ok(Err(envelope));
+                }
+                Err(err) => return Err(err),
+            };
+            if items.is_empty() {
+                return Err(QuorixError::ActionRequestValidation {
+                    reason: "Validation Failed: 1: no requests added;".to_owned(),
+                });
+            }
+            let mut out = Vec::with_capacity(2048);
+            out.extend_from_slice(b"{\"took\":0,\"responses\":[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                let mut merged = params.clone();
+                for (k, v) in &item.params {
+                    merged.insert(k.clone(), v.clone());
+                }
+                let expr = item.index.clone().or_else(|| default_expr.clone());
+                let mut item_out = Vec::with_capacity(512);
+                match run_search(
+                    &engine,
+                    expr.as_deref(),
+                    &item.body,
+                    &merged,
+                    &sec,
+                    &mut item_out,
+                    Some(200),
+                ) {
+                    Ok(()) => out.extend_from_slice(&item_out),
+                    Err(err) if matches!(err, QuorixError::Parsing { .. }) => return Err(err),
+                    Err(err) => write_msearch_error(&mut out, &err),
+                }
+            }
+            out.extend_from_slice(b"]}");
+            // Patch the real elapsed time into the reserved `"took":0` slot.
+            let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let patched = format!("{{\"took\":{took},\"responses\":[");
+            let tail = out.split_off(b"{\"took\":0,\"responses\":[".len());
+            let mut final_out = Vec::with_capacity(patched.len() + tail.len());
+            final_out.extend_from_slice(patched.as_bytes());
+            final_out.extend_from_slice(&tail);
+            Ok(Ok(final_out))
+        })
+        .await;
+        match result {
+            Ok(Ok(body)) => Ok(ok_json(StatusCode::OK, body)),
+            Ok(Err(envelope)) => Ok(error_envelope_response(&envelope)),
+            Err(err @ QuorixError::Parsing { .. }) => {
+                if let QuorixError::Parsing { ref reason, .. } = err
+                    && reason.contains("JSON document root must be an object")
+                {
+                    let mut envelope = err.to_envelope();
+                    let stripped = envelope
+                        .error
+                        .reason
+                        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                        .unwrap_or(&envelope.error.reason)
+                        .to_owned();
+                    envelope.error.error_type = "json_parse_exception".to_owned();
+                    envelope.error.reason = stripped.clone();
+                    for rc in &mut envelope.error.root_cause {
+                        rc.error_type = "json_parse_exception".to_owned();
+                        rc.reason = stripped.clone();
+                    }
+                    return Ok(error_envelope_response(&envelope));
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn required_param(ctx: &HttpRequestContext, name: &str) -> QuorixResult<String> {
+    ctx.matched
+        .param(name)
+        .map(str::to_owned)
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!("missing required path parameter [{name}]"),
+        })
+}
+
+fn parse_optional_query_f64(
+    params: &BTreeMap<String, String>,
+    key: &str,
+) -> QuorixResult<Option<f64>> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(raw) => raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(Some)
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!("[{key}] must be a finite non-negative number"),
+            }),
+    }
+}
+
+fn resolve_search_expression<'a>(
+    engine: &SingleNodeEngine,
+    expr: Option<&'a str>,
+) -> QuorixResult<(Option<&'a str>, Option<quorix_cluster::RemoteClusterConfig>)> {
+    let Some(raw) = expr else {
+        return Ok((None, None));
+    };
+    let (alias, pattern) = quorix_cluster::parse_ccs_target(raw);
+    let Some(alias) = alias else {
+        return Ok((Some(raw), None));
+    };
+    let config =
+        engine
+            .remote_clusters()
+            .get(alias)
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!("no remote cluster configured with alias [{alias}]"),
+            })?;
+    Ok((Some(pattern), Some(config)))
+}
+
+fn inject_ccs_clusters(out: &mut Vec<u8>, remote: &quorix_cluster::RemoteClusterConfig) {
+    if out.last() == Some(&b'}') {
+        out.pop();
+    }
+    out.extend_from_slice(
+        b",\"_clusters\":{\"total\":1,\"successful\":1,\"skipped\":0,\"remote_cluster\":",
+    );
+    crate::json_out::write_json_str(out, &remote.alias);
+    out.extend_from_slice(b"}}");
+}
+
+fn source_field_value<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    let mut cur = value;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn collect_source_string_fields(
+    prefix: &str,
+    value: &serde_json::Value,
+    out: &mut Vec<(String, String)>,
+) {
+    match value {
+        serde_json::Value::String(s) => {
+            if !prefix.is_empty() {
+                out.push((prefix.to_owned(), s.clone()));
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if !prefix.is_empty() {
+                out.push((prefix.to_owned(), n.to_string()));
+            }
+        }
+        serde_json::Value::Bool(b) => {
+            if !prefix.is_empty() {
+                out.push((prefix.to_owned(), b.to_string()));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_source_string_fields(prefix, item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_source_string_fields(&next, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_highlight_request(
+    req: &quorix_query::HighlightRequest,
+    source: &serde_json::Value,
+) -> quorix_query::HighlightRequest {
+    let mut paths = Vec::new();
+    collect_source_string_fields("", source, &mut paths);
+    let mut expanded = req.clone();
+    let keys: Vec<String> = req.fields.keys().cloned().collect();
+    for key in keys {
+        if key.contains('*') || key.contains('?') {
+            let mut matched_fields = Vec::new();
+            for (path, _) in &paths {
+                if quorix_common::wildcard_match(&key, path) {
+                    matched_fields.push(path.clone());
+                }
+            }
+            if let Some(cfg) = expanded.fields.remove(&key) {
+                for path in matched_fields {
+                    expanded.fields.entry(path).or_insert_with(|| cfg.clone());
+                }
+            }
+        }
+    }
+    expanded
+}
+
+fn compute_highlights(
+    engine: &SingleNodeEngine,
+    request: &quorix_query::HighlightRequest,
+    query: &quorix_query::Query,
+    hits: &[quorix_search::SearchHitDocument],
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<Option<serde_json::Map<String, serde_json::Value>>>> {
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let analyzers = engine.analyzers_for_index(&hit.index);
+        let meta = engine.get_index_metadata(&hit.index).ok();
+        let offsets_mapped = |field: &str| {
+            meta.as_ref()
+                .and_then(|m| m.mapping.get_field_path(field))
+                .and_then(quorix_index::field_term_vector)
+                .is_some_and(|tv| tv.contains("offsets"))
+        };
+        let mut ctx = quorix_query::HighlightContext::without_segment(&analyzers, sec);
+        ctx.offset_term_vectors = Some(&offsets_mapped);
+        let Some(source_bytes) = hit.full_source.as_ref().or(hit.source.as_ref()) else {
+            out.push(None);
+            continue;
+        };
+        let Ok(source) = serde_json::from_slice::<serde_json::Value>(source_bytes) else {
+            out.push(None);
+            continue;
+        };
+        let expanded = expand_highlight_request(request, &source);
+        if expanded.fields.is_empty() {
+            out.push(None);
+            continue;
+        }
+        let field_values = |field: &str| -> Option<&str> {
+            source_field_value(&source, field).and_then(serde_json::Value::as_str)
+        };
+        let result = quorix_query::highlight_document(field_values, query, &expanded, &ctx)?;
+        if result.is_empty() {
+            out.push(None);
+        } else {
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                "highlight".to_owned(),
+                serde_json::to_value(&result.fields).unwrap_or_else(|_| serde_json::json!({})),
+            );
+            out.push(Some(extra));
+        }
+    }
+    Ok(out)
+}
+
+fn search_hit_to_json(hit: &quorix_search::SearchHitDocument) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("_index".to_owned(), serde_json::json!(hit.index));
+    obj.insert("_id".to_owned(), serde_json::json!(hit.id));
+    obj.insert(
+        "_score".to_owned(),
+        match hit.score {
+            Some(s) => serde_json::json!(s),
+            None => serde_json::Value::Null,
+        },
+    );
+    if let Some(source) = &hit.source {
+        let parsed = serde_json::from_slice::<serde_json::Value>(source)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        obj.insert("_source".to_owned(), parsed);
+    }
+    if !hit.sort.is_empty() {
+        obj.insert(
+            "sort".to_owned(),
+            serde_json::to_value(&hit.sort).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    if !hit.fields.is_empty() {
+        obj.insert(
+            "fields".to_owned(),
+            serde_json::to_value(&hit.fields).unwrap_or_else(|_| serde_json::json!({})),
+        );
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn lookup_field_mapping<'a>(
+    meta: &'a quorix_common::IndexMetadata,
+    path: &str,
+) -> Option<&'a FieldMapping> {
+    if let Some(field) = meta.mapping.fields.get(path) {
+        return Some(field);
+    }
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current = meta.mapping.fields.get(first)?;
+    for part in parts {
+        current = current.sub_fields.get(part)?;
+    }
+    Some(current)
+}
+
+fn is_text_like_field(ft: FieldType) -> bool {
+    matches!(
+        ft,
+        FieldType::Text
+            | FieldType::Keyword
+            | FieldType::Wildcard
+            | FieldType::ConstantKeyword
+            | FieldType::MatchOnlyText
+            | FieldType::SearchAsYouType
+    )
+}
+
+fn is_numeric_field(ft: FieldType) -> bool {
+    matches!(
+        ft,
+        FieldType::Byte
+            | FieldType::Short
+            | FieldType::Integer
+            | FieldType::Long
+            | FieldType::UnsignedLong
+            | FieldType::HalfFloat
+            | FieldType::Float
+            | FieldType::Double
+            | FieldType::ScaledFloat
+    )
+}
+
+fn range_bound_keyword(bound: &RangeBound) -> Option<&str> {
+    match bound {
+        RangeBound::Included(RangeValue::Keyword(s))
+        | RangeBound::Excluded(RangeValue::Keyword(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn validate_query_against_meta(
+    meta: &quorix_common::IndexMetadata,
+    query: &Query,
+) -> QuorixResult<()> {
+    match query {
+        Query::Wildcard(q) => {
+            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
+                && !is_text_like_field(mapping.field_type)
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Can only use wildcard queries on keyword and text fields - not on [{}] which is of type [{}]",
+                        q.field,
+                        format!("{:?}", mapping.field_type).to_ascii_lowercase()
+                    ),
+                });
+            }
+        }
+        Query::Prefix(q) => {
+            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
+                && !is_text_like_field(mapping.field_type)
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Can only use prefix queries on keyword and text fields - not on [{}] which is of type [{}]",
+                        q.field,
+                        format!("{:?}", mapping.field_type).to_ascii_lowercase()
+                    ),
+                });
+            }
+        }
+        Query::Range(q) => {
+            if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
+                for bound in [&q.lower, &q.upper] {
+                    if let Some(raw) = range_bound_keyword(bound) {
+                        let floating = matches!(
+                            mapping.field_type,
+                            FieldType::Float
+                                | FieldType::HalfFloat
+                                | FieldType::Double
+                                | FieldType::ScaledFloat
+                        );
+                        let unparsable = if floating {
+                            // Java accepts surrounding whitespace and `f`/`d` suffixes.
+                            quorix_query::float_lit::parse_java_f64(raw).is_err()
+                        } else {
+                            raw.parse::<f64>().is_err()
+                        };
+                        if is_numeric_field(mapping.field_type) && unparsable {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: format!(
+                                    "failed to create query: For input string: \"{raw}\""
+                                ),
+                            });
+                        }
+                        if matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
+                            && !raw.chars().any(|c| c.is_ascii_digit())
+                        {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: format!("failed to parse date field [{raw}]"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Query::Term(q) => {
+            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
+                && matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
+                && let TermValue::String(raw) = &q.value
+                && !raw.chars().any(|c| c.is_ascii_digit())
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("failed to parse date field [{raw}]"),
+                });
+            }
+        }
+        Query::Bool(b) => {
+            for sub in b
+                .must
+                .iter()
+                .chain(&b.filter)
+                .chain(&b.should)
+                .chain(&b.must_not)
+            {
+                validate_query_against_meta(meta, sub)?;
+            }
+        }
+        Query::ConstantScore(c) => validate_query_against_meta(meta, &c.filter)?,
+        Query::Nested(n) => validate_query_against_meta(meta, &n.query)?,
+        Query::FunctionScore(f) => validate_query_against_meta(meta, &f.query)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_query_field_types(
+    engine: &SingleNodeEngine,
+    indices: &[String],
+    query: &Query,
+) -> QuorixResult<()> {
+    for index in indices {
+        if let Ok(meta) = engine.get_index_metadata(index) {
+            validate_query_against_meta(&meta, query)?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_json_sort_values(
+    a: Option<&serde_json::Value>,
+    b: Option<&serde_json::Value>,
+    order: quorix_search::SortOrder,
+    missing: &quorix_search::SortMissing,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => match missing {
+            quorix_search::SortMissing::First => Ordering::Less,
+            _ => Ordering::Greater,
+        },
+        (Some(_), None) => match missing {
+            quorix_search::SortMissing::First => Ordering::Greater,
+            _ => Ordering::Less,
+        },
+        (Some(x), Some(y)) => {
+            let raw = match (x, y) {
+                (serde_json::Value::Number(nx), serde_json::Value::Number(ny)) => nx
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&ny.as_f64().unwrap_or(0.0)),
+                (serde_json::Value::Bool(bx), serde_json::Value::Bool(by)) => bx.cmp(by),
+                (serde_json::Value::String(sx), serde_json::Value::String(sy)) => sx.cmp(sy),
+                _ => x.to_string().cmp(&y.to_string()),
+            };
+            match order {
+                quorix_search::SortOrder::Asc => raw,
+                quorix_search::SortOrder::Desc => raw.reverse(),
+            }
+        }
+    }
+}
+
+fn apply_collapse(
+    result: &mut crate::engine::EngineSearchResult,
+    collapse: &crate::search_dsl::CollapseSpec,
+    original_from: usize,
+    original_size: usize,
+    sec: &SecurityContext,
+) {
+    let all_hits = std::mem::take(&mut result.response.hits);
+    let mut groups: Vec<(
+        Option<String>,
+        Option<serde_json::Value>,
+        Vec<quorix_search::SearchHitDocument>,
+    )> = Vec::new();
+    let mut group_index: hashbrown::HashMap<String, usize> = hashbrown::HashMap::new();
+    let mut null_group: Option<usize> = None;
+    for hit in all_hits {
+        let raw_val = hit
+            .fields
+            .get(&collapse.field)
+            .and_then(|values| values.first())
+            .and_then(|v| serde_json::to_value(v).ok());
+        let key = raw_val.as_ref().map(ToString::to_string);
+        match &key {
+            Some(k) => {
+                if let Some(&idx) = group_index.get(k) {
+                    groups[idx].2.push(hit);
+                } else {
+                    let idx = groups.len();
+                    group_index.insert(k.clone(), idx);
+                    groups.push((key, raw_val, vec![hit]));
+                }
+            }
+            // Documents without a value share one group (Lucene collapses the missing value
+            // like any other key).
+            None => match null_group {
+                Some(idx) => groups[idx].2.push(hit),
+                None => {
+                    null_group = Some(groups.len());
+                    groups.push((None, None, vec![hit]));
+                }
+            },
+        }
+    }
+    // Build inner hits for each group before slicing.
+    let mut collapsed: Vec<(
+        quorix_search::SearchHitDocument,
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+    )> = Vec::with_capacity(groups.len());
+    for (_key, raw_val, mut group) in groups {
+        if group.is_empty() {
+            continue;
+        }
+        let top = group.remove(0);
+        let mut inner_value = None;
+        if let Some(ih) = &collapse.inner_hits {
+            let mut members = Vec::with_capacity(group.len() + 1);
+            members.push(top.clone());
+            members.extend(group.clone());
+            if !ih.sort.is_empty() {
+                members.sort_by(|a, b| {
+                    for spec in &ih.sort {
+                        let field = match &spec.field {
+                            quorix_search::SortField::Field(name) => name.as_str(),
+                            _ => continue,
+                        };
+                        let sa = a
+                            .source
+                            .as_ref()
+                            .and_then(|x| serde_json::from_slice::<serde_json::Value>(x).ok())
+                            .and_then(|v| source_field_value(&v, field).cloned());
+                        let sb = b
+                            .source
+                            .as_ref()
+                            .and_then(|x| serde_json::from_slice::<serde_json::Value>(x).ok())
+                            .and_then(|v| source_field_value(&v, field).cloned());
+                        let ord = compare_json_sort_values(
+                            sa.as_ref(),
+                            sb.as_ref(),
+                            spec.order,
+                            &spec.missing,
+                        );
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+            }
+            let total = members.len() as u64;
+            let selected: Vec<serde_json::Value> = members
+                .iter()
+                .skip(ih.from)
+                .take(ih.size)
+                .map(|hit| {
+                    let mut value = search_hit_to_json(hit);
+                    if !ih.sort.is_empty() {
+                        let mut sort_values = Vec::with_capacity(ih.sort.len());
+                        for spec in &ih.sort {
+                            let field = match &spec.field {
+                                quorix_search::SortField::Field(name) => name.as_str(),
+                                _ => continue,
+                            };
+                            let raw = hit
+                                .source
+                                .as_ref()
+                                .and_then(|x| serde_json::from_slice::<serde_json::Value>(x).ok())
+                                .and_then(|v| source_field_value(&v, field).cloned());
+                            let sort_val = match raw {
+                                Some(serde_json::Value::Number(n)) => {
+                                    let f = n.as_f64().unwrap_or(0.0);
+                                    serde_json::Number::from_f64(f)
+                                        .map(serde_json::Value::Number)
+                                        .unwrap_or(serde_json::Value::Null)
+                                }
+                                Some(other) => other,
+                                None => {
+                                    let missing_last =
+                                        matches!(&spec.missing, quorix_search::SortMissing::Last);
+                                    let is_neg_inf = matches!(
+                                        (spec.order, missing_last),
+                                        (quorix_search::SortOrder::Desc, true)
+                                            | (quorix_search::SortOrder::Asc, false)
+                                    );
+                                    serde_json::Value::String(
+                                        if is_neg_inf { "-Infinity" } else { "Infinity" }
+                                            .to_owned(),
+                                    )
+                                }
+                            };
+                            sort_values.push(sort_val);
+                        }
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("sort".to_owned(), serde_json::Value::Array(sort_values));
+                        }
+                    }
+                    value
+                })
+                .collect();
+            let name = ih.name.clone().unwrap_or_else(|| "collapse".to_owned());
+            let max_score = members
+                .iter()
+                .filter_map(|h| h.score)
+                .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |a| a.max(s))));
+            let mut inner_obj = serde_json::Map::new();
+            inner_obj.insert(
+                "hits".to_owned(),
+                serde_json::json!({
+                    "total": { "value": total, "relation": "eq" },
+                    "max_score": max_score,
+                    "hits": selected,
+                }),
+            );
+            let mut wrapper = serde_json::Map::new();
+            wrapper.insert(name, serde_json::Value::Object(inner_obj));
+            inner_value = Some(serde_json::Value::Object(wrapper));
+        }
+        collapsed.push((top, raw_val, inner_value));
+    }
+    let page: Vec<_> = collapsed
+        .into_iter()
+        .skip(original_from)
+        .take(original_size)
+        .collect();
+    let _ = sec;
+    result.response.hits = Vec::with_capacity(page.len());
+    result.hit_indices = Vec::with_capacity(page.len());
+    result.hit_extras = Vec::with_capacity(page.len());
+    for (hit, _, inner) in page {
+        result.hit_indices.push(hit.index.clone());
+        result.response.hits.push(hit);
+        let mut extras = serde_json::Map::new();
+        if let Some(v) = inner {
+            extras.insert("inner_hits".to_owned(), v);
+        }
+        result
+            .hit_extras
+            .push((!extras.is_empty()).then_some(extras));
+    }
+}
+
+fn apply_rescore(
+    engine: &SingleNodeEngine,
+    resolved: &quorix_index::ResolvedTarget,
+    request: &SearchRequest,
+    rescore: &crate::search_dsl::RescoreSpec,
+    sec: &SecurityContext,
+    result: &mut crate::engine::EngineSearchResult,
+) -> QuorixResult<()> {
+    if result.response.hits.is_empty() {
+        return Ok(());
+    }
+    let mut rescore_req = request.clone();
+    rescore_req.query = rescore.rescore_query.clone();
+    rescore_req.from = 0;
+    rescore_req.size = 10_000;
+    rescore_req.sort.clear();
+    rescore_req.search_after = None;
+    rescore_req.pit = None;
+    rescore_req.explain = false;
+    let secondary = engine.search_with_security(&resolved.indices, &rescore_req, sec)?;
+    let mut scores: std::collections::HashMap<(String, String), f32> =
+        std::collections::HashMap::new();
+    for hit in &secondary.response.hits {
+        scores.insert(
+            (hit.index.clone(), hit.id.clone()),
+            hit.score.unwrap_or(0.0),
+        );
+    }
+    let window = rescore.window_size.min(result.response.hits.len());
+    for hit in &mut result.response.hits[..window] {
+        let base = hit.score.unwrap_or(0.0);
+        let rs = scores
+            .get(&(hit.index.clone(), hit.id.clone()))
+            .copied()
+            .unwrap_or(0.0);
+        let weighted_base = rescore.query_weight * base;
+        let weighted_rescore = rescore.rescore_query_weight * rs;
+        let combined = match rescore.score_mode.as_str() {
+            "max" => weighted_base.max(weighted_rescore),
+            "min" => weighted_base.min(weighted_rescore),
+            "multiply" => weighted_base * weighted_rescore,
+            "avg" => (weighted_base + weighted_rescore) / 2.0,
+            _ => weighted_base + weighted_rescore,
+        };
+        hit.score = Some(combined);
+    }
+    for hit in &mut result.response.hits[window..] {
+        if let Some(base) = hit.score {
+            hit.score = Some(rescore.query_weight * base);
+        }
+    }
+    result.response.hits[..window]
+        .sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+    if let Some(max) = result
+        .response
+        .hits
+        .iter()
+        .filter_map(|h| h.score)
+        .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |a| a.max(s))))
+    {
+        result.response.max_score = Some(max);
+    }
+    Ok(())
+}
+
+fn normalize_sort_values_and_order(
+    engine: &SingleNodeEngine,
+    resolved: &quorix_index::ResolvedTarget,
+    sort: &[quorix_search::SortSpec],
+    result: &mut crate::engine::EngineSearchResult,
+) {
+    if sort.is_empty() {
+        return;
+    }
+    let field_types: Vec<Option<FieldType>> = sort
+        .iter()
+        .map(|spec| match &spec.field {
+            quorix_search::SortField::Field(name) => {
+                engine.field_type_for_targets(&resolved.indices, name)
+            }
+            _ => None,
+        })
+        .collect();
+    for hit in &mut result.response.hits {
+        if hit.sort.len() < sort.len() {
+            hit.sort
+                .resize(sort.len(), quorix_search::SortValue::Missing);
+        }
+        for (idx, key) in hit.sort.iter_mut().enumerate().take(sort.len()) {
+            if field_types.get(idx) == Some(&Some(FieldType::Boolean))
+                && let quorix_search::SortValue::Bool(b) = *key
+            {
+                *key = quorix_search::SortValue::U64(u64::from(b));
+            }
+        }
+    }
+}
+
+fn validate_search_params(params: &BTreeMap<String, String>) -> QuorixResult<()> {
+    const ALLOWED: &[&str] = &[
+        "_source",
+        "_source_includes",
+        "_source_excludes",
+        "_source_include",
+        "_source_exclude",
+        "from",
+        "size",
+        "q",
+        "df",
+        "default_operator",
+        "sort",
+        "track_total_hits",
+        "track_scores",
+        "explain",
+        "timeout",
+        "terminate_after",
+        "stored_fields",
+        "docvalue_fields",
+        "search_pipeline",
+        "verbose_pipeline",
+        "profile",
+        "scroll",
+        "keep_alive",
+        "ignore_unavailable",
+        "allow_no_indices",
+        "expand_wildcards",
+        "typed_keys",
+        "preference",
+        "search_type",
+        "request_cache",
+        "batched_reduce_size",
+        "max_concurrent_shard_requests",
+        "max_concurrent_searches",
+        "pre_filter_shard_size",
+        "rest_total_hits_as_int",
+        "allow_partial_search_results",
+        "include_named_queries_score",
+        "seq_no_primary_term",
+        "version",
+        "routing",
+        "fields",
+        "suggest_field",
+        "suggest_size",
+        "suggest_text",
+        "suggest_mode",
+        "lenient",
+        "analyze_wildcard",
+        "analyzer",
+        "minimum_should_match",
+        "allow_leading_wildcard",
+        "rewrite",
+        "search_after",
+        "wlm_group",
+        "query_group",
+        "wlm_cpu",
+        "wlm_memory",
+    ];
+    for key in params.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("contains unrecognized parameter: [{key}]"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_field_formats(
+    hits: &mut [quorix_search::SearchHitDocument],
+    formats: &[(String, String)],
+) {
+    for hit in hits {
+        for (field, pattern) in formats {
+            if let Some(values) = hit.fields.get_mut(field) {
+                for val in values {
+                    if let quorix_search::FieldValue::Keyword(s) = val
+                        && let Some(formatted) = format_iso_date_with_pattern(s, pattern)
+                    {
+                        *s = formatted;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct IsoDateParts {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: u32,
+}
+
+fn parse_iso_date_parts(input: &str) -> Option<IsoDateParts> {
+    let s = input.trim();
+    let (neg, rest) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, stripped)
+    } else if let Some(stripped) = s.strip_prefix('+') {
+        (false, stripped)
+    } else {
+        (false, s)
+    };
+    let (date_part, time_part) = rest.split_once('T').unwrap_or((rest, "00:00:00.000Z"));
+    let mut date_it = date_part.split('-');
+    let year_abs: i64 = date_it.next()?.parse().ok()?;
+    let month: u32 = date_it.next()?.parse().ok()?;
+    let day: u32 = date_it.next()?.parse().ok()?;
+    if date_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let year = if neg { -year_abs } else { year_abs };
+
+    // Strip trailing timezone indicator (`Z`, `+HH:MM`, `-HH:MM`).
+    let time_clean = time_part
+        .strip_suffix('Z')
+        .or_else(|| time_part.strip_suffix('z'))
+        .or_else(|| {
+            let bytes = time_part.as_bytes();
+            if bytes.len() >= 6
+                && (bytes[bytes.len() - 6] == b'+' || bytes[bytes.len() - 6] == b'-')
+            {
+                Some(&time_part[..bytes.len() - 6])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(time_part);
+
+    let (hms, frac) = time_clean.split_once('.').unwrap_or((time_clean, ""));
+    let mut hms_it = hms.split(':');
+    let hour: u32 = hms_it.next()?.parse().ok()?;
+    let minute: u32 = hms_it.next().unwrap_or("0").parse().ok()?;
+    let second: u32 = hms_it.next().unwrap_or("0").parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let millis: u32 = if frac.is_empty() {
+        0
+    } else {
+        let mut digits = [b'0'; 3];
+        for (i, b) in frac.bytes().take(3).enumerate() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            digits[i] = b;
+        }
+        std::str::from_utf8(&digits).ok()?.parse().ok()?
+    };
+
+    Some(IsoDateParts {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        millis,
+    })
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn format_iso_date_with_pattern(input: &str, pattern: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let p = parse_iso_date_parts(input)?;
+    if pattern == "epoch_millis" {
+        let days = days_from_civil(p.year, p.month, p.day);
+        let secs = days * 86_400
+            + i64::from(p.hour) * 3_600
+            + i64::from(p.minute) * 60
+            + i64::from(p.second);
+        let ms = secs * 1_000 + i64::from(p.millis);
+        return Some(ms.to_string());
+    }
+    if pattern == "epoch_second" {
+        let days = days_from_civil(p.year, p.month, p.day);
+        let secs = days * 86_400
+            + i64::from(p.hour) * 3_600
+            + i64::from(p.minute) * 60
+            + i64::from(p.second);
+        return Some(secs.to_string());
+    }
+
+    // Java `yyyy` prints year-of-era (`1 - year` for astronomical years <= 0).
+    let era_year = if p.year >= 1 { p.year } else { 1 - p.year };
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            i += 1;
+            if i < chars.len() && chars[i] == '\'' {
+                out.push('\'');
+                i += 1;
+            } else {
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        i += 1;
+                        if i < chars.len() && chars[i] == '\'' {
+                            out.push('\'');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i] == c {
+            i += 1;
+        }
+        let count = i - start;
+        match c {
+            'y' | 'u' => {
+                let y = if c == 'u' { p.year } else { era_year };
+                if count == 2 {
+                    let _ = write!(out, "{:02}", y.abs() % 100);
+                } else {
+                    let _ = write!(out, "{y:0count$}");
+                }
+            }
+            'M' => {
+                let _ = write!(out, "{:0count$}", p.month);
+            }
+            'd' => {
+                let _ = write!(out, "{:0count$}", p.day);
+            }
+            'H' => {
+                let _ = write!(out, "{:0count$}", p.hour);
+            }
+            'm' => {
+                let _ = write!(out, "{:0count$}", p.minute);
+            }
+            's' => {
+                let _ = write!(out, "{:0count$}", p.second);
+            }
+            'S' => match count {
+                1 => {
+                    let _ = write!(out, "{}", p.millis / 100);
+                }
+                2 => {
+                    let _ = write!(out, "{:02}", p.millis / 10);
+                }
+                _ => {
+                    let _ = write!(out, "{:03}", p.millis);
+                }
+            },
+            'Z' => out.push_str("+0000"),
+            'X' => out.push('Z'),
+            _ => {
+                for _ in 0..count {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `typed_keys` was requested (`?typed_keys` or `?typed_keys=true`).
+fn typed_keys_requested(params: &BTreeMap<String, String>) -> bool {
+    params
+        .get("typed_keys")
+        .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
+}
+
+/// Result of a suggest-only request: no search runs, so the response has no hits.
+fn suggest_only_result(took: Duration, shards_total: usize) -> crate::engine::EngineSearchResult {
+    crate::engine::EngineSearchResult {
+        response: quorix_search::SearchResponse {
+            took_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            timed_out: false,
+            total_hits: quorix_query::TotalHits {
+                value: 0,
+                relation: quorix_query::TotalHitsRelation::Eq,
+            },
+            max_score: None,
+            hits: Vec::new(),
+            rag_answer: None,
+        },
+        hit_indices: Vec::new(),
+        shards_total: u32::try_from(shards_total).unwrap_or(u32::MAX),
+        aggregations_json: None,
+        pipeline_telemetry: None,
+        hit_extras: Vec::new(),
+        terminated_early: false,
+        omit_hit_id: false,
+        suggest_json: None,
+    }
+}
+
+pub(crate) fn run_search(
+    engine: &SingleNodeEngine,
+    expr: Option<&str>,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+    out: &mut Vec<u8>,
+    status: Option<u16>,
+) -> QuorixResult<()> {
+    validate_search_params(params)?;
+    let ignore = param_bool(params, "ignore_unavailable", false)?;
+    let allow = param_bool(params, "allow_no_indices", true)?;
+    let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
+        engine
+            .get_stored_script(id)
+            .map(|record| (record.lang, record.source))
+    })?;
+    let effective_body = rewritten_body.as_deref().unwrap_or(body);
+    let parsed =
+        parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
+    let mut request: SearchRequest = parsed.request;
+    request.keep_full_source = parsed.highlight.is_some();
+    if let Some(collapse) = &parsed.collapse
+        && !request
+            .docvalue_fields
+            .iter()
+            .any(|d| d.field == collapse.field)
+    {
+        request
+            .docvalue_fields
+            .push(quorix_search::DocValueFieldSpec::new(
+                collapse.field.clone(),
+            ));
+    }
+
+    // PIT search bypasses live-index target resolution; the PIT snapshot pins its own segments.
+    if request.pit.is_some() {
+        let pit_started = Instant::now();
+        let mut result = if parsed.suggest_only {
+            suggest_only_result(pit_started.elapsed(), 1)
+        } else {
+            engine.search_with_pit_request(&request, sec)?
+        };
+        if let (Some(suggest), Some(pit)) = (&parsed.suggest, &request.pit) {
+            result.suggest_json = Some(engine.suggest_json_for_pit(
+                &pit.id,
+                suggest,
+                typed_keys_requested(params),
+                sec,
+            )?);
+        }
+        if let Some(rescore) = &parsed.rescore {
+            // Rescore on PIT is uncommon; execute against live targets when available.
+            let _ = rescore;
+        }
+        if let Some(highlight) = &parsed.highlight {
+            result.hit_extras = compute_highlights(
+                engine,
+                highlight,
+                &request.query,
+                &result.response.hits,
+                sec,
+            )?;
+        }
+        write_search_response(out, &result, parsed.omit_total, status, None);
+        return Ok(());
+    }
+
+    let (local_expr, remote_cluster) = resolve_search_expression(engine, expr)?;
+    let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
+    request.index_name = resolved.indices.first().cloned().unwrap_or_default();
+
+    if let Some(aggs) = parsed.aggs.as_ref() {
+        engine.validate_agg_fielddata(&resolved.indices, aggs)?;
+    }
+    validate_query_field_types(engine, &resolved.indices, &request.query)?;
+    engine.validate_sort_specs(
+        &resolved.indices,
+        &request.sort,
+        &parsed.unmapped_sort_fields,
+    )?;
+    if let Some(collapse) = &parsed.collapse {
+        engine.validate_collapse_field(&resolved.indices, &collapse.field)?;
+        engine.validate_sort_specs(
+            &resolved.indices,
+            &[quorix_search::SortSpec::field(collapse.field.clone())],
+            &std::collections::BTreeSet::new(),
+        )?;
+    }
+    engine.validate_docvalue_fields(&resolved.indices, &request.docvalue_fields)?;
+    if request.derived.is_empty() {
+        engine.validate_script_fields(&resolved.indices, &request.script_fields)?;
+    }
+
+    // Suggest-only request: the suggesters run, no query phase does.
+    if parsed.suggest_only
+        && let Some(suggest) = &parsed.suggest
+        && !params.contains_key("scroll")
+    {
+        let started = Instant::now();
+        let suggest_json = engine.suggest_json(
+            &resolved.indices,
+            suggest,
+            typed_keys_requested(params),
+            sec,
+        )?;
+        let mut result = suggest_only_result(started.elapsed(), resolved.indices.len());
+        result.suggest_json = Some(suggest_json);
+        write_search_response(out, &result, parsed.omit_total, status, None);
+        if let Some(remote) = remote_cluster {
+            inject_ccs_clusters(out, &remote);
+        }
+        return Ok(());
+    }
+
+    // Scroll request: pin the snapshot and return the first batch plus `_scroll_id`.
+    if let Some(keep_alive) = params.get("scroll") {
+        let (scroll_id, response, shards_total) =
+            engine.create_scroll_search(&resolved.indices, &request, keep_alive, sec)?;
+        let hit_indices: Vec<String> = response.hits.iter().map(|h| h.index.clone()).collect();
+        let result = crate::engine::EngineSearchResult {
+            response,
+            hit_indices,
+            shards_total,
+            aggregations_json: None,
+            pipeline_telemetry: None,
+            hit_extras: Vec::new(),
+            terminated_early: false,
+            omit_hit_id: false,
+            suggest_json: match &parsed.suggest {
+                Some(suggest) => Some(engine.suggest_json(
+                    &resolved.indices,
+                    suggest,
+                    typed_keys_requested(params),
+                    sec,
+                )?),
+                None => None,
+            },
+        };
+        write_search_response(out, &result, parsed.omit_total, status, Some(&scroll_id));
+        return Ok(());
+    }
+
+    // Resolve effective search pipeline (`?search_pipeline=` > `index.search.default_pipeline`).
+    // Explicit `_none` disables the index default pipeline.
+    let active_pipeline = match parsed.search_pipeline.as_deref() {
+        Some("_none") => None,
+        Some(id) => {
+            let p =
+                engine
+                    .get_search_pipeline(id)
+                    .ok_or_else(|| QuorixError::ResourceNotFound {
+                        resource_type: "search_pipeline".to_owned(),
+                        resource_id: id.to_owned(),
+                        reason: format!("search pipeline [{id}] is missing"),
+                    })?;
+            Some(p)
+        }
+        None => match engine.resolve_default_search_pipeline(&resolved.indices) {
+            Some(id) if id != "_none" => {
+                let p = engine.get_search_pipeline(&id).ok_or_else(|| {
+                    QuorixError::ResourceNotFound {
+                        resource_type: "search_pipeline".to_owned(),
+                        resource_id: id.clone(),
+                        reason: format!("search pipeline [{id}] is missing"),
+                    }
+                })?;
+                Some(p)
+            }
+            _ => None,
+        },
+    };
+
+    let want_telemetry = parsed.verbose_pipeline || parsed.profile;
+    let mut telemetry = active_pipeline
+        .as_ref()
+        .filter(|_| want_telemetry)
+        .map(|p| quorix_search::PipelineExecutionTelemetry::new(&p.id));
+
+    if let Some(ref pipeline) = active_pipeline {
+        pipeline.execute_request_processors(&mut request, telemetry.as_mut())?;
+        pipeline.execute_phase_results_processors(&mut request, telemetry.as_mut())?;
+        for proc in &pipeline.phase_results_processors {
+            match proc {
+                quorix_search::PhaseResultsProcessor::NormalizationProcessor { .. } => {
+                    engine.neural_stats().record_normalization_processor();
+                }
+                quorix_search::PhaseResultsProcessor::ScoreRankerProcessor { .. } => {
+                    engine.neural_stats().record_score_ranker_processor();
+                }
+            }
+        }
+    }
+
+    let original_from = request.from;
+    let original_size = request.size;
+    let collapse_active = parsed.collapse.is_some();
+    if collapse_active {
+        request.from = 0;
+        request.size = request.max_result_window;
+    }
+    let highlight_query = request.query.clone();
+    let response_sort = request.sort.clone();
+
+    let request_cache_param_allows = params
+        .get("request_cache")
+        .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+    let body_has_dynamic_token = effective_body.windows(4).any(|w| w == b"\"now")
+        || effective_body.windows(12).any(|w| w == b"random_score");
+    let is_agg_or_count_only = parsed.aggs.is_some() || !parsed.omit_total;
+    let request_cache_eligible = request.size == 0
+        && is_agg_or_count_only
+        && request_cache_param_allows
+        && !request.explain
+        && params.get("scroll").is_none()
+        && request.pit.is_none()
+        && !parsed.profile
+        && !parsed.verbose_pipeline
+        && active_pipeline.is_none()
+        && remote_cluster.is_none()
+        && status.is_none()
+        && !body_has_dynamic_token
+        && sec.dls.is_unrestricted()
+        && sec.fls.is_unrestricted()
+        && sec.masking.is_empty();
+    let request_cache_key = if request_cache_eligible {
+        engine
+            .request_cache_snapshot(&resolved.indices)?
+            .map(|shard_generations| {
+                use std::fmt::Write as _;
+                let mut query_params = String::new();
+                for (k, v) in params {
+                    if k == "request_cache" {
+                        continue;
+                    }
+                    let _ = write!(query_params, "{}:{}:{}:{};", k.len(), k, v.len(), v);
+                }
+                crate::engine::RequestCacheKey {
+                    shard_generations,
+                    security_epoch: sec.security_epoch,
+                    principal_id: sec.principal.username.clone(),
+                    tenant: sec.tenant.clone(),
+                    body: effective_body.to_vec(),
+                    query_params,
+                }
+            })
+    } else {
+        None
+    };
+    if let Some(ref key) = request_cache_key
+        && let Some(cached) = engine.get_request_cache(key)
+    {
+        out.extend_from_slice(&cached);
+        return Ok(());
+    }
+
+    let search_started = Instant::now();
+    let mut result = engine.search_with_filters_and_aggs_with_security(
+        &resolved,
+        &request,
+        parsed.aggs.as_ref(),
+        parsed.post_filter.as_ref(),
+        sec,
+    )?;
+    if let Some(suggest) = &parsed.suggest {
+        result.suggest_json = Some(engine.suggest_json(
+            &resolved.indices,
+            suggest,
+            typed_keys_requested(params),
+            sec,
+        )?);
+    }
+
+    if let Some(ref pipeline) = active_pipeline {
+        let neural = engine.effective_neural_provider();
+        pipeline.execute_response_processors_with_neural(
+            &mut result.response,
+            Some(&request),
+            Some(neural.as_ref()),
+            telemetry.as_mut(),
+        )?;
+        // Keep `hit_indices` aligned after `truncate_hits`, `collapse`, or `rerank`.
+        result.hit_indices = result
+            .response
+            .hits
+            .iter()
+            .map(|h| h.index.clone())
+            .collect();
+        result.pipeline_telemetry = telemetry;
+    }
+
+    normalize_sort_values_and_order(engine, &resolved, &response_sort, &mut result);
+    if let Some(rescore) = &parsed.rescore {
+        apply_rescore(engine, &resolved, &request, rescore, sec, &mut result)?;
+    }
+    if let Some(collapse) = &parsed.collapse {
+        apply_collapse(&mut result, collapse, original_from, original_size, sec);
+    }
+    if quorix_query::joining::query_has_inner_hits(&request.query) {
+        engine.populate_inner_hits(&resolved, &request.query, &mut result, sec)?;
+    }
+    engine.populate_ignored_metadata(&mut result, sec);
+    if body.windows(7).any(|w| w == b"\"_name\"") {
+        let named = extract_named_queries(body);
+        if !named.is_empty() {
+            engine.populate_matched_queries(&resolved, &named, &mut result, sec);
+        }
+    }
+    if let Some(highlight) = &parsed.highlight {
+        let highlights = compute_highlights(
+            engine,
+            highlight,
+            &highlight_query,
+            &result.response.hits,
+            sec,
+        )?;
+        if result.hit_extras.len() < highlights.len() {
+            result.hit_extras.resize_with(highlights.len(), || None);
+        }
+        for (idx, hl) in highlights.into_iter().enumerate() {
+            if let Some(extra) = hl {
+                match result.hit_extras.get_mut(idx).and_then(Option::as_mut) {
+                    Some(existing) => existing.extend(extra),
+                    None => result.hit_extras[idx] = Some(extra),
+                }
+            }
+        }
+    }
+
+    if !parsed.indices_boost.is_empty() {
+        let mut new_max: Option<f32> = None;
+        for (idx, hit) in result.response.hits.iter_mut().enumerate() {
+            let hit_index = result
+                .hit_indices
+                .get(idx)
+                .map_or(hit.index.as_str(), String::as_str);
+            if let Some((_, boost)) = parsed
+                .indices_boost
+                .iter()
+                .find(|(name, _)| name == hit_index)
+                && let Some(score) = hit.score.as_mut()
+            {
+                *score *= *boost;
+                new_max = Some(new_max.map_or(*score, |m| m.max(*score)));
+            } else if let Some(score) = hit.score {
+                new_max = Some(new_max.map_or(score, |m| m.max(score)));
+            }
+        }
+        if result.response.max_score.is_some() {
+            result.response.max_score = new_max;
+        }
+    }
+
+    if parsed.version || parsed.seq_no_primary_term {
+        let hit_len = result.response.hits.len();
+        if result.hit_extras.len() < hit_len {
+            result.hit_extras.resize_with(hit_len, || None);
+        }
+        for (idx, hit) in result.response.hits.iter().enumerate() {
+            let hit_index = result
+                .hit_indices
+                .get(idx)
+                .map_or(hit.index.as_str(), String::as_str);
+            let snap = engine
+                .get_doc_with_security(hit_index, &hit.id, false, false, sec)
+                .ok()
+                .flatten();
+            let version = snap.as_ref().map_or(1u64, |d| d.version);
+            let seq_no = snap.as_ref().map_or(0i64, |d| d.seq_no);
+            let primary_term = snap.as_ref().map_or(1u64, |d| d.primary_term);
+            let map = result.hit_extras[idx].get_or_insert_with(serde_json::Map::new);
+            if parsed.version {
+                map.insert("_version".to_owned(), serde_json::json!(version));
+            }
+            if parsed.seq_no_primary_term {
+                map.insert("_seq_no".to_owned(), serde_json::json!(seq_no));
+                map.insert("_primary_term".to_owned(), serde_json::json!(primary_term));
+            }
+        }
+    }
+
+    if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
+        *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;
+    }
+
+    if params
+        .get("typed_keys")
+        .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
+        && let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref())
+    {
+        *json = apply_typed_keys_to_aggregations(json, tree)?;
+    }
+
+    if !parsed.field_formats.is_empty() {
+        apply_field_formats(&mut result.response.hits, &parsed.field_formats);
+    }
+    if let Some(limit) = parsed.terminate_after
+        && limit > 0
+    {
+        let exceeded_total = result.response.total_hits.value > limit;
+        let exceeded_hits = (result.response.hits.len() as u64) > limit;
+        if exceeded_total || exceeded_hits {
+            result.terminated_early = true;
+            let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+            if !request.sort.is_empty()
+                && let Ok(first_ids) =
+                    engine.first_n_matching_ids(&resolved, &request.query, cap, sec)
+                && !first_ids.is_empty()
+            {
+                let mut re_req = request.clone();
+                re_req.query = Query::Ids(quorix_query::IdsQuery {
+                    values: first_ids,
+                    boost: 1.0,
+                });
+                re_req.from = 0;
+                re_req.size = cap;
+                if let Ok(mut re_res) =
+                    engine.search_with_filters_with_security(&resolved, &re_req, sec)
+                {
+                    re_res.terminated_early = true;
+                    re_res.response.total_hits.value = limit;
+                    re_res.aggregations_json = result.aggregations_json.take();
+                    re_res.pipeline_telemetry = result.pipeline_telemetry.take();
+                    result = re_res;
+                    normalize_sort_values_and_order(engine, &resolved, &response_sort, &mut result);
+                }
+            } else {
+                if exceeded_total {
+                    result.response.total_hits.value = limit;
+                }
+                result.response.hits.truncate(cap);
+                result.hit_indices.truncate(cap);
+                result.hit_extras.truncate(cap);
+            }
+        }
+    }
+    if request
+        .stored_fields
+        .as_deref()
+        .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_")
+    {
+        result.omit_hit_id = true;
+    }
+
+    let response_start = out.len();
+    write_search_response(out, &result, parsed.omit_total, status, None);
+    if let Some(key) = request_cache_key {
+        engine.put_request_cache(
+            key,
+            hyper::body::Bytes::copy_from_slice(&out[response_start..]),
+        );
+    }
+    #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
+    {
+        let elapsed_ns = search_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let memory_bytes = (body.len() + out.len() + result.response.hits.len() * 256) as u64;
+        let cpu_ns = elapsed_ns.saturating_add(result.response.hits.len() as u64 * 1_000);
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let source = if body.is_empty() {
+            None
+        } else {
+            std::str::from_utf8(body).ok().map(str::to_owned)
+        };
+        engine
+            .top_queries_tracker()
+            .record(quorix_plugins::QueryObservation {
+                timestamp_ms,
+                indices: resolved.indices.clone(),
+                search_type: "query_then_fetch".to_owned(),
+                node_id: "quorix-node-1".to_owned(),
+                total_shards: resolved.indices.len().max(1) as u64,
+                source,
+                measurements: quorix_plugins::QueryMeasurements {
+                    latency_ns: elapsed_ns.max(1),
+                    cpu_ns: cpu_ns.max(1),
+                    memory_bytes,
+                },
+            });
+    }
+    #[cfg(not(any(feature = "all-plugins", feature = "plugin-relevance")))]
+    let _ = search_started;
+    if let Some(remote) = remote_cluster {
+        inject_ccs_clusters(out, &remote);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// _update body
+// ---------------------------------------------------------------------------------------------
+
+fn object_bytes(value: &ArenaValue<'_>, name: &str) -> QuorixResult<Bytes> {
+    let ArenaValue::Object(_) = value else {
+        return Err(QuorixError::Parsing {
+            reason: format!("[{name}] must be an object"),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    };
+    let mut out = Vec::with_capacity(128);
+    write_arena_value(&mut out, value);
+    Ok(Bytes::from(out))
+}
+
+fn arena_value_to_script_param(value: &ArenaValue<'_>) -> quorix_query::ScriptParam {
+    match value {
+        ArenaValue::Null => quorix_query::ScriptParam::Null,
+        ArenaValue::Bool(b) => quorix_query::ScriptParam::Bool(*b),
+        ArenaValue::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                quorix_query::ScriptParam::Int(i)
+            } else if let Some(f) = num.as_f64() {
+                quorix_query::ScriptParam::Float(f)
+            } else {
+                quorix_query::ScriptParam::Null
+            }
+        }
+        ArenaValue::Str(s) => quorix_query::ScriptParam::String((*s).to_owned()),
+        ArenaValue::Array(items) => quorix_query::ScriptParam::Array(
+            items.iter().map(arena_value_to_script_param).collect(),
+        ),
+        ArenaValue::Object(obj) => {
+            let mut map = std::collections::BTreeMap::new();
+            for f in obj.iter() {
+                map.insert(f.key.to_owned(), arena_value_to_script_param(&f.value));
+            }
+            quorix_query::ScriptParam::Object(map)
+        }
+    }
+}
+
+fn parse_script_spec_arena(value: &ArenaValue<'_>) -> QuorixResult<quorix_query::ScriptSpec> {
+    match value {
+        ArenaValue::Str(src) => {
+            let spec = quorix_query::ScriptSpec::painless(*src);
+            spec.validate()?;
+            Ok(spec)
+        }
+        ArenaValue::Object(obj) => {
+            let mut spec = quorix_query::ScriptSpec::default();
+            for f in obj.iter() {
+                match (f.key, &f.value) {
+                    ("source", ArenaValue::Str(s)) => spec.source = (*s).to_owned(),
+                    ("lang", ArenaValue::Str(s)) => spec.lang = (*s).to_owned(),
+                    ("params", ArenaValue::Object(params)) => {
+                        for p in params.iter() {
+                            spec.params
+                                .insert(p.key.to_owned(), arena_value_to_script_param(&p.value));
+                        }
+                    }
+                    (other, _) => {
+                        return Err(QuorixError::Parsing {
+                            reason: format!("unknown field [{other}] in [script]"),
+                            line: None,
+                            col: None,
+                            caused_by: None,
+                        });
+                    }
+                }
+            }
+            spec.validate()?;
+            Ok(spec)
+        }
+        _ => Err(QuorixError::Parsing {
+            reason: "[script] must be a string or object".to_owned(),
+            line: None,
+            col: None,
+            caused_by: None,
+        }),
+    }
+}
+
+fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceFilter>)> {
+    let mut request = UpdateRequest::default();
+    let mut filter = None;
+    let trimmed = body.trim_ascii();
+    if trimmed.is_empty() {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: script or doc is missing;".to_owned(),
+        });
+    }
+    let mut pool = DocArenaPool::new();
+    let doc = parse_document_dedup(trimmed, &mut pool)?;
+    for field in doc.root.iter() {
+        match (field.key, &field.value) {
+            ("doc", v) => request.doc = Some(object_bytes(v, "doc")?),
+            ("upsert", v) => request.upsert = Some(object_bytes(v, "upsert")?),
+            ("doc_as_upsert", ArenaValue::Bool(b)) => request.doc_as_upsert = *b,
+            ("scripted_upsert", ArenaValue::Bool(b)) => request.scripted_upsert = *b,
+            ("detect_noop", ArenaValue::Bool(b)) => request.detect_noop = *b,
+            ("script", v) => request.script = Some(parse_script_spec_arena(v)?),
+            ("_source", ArenaValue::Bool(true)) => filter = Some(SourceFilter::All),
+            ("_source", ArenaValue::Bool(false)) => filter = Some(SourceFilter::None),
+            ("_source", ArenaValue::Str(s)) => {
+                filter = Some(SourceFilter::Filtered {
+                    includes: s.split(',').map(|p| p.trim().to_owned()).collect(),
+                    excludes: Vec::new(),
+                });
+            }
+            ("_source", ArenaValue::Array(items)) => {
+                filter = Some(SourceFilter::Filtered {
+                    includes: items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    excludes: Vec::new(),
+                });
+            }
+            ("_source", ArenaValue::Object(obj)) => {
+                let list = |key: &str| -> Vec<String> {
+                    obj.get(key)
+                        .map(|v| match v {
+                            ArenaValue::Str(s) => vec![(*s).to_owned()],
+                            ArenaValue::Array(items) => items
+                                .iter()
+                                .filter_map(|i| i.as_str().map(str::to_owned))
+                                .collect(),
+                            _ => Vec::new(),
+                        })
+                        .unwrap_or_default()
+                };
+                filter = Some(SourceFilter::Filtered {
+                    includes: list("includes"),
+                    excludes: list("excludes"),
+                });
+            }
+            (other, _) => {
+                return Err(QuorixError::Parsing {
+                    reason: format!("[UpdateRequest] unknown field [{other}]"),
+                    line: None,
+                    col: None,
+                    caused_by: None,
+                });
+            }
+        }
+    }
+    if request.doc.is_none() && request.upsert.is_none() && request.script.is_none() {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: script or doc is missing;".to_owned(),
+        });
+    }
+    Ok((request, filter))
+}
+
+// ---------------------------------------------------------------------------------------------
+// _bulk
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum BulkSourceLoc {
+    Payload { start: usize, end: usize },
+    Extra { start: usize, end: usize },
+}
+
+impl BulkSourceLoc {
+    fn get<'a>(self, payload: &'a Bytes, extra: &'a Bytes) -> &'a [u8] {
+        match self {
+            Self::Payload { start, end } => &payload[start..end],
+            Self::Extra { start, end } => &extra[start..end],
+        }
+    }
+
+    fn slice(self, payload: &Bytes, extra: &Bytes) -> Bytes {
+        match self {
+            Self::Payload { start, end } => payload.slice(start..end),
+            Self::Extra { start, end } => extra.slice(start..end),
+        }
+    }
+}
+
+struct OwnedBulkItem {
+    op: BulkOp,
+    index: Option<String>,
+    id: Option<String>,
+    routing: Option<String>,
+    if_seq_no: Option<i64>,
+    if_primary_term: Option<u64>,
+    version: Option<u64>,
+    version_type: Option<String>,
+    retry_on_conflict: u32,
+    pipeline: Option<String>,
+    source_loc: BulkSourceLoc,
+    parse_error: Option<String>,
+}
+
+fn extract_named_queries(body: &[u8]) -> Vec<(String, Query)> {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(query_val) = root.get("query") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_named_query_clauses(query_val, &mut out);
+    out
+}
+
+fn collect_named_query_clauses(val: &serde_json::Value, out: &mut Vec<(String, Query)>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    for (clause_type, inner) in obj {
+        if clause_type == "bool" {
+            if let Some(bobj) = inner.as_object() {
+                for key in ["must", "should", "filter", "must_not"] {
+                    match bobj.get(key) {
+                        Some(serde_json::Value::Array(arr)) => {
+                            for item in arr {
+                                collect_named_query_clauses(item, out);
+                            }
+                        }
+                        Some(item @ serde_json::Value::Object(_)) => {
+                            collect_named_query_clauses(item, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(inner_obj) = inner.as_object() {
+            // Check direct `_name` on the clause body (e.g. `match_all`, `exists`, etc.)
+            if let Some(name) = inner_obj.get("_name").and_then(serde_json::Value::as_str) {
+                let mut cleaned = inner_obj.clone();
+                cleaned.remove("_name");
+                let mut wrapper = serde_json::Map::new();
+                wrapper.insert(clause_type.clone(), serde_json::Value::Object(cleaned));
+                if let Ok(json_bytes) = serde_json::to_vec(&serde_json::Value::Object(wrapper))
+                    && let Ok(parsed_q) = quorix_query::parse_query_dsl_bytes(&json_bytes)
+                {
+                    out.push((name.to_owned(), parsed_q));
+                }
+            } else {
+                // Check single-field sub-object `_name` (e.g. `match: { title: { _name, query } }`,
+                // `term: { category: { _name, value } }`).
+                for (field, fval) in inner_obj {
+                    if let Some(fobj) = fval.as_object()
+                        && let Some(name) = fobj.get("_name").and_then(serde_json::Value::as_str)
+                    {
+                        let mut cleaned_f = fobj.clone();
+                        cleaned_f.remove("_name");
+                        let mut cleaned_inner = inner_obj.clone();
+                        cleaned_inner.insert(field.clone(), serde_json::Value::Object(cleaned_f));
+                        let mut wrapper = serde_json::Map::new();
+                        wrapper.insert(
+                            clause_type.clone(),
+                            serde_json::Value::Object(cleaned_inner),
+                        );
+                        if let Ok(json_bytes) =
+                            serde_json::to_vec(&serde_json::Value::Object(wrapper))
+                            && let Ok(parsed_q) = quorix_query::parse_query_dsl_bytes(&json_bytes)
+                        {
+                            out.push((name.to_owned(), parsed_q));
+                        }
+                    }
+                }
+            }
+            if clause_type == "nested"
+                && let Some(sub) = inner_obj.get("query")
+            {
+                collect_named_query_clauses(sub, out);
+            }
+        }
+    }
+}
+
+fn bulk_item_concurrency(item: &OwnedBulkItem) -> QuorixResult<ConcurrencyCheck> {
+    match (item.if_seq_no, item.if_primary_term) {
+        (Some(seq), Some(term)) => {
+            return Ok(ConcurrencyCheck::IfSeqNoAndTerm {
+                if_seq_no: seq,
+                if_primary_term: term,
+            });
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: ifSeqNo is set, but primary term is [0];".to_owned(),
+            });
+        }
+        (None, None) => {}
+    }
+    let version_type = match item.version_type.as_deref() {
+        None | Some("internal") => VersionType::Internal,
+        Some("external") => VersionType::External,
+        Some("external_gte") => VersionType::ExternalGte,
+        Some(other) => {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("No version type match [{other}]"),
+            });
+        }
+    };
+    if item.version.is_some() && version_type == VersionType::Internal {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;".to_owned(),
+        });
+    }
+    match item.version {
+        Some(version) => Ok(ConcurrencyCheck::Version {
+            version,
+            version_type,
+        }),
+        None if version_type != VersionType::Internal => {
+            Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: version type is set but version is missing;"
+                    .to_owned(),
+            })
+        }
+        None => Ok(ConcurrencyCheck::None),
+    }
+}
+
+fn execute_bulk(
+    engine: &SingleNodeEngine,
+    payload: &Bytes,
+    default_index: Option<&str>,
+    default_pipeline: Option<&str>,
+    refresh: RefreshPolicy,
+    require_alias: bool,
+) -> QuorixResult<Vec<u8>> {
+    let started = Instant::now();
+    // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
+    // request before any side effect (matching OpenSearch's up-front bulk parse). Raw UTF-8
+    // documents keep a zero-copy range into `payload`; only re-encoded docs use `extra_sources`.
+    let mut pool = DocArenaPool::new();
+    let mut extra_sources: Vec<u8> = Vec::new();
+    let items: std::cell::RefCell<Vec<OwnedBulkItem>> = std::cell::RefCell::new(Vec::new());
+    let payload_len = payload.len();
+    parse_bulk_ndjson_stream_with_item_errors(
+        payload,
+        &mut pool,
+        |meta, doc| {
+            let source_loc = match doc {
+                None => BulkSourceLoc::Payload { start: 0, end: 0 },
+                Some(doc) => match &doc.codec_path {
+                    SourceCodecPath::RawUtf8ZeroReencode { .. } => {
+                        let start = doc.source_range.start.min(payload_len);
+                        let end = doc.source_range.end.min(payload_len).max(start);
+                        BulkSourceLoc::Payload { start, end }
+                    }
+                    SourceCodecPath::ReencodeRequired { .. } => {
+                        let start = extra_sources.len();
+                        crate::json_out::write_dedup_object(&mut extra_sources, &doc.root);
+                        BulkSourceLoc::Extra {
+                            start,
+                            end: extra_sources.len(),
+                        }
+                    }
+                },
+            };
+            items.borrow_mut().push(OwnedBulkItem {
+                op: meta.op,
+                index: meta.index.as_ref().map(|c| c.to_string()),
+                id: meta.id.as_ref().map(|c| c.to_string()),
+                routing: meta.routing.as_ref().map(|c| c.to_string()),
+                if_seq_no: meta.if_seq_no,
+                if_primary_term: meta.if_primary_term,
+                version: meta.version,
+                version_type: meta.version_type.as_ref().map(|c| c.to_string()),
+                retry_on_conflict: meta.retry_on_conflict.unwrap_or(0),
+                pipeline: meta.pipeline.as_ref().map(|c| c.to_string()),
+                source_loc,
+                parse_error: None,
+            });
+            Ok(())
+        },
+        |meta, err| {
+            let reason = match err {
+                QuorixError::Parsing { reason, .. } => reason
+                    .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                    .unwrap_or(&reason)
+                    .to_owned(),
+                other => other.to_string(),
+            };
+            items.borrow_mut().push(OwnedBulkItem {
+                op: meta.op,
+                index: meta.index.as_ref().map(|c| c.to_string()),
+                id: meta.id.as_ref().map(|c| c.to_string()),
+                routing: meta.routing.as_ref().map(|c| c.to_string()),
+                if_seq_no: meta.if_seq_no,
+                if_primary_term: meta.if_primary_term,
+                version: meta.version,
+                version_type: meta.version_type.as_ref().map(|c| c.to_string()),
+                retry_on_conflict: meta.retry_on_conflict.unwrap_or(0),
+                pipeline: meta.pipeline.as_ref().map(|c| c.to_string()),
+                source_loc: BulkSourceLoc::Payload { start: 0, end: 0 },
+                parse_error: Some(reason),
+            });
+            Ok(())
+        },
+    )?;
+    let items = items.into_inner();
+    let extra_sources = Bytes::from(extra_sources);
+    if items.is_empty() {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no requests added;".to_owned(),
+        });
+    }
+
+    // Enforce index write/read_only blocks up-front so banned targets return a top-level 403.
+    {
+        let mut checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for item in &items {
+            if let Some(index) = item.index.as_deref().or(default_index)
+                && checked.insert(index.to_owned())
+            {
+                engine.check_bulk_write_target(index)?;
+            }
+        }
+    }
+
+    // Pass 1.5: batch ingest pipeline execution for `index`/`create` items sharing the same
+    // `(initial_pipeline, final_pipeline)` so `text_embedding` and `sparse_encoding` coalesce
+    // across the entire `_bulk` request into batched `NeuralInferenceProvider` calls.
+    type PreprocessedBulkItem =
+        QuorixResult<(String, Option<String>, Option<String>, Vec<u8>, bool)>;
+    let mut preprocessed: Vec<Option<PreprocessedBulkItem>> = vec![None; items.len()];
+    {
+        let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<usize>> = BTreeMap::new();
+        // Hoist pipeline resolution once per distinct `(index, override_pipeline)` per bulk.
+        type PipelineCache<'a> =
+            hashbrown::HashMap<(&'a str, Option<&'a str>), (Option<String>, Option<String>)>;
+        let mut pipeline_cache: PipelineCache<'_> = hashbrown::HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            if item.parse_error.is_some() || !matches!(item.op, BulkOp::Index | BulkOp::Create) {
+                continue;
+            }
+            let Some(index) = item.index.as_deref().or(default_index) else {
+                continue;
+            };
+            let override_p = item.pipeline.as_deref().or(default_pipeline);
+            let (initial, final_p) = pipeline_cache
+                .entry((index, override_p))
+                .or_insert_with(|| engine.resolve_ingest_pipelines(index, override_p));
+            if initial.is_some() || final_p.is_some() {
+                groups
+                    .entry((initial.clone(), final_p.clone()))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        if !groups.is_empty() {
+            let state = engine.metadata_store().current_state();
+            let neural = engine.effective_neural_provider();
+            for ((initial, final_p), idxs) in groups {
+                let mut docs: Vec<crate::ingest::IngestDoc> = Vec::with_capacity(idxs.len());
+                let mut valid_idxs: Vec<usize> = Vec::with_capacity(idxs.len());
+                for &idx in &idxs {
+                    let item = &items[idx];
+                    let index = item.index.as_deref().or(default_index).unwrap_or("");
+                    let src = item.source_loc.get(payload, &extra_sources);
+                    match crate::ingest::IngestDoc::from_json_source(
+                        index.to_owned(),
+                        item.id.clone(),
+                        item.routing.clone(),
+                        src,
+                    ) {
+                        Ok(d) => {
+                            docs.push(d);
+                            valid_idxs.push(idx);
+                        }
+                        Err(e) => {
+                            preprocessed[idx] = Some(Err(e));
+                        }
+                    }
+                }
+                if docs.is_empty() {
+                    continue;
+                }
+                match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
+                    &state,
+                    initial.as_deref(),
+                    final_p.as_deref(),
+                    &mut docs,
+                    Some(neural.as_ref()),
+                ) {
+                    Ok(errs) => {
+                        for ((idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
+                            if let Some(err) = err_opt {
+                                preprocessed[idx] = Some(Err(err));
+                            } else {
+                                let bytes = doc.source_to_json_bytes();
+                                preprocessed[idx] =
+                                    Some(Ok((doc.index, doc.id, doc.routing, bytes, doc.dropped)));
+                            }
+                        }
+                    }
+                    Err(batch_err) => {
+                        for idx in valid_idxs {
+                            preprocessed[idx] = Some(Err(batch_err.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: execute with strict per-item partial-success semantics. Eligible `index`/`create`
+    // items targeting one existing index run through the concurrent hoisted-target fast path;
+    // the remaining items fall back to the sequential write path.
+    let mut results: Vec<u8> = Vec::with_capacity(items.len() * 160);
+    let mut errors = false;
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut wal_batch: BTreeMap<
+        String,
+        (quorix_common::IndexUuid, u64, Vec<crate::WalBatchEntry>),
+    > = BTreeMap::new();
+    let mut precomputed: Vec<Option<QuorixResult<WriteOutcome>>> =
+        (0..items.len()).map(|_| None).collect();
+    {
+        let mut raw_targets: hashbrown::HashMap<&str, Option<Arc<crate::engine::BulkIndexTarget>>> =
+            hashbrown::HashMap::new();
+        let mut candidate = vec![false; items.len()];
+        let mut sequential_ids: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+        // Pass A: identify fast-path candidates and collect `_id`s touched by sequential ops so
+        // per-id ordering is always preserved.
+        for (idx, item) in items.iter().enumerate() {
+            let item_index = item.index.as_deref().or(default_index);
+            let missing_required_alias = require_alias
+                && item_index.is_some_and(|name| {
+                    engine
+                        .metadata_store()
+                        .current_state()
+                        .alias(name)
+                        .is_none()
+                });
+            let eligible = item.parse_error.is_none()
+                && !missing_required_alias
+                && preprocessed[idx].is_none()
+                && matches!(item.op, BulkOp::Index | BulkOp::Create)
+                && item_index.is_some();
+            if eligible {
+                let index = item_index.expect("eligible index present");
+                let target_opt = raw_targets
+                    .entry(index)
+                    .or_insert_with(|| engine.prepare_bulk_target(index).ok().flatten());
+                if target_opt.is_some() && bulk_item_concurrency(item).is_ok() {
+                    candidate[idx] = true;
+                    continue;
+                }
+            }
+            if let Some(id) = item.id.as_deref() {
+                sequential_ids.insert(id);
+            }
+        }
+        // Pass B: group candidates by resolved shard, skipping ids shared with sequential items.
+        let mut fast_groups: BTreeMap<String, (Arc<crate::engine::BulkIndexTarget>, Vec<usize>)> =
+            BTreeMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            if !candidate[idx] {
+                continue;
+            }
+            if let Some(id) = item.id.as_deref()
+                && sequential_ids.contains(id)
+            {
+                continue;
+            }
+            let index = item
+                .index
+                .as_deref()
+                .or(default_index)
+                .expect("candidate index present");
+            let Some(Some(target)) = raw_targets.get(index) else {
+                continue;
+            };
+            fast_groups
+                .entry(target.shard.name.clone())
+                .or_insert_with(|| (Arc::clone(target), Vec::new()))
+                .1
+                .push(idx);
+        }
+        for (_, (target, group_indices)) in fast_groups {
+            let mut seen_ids: hashbrown::HashSet<&str> =
+                hashbrown::HashSet::with_capacity(group_indices.len());
+            let mut duplicate_id = false;
+            for &idx in &group_indices {
+                if let Some(id) = items[idx].id.as_deref()
+                    && !seen_ids.insert(id)
+                {
+                    duplicate_id = true;
+                    break;
+                }
+            }
+            if duplicate_id {
+                continue;
+            }
+            let mut inputs = Vec::with_capacity(group_indices.len());
+            for &idx in &group_indices {
+                let item = &items[idx];
+                let Ok(concurrency) = bulk_item_concurrency(item) else {
+                    continue;
+                };
+                inputs.push(crate::engine::BulkIndexInput {
+                    source: item.source_loc.slice(payload, &extra_sources),
+                    id: item.id.as_deref().map(std::borrow::Cow::Borrowed),
+                    create_only: item.op == BulkOp::Create,
+                    if_seq_no: item.if_seq_no,
+                    if_primary_term: item.if_primary_term,
+                    version: item.version,
+                    version_type: item.version_type.clone(),
+                    concurrency,
+                });
+            }
+            if inputs.len() != group_indices.len() {
+                continue;
+            }
+            let outcomes = engine.bulk_index_documents(&target, &inputs, Some(&mut wal_batch));
+            for (&idx, outcome) in group_indices.iter().zip(outcomes) {
+                let result = match outcome {
+                    crate::engine::BulkIndexOutcome::Indexed { outcome, .. }
+                    | crate::engine::BulkIndexOutcome::Done(outcome) => Ok(outcome),
+                    crate::engine::BulkIndexOutcome::Failed(err) => Err(err),
+                    crate::engine::BulkIndexOutcome::NeedsSequential => {
+                        Err(QuorixError::Internal {
+                            reason: "bulk fast path left unresolved sequential item".to_owned(),
+                            caused_by: None,
+                        })
+                    }
+                };
+                precomputed[idx] = Some(result);
+            }
+        }
+    }
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            results.push(b',');
+        }
+        let source = item.source_loc.get(payload, &extra_sources);
+        let action = item.op.as_str();
+        let index = item.index.as_deref().or(default_index);
+        results.push(b'{');
+        write_key(&mut results, action);
+        let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
+            errors = true;
+            let err_index = index.unwrap_or("");
+            results.push(b'{');
+            write_key(&mut results, "_index");
+            write_json_str(&mut results, err_index);
+            results.push(b',');
+            write_key(&mut results, "_id");
+            let auto_id = if item.id.is_none() && matches!(item.op, BulkOp::Index | BulkOp::Create)
+            {
+                Some(engine.next_auto_id(index))
+            } else {
+                None
+            };
+            match item.id.as_deref().or(auto_id.as_deref()) {
+                Some(id) => write_json_str(&mut results, id),
+                None => results.extend_from_slice(b"null"),
+            }
+            results.extend_from_slice(
+                b",\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"failed to parse\",\"caused_by\":{\"type\":\"json_parse_exception\",\"reason\":",
+            );
+            write_json_str(&mut results, parse_reason);
+            results.extend_from_slice(b"}}}}");
+            continue;
+        } else if require_alias
+            && let Some(idx_name) = index
+            && engine
+                .metadata_store()
+                .current_state()
+                .alias(idx_name)
+                .is_none()
+        {
+            errors = true;
+            let reason = format!(
+                "no such index [{idx_name}] and [require_alias] request flag is [true] and [{idx_name}] is not an alias"
+            );
+            results.push(b'{');
+            write_key(&mut results, "_index");
+            write_json_str(&mut results, idx_name);
+            results.push(b',');
+            write_key(&mut results, "_id");
+            match item.id.as_deref() {
+                Some(id) => write_json_str(&mut results, id),
+                None => results.extend_from_slice(b"null"),
+            }
+            results.extend_from_slice(
+                b",\"status\":404,\"error\":{\"type\":\"index_not_found_exception\",\"reason\":",
+            );
+            write_json_str(&mut results, &reason);
+            results.extend_from_slice(b",\"index_uuid\":\"_na_\",\"index\":");
+            write_json_str(&mut results, idx_name);
+            results.extend_from_slice(b"}}");
+            results.push(b'}');
+            continue;
+        } else if let Some(result) = precomputed[i].take() {
+            result
+        } else {
+            match index {
+                None => Err(QuorixError::ActionRequestValidation {
+                    reason: "Validation Failed: 1: index is missing;".to_owned(),
+                }),
+                Some(index) => {
+                    if let Some(pre) = preprocessed[i].take() {
+                        match pre {
+                            Err(e) => Err(e),
+                            Ok((eff_index, eff_id, _, _, true)) => Ok(WriteOutcome {
+                                index: eff_index,
+                                id: eff_id.unwrap_or_default(),
+                                version: 0,
+                                result: WriteResult::Noop,
+                                seq_no: -1,
+                                primary_term: 0,
+                                forced_refresh: false,
+                            }),
+                            Ok((eff_index, eff_id, eff_routing, eff_bytes, false)) => {
+                                let opts = WriteOptions {
+                                    create_only: item.op == BulkOp::Create,
+                                    if_seq_no: item.if_seq_no,
+                                    if_primary_term: item.if_primary_term,
+                                    version: item.version,
+                                    version_type: item.version_type.clone(),
+                                    refresh: RefreshPolicy::None,
+                                    routing: eff_routing,
+                                    pipeline: Some("_none".to_owned()),
+                                };
+                                engine.index_doc_canonical_by_name_with_wal_batch(
+                                    &eff_index,
+                                    eff_id.as_deref(),
+                                    &eff_bytes,
+                                    &opts,
+                                    Some(&mut wal_batch),
+                                )
+                            }
+                        }
+                    } else {
+                        let opts = WriteOptions {
+                            create_only: item.op == BulkOp::Create,
+                            if_seq_no: item.if_seq_no,
+                            if_primary_term: item.if_primary_term,
+                            version: item.version,
+                            version_type: item.version_type.clone(),
+                            refresh: RefreshPolicy::None,
+                            routing: item.routing.clone(),
+                            pipeline: item
+                                .pipeline
+                                .clone()
+                                .or_else(|| default_pipeline.map(str::to_owned)),
+                        };
+                        match item.op {
+                            BulkOp::Index | BulkOp::Create => engine
+                                .index_doc_canonical_by_name_with_wal_batch(
+                                    index,
+                                    item.id.as_deref(),
+                                    source,
+                                    &opts,
+                                    Some(&mut wal_batch),
+                                ),
+                            BulkOp::Delete => match item.id.as_deref() {
+                                Some(id) => engine.delete_doc_with_wal_batch(
+                                    index,
+                                    id,
+                                    &opts,
+                                    Some(&mut wal_batch),
+                                ),
+                                None => Err(QuorixError::ActionRequestValidation {
+                                    reason: "Validation Failed: 1: id is missing;".to_owned(),
+                                }),
+                            },
+                            BulkOp::Update => match item.id.as_deref() {
+                                None => Err(QuorixError::ActionRequestValidation {
+                                    reason: "Validation Failed: 1: id is missing;".to_owned(),
+                                }),
+                                Some(id) => parse_update_body(source).and_then(|(mut req, _)| {
+                                    req.retry_on_conflict = item.retry_on_conflict;
+                                    engine.update_doc(index, id, &req, &opts).map(|(o, _)| o)
+                                }),
+                            },
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok(o) => {
+                if !touched.contains(&o.index) {
+                    touched.insert(o.index.clone());
+                }
+                results.push(b'{');
+                write_key(&mut results, "_index");
+                write_json_str(&mut results, &o.index);
+                results.push(b',');
+                write_key(&mut results, "_id");
+                write_json_str(&mut results, &o.id);
+                results.extend_from_slice(b",\"_version\":");
+                write_u64(&mut results, o.version);
+                results.extend_from_slice(b",\"result\":\"");
+                results.extend_from_slice(o.result.as_str().as_bytes());
+                results.extend_from_slice(b"\",");
+                if o.result == WriteResult::Noop {
+                    results.extend_from_slice(
+                        b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}",
+                    );
+                } else {
+                    write_shards_ok(&mut results);
+                }
+                results.extend_from_slice(b",\"_seq_no\":");
+                crate::json_out::write_i64(&mut results, o.seq_no);
+                results.extend_from_slice(b",\"_primary_term\":");
+                write_u64(&mut results, o.primary_term);
+                if refresh == RefreshPolicy::Immediate
+                    && o.http_status() < 400
+                    && o.result != WriteResult::Noop
+                {
+                    results.extend_from_slice(b",\"forced_refresh\":true");
+                }
+                results.extend_from_slice(b",\"status\":");
+                write_u64(&mut results, u64::from(o.http_status()));
+                results.push(b'}');
+                if o.http_status() >= 400 && o.result != WriteResult::NotFound {
+                    errors = true;
+                }
+            }
+            Err(err) => {
+                errors = true;
+                let err_index = index.map_or_else(String::new, |raw| {
+                    engine
+                        .metadata_store()
+                        .current_state()
+                        .data_stream(raw)
+                        .and_then(|ds| ds.current_write_index().map(str::to_owned))
+                        .unwrap_or_else(|| raw.to_owned())
+                });
+                results.push(b'{');
+                write_key(&mut results, "_index");
+                write_json_str(&mut results, &err_index);
+                results.push(b',');
+                write_key(&mut results, "_id");
+                match item.id.as_deref() {
+                    Some(id) => write_json_str(&mut results, id),
+                    None => results.extend_from_slice(b"null"),
+                }
+                results.extend_from_slice(b",\"status\":");
+                let mut err_json = Vec::new();
+                let status = write_quorix_error(&mut err_json, &err);
+                write_u64(&mut results, u64::from(status));
+                results.extend_from_slice(b",\"error\":");
+                results.extend_from_slice(&err_json);
+                results.push(b'}');
+            }
+        }
+        results.push(b'}');
+    }
+
+    // Group-commit all buffered WAL entries (one fsync per touched index) before refreshing/responding.
+    engine.flush_wal_batch(wal_batch)?;
+
+    if refresh.refreshes() {
+        for index in &touched {
+            match engine.refresh_index(index) {
+                Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut out = Vec::with_capacity(results.len() + 64);
+    out.extend_from_slice(b"{\"took\":");
+    write_u64(&mut out, took);
+    out.extend_from_slice(b",\"errors\":");
+    write_bool(&mut out, errors);
+    out.extend_from_slice(b",\"items\":[");
+    out.extend_from_slice(&results);
+    out.extend_from_slice(b"]}");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// _mget
+// ---------------------------------------------------------------------------------------------
+
+struct MgetSpec {
+    index: Option<String>,
+    id: String,
+    filter: Option<SourceFilter>,
+    stored_fields: bool,
+}
+
+fn execute_mget(
+    engine: &SingleNodeEngine,
+    payload: &[u8],
+    default_index: Option<&str>,
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<u8>> {
+    let trimmed = payload.trim_ascii();
+    if trimmed.is_empty() {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no documents to get;".to_owned(),
+        });
+    }
+    let mut pool = DocArenaPool::new();
+    let doc = parse_document_dedup(trimmed, &mut pool)?;
+    let mut specs: Vec<MgetSpec> = Vec::new();
+    for field in doc.root.iter() {
+        match (field.key, &field.value) {
+            ("docs", ArenaValue::Array(items)) => {
+                for item in items.iter() {
+                    let ArenaValue::Object(obj) = item else {
+                        return Err(QuorixError::Parsing {
+                            reason: "[docs] entries must be objects".to_owned(),
+                            line: None,
+                            col: None,
+                            caused_by: None,
+                        });
+                    };
+                    let id = obj.get("_id").and_then(ArenaValue::as_str).ok_or_else(|| {
+                        QuorixError::ActionRequestValidation {
+                            reason: "Validation Failed: 1: id is missing;".to_owned(),
+                        }
+                    })?;
+                    let mut filter = None;
+                    if let Some(v) = obj.get("_source") {
+                        filter = Some(match v {
+                            ArenaValue::Bool(true) => SourceFilter::All,
+                            ArenaValue::Bool(false) => SourceFilter::None,
+                            ArenaValue::Str(s) => SourceFilter::Filtered {
+                                includes: vec![(*s).to_owned()],
+                                excludes: Vec::new(),
+                            },
+                            ArenaValue::Array(a) => SourceFilter::Filtered {
+                                includes: a
+                                    .iter()
+                                    .filter_map(|x| x.as_str().map(str::to_owned))
+                                    .collect(),
+                                excludes: Vec::new(),
+                            },
+                            ArenaValue::Object(o) => {
+                                let list = |k: &str| -> Vec<String> {
+                                    match o.get(k) {
+                                        Some(ArenaValue::Str(s)) => vec![(*s).to_owned()],
+                                        Some(ArenaValue::Array(a)) => a
+                                            .iter()
+                                            .filter_map(|x| x.as_str().map(str::to_owned))
+                                            .collect(),
+                                        _ => Vec::new(),
+                                    }
+                                };
+                                SourceFilter::Filtered {
+                                    includes: list("includes"),
+                                    excludes: list("excludes"),
+                                }
+                            }
+                            _ => SourceFilter::All,
+                        });
+                    }
+                    let list = |k: &str| -> Option<Vec<String>> {
+                        obj.get(k).map(|v| match v {
+                            ArenaValue::Str(s) => {
+                                s.split(',').map(|p| p.trim().to_owned()).collect()
+                            }
+                            ArenaValue::Array(a) => a
+                                .iter()
+                                .filter_map(|x| x.as_str().map(str::to_owned))
+                                .collect(),
+                            _ => Vec::new(),
+                        })
+                    };
+                    let inc = list("_source_includes");
+                    let exc = list("_source_excludes");
+                    if inc.is_some() || exc.is_some() {
+                        filter = Some(SourceFilter::Filtered {
+                            includes: inc.unwrap_or_default(),
+                            excludes: exc.unwrap_or_default(),
+                        });
+                    }
+                    specs.push(MgetSpec {
+                        index: obj
+                            .get("_index")
+                            .and_then(ArenaValue::as_str)
+                            .map(str::to_owned),
+                        id: id.to_owned(),
+                        filter,
+                        stored_fields: obj.get("stored_fields").is_some(),
+                    });
+                }
+            }
+            ("ids", ArenaValue::Array(items)) => {
+                for item in items.iter() {
+                    let id = item
+                        .as_str()
+                        .ok_or_else(|| QuorixError::ActionRequestValidation {
+                            reason: "Validation Failed: 1: id is missing;".to_owned(),
+                        })?;
+                    specs.push(MgetSpec {
+                        index: None,
+                        id: id.to_owned(),
+                        filter: None,
+                        stored_fields: false,
+                    });
+                }
+            }
+            (other, _) => {
+                return Err(QuorixError::Parsing {
+                    reason: format!("Unknown key for a mget request in [{other}]."),
+                    line: None,
+                    col: None,
+                    caused_by: None,
+                });
+            }
+        }
+    }
+    if specs.is_empty() {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no documents to get;".to_owned(),
+        });
+    }
+
+    let realtime = param_bool(params, "realtime", true)?;
+    let refresh = param_bool(params, "refresh", false)?;
+    let default_filter = source_filter_from_params(params, SourceFilter::All);
+    let mut out = Vec::with_capacity(specs.len() * 160 + 16);
+    out.extend_from_slice(b"{\"docs\":[");
+    for (i, spec) in specs.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        let index = spec.index.as_deref().or(default_index);
+        let Some(index) = index else {
+            out.push(b'{');
+            write_key(&mut out, "_id");
+            write_json_str(&mut out, &spec.id);
+            out.extend_from_slice(b",\"error\":");
+            let err = QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: index is missing;".to_owned(),
+            };
+            let envelope = err.to_envelope();
+            match serde_json::to_vec(&envelope.error) {
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(_) => write_item_error(&mut out, &envelope),
+            }
+            out.push(b'}');
+            continue;
+        };
+        match engine.get_doc_with_security(index, &spec.id, realtime, refresh, sec) {
+            Ok(None) => write_missing_doc(&mut out, index, &spec.id),
+            Ok(Some(snap)) => {
+                let filter = spec.filter.as_ref().unwrap_or(&default_filter);
+                let projected = if spec.stored_fields {
+                    None
+                } else {
+                    match filter {
+                        SourceFilter::None => None,
+                        f => project(f, &snap.source, sec)?,
+                    }
+                };
+                write_get_doc(&mut out, &snap, projected.as_ref());
+            }
+            Err(err) => {
+                out.push(b'{');
+                write_key(&mut out, "_index");
+                write_json_str(&mut out, index);
+                out.push(b',');
+                write_key(&mut out, "_id");
+                write_json_str(&mut out, &spec.id);
+                out.extend_from_slice(b",\"error\":");
+                let mut envelope = err.to_envelope();
+                if matches!(err, QuorixError::IndexNotFound { .. }) {
+                    envelope.error.resource_type = Some("index_expression".to_owned());
+                    for rc in &mut envelope.error.root_cause {
+                        rc.resource_type = Some("index_expression".to_owned());
+                    }
+                }
+                match serde_json::to_vec(&envelope.error) {
+                    Ok(bytes) => out.extend_from_slice(&bytes),
+                    Err(_) => write_item_error(&mut out, &envelope),
+                }
+                out.push(b'}');
+            }
+        }
+    }
+    out.extend_from_slice(b"]}");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// HttpHandler
+// ---------------------------------------------------------------------------------------------
+
+impl<F: HttpHandler> HttpHandler for CoreHttpHandler<F> {
+    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
+        Box::pin(async move {
+            let route = ctx.matched.route;
+            if route.namespace != "core" {
+                return self.fallback.handle(ctx).await;
+            }
+            let method = ctx.method.clone();
+            let is_get = method == Method::GET;
+            let is_head = method == Method::HEAD;
+            let result: Option<QuorixResult<Resp>> = match route.operation_group {
+                "info" | "ping" => Some(Ok(if is_head {
+                    self.info.to_head_response()
+                } else {
+                    self.info.to_response()
+                })),
+                "index" => Some(self.op_index(&ctx, false).await),
+                "create" => Some(self.op_index(&ctx, true).await),
+                "get" => Some(self.op_get(&ctx, is_head).await),
+                "exists" => Some(self.op_get(&ctx, true).await),
+                "get_source" => Some(self.op_get_source(&ctx, false).await),
+                "exists_source" => Some(self.op_get_source(&ctx, true).await),
+                "delete" => Some(self.op_delete(&ctx).await),
+                "update" => Some(self.op_update(&ctx).await),
+                "bulk" | "bulk_stream" => Some(self.op_bulk(&ctx).await),
+                "mget" => Some(self.op_mget(&ctx).await),
+                "search" => Some(self.op_search(&ctx).await),
+                "msearch" => Some(self.op_msearch(&ctx).await),
+                "count" => Some(self.op_count(&ctx).await),
+                _ => None,
+            };
+            let _ = is_get;
+            match result {
+                Some(Ok(resp)) => resp,
+                Some(Err(err)) => error_response(&err),
+                None => self.fallback.handle(ctx).await,
+            }
+        })
+    }
+}

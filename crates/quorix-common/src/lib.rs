@@ -1,0 +1,81 @@
+//! Core shared types, identifiers, error envelopes, Murmur3 routing, clock/RNG abstractions,
+//! FGAC security context/privilege tokens, zero-cycle bitset views, JVM-less memory budget
+//! profiles, hierarchical circuit breakers, runtime SIMD capability dispatch, bounded 64B-aligned
+//! query arenas, isolated bounded CPU thread pools, and coarse Copy-on-Write helpers.
+
+pub mod arena;
+pub mod bitset;
+pub mod cancel;
+pub mod clock_rng;
+pub mod error;
+pub mod ids;
+pub mod memory;
+pub mod memory_trim;
+pub mod metadata;
+pub mod routing;
+pub mod security;
+pub mod simd;
+pub mod thread_pool;
+
+pub use arena::{Aligned64, BoundedQueryArena, CACHE_LINE_ALIGN};
+pub use bitset::{
+    BitsetView, EffectiveLiveDocs, FixedBitset, ParentBitset, SELECTION_MASK_DOCS,
+    SELECTION_MASK_WORDS, SliceBitsetView, words_for_bits,
+};
+pub use cancel::CancellationToken;
+pub use clock_rng::{OsRng, QuorixClock, QuorixRng, SimClock, SimRng, SystemClock};
+pub use error::{
+    CausedBy, OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, QuorixResult, RootCause,
+};
+pub use ids::{FieldId, IndexUuid, NodeId, PrimaryTerm, SegmentUlid, SeqNo, ShardId};
+pub use memory::{
+    BreakerKind, BreakerLimits, BreakerStats, CircuitBreakerRegistry,
+    DEFAULT_FALLBACK_MEMORY_LIMIT_BYTES, DEFAULT_SCRIPT_BREAKER_LIMIT_BYTES,
+    DEFAULT_TL_BATCH_BYTES, IndexBufferSetting, MAX_WRITE_BUFFER_BYTES, MIN_WRITE_BUFFER_BYTES,
+    MemoryBudget, MemoryProfile, MemoryReservation, WRITE_BUFFER_MEMORY_DIVISOR,
+    detect_memory_limit_bytes, parse_cgroup_v2_memory_max, parse_memory_limit_override,
+    parse_proc_meminfo_total_bytes, resolve_memory_limit_bytes,
+};
+pub use metadata::{
+    AliasAction, AliasDefinition, ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta,
+    ComponentTemplate, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD, DEFAULT_NUMBER_OF_REPLICAS,
+    DEFAULT_NUMBER_OF_SHARDS, DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_TOTAL_FIELDS_LIMIT,
+    DataStreamMetadata, DataStreamSpec, DocMappingGroup, DynamicMappingMode, FieldMapping,
+    FieldType, IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate, IndexTemplate,
+    IngestPipelineMetadata, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
+    KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
+    LegacyIndexTemplate, LocalWalMetadataStore, MappingGroupRejection, MappingRejectionReason,
+    MetadataStore, PutMappingDelta, ShardRouting, ShardState, TemplateBody, WalRecoveryStats,
+    patterns_overlap, wildcard_match,
+};
+pub use routing::{
+    calculate_partitioned_shard_id, calculate_shard_id, murmurhash3_x86_32, opensearch_routing_hash,
+};
+pub use security::{
+    DlsFilter, FieldMaskingRule, FlsPolicy, InternalSystemPrivilege, MaskingAlgorithm, Principal,
+    SecurityContext, Tenant,
+};
+pub use simd::{SimdCaps, SimdLevel};
+pub use thread_pool::{
+    BoundedCpuPool, PoolConfig, PoolKind, PoolStats, TaskHandle, ThreadPoolRegistry,
+    ThreadPoolRegistryConfig,
+};
+
+/// Canonical crate identifier for diagnostics and workspace checks.
+pub const CRATE_NAME: &str = "quorix-common";
+
+/// Re-export SwissTable `HashMap` used for coarse Copy-on-Write metadata maps (zero `imbl` / MPL-2.0).
+pub type CoarseMap<K, V> = hashbrown::HashMap<K, V>;
+
+#[cfg(test)]
+mod tests {
+    use super::{CRATE_NAME, CoarseMap};
+
+    #[test]
+    fn crate_name_and_coarse_map_smoke() {
+        assert_eq!(CRATE_NAME, "quorix-common");
+        let mut map: CoarseMap<&str, u64> = CoarseMap::new();
+        map.insert("quorix", 1);
+        assert_eq!(map.get("quorix").copied(), Some(1));
+    }
+}

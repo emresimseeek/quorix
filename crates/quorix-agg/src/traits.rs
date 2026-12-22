@@ -1,0 +1,104 @@
+//! Aggregation execution traits, shard-reduce contract, and RAII circuit breaker accounting
+//!.
+
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixResult, SecurityContext,
+};
+use quorix_index::SegmentReader;
+use quorix_query::SelectionMask;
+
+use crate::ast::MetricResult;
+
+/// Stateful metric accumulator supporting parallel multi-segment merging (`ShardReduce`).
+pub trait MetricAccumulator: Send + Sync {
+    /// Finalized output produced by [`Self::finalize`].
+    type Output;
+
+    /// Merges partial state from another segment or shard accumulator into `self`.
+    fn merge(&mut self, other: &Self);
+
+    /// Produces the finalized OpenSearch-compatible metric result without consuming `self`.
+    fn finalize(&self) -> Self::Output;
+
+    /// Returns the estimated heap/stack footprint of this accumulator in bytes for circuit breaker
+    /// accounting against `BreakerKind::Request`.
+    fn estimated_bytes(&self) -> u64;
+}
+
+/// Helper trait for reducing multiple segment accumulators into one shard-level result.
+pub trait ShardReduce: MetricAccumulator + Sized {
+    /// Reduces a slice of partial accumulators into `self`.
+    fn reduce_all(&mut self, partials: &[Self]) {
+        for partial in partials {
+            self.merge(partial);
+        }
+    }
+}
+
+impl<T: MetricAccumulator> ShardReduce for T {}
+
+/// Segment-level aggregator consuming 1024-doc [`SelectionMask`] micro-batches via scoped
+/// [`SegmentReader`] Doc Values (`SecurityContext` FLS/DLS/Masking enforced fail-closed).
+pub trait SegmentAggregator: Send {
+    /// Accumulates values for all active, live, and permitted documents in
+    /// `[base_doc, base_doc + 1024)`.
+    fn accumulate_batch(
+        &mut self,
+        base_doc: u32,
+        mask: &SelectionMask,
+        segment: &dyn SegmentReader,
+        sec: &SecurityContext,
+    ) -> QuorixResult<()>;
+
+    /// Merges another aggregator's accumulated state (must be the same aggregation kind).
+    fn merge_from(&mut self, other: &dyn SegmentAggregator);
+
+    /// Returns the estimated memory footprint in bytes accounted under `BreakerKind::Request`.
+    fn estimated_bytes(&self) -> u64;
+
+    /// Finalizes this aggregator into an OpenSearch 3.10.1 [`MetricResult`].
+    fn finalize_metric(&self) -> MetricResult;
+}
+
+/// RAII wrapper holding `BreakerKind::Request` memory reservations for an aggregation execution.
+///
+/// Dropping this tracker automatically releases every reserved byte back to the
+/// [`CircuitBreakerRegistry`], including on early error returns or unwinds.
+#[derive(Debug)]
+pub struct AggMemoryTracker<'a> {
+    registry: Option<&'a CircuitBreakerRegistry>,
+    reservations: Vec<MemoryReservation>,
+    total_reserved: u64,
+}
+
+impl<'a> AggMemoryTracker<'a> {
+    /// Creates a new tracker optionally backed by `registry`.
+    #[must_use]
+    pub const fn new(registry: Option<&'a CircuitBreakerRegistry>) -> Self {
+        Self {
+            registry,
+            reservations: Vec::new(),
+            total_reserved: 0,
+        }
+    }
+
+    /// Reserves `bytes` against [`BreakerKind::Request`], failing with HTTP `429`
+    /// `circuit_breaking_exception` if the limit would be exceeded.
+    pub fn reserve(&mut self, bytes: u64) -> QuorixResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(reg) = self.registry {
+            let guard = reg.reserve(BreakerKind::Request, bytes)?;
+            self.reservations.push(guard);
+        }
+        self.total_reserved = self.total_reserved.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Returns the cumulative bytes reserved by this tracker.
+    #[must_use]
+    pub const fn total_reserved_bytes(&self) -> u64 {
+        self.total_reserved
+    }
+}

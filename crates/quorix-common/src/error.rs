@@ -1,0 +1,1015 @@
+//! Central error types and OpenSearch 3.10.1-compatible JSON error envelopes.
+
+use std::borrow::Cow;
+use std::error::Error;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::ShardId;
+
+/// Result alias for Quorix operations returning [`QuorixError`].
+pub type QuorixResult<T> = Result<T, QuorixError>;
+
+/// Top-level HTTP JSON error envelope matching OpenSearch 3.10.1 responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSearchErrorEnvelope {
+    /// Structured OpenSearch error body (`root_cause`, `type`, `reason`, context, `caused_by`).
+    pub error: OpenSearchErrorBody,
+    /// HTTP status code mirrored in the JSON payload.
+    pub status: u16,
+}
+
+impl OpenSearchErrorEnvelope {
+    /// Serializes this error envelope to a compact JSON string.
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serializes this error envelope to a compact UTF-8 JSON byte vector.
+    pub fn to_json_vec(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+}
+
+/// Nested causal chain entry serialized under OpenSearch `caused_by`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CausedBy {
+    /// Canonical OpenSearch exception identifier (e.g., `"illegal_argument_exception"`).
+    #[serde(rename = "type")]
+    pub error_type: String,
+    /// Human-readable diagnostic message.
+    pub reason: String,
+    /// Optional deeper underlying cause.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<Box<CausedBy>>,
+}
+
+impl CausedBy {
+    /// Creates a new [`CausedBy`] node with no inner cause.
+    #[must_use]
+    pub fn new(error_type: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            error_type: error_type.into(),
+            reason: reason.into(),
+            caused_by: None,
+        }
+    }
+
+    /// Attaches a nested [`CausedBy`] entry to this cause.
+    #[must_use]
+    pub fn with_cause(mut self, cause: CausedBy) -> Self {
+        self.caused_by = Some(Box::new(cause));
+        self
+    }
+}
+
+/// Individual root-cause record inside OpenSearch `error.root_cause[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootCause {
+    /// Canonical OpenSearch exception identifier.
+    #[serde(rename = "type")]
+    pub error_type: String,
+    /// Human-readable diagnostic message.
+    pub reason: String,
+    /// Resource kind (serialized as `"resource.type"`).
+    #[serde(rename = "resource.type", skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    /// Resource identifier (serialized as `"resource.id"`).
+    #[serde(rename = "resource.id", skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    /// Index UUID string (or `"_na_"` when absent in OpenSearch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_uuid: Option<String>,
+    /// Decimal shard ID string (e.g., `"0"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
+    /// Index name associated with the failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// Bytes requested when a circuit breaker trips.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_wanted: Option<u64>,
+    /// Configured circuit breaker byte limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_limit: Option<u64>,
+    /// Circuit breaker durability (`"TRANSIENT"` or `"PERMANENT"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durability: Option<String>,
+    /// 1-based line number for parsing errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// 1-based column number for parsing errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+}
+
+impl RootCause {
+    /// Creates a minimal [`RootCause`] with all optional contextual fields set to `None`.
+    #[must_use]
+    pub fn new(error_type: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            error_type: error_type.into(),
+            reason: reason.into(),
+            resource_type: None,
+            resource_id: None,
+            index_uuid: None,
+            shard: None,
+            index: None,
+            bytes_wanted: None,
+            bytes_limit: None,
+            durability: None,
+            line: None,
+            col: None,
+        }
+    }
+}
+
+/// Top-level `error` object in an [`OpenSearchErrorEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSearchErrorBody {
+    /// Non-empty list of shard/node root causes.
+    pub root_cause: Vec<RootCause>,
+    /// Canonical OpenSearch exception identifier.
+    #[serde(rename = "type")]
+    pub error_type: String,
+    /// Human-readable diagnostic message.
+    pub reason: String,
+    /// Resource kind (serialized as `"resource.type"`).
+    #[serde(rename = "resource.type", skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    /// Resource identifier (serialized as `"resource.id"`).
+    #[serde(rename = "resource.id", skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    /// Index UUID string (or `"_na_"` when absent in OpenSearch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_uuid: Option<String>,
+    /// Decimal shard ID string (e.g., `"0"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
+    /// Index name associated with the failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// Bytes requested when a circuit breaker trips.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_wanted: Option<u64>,
+    /// Configured circuit breaker byte limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_limit: Option<u64>,
+    /// Circuit breaker durability (`"TRANSIENT"` or `"PERMANENT"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durability: Option<String>,
+    /// 1-based line number for parsing errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// 1-based column number for parsing errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+    /// Optional nested causal exception chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<Box<CausedBy>>,
+}
+
+impl OpenSearchErrorBody {
+    /// Builds an [`OpenSearchErrorBody`] mirroring a single [`RootCause`] at top level.
+    #[must_use]
+    pub fn from_root_cause(root_cause: RootCause, caused_by: Option<Box<CausedBy>>) -> Self {
+        Self {
+            error_type: root_cause.error_type.clone(),
+            reason: root_cause.reason.clone(),
+            resource_type: root_cause.resource_type.clone(),
+            resource_id: root_cause.resource_id.clone(),
+            index_uuid: root_cause.index_uuid.clone(),
+            shard: root_cause.shard.clone(),
+            index: root_cause.index.clone(),
+            bytes_wanted: root_cause.bytes_wanted,
+            bytes_limit: root_cause.bytes_limit,
+            durability: root_cause.durability.clone(),
+            line: root_cause.line,
+            col: root_cause.col,
+            root_cause: vec![root_cause],
+            caused_by,
+        }
+    }
+}
+
+/// Canonical domain error enum mapped centrally to [`OpenSearchErrorEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuorixError {
+    /// Invalid request parameter or domain invariant violation (`400`, `illegal_argument_exception`).
+    IllegalArgument {
+        /// Human-readable error explanation.
+        reason: String,
+    },
+    /// Request/DSL syntax or XContent parsing failure (`400`, `parsing_exception`).
+    Parsing {
+        /// Human-readable parse error explanation.
+        reason: String,
+        /// Optional 1-based line number.
+        line: Option<u32>,
+        /// Optional 1-based column number.
+        col: Option<u32>,
+        /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
+    /// Field mapping / coercion failure (`400`, `mapper_parsing_exception`).
+    MapperParsing {
+        /// Human-readable mapping error explanation.
+        reason: String,
+        /// Optional target index name.
+        index: Option<String>,
+        /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
+    /// Dynamic field introduction rejected because `dynamic` is set to `"strict"`
+    /// (`400`, `strict_dynamic_mapping_exception`).
+    StrictDynamicMapping {
+        /// Human-readable strict dynamic mapping error explanation.
+        reason: String,
+        /// Optional target index name.
+        index: Option<String>,
+    },
+    /// Request validation failure (`400`, `action_request_validation_exception`).
+    ActionRequestValidation {
+        /// Validation failure description.
+        reason: String,
+    },
+    /// Index, template, or resource already exists (`400`, `resource_already_exists_exception`).
+    ResourceAlreadyExists {
+        /// Resource kind (e.g., `"index"`).
+        resource_type: String,
+        /// Conflicting resource identifier.
+        resource_id: String,
+        /// Optional index UUID.
+        index_uuid: Option<String>,
+        /// Human-readable conflict explanation.
+        reason: String,
+    },
+    /// Invalid index name (`400`, `invalid_index_name_exception`).
+    InvalidIndexName {
+        /// Rejected index name.
+        index: String,
+        /// Reason the index name is invalid.
+        reason: String,
+    },
+    /// Authentication missing or invalid (`401`, `security_exception`).
+    Unauthorized {
+        /// Authentication failure explanation.
+        reason: String,
+    },
+    /// Authenticated principal lacks required permission (`403`, `security_exception`).
+    Forbidden {
+        /// Authorization failure explanation.
+        reason: String,
+    },
+    /// Cluster or index metadata block prevents operation (`403`, `cluster_block_exception`).
+    ClusterBlock {
+        /// Block reason.
+        reason: String,
+        /// Optional blocked index name.
+        index: Option<String>,
+    },
+    /// Target index or alias does not exist (`404`, `index_not_found_exception`).
+    IndexNotFound {
+        /// Missing index or alias name.
+        index: String,
+        /// Optional index UUID (`"_na_"` if unknown).
+        index_uuid: Option<String>,
+    },
+    /// Document does not exist (`404`, `document_missing_exception`).
+    DocumentMissing {
+        /// Target index name.
+        index: String,
+        /// Optional index UUID.
+        index_uuid: Option<String>,
+        /// Optional shard ID.
+        shard: Option<ShardId>,
+        /// Missing document `_id`.
+        doc_id: String,
+    },
+    /// Generic missing resource (`404`, `resource_not_found_exception`).
+    ResourceNotFound {
+        /// Resource kind.
+        resource_type: String,
+        /// Resource identifier.
+        resource_id: String,
+        /// Human-readable explanation.
+        reason: String,
+    },
+    /// Unsupported or missing `Content-Type` / `Accept` media type (`406`, `not_acceptable_exception`).
+    NotAcceptable {
+        /// Content negotiation failure explanation.
+        reason: String,
+    },
+    /// Optimistic concurrency version / sequence-number conflict (`409`, `version_conflict_engine_exception`).
+    VersionConflict {
+        /// Target index name.
+        index: String,
+        /// Optional index UUID.
+        index_uuid: Option<String>,
+        /// Optional shard ID.
+        shard: Option<ShardId>,
+        /// Detailed conflict reason.
+        reason: String,
+    },
+    /// Memory or admission circuit breaker tripped (`429`, `circuit_breaking_exception`).
+    CircuitBreaking {
+        /// Breaker diagnostic message.
+        reason: String,
+        /// Requested bytes that tripped the breaker.
+        bytes_wanted: u64,
+        /// Configured breaker limit in bytes.
+        bytes_limit: u64,
+        /// Optional durability (`"TRANSIENT"` or `"PERMANENT"`).
+        durability: Option<String>,
+    },
+    /// Execution queue saturated (`429`, `es_rejected_execution_exception`).
+    RejectedExecution {
+        /// Saturation explanation.
+        reason: String,
+    },
+    /// Unexpected internal error (`500`, `internal_server_error`).
+    Internal {
+        /// Diagnostic message.
+        reason: String,
+        /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
+    /// Storage corruption / checksum mismatch (`500`, `corrupt_index_exception`).
+    StorageCorruption {
+        /// Corruption diagnostic message.
+        reason: String,
+        /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
+    /// Underlying I/O error (`500`, `io_exception`).
+    Io {
+        /// I/O failure message.
+        reason: String,
+        /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
+    /// Primary or required shard copies are unavailable (`503`, `unavailable_shards_exception`).
+    UnavailableShards {
+        /// Target index name.
+        index: String,
+        /// Optional index UUID.
+        index_uuid: Option<String>,
+        /// Optional shard ID.
+        shard: Option<ShardId>,
+        /// Availability diagnostic message.
+        reason: String,
+    },
+    /// Cluster manager / quorum not discovered (`503`, `cluster_manager_not_discovered_exception`).
+    ClusterManagerNotDiscovered {
+        /// Discovery failure explanation.
+        reason: String,
+    },
+    /// Node or subsystem temporarily unavailable (`503`, `service_unavailable_exception`).
+    ServiceUnavailable {
+        /// Unavailability explanation.
+        reason: String,
+    },
+    /// In-flight request or task was cancelled (`400`, `task_cancelled_exception`).
+    TaskCancelled {
+        /// Cancellation reason.
+        reason: String,
+    },
+    /// Request exceeded its execution deadline (`408`, `timeout_exception`).
+    Timeout {
+        /// Timeout reason.
+        reason: String,
+    },
+    /// Aggregation execution failed (e.g., invalid/cyclic `buckets_path`)
+    /// (`400`, `aggregation_execution_exception`).
+    AggregationExecution {
+        /// Aggregation execution failure explanation.
+        reason: String,
+    },
+    /// Automaton query (`wildcard`, `regexp`, `fuzzy`) exceeded determinization limits
+    /// (`400`, `too_complex_to_determinize_exception`).
+    TooComplexToDeterminize {
+        /// Determinization failure explanation.
+        reason: String,
+    },
+    /// Write targeted a rolled-over data stream backing index using a stale `ClusterState`
+    /// generation (`409`, `stale_write_index_exception`, retryable).
+    StaleWriteIndex {
+        /// Data stream name.
+        data_stream: String,
+        /// Write index generation expected by the caller.
+        expected_generation: u64,
+        /// Current active write index generation in `ClusterState`.
+        current_generation: u64,
+        /// Current active write backing index name.
+        current_write_index: String,
+    },
+}
+
+impl QuorixError {
+    /// Returns `true` for transient errors safe to retry after refreshing routing metadata.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::StaleWriteIndex { .. })
+    }
+
+    /// Returns the HTTP status code associated with this error variant.
+    #[must_use]
+    pub const fn status_code(&self) -> u16 {
+        match self {
+            Self::IllegalArgument { .. }
+            | Self::Parsing { .. }
+            | Self::MapperParsing { .. }
+            | Self::StrictDynamicMapping { .. }
+            | Self::ActionRequestValidation { .. }
+            | Self::ResourceAlreadyExists { .. }
+            | Self::InvalidIndexName { .. }
+            | Self::TaskCancelled { .. }
+            | Self::AggregationExecution { .. }
+            | Self::TooComplexToDeterminize { .. } => 400,
+            Self::Unauthorized { .. } => 401,
+            Self::Forbidden { .. } | Self::ClusterBlock { .. } => 403,
+            Self::IndexNotFound { .. }
+            | Self::DocumentMissing { .. }
+            | Self::ResourceNotFound { .. } => 404,
+            Self::NotAcceptable { .. } => 406,
+            Self::Timeout { .. } => 408,
+            Self::VersionConflict { .. } | Self::StaleWriteIndex { .. } => 409,
+            Self::CircuitBreaking { .. } | Self::RejectedExecution { .. } => 429,
+            Self::Internal { .. } | Self::StorageCorruption { .. } | Self::Io { .. } => 500,
+            Self::UnavailableShards { .. }
+            | Self::ClusterManagerNotDiscovered { .. }
+            | Self::ServiceUnavailable { .. } => 503,
+        }
+    }
+
+    /// Returns the canonical OpenSearch `error.type` string for this error variant.
+    #[must_use]
+    pub const fn error_type(&self) -> &'static str {
+        match self {
+            Self::IllegalArgument { .. } => "illegal_argument_exception",
+            Self::Parsing { .. } => "parsing_exception",
+            Self::MapperParsing { .. } => "mapper_parsing_exception",
+            Self::StrictDynamicMapping { .. } => "strict_dynamic_mapping_exception",
+            Self::ActionRequestValidation { .. } => "action_request_validation_exception",
+            Self::ResourceAlreadyExists { .. } => "resource_already_exists_exception",
+            Self::InvalidIndexName { .. } => "invalid_index_name_exception",
+            Self::Unauthorized { .. } | Self::Forbidden { .. } => "security_exception",
+            Self::ClusterBlock { .. } => "cluster_block_exception",
+            Self::IndexNotFound { .. } => "index_not_found_exception",
+            Self::DocumentMissing { .. } => "document_missing_exception",
+            Self::ResourceNotFound { .. } => "resource_not_found_exception",
+            Self::NotAcceptable { .. } => "not_acceptable_exception",
+            Self::VersionConflict { .. } => "version_conflict_engine_exception",
+            Self::CircuitBreaking { .. } => "circuit_breaking_exception",
+            Self::RejectedExecution { .. } => "es_rejected_execution_exception",
+            Self::Internal { .. } => "internal_server_error",
+            Self::StorageCorruption { .. } => "corrupt_index_exception",
+            Self::Io { .. } => "io_exception",
+            Self::UnavailableShards { .. } => "unavailable_shards_exception",
+            Self::ClusterManagerNotDiscovered { .. } => "cluster_manager_not_discovered_exception",
+            Self::ServiceUnavailable { .. } => "service_unavailable_exception",
+            Self::TaskCancelled { .. } => "task_cancelled_exception",
+            Self::Timeout { .. } => "timeout_exception",
+            Self::AggregationExecution { .. } => "aggregation_execution_exception",
+            Self::TooComplexToDeterminize { .. } => "too_complex_to_determinize_exception",
+            Self::StaleWriteIndex { .. } => "stale_write_index_exception",
+        }
+    }
+
+    fn formatted_reason(&self) -> Cow<'_, str> {
+        match self {
+            Self::IllegalArgument { reason }
+            | Self::Parsing { reason, .. }
+            | Self::MapperParsing { reason, .. }
+            | Self::StrictDynamicMapping { reason, .. }
+            | Self::ActionRequestValidation { reason }
+            | Self::ResourceAlreadyExists { reason, .. }
+            | Self::InvalidIndexName { reason, .. }
+            | Self::Unauthorized { reason }
+            | Self::Forbidden { reason }
+            | Self::ClusterBlock { reason, .. }
+            | Self::ResourceNotFound { reason, .. }
+            | Self::NotAcceptable { reason }
+            | Self::VersionConflict { reason, .. }
+            | Self::CircuitBreaking { reason, .. }
+            | Self::RejectedExecution { reason }
+            | Self::Internal { reason, .. }
+            | Self::StorageCorruption { reason, .. }
+            | Self::Io { reason, .. }
+            | Self::UnavailableShards { reason, .. }
+            | Self::ClusterManagerNotDiscovered { reason }
+            | Self::ServiceUnavailable { reason }
+            | Self::TaskCancelled { reason }
+            | Self::Timeout { reason }
+            | Self::AggregationExecution { reason }
+            | Self::TooComplexToDeterminize { reason } => Cow::Borrowed(reason.as_str()),
+            Self::IndexNotFound { index, .. } => Cow::Owned(format!("no such index [{index}]")),
+            Self::DocumentMissing { doc_id, .. } => {
+                Cow::Owned(format!("[{doc_id}]: document missing"))
+            }
+            Self::StaleWriteIndex {
+                data_stream,
+                expected_generation,
+                current_generation,
+                current_write_index,
+            } => Cow::Owned(format!(
+                "data stream [{data_stream}] write index generation mismatch: expected [{expected_generation}], current [{current_generation}] (current write index [{current_write_index}])"
+            )),
+        }
+    }
+
+    /// Converts this error into an OpenSearch 3.10.1-compatible [`OpenSearchErrorEnvelope`].
+    #[must_use]
+    pub fn to_envelope(&self) -> OpenSearchErrorEnvelope {
+        let mut root_cause =
+            RootCause::new(self.error_type(), self.formatted_reason().into_owned());
+        let mut outer_cause: Option<Box<CausedBy>> = None;
+
+        match self {
+            Self::IllegalArgument { .. }
+            | Self::ActionRequestValidation { .. }
+            | Self::Unauthorized { .. }
+            | Self::Forbidden { .. }
+            | Self::NotAcceptable { .. }
+            | Self::RejectedExecution { .. }
+            | Self::ClusterManagerNotDiscovered { .. }
+            | Self::ServiceUnavailable { .. }
+            | Self::TaskCancelled { .. }
+            | Self::Timeout { .. }
+            | Self::AggregationExecution { .. }
+            | Self::TooComplexToDeterminize { .. } => {}
+            Self::Parsing {
+                line,
+                col,
+                caused_by,
+                ..
+            } => {
+                root_cause.line = *line;
+                root_cause.col = *col;
+                outer_cause = caused_by.clone();
+            }
+            Self::MapperParsing {
+                index, caused_by, ..
+            } => {
+                root_cause.index = index.clone();
+                outer_cause = caused_by.clone();
+            }
+            Self::StrictDynamicMapping { index, .. } => {
+                root_cause.index = index.clone();
+            }
+            Self::ResourceAlreadyExists {
+                resource_type,
+                resource_id,
+                index_uuid,
+                ..
+            } => {
+                root_cause.resource_type = Some(resource_type.clone());
+                root_cause.resource_id = Some(resource_id.clone());
+                root_cause.index_uuid = index_uuid.clone();
+                if resource_type == "index" || resource_type == "index_or_alias" {
+                    root_cause.index = Some(resource_id.clone());
+                }
+            }
+            Self::InvalidIndexName { index, .. } => {
+                root_cause.index = Some(index.clone());
+            }
+            Self::ClusterBlock { index, .. } => {
+                root_cause.index = index.clone();
+            }
+            Self::IndexNotFound { index, index_uuid } => {
+                root_cause.resource_type = Some("index_or_alias".to_owned());
+                root_cause.resource_id = Some(index.clone());
+                root_cause.index_uuid =
+                    Some(index_uuid.clone().unwrap_or_else(|| "_na_".to_owned()));
+                root_cause.index = Some(index.clone());
+            }
+            Self::DocumentMissing {
+                index,
+                index_uuid,
+                shard,
+                ..
+            }
+            | Self::VersionConflict {
+                index,
+                index_uuid,
+                shard,
+                ..
+            }
+            | Self::UnavailableShards {
+                index,
+                index_uuid,
+                shard,
+                ..
+            } => {
+                root_cause.index_uuid = index_uuid.clone();
+                root_cause.shard = shard.map(|s| s.as_u32().to_string());
+                root_cause.index = Some(index.clone());
+            }
+            Self::ResourceNotFound {
+                resource_type,
+                resource_id,
+                ..
+            } => {
+                root_cause.resource_type = Some(resource_type.clone());
+                root_cause.resource_id = Some(resource_id.clone());
+            }
+            Self::StaleWriteIndex {
+                data_stream,
+                current_write_index,
+                ..
+            } => {
+                root_cause.resource_type = Some("data_stream".to_owned());
+                root_cause.resource_id = Some(data_stream.clone());
+                root_cause.index = Some(current_write_index.clone());
+            }
+            Self::CircuitBreaking {
+                bytes_wanted,
+                bytes_limit,
+                durability,
+                ..
+            } => {
+                root_cause.bytes_wanted = Some(*bytes_wanted);
+                root_cause.bytes_limit = Some(*bytes_limit);
+                root_cause.durability = durability.clone();
+            }
+            Self::Internal { caused_by, .. }
+            | Self::StorageCorruption { caused_by, .. }
+            | Self::Io { caused_by, .. } => {
+                outer_cause = caused_by.clone();
+            }
+        }
+
+        OpenSearchErrorEnvelope {
+            error: OpenSearchErrorBody::from_root_cause(root_cause, outer_cause),
+            status: self.status_code(),
+        }
+    }
+}
+
+impl From<&QuorixError> for OpenSearchErrorEnvelope {
+    fn from(err: &QuorixError) -> Self {
+        err.to_envelope()
+    }
+}
+
+impl From<QuorixError> for OpenSearchErrorEnvelope {
+    fn from(err: QuorixError) -> Self {
+        err.to_envelope()
+    }
+}
+
+impl From<std::io::Error> for QuorixError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        }
+    }
+}
+
+impl fmt::Display for QuorixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({}): {}",
+            self.error_type(),
+            self.status_code(),
+            self.formatted_reason()
+        )
+    }
+}
+
+impl Error for QuorixError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorix_error_size_stays_under_clippy_threshold() {
+        assert!(
+            std::mem::size_of::<QuorixError>() < 128,
+            "QuorixError grew to {} bytes",
+            std::mem::size_of::<QuorixError>()
+        );
+    }
+
+    #[test]
+    fn golden_400_bad_request_envelopes() {
+        let parsing = QuorixError::Parsing {
+            reason: "unknown query [bogus]".to_owned(),
+            line: Some(4),
+            col: Some(12),
+            caused_by: None,
+        };
+        let parsing_env = parsing.to_envelope();
+        let parsing_json = parsing_env.to_json_string().expect("serialize 400 parsing");
+        assert_eq!(
+            parsing_json,
+            r#"{"error":{"root_cause":[{"type":"parsing_exception","reason":"unknown query [bogus]","line":4,"col":12}],"type":"parsing_exception","reason":"unknown query [bogus]","line":4,"col":12},"status":400}"#
+        );
+
+        let mapper = QuorixError::MapperParsing {
+            reason: "failed to parse field [count] of type [long]".to_owned(),
+            index: Some("orders".to_owned()),
+            caused_by: Some(Box::new(CausedBy::new(
+                "illegal_argument_exception",
+                "For input string: \"abc\"",
+            ))),
+        };
+        let mapper_env = OpenSearchErrorEnvelope::from(&mapper);
+        let mapper_json = mapper_env.to_json_string().expect("serialize 400 mapper");
+        assert_eq!(
+            mapper_json,
+            r#"{"error":{"root_cause":[{"type":"mapper_parsing_exception","reason":"failed to parse field [count] of type [long]","index":"orders"}],"type":"mapper_parsing_exception","reason":"failed to parse field [count] of type [long]","index":"orders","caused_by":{"type":"illegal_argument_exception","reason":"For input string: \"abc\""}},"status":400}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&mapper_json).expect("valid json");
+        assert_eq!(parsed["status"], 400);
+        assert!(parsed["error"].get("shard").is_none());
+        assert!(parsed["error"].get("bytes_wanted").is_none());
+
+        let illegal = QuorixError::IllegalArgument {
+            reason: "routing_num_shards must be > 0".to_owned(),
+        };
+        assert_eq!(illegal.status_code(), 400);
+        assert_eq!(
+            illegal.to_envelope().to_json_string().expect("400 illegal"),
+            r#"{"error":{"root_cause":[{"type":"illegal_argument_exception","reason":"routing_num_shards must be > 0"}],"type":"illegal_argument_exception","reason":"routing_num_shards must be > 0"},"status":400}"#
+        );
+    }
+
+    #[test]
+    fn golden_400_strict_dynamic_mapping_envelope() {
+        let err = QuorixError::StrictDynamicMapping {
+            reason: "mapping set to strict, dynamic introduction of [extra_field] within [_doc] is not allowed".to_owned(),
+            index: Some("orders".to_owned()),
+        };
+        assert_eq!(err.status_code(), 400);
+        assert_eq!(err.error_type(), "strict_dynamic_mapping_exception");
+        assert!(err.to_string().contains("strict_dynamic_mapping_exception"));
+
+        let env = err.to_envelope();
+        let json = env
+            .to_json_string()
+            .expect("serialize 400 strict_dynamic_mapping");
+        assert_eq!(
+            json,
+            r#"{"error":{"root_cause":[{"type":"strict_dynamic_mapping_exception","reason":"mapping set to strict, dynamic introduction of [extra_field] within [_doc] is not allowed","index":"orders"}],"type":"strict_dynamic_mapping_exception","reason":"mapping set to strict, dynamic introduction of [extra_field] within [_doc] is not allowed","index":"orders"},"status":400}"#
+        );
+        let round_trip: OpenSearchErrorEnvelope =
+            serde_json::from_str(&json).expect("round-trip 400 strict_dynamic_mapping");
+        assert_eq!(round_trip, env);
+
+        let no_index = QuorixError::StrictDynamicMapping {
+            reason:
+                "mapping set to strict, dynamic introduction of [foo] within [_doc] is not allowed"
+                    .to_owned(),
+            index: None,
+        };
+        let no_index_json = no_index
+            .to_envelope()
+            .to_json_string()
+            .expect("serialize strict_dynamic_mapping without index");
+        assert!(!no_index_json.contains("\"index\""));
+    }
+
+    #[test]
+    fn golden_404_not_found_envelopes() {
+        let missing_index = QuorixError::IndexNotFound {
+            index: "my-index-name".to_owned(),
+            index_uuid: None,
+        };
+        let json = missing_index
+            .to_envelope()
+            .to_json_string()
+            .expect("serialize 404 index_not_found");
+        assert_eq!(
+            json,
+            r#"{"error":{"root_cause":[{"type":"index_not_found_exception","reason":"no such index [my-index-name]","resource.type":"index_or_alias","resource.id":"my-index-name","index_uuid":"_na_","index":"my-index-name"}],"type":"index_not_found_exception","reason":"no such index [my-index-name]","resource.type":"index_or_alias","resource.id":"my-index-name","index_uuid":"_na_","index":"my-index-name"},"status":404}"#
+        );
+        let round_trip: OpenSearchErrorEnvelope =
+            serde_json::from_str(&json).expect("round-trip 404");
+        assert_eq!(round_trip, missing_index.to_envelope());
+
+        let missing_doc = QuorixError::DocumentMissing {
+            index: "logs".to_owned(),
+            index_uuid: Some("abc123".to_owned()),
+            shard: Some(ShardId::new(2)),
+            doc_id: "doc-42".to_owned(),
+        };
+        assert_eq!(
+            missing_doc.to_envelope().to_json_string().expect("404 doc"),
+            r#"{"error":{"root_cause":[{"type":"document_missing_exception","reason":"[doc-42]: document missing","index_uuid":"abc123","shard":"2","index":"logs"}],"type":"document_missing_exception","reason":"[doc-42]: document missing","index_uuid":"abc123","shard":"2","index":"logs"},"status":404}"#
+        );
+    }
+
+    #[test]
+    fn golden_409_conflict_envelope() {
+        let conflict = QuorixError::VersionConflict {
+            index: "your-index-name".to_owned(),
+            index_uuid: Some("F3exampleUUID".to_owned()),
+            shard: Some(ShardId::new(0)),
+            reason: "[doc-id]: version conflict, required seqNo [10], primary term [1]. current document has seqNo [11] and primary term [1]".to_owned(),
+        };
+        let json = conflict
+            .to_envelope()
+            .to_json_string()
+            .expect("serialize 409 conflict");
+        assert_eq!(
+            json,
+            r#"{"error":{"root_cause":[{"type":"version_conflict_engine_exception","reason":"[doc-id]: version conflict, required seqNo [10], primary term [1]. current document has seqNo [11] and primary term [1]","index_uuid":"F3exampleUUID","shard":"0","index":"your-index-name"}],"type":"version_conflict_engine_exception","reason":"[doc-id]: version conflict, required seqNo [10], primary term [1]. current document has seqNo [11] and primary term [1]","index_uuid":"F3exampleUUID","shard":"0","index":"your-index-name"},"status":409}"#
+        );
+    }
+
+    #[test]
+    fn golden_429_rate_limit_envelopes() {
+        let breaker = QuorixError::CircuitBreaking {
+            reason: "[parent] Data too large, data for [<http_request>] would be [1073741824/1gb], which is larger than the limit of [751619276/716.8mb]".to_owned(),
+            bytes_wanted: 1_073_741_824,
+            bytes_limit: 751_619_276,
+            durability: Some("TRANSIENT".to_owned()),
+        };
+        let json = breaker
+            .to_envelope()
+            .to_json_string()
+            .expect("serialize 429 breaker");
+        assert_eq!(
+            json,
+            r#"{"error":{"root_cause":[{"type":"circuit_breaking_exception","reason":"[parent] Data too large, data for [<http_request>] would be [1073741824/1gb], which is larger than the limit of [751619276/716.8mb]","bytes_wanted":1073741824,"bytes_limit":751619276,"durability":"TRANSIENT"}],"type":"circuit_breaking_exception","reason":"[parent] Data too large, data for [<http_request>] would be [1073741824/1gb], which is larger than the limit of [751619276/716.8mb]","bytes_wanted":1073741824,"bytes_limit":751619276,"durability":"TRANSIENT"},"status":429}"#
+        );
+
+        let rejected = QuorixError::RejectedExecution {
+            reason: "rejected execution of coordinating operation".to_owned(),
+        };
+        assert_eq!(
+            rejected
+                .to_envelope()
+                .to_json_string()
+                .expect("serialize 429 rejected"),
+            r#"{"error":{"root_cause":[{"type":"es_rejected_execution_exception","reason":"rejected execution of coordinating operation"}],"type":"es_rejected_execution_exception","reason":"rejected execution of coordinating operation"},"status":429}"#
+        );
+    }
+
+    #[test]
+    fn golden_500_internal_and_caused_by_envelopes() {
+        let internal = QuorixError::Internal {
+            reason: "unexpected shard state".to_owned(),
+            caused_by: Some(Box::new(CausedBy::new(
+                "illegal_state_exception",
+                "writer already closed",
+            ))),
+        };
+        let json = internal
+            .to_envelope()
+            .to_json_string()
+            .expect("serialize 500 internal");
+        assert_eq!(
+            json,
+            r#"{"error":{"root_cause":[{"type":"internal_server_error","reason":"unexpected shard state"}],"type":"internal_server_error","reason":"unexpected shard state","caused_by":{"type":"illegal_state_exception","reason":"writer already closed"}},"status":500}"#
+        );
+
+        let corrupt = QuorixError::StorageCorruption {
+            reason: "segment footer xxh3 mismatch".to_owned(),
+            caused_by: Some(Box::new(
+                CausedBy::new("corrupt_index_exception", "checksum failed in seg_01")
+                    .with_cause(CausedBy::new("eof_exception", "unexpected EOF")),
+            )),
+        };
+        let corrupt_bytes = corrupt
+            .to_envelope()
+            .to_json_vec()
+            .expect("serialize 500 corrupt vec");
+        assert_eq!(
+            String::from_utf8(corrupt_bytes).expect("utf8"),
+            r#"{"error":{"root_cause":[{"type":"corrupt_index_exception","reason":"segment footer xxh3 mismatch"}],"type":"corrupt_index_exception","reason":"segment footer xxh3 mismatch","caused_by":{"type":"corrupt_index_exception","reason":"checksum failed in seg_01","caused_by":{"type":"eof_exception","reason":"unexpected EOF"}}},"status":500}"#
+        );
+    }
+
+    #[test]
+    fn remaining_status_codes_and_traits_work() {
+        let cases = [
+            (
+                QuorixError::ActionRequestValidation {
+                    reason: "Validation Failed: 1: no requests added;".to_owned(),
+                },
+                400,
+                "action_request_validation_exception",
+            ),
+            (
+                QuorixError::ResourceAlreadyExists {
+                    resource_type: "index".to_owned(),
+                    resource_id: "logs".to_owned(),
+                    index_uuid: Some("uuid1".to_owned()),
+                    reason: "index [logs/uuid1] already exists".to_owned(),
+                },
+                400,
+                "resource_already_exists_exception",
+            ),
+            (
+                QuorixError::InvalidIndexName {
+                    index: "Logs".to_owned(),
+                    reason: "Invalid index name [Logs], must be lowercase".to_owned(),
+                },
+                400,
+                "invalid_index_name_exception",
+            ),
+            (
+                QuorixError::Unauthorized {
+                    reason: "Unauthorized".to_owned(),
+                },
+                401,
+                "security_exception",
+            ),
+            (
+                QuorixError::Forbidden {
+                    reason: "no permissions for [indices:data/read/search]".to_owned(),
+                },
+                403,
+                "security_exception",
+            ),
+            (
+                QuorixError::ClusterBlock {
+                    reason: "index [logs] blocked by: [FORBIDDEN/12/index read-only]".to_owned(),
+                    index: Some("logs".to_owned()),
+                },
+                403,
+                "cluster_block_exception",
+            ),
+            (
+                QuorixError::ResourceNotFound {
+                    resource_type: "snapshot".to_owned(),
+                    resource_id: "snap-1".to_owned(),
+                    reason: "snapshot [snap-1] is missing".to_owned(),
+                },
+                404,
+                "resource_not_found_exception",
+            ),
+            (
+                QuorixError::NotAcceptable {
+                    reason: "Content-Type header [text/plain] is not supported".to_owned(),
+                },
+                406,
+                "not_acceptable_exception",
+            ),
+            (
+                QuorixError::UnavailableShards {
+                    index: "logs".to_owned(),
+                    index_uuid: Some("uuid1".to_owned()),
+                    shard: Some(ShardId::new(1)),
+                    reason: "[logs][1] primary shard is not active".to_owned(),
+                },
+                503,
+                "unavailable_shards_exception",
+            ),
+            (
+                QuorixError::ClusterManagerNotDiscovered {
+                    reason: "ClusterManagerNotDiscoveredException".to_owned(),
+                },
+                503,
+                "cluster_manager_not_discovered_exception",
+            ),
+            (
+                QuorixError::ServiceUnavailable {
+                    reason: "node is shutting down".to_owned(),
+                },
+                503,
+                "service_unavailable_exception",
+            ),
+            (
+                QuorixError::AggregationExecution {
+                    reason: "Invalid pipeline aggregation buckets_path".to_owned(),
+                },
+                400,
+                "aggregation_execution_exception",
+            ),
+            (
+                QuorixError::TooComplexToDeterminize {
+                    reason: "Determinizing automaton would result in too many states".to_owned(),
+                },
+                400,
+                "too_complex_to_determinize_exception",
+            ),
+        ];
+
+        for (err, expected_status, expected_type) in cases {
+            assert_eq!(err.status_code(), expected_status);
+            assert_eq!(err.error_type(), expected_type);
+            let display = err.to_string();
+            assert!(display.contains(expected_type));
+            let env = OpenSearchErrorEnvelope::from(err.clone());
+            assert_eq!(env.status, expected_status);
+            assert_eq!(env.error.error_type, expected_type);
+            assert_eq!(env.error.root_cause.len(), 1);
+            let _: &dyn Error = &err;
+        }
+
+        let io_err = QuorixError::from(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        ));
+        assert_eq!(io_err.status_code(), 500);
+        assert_eq!(io_err.error_type(), "io_exception");
+        assert!(io_err.to_string().contains("access denied"));
+    }
+}

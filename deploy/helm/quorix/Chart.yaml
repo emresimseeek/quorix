@@ -1,0 +1,14 @@
+apiVersion: v2
+name: quorix
+description: Quorix — zero-JVM Rust search engine (OpenSearch 3.10.1 / Lucene 10.6.0 compatible)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - search
+  - opensearch
+  - quorix
+  - rust
+home: https://github.com/emresimseeek/quorix
+sources:
+  - https://github.com/emresimseeek/quorix

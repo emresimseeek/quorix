@@ -1,0 +1,32 @@
+[package]
+name = "quorix-vector"
+description = "4-bitplane VPOPCNTDQ HNSW, FastScan IVF, Filtered-DiskANN .qvec, and RaBitQ."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quorix-common.workspace = true
+quorix-storage.workspace = true
+roaring.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[dev-dependencies]
+criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
+tokio = { workspace = true, features = ["rt"] }
+
+[[bench]]
+name = "simd_kernels"
+harness = false
+
+[[bench]]
+name = "fastscan_bench"
+harness = false
+
+[lints]
+workspace = true

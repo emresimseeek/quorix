@@ -1,0 +1,80 @@
+description: OpenAPI story covering templates, data stream, ingest pipeline, rollover, search+aggs, close/open, and cleanup.
+prologues:
+  - synopsis: Install composable index template with data_stream
+    path: /_index_template/p2_story_tpl
+    method: PUT
+    payload:
+      index_patterns: ["p2-story-*"]
+      data_stream: {}
+      template:
+        mappings:
+          properties:
+            "@timestamp": { type: date }
+            service: { type: keyword }
+            latency_ms: { type: long }
+            message: { type: text }
+    status: 200
+  - synopsis: Install ingest pipeline
+    path: /_ingest/pipeline/p2_story_pipe
+    method: PUT
+    payload:
+      processors:
+        - lowercase: { field: service }
+        - set: { field: ingested, value: true }
+    status: 200
+chapters:
+  - synopsis: Create data stream
+    path: /_data_stream/p2-story-svc
+    method: PUT
+    response:
+      status: 200
+      payload:
+        acknowledged: true
+  - synopsis: Bulk ingest through pipeline
+    path: /_bulk?pipeline=p2_story_pipe&refresh=true
+    method: POST
+    payload:
+      - { create: { _index: p2-story-svc } }
+      - { "@timestamp": "2026-12-20T01:00:00Z", service: "API", latency_ms: 12, message: "ok" }
+      - { create: { _index: p2-story-svc } }
+      - { "@timestamp": "2026-12-20T01:01:00Z", service: "API", latency_ms: 18, message: "ok" }
+    response:
+      status: 200
+      payload:
+        errors: false
+  - synopsis: Rollover data stream
+    path: /p2-story-svc/_rollover
+    method: POST
+    response:
+      status: 200
+      payload:
+        rolled_over: true
+  - synopsis: Search with metric and terms aggregations
+    path: /p2-story-svc/_search
+    method: POST
+    payload:
+      size: 0
+      aggs:
+        avg_lat: { avg: { field: latency_ms } }
+        by_svc: { terms: { field: service } }
+    response:
+      status: 200
+      payload:
+        hits:
+          total:
+            value: 2
+        aggregations:
+          avg_lat:
+            value: 15.0
+          by_svc:
+            doc_count_error_upper_bound: 0
+epilogues:
+  - synopsis: Delete data stream
+    path: /_data_stream/p2-story-svc
+    method: DELETE
+  - synopsis: Delete index template
+    path: /_index_template/p2_story_tpl
+    method: DELETE
+  - synopsis: Delete ingest pipeline
+    path: /_ingest/pipeline/p2_story_pipe
+    method: DELETE

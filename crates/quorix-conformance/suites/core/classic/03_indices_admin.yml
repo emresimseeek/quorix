@@ -1,0 +1,70 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: p1_admin_idx
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+---
+"all 12 indices admin operations succeed":
+  - do:
+      indices.exists:
+        index: p1_admin_idx
+  - is_true: ""
+  - do:
+      indices.get:
+        index: p1_admin_idx
+  - is_true: p1_admin_idx
+  - do:
+      indices.put_mapping:
+        index: p1_admin_idx
+        body:
+          properties:
+            title:
+              type: text
+            views:
+              type: integer
+  - is_true: acknowledged
+  - do:
+      indices.get_mapping:
+        index: p1_admin_idx
+  - match:
+      p1_admin_idx.mappings.properties.title.type: text
+  - do:
+      indices.put_settings:
+        index: p1_admin_idx
+        body:
+          index:
+            refresh_interval: "2s"
+  - is_true: acknowledged
+  - do:
+      indices.get_settings:
+        index: p1_admin_idx
+  - is_true: p1_admin_idx.settings
+  - do:
+      indices.refresh:
+        index: p1_admin_idx
+  - is_true: _shards
+  - do:
+      indices.flush:
+        index: p1_admin_idx
+  - is_true: _shards
+  - do:
+      indices.stats:
+        index: p1_admin_idx
+  - is_true: _all
+  - do:
+      indices.analyze:
+        index: p1_admin_idx
+        body:
+          analyzer: standard
+          text: "Quorix Rust Analyzer"
+  - length:
+      tokens: 3
+---
+teardown:
+  - do:
+      indices.delete:
+        index: p1_admin_idx

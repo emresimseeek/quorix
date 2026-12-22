@@ -1,0 +1,182 @@
+//! Entry point for the `quorix` binary with platform-aware global allocator wiring
+//! and graceful `SIGTERM` / `SIGINT` drain.
+
+#![deny(unsafe_code)]
+
+use std::process::ExitCode;
+
+use quorix_cli::{
+    CliAction, NodeConfig, QuorixNode, diagnose_config_file, diagnose_opensearch_config,
+    execute_health_command, execute_keystore_command, execute_migrate_command,
+    format_config_diagnostics, help_text, parse_cli_args, version_banner,
+};
+
+#[cfg(all(feature = "allocator-jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(
+    feature = "allocator-mimalloc",
+    not(feature = "allocator-jemalloc"),
+    not(all(target_arch = "aarch64", target_env = "musl"))
+))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Idle time of a tokio blocking-pool thread before it exits. An exiting thread hands its heap
+/// pages back to the allocator, so this bounds how long a finished `_bulk` request keeps pages
+/// parked in a thread nobody collects.
+const BLOCKING_THREAD_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() -> ExitCode {
+    quorix_cli::alloc_trim::configure();
+    quorix_cli::alloc_trim::install();
+    let action = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(action) => action,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match action {
+        CliAction::Version => {
+            println!("{}", version_banner());
+            ExitCode::SUCCESS
+        }
+        CliAction::Help => {
+            print!("{}", help_text());
+            ExitCode::SUCCESS
+        }
+        CliAction::Keystore(cmd) => match execute_keystore_command(cmd) {
+            Ok(out) => {
+                print!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        CliAction::CheckConfig(args) => {
+            let report = match &args.config_path {
+                Some(path) => diagnose_config_file(path),
+                None => diagnose_opensearch_config(""),
+            };
+            match report {
+                Ok(report) => {
+                    if args.json {
+                        match serde_json::to_string_pretty(&report) {
+                            Ok(json) => println!("{json}"),
+                            Err(err) => {
+                                eprintln!("error: failed to serialize config diagnostics: {err}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    } else {
+                        print!("{}", format_config_diagnostics(&report));
+                    }
+                    ExitCode::from(report.exit_code())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        CliAction::Health(args) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("error: failed to build tokio runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            ExitCode::from(runtime.block_on(execute_health_command(args)))
+        }
+        CliAction::Migrate(cmd) => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("error: failed to build tokio runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(execute_migrate_command(cmd)) {
+                Ok(out) => {
+                    print!("{}", out.stdout);
+                    ExitCode::from(out.exit_code)
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        CliAction::Run(args) => {
+            let config = match NodeConfig::load(&args) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
+                .on_thread_park(|| {
+                    quorix_common::memory_trim::run_requested_collect();
+                })
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("error: failed to build tokio runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(run_node(config)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+async fn run_node(config: NodeConfig) -> quorix_common::QuorixResult<()> {
+    let drain_timeout = config.shutdown_drain_timeout;
+    let node = QuorixNode::start(config).await?;
+    wait_for_shutdown_signal().await;
+    node.shutdown_gracefully(drain_timeout).await
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}

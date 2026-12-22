@@ -1,0 +1,144 @@
+# syntax=docker/dockerfile:1.7
+#
+# Multi-stage image for `ghcr.io/emresimseeek/quorix-ml:<version>-cuda`.
+#
+# The runtime stage is based on NVIDIA CUDA 12.4.1 runtime on Ubuntu 22.04 (glibc 2.35),
+# which is compatible with the portable glibc 2.28 `quorix` binary. ONNX Runtime GPU
+# shared libraries are bundled so `quorix-ml` can dynamically load `ort` (`dlopen`) with
+# the CUDA and TensorRT execution providers without hard-linking libonnxruntime.
+
+ARG RUST_VERSION=1.100.1
+ARG RUSTUP_VERSION=1.29.3
+ARG ORT_VERSION=1.20.1
+ARG QUORIX_VERSION=1.0.0
+
+# ---------------------------------------------------------------------------------------
+# Stage 1: fetch ONNX Runtime GPU shared libraries
+# ---------------------------------------------------------------------------------------
+FROM debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS ort-gpu
+
+ARG ORT_VERSION
+ARG TARGETARCH=amd64
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/onnxruntime
+
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64|x86_64) ort_arch="x64" ;; \
+        arm64|aarch64) ort_arch="aarch64" ;; \
+        *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL \
+        "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ort_arch}-gpu-${ORT_VERSION}.tgz" \
+        -o /tmp/onnxruntime-gpu.tgz; \
+    tar -xzf /tmp/onnxruntime-gpu.tgz --strip-components=1 -C /opt/onnxruntime; \
+    rm -f /tmp/onnxruntime-gpu.tgz; \
+    test -f /opt/onnxruntime/lib/libonnxruntime.so; \
+    test -f /opt/onnxruntime/lib/libonnxruntime_providers_cuda.so; \
+    test -f /opt/onnxruntime/lib/libonnxruntime_providers_tensorrt.so; \
+    test -f /opt/onnxruntime/lib/libonnxruntime_providers_shared.so
+
+# ---------------------------------------------------------------------------------------
+# Stage 2: quorix --features onnx build stage (quorix-ml onnx + quorix CLI binary)
+# ---------------------------------------------------------------------------------------
+FROM almalinux:8.10-20261114@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342 AS quorix-onnx-build
+
+ARG RUST_VERSION
+ARG RUSTUP_VERSION
+ARG CARGO_FEATURES=onnx
+
+# AlmaLinux 8 ships glibc 2.28, which sets the symbol floor of the binary.
+RUN dnf install -y --setopt=install_weak_deps=False ca-certificates gcc gcc-c++ make binutils pkgconf-pkg-config \
+    && dnf clean all
+
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "${arch}" in \
+        x86_64) sum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
+        aarch64) sum=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;; \
+        *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${arch}-unknown-linux-gnu/rustup-init"; \
+    echo "${sum}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}"; \
+    rm /tmp/rustup-init
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY xtask ./xtask
+COPY proto ./proto
+COPY config ./config
+COPY benches ./benches
+
+# Build the dynamic ONNX Runtime-enabled `quorix-ml` artifact and the `quorix` binary.
+# `quorix-ml` uses `ort` with `load-dynamic`, so no libonnxruntime is linked at build time.
+RUN cargo build --release --locked -p quorix-ml --features "${CARGO_FEATURES}" \
+    && cargo build --release --locked -p quorix-cli --bin quorix \
+    && ./target/release/quorix --version \
+    && ./target/release/quorix --help >/dev/null
+
+# ---------------------------------------------------------------------------------------
+# Stage 3: minimal CUDA/glibc runtime image
+# ---------------------------------------------------------------------------------------
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04@sha256:517da2300c184c9999ec203c2665244bdebd3578d12fcc7065e83667932643d9 AS quorix-ml-runtime
+
+ARG QUORIX_VERSION
+ARG ORT_VERSION
+
+LABEL org.opencontainers.image.title="quorix-ml-cuda" \
+      org.opencontainers.image.description="Quorix local ML inference runtime with CUDA/TensorRT ONNX Runtime providers" \
+      org.opencontainers.image.version="${QUORIX_VERSION}" \
+      org.opencontainers.image.ref.name="ghcr.io/emresimseeek/quorix-ml:${QUORIX_VERSION}-cuda" \
+      org.opencontainers.image.source="https://github.com/emresimseeek/quorix" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      com.nvidia.cuda.version="12.4.1" \
+      com.microsoft.onnxruntime.version="${ORT_VERSION}" \
+      io.quorix.runtime.libc="glibc-2.28" \
+      io.quorix.runtime.seccomp="io_uring-fallback-safe"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libgomp1 \
+        libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system --gid 1000 quorix \
+    && useradd --system --uid 1000 --gid quorix \
+        --home-dir /var/lib/quorix --shell /usr/sbin/nologin quorix \
+    && mkdir -p /opt/onnxruntime/lib /var/lib/quorix /etc/quorix \
+    && chown -R quorix:quorix /var/lib/quorix /etc/quorix
+
+COPY --from=ort-gpu /opt/onnxruntime/lib /opt/onnxruntime/lib
+COPY --from=quorix-onnx-build /src/target/release/quorix /usr/local/bin/quorix
+COPY docker/ml/entrypoint.sh /usr/local/bin/quorix-ml-entrypoint
+
+RUN chmod 0755 /usr/local/bin/quorix /usr/local/bin/quorix-ml-entrypoint \
+    && ln -sf /opt/onnxruntime/lib/libonnxruntime.so /usr/local/lib/libonnxruntime.so \
+    && ldconfig
+
+ENV ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so \
+    LD_LIBRARY_PATH=/opt/onnxruntime/lib:${LD_LIBRARY_PATH} \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+USER quorix
+WORKDIR /var/lib/quorix
+
+EXPOSE 9200 9300 9301
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+    CMD ["/usr/local/bin/quorix-ml-entrypoint", "healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/quorix-ml-entrypoint"]
+CMD ["quorix", "-E", "network.host=0.0.0.0", "-E", "quorix.insecure.allow_remote=true", "-E", "path.data=/var/lib/quorix/data"]

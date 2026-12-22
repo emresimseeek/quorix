@@ -1,0 +1,171 @@
+//! Raw hyper 1.x HTTP server, Priority OpenAPI DFA router, sonic-rs SAX, and response encoders.
+
+#![deny(unsafe_code)]
+
+pub use hyper::header::{HeaderValue, LOCATION};
+pub use hyper::{Method, Response, StatusCode};
+
+pub mod admin_handler;
+pub mod cat_list;
+pub mod cat_list_handler;
+pub mod cluster_alloc_handler;
+pub mod cluster_extra_handler;
+pub mod compression;
+pub mod core_extra_handler;
+pub mod core_handler;
+pub mod data_stream_handler;
+mod durable_state;
+pub mod engine;
+pub mod filter_path;
+pub mod handshake;
+pub mod indices_ops;
+pub mod indices_ops_handler;
+pub mod ingest;
+pub mod ingest_handler;
+pub mod ingestion_handler;
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub mod ism_live_backend;
+pub mod json_out;
+pub mod knn_handler;
+mod lucene_string;
+pub mod metrics_handler;
+pub mod ml_handler;
+pub mod neural_handler;
+pub mod otlp_tracer;
+pub mod params;
+pub mod pprof_handler;
+pub mod remote_store_handler;
+pub mod router;
+pub mod sax;
+pub mod scripts_handler;
+pub mod search_dsl;
+pub mod search_pipeline_handler;
+pub mod security_api_handler;
+pub mod security_gate;
+pub mod segment_sink;
+pub mod server;
+pub mod snapshot_handler;
+pub mod sql_ppl_handler;
+pub mod templates_handler;
+pub mod tls_handler;
+pub mod xcontent;
+
+pub use admin_handler::{
+    AdminHttpHandler, CORE_IMPLEMENTED_GROUPS, EXTENDED_IMPLEMENTED_GROUPS, UnifiedHttpHandler,
+};
+pub use cluster_extra_handler::{
+    ClusterAdminState, DecommissionAwarenessStatus, VotingConfigExclusion,
+    match_cluster_extra_route,
+};
+pub use compression::{
+    CompressionError, ContentEncoding, append_vary_header, compress_response_body,
+    decompress_request_body, negotiate_response_encoding, negotiate_response_encoding_str,
+    parse_content_encoding,
+};
+pub use core_handler::{CoreHttpHandler, NotImplementedHandler};
+pub use engine::{
+    BOOL_MAX_CLAUSE_COUNT_SETTING, ClusterSettings, DEFAULT_BOOL_MAX_CLAUSE_COUNT,
+    DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS, DataStreamStats, DocSnapshot,
+    EngineCountResult, EngineMetadataStore, EngineSearchResult, IndexStats, IndexSummary,
+    MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodePersistence, NodeStats, RefreshPolicy,
+    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry,
+    WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
+};
+pub use filter_path::{FilterPath, filter_json_response, format_json_pretty};
+pub use handshake::{
+    LUCENE_COMPAT_VERSION, MINIMUM_INDEX_COMPATIBILITY_VERSION, MINIMUM_WIRE_COMPATIBILITY_VERSION,
+    NodeHandshakeInfo, NotImplementedFallback, OPENSEARCH_BUILD_TYPE, OPENSEARCH_COMPAT_VERSION,
+    OPENSEARCH_DISTRIBUTION, OPENSEARCH_TAGLINE, OpenSearchVersionInfo, QUORIX_CRATE_VERSION,
+    QUORIX_VERSION_HEADER, RootInfoHandler,
+};
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub use ism_live_backend::{SingleNodeIsmBackend, SingleNodeIsmClock};
+pub use metrics_handler::{
+    HttpMetrics, OPENMETRICS_CONTENT_TYPE, ObservabilityAccess, ObservabilitySecurityPolicy,
+    PROMETHEUS_CONTENT_TYPE, QUORIX_ROLES_HEADER, handle_prometheus_metrics,
+    match_prometheus_route, negotiate_openmetrics, read_process_rss_bytes,
+    render_prometheus_metrics,
+};
+pub use otlp_tracer::{
+    OtlpEndpoint, OtlpSpan, OtlpTracer, OtlpTracerStats, TRACEPARENT_HEADER, W3C_TRACE_TLV_LEN,
+    W3cTraceTlv, encode_otlp_traces_json, extract_traceparent, generate_span_id, generate_trace_id,
+    inject_traceparent,
+};
+pub use params::{
+    BodyResolutionError, CorsConfig, DEFAULT_CORS_ALLOW_HEADERS, DEFAULT_CORS_ALLOW_METHODS,
+    DEFAULT_CORS_MAX_AGE_SECS, GlobalQueryParams, ResolvedRequestBody, SupportedContentType,
+    X_OPAQUE_ID_HEADER, parse_supported_content_type, percent_decode_query_component,
+    resolve_request_body, validate_http_content_type,
+};
+pub use pprof_handler::{
+    CooperativeProfiler, ProfileFormat, handle_pprof_heap, handle_pprof_profile, match_pprof_route,
+    render_folded_stacks, render_svg_flamegraph,
+};
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+pub use quorix_plugins::AD_API_OPERATIONS;
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+pub use quorix_plugins::ALERTING_API_OPERATIONS;
+pub use router::{
+    CORE_ROUTE_COUNT, HttpMethod, MAX_PATH_DEPTH, MAX_PATH_PARAMS, MethodMask, NAMESPACE_COUNT,
+    OPENAPI_ROUTES, OPENAPI_SPEC_SHA256, OPERATION_COUNT, PathParam, PathParams, PriorityDfaRouter,
+    RouteDef, RouteError, RouteMatch, UNIQUE_PATH_COUNT,
+};
+pub use sax::{
+    ArenaNumber, ArenaValue, BulkActionMeta, BulkOp, BulkStreamStats, DedupField, DedupObject,
+    DocArenaPool, MAX_JSON_DEPTH, ParsedDocument, SMALL_OBJECT_LINEAR_LIMIT, SOURCE_CODEC_RAW_UTF8,
+    SourceCodecPath, parse_bulk_ndjson_stream, parse_document_dedup,
+};
+pub use security_api_handler::{
+    SECURITY_API_OPERATIONS, SECURITY_API_ROUTE_COUNT, SecurityApiHandler, SecurityApiOperation,
+    dispatch_security_api, handle_security_api, match_security_api_extra_route,
+};
+pub use security_gate::{
+    HttpSecurityMode, HttpSecurityState, WWW_AUTHENTICATE_BASIC, authorize_operation,
+    is_cluster_admin,
+};
+pub use segment_sink::SegmentFileStore;
+pub use server::{
+    BodyReadError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_CONNECTIONS, DEFAULT_MAX_CONTENT_LENGTH, DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+    FullBytesBody, HttpHandler, HttpRequestContext, HttpServerConfig, MatchedRoute, OwnedPathParam,
+    QUORIX_SECURITY_EPOCH_HEADER, QuorixHttpServer, ServerHandle, ShutdownHandle,
+    error_envelope_response, error_envelope_response_with_options, error_response,
+    error_response_with_options, json_response, payload_too_large_response, read_bounded_body,
+    request_timeout_response,
+};
+pub use sql_ppl_handler::{SQL_PPL_QUERY_ROUTE_COUNT, match_sql_ppl_extra_route};
+pub use tls_handler::{
+    SecuritySslState, TransportCertInfoCallback, TransportReloadCallback,
+    handle_security_ssl_route, match_security_ssl_extra_route,
+};
+pub use xcontent::{
+    MAX_XCONTENT_DEPTH, MAX_XCONTENT_OUTPUT_BYTES, XContentType, decode_stream_to_ndjson,
+    decode_to_json, encode_from_json, fuzz_smile_decoder, negotiate_response_content_type,
+    parse_accept_header, parse_format_param,
+};
+
+/// Canonical crate identifier for diagnostics and workspace checks.
+pub const CRATE_NAME: &str = "quorix-http";
+
+/// Direct internal DAG dependencies enforced by `cargo xtask check-dag`.
+pub const UPSTREAM_CRATES: &[&str] = &[
+    quorix_common::CRATE_NAME,
+    quorix_analysis::CRATE_NAME,
+    quorix_index::CRATE_NAME,
+    quorix_query::CRATE_NAME,
+    quorix_agg::CRATE_NAME,
+    quorix_search::CRATE_NAME,
+    quorix_cluster::CRATE_NAME,
+    quorix_security::CRATE_NAME,
+    quorix_plugins::CRATE_NAME,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::CRATE_NAME;
+
+    #[test]
+    fn crate_name_matches_package() {
+        assert_eq!(CRATE_NAME, "quorix-http");
+    }
+}

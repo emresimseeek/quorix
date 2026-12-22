@@ -1,0 +1,30 @@
+# Example Quorix node configuration (compatible with opensearch.yml keys).
+# Copy to config/quorix.yml (or pass --config opensearch.yml).
+
+cluster.name: quorix-cluster
+node.name: quorix-node-1
+node.roles:
+  - cluster_manager
+  - data
+  - ingest
+
+# Memory budget profile: balanced | vector_heavy | logs_ingest
+node.memory.profile: balanced
+
+# HTTP bind address. Loopback is the default; use 0.0.0.0 only with security enabled
+# (plugins.security.disabled: false) or behind a firewall. http.host overrides it for HTTP.
+network.host: 127.0.0.1
+http.port: 9200
+
+# Plane 1/2 bulk & search QUIC (+ TCP/TLS fallback) and isolated Plane 0 control port
+transport.port: 9300
+transport.control_port: 9301
+
+path.data:
+  - /var/lib/quorix/data
+path.logs: /var/log/quorix
+
+# Disk allocation watermarks (OpenSearch defaults)
+cluster.routing.allocation.disk.watermark.low: "85%"
+cluster.routing.allocation.disk.watermark.high: "90%"
+cluster.routing.allocation.disk.watermark.flood_stage: "95%"

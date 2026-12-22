@@ -1,0 +1,29 @@
+{
+  "track": "http_logs",
+  "description": "Canonical OSB http_logs Apache/Nginx access log workload",
+  "index": "http_logs",
+  "mappings": {
+    "properties": {
+      "@timestamp": { "type": "date" },
+      "clientip": { "type": "ip" },
+      "request": { "type": "text" },
+      "status": { "type": "long" },
+      "size": { "type": "long" },
+      "method": { "type": "keyword" }
+    }
+  },
+  "operations": [
+    "bulk",
+    "term_status_200",
+    "range_status_5xx",
+    "date_histogram",
+    "terms_status_and_method",
+    "match_phrase_request"
+  ],
+  "kpi_targets": {
+    "min_qps_speedup": 2.0,
+    "min_bulk_speedup": 2.0,
+    "max_rss_ratio": 0.3333333333,
+    "max_p99_ratio": 0.5
+  }
+}

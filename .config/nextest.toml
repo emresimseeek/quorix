@@ -1,0 +1,4 @@
+# A hanging test is reported after 60 s and killed after 5 minutes.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+fail-fast = false

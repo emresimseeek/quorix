@@ -1,0 +1,24 @@
+server.name: quorix-dashboards
+server.host: "0.0.0.0"
+server.port: 5601
+
+# Point unmodified OpenSearch Dashboards 3.10.0 solely at the Quorix cluster.
+opensearch.hosts:
+  - "https://quorix-node-1:9200"
+opensearch.ssl.verificationMode: none
+opensearch.username: "admin"
+opensearch.password: "${QUORIX_ADMIN_PASSWORD}"
+
+# Security plugin & multi-tenancy settings matching OpenSearch Dashboards 3.10 defaults.
+opensearch_security.multitenancy.enabled: true
+opensearch_security.multitenancy.tenants.preferred:
+  - "Private"
+  - "Global"
+opensearch_security.readonly_mode.roles:
+  - "kibana_read_only"
+opensearch_security.cookie.secure: false
+
+# Saved objects & telemetry defaults.
+kibana.index: ".kibana"
+logging.quiet: false
+telemetry.enabled: false

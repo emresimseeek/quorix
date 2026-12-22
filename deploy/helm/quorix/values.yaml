@@ -1,0 +1,96 @@
+# Values for the single-node Quorix chart.
+#
+# One StatefulSet pod runs one node. The `quorix` binary does not form multi-node clusters yet, so
+# the chart has no replica count and no per-role pools: scaling it would create independent nodes.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Build and push your own image (docker build -f docker/Dockerfile) and set its repository here.
+  repository: quorix
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+clusterName: quorix-cluster
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+# The runtime image runs as the distroless nonroot user (65532).
+podSecurityContext:
+  fsGroup: 65532
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# Listener address inside the pod. The pod network is the only way in, so bind all interfaces;
+# keep the Service ClusterIP (or restrict it with a NetworkPolicy) while security is disabled.
+network:
+  host: "0.0.0.0"
+  httpPort: 9200
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 4Gi
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 50Gi
+
+security:
+  # false: no authentication or TLS (plugins.security.disabled=true, the default of the binary).
+  # true: enforce security; needs a TLS secret and the first admin password.
+  enabled: false
+  # Secret of type kubernetes.io/tls (tls.crt, tls.key) for the HTTP listener.
+  tlsSecretName: ""
+  # Secret holding the password of the first admin user ("admin"), read as
+  # QUORIX_INITIAL_ADMIN_PASSWORD.
+  adminPasswordSecret:
+    name: ""
+    key: password
+
+service:
+  type: ClusterIP
+  httpPort: 9200
+  annotations: {}
+
+headlessService:
+  annotations: {}
+
+probes:
+  # Both probes run `quorix health`: it exits 0 when the node answers 200 (or 401 with security).
+  readiness:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+  liveness:
+    initialDelaySeconds: 60
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+terminationGracePeriodSeconds: 60

@@ -1,0 +1,362 @@
+//! Comprehensive tests for mapping field types, parameters, validation rules,
+//! `flat_object` field-limit invariance, and specialized codecs.
+
+#![deny(unsafe_code)]
+
+use std::cmp::Ordering;
+
+use quorix_common::{FieldType, IndexUuid};
+use quorix_index::{
+    MappedValue, MappingEngine, compare_semver, decode_base64_rfc4648, encode_scaled_float,
+    encode_version_sortable, extract_wildcard_trigrams, generate_search_as_you_type_tokens,
+    parse_date_nanos, parse_mapping_body, parse_put_mapping_delta, render_mapping_json,
+    resolve_field_alias, validate_base64_rfc4648,
+};
+
+#[test]
+fn all_field_types_parse_and_render_round_trip() {
+    let mapping_json = r#"{
+        "properties": {
+            "f_text": { "type": "text", "analyzer": "standard" },
+            "f_keyword": { "type": "keyword", "ignore_above": 128 },
+            "f_constant": { "type": "constant_keyword", "value": "prod" },
+            "f_wildcard": { "type": "wildcard" },
+            "f_match_only": { "type": "match_only_text" },
+            "f_completion": { "type": "completion" },
+            "f_sayt": { "type": "search_as_you_type" },
+            "f_token_count": { "type": "token_count", "analyzer": "standard" },
+            "f_byte": { "type": "byte" },
+            "f_short": { "type": "short" },
+            "f_integer": { "type": "integer" },
+            "f_long": { "type": "long" },
+            "f_unsigned_long": { "type": "unsigned_long" },
+            "f_half_float": { "type": "half_float" },
+            "f_float": { "type": "float" },
+            "f_double": { "type": "double" },
+            "f_scaled_float": { "type": "scaled_float", "scaling_factor": 100.0 },
+            "f_boolean": { "type": "boolean" },
+            "f_date": { "type": "date" },
+            "f_date_nanos": { "type": "date_nanos" },
+            "f_int_range": { "type": "integer_range" },
+            "f_float_range": { "type": "float_range" },
+            "f_long_range": { "type": "long_range" },
+            "f_double_range": { "type": "double_range" },
+            "f_date_range": { "type": "date_range" },
+            "f_ip_range": { "type": "ip_range" },
+            "f_object": { "type": "object", "properties": { "sub": { "type": "keyword" } } },
+            "f_flat": { "type": "flat_object" },
+            "f_nested": { "type": "nested" },
+            "f_join": { "type": "join" },
+            "f_alias": { "type": "alias", "path": "f_keyword" },
+            "f_ip": { "type": "ip" },
+            "f_geo_point": { "type": "geo_point" },
+            "f_geo_shape": { "type": "geo_shape" },
+            "f_xy_point": { "type": "xy_point" },
+            "f_xy_shape": { "type": "xy_shape" },
+            "f_knn": { "type": "knn_vector", "dimension": 4 },
+            "f_sparse": { "type": "sparse_vector" },
+            "f_rank_feature": { "type": "rank_feature" },
+            "f_rank_features": { "type": "rank_features" },
+            "f_derived": { "type": "derived" },
+            "f_percolator": { "type": "percolator" },
+            "f_binary": { "type": "binary", "doc_values": true, "store": true },
+            "f_version": { "type": "version", "meta": { "owner": "platform" } }
+        }
+    }"#;
+
+    let mapping = parse_mapping_body("mapping", mapping_json.as_bytes()).expect("parse all types");
+    assert_eq!(mapping.fields["f_flat"].field_type, FieldType::FlatObject);
+    assert_eq!(
+        mapping.fields["f_constant"].constant_value.as_deref(),
+        Some("prod")
+    );
+    assert_eq!(mapping.fields["f_scaled_float"].scaling_factor, Some(100.0));
+    assert_eq!(
+        mapping.fields["f_alias"].alias_path.as_deref(),
+        Some("f_keyword")
+    );
+    assert_eq!(
+        mapping.fields["f_version"]
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("owner"))
+            .map(String::as_str),
+        Some("platform")
+    );
+
+    let rendered = render_mapping_json(&mapping).expect("render");
+    let reparsed = parse_mapping_body("mapping", rendered.as_bytes()).expect("reparse");
+    assert_eq!(reparsed.fields.len(), mapping.fields.len());
+    assert!(rendered.contains("\"flat_object\""));
+    assert!(!rendered.contains("\"flattened\""));
+}
+
+#[test]
+fn strict_mapping_validation_rules() {
+    // scaled_float requires positive finite scaling_factor
+    assert!(parse_mapping_body("idx", br#"{"properties":{"p":{"type":"scaled_float"}}}"#).is_err());
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"p":{"type":"scaled_float","scaling_factor":-1.0}}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"p":{"type":"scaled_float","scaling_factor":0.0}}}"#
+        )
+        .is_err()
+    );
+
+    // constant_keyword requires value
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"env":{"type":"constant_keyword"}}}"#
+        )
+        .is_err()
+    );
+
+    // binary rejects index: true
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"blob":{"type":"binary","index":true}}}"#
+        )
+        .is_err()
+    );
+
+    // alias requires path targeting real concrete field and rejects alias-to-alias chains
+    assert!(parse_mapping_body("idx", br#"{"properties":{"a":{"type":"alias"}}}"#).is_err());
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"a":{"type":"alias","path":"missing"}}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"k":{"type":"keyword"},"a1":{"type":"alias","path":"k"},"a2":{"type":"alias","path":"a1"}}}"#
+        )
+        .is_err()
+    );
+
+    // Reject OpenSearch-wrong name "flattened"
+    assert!(parse_mapping_body("idx", br#"{"properties":{"f":{"type":"flattened"}}}"#).is_err());
+
+    // PutMappingDelta accepts adding valid alias to existing concrete field
+    let base = parse_mapping_body("idx", br#"{"properties":{"k":{"type":"keyword"}}}"#).unwrap();
+    let delta = parse_put_mapping_delta(
+        "idx",
+        IndexUuid::from_bytes([1u8; 16]),
+        &base,
+        br#"{"properties":{"k_alias":{"type":"alias","path":"k"}}}"#,
+    )
+    .expect("valid alias delta");
+    assert_eq!(delta.groups.len(), 1);
+}
+
+#[test]
+fn flat_object_flattens_nested_payload_without_dynamic_fields() {
+    let mapping = parse_mapping_body(
+        "flat_idx",
+        br#"{"properties":{"labels":{"type":"flat_object"}}}"#,
+    )
+    .expect("mapping");
+    let engine = MappingEngine::new();
+
+    let mut pairs = Vec::new();
+    for i in 0..200 {
+        pairs.push(format!(r#""k{i}":{{"nested":"val_{i}"}}"#));
+    }
+    let doc = format!(r#"{{"labels":{{{}}}}}"#, pairs.join(","));
+
+    let prepared = engine
+        .prepare_document("flat_idx", &mapping, 0, doc.as_bytes())
+        .expect("prepare");
+
+    // Zero new FieldMapping entries created!
+    assert!(
+        prepared.discovered_delta.is_none(),
+        "flat_object must never create dynamic FieldMapping entries"
+    );
+    // Both root `labels` and nested `labels.k42.nested` emitted as Keyword
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "labels" && f.value == MappedValue::Keyword("val_42".into()))
+    );
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "labels.k42.nested"
+                && f.value == MappedValue::Keyword("val_42".into()))
+    );
+}
+
+#[test]
+fn specialized_codecs_and_unsigned_long_precision() {
+    // SemVer ordering
+    assert_eq!(compare_semver("1.9.0", "1.10.0"), Some(Ordering::Less));
+    assert_eq!(
+        compare_semver("2.0.0-alpha", "2.0.0-beta"),
+        Some(Ordering::Less)
+    );
+    assert_eq!(compare_semver("2.0.0-beta", "2.0.0"), Some(Ordering::Less));
+    assert_eq!(
+        compare_semver("1.0.0-alpha.2", "1.0.0-alpha.10"),
+        Some(Ordering::Less)
+    );
+    assert!(encode_version_sortable("not-a-version").is_none());
+
+    // Base64 strict validation
+    assert!(validate_base64_rfc4648("SGVsbG8="));
+    assert_eq!(
+        decode_base64_rfc4648("SGVsbG8=").as_deref(),
+        Some(b"Hello".as_slice())
+    );
+    assert!(!validate_base64_rfc4648("not!base64"));
+    assert!(!validate_base64_rfc4648("SGVsbG8")); // unpadded
+    assert!(!validate_base64_rfc4648("SGVsbG9=")); // non-zero trailing pad bits
+
+    // Wildcard trigrams
+    assert_eq!(
+        extract_wildcard_trigrams("rust"),
+        vec!["rus".to_owned(), "ust".to_owned()]
+    );
+    assert_eq!(extract_wildcard_trigrams("go"), vec!["go".to_owned()]);
+
+    // search_as_you_type sub-tokens
+    let sayt = generate_search_as_you_type_tokens("Quick Brown Fox");
+    assert_eq!(sayt.two_grams, vec!["quick brown", "brown fox"]);
+    assert_eq!(sayt.three_grams, vec!["quick brown fox"]);
+    assert!(sayt.index_prefixes.contains(&"q".to_owned()));
+    assert!(sayt.index_prefixes.contains(&"quick b".to_owned()));
+
+    // scaled_float
+    assert_eq!(encode_scaled_float(12.345, 100.0), Some(1235));
+    assert_eq!(encode_scaled_float(-0.5, 10.0), Some(-5));
+    assert_eq!(encode_scaled_float(f64::NAN, 100.0), None);
+    assert_eq!(encode_scaled_float(1.0, 0.0), None);
+    // Java Math.round semantics: ties toward positive infinity.
+    assert_eq!(encode_scaled_float(-0.005, 100.0), Some(0));
+    assert_eq!(encode_scaled_float(-0.015, 100.0), Some(-1));
+    assert_eq!(encode_scaled_float(-0.125, 100.0), Some(-12));
+    assert_eq!(encode_scaled_float(0.125, 100.0), Some(13));
+    // Overflowing scaled values saturate instead of failing.
+    assert_eq!(encode_scaled_float(1e300, 100.0), Some(i64::MAX));
+    assert_eq!(encode_scaled_float(-1e300, 100.0), Some(i64::MIN));
+    assert_eq!(encode_scaled_float(f64::MAX, f64::MAX), Some(i64::MAX));
+
+    // date_nanos
+    assert_eq!(
+        parse_date_nanos("1970-01-01T00:00:01.123456789Z"),
+        Some(1_123_456_789)
+    );
+    assert_eq!(
+        parse_date_nanos("1700000000000000123"),
+        Some(1_700_000_000_000_000_123)
+    );
+
+    // unsigned_long u64::MAX exact preservation via MappingEngine
+    let mapping = parse_mapping_body(
+        "num_idx",
+        br#"{
+            "properties": {
+                "u64_val": { "type": "unsigned_long" },
+                "price": { "type": "scaled_float", "scaling_factor": 100 },
+                "small_b": { "type": "byte" },
+                "small_s": { "type": "short" },
+                "tc": { "type": "token_count" },
+                "ver": { "type": "version" },
+                "blob": { "type": "binary", "doc_values": true },
+                "env": { "type": "constant_keyword", "value": "prod" },
+                "rng": { "type": "integer_range" },
+                "target": { "type": "keyword" },
+                "alias_t": { "type": "alias", "path": "target" },
+                "raw_obj": { "type": "object", "enabled": false }
+            }
+        }"#,
+    )
+    .expect("mapping");
+
+    let engine = MappingEngine::new();
+    let doc = br#"{
+        "u64_val": 18446744073709551615,
+        "price": 19.99,
+        "small_b": 127,
+        "small_s": 32000,
+        "tc": "one two three four",
+        "ver": "1.10.0",
+        "blob": "SGVsbG8=",
+        "env": "prod",
+        "rng": { "gte": 10, "lt": 20 },
+        "target": "hit",
+        "raw_obj": { "ignored_a": 1, "ignored_b": "x" }
+    }"#;
+    let prepared = engine
+        .prepare_document("num_idx", &mapping, 0, doc)
+        .expect("prepare");
+
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "u64_val" && f.value == MappedValue::UnsignedLong(u64::MAX))
+    );
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "price" && f.value == MappedValue::Long(1999))
+    );
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "small_b" && f.value == MappedValue::Long(127))
+    );
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "small_s" && f.value == MappedValue::Long(32000))
+    );
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "tc" && f.value == MappedValue::Long(4))
+    );
+    assert!(
+        prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name == "rng" && f.value == MappedValue::Keyword("[10,20)".into()))
+    );
+    // enabled: false produces no indexed fields under raw_obj
+    assert!(
+        !prepared
+            .fields
+            .iter()
+            .any(|f| f.field_name.starts_with("raw_obj"))
+    );
+
+    // alias resolution helper
+    assert_eq!(resolve_field_alias(&mapping, "alias_t").unwrap(), "target");
+    assert_eq!(resolve_field_alias(&mapping, "target").unwrap(), "target");
+
+    // binary rejects invalid Base64
+    let bad_blob = br#"{"blob":"not!valid!base64"}"#;
+    assert!(
+        engine
+            .prepare_document("num_idx", &mapping, 0, bad_blob)
+            .is_err()
+    );
+}

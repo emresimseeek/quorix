@@ -1,0 +1,28 @@
+[package]
+name = "quorix-painless"
+description = "Painless lexer/parser/allowlist, 16B DefValue VM, and Cranelift sealed RX CodeSlab."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quorix-common.workspace = true
+regex.workspace = true
+fancy-regex.workspace = true
+jiff.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+cranelift-object.workspace = true
+libc.workspace = true
+object.workspace = true
+
+[lints]
+workspace = true

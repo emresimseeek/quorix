@@ -1,0 +1,47 @@
+[package]
+name = "quorix-index"
+description = ".qseg binary segments, docIdLock, _id Bloom, DWPT, SIMD-BP128, FST, BKD, and star_tree."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+bytes = "1.12.2"
+fst.workspace = true
+hashbrown.workspace = true
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+prost.workspace = true
+pulp.workspace = true
+quorix-analysis.workspace = true
+quorix-common.workspace = true
+quorix-storage.workspace = true
+quorix-vector.workspace = true
+regex.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sonic-rs.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+zstd = "0.14.5"
+
+[dev-dependencies]
+criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[bench]]
+name = "dwpt_indexing"
+harness = false
+
+[[bench]]
+name = "simd_bp128_decode"
+harness = false
+
+[lints]
+workspace = true

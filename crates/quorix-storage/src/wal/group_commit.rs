@@ -1,0 +1,1583 @@
+//! Deterministic [`WalWriter`] and lock-free MPSC [`GroupCommitWal`].
+//!
+//! Single-frame writes execute in strictly ONE `write_at(..., SyncMode::Dsync)` round-trip with
+//! zero preceding `fsync()` calls. Multi-frame `CONTINUATION` chains enforce strict durability
+//! ordering: prior fragments are `fsync()`'d before rotating to a new segment (or before writing
+//! `CONT_END` in the same segment), and `CONT_END` commits via `SyncMode::Dsync`.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use crossbeam_queue::ArrayQueue;
+use quorix_common::{QuorixError, QuorixResult};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::traits::{OpenFlags, RandomReadWrite, StorageIo, SyncMode};
+use crate::wal::codec::{
+    DEFAULT_WAL_SEGMENT_SIZE, WAL_BLOCK_SIZE, WAL_FRAME_HEADER_LEN, WAL_TRAILER_LEN,
+    WalFrameLayout, WalRecord, WalWriteCursor, encode_records,
+};
+use crate::wal::segment_pool::{RetireStats, WalSegmentPool};
+
+/// Default maximum encoded frame size (`1 MiB`), matching `AlignedBufPool`'s largest size class.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Default maximum number of logical [`WalRecord`] entries coalesced into one group-commit batch.
+pub const DEFAULT_MAX_BATCH_OPS: usize = 1024;
+
+/// Default maximum payload bytes coalesced into one single-frame group-commit batch (`1 MiB - 48`).
+pub const DEFAULT_MAX_BATCH_PAYLOAD_BYTES: usize =
+    DEFAULT_MAX_FRAME_BYTES - (WAL_FRAME_HEADER_LEN + WAL_TRAILER_LEN);
+
+/// Default bounded capacity of the lock-free MPSC submission queue.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
+
+/// Configuration for [`WalWriter`] and [`GroupCommitWal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCommitConfig {
+    /// Owning shard UUID bound into every frame's contextual `XXH3-64` trailer.
+    pub shard_uuid: [u8; 16],
+    /// Initial or resumed WAL segment generation (`wal_<gen:016x>.qwal`).
+    pub initial_wal_gen: u64,
+    /// Next frame LSN to assign.
+    pub initial_lsn: u64,
+    /// Initial 4KB-aligned write offset inside `initial_wal_gen` (`0` allocates a new segment).
+    pub initial_offset: u64,
+    /// Fixed segment size in bytes (must match [`WalSegmentPoolConfig::segment_size`]).
+    pub segment_size: u64,
+    /// Maximum single frame size in bytes (positive 4KB multiple `<= segment_size`).
+    pub max_frame_bytes: usize,
+    /// Maximum number of [`WalRecord`] entries packed into one coalesced batch.
+    pub max_batch_ops: usize,
+    /// Maximum combined encoded payload bytes packed into one coalesced single-frame batch.
+    pub max_batch_payload_bytes: usize,
+    /// Bounded capacity of the lock-free `ArrayQueue` connecting producers to the writer task.
+    pub queue_capacity: usize,
+    /// Optional linger window to gather additional writers before flushing a partial batch.
+    pub max_linger: Duration,
+}
+
+impl GroupCommitConfig {
+    /// Constructs defaults targeting `shard_uuid` (`64 MiB` segments, `1 MiB` frames, zero linger).
+    #[must_use]
+    pub const fn new(shard_uuid: [u8; 16]) -> Self {
+        Self {
+            shard_uuid,
+            initial_wal_gen: 1,
+            initial_lsn: 1,
+            initial_offset: 0,
+            segment_size: DEFAULT_WAL_SEGMENT_SIZE,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_batch_ops: DEFAULT_MAX_BATCH_OPS,
+            max_batch_payload_bytes: DEFAULT_MAX_BATCH_PAYLOAD_BYTES,
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            max_linger: Duration::ZERO,
+        }
+    }
+
+    /// Overrides `initial_wal_gen`.
+    #[must_use]
+    pub const fn with_initial_wal_gen(mut self, initial_wal_gen: u64) -> Self {
+        self.initial_wal_gen = initial_wal_gen;
+        self
+    }
+
+    /// Overrides `initial_lsn`.
+    #[must_use]
+    pub const fn with_initial_lsn(mut self, initial_lsn: u64) -> Self {
+        self.initial_lsn = initial_lsn;
+        self
+    }
+
+    /// Overrides `initial_offset` (must be aligned to [`WAL_BLOCK_SIZE`] and `<= segment_size`).
+    #[must_use]
+    pub const fn with_initial_offset(mut self, initial_offset: u64) -> Self {
+        self.initial_offset = initial_offset;
+        self
+    }
+
+    /// Overrides `segment_size`.
+    #[must_use]
+    pub const fn with_segment_size(mut self, segment_size: u64) -> Self {
+        self.segment_size = segment_size;
+        self
+    }
+
+    /// Overrides `max_frame_bytes`.
+    #[must_use]
+    pub const fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
+        self.max_frame_bytes = max_frame_bytes;
+        self
+    }
+
+    /// Overrides `max_batch_ops`.
+    #[must_use]
+    pub const fn with_max_batch_ops(mut self, max_batch_ops: usize) -> Self {
+        self.max_batch_ops = max_batch_ops;
+        self
+    }
+
+    /// Overrides `max_batch_payload_bytes`.
+    #[must_use]
+    pub const fn with_max_batch_payload_bytes(mut self, max_batch_payload_bytes: usize) -> Self {
+        self.max_batch_payload_bytes = max_batch_payload_bytes;
+        self
+    }
+
+    /// Overrides `queue_capacity`.
+    #[must_use]
+    pub const fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
+        self.queue_capacity = queue_capacity;
+        self
+    }
+
+    /// Overrides `max_linger`.
+    #[must_use]
+    pub const fn with_max_linger(mut self, max_linger: Duration) -> Self {
+        self.max_linger = max_linger;
+        self
+    }
+
+    /// Validates all alignment, sizing, and capacity invariants.
+    pub fn validate(&self) -> QuorixResult<()> {
+        if self.segment_size < WAL_BLOCK_SIZE as u64
+            || !self.segment_size.is_multiple_of(WAL_BLOCK_SIZE as u64)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "WAL segment_size ({}) must be a positive multiple of {WAL_BLOCK_SIZE}",
+                    self.segment_size
+                ),
+            });
+        }
+        if self.max_frame_bytes < WAL_BLOCK_SIZE
+            || !self.max_frame_bytes.is_multiple_of(WAL_BLOCK_SIZE)
+            || (self.max_frame_bytes as u64) > self.segment_size
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "WAL max_frame_bytes ({}) must be a positive multiple of {WAL_BLOCK_SIZE} and <= segment_size ({})",
+                    self.max_frame_bytes, self.segment_size
+                ),
+            });
+        }
+        if !self.initial_offset.is_multiple_of(WAL_BLOCK_SIZE as u64)
+            || self.initial_offset > self.segment_size
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "WAL initial_offset ({}) must be a multiple of {WAL_BLOCK_SIZE} and <= segment_size ({})",
+                    self.initial_offset, self.segment_size
+                ),
+            });
+        }
+        if self.max_batch_ops == 0 || u32::try_from(self.max_batch_ops).is_err() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "WAL max_batch_ops ({}) must be in 1..={}",
+                    self.max_batch_ops,
+                    u32::MAX
+                ),
+            });
+        }
+        if self.max_batch_payload_bytes == 0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "WAL max_batch_payload_bytes must be >= 1".to_owned(),
+            });
+        }
+        if self.queue_capacity == 0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "WAL queue_capacity must be >= 1".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn effective_max_batch_payload_bytes(&self) -> QuorixResult<usize> {
+        let frame_max = WalFrameLayout::max_payload_for_frame_bytes(self.max_frame_bytes)
+            .map_err(QuorixError::from)?;
+        Ok(self.max_batch_payload_bytes.min(frame_max))
+    }
+}
+
+/// Durable completion receipt returned after a WAL commit succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCommitReceipt {
+    /// Generation holding the first frame of this commit.
+    pub start_wal_gen: u64,
+    /// Byte offset of the first frame inside `start_wal_gen`.
+    pub start_frame_offset: u64,
+    /// Generation holding the final frame of this commit.
+    pub end_wal_gen: u64,
+    /// Byte offset of the final frame inside `end_wal_gen`.
+    pub end_frame_offset: u64,
+    /// LSN assigned to the first frame of this commit.
+    pub start_lsn: u64,
+    /// LSN assigned to the final frame of this commit.
+    pub end_lsn: u64,
+    /// Primary term stamped into the frame header(s).
+    pub term: u64,
+    /// Total physical frames written (`1` for standalone, `>= 2` for `CONTINUATION`).
+    pub frame_count: usize,
+    /// Total 4KB-aligned bytes written across all frames in this commit.
+    pub bytes_written: u64,
+    /// Number of producer requests coalesced into the batch that wrote this commit.
+    pub coalesced_requests: usize,
+}
+
+/// Point-in-time telemetry snapshot exposed by [`GroupCommitWal::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GroupCommitStats {
+    /// Total durable write batches committed (standalone frames or continuation chains).
+    pub batches_committed: u64,
+    /// Total producer requests acknowledged.
+    pub requests_committed: u64,
+    /// Total logical [`WalRecord`] entries acknowledged.
+    pub records_committed: u64,
+    /// Total physical 4KB-aligned frames written.
+    pub frames_written: u64,
+    /// Total unpadded record payload bytes written.
+    pub payload_bytes_written: u64,
+    /// Total 4KB-aligned bytes written to storage.
+    pub aligned_bytes_written: u64,
+    /// Total WAL segment rotations performed after open/resume.
+    pub segment_rotations: u64,
+    /// Total non-blocking `try_append*` submissions rejected with `429`.
+    pub rejected_requests: u64,
+    /// Total multi-frame `CONTINUATION` chains committed.
+    pub continuation_chains: u64,
+}
+
+/// Low-level deterministic WAL writer backed by [`WalSegmentPool`] and [`WalWriteCursor`].
+///
+/// Designed for direct unit tests and deterministic simulation testing (`SimStorageIo`)
+/// without spawning background tasks.
+pub struct WalWriter<S: StorageIo> {
+    pool: Arc<WalSegmentPool<S>>,
+    cursor: WalWriteCursor,
+    active_wal_gen: u64,
+    active_file: S::File,
+    active_reused: bool,
+    last_committed_lsn: Option<u64>,
+    segment_rotations: u64,
+    frames_written: u64,
+    payload_bytes_written: u64,
+    aligned_bytes_written: u64,
+    continuation_chains: u64,
+}
+
+impl<S: StorageIo> fmt::Debug for WalWriter<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalWriter")
+            .field("active_wal_gen", &self.active_wal_gen)
+            .field("frame_offset", &self.cursor.frame_offset())
+            .field("next_lsn", &self.cursor.next_lsn())
+            .field("last_committed_lsn", &self.last_committed_lsn)
+            .field("active_reused", &self.active_reused)
+            .field("segment_rotations", &self.segment_rotations)
+            .field("frames_written", &self.frames_written)
+            .field("continuation_chains", &self.continuation_chains)
+            .finish()
+    }
+}
+
+impl<S: StorageIo> WalWriter<S> {
+    /// Opens a writer at `(config.initial_wal_gen, config.initial_offset, config.initial_lsn)`.
+    ///
+    /// When `initial_offset == 0`, acquires a fresh or recycled segment from `pool`. When
+    /// `initial_offset > 0`, opens the existing segment in-place without preallocating or zeroing
+    /// existing prefix bytes `0..initial_offset`.
+    pub async fn open(
+        pool: Arc<WalSegmentPool<S>>,
+        config: GroupCommitConfig,
+    ) -> QuorixResult<Self> {
+        config.validate()?;
+        if pool.config().segment_size != config.segment_size {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "GroupCommitConfig segment_size ({}) does not match WalSegmentPool segment_size ({})",
+                    config.segment_size,
+                    pool.config().segment_size
+                ),
+            });
+        }
+
+        let cursor = WalWriteCursor::new(
+            config.shard_uuid,
+            config.initial_wal_gen,
+            config.initial_lsn,
+            config.segment_size,
+        )
+        .map_err(QuorixError::from)?
+        .with_max_frame_bytes(config.max_frame_bytes)
+        .map_err(QuorixError::from)?
+        .with_frame_offset(config.initial_offset)
+        .map_err(QuorixError::from)?;
+
+        let (active_file, active_reused) = if config.initial_offset == 0 {
+            let acquired = pool.acquire_segment(config.initial_wal_gen).await?;
+            (acquired.file, acquired.reused)
+        } else {
+            let path = pool.segment_path(config.initial_wal_gen);
+            let file = pool
+                .io()
+                .open_direct(&path, OpenFlags::read_write())
+                .await?;
+            let len = file.len().await?;
+            if len < config.initial_offset {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "cannot resume WAL gen {} at offset {} beyond file length {}",
+                        config.initial_wal_gen, config.initial_offset, len
+                    ),
+                    caused_by: None,
+                });
+            }
+            if len > config.segment_size {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "WAL gen {} length {} exceeds configured segment_size {}",
+                        config.initial_wal_gen, len, config.segment_size
+                    ),
+                    caused_by: None,
+                });
+            }
+            (file, false)
+        };
+
+        let last_committed_lsn = (config.initial_lsn > 1).then_some(config.initial_lsn - 1);
+
+        Ok(Self {
+            pool,
+            cursor,
+            active_wal_gen: config.initial_wal_gen,
+            active_file,
+            active_reused,
+            last_committed_lsn,
+            segment_rotations: 0,
+            frames_written: 0,
+            payload_bytes_written: 0,
+            aligned_bytes_written: 0,
+            continuation_chains: 0,
+        })
+    }
+
+    /// Resumes writing at `(wal_gen, frame_offset)` with the next frame assigned `next_lsn`.
+    pub async fn resume(
+        pool: Arc<WalSegmentPool<S>>,
+        config: GroupCommitConfig,
+        wal_gen: u64,
+        frame_offset: u64,
+        next_lsn: u64,
+    ) -> QuorixResult<Self> {
+        Self::open(
+            pool,
+            config
+                .with_initial_wal_gen(wal_gen)
+                .with_initial_offset(frame_offset)
+                .with_initial_lsn(next_lsn),
+        )
+        .await
+    }
+
+    /// Appends one pre-encoded payload atomically at the cursor level.
+    ///
+    /// Planning runs on a cloned [`WalWriteCursor`] and segment switches remain staged until all
+    /// frames complete, ensuring failed writes never corrupt cursor state.
+    pub async fn append_encoded_payload(
+        &mut self,
+        term: u64,
+        record_count: u32,
+        payload: &[u8],
+    ) -> QuorixResult<WalCommitReceipt> {
+        let mut planned_cursor = self.cursor;
+        let plans = planned_cursor
+            .plan_payload_frames(term, record_count, payload.len())
+            .map_err(QuorixError::from)?;
+        let (Some(first), Some(last)) = (plans.first(), plans.last()) else {
+            return Err(QuorixError::Internal {
+                reason: "WalWriteCursor planned zero frames".to_owned(),
+                caused_by: None,
+            });
+        };
+
+        let mut staged: Option<(u64, S::File, bool)> = None;
+        let mut staged_rotations = 0u64;
+        let mut current_seg_unsynced = false;
+        let mut total_bytes_written = 0u64;
+
+        for (idx, plan) in plans.iter().enumerate() {
+            let is_last = idx + 1 == plans.len();
+            let cur_gen = staged.as_ref().map_or(self.active_wal_gen, |(g, _, _)| *g);
+
+            if plan.ctx.wal_gen != cur_gen {
+                if current_seg_unsynced {
+                    let prev_file = staged.as_ref().map_or(&self.active_file, |(_, f, _)| f);
+                    prev_file.fsync().await?;
+                }
+                let acquired = self.pool.acquire_segment(plan.ctx.wal_gen).await?;
+                staged = Some((acquired.wal_gen, acquired.file, acquired.reused));
+                staged_rotations += 1;
+                current_seg_unsynced = false;
+            } else if is_last && current_seg_unsynced {
+                // Ensure earlier CONT_START/CONT_MID fragments in the same segment are durable
+                // before CONT_END is written with Dsync.
+                let cur_file = staged.as_ref().map_or(&self.active_file, |(_, f, _)| f);
+                cur_file.fsync().await?;
+                current_seg_unsynced = false;
+            }
+
+            let mut buf = self.pool.buf_pool().acquire(plan.layout.frame_bytes);
+            plan.encode_into_aligned_buf(&mut buf, payload)
+                .map_err(QuorixError::from)?;
+            let sync_mode = if is_last {
+                SyncMode::Dsync
+            } else {
+                SyncMode::None
+            };
+
+            let target_file = staged.as_ref().map_or(&self.active_file, |(_, f, _)| f);
+            let (res, returned_buf) = target_file
+                .write_at(plan.ctx.frame_offset, buf, sync_mode)
+                .await;
+            drop(returned_buf);
+
+            let written = res?;
+            if written != plan.layout.frame_bytes {
+                return Err(QuorixError::Io {
+                    reason: format!(
+                        "WAL short write at gen {} offset {}: expected {} bytes, wrote {written}",
+                        plan.ctx.wal_gen, plan.ctx.frame_offset, plan.layout.frame_bytes
+                    ),
+                    caused_by: None,
+                });
+            }
+            total_bytes_written += written as u64;
+            if !is_last {
+                current_seg_unsynced = true;
+            }
+        }
+
+        if let Some((wal_gen, file, reused)) = staged {
+            self.active_wal_gen = wal_gen;
+            self.active_file = file;
+            self.active_reused = reused;
+        }
+        self.segment_rotations += staged_rotations;
+        self.cursor = planned_cursor;
+        self.last_committed_lsn = Some(last.meta.lsn);
+        self.frames_written += plans.len() as u64;
+        self.payload_bytes_written += payload.len() as u64;
+        self.aligned_bytes_written += total_bytes_written;
+        if plans.len() > 1 {
+            self.continuation_chains += 1;
+        }
+
+        Ok(WalCommitReceipt {
+            start_wal_gen: first.ctx.wal_gen,
+            start_frame_offset: first.ctx.frame_offset,
+            end_wal_gen: last.ctx.wal_gen,
+            end_frame_offset: last.ctx.frame_offset,
+            start_lsn: first.meta.lsn,
+            end_lsn: last.meta.lsn,
+            term,
+            frame_count: plans.len(),
+            bytes_written: total_bytes_written,
+            coalesced_requests: 1,
+        })
+    }
+
+    /// Encodes `records` and commits them durably as one standalone frame or `CONTINUATION` chain.
+    pub async fn append_records(
+        &mut self,
+        term: u64,
+        records: &[WalRecord],
+    ) -> QuorixResult<WalCommitReceipt> {
+        let count = u32::try_from(records.len()).map_err(|_| QuorixError::IllegalArgument {
+            reason: format!("WAL record count {} exceeds u32::MAX", records.len()),
+        })?;
+        let payload = encode_records(records).map_err(QuorixError::from)?;
+        self.append_encoded_payload(term, count, &payload).await
+    }
+
+    /// Retires obsolete WAL segments strictly older than `min_wal_gen`.
+    ///
+    /// Rejects `min_wal_gen > self.current_wal_gen()` so the active segment can never be retired.
+    pub async fn retire_before(&self, min_wal_gen: u64) -> QuorixResult<RetireStats> {
+        if min_wal_gen > self.active_wal_gen {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "cannot retire WAL segments before {min_wal_gen} while active wal_gen is {}",
+                    self.active_wal_gen
+                ),
+            });
+        }
+        self.pool.retire_obsolete_segments(min_wal_gen).await
+    }
+
+    /// Returns a copy of the underlying [`WalWriteCursor`].
+    #[must_use]
+    pub const fn cursor(&self) -> WalWriteCursor {
+        self.cursor
+    }
+
+    /// Returns the currently open active WAL segment generation.
+    #[must_use]
+    pub const fn current_wal_gen(&self) -> u64 {
+        self.active_wal_gen
+    }
+
+    /// Returns the next 4KB-aligned frame offset inside the cursor's active segment.
+    #[must_use]
+    pub const fn current_offset(&self) -> u64 {
+        self.cursor.frame_offset()
+    }
+
+    /// Returns the next LSN that will be assigned.
+    #[must_use]
+    pub const fn next_lsn(&self) -> u64 {
+        self.cursor.next_lsn()
+    }
+
+    /// Returns the highest durably committed LSN, if any.
+    #[must_use]
+    pub const fn last_committed_lsn(&self) -> Option<u64> {
+        self.last_committed_lsn
+    }
+
+    /// Returns `true` if the currently active segment was reused from the recycle pool.
+    #[must_use]
+    pub const fn active_segment_reused(&self) -> bool {
+        self.active_reused
+    }
+
+    /// Returns the number of segment rotations performed since open/resume.
+    #[must_use]
+    pub const fn segment_rotations(&self) -> u64 {
+        self.segment_rotations
+    }
+
+    /// Returns the number of multi-frame `CONTINUATION` chains committed.
+    #[must_use]
+    pub const fn continuation_chains(&self) -> u64 {
+        self.continuation_chains
+    }
+
+    /// Returns the underlying [`WalSegmentPool`].
+    #[must_use]
+    pub fn pool(&self) -> &Arc<WalSegmentPool<S>> {
+        &self.pool
+    }
+
+    /// Issues an explicit `fsync()` on the currently active segment handle.
+    pub async fn sync_active(&self) -> QuorixResult<()> {
+        self.active_file.fsync().await
+    }
+}
+
+struct AppendRequest {
+    term: u64,
+    record_count: u32,
+    payload: Vec<u8>,
+    reply: oneshot::Sender<QuorixResult<WalCommitReceipt>>,
+}
+
+struct GroupCommitShared<S: StorageIo> {
+    pool: Arc<WalSegmentPool<S>>,
+    queue: ArrayQueue<AppendRequest>,
+    writer_notify: Notify,
+    space_notify: Notify,
+    closed: AtomicBool,
+    active_wal_gen: AtomicU64,
+    last_committed_lsn: AtomicU64,
+    has_committed_lsn: AtomicBool,
+    batches_committed: AtomicU64,
+    requests_committed: AtomicU64,
+    records_committed: AtomicU64,
+    frames_written: AtomicU64,
+    payload_bytes_written: AtomicU64,
+    aligned_bytes_written: AtomicU64,
+    segment_rotations: AtomicU64,
+    rejected_requests: AtomicU64,
+    continuation_chains: AtomicU64,
+}
+
+impl<S: StorageIo> GroupCommitShared<S> {
+    fn stats(&self) -> GroupCommitStats {
+        GroupCommitStats {
+            batches_committed: self.batches_committed.load(Ordering::Relaxed),
+            requests_committed: self.requests_committed.load(Ordering::Relaxed),
+            records_committed: self.records_committed.load(Ordering::Relaxed),
+            frames_written: self.frames_written.load(Ordering::Relaxed),
+            payload_bytes_written: self.payload_bytes_written.load(Ordering::Relaxed),
+            aligned_bytes_written: self.aligned_bytes_written.load(Ordering::Relaxed),
+            segment_rotations: self.segment_rotations.load(Ordering::Relaxed),
+            rejected_requests: self.rejected_requests.load(Ordering::Relaxed),
+            continuation_chains: self.continuation_chains.load(Ordering::Relaxed),
+        }
+    }
+
+    fn current_wal_gen(&self) -> u64 {
+        self.active_wal_gen.load(Ordering::Acquire)
+    }
+
+    fn last_committed_lsn(&self) -> Option<u64> {
+        if self.has_committed_lsn.load(Ordering::Acquire) {
+            Some(self.last_committed_lsn.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+}
+
+/// Lock-free multi-producer, single-consumer group-commit WAL writer.
+///
+/// Producers enqueue pre-encoded records onto a bounded [`ArrayQueue`] and await per-request
+/// `oneshot` receipts while a single background Tokio task coalesces consecutive same-term
+/// batches into one 4KB `AlignedBuf` and one `write_at(..., SyncMode::Dsync)` round-trip.
+pub struct GroupCommitWal<S: StorageIo + 'static> {
+    shared: Arc<GroupCommitShared<S>>,
+    writer_handle: Option<JoinHandle<()>>,
+}
+
+impl<S: StorageIo + 'static> fmt::Debug for GroupCommitWal<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupCommitWal")
+            .field("active_wal_gen", &self.current_wal_gen())
+            .field("last_committed_lsn", &self.last_committed_lsn())
+            .field("stats", &self.stats())
+            .field("closed", &self.shared.closed.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl<S: StorageIo + 'static> Drop for GroupCommitWal<S> {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.writer_notify.notify_one();
+        self.shared.space_notify.notify_waiters();
+    }
+}
+
+impl<S: StorageIo + 'static> GroupCommitWal<S> {
+    /// Opens a [`WalWriter`] and spawns the background group-commit writer task.
+    pub async fn open(
+        pool: Arc<WalSegmentPool<S>>,
+        config: GroupCommitConfig,
+    ) -> QuorixResult<Self> {
+        let writer = WalWriter::open(pool, config).await?;
+        Self::from_writer(writer, config)
+    }
+
+    /// Spawns the background group-commit writer task over an already-opened [`WalWriter`].
+    pub fn from_writer(writer: WalWriter<S>, config: GroupCommitConfig) -> QuorixResult<Self> {
+        config.validate()?;
+        let effective_max_payload = config.effective_max_batch_payload_bytes()?;
+        if writer.pool().config().segment_size != config.segment_size {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "GroupCommitConfig segment_size ({}) does not match WalSegmentPool segment_size ({})",
+                    config.segment_size,
+                    writer.pool().config().segment_size
+                ),
+            });
+        }
+
+        let initial_lsn = writer.last_committed_lsn();
+        let shared = Arc::new(GroupCommitShared {
+            pool: Arc::clone(writer.pool()),
+            queue: ArrayQueue::new(config.queue_capacity),
+            writer_notify: Notify::new(),
+            space_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            active_wal_gen: AtomicU64::new(writer.current_wal_gen()),
+            last_committed_lsn: AtomicU64::new(initial_lsn.unwrap_or(0)),
+            has_committed_lsn: AtomicBool::new(initial_lsn.is_some()),
+            batches_committed: AtomicU64::new(0),
+            requests_committed: AtomicU64::new(0),
+            records_committed: AtomicU64::new(0),
+            frames_written: AtomicU64::new(0),
+            payload_bytes_written: AtomicU64::new(0),
+            aligned_bytes_written: AtomicU64::new(0),
+            segment_rotations: AtomicU64::new(writer.segment_rotations()),
+            rejected_requests: AtomicU64::new(0),
+            continuation_chains: AtomicU64::new(writer.continuation_chains()),
+        });
+
+        let task_shared = Arc::clone(&shared);
+        let writer_handle = tokio::spawn(async move {
+            run_group_commit_loop(
+                writer,
+                task_shared,
+                config.max_batch_ops,
+                effective_max_payload,
+                config.max_linger,
+            )
+            .await;
+        });
+
+        Ok(Self {
+            shared,
+            writer_handle: Some(writer_handle),
+        })
+    }
+
+    /// Submits a single [`WalRecord`], awaiting queue space cleanly if saturated.
+    pub async fn append(&self, term: u64, record: WalRecord) -> QuorixResult<WalCommitReceipt> {
+        self.append_batch(term, vec![record]).await
+    }
+
+    /// Submits a non-empty batch of [`WalRecord`] entries, awaiting queue space cleanly if full.
+    pub async fn append_batch(
+        &self,
+        term: u64,
+        records: Vec<WalRecord>,
+    ) -> QuorixResult<WalCommitReceipt> {
+        let (record_count, payload) = encode_batch(&records)?;
+        let (reply, rx) = oneshot::channel();
+        let mut req = AppendRequest {
+            term,
+            record_count,
+            payload,
+            reply,
+        };
+
+        loop {
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err(closed_error());
+            }
+            match self.shared.queue.push(req) {
+                Ok(()) => {
+                    self.shared.writer_notify.notify_one();
+                    break;
+                }
+                Err(returned) => {
+                    req = returned;
+                }
+            }
+
+            let notified = self.shared.space_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err(closed_error());
+            }
+            match self.shared.queue.push(req) {
+                Ok(()) => {
+                    self.shared.writer_notify.notify_one();
+                    break;
+                }
+                Err(returned) => {
+                    req = returned;
+                    notified.await;
+                }
+            }
+        }
+
+        rx.await.unwrap_or_else(|_| Err(closed_error()))
+    }
+
+    /// Attempts to submit a single [`WalRecord`] without waiting for queue capacity.
+    ///
+    /// Returns [`QuorixError::RejectedExecution`] (`429`) immediately when the queue is full.
+    pub async fn try_append(&self, term: u64, record: WalRecord) -> QuorixResult<WalCommitReceipt> {
+        self.try_append_batch(term, vec![record]).await
+    }
+
+    /// Attempts to submit a batch of [`WalRecord`] entries without waiting for queue capacity.
+    ///
+    /// Returns [`QuorixError::RejectedExecution`] (`429`) immediately when the queue is full.
+    pub async fn try_append_batch(
+        &self,
+        term: u64,
+        records: Vec<WalRecord>,
+    ) -> QuorixResult<WalCommitReceipt> {
+        let (record_count, payload) = encode_batch(&records)?;
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(closed_error());
+        }
+        let (reply, rx) = oneshot::channel();
+        let req = AppendRequest {
+            term,
+            record_count,
+            payload,
+            reply,
+        };
+        if self.shared.queue.push(req).is_err() {
+            self.shared
+                .rejected_requests
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(QuorixError::RejectedExecution {
+                reason: "WAL group-commit queue is full".to_owned(),
+            });
+        }
+        self.shared.writer_notify.notify_one();
+        rx.await.unwrap_or_else(|_| Err(closed_error()))
+    }
+
+    /// Retires obsolete WAL segments strictly older than `min_wal_gen`.
+    ///
+    /// Rejects `min_wal_gen > self.current_wal_gen()` so the active segment cannot be retired.
+    pub async fn retire_before(&self, min_wal_gen: u64) -> QuorixResult<RetireStats> {
+        let active = self.current_wal_gen();
+        if min_wal_gen > active {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "cannot retire WAL segments before {min_wal_gen} while active wal_gen is {active}"
+                ),
+            });
+        }
+        self.shared.pool.retire_obsolete_segments(min_wal_gen).await
+    }
+
+    /// Returns the currently active WAL segment generation.
+    #[must_use]
+    pub fn current_wal_gen(&self) -> u64 {
+        self.shared.current_wal_gen()
+    }
+
+    /// Returns the highest durably committed LSN observed so far.
+    #[must_use]
+    pub fn last_committed_lsn(&self) -> Option<u64> {
+        self.shared.last_committed_lsn()
+    }
+
+    /// Returns a point-in-time snapshot of group-commit telemetry counters.
+    #[must_use]
+    pub fn stats(&self) -> GroupCommitStats {
+        self.shared.stats()
+    }
+
+    /// Returns the underlying [`WalSegmentPool`].
+    #[must_use]
+    pub fn pool(&self) -> &Arc<WalSegmentPool<S>> {
+        &self.shared.pool
+    }
+
+    /// Closes admission, drains all queued writes durably, and awaits writer task termination.
+    pub async fn shutdown(mut self) -> QuorixResult<()> {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.writer_notify.notify_one();
+        self.shared.space_notify.notify_waiters();
+        if let Some(handle) = self.writer_handle.take() {
+            handle.await.map_err(|err| QuorixError::Internal {
+                reason: format!("WAL group-commit writer task panicked: {err}"),
+                caused_by: None,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn encode_batch(records: &[WalRecord]) -> QuorixResult<(u32, Vec<u8>)> {
+    if records.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "WAL append batch must contain at least one record".to_owned(),
+        });
+    }
+    let count = u32::try_from(records.len()).map_err(|_| QuorixError::IllegalArgument {
+        reason: format!("WAL record count {} exceeds u32::MAX", records.len()),
+    })?;
+    let payload = encode_records(records).map_err(QuorixError::from)?;
+    Ok((count, payload))
+}
+
+fn closed_error() -> QuorixError {
+    QuorixError::ServiceUnavailable {
+        reason: "WAL group-commit writer is closed".to_owned(),
+    }
+}
+
+fn can_coalesce(
+    batch_term: u64,
+    batch_records: usize,
+    batch_payload_len: usize,
+    next: &AppendRequest,
+    max_batch_ops: usize,
+    max_batch_payload: usize,
+) -> bool {
+    if next.term != batch_term {
+        return false;
+    }
+    if next.payload.len() > max_batch_payload || (next.record_count as usize) > max_batch_ops {
+        return false;
+    }
+    batch_records
+        .checked_add(next.record_count as usize)
+        .is_some_and(|total| total <= max_batch_ops)
+        && batch_payload_len
+            .checked_add(next.payload.len())
+            .is_some_and(|total| total <= max_batch_payload)
+}
+
+async fn run_group_commit_loop<S: StorageIo + 'static>(
+    mut writer: WalWriter<S>,
+    shared: Arc<GroupCommitShared<S>>,
+    max_batch_ops: usize,
+    max_batch_payload: usize,
+    max_linger: Duration,
+) {
+    let mut carried: Option<AppendRequest> = None;
+
+    loop {
+        let first = if let Some(req) = carried.take() {
+            req
+        } else if let Some(req) = shared.queue.pop() {
+            req
+        } else {
+            let notified = shared.writer_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(req) = shared.queue.pop() {
+                req
+            } else if shared.closed.load(Ordering::Acquire) {
+                break;
+            } else {
+                notified.await;
+                continue;
+            }
+        };
+
+        let batch_term = first.term;
+        let mut batch_records = first.record_count as usize;
+        let mut batch_payload = first.payload;
+        let mut waiters = vec![first.reply];
+        let is_oversized = batch_payload.len() > max_batch_payload || batch_records > max_batch_ops;
+
+        if !is_oversized {
+            while let Some(next) = shared.queue.pop() {
+                if can_coalesce(
+                    batch_term,
+                    batch_records,
+                    batch_payload.len(),
+                    &next,
+                    max_batch_ops,
+                    max_batch_payload,
+                ) {
+                    batch_records += next.record_count as usize;
+                    batch_payload.extend_from_slice(&next.payload);
+                    waiters.push(next.reply);
+                } else {
+                    carried = Some(next);
+                    break;
+                }
+            }
+
+            if !max_linger.is_zero()
+                && carried.is_none()
+                && batch_payload.len() < max_batch_payload
+                && batch_records < max_batch_ops
+                && !shared.closed.load(Ordering::Acquire)
+            {
+                let deadline = Instant::now() + max_linger;
+                while carried.is_none()
+                    && batch_payload.len() < max_batch_payload
+                    && batch_records < max_batch_ops
+                    && !shared.closed.load(Ordering::Acquire)
+                {
+                    let notified = shared.writer_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    while let Some(next) = shared.queue.pop() {
+                        if can_coalesce(
+                            batch_term,
+                            batch_records,
+                            batch_payload.len(),
+                            &next,
+                            max_batch_ops,
+                            max_batch_payload,
+                        ) {
+                            batch_records += next.record_count as usize;
+                            batch_payload.extend_from_slice(&next.payload);
+                            waiters.push(next.reply);
+                        } else {
+                            carried = Some(next);
+                            break;
+                        }
+                    }
+
+                    if carried.is_some()
+                        || batch_payload.len() >= max_batch_payload
+                        || batch_records >= max_batch_ops
+                        || shared.closed.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Release blocked producers before awaiting disk Dsync so enqueues pipeline with I/O.
+        shared.space_notify.notify_waiters();
+
+        let req_count = waiters.len();
+        let record_count_u32 = u32::try_from(batch_records).expect("batch_records fits in u32");
+        let payload_len = batch_payload.len() as u64;
+
+        match writer
+            .append_encoded_payload(batch_term, record_count_u32, &batch_payload)
+            .await
+        {
+            Ok(mut receipt) => {
+                receipt.coalesced_requests = req_count;
+                shared
+                    .active_wal_gen
+                    .store(writer.current_wal_gen(), Ordering::Release);
+                shared
+                    .last_committed_lsn
+                    .store(receipt.end_lsn, Ordering::Relaxed);
+                shared.has_committed_lsn.store(true, Ordering::Release);
+                shared.batches_committed.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .requests_committed
+                    .fetch_add(req_count as u64, Ordering::Relaxed);
+                shared
+                    .records_committed
+                    .fetch_add(batch_records as u64, Ordering::Relaxed);
+                shared
+                    .frames_written
+                    .fetch_add(receipt.frame_count as u64, Ordering::Relaxed);
+                shared
+                    .payload_bytes_written
+                    .fetch_add(payload_len, Ordering::Relaxed);
+                shared
+                    .aligned_bytes_written
+                    .fetch_add(receipt.bytes_written, Ordering::Relaxed);
+                shared
+                    .segment_rotations
+                    .store(writer.segment_rotations(), Ordering::Relaxed);
+                shared
+                    .continuation_chains
+                    .store(writer.continuation_chains(), Ordering::Relaxed);
+
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(receipt));
+                }
+            }
+            Err(err) => {
+                for waiter in waiters {
+                    let _ = waiter.send(Err(err.clone()));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use quorix_common::{PrimaryTerm, SeqNo};
+
+    use super::*;
+    use crate::aligned_buf::AlignedBufPool;
+    use crate::wal::reader::{TruncationReason, WalReplayOptions};
+    use crate::wal::segment_pool::{WalSegmentPoolConfig, replay_wal_dir, wal_segment_filename};
+    use crate::wal::test_io::{IoEvent, MemStorageIo};
+
+    fn run_current_thread<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio current_thread runtime")
+            .block_on(fut)
+    }
+
+    fn make_record(seq: u64, term: u64, id: &str, source: Vec<u8>) -> WalRecord {
+        WalRecord::index(
+            SeqNo::new(seq).expect("valid seq_no"),
+            PrimaryTerm::new(term),
+            1,
+            None,
+            id,
+            source,
+        )
+    }
+
+    #[test]
+    fn group_commit_config_validation() {
+        let shard = [0x11; 16];
+        let defaults = GroupCommitConfig::new(shard);
+        defaults.validate().expect("default config valid");
+        assert_eq!(
+            defaults.effective_max_batch_payload_bytes().expect("max"),
+            DEFAULT_MAX_BATCH_PAYLOAD_BYTES
+        );
+
+        let bad_cases = [
+            defaults.with_segment_size(0),
+            defaults.with_segment_size(512),
+            defaults
+                .with_segment_size(8192)
+                .with_max_frame_bytes(16 * 1024),
+            defaults.with_max_frame_bytes(4095),
+            defaults.with_initial_offset(128),
+            defaults
+                .with_segment_size(8192)
+                .with_initial_offset(12 * 1024),
+            defaults.with_max_batch_ops(0),
+            defaults.with_max_batch_payload_bytes(0),
+            defaults.with_queue_capacity(0),
+        ];
+        for cfg in bad_cases {
+            let err = cfg.validate().expect_err("invalid config must fail");
+            assert!(matches!(err, QuorixError::IllegalArgument { .. }));
+        }
+    }
+
+    #[test]
+    fn wal_writer_single_dsync_rotation_error_isolation_and_retire_guard() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from("/wal");
+            let shard = [0x22; 16];
+            let seg_size = (WAL_BLOCK_SIZE * 2) as u64; // 8 KiB
+
+            let seg_pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+
+            // Segment size mismatch rejected.
+            let mismatch = WalWriter::open(
+                Arc::clone(&seg_pool),
+                GroupCommitConfig::new(shard)
+                    .with_segment_size(seg_size * 2)
+                    .with_max_frame_bytes(WAL_BLOCK_SIZE),
+            )
+            .await
+            .expect_err("segment size mismatch");
+            assert!(matches!(mismatch, QuorixError::IllegalArgument { .. }));
+
+            let cfg = GroupCommitConfig::new(shard)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(seg_size as usize);
+            let mut writer = WalWriter::open(Arc::clone(&seg_pool), cfg)
+                .await
+                .expect("writer");
+
+            // Single-frame commit issues strictly ONE write_at(..., Dsync) and zero fsync calls.
+            io.clear_events();
+            let r1 = make_record(0, 1, "d0", vec![b'a'; 100]);
+            let receipt1 = writer
+                .append_records(1, std::slice::from_ref(&r1))
+                .await
+                .expect("append r1");
+            assert_eq!(receipt1.frame_count, 1);
+            assert_eq!(receipt1.start_wal_gen, 1);
+            assert_eq!(receipt1.start_frame_offset, 0);
+            assert_eq!(receipt1.start_lsn, 1);
+            assert_eq!(receipt1.end_lsn, 1);
+            assert_eq!(receipt1.bytes_written, WAL_BLOCK_SIZE as u64);
+
+            let events = io.take_events();
+            assert_eq!(
+                events,
+                vec![IoEvent::WriteAt {
+                    path: wal_dir.join(wal_segment_filename(1)),
+                    offset: 0,
+                    len: WAL_BLOCK_SIZE,
+                    sync: SyncMode::Dsync,
+                }]
+            );
+
+            // Failed write must NOT advance cursor or last_committed_lsn.
+            let cursor_before = writer.cursor();
+            io.fail_next_write(QuorixError::Io {
+                reason: "injected EIO".to_owned(),
+                caused_by: None,
+            });
+            let r2 = make_record(1, 1, "d1", vec![b'b'; 5_000]);
+            assert!(
+                writer
+                    .append_records(1, std::slice::from_ref(&r2))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(writer.cursor(), cursor_before);
+            assert_eq!(writer.last_committed_lsn(), Some(1));
+            assert_eq!(writer.segment_rotations(), 0);
+
+            // Single 8 KiB frame cannot fit in remaining 4 KiB -> rotates without splitting.
+            let receipt2 = writer
+                .append_records(1, std::slice::from_ref(&r2))
+                .await
+                .expect("append r2");
+            assert_eq!(receipt2.frame_count, 1);
+            assert_eq!(receipt2.start_wal_gen, 2);
+            assert_eq!(receipt2.start_frame_offset, 0);
+            assert_eq!(receipt2.start_lsn, 2);
+            assert_eq!(receipt2.bytes_written, seg_size);
+            assert_eq!(writer.segment_rotations(), 1);
+
+            // retire_before rejects retiring active/future generations.
+            let err = writer
+                .retire_before(3)
+                .await
+                .expect_err("must reject > active gen");
+            assert!(matches!(err, QuorixError::IllegalArgument { .. }));
+            let retired = writer.retire_before(2).await.expect("retire gen 1");
+            assert_eq!(retired.recycled, 1);
+
+            let replay = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                2,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay");
+            assert!(replay.is_clean());
+            assert_eq!(replay.into_records(), vec![r2]);
+            assert_eq!(buf_pool.stats().checked_out, 0);
+        });
+    }
+
+    #[test]
+    fn wal_writer_recycled_stale_frames_rejected_and_resume_preserves_prefix() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from("/wal");
+            let shard = [0x33; 16];
+            let seg_size = (WAL_BLOCK_SIZE * 2) as u64; // 8 KiB
+
+            let seg_pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let mut writer = WalWriter::open(Arc::clone(&seg_pool), cfg)
+                .await
+                .expect("writer");
+
+            let g1_a = make_record(0, 1, "g1-a", b"old-1".to_vec());
+            let g1_b = make_record(1, 1, "g1-b", b"old-2".to_vec());
+            let g2_a = make_record(2, 1, "g2-a", b"mid-1".to_vec());
+            let g2_b = make_record(3, 1, "g2-b", b"mid-2".to_vec());
+            for rec in [&g1_a, &g1_b, &g2_a, &g2_b] {
+                writer
+                    .append_records(1, std::slice::from_ref(rec))
+                    .await
+                    .expect("append");
+            }
+            assert_eq!(writer.current_wal_gen(), 2);
+            writer.retire_before(2).await.expect("retire gen 1");
+
+            // Write 1 frame into recycled gen 3 (reusing gen 1's file without zeroing offset 4096).
+            let g3_a = make_record(4, 1, "g3-a", b"new-1".to_vec());
+            let receipt = writer
+                .append_records(1, std::slice::from_ref(&g3_a))
+                .await
+                .expect("append g3");
+            assert_eq!(receipt.start_wal_gen, 3);
+            assert_eq!(receipt.start_frame_offset, 0);
+            assert!(writer.active_segment_reused());
+
+            // Replay from gen 3 must recover ONLY g3_a and stop cleanly at offset 4096.
+            let replay = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                3,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay gen 3");
+            let trunc = replay.truncation.as_ref().expect("stale tail mismatch");
+            assert_eq!(trunc.wal_gen, 3);
+            assert_eq!(trunc.offset, WAL_BLOCK_SIZE as u64);
+            assert!(matches!(
+                trunc.reason,
+                TruncationReason::TrailerChecksumMismatch { .. }
+            ));
+            let tail = replay.valid_tail_offset(3).expect("tail offset");
+            let next_lsn = replay.last_lsn.expect("last_lsn") + 1;
+            assert_eq!(tail, WAL_BLOCK_SIZE as u64);
+            assert_eq!(next_lsn, 6);
+            assert_eq!(replay.into_records(), vec![g3_a.clone()]);
+
+            // Resume writer at (3, 4096, 6) and overwrite stale offset 4096 without clearing offset 0.
+            let mut resumed = WalWriter::resume(Arc::clone(&seg_pool), cfg, 3, tail, next_lsn)
+                .await
+                .expect("resume");
+            let g3_b = make_record(5, 1, "g3-b", b"new-2".to_vec());
+            resumed
+                .append_records(1, std::slice::from_ref(&g3_b))
+                .await
+                .expect("append g3_b");
+
+            let replay_after = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                3,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay after resume");
+            assert!(replay_after.is_clean());
+            assert_eq!(replay_after.into_records(), vec![g3_a, g3_b]);
+        });
+    }
+
+    #[test]
+    fn wal_writer_continuation_fsyncs_before_rotation_and_recovers_cleanly() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from("/wal");
+            let shard = [0x44; 16];
+            let seg_size = WAL_BLOCK_SIZE as u64; // 4 KiB forces 1 frame per segment
+
+            let seg_pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let mut writer = WalWriter::open(
+                Arc::clone(&seg_pool),
+                GroupCommitConfig::new(shard)
+                    .with_segment_size(seg_size)
+                    .with_max_frame_bytes(WAL_BLOCK_SIZE),
+            )
+            .await
+            .expect("writer");
+
+            let big_source: Vec<u8> = (0..10_000usize)
+                .map(|i| (i.wrapping_mul(19)) as u8)
+                .collect();
+            let big = make_record(0, 2, "big", big_source);
+
+            io.clear_events();
+            let receipt = writer
+                .append_records(2, std::slice::from_ref(&big))
+                .await
+                .expect("append continuation");
+            assert!(receipt.frame_count >= 3);
+            assert_eq!(receipt.start_wal_gen, 1);
+            assert!(receipt.end_wal_gen >= 3);
+            assert_eq!(writer.continuation_chains(), 1);
+
+            let events = io.take_events();
+            let gen1_path = wal_dir.join(wal_segment_filename(1));
+            let gen2_path = wal_dir.join(wal_segment_filename(2));
+            let gen3_path = wal_dir.join(wal_segment_filename(3));
+
+            let fsync1_pos = events
+                .iter()
+                .position(|e| matches!(e, IoEvent::Fsync { path } if path == &gen1_path))
+                .expect("gen 1 fsynced before rotation");
+            let write2_pos = events
+                .iter()
+                .position(|e| matches!(e, IoEvent::WriteAt { path, .. } if path == &gen2_path))
+                .expect("gen 2 write");
+            let fsync2_pos = events
+                .iter()
+                .position(|e| matches!(e, IoEvent::Fsync { path } if path == &gen2_path))
+                .expect("gen 2 fsynced before rotation");
+            let write3_pos = events
+                .iter()
+                .position(|e| matches!(e, IoEvent::WriteAt { path, sync: SyncMode::Dsync, .. } if path == &gen3_path))
+                .expect("gen 3 Dsync write");
+            assert!(fsync1_pos < write2_pos);
+            assert!(fsync2_pos < write3_pos);
+
+            let replay = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                1,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay continuation");
+            assert!(replay.is_clean());
+            assert_eq!(replay.entries.len(), 1);
+            assert_eq!(replay.entries[0].frame_count, receipt.frame_count);
+            assert_eq!(replay.into_records(), vec![big]);
+            assert_eq!(buf_pool.stats().checked_out, 0);
+        });
+    }
+
+    #[test]
+    fn group_commit_coalescing_term_split_oversized_rejection_and_shutdown() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from("/wal");
+            let shard = [0x55; 16];
+            let seg_size = (WAL_BLOCK_SIZE * 4) as u64; // 16 KiB
+
+            let seg_pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let wal = Arc::new(
+                GroupCommitWal::open(
+                    Arc::clone(&seg_pool),
+                    GroupCommitConfig::new(shard)
+                        .with_segment_size(seg_size)
+                        .with_max_frame_bytes(WAL_BLOCK_SIZE)
+                        .with_max_batch_ops(3)
+                        .with_queue_capacity(4)
+                        .with_max_linger(Duration::ZERO),
+                )
+                .await
+                .expect("wal"),
+            );
+
+            // Pause the first write_at so queued requests deterministically pile up.
+            let gate = io.arm_next_write_pause();
+            let w0 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append(1, make_record(0, 1, "blocker", b"b0".to_vec()))
+                        .await
+                })
+            };
+            gate.wait_paused().await;
+
+            // Fill the 4-slot queue: two term-1 records (coalesced), one term-2 record (splits),
+            // one oversized term-2 record (flushes term-2 batch first, then writes as CONTINUATION).
+            let w1 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append(1, make_record(1, 1, "t1-a", b"a".to_vec()))
+                        .await
+                })
+            };
+            let w2 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append(1, make_record(2, 1, "t1-b", b"b".to_vec()))
+                        .await
+                })
+            };
+            let w3 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append(2, make_record(3, 2, "t2-a", b"c".to_vec()))
+                        .await
+                })
+            };
+            let big_src: Vec<u8> = (0..5_000usize).map(|i| (i % 251) as u8).collect();
+            let big_rec = make_record(4, 2, "t2-big", big_src);
+            let big_rec_spawn = big_rec.clone();
+            let w4 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move { wal.append(2, big_rec_spawn).await })
+            };
+
+            // Yield until all four spawned tasks have enqueued into the bounded ArrayQueue.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // Queue is now full -> try_append must reject immediately with RejectedExecution (429).
+            let rejected = wal
+                .try_append(2, make_record(99, 2, "drop", b"x".to_vec()))
+                .await
+                .expect_err("queue full must return 429");
+            assert!(matches!(rejected, QuorixError::RejectedExecution { .. }));
+            assert_eq!(rejected.status_code(), 429);
+
+            // Release the blocker and await all receipts.
+            gate.release();
+            let r0 = w0.await.expect("join w0").expect("r0");
+            let r1 = w1.await.expect("join w1").expect("r1");
+            let r2 = w2.await.expect("join w2").expect("r2");
+            let r3 = w3.await.expect("join w3").expect("r3");
+            let r4 = w4.await.expect("join w4").expect("r4");
+
+            assert_eq!(r0.coalesced_requests, 1);
+            assert_eq!(r1.start_lsn, r2.start_lsn);
+            assert_eq!(r1.coalesced_requests, 2);
+            assert_eq!(r2.coalesced_requests, 2);
+            assert_eq!(r3.term, 2);
+            assert_eq!(r3.coalesced_requests, 1);
+            assert_eq!(r4.term, 2);
+            assert!(r4.frame_count >= 2);
+            assert_eq!(r4.coalesced_requests, 1);
+
+            let stats = wal.stats();
+            assert_eq!(stats.rejected_requests, 1);
+            assert_eq!(stats.requests_committed, 5);
+            assert_eq!(stats.records_committed, 5);
+            assert_eq!(stats.batches_committed, 4);
+            assert_eq!(stats.continuation_chains, 1);
+            assert!(stats.batches_committed < stats.records_committed);
+            assert_eq!(wal.last_committed_lsn(), Some(r4.end_lsn));
+
+            // retire_before clamps/rejects active/future generations.
+            let bad_retire = wal
+                .retire_before(wal.current_wal_gen() + 1)
+                .await
+                .expect_err("must reject future wal_gen");
+            assert!(matches!(bad_retire, QuorixError::IllegalArgument { .. }));
+
+            // Submit one last record and immediately call shutdown(self) to verify full drain.
+            let owned = Arc::try_unwrap(wal).expect("single Arc owner");
+            let last_rec = make_record(5, 2, "final", b"tail".to_vec());
+            let _ = owned
+                .append(2, last_rec.clone())
+                .await
+                .expect("append final");
+            owned.shutdown().await.expect("shutdown");
+
+            let replay = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                1,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay");
+            assert!(replay.is_clean());
+            let recovered_ids: Vec<String> = replay.records().map(|r| r.id.clone()).collect();
+            assert_eq!(
+                recovered_ids,
+                vec!["blocker", "t1-a", "t1-b", "t2-a", "t2-big", "final"]
+            );
+            assert_eq!(buf_pool.stats().checked_out, 0);
+        });
+    }
+}

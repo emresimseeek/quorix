@@ -1,0 +1,68 @@
+[package]
+name = "quorix-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+quorix-http = { path = "../crates/quorix-http" }
+quorix-index = { path = "../crates/quorix-index" }
+quorix-painless = { path = "../crates/quorix-painless" }
+quorix-plugins = { path = "../crates/quorix-plugins" }
+quorix-storage = { path = "../crates/quorix-storage" }
+quorix-transport = { path = "../crates/quorix-transport" }
+
+[[bin]]
+name = "fuzz_sax_ndjson"
+path = "fuzz_targets/fuzz_sax_ndjson.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_codecs"
+path = "fuzz_targets/fuzz_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dfa_router"
+path = "fuzz_targets/fuzz_dfa_router.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_painless"
+path = "fuzz_targets/fuzz_painless.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_qseg_qwal"
+path = "fuzz_targets/fuzz_qseg_qwal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_quic_rkyv"
+path = "fuzz_targets/fuzz_quic_rkyv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wasm_host"
+path = "fuzz_targets/fuzz_wasm_host.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,6072 @@
+//! Tier-0 zero-trap register bytecode interpreter.
+//!
+//! Executes [`CompiledBytecode`] using the per-script [`ScriptArena`] and
+//! [`ScriptVmCtx`] safety context. Every loop back-edge consumes one unit of
+//! `ctx.fuel`, every user-function call goes through `ctx.enter_call` /
+//! `ctx.exit_call` (`DEFAULT_MAX_CALL_DEPTH = 128`), and every division,
+//! null-dereference, index access, arena allocation, and string length cap is
+//! checked explicitly as a structured [`ScriptError`]. There are no panics
+//! and no Rust recursion for script calls (an explicit frame stack is used).
+
+#![deny(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use quorix_common::SecurityContext;
+
+use crate::arena::ScriptArena;
+use crate::bytecode::{
+    CallSite, CoerceKind, CompareOp, CompiledBytecode, Constant, DynamicBinaryOp, Global,
+    Instruction, NO_TARGET, NumericBinaryOp, NumericKind, NumericUnaryOp,
+};
+use crate::doc_values_bridge::{
+    DocValue, DocValuesProvider, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues,
+};
+use crate::regex_engine::{CompiledPattern, RegexConfig};
+use crate::runtime_error::ScriptError;
+use crate::stdlib_math::{
+    Boolean, Double, Float, Integer, Long, Math, compare_f64, java_double_to_string,
+    java_float_to_string, max_f32, max_f64, min_f32, min_f64,
+};
+use crate::string_utf16::{PainlessString, utf16_len};
+use crate::value::{ChunkHandle, DefValue, ValueTag};
+use crate::vm_ctx::{DEFAULT_MAX_CALL_DEPTH, SCRIPT_OK, ScriptHelperVtable, ScriptVmCtx};
+
+/// Default fuel budget (loop back-edges / iterations) for one script execution.
+pub const DEFAULT_FUEL_LIMIT: i64 = 100_000;
+/// Upper bound for a single `new arrays[size]` allocation request.
+pub const MAX_ARRAY_SIZE: usize = 1_000_000;
+
+/// Runtime inputs supplied to a Tier-0 script invocation.
+#[derive(Clone)]
+pub struct Tier0Inputs<'a> {
+    /// `params` map (`DefValue` of tag `Map`, or any dynamic value).
+    pub params: Option<DefValue>,
+    /// Per-document doc values provider backing `doc['field']`.
+    pub doc_values: Option<&'a dyn DocValuesProvider>,
+    /// Security context enforcing FLS/masking for doc values.
+    pub security: Option<&'a SecurityContext>,
+    /// `_score` value for `script_score`.
+    pub score: f32,
+    /// `ctx` map for update/ingest contexts.
+    pub ctx: Option<DefValue>,
+    /// `state` map for scripted metric aggregations.
+    pub state: Option<DefValue>,
+}
+
+impl std::fmt::Debug for Tier0Inputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tier0Inputs")
+            .field("params", &self.params)
+            .field("has_doc_values", &self.doc_values.is_some())
+            .field("has_security", &self.security.is_some())
+            .field("score", &self.score)
+            .field("ctx", &self.ctx)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+impl<'a> Default for Tier0Inputs<'a> {
+    fn default() -> Self {
+        Self {
+            params: None,
+            doc_values: None,
+            security: None,
+            score: 0.0,
+            ctx: None,
+            state: None,
+        }
+    }
+}
+
+impl<'a> Tier0Inputs<'a> {
+    /// Creates empty inputs (all globals null, score 0.0).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the `params` binding.
+    #[must_use]
+    pub const fn with_params(mut self, params: DefValue) -> Self {
+        self.params = Some(params);
+        self
+    }
+
+    /// Sets the doc-values provider.
+    #[must_use]
+    pub fn with_doc_values(mut self, doc_values: &'a dyn DocValuesProvider) -> Self {
+        self.doc_values = Some(doc_values);
+        self
+    }
+
+    /// Sets the security context used for doc-value FLS/masking checks.
+    #[must_use]
+    pub const fn with_security(mut self, security: &'a SecurityContext) -> Self {
+        self.security = Some(security);
+        self
+    }
+
+    /// Sets `_score`.
+    #[must_use]
+    pub const fn with_score(mut self, score: f32) -> Self {
+        self.score = score;
+        self
+    }
+
+    /// Sets `ctx`.
+    #[must_use]
+    pub const fn with_ctx(mut self, ctx: DefValue) -> Self {
+        self.ctx = Some(ctx);
+        self
+    }
+
+    /// Sets `state`.
+    #[must_use]
+    pub const fn with_state(mut self, state: DefValue) -> Self {
+        self.state = Some(state);
+        self
+    }
+}
+
+/// Result of one Tier-0 script execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutionOutput {
+    /// Script return value converted to the 16-byte `DefValue` ABI.
+    pub value: DefValue,
+    /// Values emitted via `emit(...)` in derived-field contexts.
+    pub emitted: Vec<DefValue>,
+    /// Remaining loop fuel after execution.
+    pub fuel_remaining: i64,
+    /// Number of bytecode instructions executed.
+    pub steps: u64,
+}
+
+/// Zero-trap Tier-0 bytecode interpreter configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tier0Vm {
+    /// Loop/fuel budget for one script execution.
+    pub fuel: i64,
+    /// Maximum nested user-function call depth.
+    pub max_call_depth: u32,
+}
+
+impl Default for Tier0Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tier0Vm {
+    /// Creates an interpreter with the default fuel and call-depth limits.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            fuel: DEFAULT_FUEL_LIMIT,
+            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+        }
+    }
+
+    /// Sets the fuel budget.
+    #[must_use]
+    pub const fn with_fuel(mut self, fuel: i64) -> Self {
+        self.fuel = fuel;
+        self
+    }
+
+    /// Sets the maximum call depth.
+    #[must_use]
+    pub const fn with_max_call_depth(mut self, max_call_depth: u32) -> Self {
+        self.max_call_depth = max_call_depth;
+        self
+    }
+
+    /// Executes `program` against `arena` and `inputs`.
+    ///
+    /// # Errors
+    /// Returns a structured [`ScriptError`] for fuel exhaustion, call-depth
+    /// overflow, division/modulo by zero, null dereference, type errors, index
+    /// errors, user-thrown exceptions, and arena memory/string limits.
+    pub fn execute<'a>(
+        &self,
+        program: &CompiledBytecode,
+        arena: &mut ScriptArena,
+        inputs: &Tier0Inputs<'a>,
+    ) -> Result<ExecutionOutput, ScriptError> {
+        let vtable = ScriptHelperVtable::default_vtable();
+        let mut ctx = ScriptVmCtx::new(arena, &vtable, self.fuel);
+        ctx.max_call_depth = self.max_call_depth;
+        let mut executor = Executor {
+            program,
+            arena,
+            inputs,
+            security_default: SecurityContext::unrestricted(),
+            ctx,
+            frames: Vec::new(),
+            string_cache: vec![None; program.constants.len()],
+            pattern_cache: vec![None; program.constants.len()],
+            builders: Vec::new(),
+            emitted: Vec::new(),
+            pending_thrown: None,
+            pending_error: None,
+            steps: 0,
+        };
+        let value = executor.run()?;
+        let fuel_remaining = executor.ctx.fuel;
+        let emitted = std::mem::take(&mut executor.emitted);
+        let steps = executor.steps;
+        let value = executor
+            .box_return_value(value)
+            .unwrap_or_else(|_| DefValue::null());
+        Ok(ExecutionOutput {
+            value,
+            emitted,
+            fuel_remaining,
+            steps,
+        })
+    }
+
+    /// Alias for [`Self::execute`].
+    pub fn run<'a>(
+        &self,
+        program: &CompiledBytecode,
+        arena: &mut ScriptArena,
+        inputs: &Tier0Inputs<'a>,
+    ) -> Result<ExecutionOutput, ScriptError> {
+        self.execute(program, arena, inputs)
+    }
+}
+
+#[derive(Clone)]
+struct IterState {
+    items: Vec<RegValue>,
+    position: usize,
+}
+
+#[derive(Clone)]
+struct MatcherState {
+    pattern: Arc<CompiledPattern>,
+    input: String,
+    next_start_utf16: usize,
+    matched: bool,
+    start_utf16: usize,
+    end_utf16: usize,
+    groups: Vec<Option<String>>,
+}
+
+#[derive(Clone)]
+enum RegValue {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Def(DefValue),
+    DocRoot,
+    DocField(String),
+    Pattern(Arc<CompiledPattern>),
+    Matcher(Box<MatcherState>),
+    Iter(IterState),
+    Stream(Vec<DefValue>),
+    Exception {
+        kind: String,
+        message: String,
+    },
+    GeoPoint(GeoPoint),
+    Builder(usize),
+    Time(time_methods::TimeValue),
+    /// Unsigned 64-bit doc value above `i64::MAX` (Java `BigInteger` in OpenSearch). Smaller
+    /// unsigned values stay plain longs so existing numeric scripts keep working.
+    UnsignedLong(u64),
+}
+
+impl RegValue {
+    fn is_null(&self) -> bool {
+        matches!(self, Self::Null) || matches!(self, Self::Def(d) if d.is_null())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveHandler {
+    catch_target: u32,
+    finally_target: u32,
+    exception_reg: u16,
+}
+
+struct Frame {
+    chunk_id: usize,
+    pc: usize,
+    regs: Vec<RegValue>,
+    handlers: Vec<ActiveHandler>,
+    return_dst: Option<u16>,
+    is_main: bool,
+}
+
+struct Executor<'a, 'i> {
+    program: &'a CompiledBytecode,
+    arena: &'a mut ScriptArena,
+    inputs: &'i Tier0Inputs<'i>,
+    security_default: SecurityContext,
+    ctx: ScriptVmCtx,
+    frames: Vec<Frame>,
+    string_cache: Vec<Option<DefValue>>,
+    pattern_cache: Vec<Option<Arc<CompiledPattern>>>,
+    builders: Vec<String>,
+    emitted: Vec<DefValue>,
+    pending_thrown: Option<RegValue>,
+    pending_error: Option<ScriptError>,
+    steps: u64,
+}
+
+enum StepOutcome {
+    Continue,
+    MainReturn(RegValue),
+}
+
+impl<'a, 'i> Executor<'a, 'i> {
+    fn run(&mut self) -> Result<RegValue, ScriptError> {
+        let main = self
+            .program
+            .chunks
+            .first()
+            .ok_or(ScriptError::IllegalState)?;
+        let registers = vec![RegValue::Null; usize::from(main.register_count)];
+        self.frames.push(Frame {
+            chunk_id: 0,
+            pc: 0,
+            regs: registers,
+            handlers: Vec::new(),
+            return_dst: None,
+            is_main: true,
+        });
+        loop {
+            let (chunk_id, pc) = {
+                let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
+                (frame.chunk_id, frame.pc)
+            };
+            let chunk = self
+                .program
+                .chunks
+                .get(chunk_id)
+                .ok_or(ScriptError::IllegalState)?;
+            if pc >= chunk.instructions.len() {
+                match self.do_return(RegValue::Null)? {
+                    Some(value) => {
+                        self.ctx.err_code = SCRIPT_OK;
+                        return Ok(value);
+                    }
+                    None => continue,
+                }
+            }
+            let instruction = chunk
+                .instructions
+                .get(pc)
+                .cloned()
+                .ok_or(ScriptError::IllegalState)?;
+            if let Some(frame) = self.frames.last_mut() {
+                frame.pc = pc + 1;
+            }
+            self.steps = self.steps.saturating_add(1);
+            match self.step(instruction) {
+                Ok(StepOutcome::Continue) => {}
+                Ok(StepOutcome::MainReturn(value)) => {
+                    self.ctx.err_code = SCRIPT_OK;
+                    return Ok(value);
+                }
+                Err(err) => {
+                    self.handle_error(err)?;
+                }
+            }
+        }
+    }
+
+    fn handle_error(&mut self, err: ScriptError) -> Result<(), ScriptError> {
+        if is_uncatchable(&err) {
+            self.unwind_all_frames();
+            self.ctx.set_error(err.clone());
+            return Err(err);
+        }
+        self.pending_error = Some(err.clone());
+        loop {
+            let handler = self
+                .frames
+                .last_mut()
+                .and_then(|frame| frame.handlers.pop());
+            if let Some(handler) = handler {
+                let exception_value = self.take_exception_value(&err);
+                let Some(frame) = self.frames.last_mut() else {
+                    self.ctx.set_error(err);
+                    return Err(ScriptError::IllegalState);
+                };
+                let Some(slot) = frame.regs.get_mut(usize::from(handler.exception_reg)) else {
+                    self.unwind_all_frames();
+                    self.ctx.set_error(ScriptError::IllegalState);
+                    return Err(ScriptError::IllegalState);
+                };
+                *slot = exception_value;
+                if handler.catch_target != NO_TARGET {
+                    frame.pc = handler.catch_target as usize;
+                    return Ok(());
+                }
+                if handler.finally_target != NO_TARGET {
+                    frame.pc = handler.finally_target as usize;
+                    return Ok(());
+                }
+                continue;
+            }
+            if self.frames.is_empty() {
+                self.ctx.set_error(err.clone());
+                return Err(err);
+            }
+            let popped = self.frames.pop().ok_or(ScriptError::IllegalState)?;
+            if !popped.is_main {
+                self.ctx.exit_call();
+            }
+            if self.frames.is_empty() {
+                self.ctx.set_error(err.clone());
+                return Err(err);
+            }
+        }
+    }
+
+    fn take_exception_value(&mut self, err: &ScriptError) -> RegValue {
+        if matches!(err, ScriptError::UserThrown)
+            && let Some(thrown) = self.pending_thrown.take()
+        {
+            return thrown;
+        }
+        RegValue::Exception {
+            kind: err.cause_type().to_owned(),
+            message: err.detail_message(),
+        }
+    }
+
+    fn unwind_all_frames(&mut self) {
+        while let Some(frame) = self.frames.pop() {
+            if !frame.is_main {
+                self.ctx.exit_call();
+            }
+        }
+    }
+
+    fn do_return(&mut self, value: RegValue) -> Result<Option<RegValue>, ScriptError> {
+        let frame = self.frames.pop().ok_or(ScriptError::IllegalState)?;
+        if frame.is_main {
+            return Ok(Some(value));
+        }
+        self.ctx.exit_call();
+        let caller = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+        if let Some(dst) = frame.return_dst {
+            let slot = caller
+                .regs
+                .get_mut(usize::from(dst))
+                .ok_or(ScriptError::IllegalState)?;
+            *slot = value;
+        }
+        Ok(None)
+    }
+
+    fn reg(&self, idx: u16) -> Result<RegValue, ScriptError> {
+        let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
+        frame
+            .regs
+            .get(usize::from(idx))
+            .cloned()
+            .ok_or(ScriptError::IllegalState)
+    }
+
+    fn set_reg(&mut self, idx: u16, value: RegValue) -> Result<(), ScriptError> {
+        let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+        let slot = frame
+            .regs
+            .get_mut(usize::from(idx))
+            .ok_or(ScriptError::IllegalState)?;
+        *slot = value;
+        Ok(())
+    }
+
+    fn constant_str(&self, index: u32) -> Result<&str, ScriptError> {
+        match self.program.constants.get(index as usize) {
+            Some(Constant::Str(text)) => Ok(text.as_str()),
+            _ => Err(ScriptError::IllegalState),
+        }
+    }
+
+    fn load_string_constant(&mut self, index: u32) -> Result<DefValue, ScriptError> {
+        if let Some(Some(cached)) = self.string_cache.get(index as usize) {
+            return Ok(*cached);
+        }
+        let text = match self.program.constants.get(index as usize) {
+            Some(Constant::Str(text)) => text.clone(),
+            _ => return Err(ScriptError::IllegalState),
+        };
+        let value = self.arena.alloc_str(&text)?;
+        if let Some(slot) = self.string_cache.get_mut(index as usize) {
+            *slot = Some(value);
+        }
+        Ok(value)
+    }
+
+    fn load_pattern_constant(&mut self, index: u32) -> Result<Arc<CompiledPattern>, ScriptError> {
+        if let Some(Some(cached)) = self.pattern_cache.get(index as usize) {
+            return Ok(Arc::clone(cached));
+        }
+        let (source, flags) = match self.program.constants.get(index as usize) {
+            Some(Constant::Pattern { source, flags }) => (source.clone(), *flags),
+            _ => return Err(ScriptError::IllegalState),
+        };
+        let compiled = Arc::new(CompiledPattern::compile(
+            &source,
+            flags,
+            RegexConfig::default(),
+        )?);
+        if let Some(slot) = self.pattern_cache.get_mut(index as usize) {
+            *slot = Some(Arc::clone(&compiled));
+        }
+        Ok(compiled)
+    }
+
+    fn security(&self) -> &SecurityContext {
+        self.inputs.security.unwrap_or(&self.security_default)
+    }
+
+    fn step(&mut self, instruction: Instruction) -> Result<StepOutcome, ScriptError> {
+        match instruction {
+            Instruction::LoadNull { dst } => {
+                self.set_reg(dst, RegValue::Null)?;
+            }
+            Instruction::LoadBool { dst, value } => {
+                self.set_reg(dst, RegValue::Bool(value))?;
+            }
+            Instruction::LoadI32 { dst, value } => {
+                self.set_reg(dst, RegValue::I32(value))?;
+            }
+            Instruction::LoadI64 { dst, value } => {
+                self.set_reg(dst, RegValue::I64(value))?;
+            }
+            Instruction::LoadF32 { dst, value } => {
+                self.set_reg(dst, RegValue::F32(value))?;
+            }
+            Instruction::LoadF64 { dst, value } => {
+                self.set_reg(dst, RegValue::F64(value))?;
+            }
+            Instruction::LoadStr { dst, constant } => {
+                let value = self.load_string_constant(constant)?;
+                self.set_reg(dst, from_def(value))?;
+            }
+            Instruction::LoadPattern { dst, constant } => {
+                let pattern = self.load_pattern_constant(constant)?;
+                self.set_reg(dst, RegValue::Pattern(pattern))?;
+            }
+            Instruction::Move { dst, src } => {
+                let value = self.reg(src)?;
+                self.set_reg(dst, value)?;
+            }
+            Instruction::Coerce { dst, src, kind } => {
+                let value = self.reg(src)?;
+                let coerced = self.coerce(value, kind)?;
+                self.set_reg(dst, coerced)?;
+            }
+            Instruction::LoadGlobal { dst, global } => {
+                let value = match global {
+                    Global::Params => self.inputs.params.map_or(RegValue::Null, from_def),
+                    Global::Doc => RegValue::DocRoot,
+                    Global::Score => RegValue::F32(self.inputs.score),
+                    Global::Ctx => self.inputs.ctx.map_or(RegValue::Null, from_def),
+                    Global::State => self.inputs.state.map_or(RegValue::Null, from_def),
+                };
+                self.set_reg(dst, value)?;
+            }
+            Instruction::LoadStaticField { dst, owner, field } => {
+                let owner = self.constant_str(owner)?.to_owned();
+                let field = self.constant_str(field)?.to_owned();
+                let value = self.static_field(&owner, &field)?;
+                self.set_reg(dst, value)?;
+            }
+            Instruction::UnaryTyped { dst, op, kind, src } => {
+                let value = self.reg(src)?;
+                let result = self.unary_typed(op, kind, value)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::UnaryDynamic { dst, op, src } => {
+                let value = self.reg(src)?;
+                let result = self.unary_dynamic(op, value)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::NotBool { dst, src } => {
+                let value = self.reg(src)?;
+                let result = !self.truthy(&value)?;
+                self.set_reg(dst, RegValue::Bool(result))?;
+            }
+            Instruction::BinaryTyped {
+                dst,
+                op,
+                kind,
+                lhs,
+                rhs,
+            } => {
+                let left = self.reg(lhs)?;
+                let right = self.reg(rhs)?;
+                let result = self.binary_typed(op, kind, left, right)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::BinaryDynamic { dst, op, lhs, rhs } => {
+                let left = self.reg(lhs)?;
+                let right = self.reg(rhs)?;
+                let result = self.binary_dynamic(op, left, right)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::Concat { dst, lhs, rhs } => {
+                let left = self.reg(lhs)?;
+                let right = self.reg(rhs)?;
+                let result = self.concat(left, right)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::Compare { dst, op, lhs, rhs } => {
+                let left = self.reg(lhs)?;
+                let right = self.reg(rhs)?;
+                let result = self.compare(op, left, right)?;
+                self.set_reg(dst, RegValue::Bool(result))?;
+            }
+            Instruction::Jump { target } => {
+                self.jump(target)?;
+            }
+            Instruction::JumpIfFalse { condition, target } => {
+                let value = self.reg(condition)?;
+                if !self.truthy(&value)? {
+                    self.jump(target)?;
+                }
+            }
+            Instruction::JumpIfTrue { condition, target } => {
+                let value = self.reg(condition)?;
+                if self.truthy(&value)? {
+                    self.jump(target)?;
+                }
+            }
+            Instruction::JumpIfNull { src, target } => {
+                let value = self.reg(src)?;
+                if value.is_null() {
+                    self.jump(target)?;
+                }
+            }
+            Instruction::JumpIfNotNull { src, target } => {
+                let value = self.reg(src)?;
+                if !value.is_null() {
+                    self.jump(target)?;
+                }
+            }
+            Instruction::LoopBackEdge { target } => {
+                if self.ctx.check_fuel() != SCRIPT_OK {
+                    let err = self.ctx.take_error().unwrap_or(ScriptError::FuelExhausted);
+                    return Err(err);
+                }
+                self.jump(target)?;
+            }
+            Instruction::Return { value } => {
+                let value = match value {
+                    Some(reg) => self.reg(reg)?,
+                    None => RegValue::Null,
+                };
+                return match self.do_return(value)? {
+                    Some(value) => Ok(StepOutcome::MainReturn(value)),
+                    None => Ok(StepOutcome::Continue),
+                };
+            }
+            Instruction::CallUser {
+                dst,
+                function,
+                args,
+            } => {
+                self.call_user(dst, function, &args)?;
+            }
+            Instruction::CallStatic { dst, call, args } => {
+                let site = self
+                    .program
+                    .call_sites
+                    .get(call as usize)
+                    .cloned()
+                    .ok_or(ScriptError::IllegalState)?;
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.reg(arg)?);
+                }
+                let result = self.invoke_static(&site, &values)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::CallMethod {
+                dst,
+                call,
+                receiver,
+                args,
+            } => {
+                let site = self
+                    .program
+                    .call_sites
+                    .get(call as usize)
+                    .cloned()
+                    .ok_or(ScriptError::IllegalState)?;
+                let receiver_value = self.reg(receiver)?;
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.reg(arg)?);
+                }
+                let result = self.invoke_method(&site, receiver_value, &values)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::GetMember { dst, object, name } => {
+                let object_value = self.reg(object)?;
+                let name = self.constant_str(name)?.to_owned();
+                let result = self.get_member(object_value, &name)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::SetMember {
+                object,
+                name,
+                value,
+            } => {
+                let object_value = self.reg(object)?;
+                let name = self.constant_str(name)?.to_owned();
+                let value = self.reg(value)?;
+                self.set_member(object_value, &name, value)?;
+            }
+            Instruction::GetIndex { dst, object, index } => {
+                let object_value = self.reg(object)?;
+                let index_value = self.reg(index)?;
+                let result = self.get_index(object_value, index_value)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::SetIndex {
+                object,
+                index,
+                value,
+            } => {
+                let object_value = self.reg(object)?;
+                let index_value = self.reg(index)?;
+                let value = self.reg(value)?;
+                self.set_index(object_value, index_value, value)?;
+            }
+            Instruction::ArrayLength { dst, array } => {
+                let value = self.reg(array)?;
+                let length = match &value {
+                    RegValue::Null => return Err(ScriptError::NullPointer),
+                    RegValue::Def(d) if d.tag() == ValueTag::List => {
+                        let handle = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        self.arena
+                            .list_len(handle)
+                            .ok_or(ScriptError::IllegalState)?
+                    }
+                    _ => return Err(ScriptError::TypeError),
+                };
+                self.set_reg(dst, RegValue::I32(length as i32))?;
+            }
+            Instruction::NewList { dst } => {
+                let list = self.arena.alloc_list()?;
+                self.set_reg(dst, from_def(list))?;
+            }
+            Instruction::ListPush { list, value } => {
+                let list_value = self.reg(list)?;
+                let element = self.reg(value)?;
+                let handle = list_handle(&list_value)?;
+                let boxed = box_value(element)?;
+                self.arena.list_push(handle, boxed)?;
+            }
+            Instruction::NewMap { dst } => {
+                let map = self.arena.alloc_map()?;
+                self.set_reg(dst, from_def(map))?;
+            }
+            Instruction::MapPut { map, key, value } => {
+                let map_value = self.reg(map)?;
+                let key_value = self.reg(key)?;
+                let value_value = self.reg(value)?;
+                let handle = map_handle(&map_value)?;
+                let boxed_key = box_value(key_value)?;
+                let boxed_value = box_value(value_value)?;
+                self.arena.map_insert(handle, boxed_key, boxed_value)?;
+            }
+            Instruction::NewArray { dst, size } => {
+                let size_value = self.reg(size)?;
+                let length = self.to_i32(&size_value)?;
+                if length < 0 {
+                    return Err(ScriptError::IllegalArgument);
+                }
+                let length = usize::try_from(length).map_err(|_| ScriptError::IllegalArgument)?;
+                if length > MAX_ARRAY_SIZE {
+                    return Err(ScriptError::IllegalArgumentMessage(format!(
+                        "array size {length} exceeds maximum {MAX_ARRAY_SIZE}"
+                    )));
+                }
+                let list = self.arena.alloc_list()?;
+                let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                for _ in 0..length {
+                    self.arena.list_push(handle, DefValue::null())?;
+                }
+                self.set_reg(dst, from_def(list))?;
+            }
+            Instruction::NewObject {
+                dst,
+                type_name,
+                args,
+            } => {
+                let name = self.constant_str(type_name)?.to_owned();
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.reg(arg)?);
+                }
+                let result = self.new_object(&name, &values)?;
+                self.set_reg(dst, result)?;
+            }
+            Instruction::InstanceOf {
+                dst,
+                src,
+                type_name,
+            } => {
+                let value = self.reg(src)?;
+                let type_name = self.constant_str(type_name)?.to_owned();
+                let result = self.instance_of(&value, &type_name);
+                self.set_reg(dst, RegValue::Bool(result))?;
+            }
+            Instruction::IterInit { dst, src } => {
+                let source = self.reg(src)?;
+                let items = self.iter_items(source)?;
+                self.set_reg(dst, RegValue::Iter(IterState { items, position: 0 }))?;
+            }
+            Instruction::IterNext {
+                dst,
+                iter,
+                done_target,
+            } => {
+                let (next, done) = {
+                    let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+                    let slot = frame
+                        .regs
+                        .get_mut(usize::from(iter))
+                        .ok_or(ScriptError::IllegalState)?;
+                    match slot {
+                        RegValue::Iter(state) => {
+                            if state.position < state.items.len() {
+                                let value = state.items[state.position].clone();
+                                state.position += 1;
+                                (Some(value), false)
+                            } else {
+                                (None, true)
+                            }
+                        }
+                        _ => return Err(ScriptError::TypeError),
+                    }
+                };
+                if done {
+                    self.jump(done_target)?;
+                } else if let Some(value) = next {
+                    self.set_reg(dst, value)?;
+                }
+            }
+            Instruction::Emit { value } => {
+                let value = self.reg(value)?;
+                let boxed = match &value {
+                    // Date scripts emit epoch milliseconds, like the numeric doc value did.
+                    RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) => {
+                        DefValue::from_i64(zoned.to_epoch_milli())
+                    }
+                    RegValue::UnsignedLong(v) => self.arena.alloc_str(&v.to_string())?,
+                    _ => box_value(value)?,
+                };
+                self.emitted.push(boxed);
+            }
+            Instruction::Throw { value } => {
+                let thrown = self.reg(value)?;
+                self.pending_thrown = Some(thrown);
+                return Err(ScriptError::UserThrown);
+            }
+            Instruction::PushHandler {
+                catch_target,
+                finally_target,
+                exception_reg,
+            } => {
+                let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+                frame.handlers.push(ActiveHandler {
+                    catch_target,
+                    finally_target,
+                    exception_reg,
+                });
+            }
+            Instruction::PopHandler => {
+                let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+                frame.handlers.pop();
+            }
+            Instruction::Rethrow { value } => {
+                if let Some(err) = self.pending_error.take() {
+                    return Err(err);
+                }
+                let thrown = self.reg(value)?;
+                self.pending_thrown = Some(thrown);
+                return Err(ScriptError::UserThrown);
+            }
+        }
+        Ok(StepOutcome::Continue)
+    }
+
+    fn jump(&mut self, target: u32) -> Result<(), ScriptError> {
+        let frame_id = self
+            .frames
+            .last()
+            .ok_or(ScriptError::IllegalState)?
+            .chunk_id;
+        let chunk_len = self
+            .program
+            .chunks
+            .get(frame_id)
+            .map_or(0, |chunk| chunk.instructions.len());
+        if target as usize >= chunk_len {
+            return Err(ScriptError::IllegalState);
+        }
+        let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+        frame.pc = target as usize;
+        Ok(())
+    }
+
+    fn call_user(&mut self, dst: u16, function: u32, args: &[u16]) -> Result<(), ScriptError> {
+        let callee = self
+            .program
+            .chunks
+            .get(function as usize)
+            .ok_or(ScriptError::IllegalState)?;
+        let register_count = usize::from(callee.register_count);
+        let arity = callee.arity;
+        if args.len() != arity {
+            return Err(ScriptError::IllegalState);
+        }
+        let mut arg_values = Vec::with_capacity(args.len());
+        for arg in args {
+            arg_values.push(self.reg(*arg)?);
+        }
+        if self.ctx.enter_call() != SCRIPT_OK {
+            let err = self
+                .ctx
+                .take_error()
+                .unwrap_or(ScriptError::CallDepthExceeded);
+            return Err(err);
+        }
+        let mut regs = vec![RegValue::Null; register_count];
+        for (index, value) in arg_values.into_iter().enumerate() {
+            if let Some(slot) = regs.get_mut(index) {
+                *slot = value;
+            }
+        }
+        self.frames.push(Frame {
+            chunk_id: function as usize,
+            pc: 0,
+            regs,
+            handlers: Vec::new(),
+            return_dst: Some(dst),
+            is_main: false,
+        });
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Conversions & boxing
+    // ------------------------------------------------------------------
+
+    fn coerce(&mut self, value: RegValue, kind: CoerceKind) -> Result<RegValue, ScriptError> {
+        match kind {
+            CoerceKind::I32 => Ok(RegValue::I32(self.to_i32(&value)?)),
+            CoerceKind::I64 => Ok(RegValue::I64(self.to_i64(&value)?)),
+            CoerceKind::F32 => Ok(RegValue::F32(self.to_f32(&value)?)),
+            CoerceKind::F64 => Ok(RegValue::F64(self.to_f64(&value)?)),
+            CoerceKind::Bool => Ok(RegValue::Bool(self.to_bool(&value)?)),
+            CoerceKind::Def => Ok(box_for_def(value)?),
+            CoerceKind::Identity => Ok(value),
+        }
+    }
+
+    fn to_i32(&self, value: &RegValue) -> Result<i32, ScriptError> {
+        match value {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Bool(_) => Err(ScriptError::TypeError),
+            RegValue::I32(v) => Ok(*v),
+            RegValue::I64(v) => Ok(*v as i32),
+            RegValue::F32(v) => Ok(*v as i32),
+            RegValue::F64(v) => Ok(*v as i32),
+            RegValue::Def(d) => match d.tag() {
+                ValueTag::I32 => d.as_i32().ok_or(ScriptError::IllegalState),
+                ValueTag::I64 => d
+                    .as_i64()
+                    .map(|v| v as i32)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::F64 => d
+                    .as_f64()
+                    .map(|v| v as i32)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::Null => Err(ScriptError::NullPointer),
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn to_i64(&self, value: &RegValue) -> Result<i64, ScriptError> {
+        match value {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Bool(_) => Err(ScriptError::TypeError),
+            RegValue::I32(v) => Ok(i64::from(*v)),
+            RegValue::I64(v) => Ok(*v),
+            RegValue::F32(v) => Ok(*v as i64),
+            RegValue::F64(v) => Ok(*v as i64),
+            RegValue::Def(d) => match d.tag() {
+                ValueTag::I32 => d.as_i32().map(i64::from).ok_or(ScriptError::IllegalState),
+                ValueTag::I64 => d.as_i64().ok_or(ScriptError::IllegalState),
+                ValueTag::F64 => d
+                    .as_f64()
+                    .map(|v| v as i64)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::Null => Err(ScriptError::NullPointer),
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn to_f32(&self, value: &RegValue) -> Result<f32, ScriptError> {
+        match value {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Bool(_) => Err(ScriptError::TypeError),
+            RegValue::I32(v) => Ok(*v as f32),
+            RegValue::I64(v) => Ok(*v as f32),
+            RegValue::F32(v) => Ok(*v),
+            RegValue::F64(v) => Ok(*v as f32),
+            RegValue::Def(d) => match d.tag() {
+                ValueTag::I32 => d
+                    .as_i32()
+                    .map(|v| v as f32)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::I64 => d
+                    .as_i64()
+                    .map(|v| v as f32)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::F64 => d
+                    .as_f64()
+                    .map(|v| v as f32)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::Null => Err(ScriptError::NullPointer),
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn to_f64(&self, value: &RegValue) -> Result<f64, ScriptError> {
+        match value {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Bool(_) => Err(ScriptError::TypeError),
+            RegValue::I32(v) => Ok(f64::from(*v)),
+            RegValue::I64(v) => Ok(*v as f64),
+            RegValue::F32(v) => Ok(f64::from(*v)),
+            RegValue::F64(v) => Ok(*v),
+            RegValue::Def(d) => match d.tag() {
+                ValueTag::I32 => d.as_i32().map(f64::from).ok_or(ScriptError::IllegalState),
+                ValueTag::I64 => d
+                    .as_i64()
+                    .map(|v| v as f64)
+                    .ok_or(ScriptError::IllegalState),
+                ValueTag::F64 => d.as_f64().ok_or(ScriptError::IllegalState),
+                ValueTag::Null => Err(ScriptError::NullPointer),
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn to_bool(&self, value: &RegValue) -> Result<bool, ScriptError> {
+        match value {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Bool(v) => Ok(*v),
+            RegValue::Def(d) => match d.tag() {
+                ValueTag::Bool => d.as_bool().ok_or(ScriptError::IllegalState),
+                ValueTag::Null => Err(ScriptError::NullPointer),
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn truthy(&self, value: &RegValue) -> Result<bool, ScriptError> {
+        self.to_bool(value)
+    }
+
+    fn numeric_kind_of(value: &RegValue) -> Option<NumericKind> {
+        match value {
+            RegValue::I32(_) => Some(NumericKind::I32),
+            RegValue::I64(_) => Some(NumericKind::I64),
+            RegValue::F32(_) => Some(NumericKind::F32),
+            RegValue::F64(_) => Some(NumericKind::F64),
+            RegValue::Def(d) => match d.tag() {
+                ValueTag::I32 => Some(NumericKind::I32),
+                ValueTag::I64 => Some(NumericKind::I64),
+                ValueTag::F64 => Some(NumericKind::F64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Unary/binary operations
+    // ------------------------------------------------------------------
+
+    fn unary_typed(
+        &self,
+        op: NumericUnaryOp,
+        kind: NumericKind,
+        value: RegValue,
+    ) -> Result<RegValue, ScriptError> {
+        match (op, kind) {
+            (NumericUnaryOp::Neg, NumericKind::I32) => {
+                Ok(RegValue::I32(self.to_i32(&value)?.wrapping_neg()))
+            }
+            (NumericUnaryOp::Neg, NumericKind::I64) => {
+                Ok(RegValue::I64(self.to_i64(&value)?.wrapping_neg()))
+            }
+            (NumericUnaryOp::Neg, NumericKind::F32) => Ok(RegValue::F32(-self.to_f32(&value)?)),
+            (NumericUnaryOp::Neg, NumericKind::F64) => Ok(RegValue::F64(-self.to_f64(&value)?)),
+            (NumericUnaryOp::BitNot, NumericKind::I32) => Ok(RegValue::I32(!self.to_i32(&value)?)),
+            (NumericUnaryOp::BitNot, NumericKind::I64) => Ok(RegValue::I64(!self.to_i64(&value)?)),
+            (NumericUnaryOp::BitNot, _) => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn unary_dynamic(&self, op: NumericUnaryOp, value: RegValue) -> Result<RegValue, ScriptError> {
+        let kind = Self::numeric_kind_of(&value).ok_or_else(|| {
+            if value.is_null() {
+                ScriptError::NullPointer
+            } else {
+                ScriptError::TypeError
+            }
+        })?;
+        self.unary_typed(op, kind, value)
+    }
+
+    fn binary_typed(
+        &self,
+        op: NumericBinaryOp,
+        kind: NumericKind,
+        left: RegValue,
+        right: RegValue,
+    ) -> Result<RegValue, ScriptError> {
+        match kind {
+            NumericKind::I32 => {
+                let a = self.to_i32(&left)?;
+                let b = self.to_i32(&right)?;
+                let result = match op {
+                    NumericBinaryOp::Add => a.wrapping_add(b),
+                    NumericBinaryOp::Sub => a.wrapping_sub(b),
+                    NumericBinaryOp::Mul => a.wrapping_mul(b),
+                    NumericBinaryOp::Div => {
+                        if b == 0 {
+                            return Err(ScriptError::DivisionByZero);
+                        }
+                        a.wrapping_div(b)
+                    }
+                    NumericBinaryOp::Mod => {
+                        if b == 0 {
+                            return Err(ScriptError::DivisionByZero);
+                        }
+                        a.wrapping_rem(b)
+                    }
+                    NumericBinaryOp::Shl => a.wrapping_shl(b as u32),
+                    NumericBinaryOp::Shr => a.wrapping_shr(b as u32),
+                    NumericBinaryOp::UShr => ((a as u32).wrapping_shr(b as u32)) as i32,
+                    NumericBinaryOp::BitAnd => a & b,
+                    NumericBinaryOp::BitOr => a | b,
+                    NumericBinaryOp::BitXor => a ^ b,
+                };
+                Ok(RegValue::I32(result))
+            }
+            NumericKind::I64 => {
+                let a = self.to_i64(&left)?;
+                let b = self.to_i64(&right)?;
+                let result = match op {
+                    NumericBinaryOp::Add => a.wrapping_add(b),
+                    NumericBinaryOp::Sub => a.wrapping_sub(b),
+                    NumericBinaryOp::Mul => a.wrapping_mul(b),
+                    NumericBinaryOp::Div => {
+                        if b == 0 {
+                            return Err(ScriptError::DivisionByZero);
+                        }
+                        a.wrapping_div(b)
+                    }
+                    NumericBinaryOp::Mod => {
+                        if b == 0 {
+                            return Err(ScriptError::DivisionByZero);
+                        }
+                        a.wrapping_rem(b)
+                    }
+                    NumericBinaryOp::Shl => a.wrapping_shl(b as u32),
+                    NumericBinaryOp::Shr => a.wrapping_shr(b as u32),
+                    NumericBinaryOp::UShr => ((a as u64).wrapping_shr(b as u32)) as i64,
+                    NumericBinaryOp::BitAnd => a & b,
+                    NumericBinaryOp::BitOr => a | b,
+                    NumericBinaryOp::BitXor => a ^ b,
+                };
+                Ok(RegValue::I64(result))
+            }
+            NumericKind::F32 => {
+                let a = self.to_f32(&left)?;
+                let b = self.to_f32(&right)?;
+                let result = match op {
+                    NumericBinaryOp::Add => a + b,
+                    NumericBinaryOp::Sub => a - b,
+                    NumericBinaryOp::Mul => a * b,
+                    NumericBinaryOp::Div => a / b,
+                    NumericBinaryOp::Mod => a % b,
+                    _ => return Err(ScriptError::TypeError),
+                };
+                Ok(RegValue::F32(result))
+            }
+            NumericKind::F64 => {
+                let a = self.to_f64(&left)?;
+                let b = self.to_f64(&right)?;
+                let result = match op {
+                    NumericBinaryOp::Add => a + b,
+                    NumericBinaryOp::Sub => a - b,
+                    NumericBinaryOp::Mul => a * b,
+                    NumericBinaryOp::Div => a / b,
+                    NumericBinaryOp::Mod => a % b,
+                    _ => return Err(ScriptError::TypeError),
+                };
+                Ok(RegValue::F64(result))
+            }
+        }
+    }
+
+    fn binary_dynamic(
+        &mut self,
+        op: DynamicBinaryOp,
+        left: RegValue,
+        right: RegValue,
+    ) -> Result<RegValue, ScriptError> {
+        if matches!(op, DynamicBinaryOp::Add)
+            && (matches!(&left, RegValue::Def(d) if d.tag() == ValueTag::Str)
+                || matches!(&right, RegValue::Def(d) if d.tag() == ValueTag::Str))
+        {
+            return self.concat(left, right);
+        }
+        if matches!(
+            op,
+            DynamicBinaryOp::BitAnd | DynamicBinaryOp::BitOr | DynamicBinaryOp::BitXor
+        ) {
+            if let (RegValue::Bool(a), RegValue::Bool(b)) = (&left, &right) {
+                let result = match op {
+                    DynamicBinaryOp::BitAnd => *a & *b,
+                    DynamicBinaryOp::BitOr => *a | *b,
+                    DynamicBinaryOp::BitXor => *a ^ *b,
+                    _ => return Err(ScriptError::TypeError),
+                };
+                return Ok(RegValue::Bool(result));
+            }
+            if let (RegValue::Def(a), RegValue::Def(b)) = (&left, &right)
+                && a.tag() == ValueTag::Bool
+                && b.tag() == ValueTag::Bool
+            {
+                let a = a.as_bool().ok_or(ScriptError::IllegalState)?;
+                let b = b.as_bool().ok_or(ScriptError::IllegalState)?;
+                let result = match op {
+                    DynamicBinaryOp::BitAnd => a & b,
+                    DynamicBinaryOp::BitOr => a | b,
+                    DynamicBinaryOp::BitXor => a ^ b,
+                    _ => return Err(ScriptError::TypeError),
+                };
+                return Ok(RegValue::Bool(result));
+            }
+        }
+        let left_kind = Self::numeric_kind_of(&left).ok_or_else(|| {
+            if left.is_null() {
+                ScriptError::NullPointer
+            } else {
+                ScriptError::TypeError
+            }
+        })?;
+        let right_kind = Self::numeric_kind_of(&right).ok_or_else(|| {
+            if right.is_null() {
+                ScriptError::NullPointer
+            } else {
+                ScriptError::TypeError
+            }
+        })?;
+        let promoted = promote_kind(left_kind, right_kind);
+        let numeric_op = match op {
+            DynamicBinaryOp::Add => NumericBinaryOp::Add,
+            DynamicBinaryOp::Sub => NumericBinaryOp::Sub,
+            DynamicBinaryOp::Mul => NumericBinaryOp::Mul,
+            DynamicBinaryOp::Div => NumericBinaryOp::Div,
+            DynamicBinaryOp::Mod => NumericBinaryOp::Mod,
+            DynamicBinaryOp::Shl => NumericBinaryOp::Shl,
+            DynamicBinaryOp::Shr => NumericBinaryOp::Shr,
+            DynamicBinaryOp::UShr => NumericBinaryOp::UShr,
+            DynamicBinaryOp::BitAnd => NumericBinaryOp::BitAnd,
+            DynamicBinaryOp::BitOr => NumericBinaryOp::BitOr,
+            DynamicBinaryOp::BitXor => NumericBinaryOp::BitXor,
+        };
+        let is_shift = matches!(
+            op,
+            DynamicBinaryOp::Shl | DynamicBinaryOp::Shr | DynamicBinaryOp::UShr
+        );
+        let is_bitwise = matches!(
+            op,
+            DynamicBinaryOp::BitAnd | DynamicBinaryOp::BitOr | DynamicBinaryOp::BitXor
+        );
+        let result_kind = if is_shift || is_bitwise {
+            match left_kind {
+                NumericKind::I32 => NumericKind::I32,
+                NumericKind::I64 => NumericKind::I64,
+                _ => return Err(ScriptError::TypeError),
+            }
+        } else {
+            promoted
+        };
+        self.binary_typed(numeric_op, result_kind, left, right)
+    }
+
+    fn concat(&mut self, left: RegValue, right: RegValue) -> Result<RegValue, ScriptError> {
+        let left = self.stringify(&left)?;
+        let right = self.stringify(&right)?;
+        let text = format!("{left}{right}");
+        let value = self.arena.alloc_str(&text)?;
+        Ok(from_def(value))
+    }
+
+    /// Boxes the script result. Temporal and unsigned values have no `DefValue` form, so they
+    /// leave the VM as strings, the way OpenSearch serialises them in a response.
+    fn box_return_value(&mut self, value: RegValue) -> Result<DefValue, ScriptError> {
+        let text = match &value {
+            RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) => {
+                crate::stdlib_time::zoned_to_xcontent_text(zoned)
+            }
+            RegValue::Time(time) => time.to_text(),
+            RegValue::UnsignedLong(v) => v.to_string(),
+            _ => return box_value(value),
+        };
+        self.arena.alloc_str(&text)
+    }
+
+    fn stringify(&self, value: &RegValue) -> Result<String, ScriptError> {
+        match value {
+            RegValue::Null => Ok("null".to_owned()),
+            RegValue::Bool(v) => Ok(v.to_string()),
+            RegValue::I32(v) => Ok(v.to_string()),
+            RegValue::I64(v) => Ok(v.to_string()),
+            RegValue::F32(v) => Ok(java_float_to_string(*v)),
+            RegValue::F64(v) => Ok(java_double_to_string(*v)),
+            RegValue::Def(d) => self.stringify_def(*d),
+            RegValue::DocField(field) => Ok(format!("doc['{field}']")),
+            RegValue::Pattern(pattern) => Ok(pattern.source().to_owned()),
+            RegValue::Exception { message, .. } => Ok(message.clone()),
+            RegValue::GeoPoint(point) => Ok(format!("[{}, {}]", point.lat, point.lon)),
+            RegValue::Builder(id) => Ok(self
+                .builders
+                .get(*id)
+                .cloned()
+                .ok_or(ScriptError::IllegalState)?),
+            RegValue::Time(time) => Ok(time.to_text()),
+            RegValue::UnsignedLong(v) => Ok(v.to_string()),
+            RegValue::Matcher(state) => Ok(format!(
+                "java.util.regex.Matcher[pattern={} region=0,{}]",
+                state.pattern.source(),
+                utf16_len(&state.input)
+            )),
+            RegValue::Iter(_) | RegValue::Stream(_) | RegValue::DocRoot => Ok("...".to_owned()),
+        }
+    }
+
+    fn stringify_def(&self, def: DefValue) -> Result<String, ScriptError> {
+        match def.tag() {
+            ValueTag::Null => Ok("null".to_owned()),
+            ValueTag::Bool => def
+                .as_bool()
+                .map(|v| v.to_string())
+                .ok_or(ScriptError::IllegalState),
+            ValueTag::I32 => def
+                .as_i32()
+                .map(|v| v.to_string())
+                .ok_or(ScriptError::IllegalState),
+            ValueTag::I64 => def
+                .as_i64()
+                .map(|v| v.to_string())
+                .ok_or(ScriptError::IllegalState),
+            ValueTag::F64 => def
+                .as_f64()
+                .map(java_double_to_string)
+                .ok_or(ScriptError::IllegalState),
+            ValueTag::Str => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                self.arena
+                    .get_str(handle)
+                    .map(str::to_owned)
+                    .ok_or(ScriptError::IllegalState)
+            }
+            ValueTag::Pattern => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                self.arena
+                    .get_str(handle)
+                    .map(str::to_owned)
+                    .ok_or(ScriptError::IllegalState)
+            }
+            ValueTag::Date => Ok(def.payload.to_string()),
+            ValueTag::List => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                let len = self
+                    .arena
+                    .list_len(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                let mut parts = Vec::with_capacity(len as usize);
+                for index in 0..len {
+                    let item = self
+                        .arena
+                        .list_get(handle, index)
+                        .ok_or(ScriptError::IllegalState)?;
+                    parts.push(self.stringify_def(item)?);
+                }
+                Ok(format!("[{}]", parts.join(", ")))
+            }
+            ValueTag::Map => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                let mut parts = Vec::with_capacity(entries.len());
+                for (key, value) in entries {
+                    parts.push(format!(
+                        "{}={}",
+                        self.stringify_def(key)?,
+                        self.stringify_def(value)?
+                    ));
+                }
+                Ok(format!("{{{}}}", parts.join(", ")))
+            }
+        }
+    }
+
+    fn compare(&self, op: CompareOp, left: RegValue, right: RegValue) -> Result<bool, ScriptError> {
+        match op {
+            CompareOp::Eq => self.structural_eq(&left, &right),
+            CompareOp::NotEq => Ok(!self.structural_eq(&left, &right)?),
+            CompareOp::RefEq => Ok(reference_eq(&left, &right)),
+            CompareOp::RefNotEq => Ok(!reference_eq(&left, &right)),
+            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+                self.numeric_compare(op, &left, &right)
+            }
+            CompareOp::Match | CompareOp::FullMatch => self.regex_match(op, &left, &right),
+        }
+    }
+
+    fn structural_eq(&self, left: &RegValue, right: &RegValue) -> Result<bool, ScriptError> {
+        if left.is_null() || right.is_null() {
+            return Ok(left.is_null() && right.is_null());
+        }
+        if let (Some(_), Some(_)) = (Self::numeric_kind_of(left), Self::numeric_kind_of(right)) {
+            return self.numeric_eq(left, right);
+        }
+        match (left, right) {
+            (RegValue::Bool(a), RegValue::Bool(b)) => Ok(a == b),
+            (RegValue::Bool(a), RegValue::Def(b)) if b.tag() == ValueTag::Bool => {
+                Ok(b.as_bool() == Some(*a))
+            }
+            (RegValue::Def(a), RegValue::Bool(b)) if a.tag() == ValueTag::Bool => {
+                Ok(a.as_bool() == Some(*b))
+            }
+            (RegValue::Def(a), RegValue::Def(b)) => Ok(a.structural_eq(b, self.arena)),
+            (RegValue::Pattern(a), RegValue::Pattern(b)) => Ok(a.source() == b.source()),
+            (RegValue::GeoPoint(a), RegValue::GeoPoint(b)) => {
+                Ok(compare_f64(a.lat, b.lat) == 0 && compare_f64(a.lon, b.lon) == 0)
+            }
+            (
+                RegValue::Exception {
+                    kind: ak,
+                    message: am,
+                },
+                RegValue::Exception {
+                    kind: bk,
+                    message: bm,
+                },
+            ) => Ok(ak == bk && am == bm),
+            (RegValue::Builder(a), RegValue::Builder(b)) => Ok(a == b),
+            (RegValue::Time(a), RegValue::Time(b)) => Ok(a.to_text() == b.to_text()),
+            (RegValue::UnsignedLong(a), RegValue::UnsignedLong(b)) => Ok(a == b),
+            _ => Ok(false),
+        }
+    }
+
+    fn numeric_eq(&self, left: &RegValue, right: &RegValue) -> Result<bool, ScriptError> {
+        let left_kind = Self::numeric_kind_of(left).ok_or(ScriptError::TypeError)?;
+        let right_kind = Self::numeric_kind_of(right).ok_or(ScriptError::TypeError)?;
+        if is_float_kind(left_kind) || is_float_kind(right_kind) {
+            let a = self.to_f64(left)?;
+            let b = self.to_f64(right)?;
+            Ok(a == b)
+        } else {
+            let a = self.to_i64(left)?;
+            let b = self.to_i64(right)?;
+            Ok(a == b)
+        }
+    }
+
+    fn numeric_compare(
+        &self,
+        op: CompareOp,
+        left: &RegValue,
+        right: &RegValue,
+    ) -> Result<bool, ScriptError> {
+        let left_kind = Self::numeric_kind_of(left).ok_or_else(|| {
+            if left.is_null() {
+                ScriptError::NullPointer
+            } else {
+                ScriptError::TypeError
+            }
+        })?;
+        let right_kind = Self::numeric_kind_of(right).ok_or_else(|| {
+            if right.is_null() {
+                ScriptError::NullPointer
+            } else {
+                ScriptError::TypeError
+            }
+        })?;
+        let ordering = if is_float_kind(left_kind) || is_float_kind(right_kind) {
+            let a = self.to_f64(left)?;
+            let b = self.to_f64(right)?;
+            if a.is_nan() || b.is_nan() {
+                None
+            } else {
+                a.partial_cmp(&b)
+            }
+        } else {
+            let a = self.to_i64(left)?;
+            let b = self.to_i64(right)?;
+            Some(a.cmp(&b))
+        };
+        let Some(ordering) = ordering else {
+            return Ok(false);
+        };
+        Ok(match op {
+            CompareOp::Lt => ordering == Ordering::Less,
+            CompareOp::Le => ordering != Ordering::Greater,
+            CompareOp::Gt => ordering == Ordering::Greater,
+            CompareOp::Ge => ordering != Ordering::Less,
+            _ => false,
+        })
+    }
+
+    fn regex_match(
+        &self,
+        op: CompareOp,
+        left: &RegValue,
+        right: &RegValue,
+    ) -> Result<bool, ScriptError> {
+        let text = self.exact_string(left)?;
+        match right {
+            RegValue::Pattern(pattern) => {
+                let mut matcher = pattern.matcher(&text);
+                match op {
+                    CompareOp::FullMatch => matcher.matches(),
+                    _ => matcher.find(),
+                }
+            }
+            RegValue::Def(d) if d.tag() == ValueTag::Str => {
+                let pattern_text = self.def_string(*d)?;
+                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let mut matcher = pattern.matcher(&text);
+                match op {
+                    CompareOp::FullMatch => matcher.matches(),
+                    _ => matcher.find(),
+                }
+            }
+            RegValue::Null => Err(ScriptError::NullPointer),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn exact_string(&self, value: &RegValue) -> Result<String, ScriptError> {
+        match value {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Def(d) if d.tag() == ValueTag::Str => self.def_string(*d),
+            RegValue::Builder(id) => Ok(self
+                .builders
+                .get(*id)
+                .cloned()
+                .ok_or(ScriptError::IllegalState)?),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn def_string(&self, def: DefValue) -> Result<String, ScriptError> {
+        if def.tag() != ValueTag::Str {
+            return Err(ScriptError::TypeError);
+        }
+        let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        self.arena
+            .get_str(handle)
+            .map(str::to_owned)
+            .ok_or(ScriptError::IllegalState)
+    }
+
+    // ------------------------------------------------------------------
+    // Fields, indices, objects
+    // ------------------------------------------------------------------
+
+    fn static_field(&self, owner: &str, field: &str) -> Result<RegValue, ScriptError> {
+        let canonical = crate::allowlist::canonical_class_name(owner).unwrap_or(owner);
+        let value = match (canonical, field) {
+            ("Math", "PI") => RegValue::F64(Math::PI),
+            ("Math", "E") => RegValue::F64(Math::E),
+            ("Integer", "MAX_VALUE") => RegValue::I32(i32::MAX),
+            ("Integer", "MIN_VALUE") => RegValue::I32(i32::MIN),
+            ("Integer", "SIZE") => RegValue::I32(32),
+            ("Integer", "BYTES") => RegValue::I32(4),
+            ("Long", "MAX_VALUE") => RegValue::I64(i64::MAX),
+            ("Long", "MIN_VALUE") => RegValue::I64(i64::MIN),
+            ("Long", "SIZE") => RegValue::I32(64),
+            ("Long", "BYTES") => RegValue::I32(8),
+            ("Float", "MAX_VALUE") => RegValue::F32(f32::MAX),
+            ("Float", "MIN_VALUE") => RegValue::F32(f32::MIN_POSITIVE),
+            ("Float", "POSITIVE_INFINITY") => RegValue::F32(f32::INFINITY),
+            ("Float", "NEGATIVE_INFINITY") => RegValue::F32(f32::NEG_INFINITY),
+            ("Float", "NaN") => RegValue::F32(f32::NAN),
+            ("Double", "MAX_VALUE") => RegValue::F64(f64::MAX),
+            ("Double", "MIN_VALUE") => RegValue::F64(f64::MIN_POSITIVE),
+            ("Double", "POSITIVE_INFINITY") => RegValue::F64(f64::INFINITY),
+            ("Double", "NEGATIVE_INFINITY") => RegValue::F64(f64::NEG_INFINITY),
+            ("Double", "NaN") => RegValue::F64(f64::NAN),
+            ("Boolean", "TRUE") => RegValue::Bool(true),
+            ("Boolean", "FALSE") => RegValue::Bool(false),
+            _ => return Err(ScriptError::IllegalArgument),
+        };
+        Ok(value)
+    }
+
+    fn get_member(&mut self, object: RegValue, name: &str) -> Result<RegValue, ScriptError> {
+        match object {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::DocField(field) => match name {
+                "value" => self.doc_field_value(&field),
+                "values" => self.doc_field_values(&field),
+                "empty" => {
+                    let size = self.doc_field_size(&field)?;
+                    Ok(RegValue::Bool(size == 0))
+                }
+                "lat" | "latitude" => self.invoke_doc_method(&field, "getLat", &[]),
+                "lon" | "longitude" => self.invoke_doc_method(&field, "getLon", &[]),
+                _ => Err(ScriptError::TypeError),
+            },
+            RegValue::Time(_) => {
+                // Painless getter shortcut: `value.millis` calls `getMillis()`.
+                let mut getter = String::with_capacity(name.len() + 3);
+                getter.push_str("get");
+                let mut chars = name.chars();
+                if let Some(first) = chars.next() {
+                    getter.extend(first.to_uppercase());
+                    getter.push_str(chars.as_str());
+                }
+                self.invoke_time_method(&object, &getter, &[])
+            }
+            RegValue::GeoPoint(point) => match name {
+                "lat" => Ok(RegValue::F64(point.lat)),
+                "lon" => Ok(RegValue::F64(point.lon)),
+                _ => Err(ScriptError::TypeError),
+            },
+            RegValue::Def(def) if def.tag() == ValueTag::Map => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                let key = self.arena.alloc_str(name)?;
+                let value = self.arena.map_get(handle, &key);
+                Ok(value.map_or(RegValue::Null, from_def))
+            }
+            // `Map.entrySet()` entries are `[key, value]` pairs.
+            RegValue::Def(def) if def.tag() == ValueTag::List => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                let index = match name {
+                    "key" => 0,
+                    "value" => 1,
+                    _ => return Err(ScriptError::TypeError),
+                };
+                self.arena
+                    .map_entry_part(handle, index)
+                    .map(from_def)
+                    .ok_or(ScriptError::TypeError)
+            }
+            RegValue::Def(_) => Err(ScriptError::TypeError),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn set_member(
+        &mut self,
+        object: RegValue,
+        name: &str,
+        value: RegValue,
+    ) -> Result<(), ScriptError> {
+        match object {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Def(def) if def.tag() == ValueTag::Map => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                let key = self.arena.alloc_str(name)?;
+                let boxed = box_value(value)?;
+                self.arena.map_insert(handle, key, boxed)?;
+                Ok(())
+            }
+            RegValue::Def(_) => Err(ScriptError::TypeError),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn get_index(&mut self, object: RegValue, index: RegValue) -> Result<RegValue, ScriptError> {
+        match object {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::DocRoot => {
+                let field = self.exact_string(&index)?;
+                Ok(RegValue::DocField(field))
+            }
+            RegValue::Def(def) => match def.tag() {
+                ValueTag::List => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let idx = self.to_i32(&index)?;
+                    if idx < 0 {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    let value = self
+                        .arena
+                        .list_get(handle, idx as u32)
+                        .ok_or(ScriptError::IndexOutOfBounds)?;
+                    Ok(from_def(value))
+                }
+                ValueTag::Map => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let key = box_value(index)?;
+                    let value = self.arena.map_get(handle, &key);
+                    Ok(value.map_or(RegValue::Null, from_def))
+                }
+                ValueTag::Str => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let text = self
+                        .arena
+                        .get_str(handle)
+                        .ok_or(ScriptError::IllegalState)?;
+                    let idx = self.to_i32(&index)?;
+                    if idx < 0 {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    let s = PainlessString::new(text);
+                    let code = s.char_at(idx as usize)?;
+                    Ok(RegValue::I32(i32::from(code)))
+                }
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn set_index(
+        &mut self,
+        object: RegValue,
+        index: RegValue,
+        value: RegValue,
+    ) -> Result<(), ScriptError> {
+        match object {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Def(def) => match def.tag() {
+                ValueTag::List => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let idx = self.to_i32(&index)?;
+                    if idx < 0 {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    let boxed = box_value(value)?;
+                    self.arena.list_set(handle, idx as u32, boxed)?;
+                    Ok(())
+                }
+                ValueTag::Map => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let key = box_value(index)?;
+                    let boxed = box_value(value)?;
+                    self.arena.map_insert(handle, key, boxed)?;
+                    Ok(())
+                }
+                _ => Err(ScriptError::TypeError),
+            },
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn new_object(&mut self, name: &str, args: &[RegValue]) -> Result<RegValue, ScriptError> {
+        let canonical = crate::allowlist::canonical_class_name(name).unwrap_or(name);
+        match canonical {
+            "ArrayList" | "List" => {
+                let list = self.arena.alloc_list()?;
+                let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                if let Some(source) = args.first() {
+                    let items = self.iter_items(source.clone())?;
+                    for item in items {
+                        self.arena.list_push(handle, box_value(item)?)?;
+                    }
+                }
+                Ok(from_def(list))
+            }
+            "HashMap" | "Map" => {
+                let map = self.arena.alloc_map()?;
+                let handle = map.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                if let Some(source) = args.first() {
+                    if let RegValue::Def(def) = source
+                        && def.tag() == ValueTag::Map
+                    {
+                        let source_handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        let entries = self
+                            .arena
+                            .map_entries(source_handle)
+                            .ok_or(ScriptError::IllegalState)?;
+                        for (key, value) in entries {
+                            self.arena.map_insert(handle, key, value)?;
+                        }
+                    } else {
+                        return Err(ScriptError::TypeError);
+                    }
+                }
+                Ok(from_def(map))
+            }
+            "HashSet" | "Set" => {
+                let list = self.arena.alloc_list()?;
+                let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                if let Some(source) = args.first() {
+                    let items = self.iter_items(source.clone())?;
+                    for item in items {
+                        let boxed = box_value(item)?;
+                        let existing = self
+                            .arena
+                            .list_len(handle)
+                            .ok_or(ScriptError::IllegalState)?;
+                        let mut found = false;
+                        for index in 0..existing {
+                            if let Some(current) = self.arena.list_get(handle, index)
+                                && current.structural_eq(&boxed, self.arena)
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            self.arena.list_push(handle, boxed)?;
+                        }
+                    }
+                }
+                Ok(from_def(list))
+            }
+            "String" => {
+                let text = match args.first() {
+                    Some(value) => self.stringify(value)?,
+                    None => String::new(),
+                };
+                let value = self.arena.alloc_str(&text)?;
+                Ok(from_def(value))
+            }
+            "StringBuilder" => {
+                let text = match args.first() {
+                    Some(value) => self.stringify(value)?,
+                    None => String::new(),
+                };
+                let id = self.builders.len();
+                self.builders.push(text);
+                Ok(RegValue::Builder(id))
+            }
+            "IllegalArgumentException" | "IllegalStateException" | "Exception" => {
+                let message = match args.first() {
+                    Some(value) => self.stringify(value)?,
+                    None => String::new(),
+                };
+                Ok(RegValue::Exception {
+                    kind: canonical.to_owned(),
+                    message,
+                })
+            }
+            "GeoPoint" => match args {
+                [single] => {
+                    let text = self.stringify(single)?;
+                    let parts: Vec<&str> = text
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .collect();
+                    if parts.len() != 2 {
+                        return Err(ScriptError::IllegalArgument);
+                    }
+                    let lat = parts[0]
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| ScriptError::IllegalArgument)?;
+                    let lon = parts[1]
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| ScriptError::IllegalArgument)?;
+                    Ok(RegValue::GeoPoint(GeoPoint::new(lat, lon)))
+                }
+                [lat, lon] => {
+                    let lat = self.to_f64(lat)?;
+                    let lon = self.to_f64(lon)?;
+                    Ok(RegValue::GeoPoint(GeoPoint::new(lat, lon)))
+                }
+                _ => Err(ScriptError::IllegalArgument),
+            },
+            "Object" => {
+                let map = self.arena.alloc_map()?;
+                Ok(from_def(map))
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported constructor for '{name}'"
+            ))),
+        }
+    }
+
+    fn instance_of(&self, value: &RegValue, type_name: &str) -> bool {
+        if value.is_null() {
+            return false;
+        }
+        let canonical = crate::allowlist::canonical_class_name(type_name).unwrap_or(type_name);
+        let def_tag = match value {
+            RegValue::Def(def) => Some(def.tag()),
+            _ => None,
+        };
+        match canonical {
+            "String" | "CharSequence" => {
+                matches!(value, RegValue::Builder(_)) || def_tag == Some(ValueTag::Str)
+            }
+            "List" | "ArrayList" | "Collection" => def_tag == Some(ValueTag::List),
+            "Map" | "HashMap" => def_tag == Some(ValueTag::Map),
+            "Set" | "HashSet" => def_tag == Some(ValueTag::List),
+            "Map.Entry" => match value {
+                RegValue::Def(def) if def.tag() == ValueTag::List => def
+                    .as_chunk_ref()
+                    .is_some_and(|entry| self.arena.list_len(entry) == Some(2)),
+                _ => false,
+            },
+            "Integer" => matches!(value, RegValue::I32(_)) || def_tag == Some(ValueTag::I32),
+            "Long" => matches!(value, RegValue::I64(_)) || def_tag == Some(ValueTag::I64),
+            "Float" | "Double" => {
+                matches!(value, RegValue::F32(_) | RegValue::F64(_))
+                    || def_tag == Some(ValueTag::F64)
+            }
+            "Number" => Self::numeric_kind_of(value).is_some(),
+            "Boolean" => matches!(value, RegValue::Bool(_)) || def_tag == Some(ValueTag::Bool),
+            "Pattern" => {
+                matches!(value, RegValue::Pattern(_)) || def_tag == Some(ValueTag::Pattern)
+            }
+            "Matcher" => matches!(value, RegValue::Matcher(_)),
+            "GeoPoint" => matches!(value, RegValue::GeoPoint(_)),
+            _ if matches!(value, RegValue::Time(time) if time.type_name() == canonical) => true,
+            "Exception" => matches!(value, RegValue::Exception { .. }),
+            "IllegalArgumentException" => {
+                matches!(value, RegValue::Exception { kind, .. } if kind == "IllegalArgumentException" || kind == "Exception")
+            }
+            "IllegalStateException" => {
+                matches!(value, RegValue::Exception { kind, .. } if kind == "IllegalStateException" || kind == "Exception")
+            }
+            "Object" => true,
+            "def" => true,
+            _ => false,
+        }
+    }
+
+    fn iter_items(&mut self, source: RegValue) -> Result<Vec<RegValue>, ScriptError> {
+        match source {
+            RegValue::Null => Err(ScriptError::NullPointer),
+            RegValue::Def(def) => match def.tag() {
+                ValueTag::List => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let len = self
+                        .arena
+                        .list_len(handle)
+                        .ok_or(ScriptError::IllegalState)?;
+                    let mut items = Vec::with_capacity(len as usize);
+                    for index in 0..len {
+                        items.push(from_def(
+                            self.arena
+                                .list_get(handle, index)
+                                .ok_or(ScriptError::IllegalState)?,
+                        ));
+                    }
+                    Ok(items)
+                }
+                ValueTag::Map => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let entries = self
+                        .arena
+                        .map_entries(handle)
+                        .ok_or(ScriptError::IllegalState)?;
+                    Ok(entries.into_iter().map(|(key, _)| from_def(key)).collect())
+                }
+                ValueTag::Str => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let text = self
+                        .arena
+                        .get_str(handle)
+                        .ok_or(ScriptError::IllegalState)?
+                        .to_owned();
+                    Ok(text
+                        .encode_utf16()
+                        .map(|unit| RegValue::I32(i32::from(unit)))
+                        .collect())
+                }
+                _ => Err(ScriptError::TypeError),
+            },
+            RegValue::DocField(field) => {
+                let values: Vec<OwnedDocValue> = match self.inputs.doc_values {
+                    Some(provider) => {
+                        let security = self.inputs.security.unwrap_or(&self.security_default);
+                        let view = ScriptDocValues::new(provider, &field, security)?;
+                        view.to_vec().into_iter().map(to_owned_doc_value).collect()
+                    }
+                    None => Vec::new(),
+                };
+                values
+                    .into_iter()
+                    .map(|value| self.owned_doc_value_to_reg(value))
+                    .collect()
+            }
+            RegValue::Iter(state) => Ok(state.items),
+            RegValue::Stream(items) => Ok(items.into_iter().map(from_def).collect()),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Doc values
+    // ------------------------------------------------------------------
+
+    fn doc_field_size(&self, field: &str) -> Result<usize, ScriptError> {
+        let security = self.security();
+        match self.inputs.doc_values {
+            Some(provider) => {
+                let view = ScriptDocValues::new(provider, field, security)?;
+                Ok(view.size())
+            }
+            None => Ok(0),
+        }
+    }
+
+    fn doc_field_value(&mut self, field: &str) -> Result<RegValue, ScriptError> {
+        let security = self.security();
+        let value: DocValue<'_> = match self.inputs.doc_values {
+            Some(provider) => {
+                let view = ScriptDocValues::new(provider, field, security)?;
+                view.value()?
+            }
+            None => {
+                return Err(ScriptError::IllegalStateMessage(
+                    EMPTY_FIELD_MESSAGE.to_owned(),
+                ));
+            }
+        };
+        match value {
+            DocValue::Int(v) => Ok(RegValue::I32(v)),
+            DocValue::Long(v) => Ok(RegValue::I64(v)),
+            DocValue::Float(v) => Ok(RegValue::F32(v)),
+            DocValue::Double(v) => Ok(RegValue::F64(v)),
+            DocValue::DateMillis(v) => Ok(zoned_from_millis(v)?),
+            DocValue::DateNanos(v) => Ok(zoned_from_nanos(v)?),
+            DocValue::UnsignedLong(v) => Ok(unsigned_to_reg(v)),
+            DocValue::Boolean(v) => Ok(RegValue::Bool(v)),
+            DocValue::Keyword(text) => {
+                let owned = text.to_owned();
+                let allocated = self.arena.alloc_str(&owned)?;
+                Ok(from_def(allocated))
+            }
+            DocValue::GeoPoint(point) => Ok(RegValue::GeoPoint(point)),
+        }
+    }
+
+    fn doc_field_values(&mut self, field: &str) -> Result<RegValue, ScriptError> {
+        let values: Vec<OwnedDocValue> = match self.inputs.doc_values {
+            Some(provider) => {
+                let security = self.inputs.security.unwrap_or(&self.security_default);
+                let view = ScriptDocValues::new(provider, field, security)?;
+                view.to_vec().into_iter().map(to_owned_doc_value).collect()
+            }
+            None => Vec::new(),
+        };
+        self.owned_doc_values_to_list(&values)
+    }
+}
+
+/// `doc['date'].value`: a UTC `ZonedDateTime` built from epoch milliseconds.
+fn zoned_from_millis(millis: i64) -> Result<RegValue, ScriptError> {
+    Ok(RegValue::Time(time_methods::TimeValue::ZonedDateTime(
+        crate::stdlib_time::ZonedDateTime::of_epoch_millis_utc(millis)?,
+    )))
+}
+
+/// `doc['date_nanos'].value`: a UTC `ZonedDateTime` built from epoch nanoseconds.
+fn zoned_from_nanos(nanos: i64) -> Result<RegValue, ScriptError> {
+    Ok(RegValue::Time(time_methods::TimeValue::ZonedDateTime(
+        crate::stdlib_time::ZonedDateTime::of_epoch_nanos_utc(nanos)?,
+    )))
+}
+
+/// Unsigned doc values that fit a signed long stay plain longs; larger ones keep their
+/// unsigned identity so `toString()` prints the true decimal value.
+fn unsigned_to_reg(value: u64) -> RegValue {
+    match i64::try_from(value) {
+        Ok(small) => RegValue::I64(small),
+        Err(_) => RegValue::UnsignedLong(value),
+    }
+}
+
+fn from_def(value: DefValue) -> RegValue {
+    if value.is_null() {
+        RegValue::Null
+    } else {
+        RegValue::Def(value)
+    }
+}
+
+fn box_for_def(value: RegValue) -> Result<RegValue, ScriptError> {
+    match value {
+        RegValue::Null => Ok(RegValue::Null),
+        RegValue::Bool(v) => Ok(from_def(DefValue::from_bool(v))),
+        RegValue::I32(v) => Ok(from_def(DefValue::from_i32(v))),
+        RegValue::I64(v) => Ok(from_def(DefValue::from_i64(v))),
+        RegValue::F32(v) => Ok(from_def(DefValue::from_f64(f64::from(v)))),
+        RegValue::F64(v) => Ok(from_def(DefValue::from_f64(v))),
+        RegValue::Def(_) => Ok(value),
+        RegValue::DocField(_)
+        | RegValue::DocRoot
+        | RegValue::Pattern(_)
+        | RegValue::Matcher(_)
+        | RegValue::Iter(_)
+        | RegValue::Stream(_)
+        | RegValue::Exception { .. }
+        | RegValue::GeoPoint(_)
+        | RegValue::Builder(_)
+        | RegValue::UnsignedLong(_)
+        | RegValue::Time(_) => Ok(value),
+    }
+}
+
+fn box_value(value: RegValue) -> Result<DefValue, ScriptError> {
+    match value {
+        RegValue::Null => Ok(DefValue::null()),
+        RegValue::Bool(v) => Ok(DefValue::from_bool(v)),
+        RegValue::I32(v) => Ok(DefValue::from_i32(v)),
+        RegValue::I64(v) => Ok(DefValue::from_i64(v)),
+        RegValue::F32(v) => Ok(DefValue::from_f64(f64::from(v))),
+        RegValue::F64(v) => Ok(DefValue::from_f64(v)),
+        RegValue::Def(def) => Ok(def),
+        _ => Err(ScriptError::TypeError),
+    }
+}
+
+fn list_handle(value: &RegValue) -> Result<ChunkHandle, ScriptError> {
+    match value {
+        RegValue::Null => Err(ScriptError::NullPointer),
+        RegValue::Def(def) if def.tag() == ValueTag::List => {
+            def.as_chunk_ref().ok_or(ScriptError::IllegalState)
+        }
+        _ => Err(ScriptError::TypeError),
+    }
+}
+
+fn map_handle(value: &RegValue) -> Result<ChunkHandle, ScriptError> {
+    match value {
+        RegValue::Null => Err(ScriptError::NullPointer),
+        RegValue::Def(def) if def.tag() == ValueTag::Map => {
+            def.as_chunk_ref().ok_or(ScriptError::IllegalState)
+        }
+        _ => Err(ScriptError::TypeError),
+    }
+}
+
+fn promote_kind(left: NumericKind, right: NumericKind) -> NumericKind {
+    if matches!(left, NumericKind::F64) || matches!(right, NumericKind::F64) {
+        NumericKind::F64
+    } else if matches!(left, NumericKind::F32) || matches!(right, NumericKind::F32) {
+        NumericKind::F32
+    } else if matches!(left, NumericKind::I64) || matches!(right, NumericKind::I64) {
+        NumericKind::I64
+    } else {
+        NumericKind::I32
+    }
+}
+
+fn is_float_kind(kind: NumericKind) -> bool {
+    matches!(kind, NumericKind::F32 | NumericKind::F64)
+}
+
+fn reference_eq(left: &RegValue, right: &RegValue) -> bool {
+    match (left, right) {
+        (RegValue::Null, RegValue::Null) => true,
+        (RegValue::Def(a), RegValue::Def(b)) => a.reference_eq(b),
+        (RegValue::Bool(a), RegValue::Bool(b)) => a == b,
+        (RegValue::I32(a), RegValue::I32(b)) => a == b,
+        (RegValue::I64(a), RegValue::I64(b)) => a == b,
+        (RegValue::F64(a), RegValue::F64(b)) => a == b,
+        (RegValue::F32(a), RegValue::F32(b)) => a == b,
+        (RegValue::Pattern(a), RegValue::Pattern(b)) => Arc::ptr_eq(a, b),
+        (RegValue::Builder(a), RegValue::Builder(b)) => a == b,
+        (RegValue::Time(a), RegValue::Time(b)) => a.to_text() == b.to_text(),
+        _ => false,
+    }
+}
+
+fn is_uncatchable(err: &ScriptError) -> bool {
+    matches!(
+        err,
+        ScriptError::FuelExhausted
+            | ScriptError::CallDepthExceeded
+            | ScriptError::MemoryLimitExceeded { .. }
+            | ScriptError::Compile(_)
+    )
+}
+
+fn hash_f32(value: f32) -> i32 {
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits() as i32
+    }
+}
+
+fn hash_f64(value: f64) -> i32 {
+    let bits = if value.is_nan() {
+        0x7ff8_0000_0000_0000_u64
+    } else {
+        value.to_bits()
+    };
+    (bits ^ (bits >> 32)) as i32
+}
+
+fn canonical_name(name: &str) -> &str {
+    crate::allowlist::canonical_class_name(name).unwrap_or(name)
+}
+
+fn arg_at(args: &[RegValue], index: usize) -> Result<&RegValue, ScriptError> {
+    args.get(index).ok_or(ScriptError::IllegalArgument)
+}
+
+static RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+fn next_random_f64() -> f64 {
+    let mut x = RANDOM_STATE.fetch_add(0x9E37_79B9_7F4A_7C15, AtomicOrdering::Relaxed);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let bits = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+    (bits as f64) / ((1_u64 << 53) as f64)
+}
+
+impl<'a, 'i> Executor<'a, 'i> {
+    fn alloc_str_value(&mut self, text: &str) -> Result<RegValue, ScriptError> {
+        let def = self.arena.alloc_str(text)?;
+        Ok(from_def(def))
+    }
+
+    fn list_from_items(
+        &mut self,
+        items: impl IntoIterator<Item = DefValue>,
+    ) -> Result<RegValue, ScriptError> {
+        let list = self.arena.alloc_list()?;
+        let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        for item in items {
+            self.arena.list_push(handle, item)?;
+        }
+        Ok(from_def(list))
+    }
+
+    fn list_from_reg_values(
+        &mut self,
+        items: impl IntoIterator<Item = RegValue>,
+    ) -> Result<RegValue, ScriptError> {
+        let list = self.arena.alloc_list()?;
+        let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        for item in items {
+            let boxed = box_value(item)?;
+            self.arena.list_push(handle, boxed)?;
+        }
+        Ok(from_def(list))
+    }
+
+    fn list_items(&self, handle: ChunkHandle) -> Result<Vec<DefValue>, ScriptError> {
+        let len = self
+            .arena
+            .list_len(handle)
+            .ok_or(ScriptError::IllegalState)?;
+        let mut items = Vec::with_capacity(len as usize);
+        for index in 0..len {
+            items.push(
+                self.arena
+                    .list_get(handle, index)
+                    .ok_or(ScriptError::IllegalState)?,
+            );
+        }
+        Ok(items)
+    }
+
+    fn rewrite_list(&mut self, handle: ChunkHandle, items: &[DefValue]) -> Result<(), ScriptError> {
+        let current = self
+            .arena
+            .list_len(handle)
+            .ok_or(ScriptError::IllegalState)?;
+        if current > items.len() as u32 {
+            let mut remove = current - items.len() as u32;
+            while remove > 0 {
+                let _ = self.arena.list_pop(handle)?;
+                remove -= 1;
+            }
+        } else if current < items.len() as u32 {
+            let mut add = items.len() as u32 - current;
+            while add > 0 {
+                self.arena.list_push(handle, DefValue::null())?;
+                add -= 1;
+            }
+        }
+        for (index, item) in items.iter().enumerate() {
+            let index = u32::try_from(index).map_err(|_| ScriptError::IllegalState)?;
+            self.arena.list_set(handle, index, *item)?;
+        }
+        Ok(())
+    }
+
+    fn sort_def_values(&self, items: &mut [DefValue]) -> Result<(), ScriptError> {
+        // Insertion sort keeps the helper independent of comparator callbacks and
+        // propagates comparison errors cleanly.
+        for i in 1..items.len() {
+            let mut j = i;
+            while j > 0 {
+                let ordering = crate::stdlib_collections::compare_def_values(
+                    &items[j - 1],
+                    &items[j],
+                    self.arena,
+                )?;
+                if ordering == Ordering::Greater {
+                    items.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Static method dispatch
+    // ------------------------------------------------------------------
+
+    fn invoke_static(
+        &mut self,
+        site: &CallSite,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let owner = canonical_name(&site.owner).to_owned();
+        match owner.as_str() {
+            "Math" => self.invoke_math_static(&site.method, &site.return_type, args),
+            "String" => self.invoke_string_static(&site.method, args),
+            "Integer" => self.invoke_integer_static(&site.method, args),
+            "Long" => self.invoke_long_static(&site.method, args),
+            "Float" => self.invoke_float_static(&site.method, args),
+            "Double" => self.invoke_double_static(&site.method, args),
+            "Boolean" => self.invoke_boolean_static(&site.method, args),
+            "Objects" => self.invoke_objects_static(&site.method, args),
+            "Arrays" => self.invoke_arrays_static(&site.method, args),
+            "Collections" => self.invoke_collections_static(&site.method, args),
+            "Pattern" => self.invoke_pattern_static(&site.method, args),
+            "Instant" => self.invoke_instant_static(&site.method, args),
+            "LocalDate" => self.invoke_local_date_static(&site.method, args),
+            "LocalTime" => self.invoke_local_time_static(&site.method, args),
+            "LocalDateTime" => self.invoke_local_date_time_static(&site.method, args),
+            "ZonedDateTime" => self.invoke_zoned_date_time_static(&site.method, args),
+            "Duration" => self.invoke_duration_static(&site.method, args),
+            "Period" => self.invoke_period_static(&site.method, args),
+            "ZoneId" => self.invoke_zone_id_static(&site.method, args),
+            "ZoneOffset" => self.invoke_zone_offset_static(&site.method, args),
+            "ScoreHelpers" => self.invoke_score_helper_static(&site.method, args),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported static method {owner}.{}",
+                site.method
+            ))),
+        }
+    }
+
+    fn invoke_score_helper_static(
+        &self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let value = match method {
+            "decayNumericLinear" => {
+                let origin = self.to_f64(arg_at(args, 0)?)?;
+                let scale = self.to_f64(arg_at(args, 1)?)?;
+                let offset = self.to_f64(arg_at(args, 2)?)?;
+                let decay = self.to_f64(arg_at(args, 3)?)?;
+                let doc_value = self.to_f64(arg_at(args, 4)?)?;
+                let diff = (doc_value - origin).abs();
+                if diff <= offset {
+                    1.0
+                } else {
+                    let slope = (decay - 1.0) / scale;
+                    (1.0 + slope * (diff - offset)).max(0.0)
+                }
+            }
+            "decayNumericExp" => {
+                let origin = self.to_f64(arg_at(args, 0)?)?;
+                let scale = self.to_f64(arg_at(args, 1)?)?;
+                let offset = self.to_f64(arg_at(args, 2)?)?;
+                let decay = self.to_f64(arg_at(args, 3)?)?;
+                let doc_value = self.to_f64(arg_at(args, 4)?)?;
+                let diff = (doc_value - origin).abs();
+                if diff <= offset {
+                    1.0
+                } else {
+                    let lambda = decay.ln() / scale;
+                    (lambda * (diff - offset)).exp()
+                }
+            }
+            "decayNumericGauss" => {
+                let origin = self.to_f64(arg_at(args, 0)?)?;
+                let scale = self.to_f64(arg_at(args, 1)?)?;
+                let offset = self.to_f64(arg_at(args, 2)?)?;
+                let decay = self.to_f64(arg_at(args, 3)?)?;
+                let doc_value = self.to_f64(arg_at(args, 4)?)?;
+                let diff = (doc_value - origin).abs();
+                if diff <= offset {
+                    1.0
+                } else {
+                    let dist = diff - offset;
+                    let sigma_sq = -(scale * scale) / (2.0 * decay.ln());
+                    (-(dist * dist) / (2.0 * sigma_sq)).exp()
+                }
+            }
+            "sigmoid" => {
+                let val = self.to_f64(arg_at(args, 0)?)?;
+                let k = self.to_f64(arg_at(args, 1)?)?;
+                let a = self.to_f64(arg_at(args, 2)?)?;
+                let val_a = val.powf(a);
+                val_a / (k.powf(a) + val_a)
+            }
+            "saturation" => {
+                let val = self.to_f64(arg_at(args, 0)?)?;
+                let k = self.to_f64(arg_at(args, 1)?)?;
+                val / (k + val)
+            }
+            _ => {
+                return Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported score helper '{method}'"
+                )));
+            }
+        };
+        Ok(RegValue::F64(value))
+    }
+
+    fn invoke_math_static(
+        &self,
+        method: &str,
+        return_type: &crate::ir::PainlessType,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        use crate::ir::PainlessType;
+        let first = arg_at(args, 0);
+        let pick_numeric = || -> Result<RegValue, ScriptError> { Ok(RegValue::Null) };
+        let _ = pick_numeric;
+        match method {
+            "abs" => {
+                let value = first?;
+                if matches!(value, RegValue::F64(_))
+                    || matches!(value, RegValue::Def(d) if d.as_f64().is_some())
+                {
+                    return Ok(RegValue::F64(Math::abs_f64(self.to_f64(value)?)));
+                }
+                if matches!(value, RegValue::F32(_)) {
+                    return Ok(RegValue::F32(Math::abs_f32(self.to_f32(value)?)));
+                }
+                match return_type {
+                    PainlessType::Int => Ok(RegValue::I32(Math::abs_i32(self.to_i32(value)?))),
+                    PainlessType::Long => Ok(RegValue::I64(Math::abs_i64(self.to_i64(value)?))),
+                    PainlessType::Float => Ok(RegValue::F32(Math::abs_f32(self.to_f32(value)?))),
+                    PainlessType::Double => Ok(RegValue::F64(Math::abs_f64(self.to_f64(value)?))),
+                    _ => Ok(RegValue::F64(Math::abs_f64(self.to_f64(value)?))),
+                }
+            }
+            "min" | "max" => {
+                let a = arg_at(args, 0)?;
+                let b = arg_at(args, 1)?;
+                let is_min = method == "min";
+                let either_f64 = matches!(a, RegValue::F64(_))
+                    || matches!(b, RegValue::F64(_))
+                    || matches!(a, RegValue::Def(d) if d.as_f64().is_some())
+                    || matches!(b, RegValue::Def(d) if d.as_f64().is_some());
+                let either_f32 = matches!(a, RegValue::F32(_)) || matches!(b, RegValue::F32(_));
+                if either_f64 {
+                    let a = self.to_f64(a)?;
+                    let b = self.to_f64(b)?;
+                    return Ok(RegValue::F64(if is_min {
+                        Math::min_f64(a, b)
+                    } else {
+                        Math::max_f64(a, b)
+                    }));
+                }
+                if either_f32 && !matches!(return_type, PainlessType::Double) {
+                    let a = self.to_f32(a)?;
+                    let b = self.to_f32(b)?;
+                    return Ok(RegValue::F32(if is_min {
+                        Math::min_f32(a, b)
+                    } else {
+                        Math::max_f32(a, b)
+                    }));
+                }
+                match return_type {
+                    PainlessType::Int => {
+                        let a = self.to_i32(a)?;
+                        let b = self.to_i32(b)?;
+                        Ok(RegValue::I32(if is_min {
+                            Math::min_i32(a, b)
+                        } else {
+                            Math::max_i32(a, b)
+                        }))
+                    }
+                    PainlessType::Long => {
+                        let a = self.to_i64(a)?;
+                        let b = self.to_i64(b)?;
+                        Ok(RegValue::I64(if is_min {
+                            Math::min_i64(a, b)
+                        } else {
+                            Math::max_i64(a, b)
+                        }))
+                    }
+                    PainlessType::Float => {
+                        let a = self.to_f32(a)?;
+                        let b = self.to_f32(b)?;
+                        Ok(RegValue::F32(if is_min {
+                            Math::min_f32(a, b)
+                        } else {
+                            Math::max_f32(a, b)
+                        }))
+                    }
+                    _ => {
+                        let a = self.to_f64(a)?;
+                        let b = self.to_f64(b)?;
+                        Ok(RegValue::F64(if is_min {
+                            Math::min_f64(a, b)
+                        } else {
+                            Math::max_f64(a, b)
+                        }))
+                    }
+                }
+            }
+            "sqrt" => Ok(RegValue::F64(Math::sqrt(self.to_f64(first?)?))),
+            "cbrt" => Ok(RegValue::F64(Math::cbrt(self.to_f64(first?)?))),
+            "pow" => Ok(RegValue::F64(Math::pow(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "exp" => Ok(RegValue::F64(Math::exp(self.to_f64(first?)?))),
+            "expm1" => Ok(RegValue::F64(Math::expm1(self.to_f64(first?)?))),
+            "log" => Ok(RegValue::F64(Math::log(self.to_f64(first?)?))),
+            "log10" => Ok(RegValue::F64(Math::log10(self.to_f64(first?)?))),
+            "log1p" => Ok(RegValue::F64(Math::log1p(self.to_f64(first?)?))),
+            "floor" => Ok(RegValue::F64(Math::floor(self.to_f64(first?)?))),
+            "ceil" => Ok(RegValue::F64(Math::ceil(self.to_f64(first?)?))),
+            "rint" => Ok(RegValue::F64(Math::rint(self.to_f64(first?)?))),
+            "round" => match return_type {
+                PainlessType::Int => Ok(RegValue::I32(Math::round_f32(self.to_f32(first?)?))),
+                _ => Ok(RegValue::I64(Math::round_f64(self.to_f64(first?)?))),
+            },
+            "random" => Ok(RegValue::F64(next_random_f64())),
+            "sin" => Ok(RegValue::F64(Math::sin(self.to_f64(first?)?))),
+            "cos" => Ok(RegValue::F64(Math::cos(self.to_f64(first?)?))),
+            "tan" => Ok(RegValue::F64(Math::tan(self.to_f64(first?)?))),
+            "asin" => Ok(RegValue::F64(Math::asin(self.to_f64(first?)?))),
+            "acos" => Ok(RegValue::F64(Math::acos(self.to_f64(first?)?))),
+            "atan" => Ok(RegValue::F64(Math::atan(self.to_f64(first?)?))),
+            "atan2" => Ok(RegValue::F64(Math::atan2(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "sinh" => Ok(RegValue::F64(Math::sinh(self.to_f64(first?)?))),
+            "cosh" => Ok(RegValue::F64(Math::cosh(self.to_f64(first?)?))),
+            "tanh" => Ok(RegValue::F64(Math::tanh(self.to_f64(first?)?))),
+            "hypot" => Ok(RegValue::F64(Math::hypot(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "toRadians" => Ok(RegValue::F64(Math::to_radians(self.to_f64(first?)?))),
+            "toDegrees" => Ok(RegValue::F64(Math::to_degrees(self.to_f64(first?)?))),
+            "floorDiv" => Ok(RegValue::I32(Math::floor_div_i32(
+                self.to_i32(arg_at(args, 0)?)?,
+                self.to_i32(arg_at(args, 1)?)?,
+            )?)),
+            "floorMod" => Ok(RegValue::I32(Math::floor_mod_i32(
+                self.to_i32(arg_at(args, 0)?)?,
+                self.to_i32(arg_at(args, 1)?)?,
+            )?)),
+            "signum" => Ok(RegValue::F64(Math::signum(self.to_f64(first?)?))),
+            "copySign" => Ok(RegValue::F64(Math::copy_sign(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "ulp" => Ok(RegValue::F64(Math::ulp(self.to_f64(first?)?))),
+            "addExact" => Ok(RegValue::I32(Math::add_exact_i32(
+                self.to_i32(arg_at(args, 0)?)?,
+                self.to_i32(arg_at(args, 1)?)?,
+            )?)),
+            "subtractExact" => Ok(RegValue::I32(Math::subtract_exact_i32(
+                self.to_i32(arg_at(args, 0)?)?,
+                self.to_i32(arg_at(args, 1)?)?,
+            )?)),
+            "multiplyExact" => Ok(RegValue::I32(Math::multiply_exact_i32(
+                self.to_i32(arg_at(args, 0)?)?,
+                self.to_i32(arg_at(args, 1)?)?,
+            )?)),
+            "toIntExact" => Ok(RegValue::I32(Math::to_int_exact(self.to_i64(first?)?)?)),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Math method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_string_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "valueOf" => {
+                let text = self.stringify(arg_at(args, 0)?)?;
+                self.alloc_str_value(&text)
+            }
+            "format" => {
+                let template = self.exact_string(arg_at(args, 0)?)?;
+                let replacement = self.stringify(arg_at(args, 1)?)?;
+                let formatted = format_java_template(&template, &replacement);
+                self.alloc_str_value(&formatted)
+            }
+            "join" => {
+                let sep = self.exact_string(arg_at(args, 0)?)?;
+                let source = arg_at(args, 1)?.clone();
+                let items = self.iter_items(source)?;
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(self.stringify(&item)?);
+                }
+                let joined = parts.join(&sep);
+                self.alloc_str_value(&joined)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported String static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_integer_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "parseInt" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                let value = if args.len() == 2 {
+                    let radix = self.to_i32(arg_at(args, 1)?)? as u32;
+                    Integer::parse_int_radix(&text, radix)?
+                } else {
+                    Integer::parse_int(&text)?
+                };
+                Ok(RegValue::I32(value))
+            }
+            "valueOf" => Ok(RegValue::I32(self.to_i32(arg_at(args, 0)?)?)),
+            "compare" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?
+                    .cmp(&self.to_i32(arg_at(args, 1)?)?) as i32,
+            )),
+            "max" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?
+                    .max(self.to_i32(arg_at(args, 1)?)?),
+            )),
+            "min" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?
+                    .min(self.to_i32(arg_at(args, 1)?)?),
+            )),
+            "sum" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?
+                    .wrapping_add(self.to_i32(arg_at(args, 1)?)?),
+            )),
+            "abs" => Ok(RegValue::I32(self.to_i32(arg_at(args, 0)?)?.wrapping_abs())),
+            "hashCode" => Ok(RegValue::I32(self.to_i32(arg_at(args, 0)?)?)),
+            "toString" => {
+                let value = self.to_i32(arg_at(args, 0)?)?;
+                let text = if args.len() == 2 {
+                    let radix = self.to_i32(arg_at(args, 1)?)? as u32;
+                    Integer::to_string_radix(value, radix)?
+                } else {
+                    Integer::to_string(value)
+                };
+                self.alloc_str_value(&text)
+            }
+            "toHexString" => {
+                let text = format!("{:x}", self.to_i32(arg_at(args, 0)?)? as u32);
+                self.alloc_str_value(&text)
+            }
+            "toBinaryString" => {
+                let text = format!("{:b}", self.to_i32(arg_at(args, 0)?)? as u32);
+                self.alloc_str_value(&text)
+            }
+            "toOctalString" => {
+                let text = format!("{:o}", self.to_i32(arg_at(args, 0)?)? as u32);
+                self.alloc_str_value(&text)
+            }
+            "bitCount" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?.count_ones() as i32
+            )),
+            "numberOfLeadingZeros" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?.leading_zeros() as i32,
+            )),
+            "numberOfTrailingZeros" => Ok(RegValue::I32(
+                self.to_i32(arg_at(args, 0)?)?.trailing_zeros() as i32,
+            )),
+            "highestOneBit" => Ok(RegValue::I32(
+                (self.to_i32(arg_at(args, 0)?)? as u32).next_power_of_two() as i32,
+            )),
+            "lowestOneBit" => Ok(RegValue::I32(
+                (self.to_i32(arg_at(args, 0)?)? as u32).trailing_zeros() as i32,
+            )),
+            "rotateLeft" => Ok(RegValue::I32(
+                (self.to_i32(arg_at(args, 0)?)? as u32)
+                    .rotate_left(self.to_i32(arg_at(args, 1)?)? as u32) as i32,
+            )),
+            "rotateRight" => Ok(RegValue::I32(
+                (self.to_i32(arg_at(args, 0)?)? as u32)
+                    .rotate_right(self.to_i32(arg_at(args, 1)?)? as u32) as i32,
+            )),
+            "reverse" => Ok(RegValue::I32(
+                (self.to_i32(arg_at(args, 0)?)? as u32).reverse_bits() as i32,
+            )),
+            "signum" => Ok(RegValue::I32(self.to_i32(arg_at(args, 0)?)?.signum())),
+            "decode" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                let value = Integer::decode(&text)?;
+                Ok(RegValue::I32(value))
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Integer static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_long_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "parseLong" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                let value = if args.len() == 2 {
+                    let radix = self.to_i32(arg_at(args, 1)?)? as u32;
+                    Long::parse_long_radix(&text, radix)?
+                } else {
+                    Long::parse_long(&text)?
+                };
+                Ok(RegValue::I64(value))
+            }
+            "parseUnsignedLong" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                let value = Long::parse_long(&text)?;
+                Ok(RegValue::I64(value))
+            }
+            "valueOf" => Ok(RegValue::I64(self.to_i64(arg_at(args, 0)?)?)),
+            "compare" => Ok(RegValue::I32(
+                self.to_i64(arg_at(args, 0)?)?
+                    .cmp(&self.to_i64(arg_at(args, 1)?)?) as i32,
+            )),
+            "max" => Ok(RegValue::I64(
+                self.to_i64(arg_at(args, 0)?)?
+                    .max(self.to_i64(arg_at(args, 1)?)?),
+            )),
+            "min" => Ok(RegValue::I64(
+                self.to_i64(arg_at(args, 0)?)?
+                    .min(self.to_i64(arg_at(args, 1)?)?),
+            )),
+            "sum" => Ok(RegValue::I64(
+                self.to_i64(arg_at(args, 0)?)?
+                    .wrapping_add(self.to_i64(arg_at(args, 1)?)?),
+            )),
+            "abs" => Ok(RegValue::I64(self.to_i64(arg_at(args, 0)?)?.wrapping_abs())),
+            "hashCode" => Ok(RegValue::I32(
+                (self.to_i64(arg_at(args, 0)?)? ^ (self.to_i64(arg_at(args, 0)?)? >> 32)) as i32,
+            )),
+            "toString" => {
+                let value = self.to_i64(arg_at(args, 0)?)?;
+                let text = if args.len() == 2 {
+                    let radix = self.to_i32(arg_at(args, 1)?)? as u32;
+                    Long::to_string_radix(value, radix)?
+                } else {
+                    Long::to_string(value)
+                };
+                self.alloc_str_value(&text)
+            }
+            "toHexString" => {
+                let text = format!("{:x}", self.to_i64(arg_at(args, 0)?)? as u64);
+                self.alloc_str_value(&text)
+            }
+            "toBinaryString" => {
+                let text = format!("{:b}", self.to_i64(arg_at(args, 0)?)? as u64);
+                self.alloc_str_value(&text)
+            }
+            "toOctalString" => {
+                let text = format!("{:o}", self.to_i64(arg_at(args, 0)?)? as u64);
+                self.alloc_str_value(&text)
+            }
+            "bitCount" => Ok(RegValue::I32(
+                self.to_i64(arg_at(args, 0)?)?.count_ones() as i32
+            )),
+            "numberOfLeadingZeros" => Ok(RegValue::I32(
+                self.to_i64(arg_at(args, 0)?)?.leading_zeros() as i32,
+            )),
+            "numberOfTrailingZeros" => Ok(RegValue::I32(
+                self.to_i64(arg_at(args, 0)?)?.trailing_zeros() as i32,
+            )),
+            "rotateLeft" => Ok(RegValue::I64(
+                (self.to_i64(arg_at(args, 0)?)? as u64)
+                    .rotate_left(self.to_i32(arg_at(args, 1)?)? as u32) as i64,
+            )),
+            "rotateRight" => Ok(RegValue::I64(
+                (self.to_i64(arg_at(args, 0)?)? as u64)
+                    .rotate_right(self.to_i32(arg_at(args, 1)?)? as u32) as i64,
+            )),
+            "signum" => Ok(RegValue::I32(self.to_i64(arg_at(args, 0)?)?.signum() as i32)),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Long static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_float_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "parseFloat" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::F32(Float::parse_float(&text)?))
+            }
+            "valueOf" => {
+                let value = arg_at(args, 0)?;
+                if let RegValue::Def(d) = value
+                    && d.tag() == ValueTag::Str
+                {
+                    let text = self.def_string(*d)?;
+                    return Ok(RegValue::F32(Float::parse_float(&text)?));
+                }
+                Ok(RegValue::F32(self.to_f32(value)?))
+            }
+            "compare" => Ok(RegValue::I32(Float::compare(
+                self.to_f32(arg_at(args, 0)?)?,
+                self.to_f32(arg_at(args, 1)?)?,
+            ))),
+            "isNaN" => Ok(RegValue::Bool(self.to_f32(arg_at(args, 0)?)?.is_nan())),
+            "isInfinite" => Ok(RegValue::Bool(self.to_f32(arg_at(args, 0)?)?.is_infinite())),
+            "isFinite" => Ok(RegValue::Bool(self.to_f32(arg_at(args, 0)?)?.is_finite())),
+            "max" => Ok(RegValue::F32(max_f32(
+                self.to_f32(arg_at(args, 0)?)?,
+                self.to_f32(arg_at(args, 1)?)?,
+            ))),
+            "min" => Ok(RegValue::F32(min_f32(
+                self.to_f32(arg_at(args, 0)?)?,
+                self.to_f32(arg_at(args, 1)?)?,
+            ))),
+            "sum" => Ok(RegValue::F32(
+                self.to_f32(arg_at(args, 0)?)? + self.to_f32(arg_at(args, 1)?)?,
+            )),
+            "hashCode" => Ok(RegValue::I32(hash_f32(self.to_f32(arg_at(args, 0)?)?))),
+            "toString" => {
+                let text = Float::to_string(self.to_f32(arg_at(args, 0)?)?);
+                self.alloc_str_value(&text)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Float static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_double_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "parseDouble" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::F64(Double::parse_double(&text)?))
+            }
+            "valueOf" => {
+                let value = arg_at(args, 0)?;
+                if let RegValue::Def(d) = value
+                    && d.tag() == ValueTag::Str
+                {
+                    let text = self.def_string(*d)?;
+                    return Ok(RegValue::F64(Double::parse_double(&text)?));
+                }
+                Ok(RegValue::F64(self.to_f64(value)?))
+            }
+            "compare" => Ok(RegValue::I32(Double::compare(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "isNaN" => Ok(RegValue::Bool(self.to_f64(arg_at(args, 0)?)?.is_nan())),
+            "isInfinite" => Ok(RegValue::Bool(self.to_f64(arg_at(args, 0)?)?.is_infinite())),
+            "isFinite" => Ok(RegValue::Bool(self.to_f64(arg_at(args, 0)?)?.is_finite())),
+            "max" => Ok(RegValue::F64(max_f64(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "min" => Ok(RegValue::F64(min_f64(
+                self.to_f64(arg_at(args, 0)?)?,
+                self.to_f64(arg_at(args, 1)?)?,
+            ))),
+            "sum" => Ok(RegValue::F64(
+                self.to_f64(arg_at(args, 0)?)? + self.to_f64(arg_at(args, 1)?)?,
+            )),
+            "hashCode" => Ok(RegValue::I32(hash_f64(self.to_f64(arg_at(args, 0)?)?))),
+            "toString" => {
+                let text = Double::to_string(self.to_f64(arg_at(args, 0)?)?);
+                self.alloc_str_value(&text)
+            }
+            "doubleToLongBits" => Ok(RegValue::I64(Double::double_to_long_bits(
+                self.to_f64(arg_at(args, 0)?)?,
+            ))),
+            "doubleToRawLongBits" => Ok(RegValue::I64(Double::double_to_raw_long_bits(
+                self.to_f64(arg_at(args, 0)?)?,
+            ))),
+            "longBitsToDouble" => Ok(RegValue::F64(Double::long_bits_to_double(
+                self.to_i64(arg_at(args, 0)?)?,
+            ))),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Double static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_boolean_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "parseBoolean" => {
+                let text = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::Bool(Boolean::parse_boolean(&text)))
+            }
+            "valueOf" => Ok(RegValue::Bool(self.to_bool(arg_at(args, 0)?)?)),
+            "toString" => {
+                let text = Boolean::to_string(self.to_bool(arg_at(args, 0)?)?);
+                self.alloc_str_value(&text)
+            }
+            "compare" => Ok(RegValue::I32(Boolean::compare(
+                self.to_bool(arg_at(args, 0)?)?,
+                self.to_bool(arg_at(args, 1)?)?,
+            ))),
+            "logicalAnd" => Ok(RegValue::Bool(Boolean::logical_and(
+                self.to_bool(arg_at(args, 0)?)?,
+                self.to_bool(arg_at(args, 1)?)?,
+            ))),
+            "logicalOr" => Ok(RegValue::Bool(Boolean::logical_or(
+                self.to_bool(arg_at(args, 0)?)?,
+                self.to_bool(arg_at(args, 1)?)?,
+            ))),
+            "logicalXor" => Ok(RegValue::Bool(Boolean::logical_xor(
+                self.to_bool(arg_at(args, 0)?)?,
+                self.to_bool(arg_at(args, 1)?)?,
+            ))),
+            "hashCode" => Ok(RegValue::I32(if self.to_bool(arg_at(args, 0)?)? {
+                1231
+            } else {
+                1237
+            })),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Boolean static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_objects_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "equals" | "deepEquals" => Ok(RegValue::Bool(
+                self.structural_eq(arg_at(args, 0)?, arg_at(args, 1)?)?,
+            )),
+            "hashCode" | "hash" => Ok(RegValue::I32(self.hash_value(arg_at(args, 0)?)?)),
+            "toString" => {
+                let text = self.stringify(arg_at(args, 0)?)?;
+                self.alloc_str_value(&text)
+            }
+            "requireNonNull" => {
+                let value = arg_at(args, 0)?;
+                if value.is_null() {
+                    let _ = args.get(1);
+                    return Err(ScriptError::NullPointer);
+                }
+                Ok(value.clone())
+            }
+            "isNull" => Ok(RegValue::Bool(arg_at(args, 0)?.is_null())),
+            "nonNull" => Ok(RegValue::Bool(!arg_at(args, 0)?.is_null())),
+            "checkIndex" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                let length = self.to_i32(arg_at(args, 1)?)?;
+                if index < 0 || index >= length {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                Ok(RegValue::I32(index))
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Objects static method '{method}'"
+            ))),
+        }
+    }
+
+    fn arrays_items(
+        &mut self,
+        value: &RegValue,
+    ) -> Result<(ChunkHandle, Vec<DefValue>), ScriptError> {
+        let handle = list_handle(value)?;
+        let items = self.list_items(handle)?;
+        Ok((handle, items))
+    }
+
+    fn invoke_arrays_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "asList" => {
+                let items = self.iter_items(arg_at(args, 0)?.clone())?;
+                self.list_from_reg_values(items)
+            }
+            "toString" | "deepToString" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(self.stringify_def(item)?);
+                }
+                let text = format!("[{}]", parts.join(", "));
+                self.alloc_str_value(&text)
+            }
+            "sort" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let mut items = self.list_items(handle)?;
+                self.sort_def_values(&mut items)?;
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "fill" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let value = box_value(arg_at(args, 1)?.clone())?;
+                let mut items = self.list_items(handle)?;
+                if args.len() == 2 {
+                    items.fill(value);
+                } else {
+                    let from = self.to_i32(arg_at(args, 1)?)?;
+                    let to = self.to_i32(arg_at(args, 2)?)?;
+                    let fill = box_value(arg_at(args, 3)?.clone())?;
+                    if from < 0 || to < from || to as usize > items.len() {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    items[from as usize..to as usize].fill(fill);
+                }
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "equals" | "deepEquals" => {
+                let (_, left) = self.arrays_items(arg_at(args, 0)?)?;
+                let (_, right) = self.arrays_items(arg_at(args, 1)?)?;
+                if left.len() != right.len() {
+                    return Ok(RegValue::Bool(false));
+                }
+                for (a, b) in left.iter().zip(right.iter()) {
+                    if !a.structural_eq(b, self.arena) {
+                        return Ok(RegValue::Bool(false));
+                    }
+                }
+                Ok(RegValue::Bool(true))
+            }
+            "copyOf" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let len = self.to_i32(arg_at(args, 1)?)?;
+                if len < 0 {
+                    return Err(ScriptError::IllegalArgument);
+                }
+                let mut out = Vec::with_capacity(len as usize);
+                for index in 0..len as usize {
+                    out.push(items.get(index).copied().unwrap_or(DefValue::null()));
+                }
+                self.list_from_items(out)
+            }
+            "copyOfRange" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let from = self.to_i32(arg_at(args, 1)?)?;
+                let to = self.to_i32(arg_at(args, 2)?)?;
+                if from < 0 || to < from || to as usize > items.len() {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                self.list_from_items(items[from as usize..to as usize].to_vec())
+            }
+            "stream" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                Ok(RegValue::Stream(items))
+            }
+            "binarySearch" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let target = box_value(arg_at(args, 1)?.clone())?;
+                let mut lo = 0_usize;
+                let mut hi = items.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let ordering = crate::stdlib_collections::compare_def_values(
+                        &items[mid],
+                        &target,
+                        self.arena,
+                    )?;
+                    match ordering {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok(RegValue::I32(mid as i32)),
+                    }
+                }
+                Ok(RegValue::I32(-1))
+            }
+            "hashCode" => Ok(RegValue::I32(self.hash_value(arg_at(args, 0)?)?)),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Arrays static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_collections_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "emptyList" => self.list_from_items(Vec::new()),
+            "emptySet" => self.list_from_items(Vec::new()),
+            "emptyMap" => {
+                let map = self.arena.alloc_map()?;
+                Ok(from_def(map))
+            }
+            "singletonList" | "singletonSet" => {
+                let item = box_value(arg_at(args, 0)?.clone())?;
+                self.list_from_items([item])
+            }
+            "singletonMap" => {
+                let map = self.arena.alloc_map()?;
+                let handle = map.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                self.arena.map_insert(
+                    handle,
+                    box_value(arg_at(args, 0)?.clone())?,
+                    box_value(arg_at(args, 1)?.clone())?,
+                )?;
+                Ok(from_def(map))
+            }
+            "unmodifiableList" | "unmodifiableSet" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                self.list_from_items(items)
+            }
+            "unmodifiableMap" => {
+                let source = arg_at(args, 0)?;
+                let map_handle = map_handle(source)?;
+                let entries = self
+                    .arena
+                    .map_entries(map_handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                let map = self.arena.alloc_map()?;
+                let handle = map.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                for (key, value) in entries {
+                    self.arena.map_insert(handle, key, value)?;
+                }
+                Ok(from_def(map))
+            }
+            "sort" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let mut items = self.list_items(handle)?;
+                self.sort_def_values(&mut items)?;
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "reverse" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let mut items = self.list_items(handle)?;
+                items.reverse();
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "shuffle" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let mut items = self.list_items(handle)?;
+                let len = items.len();
+                for i in (1..len).rev() {
+                    let j = ((next_random_f64() * (i + 1) as f64) as usize).min(i);
+                    items.swap(i, j);
+                }
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "max" | "min" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let Some(first) = items.first().copied() else {
+                    return Ok(RegValue::Null);
+                };
+                let mut best = first;
+                for item in items.iter().skip(1) {
+                    let ordering =
+                        crate::stdlib_collections::compare_def_values(item, &best, self.arena)?;
+                    let take = if method == "max" {
+                        ordering == Ordering::Greater
+                    } else {
+                        ordering == Ordering::Less
+                    };
+                    if take {
+                        best = *item;
+                    }
+                }
+                Ok(from_def(best))
+            }
+            "frequency" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let target = box_value(arg_at(args, 1)?.clone())?;
+                let count = items
+                    .iter()
+                    .filter(|item| item.structural_eq(&target, self.arena))
+                    .count();
+                Ok(RegValue::I32(count as i32))
+            }
+            "copy" => {
+                let dest = list_handle(arg_at(args, 0)?)?;
+                let (_, src) = self.arrays_items(arg_at(args, 1)?)?;
+                let mut items = self.list_items(dest)?;
+                for (index, item) in src.into_iter().enumerate() {
+                    if index < items.len() {
+                        items[index] = item;
+                    }
+                }
+                self.rewrite_list(dest, &items)?;
+                Ok(RegValue::Null)
+            }
+            "fill" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let value = box_value(arg_at(args, 1)?.clone())?;
+                let mut items = self.list_items(handle)?;
+                items.fill(value);
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "swap" => {
+                let handle = list_handle(arg_at(args, 0)?)?;
+                let i = self.to_i32(arg_at(args, 1)?)?;
+                let j = self.to_i32(arg_at(args, 2)?)?;
+                let mut items = self.list_items(handle)?;
+                if i < 0 || j < 0 || i as usize >= items.len() || j as usize >= items.len() {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                items.swap(i as usize, j as usize);
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "binarySearch" => {
+                let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+                let target = box_value(arg_at(args, 1)?.clone())?;
+                let mut lo = 0_usize;
+                let mut hi = items.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let ordering = crate::stdlib_collections::compare_def_values(
+                        &items[mid],
+                        &target,
+                        self.arena,
+                    )?;
+                    match ordering {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok(RegValue::I32(mid as i32)),
+                    }
+                }
+                Ok(RegValue::I32(-1))
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Collections static method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_pattern_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "compile" => {
+                let source = self.exact_string(arg_at(args, 0)?)?;
+                let flags = if args.len() == 2 {
+                    self.to_i32(arg_at(args, 1)?)? as u32
+                } else {
+                    0
+                };
+                let pattern = Arc::new(CompiledPattern::compile(
+                    &source,
+                    flags,
+                    RegexConfig::default(),
+                )?);
+                Ok(RegValue::Pattern(pattern))
+            }
+            "quote" => {
+                let source = self.exact_string(arg_at(args, 0)?)?;
+                let quoted = regex::escape(&source);
+                self.alloc_str_value(&quoted)
+            }
+            "matches" => {
+                let source = self.exact_string(arg_at(args, 0)?)?;
+                let input = self.exact_string(arg_at(args, 1)?)?;
+                let pattern = CompiledPattern::compile(&source, 0, RegexConfig::default())?;
+                let mut matcher = pattern.matcher(&input);
+                Ok(RegValue::Bool(matcher.matches()?))
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Pattern static method '{method}'"
+            ))),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Instance method dispatch
+    // ------------------------------------------------------------------
+
+    fn invoke_method(
+        &mut self,
+        site: &CallSite,
+        receiver: RegValue,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        if receiver.is_null() {
+            return Err(ScriptError::NullPointer);
+        }
+        // Generic java.lang.Object methods handled for all receivers first.
+        match (site.method.as_str(), args.len()) {
+            ("equals", 1) => {
+                return Ok(RegValue::Bool(self.structural_eq(&receiver, &args[0])?));
+            }
+            ("hashCode", 0) => return Ok(RegValue::I32(self.hash_value(&receiver)?)),
+            ("toString", 0) if !matches!(receiver, RegValue::Builder(_)) => {
+                let text = self.stringify(&receiver)?;
+                return self.alloc_str_value(&text);
+            }
+            _ => {}
+        }
+        match receiver.clone() {
+            RegValue::Def(def) => match def.tag() {
+                ValueTag::Str => self.invoke_string_method(site, &receiver, args),
+                ValueTag::List => {
+                    let owner = canonical_name(&site.owner);
+                    if matches!(owner, "Set" | "HashSet") {
+                        self.invoke_set_method(site, def, args)
+                    } else {
+                        self.invoke_list_method(site, def, args)
+                    }
+                }
+                ValueTag::Map => self.invoke_map_method(site, def, args),
+                ValueTag::I32 | ValueTag::I64 | ValueTag::F64 | ValueTag::Bool => {
+                    self.invoke_number_method(site, &receiver, args)
+                }
+                ValueTag::Pattern => self.invoke_pattern_method(&receiver, &site.method, args),
+                _ => Err(ScriptError::TypeError),
+            },
+            RegValue::I32(_)
+            | RegValue::I64(_)
+            | RegValue::F32(_)
+            | RegValue::F64(_)
+            | RegValue::Bool(_) => self.invoke_number_method(site, &receiver, args),
+            RegValue::DocField(field) => self.invoke_doc_method(&field, &site.method, args),
+            RegValue::GeoPoint(point) => self.invoke_geo_method(point, &site.method, args),
+            RegValue::Exception { kind, message } => {
+                self.invoke_exception_method(&kind, &message, &site.method, args)
+            }
+            RegValue::Pattern(_) => self.invoke_pattern_method(&receiver, &site.method, args),
+            RegValue::Matcher(_) => self.invoke_matcher_method(&receiver, &site.method, args),
+            RegValue::Builder(_) => self.invoke_builder_method(&receiver, &site.method, args),
+            RegValue::Iter(_) => self.invoke_iterator_method(&receiver, &site.method, args),
+            RegValue::Stream(_) => self.invoke_stream_method(&receiver, &site.method, args),
+            RegValue::Time(_) => self.invoke_time_method(&receiver, &site.method, args),
+            RegValue::UnsignedLong(value) => self.invoke_unsigned_method(value, &site.method, args),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    /// `BigInteger`-style methods for unsigned doc values above `i64::MAX`.
+    fn invoke_unsigned_method(
+        &self,
+        value: u64,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "longValue" => Ok(RegValue::I64(value as i64)),
+            "intValue" => Ok(RegValue::I32(value as i32)),
+            "doubleValue" => Ok(RegValue::F64(value as f64)),
+            "floatValue" => Ok(RegValue::F32(value as f32)),
+            "signum" => Ok(RegValue::I32(i32::from(value != 0))),
+            "compareTo" => match arg_at(args, 0)? {
+                RegValue::UnsignedLong(other) => Ok(RegValue::I32(value.cmp(other) as i32)),
+                other => {
+                    // Any other numeric operand is at most `i64::MAX` here or negative.
+                    let other = self.to_i64(other)?;
+                    Ok(RegValue::I32(match u64::try_from(other) {
+                        Ok(other) => value.cmp(&other) as i32,
+                        Err(_) => 1,
+                    }))
+                }
+            },
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported BigInteger method '{method}'"
+            ))),
+        }
+    }
+
+    fn hash_value(&self, value: &RegValue) -> Result<i32, ScriptError> {
+        let hash = match value {
+            RegValue::Null => 0,
+            RegValue::Bool(true) => 1231,
+            RegValue::Bool(false) => 1237,
+            RegValue::I32(v) => *v,
+            RegValue::I64(v) => (*v ^ ((*v as u64) >> 32) as i64) as i32,
+            RegValue::F32(v) => hash_f32(*v),
+            RegValue::F64(v) => hash_f64(*v),
+            RegValue::Def(def) => match def.tag() {
+                ValueTag::Null => 0,
+                ValueTag::Bool => {
+                    if def.as_bool() == Some(true) {
+                        1231
+                    } else {
+                        1237
+                    }
+                }
+                ValueTag::I32 => def.as_i32().unwrap_or(0),
+                ValueTag::I64 => {
+                    let v = def.as_i64().unwrap_or(0);
+                    (v ^ ((v as u64) >> 32) as i64) as i32
+                }
+                ValueTag::F64 => hash_f64(def.as_f64().unwrap_or(f64::NAN)),
+                ValueTag::Str => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let text = self
+                        .arena
+                        .get_str(handle)
+                        .ok_or(ScriptError::IllegalState)?;
+                    let mut h: i32 = 0;
+                    for unit in text.encode_utf16() {
+                        h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+                    }
+                    h
+                }
+                ValueTag::List => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let items = self.list_items(handle)?;
+                    let mut h: i32 = 1;
+                    for item in items {
+                        h = h
+                            .wrapping_mul(31)
+                            .wrapping_add(self.hash_value(&from_def(item))?);
+                    }
+                    h
+                }
+                ValueTag::Map => {
+                    let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    let entries = self
+                        .arena
+                        .map_entries(handle)
+                        .ok_or(ScriptError::IllegalState)?;
+                    let mut h: i32 = 0;
+                    for (key, value) in entries {
+                        h = h
+                            .wrapping_add(self.hash_value(&from_def(key))?)
+                            .wrapping_add(self.hash_value(&from_def(value))?);
+                    }
+                    h
+                }
+                _ => def.payload as i32,
+            },
+            RegValue::DocField(field) => {
+                let mut h: i32 = 0;
+                for unit in field.encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+                }
+                h
+            }
+            RegValue::Pattern(pattern) => {
+                let mut h: i32 = 0;
+                for unit in pattern.source().encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+                }
+                h
+            }
+            RegValue::GeoPoint(point) => hash_f64(point.lat) ^ hash_f64(point.lon),
+            RegValue::UnsignedLong(v) => (*v ^ (*v >> 32)) as i32,
+            RegValue::Exception { kind, message } => {
+                let mut h: i32 = 0;
+                for unit in kind.encode_utf16().chain(message.encode_utf16()) {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+                }
+                h
+            }
+            RegValue::Builder(id) => {
+                let text = self.builders.get(*id).map(String::as_str).unwrap_or("");
+                let mut h: i32 = 0;
+                for unit in text.encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+                }
+                h
+            }
+            RegValue::Time(time) => time.hash_code(),
+            _ => 0,
+        };
+        Ok(hash)
+    }
+
+    fn invoke_number_method(
+        &mut self,
+        site: &CallSite,
+        receiver: &RegValue,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let _ = args;
+        match site.method.as_str() {
+            "intValue" | "byteValue" | "shortValue" => Ok(RegValue::I32(self.to_i32(receiver)?)),
+            "longValue" => Ok(RegValue::I64(self.to_i64(receiver)?)),
+            "floatValue" => Ok(RegValue::F32(self.to_f32(receiver)?)),
+            "doubleValue" => Ok(RegValue::F64(self.to_f64(receiver)?)),
+            "booleanValue" => Ok(RegValue::Bool(self.to_bool(receiver)?)),
+            "isNaN" => Ok(RegValue::Bool(self.to_f64(receiver)?.is_nan())),
+            "isInfinite" => Ok(RegValue::Bool(self.to_f64(receiver)?.is_infinite())),
+            "compareTo" => {
+                if args.len() != 1 {
+                    return Err(ScriptError::IllegalArgument);
+                }
+                if matches!(receiver, RegValue::Bool(_)) {
+                    return Ok(RegValue::I32(Boolean::compare(
+                        self.to_bool(receiver)?,
+                        self.to_bool(&args[0])?,
+                    )));
+                }
+                if let Some(kind) = Self::numeric_kind_of(receiver) {
+                    if is_float_kind(kind) {
+                        Ok(RegValue::I32(compare_f64(
+                            self.to_f64(receiver)?,
+                            self.to_f64(&args[0])?,
+                        )))
+                    } else {
+                        Ok(RegValue::I32(
+                            self.to_i64(receiver)?.cmp(&self.to_i64(&args[0])?) as i32,
+                        ))
+                    }
+                } else {
+                    Err(ScriptError::TypeError)
+                }
+            }
+            "getYear" | "getMonthValue" | "getDayOfMonth" | "getDayOfWeek" | "getHour"
+            | "getMinute" | "getSecond" | "getNano" | "toInstant" | "toEpochMilli"
+            | "toEpochSecond" | "toLocalDate" | "toLocalTime" | "toLocalDateTime" => {
+                let millis = self.to_i64(receiver)?;
+                let zdt = crate::stdlib_time::Instant::of_epoch_millis(millis)?
+                    .at_zone(&crate::stdlib_time::ZoneId::utc());
+                let tv = RegValue::Time(time_methods::TimeValue::ZonedDateTime(zdt));
+                time_methods::invoke_time_method(self, &tv, &site.method, args)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported numeric method '{}'",
+                site.method
+            ))),
+        }
+    }
+
+    fn invoke_string_method(
+        &mut self,
+        site: &CallSite,
+        receiver: &RegValue,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let text = self.exact_string(receiver)?;
+        let s = PainlessString::new(&text);
+        match site.method.as_str() {
+            "length" => Ok(RegValue::I32(s.length() as i32)),
+            "isEmpty" => Ok(RegValue::Bool(s.is_empty())),
+            "isBlank" => Ok(RegValue::Bool(text.chars().all(char::is_whitespace))),
+            "charAt" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                Ok(RegValue::I32(i32::from(s.char_at(index as usize)?)))
+            }
+            "codePointAt" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let cp = s.code_point_at(index as usize)?;
+                Ok(RegValue::I32(cp as i32))
+            }
+            "substring" => {
+                let start = self.to_i32(arg_at(args, 0)?)?;
+                if start < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let out = if args.len() == 2 {
+                    let end = self.to_i32(arg_at(args, 1)?)?;
+                    if end < start {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    s.substring_range(start as usize, end as usize)?
+                } else {
+                    s.substring(start as usize)?
+                };
+                self.alloc_str_value(&out)
+            }
+            "indexOf" | "lastIndexOf" => {
+                let last = site.method == "lastIndexOf";
+                let first = arg_at(args, 0)?;
+                match first {
+                    RegValue::Def(d) if d.tag() == ValueTag::Str => {
+                        let needle = self.def_string(*d)?;
+                        let from = if args.len() == 2 {
+                            self.to_i32(arg_at(args, 1)?)? as i64
+                        } else if last {
+                            i64::MAX
+                        } else {
+                            0
+                        };
+                        let result = if last {
+                            s.last_index_of(&needle, from)
+                        } else {
+                            s.index_of(&needle, from)
+                        };
+                        Ok(RegValue::I32(result as i32))
+                    }
+                    _ => {
+                        if args.len() == 2 {
+                            let needle = self.to_i32(arg_at(args, 0)?)?;
+                            let from = self.to_i32(arg_at(args, 1)?)?;
+                            Ok(RegValue::I32(utf16_index_of_code_point(
+                                &text,
+                                needle,
+                                from.max(0) as usize,
+                            ) as i32))
+                        } else {
+                            let needle = self.to_i32(arg_at(args, 0)?)?;
+                            let found = if last {
+                                text.char_indices()
+                                    .filter(|(_, ch)| *ch as u32 == needle as u32)
+                                    .map(|(byte, _)| s.utf8_byte_to_utf16_offset(byte))
+                                    .next_back()
+                                    .map_or(-1, |v| v as i32)
+                            } else {
+                                utf16_index_of_code_point(&text, needle, 0) as i32
+                            };
+                            Ok(RegValue::I32(found))
+                        }
+                    }
+                }
+            }
+            "contains" => {
+                let needle = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::Bool(s.contains(&needle)))
+            }
+            "startsWith" => {
+                let prefix = self.exact_string(arg_at(args, 0)?)?;
+                let offset = if args.len() == 2 {
+                    self.to_i32(arg_at(args, 1)?)? as usize
+                } else {
+                    0
+                };
+                Ok(RegValue::Bool(s.starts_with(&prefix, offset)))
+            }
+            "endsWith" => {
+                let suffix = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::Bool(s.ends_with(&suffix)))
+            }
+            "equals" => Ok(RegValue::Bool(
+                self.structural_eq(receiver, arg_at(args, 0)?)?,
+            )),
+            "equalsIgnoreCase" => {
+                let other = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::Bool(text.to_lowercase() == other.to_lowercase()))
+            }
+            "compareTo" => {
+                let other = self.exact_string(arg_at(args, 0)?)?;
+                let ordering = text.encode_utf16().cmp(other.encode_utf16());
+                Ok(RegValue::I32(match ordering {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }))
+            }
+            "compareToIgnoreCase" => {
+                let other = self.exact_string(arg_at(args, 0)?)?;
+                let ordering = text
+                    .to_lowercase()
+                    .encode_utf16()
+                    .cmp(other.to_lowercase().encode_utf16());
+                Ok(RegValue::I32(match ordering {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }))
+            }
+            "toLowerCase" => {
+                let out = text.to_lowercase();
+                self.alloc_str_value(&out)
+            }
+            "toUpperCase" => {
+                let out = text.to_uppercase();
+                self.alloc_str_value(&out)
+            }
+            "trim" => {
+                let trimmed = text.trim_matches(|c: char| c <= ' ');
+                self.alloc_str_value(trimmed)
+            }
+            "strip" => {
+                let trimmed = text.trim();
+                self.alloc_str_value(trimmed)
+            }
+            "repeat" => {
+                let count = self.to_i32(arg_at(args, 0)?)?;
+                if count < 0 {
+                    return Err(ScriptError::IllegalArgument);
+                }
+                let total = text
+                    .len()
+                    .checked_mul(count as usize)
+                    .ok_or(ScriptError::StringTooLong)?;
+                if total > crate::arena::SCRIPT_ARENA_MAX_STRING_BYTES {
+                    return Err(ScriptError::StringTooLong);
+                }
+                let out = text.repeat(count as usize);
+                self.alloc_str_value(&out)
+            }
+            "replace" => {
+                let target = self.exact_string(arg_at(args, 0)?)?;
+                let replacement = self.exact_string(arg_at(args, 1)?)?;
+                let out = s.replace_literal(&target, &replacement);
+                self.alloc_str_value(&out)
+            }
+            "replaceAll" | "replaceFirst" => {
+                let pattern_text = self.exact_string(arg_at(args, 0)?)?;
+                let replacement = self.exact_string(arg_at(args, 1)?)?;
+                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let out = if site.method == "replaceAll" {
+                    s.replace_all(&pattern, &replacement)?
+                } else {
+                    s.replace_first(&pattern, &replacement)?
+                };
+                self.alloc_str_value(&out)
+            }
+            "split" => {
+                let pattern_text = self.exact_string(arg_at(args, 0)?)?;
+                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let limit = if args.len() == 2 {
+                    self.to_i32(arg_at(args, 1)?)?
+                } else {
+                    0
+                };
+                let parts = s.split(&pattern, limit)?;
+                let mut defs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    defs.push(self.arena.alloc_str(&part)?);
+                }
+                self.list_from_items(defs)
+            }
+            "concat" => {
+                let other = self.exact_string(arg_at(args, 0)?)?;
+                let out = format!("{text}{other}");
+                self.alloc_str_value(&out)
+            }
+            "matches" => {
+                let pattern_text = self.exact_string(arg_at(args, 0)?)?;
+                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let mut matcher = pattern.matcher(&text);
+                Ok(RegValue::Bool(matcher.matches()?))
+            }
+            "getBytes" => {
+                let bytes: Vec<DefValue> = text
+                    .as_bytes()
+                    .iter()
+                    .map(|b| DefValue::from_i32(i32::from(*b)))
+                    .collect();
+                self.list_from_items(bytes)
+            }
+            "toCharArray" => {
+                let chars: Vec<DefValue> = text
+                    .encode_utf16()
+                    .map(|u| DefValue::from_i32(i32::from(u)))
+                    .collect();
+                self.list_from_items(chars)
+            }
+            "intern" => Ok(receiver.clone()),
+            "toString" => Ok(receiver.clone()),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported String method '{}'",
+                site.method
+            ))),
+        }
+    }
+
+    fn invoke_list_method(
+        &mut self,
+        site: &CallSite,
+        def: DefValue,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        match site.method.as_str() {
+            "size" => Ok(RegValue::I32(
+                self.arena
+                    .list_len(handle)
+                    .ok_or(ScriptError::IllegalState)? as i32,
+            )),
+            "isEmpty" => Ok(RegValue::Bool(
+                self.arena
+                    .list_len(handle)
+                    .ok_or(ScriptError::IllegalState)?
+                    == 0,
+            )),
+            "get" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let value = self
+                    .arena
+                    .list_get(handle, index as u32)
+                    .ok_or(ScriptError::IndexOutOfBounds)?;
+                Ok(from_def(value))
+            }
+            "set" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let old = self
+                    .arena
+                    .list_get(handle, index as u32)
+                    .ok_or(ScriptError::IndexOutOfBounds)?;
+                let value = box_value(arg_at(args, 1)?.clone())?;
+                self.arena.list_set(handle, index as u32, value)?;
+                Ok(from_def(old))
+            }
+            "add" => {
+                if args.len() == 2 {
+                    let index = self.to_i32(arg_at(args, 0)?)?;
+                    if index < 0 {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    let mut items = self.list_items(handle)?;
+                    let index_usize = index as usize;
+                    if index_usize > items.len() {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    items.insert(index_usize, box_value(arg_at(args, 1)?.clone())?);
+                    self.rewrite_list(handle, &items)?;
+                    Ok(RegValue::Null)
+                } else {
+                    let value = box_value(arg_at(args, 0)?.clone())?;
+                    self.arena.list_push(handle, value)?;
+                    Ok(RegValue::Bool(true))
+                }
+            }
+            "remove" => {
+                let mut items = self.list_items(handle)?;
+                if matches!(site.return_type, crate::ir::PainlessType::Boolean) {
+                    let target = box_value(arg_at(args, 0)?.clone())?;
+                    if let Some(index) = items
+                        .iter()
+                        .position(|item| item.structural_eq(&target, self.arena))
+                    {
+                        items.remove(index);
+                        self.rewrite_list(handle, &items)?;
+                        Ok(RegValue::Bool(true))
+                    } else {
+                        Ok(RegValue::Bool(false))
+                    }
+                } else {
+                    let index = self.to_i32(arg_at(args, 0)?)?;
+                    if index < 0 || index as usize >= items.len() {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    let removed = items.remove(index as usize);
+                    self.rewrite_list(handle, &items)?;
+                    Ok(from_def(removed))
+                }
+            }
+            "contains" => {
+                let target = box_value(arg_at(args, 0)?.clone())?;
+                let items = self.list_items(handle)?;
+                Ok(RegValue::Bool(
+                    items
+                        .iter()
+                        .any(|item| item.structural_eq(&target, self.arena)),
+                ))
+            }
+            "indexOf" | "lastIndexOf" => {
+                let target = box_value(arg_at(args, 0)?.clone())?;
+                let items = self.list_items(handle)?;
+                let found = if site.method == "indexOf" {
+                    items
+                        .iter()
+                        .position(|item| item.structural_eq(&target, self.arena))
+                } else {
+                    items
+                        .iter()
+                        .rposition(|item| item.structural_eq(&target, self.arena))
+                };
+                Ok(RegValue::I32(found.map_or(-1, |index| index as i32)))
+            }
+            "subList" => {
+                let from = self.to_i32(arg_at(args, 0)?)?;
+                let to = self.to_i32(arg_at(args, 1)?)?;
+                if from < 0 || to < from {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let items = self.list_items(handle)?;
+                if to as usize > items.len() {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                self.list_from_items(items[from as usize..to as usize].to_vec())
+            }
+            "addAll" => {
+                let (insert_at, source_arg) = if args.len() == 2 {
+                    (Some(self.to_i32(arg_at(args, 0)?)?), arg_at(args, 1)?)
+                } else {
+                    (None, arg_at(args, 0)?)
+                };
+                let source = match source_arg {
+                    RegValue::Def(d) if d.tag() == ValueTag::List => {
+                        let h = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        self.list_items(h)?
+                    }
+                    _ => return Err(ScriptError::TypeError),
+                };
+                let mut items = self.list_items(handle)?;
+                match insert_at {
+                    Some(index) => {
+                        if index < 0 || index as usize > items.len() {
+                            return Err(ScriptError::IndexOutOfBounds);
+                        }
+                        items.splice(index as usize..index as usize, source);
+                    }
+                    None => items.extend(source),
+                }
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Bool(true))
+            }
+            "containsAll" => {
+                let source = match arg_at(args, 0)? {
+                    RegValue::Def(d) if d.tag() == ValueTag::List => {
+                        let h = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        self.list_items(h)?
+                    }
+                    _ => return Err(ScriptError::TypeError),
+                };
+                let items = self.list_items(handle)?;
+                let all = source.iter().all(|needle| {
+                    items
+                        .iter()
+                        .any(|item| item.structural_eq(needle, self.arena))
+                });
+                Ok(RegValue::Bool(all))
+            }
+            "removeAll" | "retainAll" => {
+                let source = match arg_at(args, 0)? {
+                    RegValue::Def(d) if d.tag() == ValueTag::List => {
+                        let h = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        self.list_items(h)?
+                    }
+                    _ => return Err(ScriptError::TypeError),
+                };
+                let mut items = self.list_items(handle)?;
+                let before = items.len();
+                let retain = site.method == "retainAll";
+                items.retain(|item| {
+                    let contains = source
+                        .iter()
+                        .any(|needle| needle.structural_eq(item, self.arena));
+                    if retain { contains } else { !contains }
+                });
+                let changed = items.len() != before;
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Bool(changed))
+            }
+            "clear" => {
+                self.rewrite_list(handle, &[])?;
+                Ok(RegValue::Null)
+            }
+            "sort" => {
+                let mut items = self.list_items(handle)?;
+                self.sort_def_values(&mut items)?;
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "reverse" => {
+                let mut items = self.list_items(handle)?;
+                items.reverse();
+                self.rewrite_list(handle, &items)?;
+                Ok(RegValue::Null)
+            }
+            "toArray" => {
+                let items = self.list_items(handle)?;
+                if let Some(RegValue::Def(d)) = args.first()
+                    && d.tag() == ValueTag::List
+                {
+                    let target = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    for (index, item) in items
+                        .iter()
+                        .enumerate()
+                        .take(self.arena.list_len(target).unwrap_or(0) as usize)
+                    {
+                        self.arena.list_set(target, index as u32, *item)?;
+                    }
+                    return Ok(RegValue::Def(*d));
+                }
+                self.list_from_items(items)
+            }
+            "iterator" => {
+                let items = self.list_items(handle)?.into_iter().map(from_def).collect();
+                Ok(RegValue::Iter(IterState { items, position: 0 }))
+            }
+            "stream" | "parallelStream" => {
+                let items = self.list_items(handle)?;
+                Ok(RegValue::Stream(items))
+            }
+            "forEach" => Err(ScriptError::IllegalArgumentMessage(
+                "lambdas are not supported by the Tier-0 bytecode interpreter".to_owned(),
+            )),
+            "getKey" | "getValue" if self.arena.list_len(handle) == Some(2) => self
+                .arena
+                .map_entry_part(handle, u32::from(site.method == "getValue"))
+                .map(from_def)
+                .ok_or(ScriptError::IllegalState),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported List method '{}'",
+                site.method
+            ))),
+        }
+    }
+
+    fn invoke_set_method(
+        &mut self,
+        site: &CallSite,
+        def: DefValue,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        match site.method.as_str() {
+            "size" => Ok(RegValue::I32(
+                self.arena
+                    .list_len(handle)
+                    .ok_or(ScriptError::IllegalState)? as i32,
+            )),
+            "isEmpty" => Ok(RegValue::Bool(
+                self.arena
+                    .list_len(handle)
+                    .ok_or(ScriptError::IllegalState)?
+                    == 0,
+            )),
+            "contains" => {
+                let target = box_value(arg_at(args, 0)?.clone())?;
+                let items = self.list_items(handle)?;
+                Ok(RegValue::Bool(
+                    items
+                        .iter()
+                        .any(|item| item.structural_eq(&target, self.arena)),
+                ))
+            }
+            "add" => {
+                let value = box_value(arg_at(args, 0)?.clone())?;
+                let mut items = self.list_items(handle)?;
+                if items
+                    .iter()
+                    .any(|item| item.structural_eq(&value, self.arena))
+                {
+                    Ok(RegValue::Bool(false))
+                } else {
+                    items.push(value);
+                    self.rewrite_list(handle, &items)?;
+                    Ok(RegValue::Bool(true))
+                }
+            }
+            "remove" => {
+                let target = box_value(arg_at(args, 0)?.clone())?;
+                let mut items = self.list_items(handle)?;
+                if let Some(index) = items
+                    .iter()
+                    .position(|item| item.structural_eq(&target, self.arena))
+                {
+                    items.remove(index);
+                    self.rewrite_list(handle, &items)?;
+                    Ok(RegValue::Bool(true))
+                } else {
+                    Ok(RegValue::Bool(false))
+                }
+            }
+            "clear" => {
+                self.rewrite_list(handle, &[])?;
+                Ok(RegValue::Null)
+            }
+            "toArray" => {
+                let items = self.list_items(handle)?;
+                self.list_from_items(items)
+            }
+            "iterator" => {
+                let items = self.list_items(handle)?.into_iter().map(from_def).collect();
+                Ok(RegValue::Iter(IterState { items, position: 0 }))
+            }
+            "stream" | "parallelStream" => {
+                let items = self.list_items(handle)?;
+                Ok(RegValue::Stream(items))
+            }
+            "addAll" | "removeAll" | "retainAll" | "containsAll" => {
+                // Reuse List semantics for the shared set operations; sets are
+                // arena lists whose `add` path enforces uniqueness.
+                let mut items = self.list_items(handle)?;
+                let source = match arg_at(args, 0)? {
+                    RegValue::Def(d) if d.tag() == ValueTag::List => {
+                        let h = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        self.list_items(h)?
+                    }
+                    _ => return Err(ScriptError::TypeError),
+                };
+                match site.method.as_str() {
+                    "containsAll" => {
+                        let all = source.iter().all(|needle| {
+                            items
+                                .iter()
+                                .any(|item| item.structural_eq(needle, self.arena))
+                        });
+                        Ok(RegValue::Bool(all))
+                    }
+                    "addAll" => {
+                        let mut changed = false;
+                        for item in source {
+                            if !items
+                                .iter()
+                                .any(|existing| existing.structural_eq(&item, self.arena))
+                            {
+                                items.push(item);
+                                changed = true;
+                            }
+                        }
+                        self.rewrite_list(handle, &items)?;
+                        Ok(RegValue::Bool(changed))
+                    }
+                    "removeAll" => {
+                        let before = items.len();
+                        items.retain(|item| {
+                            !source
+                                .iter()
+                                .any(|needle| needle.structural_eq(item, self.arena))
+                        });
+                        let changed = items.len() != before;
+                        self.rewrite_list(handle, &items)?;
+                        Ok(RegValue::Bool(changed))
+                    }
+                    _ => {
+                        let before = items.len();
+                        items.retain(|item| {
+                            source
+                                .iter()
+                                .any(|needle| needle.structural_eq(item, self.arena))
+                        });
+                        let changed = items.len() != before;
+                        self.rewrite_list(handle, &items)?;
+                        Ok(RegValue::Bool(changed))
+                    }
+                }
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Set method '{}'",
+                site.method
+            ))),
+        }
+    }
+
+    fn invoke_map_method(
+        &mut self,
+        site: &CallSite,
+        def: DefValue,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        match site.method.as_str() {
+            "size" => Ok(RegValue::I32(
+                self.arena
+                    .map_len(handle)
+                    .ok_or(ScriptError::IllegalState)? as i32,
+            )),
+            "isEmpty" => Ok(RegValue::Bool(
+                self.arena
+                    .map_len(handle)
+                    .ok_or(ScriptError::IllegalState)?
+                    == 0,
+            )),
+            "containsKey" => {
+                let key = box_value(arg_at(args, 0)?.clone())?;
+                Ok(RegValue::Bool(self.arena.map_contains_key(handle, &key)))
+            }
+            "containsValue" => {
+                let target = box_value(arg_at(args, 0)?.clone())?;
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                Ok(RegValue::Bool(entries.iter().any(|(_, value)| {
+                    value.structural_eq(&target, self.arena)
+                })))
+            }
+            "get" => {
+                let key = box_value(arg_at(args, 0)?.clone())?;
+                let value = self.arena.map_get(handle, &key);
+                Ok(value.map_or(RegValue::Null, from_def))
+            }
+            "getOrDefault" => {
+                let key = box_value(arg_at(args, 0)?.clone())?;
+                if let Some(value) = self.arena.map_get(handle, &key) {
+                    Ok(from_def(value))
+                } else {
+                    Ok(arg_at(args, 1)?.clone())
+                }
+            }
+            "put" => {
+                let key = box_value(arg_at(args, 0)?.clone())?;
+                let value = box_value(arg_at(args, 1)?.clone())?;
+                let previous = self.arena.map_get(handle, &key);
+                self.arena.map_insert(handle, key, value)?;
+                Ok(previous.map_or(RegValue::Null, from_def))
+            }
+            "putIfAbsent" => {
+                let key = box_value(arg_at(args, 0)?.clone())?;
+                let value = box_value(arg_at(args, 1)?.clone())?;
+                if let Some(existing) = self.arena.map_get(handle, &key) {
+                    Ok(from_def(existing))
+                } else {
+                    self.arena.map_insert(handle, key, value)?;
+                    Ok(RegValue::Null)
+                }
+            }
+            "putAll" => {
+                let source = match arg_at(args, 0)? {
+                    RegValue::Def(d) if d.tag() == ValueTag::Map => {
+                        let h = d.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                        self.arena.map_entries(h).ok_or(ScriptError::IllegalState)?
+                    }
+                    _ => return Err(ScriptError::TypeError),
+                };
+                for (key, value) in source {
+                    self.arena.map_insert(handle, key, value)?;
+                }
+                Ok(RegValue::Null)
+            }
+            "remove" => {
+                if args.len() == 2 {
+                    let key = box_value(arg_at(args, 0)?.clone())?;
+                    let expected = box_value(arg_at(args, 1)?.clone())?;
+                    if let Some(existing) = self.arena.map_get(handle, &key)
+                        && existing.structural_eq(&expected, self.arena)
+                    {
+                        let _ = self.arena.map_remove(handle, &key);
+                        return Ok(RegValue::Bool(true));
+                    }
+                    return Ok(RegValue::Bool(false));
+                }
+                let key = box_value(arg_at(args, 0)?.clone())?;
+                let removed = self.arena.map_remove(handle, &key);
+                Ok(removed.map_or(RegValue::Null, from_def))
+            }
+            "clear" => {
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                for (key, _) in entries {
+                    let _ = self.arena.map_remove(handle, &key);
+                }
+                Ok(RegValue::Null)
+            }
+            "keySet" => {
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                self.list_from_items(entries.into_iter().map(|(key, _)| key))
+            }
+            "values" => {
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                self.list_from_items(entries.into_iter().map(|(_, value)| value))
+            }
+            "entrySet" => {
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                let list = self.arena.alloc_list()?;
+                let list_handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                for (key, value) in entries {
+                    let entry = self.arena.alloc_list()?;
+                    let entry_handle = entry.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    self.arena.list_push(entry_handle, key)?;
+                    self.arena.list_push(entry_handle, value)?;
+                    self.arena.list_push(list_handle, entry)?;
+                }
+                Ok(from_def(list))
+            }
+            "stream" => {
+                let entries = self
+                    .arena
+                    .map_entries(handle)
+                    .ok_or(ScriptError::IllegalState)?;
+                Ok(RegValue::Stream(
+                    entries.into_iter().map(|(_, value)| value).collect(),
+                ))
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Map method '{}'",
+                site.method
+            ))),
+        }
+    }
+
+    fn invoke_doc_method(
+        &mut self,
+        field: &str,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let owned_field = field.to_owned();
+        let security = self.inputs.security;
+        let provider = self.inputs.doc_values;
+        let result: Result<RegValue, ScriptError> = match provider {
+            Some(provider) => {
+                let security = match security {
+                    Some(security) => security,
+                    None => &self.security_default,
+                };
+                let view = ScriptDocValues::new(provider, &owned_field, security)?;
+                match method {
+                    "size" => Ok(RegValue::I32(view.size() as i32)),
+                    "isEmpty" => Ok(RegValue::Bool(view.is_empty())),
+                    "getValue" | "get" => {
+                        let value = if args.is_empty() {
+                            view.value()?
+                        } else {
+                            let index = self.to_i32(arg_at(args, 0)?)?;
+                            if index < 0 {
+                                return Err(ScriptError::IndexOutOfBounds);
+                            }
+                            view.get(index as usize)?
+                        };
+                        let owned = to_owned_doc_value(value);
+                        self.owned_doc_value_to_reg(owned)
+                    }
+                    "getValues" => {
+                        let values = view.to_vec();
+                        let owned: Vec<OwnedDocValue> =
+                            values.into_iter().map(to_owned_doc_value).collect();
+                        self.owned_doc_values_to_list(&owned)
+                    }
+                    "contains" => {
+                        let candidate = arg_at(args, 0)?.clone();
+                        let found = self.doc_contains(&view, &candidate)?;
+                        Ok(RegValue::Bool(found))
+                    }
+                    "getLat" | "getLatitude" => Ok(RegValue::F64(view.get_lat()?)),
+                    "getLon" | "getLongitude" => Ok(RegValue::F64(view.get_lon()?)),
+                    "arcDistance" => {
+                        let lat = self.to_f64(arg_at(args, 0)?)?;
+                        let lon = self.to_f64(arg_at(args, 1)?)?;
+                        Ok(RegValue::F64(view.arc_distance(lat, lon)?))
+                    }
+                    "arcDistanceWithDefault" => {
+                        let lat = self.to_f64(arg_at(args, 0)?)?;
+                        let lon = self.to_f64(arg_at(args, 1)?)?;
+                        let default = self.to_f64(arg_at(args, 2)?)?;
+                        Ok(RegValue::F64(
+                            view.arc_distance_with_default(lat, lon, default)?,
+                        ))
+                    }
+                    "planeDistance" => {
+                        let lat = self.to_f64(arg_at(args, 0)?)?;
+                        let lon = self.to_f64(arg_at(args, 1)?)?;
+                        Ok(RegValue::F64(view.plane_distance(lat, lon)?))
+                    }
+                    "planeDistanceWithDefault" => {
+                        let lat = self.to_f64(arg_at(args, 0)?)?;
+                        let lon = self.to_f64(arg_at(args, 1)?)?;
+                        let default = self.to_f64(arg_at(args, 2)?)?;
+                        Ok(RegValue::F64(
+                            view.plane_distance_with_default(lat, lon, default)?,
+                        ))
+                    }
+                    "toString" => {
+                        let text = format!("doc['{owned_field}']");
+                        self.alloc_str_value(&text)
+                    }
+                    _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                        "unsupported doc values method '{method}'"
+                    ))),
+                }
+            }
+            None => match method {
+                "size" => Ok(RegValue::I32(0)),
+                "isEmpty" => Ok(RegValue::Bool(true)),
+                "getValue" | "get" => Err(ScriptError::IllegalStateMessage(
+                    EMPTY_FIELD_MESSAGE.to_owned(),
+                )),
+                "getValues" => self.list_from_items(Vec::new()),
+                "contains" => Ok(RegValue::Bool(false)),
+                "toString" => self.alloc_str_value(&format!("doc['{owned_field}']")),
+                _ => Err(ScriptError::IllegalArgument),
+            },
+        };
+        result
+    }
+
+    fn doc_contains(
+        &self,
+        view: &ScriptDocValues<'_>,
+        candidate: &RegValue,
+    ) -> Result<bool, ScriptError> {
+        if candidate.is_null() {
+            return Ok(false);
+        }
+        if let RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) = candidate {
+            let millis = zoned.to_epoch_milli();
+            let nanos =
+                i128::from(zoned.to_epoch_second()) * 1_000_000_000 + i128::from(zoned.get_nano());
+            for index in 0..view.size() {
+                let hit = match view.get(index)? {
+                    DocValue::DateMillis(v) => v == millis,
+                    DocValue::DateNanos(v) => i128::from(v) == nanos,
+                    _ => false,
+                };
+                if hit {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if Self::numeric_kind_of(candidate).is_some() {
+            for index in 0..view.size() {
+                let value = view.get(index)?;
+                match value {
+                    DocValue::Int(v) if self.to_i64(candidate).ok() == Some(i64::from(v)) => {
+                        return Ok(true);
+                    }
+                    DocValue::Long(v) | DocValue::DateMillis(v) | DocValue::DateNanos(v)
+                        if self.to_i64(candidate).ok() == Some(v) =>
+                    {
+                        return Ok(true);
+                    }
+                    DocValue::Float(v)
+                        if compare_f64(self.to_f64(candidate)?, f64::from(v)) == 0 =>
+                    {
+                        return Ok(true);
+                    }
+                    DocValue::Double(v) if compare_f64(self.to_f64(candidate)?, v) == 0 => {
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(false);
+        }
+        if let RegValue::Def(def) = candidate {
+            if def.tag() == ValueTag::Str {
+                let text = self.def_string(*def)?;
+                for index in 0..view.size() {
+                    if let Ok(DocValue::Keyword(value)) = view.get(index)
+                        && value == text
+                    {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            if def.tag() == ValueTag::Bool {
+                let flag = def.as_bool().unwrap_or(false);
+                for index in 0..view.size() {
+                    if let Ok(DocValue::Boolean(value)) = view.get(index)
+                        && value == flag
+                    {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    fn owned_doc_value_to_reg(&mut self, value: OwnedDocValue) -> Result<RegValue, ScriptError> {
+        match value {
+            OwnedDocValue::Int(v) => Ok(RegValue::I32(v)),
+            OwnedDocValue::Long(v) => Ok(RegValue::I64(v)),
+            OwnedDocValue::Float(v) => Ok(RegValue::F32(v)),
+            OwnedDocValue::Double(v) => Ok(RegValue::F64(v)),
+            OwnedDocValue::DateMillis(v) => zoned_from_millis(v),
+            OwnedDocValue::DateNanos(v) => zoned_from_nanos(v),
+            OwnedDocValue::UnsignedLong(v) => Ok(unsigned_to_reg(v)),
+            OwnedDocValue::Boolean(v) => Ok(RegValue::Bool(v)),
+            OwnedDocValue::Keyword(text) => self.alloc_str_value(&text),
+            OwnedDocValue::GeoPoint(point) => Ok(RegValue::GeoPoint(point)),
+        }
+    }
+
+    fn owned_doc_values_to_list(
+        &mut self,
+        values: &[OwnedDocValue],
+    ) -> Result<RegValue, ScriptError> {
+        let list = self.arena.alloc_list()?;
+        let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        for value in values {
+            let boxed = match value {
+                OwnedDocValue::Int(v) => DefValue::from_i32(*v),
+                OwnedDocValue::Long(v) => DefValue::from_i64(*v),
+                OwnedDocValue::Float(v) => DefValue::from_f64(f64::from(*v)),
+                OwnedDocValue::Double(v) => DefValue::from_f64(*v),
+                OwnedDocValue::DateMillis(v) | OwnedDocValue::DateNanos(v) => {
+                    DefValue::from_i64(*v)
+                }
+                OwnedDocValue::UnsignedLong(v) => match i64::try_from(*v) {
+                    Ok(small) => DefValue::from_i64(small),
+                    Err(_) => self.arena.alloc_str(&v.to_string())?,
+                },
+                OwnedDocValue::Boolean(v) => DefValue::from_bool(*v),
+                OwnedDocValue::Keyword(text) => self.arena.alloc_str(text)?,
+                OwnedDocValue::GeoPoint(point) => {
+                    let text = format!("[{}, {}]", point.lat, point.lon);
+                    self.arena.alloc_str(&text)?
+                }
+            };
+            self.arena.list_push(handle, boxed)?;
+        }
+        Ok(from_def(list))
+    }
+
+    fn invoke_geo_method(
+        &self,
+        point: GeoPoint,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "getLat" | "getLatitude" => Ok(RegValue::F64(point.lat)),
+            "getLon" | "getLongitude" => Ok(RegValue::F64(point.lon)),
+            "arcDistance" => {
+                let lat = self.to_f64(arg_at(args, 0)?)?;
+                let lon = self.to_f64(arg_at(args, 1)?)?;
+                Ok(RegValue::F64(crate::doc_values_bridge::haversin_meters(
+                    point.lat, point.lon, lat, lon,
+                )))
+            }
+            "arcDistanceWithDefault" => {
+                let lat = self.to_f64(arg_at(args, 0)?)?;
+                let lon = self.to_f64(arg_at(args, 1)?)?;
+                let default = self.to_f64(arg_at(args, 2)?)?;
+                if point.lat == 0.0 && point.lon == 0.0 {
+                    Ok(RegValue::F64(default))
+                } else {
+                    Ok(RegValue::F64(crate::doc_values_bridge::haversin_meters(
+                        point.lat, point.lon, lat, lon,
+                    )))
+                }
+            }
+            "planeDistance" => {
+                let lat = self.to_f64(arg_at(args, 0)?)?;
+                let lon = self.to_f64(arg_at(args, 1)?)?;
+                Ok(RegValue::F64(
+                    crate::doc_values_bridge::plane_distance_meters(point.lat, point.lon, lat, lon),
+                ))
+            }
+            "planeDistanceWithDefault" => {
+                let lat = self.to_f64(arg_at(args, 0)?)?;
+                let lon = self.to_f64(arg_at(args, 1)?)?;
+                let default = self.to_f64(arg_at(args, 2)?)?;
+                if point.lat == 0.0 && point.lon == 0.0 {
+                    Ok(RegValue::F64(default))
+                } else {
+                    Ok(RegValue::F64(
+                        crate::doc_values_bridge::plane_distance_meters(
+                            point.lat, point.lon, lat, lon,
+                        ),
+                    ))
+                }
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported GeoPoint method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_exception_method(
+        &mut self,
+        kind: &str,
+        message: &str,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let _ = args;
+        match method {
+            "getMessage" | "getLocalizedMessage" => {
+                let owned = message.to_owned();
+                self.alloc_str_value(&owned)
+            }
+            "toString" => {
+                let text = if message.is_empty() {
+                    kind.to_owned()
+                } else {
+                    format!("{kind}: {message}")
+                };
+                self.alloc_str_value(&text)
+            }
+            "getCause" => Ok(RegValue::Null),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported exception method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_pattern_method(
+        &mut self,
+        receiver: &RegValue,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let pattern = match receiver {
+            RegValue::Pattern(pattern) => Arc::clone(pattern),
+            RegValue::Def(def) if def.tag() == ValueTag::Pattern => {
+                let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                let source = self
+                    .arena
+                    .get_str(handle)
+                    .ok_or(ScriptError::IllegalState)?
+                    .to_owned();
+                Arc::new(CompiledPattern::compile(
+                    &source,
+                    0,
+                    RegexConfig::default(),
+                )?)
+            }
+            _ => return Err(ScriptError::TypeError),
+        };
+        match method {
+            "pattern" => Ok(RegValue::Pattern(pattern)),
+            "toString" => {
+                let text = pattern.source().to_owned();
+                self.alloc_str_value(&text)
+            }
+            "matcher" => {
+                let input = self.exact_string(arg_at(args, 0)?)?;
+                Ok(RegValue::Matcher(Box::new(MatcherState {
+                    pattern,
+                    input,
+                    next_start_utf16: 0,
+                    matched: false,
+                    start_utf16: 0,
+                    end_utf16: 0,
+                    groups: Vec::new(),
+                })))
+            }
+            "split" => {
+                let input = self.exact_string(arg_at(args, 0)?)?;
+                let limit = if args.len() == 2 {
+                    self.to_i32(arg_at(args, 1)?)?
+                } else {
+                    0
+                };
+                let parts = PainlessString::new(&input).split(&pattern, limit)?;
+                let mut defs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    defs.push(self.arena.alloc_str(&part)?);
+                }
+                self.list_from_items(defs)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Pattern method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_matcher_method(
+        &mut self,
+        receiver: &RegValue,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let RegValue::Matcher(state) = receiver else {
+            return Err(ScriptError::TypeError);
+        };
+        let mut state = (**state).clone();
+        let pattern = Arc::clone(&state.pattern);
+        match method {
+            "matches" | "lookingAt" | "find" => {
+                let input = state.input.clone();
+                let mut matcher = pattern.matcher(&input);
+                let found = if method == "matches" {
+                    matcher.matches()?
+                } else if method == "lookingAt" {
+                    matcher.looking_at()?
+                } else if state.next_start_utf16 > 0 {
+                    matcher.find_from(state.next_start_utf16)?
+                } else {
+                    matcher.find()?
+                };
+                state.matched = found;
+                if found {
+                    state.start_utf16 = matcher.start();
+                    state.end_utf16 = matcher.end();
+                    let mut groups = Vec::with_capacity(pattern.captures_len());
+                    for index in 0..pattern.captures_len() {
+                        groups.push(matcher.group(index)?.map(str::to_owned));
+                    }
+                    state.groups = groups;
+                    state.next_start_utf16 = if matcher.end() == matcher.start() {
+                        matcher.end().saturating_add(1)
+                    } else {
+                        matcher.end()
+                    };
+                } else {
+                    state.groups.clear();
+                }
+                let result = RegValue::Bool(found);
+                if let Some(frame) = self.frames.last_mut() {
+                    // The receiver register still holds the previous state; the
+                    // compiler's MOVE semantics make matcher chains mutate a
+                    // copy, so callers typically re-bind via reset().
+                    // Update is handled when the receiver is a direct register
+                    // in `CallMethod` via `replace_matcher_state` below.
+                    let _ = frame;
+                }
+                self.update_matcher_receiver(receiver, state)?;
+                Ok(result)
+            }
+            "reset" => {
+                if let Some(input_arg) = args.first() {
+                    state.input = self.exact_string(input_arg)?;
+                }
+                state.next_start_utf16 = 0;
+                state.matched = false;
+                state.groups.clear();
+                self.update_matcher_receiver(receiver, state)?;
+                Ok(RegValue::Matcher(Box::new(MatcherState {
+                    pattern: Arc::clone(&pattern),
+                    input: self.exact_string(receiver)?,
+                    next_start_utf16: 0,
+                    matched: false,
+                    start_utf16: 0,
+                    end_utf16: 0,
+                    groups: Vec::new(),
+                })))
+            }
+            "group" => {
+                if let Some(arg) = args.first() {
+                    match arg {
+                        RegValue::Def(def) if def.tag() == ValueTag::Str => {
+                            let name = self.def_string(*def)?;
+                            if let Some(index) = pattern.group_names().get(&name) {
+                                match state.groups.get(*index).and_then(|g| g.clone()) {
+                                    Some(text) => self.alloc_str_value(&text),
+                                    None => Ok(RegValue::Null),
+                                }
+                            } else {
+                                Err(ScriptError::IllegalArgumentMessage(format!(
+                                    "No group with name <{name}>"
+                                )))
+                            }
+                        }
+                        _ => {
+                            let index = self.to_i32(arg)?;
+                            if index < 0 {
+                                return Err(ScriptError::IndexOutOfBounds);
+                            }
+                            match state.groups.get(index as usize).and_then(|g| g.clone()) {
+                                Some(text) => self.alloc_str_value(&text),
+                                None => Ok(RegValue::Null),
+                            }
+                        }
+                    }
+                } else {
+                    match state.groups.first().and_then(|g| g.clone()) {
+                        Some(text) => self.alloc_str_value(&text),
+                        None => Err(ScriptError::IllegalState),
+                    }
+                }
+            }
+            "namedGroup" => {
+                let name = self.exact_string(arg_at(args, 0)?)?;
+                let Some(index) = pattern.group_names().get(&name).copied() else {
+                    return Err(ScriptError::IllegalArgumentMessage(format!(
+                        "No group with name <{name}>"
+                    )));
+                };
+                match state.groups.get(index).and_then(|g| g.clone()) {
+                    Some(text) => self.alloc_str_value(&text),
+                    None => Ok(RegValue::Null),
+                }
+            }
+            "start" => Ok(RegValue::I32(state.start_utf16 as i32)),
+            "end" => Ok(RegValue::I32(state.end_utf16 as i32)),
+            "pattern" => Ok(RegValue::Pattern(pattern)),
+            "replaceAll" | "replaceFirst" => {
+                let replacement = self.exact_string(arg_at(args, 0)?)?;
+                let input = state.input.clone();
+                let out = if method == "replaceAll" {
+                    PainlessString::new(&input).replace_all(&pattern, &replacement)?
+                } else {
+                    PainlessString::new(&input).replace_first(&pattern, &replacement)?
+                };
+                self.alloc_str_value(&out)
+            }
+            "regionEnd" => Ok(RegValue::I32(utf16_len(&state.input) as i32)),
+            "toString" => {
+                let text = format!(
+                    "java.util.regex.Matcher[pattern={} region=0,{}]",
+                    pattern.source(),
+                    utf16_len(&state.input)
+                );
+                self.alloc_str_value(&text)
+            }
+            "usePattern" => {
+                let new_pattern = match arg_at(args, 0)? {
+                    RegValue::Pattern(pattern) => Arc::clone(pattern),
+                    _ => return Err(ScriptError::TypeError),
+                };
+                state.pattern = new_pattern;
+                self.update_matcher_receiver(receiver, state)?;
+                Ok(receiver.clone())
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Matcher method '{method}'"
+            ))),
+        }
+    }
+
+    fn update_matcher_receiver(
+        &mut self,
+        _receiver: &RegValue,
+        _state: MatcherState,
+    ) -> Result<(), ScriptError> {
+        // Registers hold immutable value copies in Tier-0; matcher state is
+        // updated via the explicit reset()/usePattern() return values.
+        Ok(())
+    }
+
+    fn invoke_builder_method(
+        &mut self,
+        receiver: &RegValue,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let RegValue::Builder(id) = receiver else {
+            return Err(ScriptError::TypeError);
+        };
+        let id = *id;
+        let mut text = self
+            .builders
+            .get(id)
+            .cloned()
+            .ok_or(ScriptError::IllegalState)?;
+        match method {
+            "append" => {
+                let suffix = self.stringify(arg_at(args, 0)?)?;
+                text.push_str(&suffix);
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "appendCodePoint" => {
+                let cp = self.to_i32(arg_at(args, 0)?)? as u32;
+                if let Some(ch) = char::from_u32(cp) {
+                    text.push(ch);
+                }
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "insert" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                let byte = s.utf16_offset_to_utf8_byte(index as usize)?;
+                let inserted = self.stringify(arg_at(args, 1)?)?;
+                text.insert_str(byte, &inserted);
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "delete" => {
+                let start = self.to_i32(arg_at(args, 0)?)?;
+                let end = self.to_i32(arg_at(args, 1)?)?;
+                if start < 0 || end < start {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                let start_byte = s.utf16_offset_to_utf8_byte(start as usize)?;
+                let end_byte = s.utf16_offset_to_utf8_byte(end as usize)?;
+                text.replace_range(start_byte..end_byte, "");
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "deleteCharAt" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                let start_byte = s.utf16_offset_to_utf8_byte(index as usize)?;
+                let end_byte = s.utf16_offset_to_utf8_byte(index as usize + 1)?;
+                text.replace_range(start_byte..end_byte, "");
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "replace" => {
+                let start = self.to_i32(arg_at(args, 0)?)?;
+                let end = self.to_i32(arg_at(args, 1)?)?;
+                let replacement = self.exact_string(arg_at(args, 2)?)?;
+                if start < 0 || end < start {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                let start_byte = s.utf16_offset_to_utf8_byte(start as usize)?;
+                let end_byte = s.utf16_offset_to_utf8_byte(end as usize)?;
+                text.replace_range(start_byte..end_byte, &replacement);
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "reverse" => {
+                text = text.chars().rev().collect();
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "length" => Ok(RegValue::I32(utf16_len(&text) as i32)),
+            "capacity" => Ok(RegValue::I32(text.capacity() as i32)),
+            "isEmpty" => Ok(RegValue::Bool(text.is_empty())),
+            "charAt" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                Ok(RegValue::I32(i32::from(s.char_at(index as usize)?)))
+            }
+            "setCharAt" => {
+                let index = self.to_i32(arg_at(args, 0)?)?;
+                let code = self.to_i32(arg_at(args, 1)?)?;
+                if index < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                let start_byte = s.utf16_offset_to_utf8_byte(index as usize)?;
+                let end_byte = s.utf16_offset_to_utf8_byte(index as usize + 1)?;
+                if let Some(ch) = char::from_u32(code as u32) {
+                    text.replace_range(start_byte..end_byte, &ch.to_string());
+                } else {
+                    text.replace_range(start_byte..end_byte, "\u{FFFD}");
+                }
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "setLength" => {
+                let length = self.to_i32(arg_at(args, 0)?)?;
+                if length < 0 {
+                    return Err(ScriptError::IndexOutOfBounds);
+                }
+                let s = PainlessString::new(&text);
+                let byte = s
+                    .utf16_offset_to_utf8_byte(length as usize)
+                    .unwrap_or(text.len());
+                if byte < text.len() {
+                    text.truncate(byte);
+                } else {
+                    for _ in utf16_len(&text)..length as usize {
+                        text.push('\0');
+                    }
+                }
+                self.builders[id] = text;
+                Ok(RegValue::Builder(id))
+            }
+            "substring" => {
+                let start = self.to_i32(arg_at(args, 0)?)?;
+                let s = PainlessString::new(&text);
+                let out = if args.len() == 2 {
+                    let end = self.to_i32(arg_at(args, 1)?)?;
+                    if end < start {
+                        return Err(ScriptError::IndexOutOfBounds);
+                    }
+                    s.substring_range(start as usize, end as usize)?
+                } else {
+                    s.substring(start as usize)?
+                };
+                self.alloc_str_value(&out)
+            }
+            "indexOf" | "lastIndexOf" => {
+                let needle = self.exact_string(arg_at(args, 0)?)?;
+                let from = if args.len() == 2 {
+                    self.to_i32(arg_at(args, 1)?)? as i64
+                } else if method == "lastIndexOf" {
+                    i64::MAX
+                } else {
+                    0
+                };
+                let s = PainlessString::new(&text);
+                let index = if method == "lastIndexOf" {
+                    s.last_index_of(&needle, from)
+                } else {
+                    s.index_of(&needle, from)
+                };
+                Ok(RegValue::I32(index as i32))
+            }
+            "toString" => {
+                let out = text;
+                self.alloc_str_value(&out)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported StringBuilder method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_iterator_method(
+        &mut self,
+        receiver: &RegValue,
+        method: &str,
+        _args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let RegValue::Iter(state) = receiver else {
+            return Err(ScriptError::TypeError);
+        };
+        match method {
+            "hasNext" => Ok(RegValue::Bool(state.position < state.items.len())),
+            "next" => state
+                .items
+                .get(state.position)
+                .cloned()
+                .ok_or(ScriptError::IllegalState),
+            "remove" => Err(ScriptError::IllegalState),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Iterator method '{method}'"
+            ))),
+        }
+    }
+
+    fn invoke_stream_method(
+        &mut self,
+        receiver: &RegValue,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let RegValue::Stream(items) = receiver else {
+            return Err(ScriptError::TypeError);
+        };
+        match method {
+            "count" => Ok(RegValue::I64(items.len() as i64)),
+            "sorted" => {
+                let mut items = items.clone();
+                self.sort_def_values(&mut items)?;
+                Ok(RegValue::Stream(items))
+            }
+            "distinct" => {
+                let mut out = Vec::new();
+                for item in items {
+                    if !out
+                        .iter()
+                        .any(|seen: &DefValue| seen.structural_eq(item, self.arena))
+                    {
+                        out.push(*item);
+                    }
+                }
+                Ok(RegValue::Stream(out))
+            }
+            "limit" => {
+                let max = self.to_i64(arg_at(args, 0)?)?;
+                let max = usize::try_from(max.max(0)).unwrap_or(usize::MAX);
+                Ok(RegValue::Stream(items.iter().take(max).copied().collect()))
+            }
+            "skip" => {
+                let count = self.to_i64(arg_at(args, 0)?)?;
+                let count = usize::try_from(count.max(0)).unwrap_or(usize::MAX);
+                Ok(RegValue::Stream(
+                    items.iter().skip(count).copied().collect(),
+                ))
+            }
+            "findFirst" | "findAny" => Ok(items.first().copied().map_or(RegValue::Null, from_def)),
+            "toArray" => self.list_from_items(items.clone()),
+            "iterator" => Ok(RegValue::Iter(IterState {
+                items: items.iter().copied().map(from_def).collect(),
+                position: 0,
+            })),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Stream method '{method}'"
+            ))),
+        }
+    }
+
+    // Time methods live in a small helper module below; these placeholders are
+    // replaced by the real implementations.
+    fn invoke_time_method(
+        &mut self,
+        receiver: &RegValue,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_time_method(self, receiver, method, args)
+    }
+
+    fn invoke_instant_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_instant_static(self, method, args)
+    }
+
+    fn invoke_local_date_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_local_date_static(self, method, args)
+    }
+
+    fn invoke_local_time_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_local_time_static(self, method, args)
+    }
+
+    fn invoke_local_date_time_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_local_date_time_static(self, method, args)
+    }
+
+    fn invoke_zoned_date_time_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_zoned_date_time_static(self, method, args)
+    }
+
+    fn invoke_duration_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_duration_static(self, method, args)
+    }
+
+    fn invoke_period_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_period_static(self, method, args)
+    }
+
+    fn invoke_zone_id_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_zone_id_static(self, method, args)
+    }
+
+    fn invoke_zone_offset_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        time_methods::invoke_zone_offset_static(self, method, args)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OwnedDocValue {
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    DateMillis(i64),
+    DateNanos(i64),
+    UnsignedLong(u64),
+    Boolean(bool),
+    Keyword(String),
+    GeoPoint(GeoPoint),
+}
+
+fn to_owned_doc_value(value: DocValue<'_>) -> OwnedDocValue {
+    match value {
+        DocValue::Int(v) => OwnedDocValue::Int(v),
+        DocValue::Long(v) => OwnedDocValue::Long(v),
+        DocValue::Float(v) => OwnedDocValue::Float(v),
+        DocValue::Double(v) => OwnedDocValue::Double(v),
+        DocValue::DateMillis(v) => OwnedDocValue::DateMillis(v),
+        DocValue::DateNanos(v) => OwnedDocValue::DateNanos(v),
+        DocValue::UnsignedLong(v) => OwnedDocValue::UnsignedLong(v),
+        DocValue::Boolean(v) => OwnedDocValue::Boolean(v),
+        DocValue::Keyword(text) => OwnedDocValue::Keyword(text.to_owned()),
+        DocValue::GeoPoint(point) => OwnedDocValue::GeoPoint(point),
+    }
+}
+
+fn utf16_index_of_code_point(text: &str, needle: i32, from_utf16: usize) -> i64 {
+    let Some(needle) = u32::try_from(needle).ok().and_then(char::from_u32) else {
+        return -1;
+    };
+    let mut offset = 0_usize;
+    for ch in text.chars() {
+        if offset >= from_utf16 && ch == needle {
+            return i64::try_from(offset).unwrap_or(i64::MAX);
+        }
+        offset += ch.len_utf16();
+    }
+    -1
+}
+
+fn format_java_template(template: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(template.len() + replacement.len());
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some('s' | 'd' | 'f') => {
+                    chars.next();
+                    out.push_str(replacement);
+                }
+                _ => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+mod time_methods {
+    use super::*;
+    use crate::stdlib_time::{
+        ChronoUnit, DateTimeFormatter, DayOfWeek, Duration, Instant, LocalDate, LocalDateTime,
+        LocalTime, Month, Period, ZoneId, ZoneOffset, ZonedDateTime,
+    };
+
+    #[derive(Debug, Clone)]
+    #[allow(dead_code)]
+    pub(super) enum TimeValue {
+        Instant(Instant),
+        LocalDate(LocalDate),
+        LocalTime(LocalTime),
+        LocalDateTime(LocalDateTime),
+        ZonedDateTime(ZonedDateTime),
+        Duration(Duration),
+        Period(Period),
+        ZoneId(ZoneId),
+        ZoneOffset(ZoneOffset),
+        Month(Month),
+        DayOfWeek(DayOfWeek),
+        Formatter(DateTimeFormatter),
+        ChronoUnit(ChronoUnit),
+    }
+
+    impl TimeValue {
+        pub(super) fn type_name(&self) -> &'static str {
+            match self {
+                Self::Instant(_) => "Instant",
+                Self::LocalDate(_) => "LocalDate",
+                Self::LocalTime(_) => "LocalTime",
+                Self::LocalDateTime(_) => "LocalDateTime",
+                Self::ZonedDateTime(_) => "ZonedDateTime",
+                Self::Duration(_) => "Duration",
+                Self::Period(_) => "Period",
+                Self::ZoneId(_) => "ZoneId",
+                Self::ZoneOffset(_) => "ZoneOffset",
+                Self::Month(_) => "Month",
+                Self::DayOfWeek(_) => "DayOfWeek",
+                Self::Formatter(_) => "DateTimeFormatter",
+                Self::ChronoUnit(_) => "ChronoUnit",
+            }
+        }
+
+        pub(super) fn to_text(&self) -> String {
+            match self {
+                Self::Instant(v) => v.to_string(),
+                Self::LocalDate(v) => v.to_string(),
+                Self::LocalTime(v) => v.to_string(),
+                Self::LocalDateTime(v) => v.to_string(),
+                Self::ZonedDateTime(v) => v.to_string(),
+                Self::Duration(v) => v.to_iso_string(),
+                Self::Period(v) => v.to_string(),
+                Self::ZoneId(v) => v.id().to_owned(),
+                Self::ZoneOffset(v) => v.id(),
+                Self::Month(v) => v.name().to_owned(),
+                Self::DayOfWeek(v) => format!("{v:?}").to_uppercase(),
+                Self::Formatter(v) => v.pattern().to_owned(),
+                Self::ChronoUnit(v) => format!("{v:?}").to_uppercase(),
+            }
+        }
+
+        pub(super) fn hash_code(&self) -> i32 {
+            let text = self.to_text();
+            let mut h: i32 = 0;
+            for unit in text.encode_utf16() {
+                h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+            }
+            h
+        }
+    }
+
+    impl From<TimeValue> for RegValue {
+        fn from(value: TimeValue) -> Self {
+            RegValue::Time(value)
+        }
+    }
+
+    fn string_arg(
+        executor: &Executor<'_, '_>,
+        args: &[RegValue],
+        index: usize,
+    ) -> Result<String, ScriptError> {
+        executor.exact_string(arg_at(args, index)?)
+    }
+
+    fn int_arg(
+        executor: &Executor<'_, '_>,
+        args: &[RegValue],
+        index: usize,
+    ) -> Result<i32, ScriptError> {
+        executor.to_i32(arg_at(args, index)?)
+    }
+
+    fn long_arg(
+        executor: &Executor<'_, '_>,
+        args: &[RegValue],
+        index: usize,
+    ) -> Result<i64, ScriptError> {
+        executor.to_i64(arg_at(args, index)?)
+    }
+
+    fn expect_instant(value: &RegValue) -> Result<&Instant, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::Instant(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn expect_local_date(value: &RegValue) -> Result<&LocalDate, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::LocalDate(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn expect_local_time(value: &RegValue) -> Result<&LocalTime, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::LocalTime(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn expect_local_date_time(value: &RegValue) -> Result<&LocalDateTime, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::LocalDateTime(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn expect_zoned(value: &RegValue) -> Result<&ZonedDateTime, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::ZonedDateTime(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn expect_duration(value: &RegValue) -> Result<&Duration, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::Duration(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn expect_period(value: &RegValue) -> Result<&Period, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::Period(v)) => Ok(v),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    fn to_zone_id(value: &RegValue) -> Result<ZoneId, ScriptError> {
+        match value {
+            RegValue::Time(TimeValue::ZoneId(zone)) => Ok(zone.clone()),
+            RegValue::Time(TimeValue::ZoneOffset(offset)) => ZoneId::of(&offset.id()),
+            _ => Err(ScriptError::TypeError),
+        }
+    }
+
+    pub(super) fn invoke_time_method(
+        executor: &mut Executor<'_, '_>,
+        receiver: &RegValue,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let time = match receiver {
+            RegValue::Time(time) => time.clone(),
+            _ => return Err(ScriptError::TypeError),
+        };
+        match time {
+            TimeValue::Instant(value) => match method {
+                "getEpochSecond" => Ok(RegValue::I64(value.get_epoch_second())),
+                "getNano" => Ok(RegValue::I32(value.get_nano())),
+                "toEpochMilli" => Ok(RegValue::I64(value.to_epoch_milli())),
+                "plusSeconds" => Ok(TimeValue::Instant(
+                    value.plus_seconds(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusSeconds" => Ok(TimeValue::Instant(
+                    value.minus_seconds(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusMillis" => {
+                    Ok(TimeValue::Instant(value.plus_millis(long_arg(executor, args, 0)?)?).into())
+                }
+                "minusMillis" => Ok(TimeValue::Instant(
+                    value.minus_millis(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusNanos" => {
+                    Ok(TimeValue::Instant(value.plus_nanos(long_arg(executor, args, 0)?)?).into())
+                }
+                "plus" => {
+                    Ok(TimeValue::Instant(value.plus(expect_duration(arg_at(args, 0)?)?)?).into())
+                }
+                "minus" => {
+                    Ok(TimeValue::Instant(value.minus(expect_duration(arg_at(args, 0)?)?)?).into())
+                }
+                "atZone" => {
+                    let zone = to_zone_id(arg_at(args, 0)?)?;
+                    Ok(TimeValue::ZonedDateTime(value.at_zone(&zone)).into())
+                }
+                "isBefore" => Ok(RegValue::Bool(
+                    value.is_before(expect_instant(arg_at(args, 0)?)?),
+                )),
+                "isAfter" => Ok(RegValue::Bool(
+                    value.is_after(expect_instant(arg_at(args, 0)?)?),
+                )),
+                "compareTo" => Ok(RegValue::I32(
+                    value.compare_to(expect_instant(arg_at(args, 0)?)?),
+                )),
+                "toString" => {
+                    let text = value.to_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported Instant method '{method}'"
+                ))),
+            },
+            TimeValue::LocalDate(value) => match method {
+                "getYear" => Ok(RegValue::I32(value.get_year())),
+                "getMonthValue" => Ok(RegValue::I32(value.get_month_value())),
+                "getDayOfMonth" => Ok(RegValue::I32(value.get_day_of_month())),
+                "getDayOfYear" => Ok(RegValue::I32(value.get_day_of_year())),
+                "toEpochDay" => Ok(RegValue::I64(value.to_epoch_day())),
+                "plusDays" => {
+                    Ok(TimeValue::LocalDate(value.plus_days(long_arg(executor, args, 0)?)?).into())
+                }
+                "plusWeeks" => Ok(TimeValue::LocalDate(
+                    value.plus_weeks(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusMonths" => Ok(TimeValue::LocalDate(
+                    value.plus_months(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusYears" => Ok(TimeValue::LocalDate(
+                    value.plus_years(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusDays" => Ok(TimeValue::LocalDate(
+                    value.minus_days(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusMonths" => Ok(TimeValue::LocalDate(
+                    value.minus_months(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusYears" => Ok(TimeValue::LocalDate(
+                    value.minus_years(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "withYear" => {
+                    Ok(TimeValue::LocalDate(value.with_year(int_arg(executor, args, 0)?)?).into())
+                }
+                "withMonth" => {
+                    Ok(TimeValue::LocalDate(value.with_month(int_arg(executor, args, 0)?)?).into())
+                }
+                "withDayOfMonth" => Ok(TimeValue::LocalDate(
+                    value.with_day_of_month(int_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "atStartOfDay" => Ok(TimeValue::LocalDateTime(value.at_start_of_day()).into()),
+                "atTime" => Ok(TimeValue::LocalDateTime(
+                    value.at_time(int_arg(executor, args, 0)?, int_arg(executor, args, 1)?)?,
+                )
+                .into()),
+                "isBefore" => Ok(RegValue::Bool(
+                    value.is_before(expect_local_date(arg_at(args, 0)?)?),
+                )),
+                "isAfter" => Ok(RegValue::Bool(
+                    value.is_after(expect_local_date(arg_at(args, 0)?)?),
+                )),
+                "compareTo" => Ok(RegValue::I32(
+                    value.compare_to(expect_local_date(arg_at(args, 0)?)?),
+                )),
+                "format" => {
+                    let pattern = string_arg(executor, args, 0)?;
+                    let text = value.format(&pattern)?;
+                    executor.alloc_str_value(&text)
+                }
+                "toString" => {
+                    let text = value.to_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported LocalDate method '{method}'"
+                ))),
+            },
+            TimeValue::LocalTime(value) => match method {
+                "getHour" => Ok(RegValue::I32(value.get_hour())),
+                "getMinute" => Ok(RegValue::I32(value.get_minute())),
+                "getSecond" => Ok(RegValue::I32(value.get_second())),
+                "getNano" => Ok(RegValue::I32(value.get_nano())),
+                "isBefore" => Ok(RegValue::Bool(
+                    value.is_before(expect_local_time(arg_at(args, 0)?)?),
+                )),
+                "isAfter" => Ok(RegValue::Bool(
+                    value.is_after(expect_local_time(arg_at(args, 0)?)?),
+                )),
+                "compareTo" => Ok(RegValue::I32(
+                    value.compare_to(expect_local_time(arg_at(args, 0)?)?),
+                )),
+                "toString" => {
+                    let text = value.to_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported LocalTime method '{method}'"
+                ))),
+            },
+            TimeValue::LocalDateTime(value) => match method {
+                "getYear" => Ok(RegValue::I32(value.get_year())),
+                "getMonthValue" => Ok(RegValue::I32(value.get_month_value())),
+                "getDayOfMonth" => Ok(RegValue::I32(value.get_day_of_month())),
+                "getHour" => Ok(RegValue::I32(value.get_hour())),
+                "getMinute" => Ok(RegValue::I32(value.get_minute())),
+                "getSecond" => Ok(RegValue::I32(value.get_second())),
+                "getNano" => Ok(RegValue::I32(value.get_nano())),
+                "toLocalDate" => Ok(TimeValue::LocalDate(value.to_local_date()).into()),
+                "toLocalTime" => Ok(TimeValue::LocalTime(value.to_local_time()).into()),
+                "plusDays" => Ok(TimeValue::LocalDateTime(
+                    value.plus_days(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusDays" => Ok(TimeValue::LocalDateTime(
+                    value.minus_days(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "compareTo" => Ok(RegValue::I32(
+                    value.compare_to(expect_local_date_time(arg_at(args, 0)?)?),
+                )),
+                "toString" => {
+                    let text = value.to_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported LocalDateTime method '{method}'"
+                ))),
+            },
+            TimeValue::ZonedDateTime(value) => match method {
+                "getYear" => Ok(RegValue::I32(value.get_year())),
+                "getMonthValue" => Ok(RegValue::I32(value.get_month_value())),
+                "getDayOfMonth" => Ok(RegValue::I32(value.get_day_of_month())),
+                "getDayOfWeek" | "getDayOfWeekEnum" => {
+                    Ok(TimeValue::DayOfWeek(value.get_day_of_week()).into())
+                }
+                "getMonth" => Ok(TimeValue::Month(value.get_month()?).into()),
+                "getDayOfYear" => Ok(RegValue::I32(value.get_day_of_year())),
+                "getMillis" => Ok(RegValue::I64(value.to_epoch_milli())),
+                "getHour" => Ok(RegValue::I32(value.get_hour())),
+                "getMinute" => Ok(RegValue::I32(value.get_minute())),
+                "getSecond" => Ok(RegValue::I32(value.get_second())),
+                "getNano" => Ok(RegValue::I32(value.get_nano())),
+                "toInstant" => Ok(TimeValue::Instant(value.to_instant()).into()),
+                "toLocalDate" => Ok(TimeValue::LocalDate(value.to_local_date()).into()),
+                "toLocalTime" => Ok(TimeValue::LocalTime(value.to_local_time()).into()),
+                "toLocalDateTime" => {
+                    Ok(TimeValue::LocalDateTime(value.to_local_date_time()).into())
+                }
+                "toEpochSecond" => Ok(RegValue::I64(value.to_epoch_second())),
+                "toEpochMilli" => Ok(RegValue::I64(value.to_epoch_milli())),
+                "getZone" => Ok(TimeValue::ZoneId(value.get_zone()).into()),
+                "getOffset" => Ok(TimeValue::ZoneOffset(value.get_offset()).into()),
+                "plusDays" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_days(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusDays" => Ok(TimeValue::ZonedDateTime(
+                    value.minus_days(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusHours" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_hours(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusMinutes" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_minutes(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusSeconds" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_seconds(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusWeeks" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_weeks(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusMonths" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_months(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusYears" => Ok(TimeValue::ZonedDateTime(
+                    value.plus_years(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusHours" => Ok(TimeValue::ZonedDateTime(
+                    value.minus_hours(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusMinutes" => Ok(TimeValue::ZonedDateTime(
+                    value.minus_minutes(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusSeconds" => Ok(TimeValue::ZonedDateTime(
+                    value.minus_seconds(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusWeeks" => Ok(TimeValue::ZonedDateTime(
+                    value.minus_weeks(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "isEqual" => Ok(RegValue::Bool(
+                    value.is_equal(expect_zoned(arg_at(args, 0)?)?),
+                )),
+                "isBefore" => Ok(RegValue::Bool(
+                    value.is_before(expect_zoned(arg_at(args, 0)?)?),
+                )),
+                "isAfter" => Ok(RegValue::Bool(
+                    value.is_after(expect_zoned(arg_at(args, 0)?)?),
+                )),
+                "compareTo" => Ok(RegValue::I32(
+                    value.compare_to(expect_zoned(arg_at(args, 0)?)?),
+                )),
+                "format" => {
+                    let pattern = string_arg(executor, args, 0)?;
+                    let text = value.format(&pattern)?;
+                    executor.alloc_str_value(&text)
+                }
+                "toString" => {
+                    let text = value.to_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported ZonedDateTime method '{method}'"
+                ))),
+            },
+            TimeValue::Duration(value) => match method {
+                "getSeconds" => Ok(RegValue::I64(value.get_seconds())),
+                "getNano" => Ok(RegValue::I32(value.get_nano())),
+                "toMillis" => Ok(RegValue::I64(value.to_millis())),
+                "toSeconds" => Ok(RegValue::I64(value.to_seconds())),
+                "toMinutes" => Ok(RegValue::I64(value.to_minutes())),
+                "toHours" => Ok(RegValue::I64(value.to_hours())),
+                "toDays" => Ok(RegValue::I64(value.to_days())),
+                "isZero" => Ok(RegValue::Bool(value.is_zero())),
+                "isNegative" => Ok(RegValue::Bool(value.is_negative())),
+                "plus" => {
+                    Ok(TimeValue::Duration(value.plus(expect_duration(arg_at(args, 0)?)?)?).into())
+                }
+                "minus" => Ok(TimeValue::Duration(
+                    value.minus(expect_duration(arg_at(args, 0)?)?)?,
+                )
+                .into()),
+                "plusSeconds" => Ok(TimeValue::Duration(
+                    value.plus_seconds(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "minusSeconds" => Ok(TimeValue::Duration(
+                    value.minus_seconds(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "plusMillis" => Ok(TimeValue::Duration(
+                    value.plus_millis(long_arg(executor, args, 0)?)?,
+                )
+                .into()),
+                "compareTo" => Ok(RegValue::I32(
+                    value.compare_to(expect_duration(arg_at(args, 0)?)?),
+                )),
+                "toString" => {
+                    let text = value.to_iso_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported Duration method '{method}'"
+                ))),
+            },
+            TimeValue::Period(value) => match method {
+                "getYears" => Ok(RegValue::I32(value.get_years())),
+                "getMonths" => Ok(RegValue::I32(value.get_months())),
+                "getDays" => Ok(RegValue::I32(value.get_days())),
+                "plus" => {
+                    Ok(TimeValue::Period(value.plus(expect_period(arg_at(args, 0)?)?)?).into())
+                }
+                "minus" => {
+                    Ok(TimeValue::Period(value.minus(expect_period(arg_at(args, 0)?)?)?).into())
+                }
+                "toString" => {
+                    let text = value.to_string();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported Period method '{method}'"
+                ))),
+            },
+            TimeValue::ZoneId(value) => match method {
+                "getId" | "getDisplayName" => {
+                    let text = value.id().to_owned();
+                    executor.alloc_str_value(&text)
+                }
+                "normalized" => Ok(TimeValue::ZoneId(value.normalized()).into()),
+                "toString" => {
+                    let text = value.id().to_owned();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported ZoneId method '{method}'"
+                ))),
+            },
+            TimeValue::ZoneOffset(value) => match method {
+                "id" | "toString" => {
+                    let text = value.id();
+                    executor.alloc_str_value(&text)
+                }
+                "getTotalSeconds" => Ok(RegValue::I32(value.get_total_seconds())),
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported ZoneOffset method '{method}'"
+                ))),
+            },
+            TimeValue::Month(value) => match method {
+                "getValue" => Ok(RegValue::I32(value.value())),
+                "name" => {
+                    let text = value.name().to_owned();
+                    executor.alloc_str_value(&text)
+                }
+                "toString" => {
+                    let text = value.name().to_owned();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported Month method '{method}'"
+                ))),
+            },
+            TimeValue::DayOfWeek(value) => match method {
+                "getValue" => Ok(RegValue::I32(value.value())),
+                "name" => {
+                    let text = format!("{value:?}").to_uppercase();
+                    executor.alloc_str_value(&text)
+                }
+                "toString" => {
+                    let text = format!("{value:?}").to_uppercase();
+                    executor.alloc_str_value(&text)
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported DayOfWeek method '{method}'"
+                ))),
+            },
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported time method '{method}' on {}",
+                time.type_name()
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_instant_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "now" => Ok(TimeValue::Instant(Instant::now()).into()),
+            "parse" => {
+                Ok(TimeValue::Instant(Instant::parse(&string_arg(executor, args, 0)?)?).into())
+            }
+            "ofEpochSecond" => {
+                let seconds = long_arg(executor, args, 0)?;
+                let instant = if args.len() == 2 {
+                    Instant::of_epoch_second_nano(seconds, long_arg(executor, args, 1)?)?
+                } else {
+                    Instant::of_epoch_second(seconds)?
+                };
+                Ok(TimeValue::Instant(instant).into())
+            }
+            "ofEpochMilli" => Ok(TimeValue::Instant(Instant::of_epoch_millis(long_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Instant static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_local_date_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "now" => Ok(TimeValue::LocalDate(LocalDate::now()).into()),
+            "parse" => {
+                Ok(TimeValue::LocalDate(LocalDate::parse(&string_arg(executor, args, 0)?)?).into())
+            }
+            "of" => Ok(TimeValue::LocalDate(LocalDate::of(
+                int_arg(executor, args, 0)?,
+                int_arg(executor, args, 1)?,
+                int_arg(executor, args, 2)?,
+            )?)
+            .into()),
+            "ofEpochDay" => Ok(TimeValue::LocalDate(LocalDate::of_epoch_day(long_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported LocalDate static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_local_time_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "now" => Ok(TimeValue::LocalTime(LocalTime::now()).into()),
+            "parse" => {
+                Ok(TimeValue::LocalTime(LocalTime::parse(&string_arg(executor, args, 0)?)?).into())
+            }
+            "of" => Ok(TimeValue::LocalTime(LocalTime::of(
+                int_arg(executor, args, 0)?,
+                int_arg(executor, args, 1)?,
+            )?)
+            .into()),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported LocalTime static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_local_date_time_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "now" => Ok(TimeValue::LocalDateTime(LocalDateTime::now()).into()),
+            "parse" => Ok(TimeValue::LocalDateTime(LocalDateTime::parse(&string_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            "of" => Ok(TimeValue::LocalDateTime(LocalDateTime::of(
+                int_arg(executor, args, 0)?,
+                int_arg(executor, args, 1)?,
+                int_arg(executor, args, 2)?,
+                int_arg(executor, args, 3)?,
+                int_arg(executor, args, 4)?,
+            )?)
+            .into()),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported LocalDateTime static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_zoned_date_time_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "now" => Ok(TimeValue::ZonedDateTime(ZonedDateTime::now()).into()),
+            "parse" => Ok(TimeValue::ZonedDateTime(ZonedDateTime::parse(&string_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            "of" => {
+                let zone = ZoneId::system_default();
+                Ok(TimeValue::ZonedDateTime(ZonedDateTime::of(
+                    int_arg(executor, args, 0)?,
+                    int_arg(executor, args, 1)?,
+                    int_arg(executor, args, 2)?,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &zone,
+                )?)
+                .into())
+            }
+            "ofInstant" => {
+                let instant = expect_instant(arg_at(args, 0)?)?;
+                let zone = to_zone_id(arg_at(args, 1)?)?;
+                Ok(TimeValue::ZonedDateTime(ZonedDateTime::of_instant(*instant, &zone)).into())
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported ZonedDateTime static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_duration_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "ofSeconds" => {
+                let seconds = long_arg(executor, args, 0)?;
+                let duration = if args.len() == 2 {
+                    Duration::of_seconds_nanos(seconds, long_arg(executor, args, 1)?)?
+                } else {
+                    Duration::of_seconds(seconds)?
+                };
+                Ok(TimeValue::Duration(duration).into())
+            }
+            "ofMillis" => {
+                Ok(TimeValue::Duration(Duration::of_millis(long_arg(executor, args, 0)?)?).into())
+            }
+            "ofMinutes" => {
+                Ok(TimeValue::Duration(Duration::of_minutes(long_arg(executor, args, 0)?)?).into())
+            }
+            "ofHours" => {
+                Ok(TimeValue::Duration(Duration::of_hours(long_arg(executor, args, 0)?)?).into())
+            }
+            "ofDays" => {
+                Ok(TimeValue::Duration(Duration::of_days(long_arg(executor, args, 0)?)?).into())
+            }
+            "parse" => {
+                Ok(TimeValue::Duration(Duration::parse(&string_arg(executor, args, 0)?)?).into())
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Duration static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_period_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "parse" => {
+                Ok(TimeValue::Period(Period::parse(&string_arg(executor, args, 0)?)?).into())
+            }
+            "ofWeeks" => {
+                Ok(TimeValue::Period(Period::of_weeks(int_arg(executor, args, 0)?)?).into())
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported Period static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_zone_id_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "of" => Ok(TimeValue::ZoneId(ZoneId::of(&string_arg(executor, args, 0)?)?).into()),
+            "systemDefault" => Ok(TimeValue::ZoneId(ZoneId::system_default()).into()),
+            "getAvailableZoneIds" => {
+                let zones = ZoneId::available_zone_ids();
+                let mut defs = Vec::with_capacity(zones.len());
+                for zone in zones {
+                    defs.push(executor.arena.alloc_str(&zone)?);
+                }
+                executor.list_from_items(defs)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported ZoneId static method '{method}'"
+            ))),
+        }
+    }
+
+    pub(super) fn invoke_zone_offset_static(
+        executor: &mut Executor<'_, '_>,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "of" | "parse" => Ok(TimeValue::ZoneOffset(ZoneOffset::parse(&string_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            "ofHours" => Ok(TimeValue::ZoneOffset(ZoneOffset::of_hours(int_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            "ofTotalSeconds" => Ok(TimeValue::ZoneOffset(ZoneOffset::of_total_seconds(int_arg(
+                executor, args, 0,
+            )?)?)
+            .into()),
+            "ofHoursMinutes" => Ok(TimeValue::ZoneOffset(ZoneOffset::of_hours_minutes(
+                int_arg(executor, args, 0)?,
+                int_arg(executor, args, 1)?,
+            )?)
+            .into()),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported ZoneOffset static method '{method}'"
+            ))),
+        }
+    }
+}

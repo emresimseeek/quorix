@@ -1,0 +1,31 @@
+[package]
+name = "quorix-transport"
+description = "3-plane QUIC and TCP+TLS fallback transport, ALPN, Protobuf, and version-pinned rkyv."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+prost.workspace = true
+quinn = { workspace = true, default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quorix-common.workspace = true
+quorix-storage.workspace = true
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+ring.workspace = true
+rkyv.workspace = true
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+turmoil.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

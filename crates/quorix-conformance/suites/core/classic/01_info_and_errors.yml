@@ -1,0 +1,34 @@
+---
+"info handshake matches opensearch 3.10.1 and lucene 10.6.0":
+  - do:
+      info: {}
+  - match:
+      version.distribution: opensearch
+      version.number: "3.10.1"
+      version.lucene_version: "/^10\\.6\\.0$/"
+  - is_true: cluster_name
+  - is_false: version.build_snapshot
+---
+"missing index returns 404 error envelope":
+  - do:
+      catch: missing
+      indices.get:
+        index: quorix_does_not_exist_404
+  - match:
+      status: 404
+      error.type: index_not_found_exception
+---
+"invalid index name returns 400 bad request":
+  - do:
+      catch: bad_request
+      indices.create:
+        index: "UPPERCASE_BAD"
+  - match:
+      status: 400
+---
+"skip directive with reason is tracked as skipped":
+  - skip:
+      features: ["extended_only"]
+      reason: "Demonstrates YAML skip tracking"
+  - do:
+      info: {}

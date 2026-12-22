@@ -1,0 +1,75 @@
+<h1 align="center">Quorix</h1>
+
+<p align="center"><strong>A search, vector and analytics server written in Rust, compatible with the OpenSearch 3.10.1 REST API.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/emresimseeek/quorix/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/emresimseeek/quorix/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
+  <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
+</p>
+
+> **Early stage, not for production.** Quorix runs as a **single node** today: clustering code exists in the
+> workspace but the server does not use it yet. APIs, settings and the on-disk format may still change.
+
+Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. It runs as one native binary
+without a JVM, stores data in its own segment format, and aims to work with existing OpenSearch clients.
+
+- Query DSL with BM25 scoring, aggregations, highlighting, data streams, templates and aliases
+- k-NN vector search (HNSW, on-disk DiskANN) and hybrid BM25 + vector fusion
+- Painless scripting, plus SQL and PPL on Apache DataFusion
+- Direct-I/O write-ahead log, immutable segments and low memory use
+- TLS, roles, document/field-level security, audit log, snapshots, Prometheus and OTLP metrics
+- `quorix migrate` subcommands for moving data from an existing OpenSearch 3.x cluster
+
+## Quickstart
+
+```bash
+git clone https://github.com/emresimseeek/quorix.git && cd quorix
+docker build -f docker/Dockerfile -t quorix:1.0.0 .
+docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data quorix:1.0.0
+
+curl -s localhost:9200/
+curl -s -XPOST 'localhost:9200/books/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{"title":"Rust search"}'
+curl -s localhost:9200/books/_search -H 'Content-Type: application/json' -d '{"query":{"match":{"title":"rust"}}}'
+```
+
+Security is off by default: publish on `127.0.0.1` only. To require login add `-e plugins.security.disabled=false
+-e QUORIX_INITIAL_ADMIN_PASSWORD=<password>` plus TLS (`http.tls.cert`, `http.tls.key`); the first user is `admin`.
+Also: `docker compose -f docker/compose.yml up -d`, or `cargo run --release -p quorix-cli -- -E path.data=./data`.
+
+## Configuration
+
+Settings use OpenSearch names: `--config <file>` (`quorix.yml` or `opensearch.yml`), overridden by environment
+variables named like the setting (`node.name=a`, `path.data=/x`) and then by repeatable `-E key=value`. Unknown keys
+are ignored; `--check-config` reports which keys of an `opensearch.yml` are supported, mapped or ignored.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `cluster.name`, `node.name` | `quorix-cluster`, `quorix-node-1` | identity |
+| `network.host`, `http.port` | `127.0.0.1`, `9200` | REST listener (`http.host` overrides the host; the image sets `0.0.0.0`) |
+| `path.data`, `path.logs`, `path.repo` | `./data`, unset, unset | data, log and snapshot directories |
+| `plugins.security.disabled` | security off | set to `false` to enforce security (TLS keys: `http.tls.*`) |
+
+Docker: arguments after the image name replace the default ones (see `CMD` in `docker/Dockerfile`); environment
+variables such as `-e node.name=a` do not. A node without security refuses to listen beyond loopback unless
+`quorix.insecure.allow_remote=true` is set, which the image does; the published port decides who can reach it.
+
+## Compatibility
+
+Answers are compared with a real OpenSearch 3.10.1 node; most requests match, some still differ. Known gaps:
+
+- no multi-node clusters or replicas; index files are Quorix segments, and JVM plugins do not load
+- `_seq_no` cannot be used as a field in queries, sorting, aggregations or scripts
+- alerting, anomaly detection, rollup, transform and learning-to-rank definitions are lost on restart
+
+Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems [privately](SECURITY.md). Changes are in
+[CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+<sub>OpenSearch is a trademark of LF Projects, LLC and Apache Lucene is a trademark of the Apache Software Foundation. Quorix is independent and not affiliated with or endorsed by either.</sub>

@@ -1,0 +1,114 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: p2_geo_idx
+        body:
+          mappings:
+            properties:
+              name: { type: keyword }
+              location: { type: geo_point }
+---
+"geo_bounding_box, geo_distance, geo_polygon, and geo aggregations":
+  - do:
+      bulk:
+        refresh: "true"
+        body:
+          - { index: { _index: p2_geo_idx, _id: "nyc" } }
+          - { name: "nyc", location: { lat: 40.7128, lon: -74.0060 } }
+          - { index: { _index: p2_geo_idx, _id: "bos" } }
+          - { name: "bos", location: { lat: 42.3601, lon: -71.0589 } }
+          - { index: { _index: p2_geo_idx, _id: "sf" } }
+          - { name: "sf", location: { lat: 37.7749, lon: -122.4194 } }
+  - is_false: errors
+  - do:
+      search:
+        index: p2_geo_idx
+        body:
+          query:
+            geo_bounding_box:
+              location:
+                top_left: { lat: 43.0, lon: -75.0 }
+                bottom_right: { lat: 40.0, lon: -70.0 }
+  - match:
+      hits.total.value: 2
+  - do:
+      search:
+        index: p2_geo_idx
+        body:
+          query:
+            geo_distance:
+              distance: "50km"
+              location: { lat: 40.73, lon: -73.99 }
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "nyc"
+  - do:
+      search:
+        index: p2_geo_idx
+        body:
+          query:
+            geo_polygon:
+              location:
+                points:
+                  - { lat: 41.5, lon: -75.0 }
+                  - { lat: 41.5, lon: -73.0 }
+                  - { lat: 40.0, lon: -73.0 }
+                  - { lat: 40.0, lon: -75.0 }
+  - match:
+      hits.total.value: 1
+      hits.hits.0._id: "nyc"
+  - do:
+      search:
+        index: p2_geo_idx
+        body:
+          size: 0
+          aggs:
+            bounds: { geo_bounds: { field: location } }
+            centroid: { geo_centroid: { field: location } }
+            grid: { geohash_grid: { field: location, precision: 3 } }
+  - gte:
+      aggregations.centroid.count: 3
+      aggregations.grid.buckets.0.doc_count: 1
+---
+"multi-language and custom analyzer parity":
+  - do:
+      indices.analyze:
+        body:
+          analyzer: turkish
+          text: "İSTANBUL ışığı"
+  - length:
+      tokens: 2
+  - do:
+      indices.analyze:
+        body:
+          analyzer: french
+          text: "Les chats mangent"
+  - gte:
+      tokens.0.position: 0
+  - do:
+      indices.analyze:
+        body:
+          analyzer: german
+          text: "Die schnellen Füchse"
+  - gte:
+      tokens.0.position: 0
+  - do:
+      indices.analyze:
+        body:
+          analyzer: fingerprint
+          text: "beta alpha beta"
+  - match:
+      tokens.0.token: "alpha beta"
+  - do:
+      indices.analyze:
+        body:
+          tokenizer: uax_url_email
+          text: "visit https://opensearch.org or mail a@b.com"
+  - length:
+      tokens: 5
+---
+teardown:
+  - do:
+      indices.delete:
+        index: p2_geo_idx

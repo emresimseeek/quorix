@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Discussions
+    url: https://github.com/emresimseeek/quorix/discussions
+    about: Ask questions, share ideas, and discuss Quorix in GitHub Discussions.
+  - name: Security Vulnerability Report
+    url: https://github.com/emresimseeek/quorix/blob/main/SECURITY.md
+    about: Please report security vulnerabilities privately as described in SECURITY.md.

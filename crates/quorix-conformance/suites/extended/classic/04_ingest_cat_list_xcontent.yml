@@ -1,0 +1,90 @@
+---
+"ingest pipeline CRUD, grok library, simulate, live hook, and cat/list ops":
+  - do:
+      ingest.processor_grok: {}
+  - is_true: patterns.IPV4
+  - do:
+      ingest.put_pipeline:
+        id: p2_pipe
+        body:
+          description: "extended test pipeline"
+          processors:
+            - lowercase: { field: level }
+            - set: { field: env, value: prod }
+  - is_true: acknowledged
+  - do:
+      ingest.get_pipeline:
+        id: p2_pipe
+  - match:
+      p2_pipe.description: "extended test pipeline"
+  - do:
+      ingest.simulate:
+        id: p2_pipe
+        body:
+          docs:
+            - _source: { level: "ERROR" }
+  - match:
+      docs.0.doc._source.level: "error"
+      docs.0.doc._source.env: "prod"
+  - do:
+      indices.create:
+        index: p2_ing_idx
+        body:
+          settings:
+            index:
+              default_pipeline: p2_pipe
+  - is_true: acknowledged
+  - do:
+      index:
+        index: p2_ing_idx
+        id: "1"
+        refresh: "true"
+        body:
+          level: "WARN"
+  - match:
+      result: created
+  - do:
+      get:
+        index: p2_ing_idx
+        id: "1"
+  - match:
+      _source.level: "warn"
+      _source.env: "prod"
+  - do:
+      cat.indices:
+        format: json
+  - match:
+      "0.index": "p2_ing_idx"
+  - do:
+      cat.count:
+        index: p2_ing_idx
+        format: json
+  - match:
+      "0.count": "1"
+  - do:
+      cat.templates:
+        format: json
+  - do:
+      cat.aliases:
+        format: json
+  - do:
+      list.indices:
+        format: json
+  - do:
+      list.shards:
+        format: json
+  - do:
+      search:
+        index: p2_ing_idx
+        format: yaml
+        body:
+          query:
+            match_all: {}
+  - do:
+      indices.delete:
+        index: p2_ing_idx
+  - is_true: acknowledged
+  - do:
+      ingest.delete_pipeline:
+        id: p2_pipe
+  - is_true: acknowledged

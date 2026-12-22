@@ -1,0 +1,26 @@
+[package]
+name = "quorix-cluster"
+description = "Segment and document replication, pinning leases, ARS, tree-reduce scatter-gather, and remote storage."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quorix-common.workspace = true
+quorix-storage.workspace = true
+quorix-index.workspace = true
+quorix-search.workspace = true
+quorix-transport.workspace = true
+quorix-raft.workspace = true
+prost.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[lints]
+workspace = true

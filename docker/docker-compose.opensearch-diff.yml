@@ -1,0 +1,26 @@
+# Differential golden-diff test harness target: single-node OpenSearch 3.10.1
+#
+# Usage:
+#   docker compose -f docker/docker-compose.opensearch-diff.yml up -d
+#   curl -sf http://127.0.0.1:19200/
+#   QUORIX_DIFF_OPENSEARCH_URL=http://127.0.0.1:19200 \
+#     cargo run -p quorix-conformance --example diff_opensearch -- \
+#       --opensearch-url http://127.0.0.1:19200
+#   docker compose -f docker/docker-compose.opensearch-diff.yml down -v
+
+services:
+  opensearch-diff:
+    image: opensearchproject/opensearch:3.10.1
+    container_name: quorix-diff-os3101
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "19200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9200/ >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 15s

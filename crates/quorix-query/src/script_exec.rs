@@ -1,0 +1,1504 @@
+//! Painless script execution bridge for queries, scoring, sorting, and aggregations.
+//!
+//! Provides:
+//! - [`ScriptSpec`] & [`ScriptParam`]: zero-DOM script specification shared by `quorix-query`,
+//!   `quorix-agg`, and `quorix-search`.
+//! - [`SegmentDocValuesBridge`]: fail-closed [`DocValuesProvider`] backed by [`ScopedDocValues`]
+//!   and [`EffectiveLiveDocs`]. Denied FLS fields are never opened and non-live/DLS-excluded
+//!   documents always expose empty views.
+//! - [`CompiledSearchScript`]: unified Tier-0 bytecode VM / Tier-1 Cranelift JIT runner with
+//!   automatic promotion when `live_doc_count > DEFAULT_PROMOTION_DOC_THRESHOLD` (1,000 docs),
+//!   transparent fallback to Tier-0 for unsupported JIT constructs, and a reusable [`ScriptArena`]
+//!   reset per document for zero per-doc heap churn.
+//! - Vector scoring helpers (`cosineSimilarity`, `dotProduct`, `l2norm`) usable inside
+//!   `script_score` queries.
+
+#![deny(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use quorix_common::{BitsetView, EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext};
+use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
+use quorix_painless::{
+    CompiledBytecode, CompiledTier1, DEFAULT_PROMOTION_DOC_THRESHOLD, DefValue, DocValuesFieldKind,
+    DocValuesProvider, DocValuesRef, GeoPoint as PainlessGeoPoint, InvocationTracker,
+    SCRIPT_ARENA_MAX_CHUNKS, ScriptArena, ScriptContext, Tier0Inputs, Tier0Vm, Tier1JitEngine,
+    ValueTag, compile_tier0,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::source_hydrate::{MaskValueFn, bind_params_source, script_references_source};
+
+/// Default script language when `lang` is omitted.
+pub const DEFAULT_SCRIPT_LANG: &str = "painless";
+
+/// Internal prefix for synthetic parameter bindings produced by vector helper rewriting.
+const VEC_HELPER_PARAM_PREFIX: &str = "__qvec_";
+
+/// Typed, non-DOM script parameter value carried across query, agg, and search APIs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(untagged)]
+pub enum ScriptParam {
+    /// JSON `null`.
+    #[default]
+    Null,
+    /// JSON boolean.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// IEEE-754 double.
+    Float(f64),
+    /// UTF-8 string.
+    String(String),
+    /// Dense float vector (e.g. `params.query_value` for `cosineSimilarity` / `dotProduct`).
+    FloatArray(Vec<f32>),
+    /// Arbitrary heterogeneous list.
+    Array(Vec<ScriptParam>),
+    /// Ordered string-keyed map.
+    Object(BTreeMap<String, ScriptParam>),
+}
+
+impl ScriptParam {
+    /// Returns this parameter as `f64` if numeric.
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(*v as f64),
+            Self::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns this parameter as a vector of `f64` values if it is a float array or numeric array.
+    #[must_use]
+    pub fn to_f64_vec(&self) -> Option<Vec<f64>> {
+        match self {
+            Self::FloatArray(vals) => Some(vals.iter().map(|&v| f64::from(v)).collect()),
+            Self::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.as_f64()?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Materializes this parameter into the given [`ScriptArena`] as a 16-byte [`DefValue`].
+    pub fn to_def_value(&self, arena: &mut ScriptArena) -> QuorixResult<DefValue> {
+        match self {
+            Self::Null => Ok(DefValue::null()),
+            Self::Bool(b) => Ok(DefValue::from_bool(*b)),
+            Self::Int(i) => Ok(DefValue::from_i64(*i)),
+            Self::Float(f) => Ok(DefValue::from_f64(*f)),
+            Self::String(s) => arena.alloc_str(s).map_err(map_script_err),
+            Self::FloatArray(vals) => {
+                let list = arena.alloc_list().map_err(map_script_err)?;
+                let handle = list.as_chunk_ref().ok_or_else(|| QuorixError::Internal {
+                    reason: "allocated script list missing chunk handle".to_owned(),
+                    caused_by: None,
+                })?;
+                for &v in vals {
+                    arena
+                        .list_push(handle, DefValue::from_f64(f64::from(v)))
+                        .map_err(map_script_err)?;
+                }
+                Ok(list)
+            }
+            Self::Array(items) => {
+                let list = arena.alloc_list().map_err(map_script_err)?;
+                let handle = list.as_chunk_ref().ok_or_else(|| QuorixError::Internal {
+                    reason: "allocated script list missing chunk handle".to_owned(),
+                    caused_by: None,
+                })?;
+                for item in items {
+                    let dv = item.to_def_value(arena)?;
+                    arena.list_push(handle, dv).map_err(map_script_err)?;
+                }
+                Ok(list)
+            }
+            Self::Object(map) => {
+                let m = arena.alloc_map().map_err(map_script_err)?;
+                let handle = m.as_chunk_ref().ok_or_else(|| QuorixError::Internal {
+                    reason: "allocated script map missing chunk handle".to_owned(),
+                    caused_by: None,
+                })?;
+                for (k, v) in map {
+                    let key_dv = arena.alloc_str(k).map_err(map_script_err)?;
+                    let val_dv = v.to_def_value(arena)?;
+                    arena
+                        .map_insert(handle, key_dv, val_dv)
+                        .map_err(map_script_err)?;
+                }
+                Ok(m)
+            }
+        }
+    }
+}
+
+/// Canonical OpenSearch script specification (`source`, `lang`, `params`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptSpec {
+    /// Inline Painless source expression or statement block.
+    pub source: String,
+    /// Script language (only `"painless"` is supported).
+    #[serde(default = "default_lang")]
+    pub lang: String,
+    /// Named parameters exposed via `params.<name>`.
+    #[serde(default)]
+    pub params: BTreeMap<String, ScriptParam>,
+}
+
+fn default_lang() -> String {
+    DEFAULT_SCRIPT_LANG.to_owned()
+}
+
+impl Default for ScriptSpec {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            lang: default_lang(),
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+impl ScriptSpec {
+    /// Creates an inline Painless script with empty `params`.
+    #[must_use]
+    pub fn painless(source: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            lang: default_lang(),
+            params: BTreeMap::new(),
+        }
+    }
+
+    /// Inserts a named parameter and returns `self`.
+    #[must_use]
+    pub fn with_param(mut self, name: impl Into<String>, value: ScriptParam) -> Self {
+        self.params.insert(name.into(), value);
+        self
+    }
+
+    /// Validates that `lang` is `"painless"` (or `"knn"` with `"knn_score"`) and `source` is non-empty.
+    pub fn validate(&self) -> QuorixResult<()> {
+        if self.lang.eq_ignore_ascii_case("knn") && self.source.trim() == "knn_score" {
+            return Ok(());
+        }
+        if !self.lang.eq_ignore_ascii_case(DEFAULT_SCRIPT_LANG) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "script_lang not supported [{}]; only [painless] is supported",
+                    self.lang
+                ),
+            });
+        }
+        if self.source.trim().is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "script source must not be empty".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Materialized value returned from a Painless script execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(untagged)]
+pub enum ScriptValue {
+    /// `null` / void.
+    #[default]
+    Null,
+    /// Boolean result.
+    Bool(bool),
+    /// Signed 64-bit integer result.
+    Int(i64),
+    /// Double-precision floating-point result.
+    Float(f64),
+    /// UTF-8 string result.
+    String(String),
+    /// List result.
+    Array(Vec<ScriptValue>),
+    /// Map result.
+    Object(BTreeMap<String, ScriptValue>),
+}
+
+impl ScriptValue {
+    /// Converts this value to `f64` when numeric (or `None` otherwise).
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(*v as f64),
+            Self::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Converts this value to `bool` when boolean.
+    #[must_use]
+    pub const fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Converts this value to a string representation suitable for `_script` string sorting.
+    #[must_use]
+    pub fn to_sort_string(&self) -> Option<String> {
+        match self {
+            Self::Null => None,
+            Self::String(s) => Some(s.clone()),
+            Self::Bool(b) => Some(b.to_string()),
+            Self::Int(i) => Some(i.to_string()),
+            Self::Float(f) => Some(f.to_string()),
+            Self::Array(_) | Self::Object(_) => None,
+        }
+    }
+
+    /// Decodes a [`DefValue`] backed by `arena` into an owned [`ScriptValue`].
+    #[must_use]
+    pub fn from_def_value(value: DefValue, arena: &ScriptArena) -> Self {
+        match value.tag() {
+            ValueTag::Null => Self::Null,
+            ValueTag::Bool => Self::Bool(value.as_bool().unwrap_or(false)),
+            ValueTag::I32 | ValueTag::I64 => Self::Int(value.as_i64().unwrap_or(0)),
+            ValueTag::F64 => Self::Float(value.as_f64().unwrap_or(0.0)),
+            ValueTag::Str => value
+                .as_chunk_ref()
+                .and_then(|h| arena.get_str(h))
+                .map_or(Self::Null, |s| Self::String(s.to_owned())),
+            ValueTag::List => {
+                let Some(handle) = value.as_chunk_ref() else {
+                    return Self::Array(Vec::new());
+                };
+                let len = arena.list_len(handle).unwrap_or(0);
+                let mut out = Vec::with_capacity(len as usize);
+                for idx in 0..len {
+                    if let Some(item) = arena.list_get(handle, idx) {
+                        out.push(Self::from_def_value(item, arena));
+                    }
+                }
+                Self::Array(out)
+            }
+            ValueTag::Map => {
+                let Some(handle) = value.as_chunk_ref() else {
+                    return Self::Object(BTreeMap::new());
+                };
+                let mut out = BTreeMap::new();
+                if let Some(entries) = arena.map_entries(handle) {
+                    for (k, v) in entries {
+                        let key = match Self::from_def_value(k, arena) {
+                            Self::String(s) => s,
+                            Self::Int(i) => i.to_string(),
+                            Self::Float(f) => f.to_string(),
+                            Self::Bool(b) => b.to_string(),
+                            _ => continue,
+                        };
+                        out.insert(key, Self::from_def_value(v, arena));
+                    }
+                }
+                Self::Object(out)
+            }
+            _ => Self::Null,
+        }
+    }
+
+    /// Encodes this value into `arena` as a [`DefValue`].
+    pub fn to_def_value(&self, arena: &mut ScriptArena) -> QuorixResult<DefValue> {
+        match self {
+            Self::Null => Ok(DefValue::null()),
+            Self::Bool(b) => Ok(DefValue::from_bool(*b)),
+            Self::Int(i) => Ok(DefValue::from_i64(*i)),
+            Self::Float(f) => Ok(DefValue::from_f64(*f)),
+            Self::String(s) => arena.alloc_str(s).map_err(map_script_err),
+            Self::Array(items) => {
+                let list = arena.alloc_list().map_err(map_script_err)?;
+                let handle = list.as_chunk_ref().ok_or_else(|| QuorixError::Internal {
+                    reason: "allocated script list missing chunk handle".to_owned(),
+                    caused_by: None,
+                })?;
+                for item in items {
+                    let dv = item.to_def_value(arena)?;
+                    arena.list_push(handle, dv).map_err(map_script_err)?;
+                }
+                Ok(list)
+            }
+            Self::Object(map) => {
+                let m = arena.alloc_map().map_err(map_script_err)?;
+                let handle = m.as_chunk_ref().ok_or_else(|| QuorixError::Internal {
+                    reason: "allocated script map missing chunk handle".to_owned(),
+                    caused_by: None,
+                })?;
+                for (k, v) in map {
+                    let key_dv = arena.alloc_str(k).map_err(map_script_err)?;
+                    let val_dv = v.to_def_value(arena)?;
+                    arena
+                        .map_insert(handle, key_dv, val_dv)
+                        .map_err(map_script_err)?;
+                }
+                Ok(m)
+            }
+        }
+    }
+}
+
+/// Converts a `sonic_rs::Value` (parse-time only!) to a [`ScriptParam`].
+#[must_use]
+pub fn script_param_from_json(value: &sonic_rs::Value) -> ScriptParam {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    if value.is_null() {
+        return ScriptParam::Null;
+    }
+    if let Some(b) = value.as_bool() {
+        return ScriptParam::Bool(b);
+    }
+    if let Some(i) = value.as_i64() {
+        return ScriptParam::Int(i);
+    }
+    if let Some(f) = value.as_f64() {
+        return ScriptParam::Float(f);
+    }
+    if let Some(s) = value.as_str() {
+        return ScriptParam::String(s.to_owned());
+    }
+    if let Some(arr) = value.as_array() {
+        // Detect dense numeric arrays as FloatArray for fast k-NN vector params.
+        let mut all_numeric = !arr.is_empty();
+        let mut floats = Vec::with_capacity(arr.len());
+        for item in arr.iter() {
+            if let Some(f) = item.as_f64() {
+                floats.push(f as f32);
+            } else if let Some(i) = item.as_i64() {
+                floats.push(i as f32);
+            } else {
+                all_numeric = false;
+                break;
+            }
+        }
+        if all_numeric {
+            return ScriptParam::FloatArray(floats);
+        }
+        return ScriptParam::Array(arr.iter().map(script_param_from_json).collect());
+    }
+    if let Some(obj) = value.as_object() {
+        let mut map = BTreeMap::new();
+        for (k, v) in obj.iter() {
+            map.insert(k.to_owned(), script_param_from_json(v));
+        }
+        return ScriptParam::Object(map);
+    }
+    ScriptParam::Null
+}
+
+/// Parses an OpenSearch `script` JSON string or object (`{"source": ..., "lang": ..., "params": ...}`).
+pub fn parse_script_spec_json(value: &sonic_rs::Value) -> QuorixResult<ScriptSpec> {
+    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+    if let Some(src) = value.as_str() {
+        let spec = ScriptSpec::painless(src);
+        spec.validate()?;
+        return Ok(spec);
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(QuorixError::IllegalArgument {
+            reason: "script must be a string or an object".to_owned(),
+        });
+    };
+    let mut spec = ScriptSpec::default();
+    for (k, v) in obj.iter() {
+        match k {
+            "source" | "inline" => {
+                let s = v.as_str().ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("script [{k}] must be a string"),
+                })?;
+                spec.source = s.to_owned();
+            }
+            "lang" => {
+                let s = v.as_str().ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "script [lang] must be a string".to_owned(),
+                })?;
+                spec.lang = s.to_owned();
+            }
+            "params" => {
+                let Some(params_obj) = v.as_object() else {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "script [params] must be an object".to_owned(),
+                    });
+                };
+                for (pk, pv) in params_obj.iter() {
+                    spec.params
+                        .insert(pk.to_owned(), script_param_from_json(pv));
+                }
+            }
+            "id" => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "stored script [id] execution is not supported in this context"
+                        .to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// Converts a `quorix_index::ColumnKind` to `quorix_painless::DocValuesFieldKind`.
+#[must_use]
+pub const fn column_kind_to_painless(kind: ColumnKind) -> DocValuesFieldKind {
+    match kind {
+        ColumnKind::NumericI64 | ColumnKind::NumericU64 => DocValuesFieldKind::NumericLong,
+        ColumnKind::NumericF64 => DocValuesFieldKind::NumericDouble,
+        ColumnKind::DateMillis => DocValuesFieldKind::DateMillis,
+        ColumnKind::Boolean => DocValuesFieldKind::Boolean,
+        ColumnKind::SortedKeyword => DocValuesFieldKind::Keyword,
+    }
+}
+
+/// Reusable decoded per-document value buffers for one field in [`SegmentDocValuesBridge`].
+#[derive(Debug, Default)]
+struct CachedFieldValues {
+    longs: Vec<i64>,
+    unsigned: Vec<u64>,
+    doubles: Vec<f64>,
+    bools: Vec<bool>,
+    keywords: Vec<String>,
+    geo_points: Vec<PainlessGeoPoint>,
+}
+
+impl CachedFieldValues {
+    fn clear(&mut self) {
+        self.longs.clear();
+        self.unsigned.clear();
+        self.doubles.clear();
+        self.bools.clear();
+        self.keywords.clear();
+        self.geo_points.clear();
+    }
+}
+
+/// Entry for a single FLS-permitted doc-values field cached by [`SegmentDocValuesBridge`].
+struct BridgeFieldEntry<'a> {
+    name: String,
+    kind: DocValuesFieldKind,
+    /// `flat_object` doc values read as `<field>.<leaf value>` in scripts.
+    keyword_prefix: Option<String>,
+    reader: ScopedDocValues<'a>,
+    cache: CachedFieldValues,
+}
+
+/// Fail-closed `DocValuesProvider` bridge over a `SegmentReader` + `&SecurityContext`.
+///
+/// FLS is enforced at construction time (`segment.field_id_by_name(name, sec)` +
+/// `segment.doc_values(field_id, sec)`) and DLS is enforced on every [`Self::load_doc`] call
+/// via `effective_live_docs.is_live(doc_id)`. Reusable per-field buffers avoid heap allocations
+/// on numeric/boolean/date/geo hot scoring loops.
+pub struct SegmentDocValuesBridge<'a> {
+    index_name: String,
+    live_docs: EffectiveLiveDocs<'a>,
+    fields: Vec<BridgeFieldEntry<'a>>,
+    current_doc_live: bool,
+}
+
+impl<'a> SegmentDocValuesBridge<'a> {
+    /// Builds a bridge scoped strictly to `sec` and containing only the FLS-permitted fields
+    /// among `field_names`.
+    pub fn new(
+        segment: &'a dyn SegmentReader,
+        sec: &'a SecurityContext,
+        field_names: &[String],
+    ) -> Self {
+        let live_docs = segment.effective_live_docs(sec);
+        let mut fields = Vec::with_capacity(field_names.len());
+        for name in field_names {
+            let Some(field_id) = segment.field_id_by_name(name, sec) else {
+                // Absent or FLS-denied: fail closed by omitting.
+                continue;
+            };
+            let Some(reader) = segment.doc_values(field_id, sec) else {
+                continue;
+            };
+            let field_type = segment
+                .field_info(field_id, sec)
+                .map(|fi| fi.field_type.to_string());
+            let kind = match (field_type.as_deref(), reader.column_kind()) {
+                (Some("geo_point"), _) => DocValuesFieldKind::GeoPoint,
+                (Some("date_nanos"), ColumnKind::NumericI64) => DocValuesFieldKind::DateNanos,
+                (_, ColumnKind::NumericU64) => DocValuesFieldKind::UnsignedLong,
+                (_, column) => column_kind_to_painless(column),
+            };
+            let keyword_prefix = (field_type.as_deref() == Some("flat_object")
+                && kind == DocValuesFieldKind::Keyword)
+                .then(|| format!("{name}."));
+            fields.push(BridgeFieldEntry {
+                name: name.clone(),
+                kind,
+                keyword_prefix,
+                reader,
+                cache: CachedFieldValues::default(),
+            });
+        }
+        Self {
+            index_name: "index".to_owned(),
+            live_docs,
+            fields,
+            current_doc_live: false,
+        }
+    }
+
+    /// Builds a bridge exposing all FLS-permitted doc-values fields in `segment`.
+    pub fn all_scoped_fields(segment: &'a dyn SegmentReader, sec: &'a SecurityContext) -> Self {
+        let names = segment.scoped_field_names(sec);
+        Self::new(segment, sec, &names)
+    }
+
+    /// Returns the number of live (and DLS-permitted) documents visible to this bridge.
+    #[must_use]
+    pub fn live_doc_count(&self) -> u64 {
+        u64::from(self.live_docs.count_ones())
+    }
+
+    /// Returns `true` if `doc_id` is live and permitted under the active DLS policy.
+    #[inline]
+    #[must_use]
+    pub fn is_live(&self, doc_id: u32) -> bool {
+        self.live_docs.is_live(doc_id)
+    }
+
+    /// Loads `doc_id`'s values into reusable per-field buffers.
+    ///
+    /// Returns `false` if `doc_id` is deleted or excluded by DLS (in which case all cached
+    /// fields are cleared so scripts observe empty values).
+    pub fn load_doc(&mut self, doc_id: u32) -> bool {
+        if !self.live_docs.is_live(doc_id) {
+            self.current_doc_live = false;
+            for f in &mut self.fields {
+                f.cache.clear();
+            }
+            return false;
+        }
+        self.current_doc_live = true;
+        for f in &mut self.fields {
+            f.cache.clear();
+            if f.kind == DocValuesFieldKind::GeoPoint {
+                let base_doc = doc_id & !(1024_u32 - 1);
+                let rel = (doc_id - base_doc) as usize;
+                let mut words = [0_u64; 16];
+                words[rel >> 6] |= 1_u64 << (rel & 63);
+                let _ = f
+                    .reader
+                    .for_each_batch_1024_geo_points(base_doc, &words, |_d, doc_pts| {
+                        for &(lat, lon) in doc_pts {
+                            f.cache.geo_points.push(PainlessGeoPoint::new(lat, lon));
+                        }
+                    });
+                continue;
+            }
+            match f.reader.column_kind() {
+                ColumnKind::NumericI64 => {
+                    if let Ok(iter) = f.reader.iter_doc_values_i64(doc_id) {
+                        f.cache.longs.extend(iter);
+                    }
+                }
+                ColumnKind::NumericU64 => {
+                    if let Ok(iter) = f.reader.iter_doc_values_u64(doc_id) {
+                        f.cache.unsigned.extend(iter);
+                    }
+                }
+                ColumnKind::DateMillis => {
+                    if let Ok(iter) = f.reader.iter_doc_values_i64(doc_id) {
+                        f.cache.longs.extend(iter);
+                    }
+                }
+                ColumnKind::NumericF64 => {
+                    if let Ok(iter) = f.reader.iter_doc_values_f64(doc_id) {
+                        f.cache.doubles.extend(iter);
+                    }
+                }
+                ColumnKind::Boolean => {
+                    if let Ok(iter) = f.reader.iter_doc_values_bool(doc_id) {
+                        f.cache.bools.extend(iter);
+                    }
+                }
+                ColumnKind::SortedKeyword => {
+                    if let Ok(terms) = f.reader.doc_terms(doc_id) {
+                        for raw in terms {
+                            if let Ok(s) = String::from_utf8(raw) {
+                                match &f.keyword_prefix {
+                                    Some(prefix) => f.cache.keywords.push(format!("{prefix}{s}")),
+                                    None => f.cache.keywords.push(s),
+                                }
+                            }
+                        }
+                        // Lucene SortedSetDocValues stores per-doc terms sorted and deduplicated.
+                        f.cache.keywords.sort();
+                        f.cache.keywords.dedup();
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Reads a document's numeric vector (`Vec<f64>`) from an FLS-permitted doc-values field.
+    /// Returns `None` if the document is not live/DLS-permitted or the field is absent/denied.
+    pub fn read_vector_f64(&self, field: &str) -> Option<Vec<f64>> {
+        if !self.current_doc_live {
+            return None;
+        }
+        let entry = self.fields.iter().find(|f| f.name == field)?;
+        if !entry.cache.doubles.is_empty() {
+            return Some(entry.cache.doubles.clone());
+        }
+        if !entry.cache.longs.is_empty() {
+            return Some(entry.cache.longs.iter().map(|&v| v as f64).collect());
+        }
+        if !entry.cache.unsigned.is_empty() {
+            return Some(entry.cache.unsigned.iter().map(|&v| v as f64).collect());
+        }
+        None
+    }
+
+    /// Executes `f` with a zero-`unsafe` borrowed [`DocValuesProvider`] view of the currently
+    /// loaded document.
+    pub fn with_provider<R>(&self, f: impl FnOnce(&dyn DocValuesProvider) -> R) -> R {
+        // Borrow keyword `&str` slices only when a keyword field is present and non-empty.
+        let kw_slices: Vec<Vec<&str>> = self
+            .fields
+            .iter()
+            .map(|entry| {
+                if entry.cache.keywords.is_empty() {
+                    Vec::new()
+                } else {
+                    entry.cache.keywords.iter().map(String::as_str).collect()
+                }
+            })
+            .collect();
+        let view = DocValuesView {
+            index_name: &self.index_name,
+            fields: &self.fields,
+            kw_slices: &kw_slices,
+            is_live: self.current_doc_live,
+        };
+        f(&view)
+    }
+}
+
+struct DocValuesView<'b, 'a> {
+    index_name: &'b str,
+    fields: &'b [BridgeFieldEntry<'a>],
+    kw_slices: &'b [Vec<&'b str>],
+    is_live: bool,
+}
+
+impl DocValuesProvider for DocValuesView<'_, '_> {
+    fn index_name(&self) -> &str {
+        self.index_name
+    }
+
+    fn field_kind(&self, field: &str) -> Option<DocValuesFieldKind> {
+        self.fields
+            .iter()
+            .find(|entry| entry.name == field)
+            .map(|entry| entry.kind)
+    }
+
+    fn field_values(&self, field: &str) -> Option<DocValuesRef<'_>> {
+        if !self.is_live {
+            return None;
+        }
+        let idx = self.fields.iter().position(|entry| entry.name == field)?;
+        let entry = &self.fields[idx];
+        match entry.kind {
+            DocValuesFieldKind::NumericLong => {
+                if entry.cache.longs.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::Long(&entry.cache.longs))
+                }
+            }
+            DocValuesFieldKind::NumericDouble => {
+                if entry.cache.doubles.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::Double(&entry.cache.doubles))
+                }
+            }
+            DocValuesFieldKind::DateMillis => {
+                if entry.cache.longs.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::DateMillis(&entry.cache.longs))
+                }
+            }
+            DocValuesFieldKind::DateNanos => {
+                if entry.cache.longs.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::DateNanos(&entry.cache.longs))
+                }
+            }
+            DocValuesFieldKind::UnsignedLong => {
+                if entry.cache.unsigned.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::UnsignedLong(&entry.cache.unsigned))
+                }
+            }
+            DocValuesFieldKind::Boolean => {
+                if entry.cache.bools.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::Boolean(&entry.cache.bools))
+                }
+            }
+            DocValuesFieldKind::Keyword => {
+                let slice = &self.kw_slices[idx];
+                if slice.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::Keyword(slice))
+                }
+            }
+            DocValuesFieldKind::GeoPoint => {
+                if entry.cache.geo_points.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::GeoPoint(&entry.cache.geo_points))
+                }
+            }
+            DocValuesFieldKind::NumericInt => None,
+            DocValuesFieldKind::NumericFloat => None,
+            DocValuesFieldKind::Text => None,
+        }
+    }
+}
+
+/// Supported vector similarity helper inside `script_score` expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VectorHelperKind {
+    CosineSimilarity,
+    DotProduct,
+    L2Norm,
+}
+
+#[derive(Debug, Clone)]
+struct VectorHelperCall {
+    param_key: String,
+    kind: VectorHelperKind,
+    query_param_name: String,
+    doc_field_name: String,
+}
+
+/// Extracts `doc['field']` and `doc["field"]` field names referenced by a Painless source.
+#[must_use]
+pub fn extract_doc_field_refs(source: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if &bytes[i..i + 4] == b"doc["
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                let quote = bytes[j];
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    if let Ok(name) = std::str::from_utf8(&bytes[start..j])
+                        && !name.is_empty()
+                        && !fields.iter().any(|f| f == name)
+                    {
+                        fields.push(name.to_owned());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    fields
+}
+
+/// Rewrites `cosineSimilarity(params.q, doc['v'])` / `dotProduct(...)` / `l2norm(...)` calls
+/// into synthetic `params.__qvec_N` references so the surrounding Painless expression executes
+/// through the real VM / Tier-1 JIT.
+fn rewrite_vector_helpers(source: &str) -> (String, Vec<VectorHelperCall>) {
+    let mut out = String::with_capacity(source.len());
+    let mut helpers = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let patterns: &[(&str, VectorHelperKind)] = &[
+        ("cosineSimilarity(", VectorHelperKind::CosineSimilarity),
+        ("dotProduct(", VectorHelperKind::DotProduct),
+        ("l2norm(", VectorHelperKind::L2Norm),
+    ];
+
+    'outer: while i < bytes.len() {
+        for &(pat, kind) in patterns {
+            if source[i..].starts_with(pat)
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            {
+                let args_start = i + pat.len();
+                let mut depth = 1usize;
+                let mut j = args_start;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let args_str = &source[args_start..j - 1];
+                    if let Some((arg1, arg2)) = args_str.split_once(',')
+                        && let (Some(q_param), Some(field)) = (
+                            parse_param_ref(arg1.trim()),
+                            parse_doc_or_str_field(arg2.trim()),
+                        )
+                    {
+                        let param_key = format!("{VEC_HELPER_PARAM_PREFIX}{}", helpers.len());
+                        out.push_str("params.");
+                        out.push_str(&param_key);
+                        helpers.push(VectorHelperCall {
+                            param_key,
+                            kind,
+                            query_param_name: q_param,
+                            doc_field_name: field,
+                        });
+                        i = j;
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, helpers)
+}
+
+fn parse_param_ref(arg: &str) -> Option<String> {
+    if let Some(rest) = arg.strip_prefix("params.") {
+        let name = rest.trim();
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_doc_or_str_field(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("doc[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        return strip_quotes(inner.trim());
+    }
+    strip_quotes(trimmed)
+}
+
+fn strip_quotes(s: &str) -> Option<String> {
+    let inner = s
+        .strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .or_else(|| s.strip_prefix('"').and_then(|r| r.strip_suffix('"')))?;
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_owned())
+    }
+}
+
+/// Computes cosine similarity between two equal-length vectors. Returns `0.0` for zero-norm or
+/// mismatched inputs.
+#[must_use]
+pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+/// Computes dot product between two equal-length vectors. Returns `0.0` on mismatched inputs.
+#[must_use]
+pub fn dot_product(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+/// Computes Euclidean (`L2`) distance between two equal-length vectors.
+#[must_use]
+pub fn l2_norm_diff(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let sq: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum();
+    sq.sqrt()
+}
+
+/// Unified Painless runner supporting Tier-0 VM execution, automatic Tier-1 Cranelift JIT
+/// promotion over `> 1_000` live docs, and reusable per-doc [`ScriptArena`] memory.
+pub struct CompiledSearchScript {
+    context: ScriptContext,
+    rewritten_source: String,
+    params: BTreeMap<String, ScriptParam>,
+    referenced_fields: Vec<String>,
+    references_source: bool,
+    vector_helpers: Vec<VectorHelperCall>,
+    tier0: CompiledBytecode,
+    tier1: Option<CompiledTier1>,
+    tier1_attempted: bool,
+    /// `Some(true)` when a referenced field is a date or unsigned type: those values are
+    /// objects (`ZonedDateTime`, `BigInteger`) that only Tier-0 models, so Tier-1 is skipped.
+    /// `None` until every referenced field has been seen in some segment.
+    tier1_blocked: Option<bool>,
+    /// Per referenced field: its kind was seen and is safe for Tier-1.
+    tier1_field_resolved: Vec<bool>,
+    vm: Tier0Vm,
+    jit: Tier1JitEngine,
+    tracker: InvocationTracker,
+    arena: ScriptArena,
+    used_tier1: bool,
+}
+
+impl CompiledSearchScript {
+    /// Compiles `spec` to Tier-0 bytecode immediately.
+    pub fn compile(spec: &ScriptSpec, context: ScriptContext) -> QuorixResult<Self> {
+        spec.validate()?;
+        let (rewritten_source, vector_helpers) = if context == ScriptContext::Score {
+            rewrite_vector_helpers(&spec.source)
+        } else {
+            (spec.source.clone(), Vec::new())
+        };
+
+        let mut referenced_fields = extract_doc_field_refs(&rewritten_source);
+        for helper in &vector_helpers {
+            if !referenced_fields
+                .iter()
+                .any(|f| f == &helper.doc_field_name)
+            {
+                referenced_fields.push(helper.doc_field_name.clone());
+            }
+        }
+
+        let references_source = script_references_source(&rewritten_source);
+
+        let tier0 = compile_tier0(rewritten_source.as_str(), context).map_err(|err| {
+            QuorixError::IllegalArgument {
+                reason: format!("painless compile error: {err}"),
+            }
+        })?;
+        let arena = ScriptArena::new(SCRIPT_ARENA_MAX_CHUNKS).map_err(map_script_err)?;
+
+        Ok(Self {
+            context,
+            rewritten_source,
+            params: spec.params.clone(),
+            referenced_fields,
+            references_source,
+            vector_helpers,
+            tier0,
+            tier1: None,
+            tier1_attempted: false,
+            tier1_blocked: None,
+            tier1_field_resolved: Vec::new(),
+            vm: Tier0Vm::new(),
+            jit: Tier1JitEngine::new(),
+            tracker: InvocationTracker::new(),
+            arena,
+            used_tier1: false,
+        })
+    }
+
+    /// Compiles `spec` and immediately promotes to Tier-1 Cranelift JIT when
+    /// `live_doc_count > DEFAULT_PROMOTION_DOC_THRESHOLD` (1,000 docs).
+    pub fn compile_for_segment(
+        spec: &ScriptSpec,
+        context: ScriptContext,
+        live_doc_count: u64,
+    ) -> QuorixResult<Self> {
+        let mut compiled = Self::compile(spec, context)?;
+        compiled.maybe_promote_tier1(live_doc_count);
+        Ok(compiled)
+    }
+
+    /// Attempts Tier-1 Cranelift JIT compilation when `live_doc_count` exceeds
+    /// [`DEFAULT_PROMOTION_DOC_THRESHOLD`]. Falls back transparently to Tier-0 if the script
+    /// uses a construct unsupported by the JIT backend.
+    pub fn maybe_promote_tier1(&mut self, live_doc_count: u64) {
+        if self.tier1_attempted || live_doc_count <= DEFAULT_PROMOTION_DOC_THRESHOLD {
+            return;
+        }
+        self.tier1_attempted = true;
+        if let Ok(compiled_t1) = self
+            .jit
+            .compile(self.rewritten_source.as_str(), self.context)
+        {
+            self.tier1 = Some(compiled_t1);
+            self.tracker.mark_tier1_ready();
+        }
+    }
+
+    /// Decides once per script (not per document) whether Tier-1 may run against `provider`.
+    fn tier1_allowed(&mut self, provider: Option<&dyn DocValuesProvider>) -> bool {
+        if self.tier1.is_none() {
+            return false;
+        }
+        match self.tier1_blocked {
+            Some(blocked) => !blocked,
+            None => {
+                let Some(provider) = provider else {
+                    return true;
+                };
+                // Fields already seen in an earlier call are skipped; a field that is absent from
+                // the current segment does not block Tier-1 and is looked up again only until
+                // some segment has it.
+                let mut resolved = std::mem::take(&mut self.tier1_field_resolved);
+                resolved.resize(self.referenced_fields.len(), false);
+                let mut all_seen = true;
+                for (field, seen) in self.referenced_fields.iter().zip(resolved.iter_mut()) {
+                    if *seen {
+                        continue;
+                    }
+                    match provider.field_kind(field) {
+                        Some(
+                            DocValuesFieldKind::DateMillis
+                            | DocValuesFieldKind::DateNanos
+                            | DocValuesFieldKind::UnsignedLong,
+                        ) => {
+                            self.tier1_blocked = Some(true);
+                            self.tier1_field_resolved = resolved;
+                            return false;
+                        }
+                        Some(_) => *seen = true,
+                        None => all_seen = false,
+                    }
+                }
+                self.tier1_field_resolved = resolved;
+                if all_seen {
+                    self.tier1_blocked = Some(false);
+                }
+                true
+            }
+        }
+    }
+
+    /// Returns `true` if any invocation executed on the Tier-1 Cranelift JIT backend.
+    #[must_use]
+    pub const fn used_tier1(&self) -> bool {
+        self.used_tier1
+    }
+
+    /// Returns the script context (`Score`, `Filter`, `Field`, `Aggs`, etc.).
+    #[must_use]
+    pub const fn context(&self) -> ScriptContext {
+        self.context
+    }
+
+    /// Returns the rewritten source passed to the Painless compiler.
+    #[must_use]
+    pub fn rewritten_source(&self) -> &str {
+        &self.rewritten_source
+    }
+
+    /// Returns all `doc['field']` names referenced by this script (including vector helpers).
+    #[must_use]
+    pub fn referenced_fields(&self) -> &[String] {
+        &self.referenced_fields
+    }
+
+    /// Returns `true` when the script references `params._source` (or `_source`).
+    ///
+    /// Callers use this to avoid decoding stored `_source` bytes lazily for scripts that only
+    /// touch `doc[...]` or static `params`.
+    #[must_use]
+    pub const fn references_source(&self) -> bool {
+        self.references_source
+    }
+
+    /// Returns a reference to the script's static `params` map.
+    #[must_use]
+    pub const fn params(&self) -> &BTreeMap<String, ScriptParam> {
+        &self.params
+    }
+
+    /// Executes the script once on Tier-0 or Tier-1 with the reusable [`ScriptArena`].
+    ///
+    /// Resets `self.arena` before allocating `params` and `state`, ensuring zero per-doc heap
+    /// growth on repeated calls.
+    pub fn eval_on_provider(
+        &mut self,
+        provider: Option<&dyn DocValuesProvider>,
+        security: Option<&SecurityContext>,
+        score: f32,
+        extra_params: &[(String, ScriptParam)],
+        state: Option<&ScriptValue>,
+    ) -> QuorixResult<ScriptValue> {
+        self.eval_on_provider_with_source(
+            provider,
+            security,
+            score,
+            extra_params,
+            state,
+            None,
+            None,
+        )
+    }
+
+    /// Executes the script once on Tier-0 or Tier-1, lazily hydrating `params._source` into the
+    /// reusable [`ScriptArena`] **only** when `self.references_source()` is `true` and
+    /// `source_bytes` is `Some`. Fail-closed `SecurityContext` FLS and masking are enforced during
+    /// hydration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_on_provider_with_source(
+        &mut self,
+        provider: Option<&dyn DocValuesProvider>,
+        security: Option<&SecurityContext>,
+        score: f32,
+        extra_params: &[(String, ScriptParam)],
+        state: Option<&ScriptValue>,
+        source_bytes: Option<&[u8]>,
+        mask_fn: Option<&MaskValueFn<'_>>,
+    ) -> QuorixResult<ScriptValue> {
+        let output = self.exec_raw_with_source(
+            provider,
+            security,
+            score,
+            extra_params,
+            state,
+            source_bytes,
+            mask_fn,
+        )?;
+        Ok(ScriptValue::from_def_value(output.value, &self.arena))
+    }
+
+    /// Executes a `derived` field script (calling `emit(...)`) and returns all emitted values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_derived_with_source(
+        &mut self,
+        provider: Option<&dyn DocValuesProvider>,
+        security: Option<&SecurityContext>,
+        source_bytes: Option<&[u8]>,
+        mask_fn: Option<&MaskValueFn<'_>>,
+    ) -> QuorixResult<Vec<ScriptValue>> {
+        let output =
+            self.exec_raw_with_source(provider, security, 0.0, &[], None, source_bytes, mask_fn)?;
+        let mut emitted = Vec::with_capacity(output.emitted.len());
+        for dv in output.emitted {
+            emitted.push(ScriptValue::from_def_value(dv, &self.arena));
+        }
+        Ok(emitted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_raw_with_source(
+        &mut self,
+        provider: Option<&dyn DocValuesProvider>,
+        security: Option<&SecurityContext>,
+        score: f32,
+        extra_params: &[(String, ScriptParam)],
+        state: Option<&ScriptValue>,
+        source_bytes: Option<&[u8]>,
+        mask_fn: Option<&MaskValueFn<'_>>,
+    ) -> QuorixResult<quorix_painless::ExecutionOutput> {
+        self.arena.reset();
+        let params_dv = build_params_map(&mut self.arena, &self.params, extra_params)?;
+        if self.references_source
+            && let Some(raw_source) = source_bytes
+        {
+            bind_params_source(&mut self.arena, params_dv, raw_source, security, mask_fn)?;
+        }
+        let state_dv = match state {
+            Some(s) => Some(s.to_def_value(&mut self.arena)?),
+            None => None,
+        };
+
+        let mut inputs = Tier0Inputs::new().with_score(score).with_params(params_dv);
+        if let Some(p) = provider {
+            inputs = inputs.with_doc_values(p);
+        }
+        if let Some(sec) = security {
+            inputs = inputs.with_security(sec);
+        }
+        if let Some(st) = state_dv {
+            inputs = inputs.with_state(st);
+        }
+
+        self.tracker.record_call();
+        self.tracker.record_docs(1);
+
+        let run_tier1 = self.tier1_allowed(provider);
+        let output = if run_tier1 && let Some(ref t1) = self.tier1 {
+            self.used_tier1 = true;
+            self.jit
+                .execute(t1, &mut self.arena, &inputs)
+                .map_err(map_script_err)?
+        } else {
+            self.vm
+                .execute(&self.tier0, &mut self.arena, &inputs)
+                .map_err(map_script_err)?
+        };
+
+        Ok(output)
+    }
+
+    /// Evaluates a `script_score` expression on the currently loaded document in `bridge`.
+    ///
+    /// Rejects negative scores unless `allow_negative` is `true` (matching OpenSearch 3.10).
+    pub fn eval_score_on_bridge(
+        &mut self,
+        bridge: &SegmentDocValuesBridge<'_>,
+        sec: &SecurityContext,
+        base_score: f32,
+        allow_negative: bool,
+    ) -> QuorixResult<f64> {
+        let mut extra_params = Vec::with_capacity(self.vector_helpers.len());
+        for helper in &self.vector_helpers {
+            let Some(query_vec) = self
+                .params
+                .get(&helper.query_param_name)
+                .and_then(ScriptParam::to_f64_vec)
+            else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "missing numeric array parameter [{}] for vector helper",
+                        helper.query_param_name
+                    ),
+                });
+            };
+            let sim = match bridge.read_vector_f64(&helper.doc_field_name) {
+                Some(doc_vec) => match helper.kind {
+                    VectorHelperKind::CosineSimilarity => cosine_similarity(&query_vec, &doc_vec),
+                    VectorHelperKind::DotProduct => dot_product(&query_vec, &doc_vec),
+                    VectorHelperKind::L2Norm => l2_norm_diff(&query_vec, &doc_vec),
+                },
+                None => 0.0,
+            };
+            extra_params.push((helper.param_key.clone(), ScriptParam::Float(sim)));
+        }
+
+        let val = bridge.with_provider(|provider| {
+            self.eval_on_provider(Some(provider), Some(sec), base_score, &extra_params, None)
+        })?;
+
+        let score = val.as_f64().ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!("script_score must return a numeric value, got {val:?}"),
+        })?;
+        if !score.is_finite() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("script_score returned non-finite value: {score}"),
+            });
+        }
+        if !allow_negative && score < 0.0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "script score function must not produce negative scores, got {score}"
+                ),
+            });
+        }
+        Ok(score)
+    }
+
+    /// Evaluates a boolean `script` filter on the currently loaded document in `bridge`.
+    pub fn eval_filter_on_bridge(
+        &mut self,
+        bridge: &SegmentDocValuesBridge<'_>,
+        sec: &SecurityContext,
+    ) -> QuorixResult<bool> {
+        let val = bridge.with_provider(|provider| {
+            self.eval_on_provider(Some(provider), Some(sec), 0.0, &[], None)
+        })?;
+        val.as_bool().ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!("script filter must return a boolean value, got {val:?}"),
+        })
+    }
+
+    /// Evaluates a `script_fields` / `_script` sort / value-source script on the currently loaded
+    /// document in `bridge`.
+    pub fn eval_value_on_bridge(
+        &mut self,
+        bridge: &SegmentDocValuesBridge<'_>,
+        sec: &SecurityContext,
+        base_score: f32,
+        state: Option<&ScriptValue>,
+    ) -> QuorixResult<ScriptValue> {
+        self.eval_value_on_bridge_with_source(bridge, sec, base_score, state, None)
+    }
+
+    /// Evaluates a `script_fields` script on the currently loaded document in `bridge`, lazily
+    /// hydrating `params._source` when `self.references_source()` is `true` and `source_bytes` is
+    /// `Some`.
+    pub fn eval_value_on_bridge_with_source(
+        &mut self,
+        bridge: &SegmentDocValuesBridge<'_>,
+        sec: &SecurityContext,
+        base_score: f32,
+        state: Option<&ScriptValue>,
+        source_bytes: Option<&[u8]>,
+    ) -> QuorixResult<ScriptValue> {
+        bridge.with_provider(|provider| {
+            self.eval_on_provider_with_source(
+                Some(provider),
+                Some(sec),
+                base_score,
+                &[],
+                state,
+                source_bytes,
+                None,
+            )
+        })
+    }
+
+    /// Evaluates a Painless script without a doc-values provider (e.g. `init_script`,
+    /// `combine_script`, `reduce_script`, `bucket_script`, `bucket_selector`).
+    pub fn eval_with_params(
+        &mut self,
+        extra_params: &[(String, ScriptParam)],
+        state: Option<&ScriptValue>,
+    ) -> QuorixResult<ScriptValue> {
+        self.eval_on_provider(None, None, 0.0, extra_params, state)
+    }
+
+    /// Executes an aggregation `state`-mutating script (such as `scripted_metric` `init_script`
+    /// or `map_script`) and returns the updated `state` [`ScriptValue`].
+    pub fn eval_state_mutating(
+        &mut self,
+        provider: Option<&dyn DocValuesProvider>,
+        security: Option<&SecurityContext>,
+        state: &ScriptValue,
+    ) -> QuorixResult<ScriptValue> {
+        self.arena.reset();
+        let params_dv = build_params_map(&mut self.arena, &self.params, &[])?;
+        let state_dv = state.to_def_value(&mut self.arena)?;
+
+        let mut inputs = Tier0Inputs::new()
+            .with_params(params_dv)
+            .with_state(state_dv);
+        if let Some(p) = provider {
+            inputs = inputs.with_doc_values(p);
+        }
+        if let Some(sec) = security {
+            inputs = inputs.with_security(sec);
+        }
+
+        self.tracker.record_call();
+        self.tracker.record_docs(1);
+
+        let run_tier1 = self.tier1_allowed(provider);
+        let _output = if run_tier1 && let Some(ref t1) = self.tier1 {
+            self.used_tier1 = true;
+            self.jit
+                .execute(t1, &mut self.arena, &inputs)
+                .map_err(map_script_err)?
+        } else {
+            self.vm
+                .execute(&self.tier0, &mut self.arena, &inputs)
+                .map_err(map_script_err)?
+        };
+
+        Ok(ScriptValue::from_def_value(state_dv, &self.arena))
+    }
+}
+
+fn build_params_map(
+    arena: &mut ScriptArena,
+    base: &BTreeMap<String, ScriptParam>,
+    extra: &[(String, ScriptParam)],
+) -> QuorixResult<DefValue> {
+    let m = arena.alloc_map().map_err(map_script_err)?;
+    let handle = m.as_chunk_ref().ok_or_else(|| QuorixError::Internal {
+        reason: "allocated params map missing chunk handle".to_owned(),
+        caused_by: None,
+    })?;
+    for (k, v) in base {
+        let key_dv = arena.alloc_str(k).map_err(map_script_err)?;
+        let val_dv = v.to_def_value(arena)?;
+        arena
+            .map_insert(handle, key_dv, val_dv)
+            .map_err(map_script_err)?;
+    }
+    for (k, v) in extra {
+        let key_dv = arena.alloc_str(k).map_err(map_script_err)?;
+        let val_dv = v.to_def_value(arena)?;
+        arena
+            .map_insert(handle, key_dv, val_dv)
+            .map_err(map_script_err)?;
+    }
+    Ok(m)
+}
+
+fn map_script_err(err: impl std::fmt::Display) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: format!("painless runtime error: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_math_helpers_compute_expected_values() {
+        let a = [1.0, 2.0, 3.0];
+        let b = [1.0, 2.0, 3.0];
+        assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-12);
+        assert!((dot_product(&a, &b) - 14.0).abs() < 1e-12);
+        assert!((l2_norm_diff(&a, &b)).abs() < 1e-12);
+        assert!((l2_norm_diff(&[0.0, 0.0], &[3.0, 4.0]) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rewrite_vector_helpers_replaces_calls() {
+        let (rewritten, helpers) =
+            rewrite_vector_helpers("cosineSimilarity(params.query_value, doc['vec']) + 1.0");
+        assert_eq!(rewritten, "params.__qvec_0 + 1.0");
+        assert_eq!(helpers.len(), 1);
+        assert_eq!(helpers[0].query_param_name, "query_value");
+        assert_eq!(helpers[0].doc_field_name, "vec");
+    }
+
+    #[test]
+    fn extract_doc_field_refs_deduplicates_fields() {
+        let fields = extract_doc_field_refs(
+            "doc['weight'].value + doc[\"price\"].value + doc['weight'].value",
+        );
+        assert_eq!(fields, vec!["weight".to_owned(), "price".to_owned()]);
+    }
+}

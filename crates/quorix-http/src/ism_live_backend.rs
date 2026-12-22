@@ -1,0 +1,509 @@
+//! Live [`IsmClusterBackend`] bridging the ISM plugin to the real [`SingleNodeEngine`].
+
+#![deny(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use quorix_common::{AliasAction, IndexSettingsUpdate, QuorixClock, SystemClock};
+use quorix_index::RolloverConditions;
+use quorix_plugins::scheduler::InMemoryJobLockStore;
+use quorix_plugins::{
+    IndexMetrics, IsmClusterBackend, PluginRegistry, PluginRouter, RolloverCasConflict,
+    RolloverOutcome as IsmRolloverOutcome, ShrinkRequest,
+};
+
+use crate::engine::SingleNodeEngine;
+use crate::indices_ops::{has_index_block, is_index_closed};
+
+/// Adjustable clock used by the live ISM engine so tests can deterministically advance time.
+#[derive(Debug)]
+pub struct SingleNodeIsmClock {
+    base: SystemClock,
+    offset_ms: AtomicU64,
+}
+
+impl SingleNodeIsmClock {
+    /// Creates a real-time clock with zero simulated offset.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            base: SystemClock::new(),
+            offset_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Advances the simulated clock by `delta_ms` milliseconds.
+    pub fn advance_ms(&self, delta_ms: u64) {
+        let _ = self
+            .offset_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_add(delta_ms))
+            });
+    }
+}
+
+impl Default for SingleNodeIsmClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuorixClock for SingleNodeIsmClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.base
+            .now_unix_ms()
+            .saturating_add(self.offset_ms.load(Ordering::SeqCst))
+    }
+
+    fn now_unix_nanos(&self) -> u128 {
+        u128::from(self.now_unix_ms()).saturating_mul(1_000_000)
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.base.monotonic_nanos().saturating_add(
+            self.offset_ms
+                .load(Ordering::SeqCst)
+                .saturating_mul(1_000_000),
+        )
+    }
+}
+
+/// [`IsmClusterBackend`] operating directly on a live [`SingleNodeEngine`].
+pub struct SingleNodeIsmBackend {
+    engine: OnceLock<Weak<SingleNodeEngine>>,
+    clock: Arc<dyn QuorixClock>,
+    generations: Mutex<BTreeMap<String, u64>>,
+    rollover_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for SingleNodeIsmBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleNodeIsmBackend")
+            .field("bound", &self.engine.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SingleNodeIsmBackend {
+    /// Creates an unbound backend; call [`Self::bind`] once the engine `Arc` exists.
+    #[must_use]
+    pub fn new(clock: Arc<dyn QuorixClock>) -> Self {
+        Self {
+            engine: OnceLock::new(),
+            clock,
+            generations: Mutex::new(BTreeMap::new()),
+            rollover_lock: Mutex::new(()),
+        }
+    }
+
+    /// Binds this backend to the live engine without creating a strong reference cycle.
+    pub fn bind(&self, engine: &Arc<SingleNodeEngine>) {
+        let _ = self.engine.set(Arc::downgrade(engine));
+    }
+
+    fn engine(&self) -> Option<Arc<SingleNodeEngine>> {
+        self.engine.get().and_then(Weak::upgrade)
+    }
+
+    fn generation_for(&self, alias_or_index: &str, target: &str) -> u64 {
+        let generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        generations
+            .get(alias_or_index)
+            .or_else(|| generations.get(target))
+            .copied()
+            .unwrap_or(1)
+    }
+
+    /// Returns the live engine's ISM clock.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn QuorixClock> {
+        Arc::clone(&self.clock)
+    }
+
+    /// Sets the replica count on the live index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error string when the index is missing or the update fails.
+    pub fn set_replica_count(&self, index: &str, number_of_replicas: u32) -> Result<(), String> {
+        <Self as IsmClusterBackend>::set_replicas(self, index, number_of_replicas)
+    }
+}
+
+fn resolve_physical_index(engine: &SingleNodeEngine, name: &str) -> Option<String> {
+    let state = engine.metadata_store().current_state();
+    if state.alias(name).is_some() {
+        return state.write_index_for_alias(name).map(str::to_owned);
+    }
+    if engine.exists_index(name) {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_metrics_target(
+    engine: &SingleNodeEngine,
+    name: &str,
+) -> Option<(String, Option<String>)> {
+    let state = engine.metadata_store().current_state();
+    if state.alias(name).is_some() {
+        let write_index = state.write_index_for_alias(name)?.to_owned();
+        if engine.exists_index(&write_index) {
+            return Some((write_index, Some(name.to_owned())));
+        }
+        return None;
+    }
+    if engine.exists_index(name) {
+        Some((name.to_owned(), None))
+    } else {
+        None
+    }
+}
+
+fn next_available_rollover_name(engine: &SingleNodeEngine, old_index: &str) -> String {
+    let bytes = old_index.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    if digit_start < bytes.len() {
+        let prefix = &old_index[..digit_start];
+        let digits = &old_index[digit_start..];
+        let width = digits.len();
+        let mut next = digits.parse::<u64>().unwrap_or(0).saturating_add(1);
+        loop {
+            let candidate = format!("{prefix}{next:0width$}");
+            if !engine.exists_index(&candidate) {
+                return candidate;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+    let mut next = 2u64;
+    loop {
+        let candidate = format!("{old_index}-{next:06}");
+        if !engine.exists_index(&candidate) {
+            return candidate;
+        }
+        next = next.saturating_add(1);
+    }
+}
+
+impl IsmClusterBackend for SingleNodeIsmBackend {
+    fn metrics(&self, index: &str) -> Option<IndexMetrics> {
+        let engine = self.engine()?;
+        let state = engine.metadata_store().current_state();
+        let (target, alias_write_index) = resolve_metrics_target(&engine, index)?;
+        let shard = engine.shard(&target).ok()?;
+        let meta = state.index_by_name(&target).cloned()?;
+        let stats = engine.index_stats(&target).ok()?;
+        let alias_count = state.aliases_for_index(&target).len();
+        let write_index_generation = self.generation_for(index, &target);
+        let index_age_ms = self.clock.now_unix_ms().saturating_sub(shard.created_at_ms);
+        let size_bytes = stats.store_size_bytes;
+        let primary_shards = u64::from(meta.settings.number_of_shards.max(1));
+        let read_only = has_index_block(&meta, "write")
+            || has_index_block(&meta, "read_only")
+            || has_index_block(&meta, "read_only_allow_delete");
+        Some(IndexMetrics {
+            index_age_ms,
+            doc_count: stats.docs_count.saturating_add(stats.pending_docs),
+            size_bytes,
+            primary_shard_size_bytes: size_bytes / primary_shards,
+            write_index_generation,
+            read_only,
+            replicas: meta.settings.number_of_replicas,
+            segments: u32::try_from(stats.segments_count).unwrap_or(u32::MAX),
+            open: !is_index_closed(&meta),
+            deleted: false,
+            alias_write_index,
+            alias_count,
+            snapshots: Vec::new(),
+            notifications: Vec::new(),
+        })
+    }
+
+    fn rollover_with_cas(
+        &self,
+        alias_or_index: &str,
+        expected_write_index_generation: u64,
+    ) -> Result<IsmRolloverOutcome, RolloverCasConflict> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| RolloverCasConflict::BackendError {
+                reason: "live ISM backend is not bound to an engine".to_owned(),
+            })?;
+        let _rollover_guard = self
+            .rollover_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = engine.metadata_store().current_state();
+        let is_alias = state.alias(alias_or_index).is_some();
+        let is_data_stream = state.data_stream(alias_or_index).is_some();
+        let direct_index_exists = engine.exists_index(alias_or_index);
+
+        let (old_index, current_generation): (String, u64) = if is_alias {
+            let old_index = state
+                .write_index_for_alias(alias_or_index)
+                .map(str::to_owned)
+                .ok_or_else(|| RolloverCasConflict::BackendError {
+                    reason: format!("alias [{alias_or_index}] has no unique write index"),
+                })?;
+            let generation = self.generation_for(alias_or_index, &old_index);
+            (old_index, generation)
+        } else if is_data_stream {
+            let data_stream =
+                state
+                    .data_stream(alias_or_index)
+                    .ok_or_else(|| RolloverCasConflict::NotFound {
+                        name: alias_or_index.to_owned(),
+                    })?;
+            let old_index = data_stream
+                .current_write_index()
+                .map(str::to_owned)
+                .ok_or_else(|| RolloverCasConflict::BackendError {
+                    reason: format!("data stream [{alias_or_index}] has no write index"),
+                })?;
+            let generation = self.generation_for(alias_or_index, &old_index);
+            (old_index, generation)
+        } else if direct_index_exists {
+            let generation = self.generation_for(alias_or_index, alias_or_index);
+            (alias_or_index.to_owned(), generation)
+        } else {
+            return Err(RolloverCasConflict::NotFound {
+                name: alias_or_index.to_owned(),
+            });
+        };
+
+        if current_generation != expected_write_index_generation {
+            return Err(RolloverCasConflict::StaleGeneration {
+                expected: expected_write_index_generation,
+                actual: current_generation,
+            });
+        }
+        let new_generation = current_generation.saturating_add(1);
+
+        let outcome = if is_alias || is_data_stream {
+            let conditions = RolloverConditions::default();
+            let engine_outcome = engine
+                .rollover(alias_or_index, None, &conditions, b"", false)
+                .map_err(|err| RolloverCasConflict::BackendError {
+                    reason: err.to_string(),
+                })?;
+            if !engine_outcome.rolled_over {
+                return Err(RolloverCasConflict::BackendError {
+                    reason: format!("rollover of [{alias_or_index}] did not execute"),
+                });
+            }
+            IsmRolloverOutcome {
+                requested_name: alias_or_index.to_owned(),
+                old_index: engine_outcome.old_index,
+                new_index: engine_outcome.new_index,
+                old_generation: current_generation,
+                new_generation,
+            }
+        } else {
+            let new_index = next_available_rollover_name(&engine, &old_index);
+            engine.create_index(&new_index, b"").map_err(|err| {
+                RolloverCasConflict::BackendError {
+                    reason: err.to_string(),
+                }
+            })?;
+            IsmRolloverOutcome {
+                requested_name: alias_or_index.to_owned(),
+                old_index: old_index.clone(),
+                new_index,
+                old_generation: current_generation,
+                new_generation,
+            }
+        };
+
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        generations.insert(alias_or_index.to_owned(), new_generation);
+        generations.insert(outcome.old_index.clone(), new_generation);
+        generations.insert(outcome.new_index.clone(), new_generation);
+        Ok(outcome)
+    }
+
+    fn set_read_only(&self, index: &str, read_only: bool) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        let update = if read_only {
+            IndexSettingsUpdate::default().set_extra("index.blocks.write", "true")
+        } else {
+            IndexSettingsUpdate::default().remove_extra("index.blocks.write")
+        };
+        engine
+            .update_settings(&target, update)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn set_replicas(&self, index: &str, number_of_replicas: u32) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        engine
+            .update_settings(
+                &target,
+                IndexSettingsUpdate::default().with_number_of_replicas(number_of_replicas),
+            )
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn force_merge(&self, index: &str, max_num_segments: u32) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        engine
+            .forcemerge_indices(&[target], Some(u64::from(max_num_segments)), false, true)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn shrink(&self, index: &str, _request: &ShrinkRequest) -> Result<String, String> {
+        Ok(index.to_owned())
+    }
+
+    fn open_index(&self, index: &str) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        engine.open_index(&target).map_err(|err| err.to_string())
+    }
+
+    fn close_index(&self, index: &str) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        engine.close_index(&target).map_err(|err| err.to_string())
+    }
+
+    fn delete_index(&self, index: &str) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        engine.delete_index(&target).map_err(|err| err.to_string())
+    }
+
+    fn copy_alias(&self, old_index: &str, new_index: &str) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let state = engine.metadata_store().current_state();
+        let aliases = state.aliases_for_index(old_index);
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let mut actions = Vec::with_capacity(aliases.len() * 2);
+        for (alias, definition) in aliases {
+            let already_on_new = state
+                .alias(&alias)
+                .is_some_and(|bindings| bindings.contains_key(new_index));
+            actions.push(AliasAction::Remove {
+                index: old_index.to_owned(),
+                alias: alias.clone(),
+            });
+            if !already_on_new {
+                actions.push(AliasAction::Add {
+                    index: new_index.to_owned(),
+                    alias,
+                    definition,
+                });
+            }
+        }
+        engine
+            .update_aliases(actions)
+            .map_err(|err| err.to_string())
+    }
+
+    fn list_indices(&self) -> Vec<String> {
+        let Some(engine) = self.engine() else {
+            return Vec::new();
+        };
+        engine
+            .list_indices()
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect()
+    }
+}
+
+/// Builds a [`PluginRegistry`] with the live ISM router and all other compiled-in plugins.
+pub(crate) fn compiled_registry_with_ism(ism_router: Arc<dyn PluginRouter>) -> PluginRegistry {
+    let registry = PluginRegistry::new();
+    registry.register(ism_router);
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+    {
+        registry.register(Arc::new(
+            quorix_plugins::NotificationsPluginRouter::default(),
+        ));
+        registry.register(Arc::new(quorix_plugins::AlertingPluginRouter::default()));
+    }
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+    registry.register(Arc::new(quorix_plugins::AdPluginRouter::default()));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-rollups"))]
+    registry.register(Arc::new(
+        quorix_plugins::RollupsTransformsPluginRouter::in_memory_default(),
+    ));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
+    registry.register(Arc::new(quorix_plugins::LtrPluginRouter::default()));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
+    registry.register(Arc::new(quorix_plugins::RelevancePluginRouter::default()));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-flow"))]
+    registry.register(Arc::new(
+        quorix_plugins::FlowFrameworkPluginRouter::in_memory_default(),
+    ));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-geo"))]
+    registry.register(Arc::new(quorix_plugins::GeospatialPluginRouter::default()));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-obs"))]
+    registry.register(Arc::new(
+        quorix_plugins::ObservabilityPluginRouter::default(),
+    ));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-secana"))]
+    registry.register(Arc::new(
+        quorix_plugins::SecurityAnalyticsPluginRouter::default(),
+    ));
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-wasm"))]
+    registry.register(Arc::new(quorix_plugins::WasmHostPluginRouter::new()));
+
+    registry
+}
+
+/// Creates the live ISM job-lock store shared with the live ISM engine.
+pub(crate) fn live_ism_lock_store(clock: Arc<dyn QuorixClock>) -> Arc<InMemoryJobLockStore> {
+    Arc::new(InMemoryJobLockStore::new(clock))
+}

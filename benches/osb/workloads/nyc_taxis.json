@@ -1,0 +1,33 @@
+{
+  "track": "nyc_taxis",
+  "description": "Canonical OSB nyc_taxis structured trip analytics workload",
+  "index": "nyc_taxis",
+  "mappings": {
+    "properties": {
+      "pickup_datetime": { "type": "date" },
+      "dropoff_datetime": { "type": "date" },
+      "passenger_count": { "type": "long" },
+      "trip_distance": { "type": "double" },
+      "fare_amount": { "type": "double" },
+      "tip_amount": { "type": "double" },
+      "total_amount": { "type": "double" },
+      "payment_type": { "type": "keyword" },
+      "cab_color": { "type": "keyword" },
+      "pickup_location": { "type": "geo_point" }
+    }
+  },
+  "operations": [
+    "bulk",
+    "range_total_amount",
+    "date_histogram",
+    "terms_payment_type",
+    "stats_and_percentiles",
+    "desc_sort_tip_amount"
+  ],
+  "kpi_targets": {
+    "min_qps_speedup": 2.0,
+    "min_bulk_speedup": 2.0,
+    "max_rss_ratio": 0.3333333333,
+    "max_p99_ratio": 0.5
+  }
+}

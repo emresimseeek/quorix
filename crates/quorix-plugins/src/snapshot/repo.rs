@@ -1,0 +1,787 @@
+//! Snapshot repository registry supporting `fs`, `s3`, `gcs`, `azure`, and `sim` backends
+//! over [`QuorixObjectStore`].
+
+#![deny(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use quorix_common::{QuorixClock, SystemClock};
+use quorix_ml::SsrfPolicy;
+use quorix_storage::{
+    CloudObjectStore, ObjectStoreBackendConfig, ObjectStoreError, PutCasMode, QuorixObjectStore,
+    SimObjectStore,
+};
+
+use crate::snapshot::json::{SnapJson, escape_json};
+
+const REDACTED_SETTING: &str = "[REDACTED]";
+
+fn is_sensitive_setting(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "secret_access_key"
+            | "aws_secret_access_key"
+            | "session_token"
+            | "aws_session_token"
+            | "access_key"
+            | "secret_key"
+            | "sas_token"
+            | "password"
+            | "token"
+            | "service_account_key"
+            | "credentials"
+    )
+}
+
+fn validate_repo_location(
+    name: &str,
+    location: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, RepositoryError> {
+    if allowed_roots.is_empty() {
+        return Err(RepositoryError::Invalid(format!(
+            "[{name}] location [{location}] doesn't match any of the locations specified by path.repo because this setting is empty"
+        )));
+    }
+    let raw = Path::new(location);
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(RepositoryError::Invalid(format!(
+            "[{name}] location [{location}] must not contain parent directory traversal ('..')"
+        )));
+    }
+    let normalized = normalize_path_allowing_missing(raw).map_err(|e| {
+        RepositoryError::Invalid(format!(
+            "[{name}] failed to resolve location [{location}]: {e}"
+        ))
+    })?;
+    for root in allowed_roots {
+        let Ok(canon_root) = normalize_path_allowing_missing(root) else {
+            continue;
+        };
+        if normalized.starts_with(&canon_root) {
+            return Ok(normalized);
+        }
+    }
+    Err(RepositoryError::Invalid(format!(
+        "[{name}] location [{location}] doesn't match any of the locations specified by path.repo"
+    )))
+}
+
+fn normalize_path_allowing_missing(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(file_name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(file_name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing)?;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn validate_s3_endpoint(
+    name: &str,
+    endpoint: &str,
+    allow_private_for_tests: bool,
+) -> Result<(), RepositoryError> {
+    let policy = if allow_private_for_tests {
+        SsrfPolicy::for_tests_with_patterns(std::iter::empty::<&str>())
+    } else {
+        SsrfPolicy::from_patterns(std::iter::empty::<&str>())
+    }
+    .map_err(|e| RepositoryError::Invalid(e.to_string()))?;
+
+    policy.validate_url(endpoint).map_err(|e| {
+        RepositoryError::Invalid(format!("[{name}] invalid S3 endpoint [{endpoint}]: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Supported snapshot repository backend types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepositoryType {
+    /// Local filesystem repository (`fs`).
+    Fs,
+    /// Amazon S3 or S3-compatible repository (`s3`).
+    S3,
+    /// Google Cloud Storage repository (`gcs`).
+    Gcs,
+    /// Azure Blob Storage repository (`azure`).
+    Azure,
+    /// Deterministic in-memory [`SimObjectStore`] repository (`sim`).
+    Sim,
+}
+
+impl RepositoryType {
+    /// Parses a repository `type` string from REST payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string for unsupported repository types.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fs" | "local" => Ok(Self::Fs),
+            "s3" => Ok(Self::S3),
+            "gcs" => Ok(Self::Gcs),
+            "azure" => Ok(Self::Azure),
+            "sim" | "memory" | "in_memory" => Ok(Self::Sim),
+            other => Err(format!("unknown repository type [{other}]")),
+        }
+    }
+
+    /// Returns the OpenSearch canonical type string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fs => "fs",
+            Self::S3 => "s3",
+            Self::Gcs => "gcs",
+            Self::Azure => "azure",
+            Self::Sim => "sim",
+        }
+    }
+}
+
+impl fmt::Display for RepositoryType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Registered snapshot repository metadata and backing [`QuorixObjectStore`].
+#[derive(Clone)]
+pub struct SnapshotRepository {
+    /// Repository name.
+    pub name: String,
+    /// Backend type (`fs`, `s3`, `gcs`, `azure`, `sim`).
+    pub repo_type: RepositoryType,
+    /// Key-value settings map preserved for `GET /_snapshot/{repository}`.
+    pub settings: BTreeMap<String, String>,
+    /// Optional key prefix inside the bucket/container (`base_path`).
+    pub base_path: String,
+    /// Backing object store implementation.
+    pub store: Arc<dyn QuorixObjectStore>,
+}
+
+impl fmt::Debug for SnapshotRepository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotRepository")
+            .field("name", &self.name)
+            .field("repo_type", &self.repo_type)
+            .field("base_path", &self.base_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SnapshotRepository {
+    /// Normalizes a logical object key under this repository's `base_path`.
+    #[must_use]
+    pub fn object_key(&self, relative: &str) -> String {
+        let rel = relative.trim_matches('/');
+        if self.base_path.is_empty() {
+            rel.to_owned()
+        } else if rel.is_empty() {
+            self.base_path.clone()
+        } else {
+            format!("{}/{rel}", self.base_path)
+        }
+    }
+
+    /// Serializes this repository descriptor into the OpenSearch JSON shape with secrets redacted.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"type\":\"");
+        out.push_str(self.repo_type.as_str());
+        out.push_str("\",\"settings\":{");
+        for (i, (k, v)) in self.settings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json(k));
+            out.push_str("\":\"");
+            if is_sensitive_setting(k) {
+                out.push_str(REDACTED_SETTING);
+            } else {
+                out.push_str(&escape_json(v));
+            }
+            out.push('"');
+        }
+        out.push_str("}}");
+        out
+    }
+}
+
+/// Verified node entry returned by `POST /_snapshot/{repository}/_verify`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNode {
+    /// Node identifier.
+    pub id: String,
+    /// Node display name.
+    pub name: String,
+}
+
+/// Result of `POST /_snapshot/{repository}/_verify`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryVerifyResult {
+    /// Nodes that passed the write/read/delete probe.
+    pub nodes: Vec<VerifiedNode>,
+}
+
+/// Result of `POST /_snapshot/{repository}/_cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryCleanupResult {
+    /// Number of unreferenced content-addressed blobs deleted.
+    pub deleted_blobs: usize,
+    /// Total bytes reclaimed from deleted blobs.
+    pub deleted_bytes: u64,
+    /// Blob hashes retained because at least one snapshot manifest references them.
+    pub retained_blobs: usize,
+}
+
+/// Errors produced by repository registry operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepositoryError {
+    /// Repository does not exist (`404 repository_missing_exception`).
+    Missing(String),
+    /// Invalid repository definition (`400 repository_exception`).
+    Invalid(String),
+    /// Backing object store failed (`500 repository_verification_exception`).
+    Store(String),
+}
+
+impl RepositoryError {
+    /// Maps this error to an OpenSearch HTTP status code.
+    #[must_use]
+    pub const fn status_code(&self) -> u16 {
+        match self {
+            Self::Missing(_) => 404,
+            Self::Invalid(_) => 400,
+            Self::Store(_) => 500,
+        }
+    }
+
+    /// Maps this error to an OpenSearch exception type string.
+    #[must_use]
+    pub const fn error_type(&self) -> &'static str {
+        match self {
+            Self::Missing(_) => "repository_missing_exception",
+            Self::Invalid(_) => "repository_exception",
+            Self::Store(_) => "repository_verification_exception",
+        }
+    }
+}
+
+impl fmt::Display for RepositoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(name) => write!(f, "[{name}] missing"),
+            Self::Invalid(msg) | Self::Store(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for RepositoryError {}
+
+impl From<ObjectStoreError> for RepositoryError {
+    fn from(err: ObjectStoreError) -> Self {
+        Self::Store(err.to_string())
+    }
+}
+
+/// Thread-safe registry of snapshot repositories.
+pub struct RepositoryRegistry {
+    clock: Arc<dyn QuorixClock>,
+    node_id: String,
+    node_name: String,
+    allowed_repo_paths: RwLock<Vec<PathBuf>>,
+    allow_private_s3_endpoints_for_tests: bool,
+    repos: RwLock<BTreeMap<String, SnapshotRepository>>,
+}
+
+impl fmt::Debug for RepositoryRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<String> = self
+            .repos
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        f.debug_struct("RepositoryRegistry")
+            .field("node_id", &self.node_id)
+            .field("repos", &names)
+            .finish()
+    }
+}
+
+impl Default for RepositoryRegistry {
+    fn default() -> Self {
+        Self::new(
+            Arc::new(SystemClock::new()),
+            "quorix-node-1",
+            "quorix-node-1",
+        )
+    }
+}
+
+impl RepositoryRegistry {
+    /// Creates an empty [`RepositoryRegistry`] with no `path.repo` roots allowed by default.
+    #[must_use]
+    pub fn new(
+        clock: Arc<dyn QuorixClock>,
+        node_id: impl Into<String>,
+        node_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            clock,
+            node_id: node_id.into(),
+            node_name: node_name.into(),
+            allowed_repo_paths: RwLock::new(Vec::new()),
+            allow_private_s3_endpoints_for_tests: false,
+            repos: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Configures the `path.repo` allowlist for `fs` snapshot repositories.
+    #[must_use]
+    pub fn with_allowed_repo_paths(self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.set_allowed_repo_paths(paths);
+        self
+    }
+
+    /// Updates the `path.repo` allowlist for `fs` snapshot repositories.
+    pub fn set_allowed_repo_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut guard = self
+            .allowed_repo_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = paths.into_iter().collect();
+    }
+
+    /// Explicitly allows loopback/private S3 endpoints (intended for local mock tests only).
+    #[must_use]
+    pub fn with_allow_private_s3_endpoints_for_tests(mut self, allow: bool) -> Self {
+        self.allow_private_s3_endpoints_for_tests = allow;
+        self
+    }
+
+    /// Registers a pre-built repository backed by any [`QuorixObjectStore`].
+    pub fn register_with_store(
+        &self,
+        name: impl Into<String>,
+        repo_type: RepositoryType,
+        settings: BTreeMap<String, String>,
+        store: Arc<dyn QuorixObjectStore>,
+    ) -> SnapshotRepository {
+        let name = name.into();
+        let base_path = settings
+            .get("base_path")
+            .map(|p| p.trim_matches('/').to_owned())
+            .unwrap_or_default();
+        let repo = SnapshotRepository {
+            name: name.clone(),
+            repo_type,
+            settings,
+            base_path,
+            store,
+        };
+        self.repos
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name, repo.clone());
+        repo
+    }
+
+    /// Parses an OpenSearch repository JSON body and creates/replaces `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError::Invalid`] if the type or settings are invalid.
+    pub fn create_from_json(
+        &self,
+        name: &str,
+        body: &[u8],
+    ) -> Result<SnapshotRepository, RepositoryError> {
+        if name.trim().is_empty() {
+            return Err(RepositoryError::Invalid(
+                "repository name must not be empty".to_owned(),
+            ));
+        }
+        let parsed =
+            crate::snapshot::json::parse_snap_json(body).map_err(RepositoryError::Invalid)?;
+        let raw_type = parsed
+            .get("type")
+            .and_then(SnapJson::as_str)
+            .ok_or_else(|| {
+                RepositoryError::Invalid(format!("[{name}] repository type is missing"))
+            })?;
+        let repo_type = RepositoryType::parse(raw_type).map_err(RepositoryError::Invalid)?;
+
+        let mut settings = BTreeMap::new();
+        if let Some(obj) = parsed.get("settings").and_then(SnapJson::as_object) {
+            for (k, v) in obj {
+                let s = match v {
+                    SnapJson::String(s) => s.clone(),
+                    SnapJson::Bool(b) => b.to_string(),
+                    SnapJson::Number(n) => {
+                        if n.fract() == 0.0 {
+                            format!("{}", *n as i64)
+                        } else {
+                            n.to_string()
+                        }
+                    }
+                    other => other.to_json_string(),
+                };
+                settings.insert(k.clone(), s);
+            }
+        }
+
+        let store = self.build_store(name, repo_type, &settings)?;
+        Ok(self.register_with_store(name, repo_type, settings, store))
+    }
+
+    fn build_store(
+        &self,
+        name: &str,
+        repo_type: RepositoryType,
+        settings: &BTreeMap<String, String>,
+    ) -> Result<Arc<dyn QuorixObjectStore>, RepositoryError> {
+        match repo_type {
+            RepositoryType::Sim => Ok(Arc::new(SimObjectStore::with_seed(
+                Arc::clone(&self.clock),
+                0,
+            ))),
+            RepositoryType::Fs => {
+                let location = settings.get("location").ok_or_else(|| {
+                    RepositoryError::Invalid(format!(
+                        "[{name}] location property is required for [fs] repository"
+                    ))
+                })?;
+                let allowed = self
+                    .allowed_repo_paths
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let root = validate_repo_location(name, location, &allowed)?;
+                let config = ObjectStoreBackendConfig::Local { root };
+                let store = CloudObjectStore::from_config(&config)
+                    .map_err(|e| RepositoryError::Store(e.to_string()))?;
+                Ok(Arc::new(store))
+            }
+            RepositoryType::S3 => {
+                let bucket = settings.get("bucket").cloned().ok_or_else(|| {
+                    RepositoryError::Invalid(format!(
+                        "[{name}] bucket property is required for [s3] repository"
+                    ))
+                })?;
+                let region = settings
+                    .get("region")
+                    .cloned()
+                    .unwrap_or_else(|| "us-east-1".to_owned());
+                let endpoint = settings.get("endpoint").cloned();
+                if let Some(ref ep) = endpoint {
+                    validate_s3_endpoint(name, ep, self.allow_private_s3_endpoints_for_tests)?;
+                }
+                let access_key_id = settings.get("access_key_id").cloned();
+                let secret_access_key = settings.get("secret_access_key").cloned();
+                let allow_http = settings.get("allow_http").is_some_and(|v| v == "true");
+                let config = ObjectStoreBackendConfig::S3 {
+                    bucket,
+                    region,
+                    endpoint,
+                    access_key_id,
+                    secret_access_key,
+                    allow_http,
+                    express_one_zone: false,
+                };
+                let store = CloudObjectStore::from_config(&config)
+                    .map_err(|e| RepositoryError::Store(e.to_string()))?;
+                Ok(Arc::new(store))
+            }
+            RepositoryType::Gcs => {
+                let bucket = settings.get("bucket").cloned().ok_or_else(|| {
+                    RepositoryError::Invalid(format!(
+                        "[{name}] bucket property is required for [gcs] repository"
+                    ))
+                })?;
+                let service_account_path = settings.get("service_account_path").cloned();
+                let config = ObjectStoreBackendConfig::Gcs {
+                    bucket,
+                    service_account_path,
+                };
+                let store = CloudObjectStore::from_config(&config)
+                    .map_err(|e| RepositoryError::Store(e.to_string()))?;
+                Ok(Arc::new(store))
+            }
+            RepositoryType::Azure => {
+                let container = settings.get("container").cloned().ok_or_else(|| {
+                    RepositoryError::Invalid(format!(
+                        "[{name}] container property is required for [azure] repository"
+                    ))
+                })?;
+                let account = settings.get("account").cloned().ok_or_else(|| {
+                    RepositoryError::Invalid(format!(
+                        "[{name}] account property is required for [azure] repository"
+                    ))
+                })?;
+                let access_key = settings.get("access_key").cloned().ok_or_else(|| {
+                    RepositoryError::Invalid(format!(
+                        "[{name}] access_key property is required for [azure] repository"
+                    ))
+                })?;
+                let config = ObjectStoreBackendConfig::Azure {
+                    container,
+                    account,
+                    access_key,
+                };
+                let store = CloudObjectStore::from_config(&config)
+                    .map_err(|e| RepositoryError::Store(e.to_string()))?;
+                Ok(Arc::new(store))
+            }
+        }
+    }
+
+    /// Returns a single repository by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError::Missing`] when not registered.
+    pub fn get(&self, name: &str) -> Result<SnapshotRepository, RepositoryError> {
+        self.repos
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RepositoryError::Missing(name.to_owned()))
+    }
+
+    /// Lists all registered repositories sorted by name.
+    #[must_use]
+    pub fn list(&self) -> Vec<SnapshotRepository> {
+        self.repos
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Deletes a registered repository by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError::Missing`] when not registered.
+    pub fn delete(&self, name: &str) -> Result<SnapshotRepository, RepositoryError> {
+        self.repos
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name)
+            .ok_or_else(|| RepositoryError::Missing(name.to_owned()))
+    }
+
+    /// Performs a real write -> read -> verify -> delete probe against the repository's
+    /// [`QuorixObjectStore`] and returns the verified node list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if the repository is missing or the probe fails.
+    pub async fn verify(&self, name: &str) -> Result<RepositoryVerifyResult, RepositoryError> {
+        let repo = self.get(name)?;
+        let now = self.clock.now_unix_ms();
+        let probe_key = repo.object_key(&format!("tests-{now}/master.dat"));
+        let payload = format!("quorix-verify:{name}:{}:{now}", self.node_id).into_bytes();
+
+        repo.store
+            .put_bytes(&probe_key, payload.clone(), PutCasMode::Overwrite)
+            .await
+            .map_err(|e| RepositoryError::Store(format!("[{name}] verify put failed: {e}")))?;
+
+        let (read_back, _meta) = repo
+            .store
+            .get_bytes(&probe_key)
+            .await
+            .map_err(|e| RepositoryError::Store(format!("[{name}] verify get failed: {e}")))?;
+
+        if read_back != payload {
+            let _ = repo.store.delete(&probe_key).await;
+            return Err(RepositoryError::Store(format!(
+                "[{name}] verify payload mismatch"
+            )));
+        }
+
+        repo.store
+            .delete(&probe_key)
+            .await
+            .map_err(|e| RepositoryError::Store(format!("[{name}] verify delete failed: {e}")))?;
+
+        Ok(RepositoryVerifyResult {
+            nodes: vec![VerifiedNode {
+                id: self.node_id.clone(),
+                name: self.node_name.clone(),
+            }],
+        })
+    }
+
+    /// Garbage-collects unreferenced content-addressed blobs under `blobs/` for `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if listing or deleting fails.
+    pub async fn cleanup_unreferenced_blobs(
+        &self,
+        name: &str,
+        referenced_hashes: &BTreeSet<String>,
+    ) -> Result<RepositoryCleanupResult, RepositoryError> {
+        let repo = self.get(name)?;
+        let prefix = repo.object_key("blobs");
+        let objects = repo.store.list_prefix(&prefix).await?;
+        let mut deleted_blobs = 0usize;
+        let mut deleted_bytes = 0u64;
+        let mut retained_blobs = 0usize;
+
+        for obj in objects {
+            let hash = obj.path.rsplit('/').next().unwrap_or(&obj.path);
+            if referenced_hashes.contains(hash) {
+                retained_blobs += 1;
+                continue;
+            }
+            repo.store.delete(&obj.path).await?;
+            deleted_blobs += 1;
+            deleted_bytes = deleted_bytes.saturating_add(obj.size);
+        }
+
+        Ok(RepositoryCleanupResult {
+            deleted_blobs,
+            deleted_bytes,
+            retained_blobs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_repo_enforces_path_repo_allowlist_and_blocks_traversal() {
+        let base =
+            std::env::temp_dir().join(format!("quorix-snap-repo-test-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed).expect("create allowed");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        // Unconfigured path.repo rejects all fs repositories.
+        let unconfigured = RepositoryRegistry::default();
+        let body = format!(
+            r#"{{"type":"fs","settings":{{"location":"{}"}}}}"#,
+            allowed.display()
+        );
+        let err = unconfigured
+            .create_from_json("r0", body.as_bytes())
+            .expect_err("unconfigured path.repo must fail");
+        assert!(err.to_string().contains("path.repo"));
+
+        // Configured path.repo allows child dir, rejects traversal and outside dirs.
+        let reg = RepositoryRegistry::default().with_allowed_repo_paths(vec![allowed.clone()]);
+        let child = allowed.join("sub");
+        let ok_body = format!(
+            r#"{{"type":"fs","settings":{{"location":"{}"}}}}"#,
+            child.display()
+        );
+        assert!(reg.create_from_json("ok", ok_body.as_bytes()).is_ok());
+
+        let trav_body = format!(
+            r#"{{"type":"fs","settings":{{"location":"{}/../outside"}}}}"#,
+            allowed.display()
+        );
+        assert!(reg.create_from_json("trav", trav_body.as_bytes()).is_err());
+
+        let out_body = format!(
+            r#"{{"type":"fs","settings":{{"location":"{}"}}}}"#,
+            outside.display()
+        );
+        let out_err = reg
+            .create_from_json("out", out_body.as_bytes())
+            .expect_err("outside path.repo must fail");
+        assert!(
+            out_err.to_string().contains(&format!(
+                "[out] location [{}] doesn't match any of the locations specified by path.repo",
+                outside.display()
+            )),
+            "unexpected error: {out_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s3_repo_rejects_ssrf_endpoints() {
+        let reg = RepositoryRegistry::default();
+        for bad_endpoint in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:9000",
+            "http://localhost:9000",
+            "http://10.0.0.1:9000",
+            "http://user:pass@s3.example.com",
+            "file:///etc/passwd",
+        ] {
+            let body = format!(
+                r#"{{"type":"s3","settings":{{"bucket":"b","endpoint":"{bad_endpoint}","allow_http":"true"}}}}"#
+            );
+            let err = reg
+                .create_from_json("bad", body.as_bytes())
+                .expect_err("SSRF endpoint must be rejected");
+            assert_eq!(err.status_code(), 400, "endpoint {bad_endpoint}: {err}");
+        }
+    }
+
+    #[test]
+    fn snapshot_repo_json_and_debug_redact_secrets() {
+        let reg = RepositoryRegistry::default();
+        let mut settings = BTreeMap::new();
+        settings.insert("bucket".to_owned(), "my-bucket".to_owned());
+        settings.insert("access_key_id".to_owned(), "AKIAEXAMPLE".to_owned());
+        settings.insert(
+            "secret_access_key".to_owned(),
+            "SUPER-SECRET-VALUE-123".to_owned(),
+        );
+        settings.insert("session_token".to_owned(), "TOKEN-SECRET-456".to_owned());
+        let repo = reg.register_with_store(
+            "s3-repo",
+            RepositoryType::S3,
+            settings,
+            Arc::new(SimObjectStore::with_seed(Arc::new(SystemClock::new()), 0)),
+        );
+
+        let json = repo.to_json();
+        assert!(!json.contains("SUPER-SECRET-VALUE-123"));
+        assert!(!json.contains("TOKEN-SECRET-456"));
+        assert!(json.contains("\"secret_access_key\":\"[REDACTED]\""));
+        assert!(json.contains("\"session_token\":\"[REDACTED]\""));
+        assert!(json.contains("\"bucket\":\"my-bucket\""));
+
+        let dbg = format!("{repo:?}");
+        assert!(!dbg.contains("SUPER-SECRET-VALUE-123"));
+        assert!(!dbg.contains("TOKEN-SECRET-456"));
+    }
+}

@@ -1,0 +1,3745 @@
+//! Zero-DOM streaming `sonic-rs` SAX document flattener, OpenSearch 3.10.1 Dynamic Mapping
+//! engine, deterministic [`FieldIdRegistry`], and `MetadataStore` `PutMappingDelta` commit
+//! helpers.
+//!
+//! Hard invariants:
+//! - Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
+//! - Zero hot-path JSON DOM allocation (`sonic_rs::Value`, `sonic_rs::Object`, `sonic_rs::Array`,
+//!   and `serde_json::Value` are never used).
+//! - Iterative container stack and traversal (`O(1)` Rust call stack up to [`MAX_JSON_DEPTH`]).
+//! - Unescaped JSON strings and numbers borrow zero-copy spans from the input byte slice; escaped
+//!   strings are copied into a single reusable [`MappingScratch`] arena.
+//! - Last-key-wins duplicate-key deduplication at every object nesting depth.
+//! - Floating-point JSON literals dynamically infer **`FieldType::Float`** (matching OpenSearch 3.10.1 default).
+
+#![deny(unsafe_code)]
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use quorix_common::metadata::DynamicTemplate;
+use quorix_common::{
+    ApplyOutcome, ClusterStateDelta, CoarseMap, DocMappingGroup, DynamicMappingMode, FieldId,
+    FieldMapping, FieldType, IndexMapping, IndexSettings, IndexUuid, MetadataStore,
+    PutMappingDelta, QuorixError, QuorixResult,
+};
+use regex::Regex;
+use sonic_rs::Read;
+use sonic_rs::parser::{Parser, Reference};
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::dwpt::DwptFieldValue;
+use crate::mapping::codecs::{
+    RangeBoundsSpec, encode_scaled_float, encode_version_sortable,
+    generate_search_as_you_type_tokens, is_range_field_type, quantize_half_float,
+    validate_base64_rfc4648,
+};
+use crate::mapping::date::{
+    is_default_dynamic_date, parse_date_with_format, parse_dynamic_date_with_formats,
+    parse_explicit_date_epoch_millis, parse_explicit_date_str, parse_slash_date,
+    parse_strict_iso_date,
+};
+use crate::mapping::date_pattern::parse_date_format_bounds;
+use crate::mapping::schema::field_date_format;
+
+/// Maximum JSON container nesting depth accepted before returning `400 parsing_exception`.
+pub const MAX_JSON_DEPTH: usize = 128;
+
+/// Default OpenSearch `ignore_above` byte cutoff on dynamically created `.keyword` sub-fields.
+pub const DEFAULT_KEYWORD_IGNORE_ABOVE: u32 = 256;
+
+const SMALL_OBJECT_LINEAR_LIMIT: usize = 16;
+const NONE_IDX: u32 = u32::MAX;
+
+/// Typed scalar value ready to be passed to `DwptBuffer` / `DwptPool` without JSON DOM allocation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MappedValue<'a> {
+    /// Analyzed full-text field value (`text`).
+    Text(Cow<'a, str>),
+    /// Unanalyzed exact-match string value (`keyword`).
+    Keyword(Cow<'a, str>),
+    /// Signed 64-bit integer (`long`, `integer`).
+    Long(i64),
+    /// Unsigned 64-bit integer (`unsigned_long`).
+    UnsignedLong(u64),
+    /// IEEE-754 double-precision float (`double`, `float`).
+    Double(f64),
+    /// Boolean flag (`boolean`).
+    Boolean(bool),
+    /// Timestamp encoded as Unix epoch milliseconds (`date`).
+    DateEpochMillis(i64),
+}
+
+impl MappedValue<'_> {
+    /// Borrows this value as a [`DwptFieldValue`] ready for `DwptDocument`.
+    #[inline]
+    #[must_use]
+    pub fn as_dwpt_value(&self) -> DwptFieldValue<'_> {
+        match self {
+            Self::Text(s) => DwptFieldValue::Text(s.as_ref()),
+            Self::Keyword(s) => DwptFieldValue::Keyword(s.as_ref()),
+            Self::Long(v) => DwptFieldValue::Long(*v),
+            Self::UnsignedLong(v) => DwptFieldValue::UnsignedLong(*v),
+            Self::Double(v) => DwptFieldValue::Double(*v),
+            Self::Boolean(v) => DwptFieldValue::Boolean(*v),
+            Self::DateEpochMillis(v) => DwptFieldValue::DateEpochMillis(*v),
+        }
+    }
+
+    /// Converts any borrowed slices into owned `'static` values.
+    #[must_use]
+    pub fn into_owned(self) -> MappedValue<'static> {
+        match self {
+            Self::Text(s) => MappedValue::Text(Cow::Owned(s.into_owned())),
+            Self::Keyword(s) => MappedValue::Keyword(Cow::Owned(s.into_owned())),
+            Self::Long(v) => MappedValue::Long(v),
+            Self::UnsignedLong(v) => MappedValue::UnsignedLong(v),
+            Self::Double(v) => MappedValue::Double(v),
+            Self::Boolean(v) => MappedValue::Boolean(v),
+            Self::DateEpochMillis(v) => MappedValue::DateEpochMillis(v),
+        }
+    }
+}
+
+/// Flattened canonical `(field_name, value)` pair emitted by [`MappingEngine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MappedFieldValue<'a> {
+    /// Canonical dotted field path (e.g., `"title"`, `"title.keyword"`, `"user.age"`).
+    pub field_name: String,
+    /// Validated/coerced scalar value for this field.
+    pub value: MappedValue<'a>,
+}
+
+impl MappedFieldValue<'_> {
+    /// Resolves `self.field_name` in `registry` and returns the borrowed `DwptDocument` tuple.
+    #[inline]
+    pub fn to_dwpt_tuple(
+        &self,
+        registry: &mut FieldIdRegistry,
+    ) -> (FieldId, &str, DwptFieldValue<'_>) {
+        let field_id = registry.get_or_assign(&self.field_name);
+        (
+            field_id,
+            self.field_name.as_str(),
+            self.value.as_dwpt_value(),
+        )
+    }
+
+    /// Converts any borrowed slices into owned `'static` values.
+    #[must_use]
+    pub fn into_owned(self) -> MappedFieldValue<'static> {
+        MappedFieldValue {
+            field_name: self.field_name,
+            value: self.value.into_owned(),
+        }
+    }
+}
+
+/// Output of [`MappingEngine::prepare_document`]: flattened DWPT-ready field values plus any
+/// newly discovered dynamic field mappings (or monotonic `multi_valued` upgrades) to commit via
+/// [`PutMappingDelta`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedDocument<'a> {
+    /// Validated, coerced, and flattened leaf/multi-field values ready for DWPT indexing.
+    pub fields: Vec<MappedFieldValue<'a>>,
+    /// Atomic per-document mapping delta to commit, or `None` when the schema already covers all
+    /// observed fields and `multi_valued` flags.
+    pub discovered_delta: Option<DocMappingGroup>,
+}
+
+impl PreparedDocument<'_> {
+    /// Converts all prepared fields into borrowed `(FieldId, &str, DwptFieldValue<'_>)` tuples
+    /// suitable for [`crate::dwpt::DwptDocument::fields`].
+    #[must_use]
+    pub fn to_dwpt_fields(
+        &self,
+        registry: &mut FieldIdRegistry,
+    ) -> Vec<(FieldId, &str, DwptFieldValue<'_>)> {
+        self.fields
+            .iter()
+            .map(|field| field.to_dwpt_tuple(registry))
+            .collect()
+    }
+
+    /// Converts any borrowed slices into owned `'static` values.
+    #[must_use]
+    pub fn into_owned(self) -> PreparedDocument<'static> {
+        PreparedDocument {
+            fields: self
+                .fields
+                .into_iter()
+                .map(MappedFieldValue::into_owned)
+                .collect(),
+            discovered_delta: self.discovered_delta,
+        }
+    }
+}
+
+/// Deterministic bidirectional registry assigning stable [`FieldId`]s to canonical dotted field
+/// paths (e.g., `"title"`, `"title.keyword"`, `"user.age"`).
+#[derive(Debug, Default, Clone)]
+pub struct FieldIdRegistry {
+    by_name: CoarseMap<String, FieldId>,
+    by_id: Vec<String>,
+}
+
+impl FieldIdRegistry {
+    /// Creates an empty [`FieldIdRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a registry pre-populated in deterministic alphabetical order from `mapping`.
+    #[must_use]
+    pub fn from_mapping(mapping: &IndexMapping) -> Self {
+        let mut reg = Self::new();
+        reg.sync_from_mapping(mapping);
+        reg
+    }
+
+    /// Registers every leaf and multi-field path present in `mapping` in deterministic
+    /// alphabetical order, preserving IDs already assigned.
+    pub fn sync_from_mapping(&mut self, mapping: &IndexMapping) {
+        let mut stack: Vec<(String, &FieldMapping)> = Vec::new();
+        for (name, field) in mapping.fields.iter().rev() {
+            stack.push((name.clone(), field));
+        }
+        while let Some((path, field)) = stack.pop() {
+            if field.field_type != FieldType::Object {
+                let _ = self.get_or_assign(&path);
+            }
+            for (sub_name, sub_field) in field.sub_fields.iter().rev() {
+                stack.push((join_path(&path, sub_name), sub_field));
+            }
+        }
+    }
+
+    /// Returns the existing [`FieldId`] for `field_name` or assigns the next sequential ID.
+    pub fn get_or_assign(&mut self, field_name: &str) -> FieldId {
+        if let Some(&id) = self.by_name.get(field_name) {
+            return id;
+        }
+        let id = FieldId::new(
+            u32::try_from(self.by_id.len()).expect("FieldIdRegistry exceeded u32::MAX fields"),
+        );
+        self.by_id.push(field_name.to_owned());
+        self.by_name.insert(field_name.to_owned(), id);
+        id
+    }
+
+    /// Looks up the [`FieldId`] assigned to `field_name`, if registered.
+    #[must_use]
+    pub fn get(&self, field_name: &str) -> Option<FieldId> {
+        self.by_name.get(field_name).copied()
+    }
+
+    /// Looks up the canonical dotted field name for `field_id`, if registered.
+    #[must_use]
+    pub fn name_of(&self, field_id: FieldId) -> Option<&str> {
+        self.by_id
+            .get(field_id.as_u32() as usize)
+            .map(String::as_str)
+    }
+
+    /// Returns the number of registered field paths.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Returns `true` if no field paths are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
+/// Lifetime-free reusable scratch buffers for zero-DOM streaming `sonic-rs` SAX parsing.
+#[derive(Debug, Default)]
+pub struct MappingScratch {
+    nodes: Vec<SaxNode>,
+    obj_entries: Vec<ObjEntry>,
+    arr_items: Vec<ArrItem>,
+    escaped_buf: String,
+    str_scratch: Vec<u8>,
+    hash_tables: Vec<CoarseMap<u64, u32>>,
+    parse_stack: Vec<OpenContainer>,
+}
+
+impl MappingScratch {
+    /// Creates an empty reusable [`MappingScratch`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.obj_entries.clear();
+        self.arr_items.clear();
+        self.escaped_buf.clear();
+        self.str_scratch.clear();
+        for table in &mut self.hash_tables {
+            if !table.is_empty() {
+                table.clear();
+            }
+        }
+        self.parse_stack.clear();
+    }
+
+    fn resolve_str<'a>(&'a self, span: StrSpan, raw: &'a str) -> &'a str {
+        match span {
+            StrSpan::Input(s) => &raw[s.start as usize..(s.start + s.len) as usize],
+            StrSpan::Escaped(s) => &self.escaped_buf[s.start as usize..(s.start + s.len) as usize],
+        }
+    }
+
+    fn resolve_str_cow<'a>(&self, span: StrSpan, raw: &'a str) -> Cow<'a, str> {
+        match span {
+            StrSpan::Input(s) => Cow::Borrowed(&raw[s.start as usize..(s.start + s.len) as usize]),
+            StrSpan::Escaped(s) => Cow::Owned(
+                self.escaped_buf[s.start as usize..(s.start + s.len) as usize].to_owned(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ByteSpan {
+    start: u32,
+    len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StrSpan {
+    Input(ByteSpan),
+    Escaped(ByteSpan),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SaxNode {
+    Null,
+    Bool(bool),
+    Number(ByteSpan),
+    Str(StrSpan),
+    Array { head: u32 },
+    Object { head: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ObjEntry {
+    key: StrSpan,
+    value: u32,
+    next: u32,
+    next_hash: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArrItem {
+    value: u32,
+    next: u32,
+}
+
+#[derive(Debug)]
+enum OpenContainer {
+    Object {
+        depth: usize,
+        head: u32,
+        tail: u32,
+        count: u32,
+        pending_key: StrSpan,
+    },
+    Array {
+        head: u32,
+        tail: u32,
+        len: u32,
+    },
+}
+
+enum ParseStep {
+    StartObject,
+    StartArray,
+    ParseValue(Option<u8>),
+    CompleteValue(u32),
+}
+
+/// Stateless Dynamic Mapping engine (`text` + `.keyword`, `long`, `float`, `boolean`,
+/// ISO-8601 `date`, `object`).
+///
+/// Floating-point JSON literals dynamically infer **`FieldType::Float`** (matching OpenSearch
+/// 3.10.1 default dynamic mapping behavior).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MappingEngine;
+
+impl MappingEngine {
+    /// Creates a new [`MappingEngine`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Streams, validates, coerces, and flattens `raw_json` against `mapping` using a fresh
+    /// [`MappingScratch`] buffer and default [`IndexSettings`].
+    pub fn prepare_document<'a>(
+        &self,
+        index_name: &str,
+        mapping: &IndexMapping,
+        doc_group_id: u32,
+        raw_json: &'a [u8],
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        let mut scratch = MappingScratch::new();
+        self.prepare_document_with_scratch(
+            index_name,
+            mapping,
+            doc_group_id,
+            raw_json,
+            &mut scratch,
+        )
+    }
+
+    /// Streams, validates, coerces, and flattens `raw_json` against `mapping` and explicit
+    /// `settings` (`depth.limit`, `total_fields.limit`, `ignore_malformed`, `coerce`).
+    pub fn prepare_document_with_settings<'a>(
+        &self,
+        index_name: &str,
+        mapping: &IndexMapping,
+        settings: &IndexSettings,
+        doc_group_id: u32,
+        raw_json: &'a [u8],
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        let mut scratch = MappingScratch::new();
+        self.prepare_document_with_scratch_and_settings(
+            index_name,
+            mapping,
+            settings,
+            doc_group_id,
+            raw_json,
+            &mut scratch,
+        )
+    }
+
+    /// Streams, validates, coerces, and flattens `raw_json` against `mapping` reusing `scratch`
+    /// across documents (zero steady-state parser heap allocation) and default [`IndexSettings`].
+    pub fn prepare_document_with_scratch<'a>(
+        &self,
+        index_name: &str,
+        mapping: &IndexMapping,
+        doc_group_id: u32,
+        raw_json: &'a [u8],
+        scratch: &mut MappingScratch,
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        // Legacy no-settings entrypoints preserve MAX_JSON_DEPTH (128) for backward compatibility;
+        // callers with explicit IndexSettings enforce `settings.mapping_depth_limit` (default 20).
+        let defaults = IndexSettings {
+            mapping_depth_limit: MAX_JSON_DEPTH,
+            ..IndexSettings::default()
+        };
+        self.prepare_document_with_scratch_and_settings(
+            index_name,
+            mapping,
+            &defaults,
+            doc_group_id,
+            raw_json,
+            scratch,
+        )
+    }
+
+    /// Streams, validates, coerces, and flattens `raw_json` against `mapping` and explicit
+    /// `settings`, reusing `scratch` across documents.
+    pub fn prepare_document_with_scratch_and_settings<'a>(
+        &self,
+        index_name: &str,
+        mapping: &IndexMapping,
+        settings: &IndexSettings,
+        doc_group_id: u32,
+        raw_json: &'a [u8],
+        scratch: &mut MappingScratch,
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        let raw_str = std::str::from_utf8(raw_json).map_err(|err| {
+            parsing_error(raw_json, err.valid_up_to(), format!("invalid UTF-8: {err}"))
+        })?;
+        if raw_json.len() > u32::MAX as usize {
+            return Err(parsing_error(
+                raw_json,
+                u32::MAX as usize,
+                "JSON document exceeds maximum supported size (u32::MAX bytes)",
+            ));
+        }
+
+        let root_node = parse_root_object_sax(raw_json, raw_str, scratch)?;
+
+        let mut ctx = EvalContext {
+            index_name,
+            mapping,
+            settings,
+            raw_str,
+            scratch,
+            staged: BTreeMap::new(),
+            emitted: Vec::new(),
+            leaf_counts: hashbrown::HashTable::new(),
+            hash_builder: hashbrown::DefaultHashBuilder::default(),
+            multi_valued_paths: Vec::new(),
+            path_buf: String::new(),
+            pending_buf: Vec::new(),
+            ignored_fields: Vec::new(),
+            current_field_count: mapping.total_field_count(),
+        };
+
+        ctx.eval_object_iterative(root_node)?;
+        ctx.finalize_multi_valued();
+
+        let discovered_delta = if ctx.staged.is_empty() {
+            None
+        } else {
+            Some(DocMappingGroup::new(
+                doc_group_id,
+                ctx.staged.into_values().collect(),
+            ))
+        };
+
+        Ok(PreparedDocument {
+            fields: ctx.emitted,
+            discovered_delta,
+        })
+    }
+}
+
+/// Commits one or more [`DocMappingGroup`]s atomically per group via `MetadataStore::apply_delta`
+/// (`ClusterStateDelta::PutMappingDelta`).
+pub async fn commit_dynamic_mapping<M: MetadataStore + ?Sized>(
+    store: &M,
+    index_uuid: IndexUuid,
+    groups: Vec<DocMappingGroup>,
+) -> QuorixResult<ApplyOutcome> {
+    let delta = PutMappingDelta::new(index_uuid, groups);
+    store
+        .apply_delta(ClusterStateDelta::PutMappingDelta(delta))
+        .await
+}
+
+/// Per-document outcome returned by [`prepare_and_commit_bulk_batch`].
+#[derive(Debug)]
+pub enum BulkDocOutcome<'a> {
+    /// Document passed dynamic mapping validation and its group (if any) was committed.
+    Ready(PreparedDocument<'a>),
+    /// Document failed dynamic mapping validation or its `DocMappingGroup` was atomically
+    /// rejected during `PutMappingDelta` partial-apply.
+    Rejected(QuorixError),
+}
+
+/// Result of preparing a batch of raw `_bulk` JSON documents and committing ONE canonical
+/// `PutMappingDelta` across the entire batch.
+#[derive(Debug)]
+pub struct BulkMappingBatchResult<'a> {
+    /// Per-document outcomes aligned 1:1 with the input `raw_docs` slice.
+    pub docs: Vec<BulkDocOutcome<'a>>,
+    /// Outcome returned by `MetadataStore::apply_delta`, or `None` when no document introduced
+    /// new fields or `multi_valued` upgrades.
+    pub commit_outcome: Option<ApplyOutcome>,
+    /// Committed [`IndexMapping`] snapshot after the batch delta completed.
+    pub updated_mapping: IndexMapping,
+}
+
+/// Prepares a `_bulk` batch of raw JSON documents against a single snapshot of `ClusterState`,
+/// commits ONE canonical `PutMappingDelta` covering all discovered groups, and maps any atomic
+/// per-group rejections back to the corresponding document slot.
+pub async fn prepare_and_commit_bulk_batch<'a, M: MetadataStore + ?Sized>(
+    engine: &MappingEngine,
+    store: &M,
+    index_uuid: IndexUuid,
+    raw_docs: &[&'a [u8]],
+) -> QuorixResult<BulkMappingBatchResult<'a>> {
+    let state = store.current_state();
+    let Some(index_meta) = state.index_by_uuid(&index_uuid) else {
+        return Err(QuorixError::IndexNotFound {
+            index: index_uuid.to_string(),
+            index_uuid: Some(index_uuid.to_string()),
+        });
+    };
+    let index_name = index_meta.name.clone();
+    let baseline_mapping = index_meta.mapping.clone();
+    let baseline_settings = index_meta.settings.clone();
+    drop(state);
+
+    let mut scratch = MappingScratch::new();
+    let mut docs: Vec<BulkDocOutcome<'a>> = Vec::with_capacity(raw_docs.len());
+    let mut groups: Vec<DocMappingGroup> = Vec::new();
+
+    for (idx, &raw_doc) in raw_docs.iter().enumerate() {
+        let doc_group_id = u32::try_from(idx).map_err(|_| QuorixError::IllegalArgument {
+            reason: "bulk batch size exceeded u32::MAX documents".to_owned(),
+        })?;
+        match engine.prepare_document_with_scratch_and_settings(
+            &index_name,
+            &baseline_mapping,
+            &baseline_settings,
+            doc_group_id,
+            raw_doc,
+            &mut scratch,
+        ) {
+            Ok(prepared) => {
+                if let Some(group) = &prepared.discovered_delta {
+                    groups.push(group.clone());
+                }
+                docs.push(BulkDocOutcome::Ready(prepared));
+            }
+            Err(err) => {
+                docs.push(BulkDocOutcome::Rejected(err));
+            }
+        }
+    }
+
+    let commit_outcome = if groups.is_empty() {
+        None
+    } else {
+        let outcome = commit_dynamic_mapping(store, index_uuid, groups).await?;
+        for rej in &outcome.rejected_groups {
+            let slot = rej.doc_group_id as usize;
+            if slot < docs.len() {
+                docs[slot] = BulkDocOutcome::Rejected(QuorixError::MapperParsing {
+                    reason: rej.reason.to_string(),
+                    index: Some(index_name.clone()),
+                    caused_by: None,
+                });
+            }
+        }
+        Some(outcome)
+    };
+
+    let updated_mapping = store
+        .current_state()
+        .index_by_uuid(&index_uuid)
+        .map_or(baseline_mapping, |meta| meta.mapping.clone());
+
+    Ok(BulkMappingBatchResult {
+        docs,
+        commit_outcome,
+        updated_mapping,
+    })
+}
+
+struct EvalContext<'m, 'r, 's> {
+    index_name: &'m str,
+    mapping: &'m IndexMapping,
+    settings: &'m IndexSettings,
+    raw_str: &'r str,
+    scratch: &'s MappingScratch,
+    staged: BTreeMap<String, FieldMapping>,
+    emitted: Vec<MappedFieldValue<'r>>,
+    /// `(index into emitted of the first value of a path, number of values)` keyed by the path.
+    leaf_counts: hashbrown::HashTable<(u32, u32)>,
+    hash_builder: hashbrown::DefaultHashBuilder,
+    multi_valued_paths: Vec<String>,
+    /// Reused buffer for the full dotted path of the value being evaluated.
+    path_buf: String,
+    /// Reused work list of array/value nodes of `apply_value_at_leaf`.
+    pending_buf: Vec<u32>,
+    ignored_fields: Vec<String>,
+    current_field_count: usize,
+}
+
+struct EvalFrame {
+    parent_path: Rc<str>,
+    effective_dynamic: DynamicMappingMode,
+    entry_idx: u32,
+    depth: usize,
+}
+
+/// Name used for a parent path in error texts: the document root is `_doc`.
+#[inline]
+fn ctx_of(path: &str) -> &str {
+    if path.is_empty() { "_doc" } else { path }
+}
+
+impl<'m, 'r> EvalContext<'m, 'r, '_> {
+    fn eval_object_iterative(&mut self, root_node_idx: u32) -> QuorixResult<()> {
+        let SaxNode::Object { head, .. } = self.scratch.nodes[root_node_idx as usize] else {
+            unreachable!("root node is always an object");
+        };
+
+        let mut stack = vec![EvalFrame {
+            parent_path: Rc::from(""),
+            effective_dynamic: self.mapping.dynamic,
+            entry_idx: head,
+            depth: 1,
+        }];
+
+        while let Some(frame) = stack.last_mut() {
+            if frame.entry_idx == NONE_IDX {
+                stack.pop();
+                continue;
+            }
+            let entry = self.scratch.obj_entries[frame.entry_idx as usize];
+            frame.entry_idx = entry.next;
+
+            let raw_key = self.scratch.resolve_str(entry.key, self.raw_str);
+            let parent_path = Rc::clone(&frame.parent_path);
+            let parent_ctx = ctx_of(&parent_path);
+            let parent_dynamic = frame.effective_dynamic;
+            let parent_depth = frame.depth;
+
+            if raw_key.is_empty() {
+                return Err(mapper_err(
+                    self.index_name,
+                    format!("empty field name within [{parent_ctx}]"),
+                ));
+            }
+
+            if raw_key.contains('.') {
+                let segments: Vec<&str> = raw_key.split('.').collect();
+                if segments.iter().any(|s| s.is_empty()) {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!("invalid dotted field name [{raw_key}] within [{parent_ctx}]"),
+                    ));
+                }
+                self.eval_path_value(
+                    &parent_path,
+                    parent_dynamic,
+                    parent_depth,
+                    &segments,
+                    entry.value,
+                    &mut stack,
+                )?;
+            } else {
+                self.eval_path_value(
+                    &parent_path,
+                    parent_dynamic,
+                    parent_depth,
+                    &[raw_key],
+                    entry.value,
+                    &mut stack,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_path_value(
+        &mut self,
+        base_path: &str,
+        base_dynamic: DynamicMappingMode,
+        base_depth: usize,
+        segments: &[&str],
+        value_node_idx: u32,
+        stack: &mut Vec<EvalFrame>,
+    ) -> QuorixResult<()> {
+        let mut cur_path: Cow<'_, str> = Cow::Borrowed(base_path);
+        let mut cur_dynamic = base_dynamic;
+        let mut cur_depth = base_depth;
+
+        // Walk intermediate segments for dotted field keys (e.g., `"user.address.city"`).
+        for &seg in &segments[..segments.len() - 1] {
+            self.check_depth_limit(cur_depth)?;
+            let next_path = join_path(&cur_path, seg);
+            if let Some(existing) = self.lookup_field(&next_path) {
+                if existing.field_type != FieldType::Object {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "object mapping for [{next_path}] tried to parse field [{seg}] as object, but found a concrete [{}] mapping",
+                            existing.field_type
+                        ),
+                    ));
+                }
+                if existing.enabled == Some(false) {
+                    return Ok(());
+                }
+                cur_dynamic = existing.dynamic.unwrap_or(cur_dynamic);
+            } else {
+                // Skip null or empty-array leaves without creating intermediate objects or failing strict.
+                if is_null_or_empty_array(value_node_idx, self.scratch) {
+                    return Ok(());
+                }
+                match cur_dynamic {
+                    DynamicMappingMode::False => return Ok(()),
+                    DynamicMappingMode::Strict => {
+                        return Err(strict_err(self.index_name, seg, ctx_of(&cur_path)));
+                    }
+                    DynamicMappingMode::True => {
+                        self.stage_object_path(&next_path)?;
+                    }
+                }
+            }
+            cur_path = Cow::Owned(next_path);
+            cur_depth = cur_depth.saturating_add(1);
+        }
+
+        self.check_depth_limit(cur_depth)?;
+        let leaf_key = segments[segments.len() - 1];
+        let mut full_path = std::mem::take(&mut self.path_buf);
+        full_path.clear();
+        if !cur_path.is_empty() {
+            full_path.push_str(&cur_path);
+            full_path.push('.');
+        }
+        full_path.push_str(leaf_key);
+        let result = self.apply_value_at_leaf(
+            ctx_of(&cur_path),
+            cur_dynamic,
+            cur_depth,
+            leaf_key,
+            &full_path,
+            value_node_idx,
+            stack,
+        );
+        self.path_buf = full_path;
+        result
+    }
+
+    #[inline]
+    fn check_depth_limit(&self, depth: usize) -> QuorixResult<()> {
+        if depth > self.settings.mapping_depth_limit {
+            return Err(mapper_err(
+                self.index_name,
+                format!(
+                    "Limit of mapping depth [{}] has been exceeded while parsing document",
+                    self.settings.mapping_depth_limit
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_value_at_leaf(
+        &mut self,
+        parent_ctx: &str,
+        parent_dynamic: DynamicMappingMode,
+        cur_depth: usize,
+        leaf_key: &str,
+        full_path: &str,
+        value_node_idx: u32,
+        stack: &mut Vec<EvalFrame>,
+    ) -> QuorixResult<()> {
+        // Flatten arrays iteratively so nested arrays (`[[1, 2], [3]]`) work in O(1) Rust stack.
+        let mut pending = std::mem::take(&mut self.pending_buf);
+        pending.clear();
+        pending.push(value_node_idx);
+        let result = self.apply_pending_nodes(
+            &mut pending,
+            parent_ctx,
+            parent_dynamic,
+            cur_depth,
+            leaf_key,
+            full_path,
+            stack,
+        );
+        self.pending_buf = pending;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_pending_nodes(
+        &mut self,
+        pending: &mut Vec<u32>,
+        parent_ctx: &str,
+        parent_dynamic: DynamicMappingMode,
+        cur_depth: usize,
+        leaf_key: &str,
+        full_path: &str,
+        stack: &mut Vec<EvalFrame>,
+    ) -> QuorixResult<()> {
+        let mut deferred_frames = Vec::new();
+        while let Some(node_idx) = pending.pop() {
+            let node = self.scratch.nodes[node_idx as usize];
+            let found = self.lookup_field_cow(full_path);
+            if let Some(existing) = found.as_deref() {
+                if existing.field_type == FieldType::GeoPoint {
+                    self.emit_geo_point_node(full_path, existing, node_idx)?;
+                    continue;
+                }
+                if existing.field_type == FieldType::KnnVector
+                    && matches!(node, SaxNode::Array { .. })
+                {
+                    self.validate_knn_vector_node(full_path, existing, node_idx)?;
+                    if existing.indexed || existing.doc_values {
+                        self.record_emitted(full_path, MappedValue::Keyword(Cow::Borrowed("[]")));
+                    }
+                    continue;
+                }
+            }
+            match node {
+                SaxNode::Null => {
+                    if let Some(existing) = found.as_deref()
+                        && let Some(nv) = existing.null_value.as_deref()
+                    {
+                        self.emit_null_value(full_path, existing, nv);
+                    }
+                    continue;
+                }
+                SaxNode::Array { head, .. } => {
+                    // Push array items in reverse order so processing preserves original order.
+                    let first_pushed = pending.len();
+                    let mut cursor = head;
+                    while cursor != NONE_IDX {
+                        let item = self.scratch.arr_items[cursor as usize];
+                        pending.push(item.value);
+                        cursor = item.next;
+                    }
+                    pending[first_pushed..].reverse();
+                }
+                SaxNode::Object { head, .. } => {
+                    if let Some(existing) = found.as_deref() {
+                        match existing.field_type {
+                            FieldType::Object => {
+                                if existing.enabled == Some(false) {
+                                    continue;
+                                }
+                                let obj_dynamic = existing.dynamic.unwrap_or(parent_dynamic);
+                                let next_depth = cur_depth.saturating_add(1);
+                                deferred_frames.push(EvalFrame {
+                                    parent_path: Rc::from(full_path),
+                                    effective_dynamic: obj_dynamic,
+                                    entry_idx: head,
+                                    depth: next_depth,
+                                });
+                            }
+                            FieldType::FlatObject => {
+                                self.flatten_flat_object(full_path, existing, head)?;
+                            }
+                            FieldType::Nested => {
+                                let obj_dynamic = existing.dynamic.unwrap_or(parent_dynamic);
+                                let next_depth = cur_depth.saturating_add(1);
+                                deferred_frames.push(EvalFrame {
+                                    parent_path: Rc::from(full_path),
+                                    effective_dynamic: obj_dynamic,
+                                    entry_idx: head,
+                                    depth: next_depth,
+                                });
+                            }
+                            ft if is_range_field_type(ft) => {
+                                self.emit_range_object(full_path, existing, head)?;
+                            }
+                            FieldType::GeoPoint => {
+                                self.emit_geo_point_object(full_path, existing, head)?;
+                            }
+                            FieldType::RankFeatures | FieldType::SparseVector => {
+                                self.validate_and_emit_sparse_object(full_path, existing, head)?;
+                            }
+                            FieldType::XyPoint
+                            | FieldType::GeoShape
+                            | FieldType::XyShape
+                            | FieldType::Percolator
+                            | FieldType::Join
+                            | FieldType::Completion => {
+                                if existing.indexed || existing.doc_values {
+                                    self.record_emitted(
+                                        full_path,
+                                        MappedValue::Keyword(Cow::Borrowed("{}")),
+                                    );
+                                }
+                            }
+                            other => {
+                                return Err(mapper_err(
+                                    self.index_name,
+                                    format!(
+                                        "object mapping for [{full_path}] tried to parse field [{leaf_key}] as object, but found a concrete [{other}] value"
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        match parent_dynamic {
+                            DynamicMappingMode::False => continue,
+                            DynamicMappingMode::Strict => {
+                                return Err(strict_err(self.index_name, leaf_key, parent_ctx));
+                            }
+                            DynamicMappingMode::True => {
+                                if let Some(tpl_obj) = self.match_dynamic_template(
+                                    leaf_key,
+                                    full_path,
+                                    "object",
+                                    FieldType::Object,
+                                ) {
+                                    let enabled = tpl_obj.enabled;
+                                    let obj_dynamic =
+                                        tpl_obj.dynamic.unwrap_or(DynamicMappingMode::True);
+                                    let ft = tpl_obj.field_type;
+                                    self.stage_leaf_field(full_path, tpl_obj.clone())?;
+                                    if ft == FieldType::FlatObject {
+                                        self.flatten_flat_object(full_path, &tpl_obj, head)?;
+                                    } else if enabled != Some(false) {
+                                        deferred_frames.push(EvalFrame {
+                                            parent_path: Rc::from(full_path),
+                                            effective_dynamic: obj_dynamic,
+                                            entry_idx: head,
+                                            depth: cur_depth.saturating_add(1),
+                                        });
+                                    }
+                                } else {
+                                    self.stage_object_path(full_path)?;
+                                    deferred_frames.push(EvalFrame {
+                                        parent_path: Rc::from(full_path),
+                                        effective_dynamic: DynamicMappingMode::True,
+                                        entry_idx: head,
+                                        depth: cur_depth.saturating_add(1),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                scalar => {
+                    if let Some(existing) = found.as_deref() {
+                        if existing.field_type == FieldType::Object {
+                            if existing.enabled == Some(false) {
+                                continue;
+                            }
+                            return Err(mapper_err(
+                                self.index_name,
+                                format!(
+                                    "object mapping for [{full_path}] tried to parse field [{leaf_key}] as object, but found a concrete value"
+                                ),
+                            ));
+                        }
+                        self.emit_for_field(full_path, existing, scalar)?;
+                    } else {
+                        match parent_dynamic {
+                            DynamicMappingMode::False => continue,
+                            DynamicMappingMode::Strict => {
+                                return Err(strict_err(self.index_name, leaf_key, parent_ctx));
+                            }
+                            DynamicMappingMode::True => {
+                                let inferred =
+                                    self.infer_dynamic_field(leaf_key, full_path, scalar)?;
+                                self.stage_leaf_field(full_path, inferred.clone())?;
+                                self.emit_for_field(full_path, &inferred, scalar)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for frame in deferred_frames.into_iter().rev() {
+            stack.push(frame);
+        }
+        Ok(())
+    }
+
+    fn infer_dynamic_field(
+        &self,
+        leaf_key: &str,
+        full_path: &str,
+        node: SaxNode,
+    ) -> QuorixResult<FieldMapping> {
+        let (dynamic_type_name, default_type) = match node {
+            SaxNode::Bool(_) => ("boolean", FieldType::Boolean),
+            SaxNode::Number(span) => {
+                let raw_num = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                if is_float_lexical(raw_num) {
+                    let parsed = raw_num.parse::<f64>().ok().filter(|v| v.is_finite());
+                    if parsed.is_none() {
+                        return Err(mapper_err(
+                            self.index_name,
+                            format!(
+                                "failed to parse field [{full_path}] of type [float]: invalid or non-finite number [{raw_num}]"
+                            ),
+                        ));
+                    }
+                    ("float", FieldType::Float)
+                } else if raw_num.parse::<i64>().is_ok() {
+                    ("long", FieldType::Long)
+                } else if raw_num.parse::<f64>().is_ok_and(f64::is_finite) {
+                    ("float", FieldType::Float)
+                } else {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "failed to parse field [{full_path}] of type [float]: invalid number [{raw_num}]"
+                        ),
+                    ));
+                }
+            }
+            SaxNode::Str(span) => {
+                let s = self.scratch.resolve_str(span, self.raw_str);
+                let is_date = if self.mapping.date_detection {
+                    match self.mapping.dynamic_date_formats.as_deref() {
+                        Some(formats) => parse_dynamic_date_with_formats(s, formats).is_some(),
+                        None => is_default_dynamic_date(s).is_some(),
+                    }
+                } else {
+                    false
+                };
+                if is_date {
+                    ("date", FieldType::Date)
+                } else if self.mapping.numeric_detection && is_strict_numeric_literal(s) {
+                    if is_float_lexical(s) {
+                        ("float", FieldType::Float)
+                    } else if s.parse::<i64>().is_ok() {
+                        ("long", FieldType::Long)
+                    } else {
+                        ("float", FieldType::Float)
+                    }
+                } else {
+                    ("string", FieldType::Text)
+                }
+            }
+            SaxNode::Null | SaxNode::Array { .. } | SaxNode::Object { .. } => {
+                unreachable!("only scalar nodes reach infer_dynamic_field")
+            }
+        };
+
+        if let Some(templated) =
+            self.match_dynamic_template(leaf_key, full_path, dynamic_type_name, default_type)
+        {
+            return Ok(templated);
+        }
+
+        let field = match default_type {
+            FieldType::Text => FieldMapping::new(leaf_key, FieldType::Text).with_sub_field(
+                FieldMapping::new("keyword", FieldType::Keyword)
+                    .with_ignore_above(DEFAULT_KEYWORD_IGNORE_ABOVE),
+            ),
+            other => FieldMapping::new(leaf_key, other),
+        };
+        Ok(field)
+    }
+
+    fn match_dynamic_template(
+        &self,
+        leaf_key: &str,
+        full_path: &str,
+        dynamic_type: &str,
+        default_field_type: FieldType,
+    ) -> Option<FieldMapping> {
+        for tpl in &self.mapping.dynamic_templates {
+            if !dynamic_template_matches(tpl, leaf_key, full_path, dynamic_type) {
+                continue;
+            }
+            return Some(instantiate_template_mapping(
+                tpl,
+                leaf_key,
+                dynamic_type,
+                default_field_type,
+            ));
+        }
+        None
+    }
+
+    fn emit_for_field(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        node: SaxNode,
+    ) -> QuorixResult<()> {
+        let mut ignored = false;
+        let coerced = self.coerce_scalar(full_path, field, node, &mut ignored)?;
+        if ignored {
+            self.record_ignored(full_path);
+        }
+        let Some(val) = coerced else {
+            return Ok(());
+        };
+
+        // Emit primary field value when indexed (or doc_values enabled for non-text fields).
+        let emit_primary = match field.field_type {
+            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
+                field.indexed
+            }
+            FieldType::Keyword | FieldType::Wildcard | FieldType::FlatObject => {
+                let within_limit = match (&val, field.ignore_above) {
+                    (MappedValue::Keyword(s), Some(limit)) => s.len() <= limit as usize,
+                    _ => true,
+                };
+                within_limit && (field.indexed || field.doc_values)
+            }
+            FieldType::Binary => field.doc_values || field.stored,
+            FieldType::Alias | FieldType::Derived => false,
+            _ => field.indexed || field.doc_values,
+        };
+
+        let val_needed_later = !field.copy_to.is_empty()
+            || !field.sub_fields.is_empty()
+            || (field.field_type == FieldType::SearchAsYouType && field.indexed);
+        let val = if emit_primary {
+            if val_needed_later {
+                self.record_emitted(full_path, val.clone());
+                val
+            } else {
+                self.record_emitted(full_path, val);
+                return Ok(());
+            }
+        } else {
+            val
+        };
+
+        // Propagate `copy_to` targets (cycle-safe; never alters `_source`).
+        if !field.copy_to.is_empty() {
+            let mut visited = vec![full_path.to_owned()];
+            self.emit_copy_to(&field.copy_to, &val, &mut visited);
+        }
+
+        // Emit automatic `_2gram`, `_3gram`, and `_index_prefix` sub-tokens for search_as_you_type.
+        if field.field_type == FieldType::SearchAsYouType
+            && field.indexed
+            && let MappedValue::Text(s) = &val
+        {
+            let sayt = generate_search_as_you_type_tokens(s);
+            let p2 = join_path(full_path, "_2gram");
+            let p3 = join_path(full_path, "_3gram");
+            let pp = join_path(full_path, "_index_prefix");
+            for g in sayt.two_grams {
+                self.record_emitted(&p2, MappedValue::Text(Cow::Owned(g)));
+            }
+            for g in sayt.three_grams {
+                self.record_emitted(&p3, MappedValue::Text(Cow::Owned(g)));
+            }
+            for pref in sayt.index_prefixes {
+                self.record_emitted(&pp, MappedValue::Keyword(Cow::Owned(pref)));
+            }
+        }
+
+        // Emit multi-fields (e.g., `title.keyword` with `ignore_above: 256`).
+        if !field.sub_fields.is_empty() {
+            let as_str = match &val {
+                MappedValue::Text(s) | MappedValue::Keyword(s) => Some(s.clone()),
+                _ => None,
+            };
+            for (mf_name, mf_def) in &field.sub_fields {
+                let mf_path = join_path(full_path, mf_name);
+                let mut mf_ignored = false;
+                let mf_val = if matches!(mf_def.field_type, FieldType::Text | FieldType::Keyword) {
+                    if let Some(s) = as_str.clone() {
+                        Some(if mf_def.field_type == FieldType::Text {
+                            MappedValue::Text(s)
+                        } else {
+                            MappedValue::Keyword(s)
+                        })
+                    } else {
+                        self.coerce_scalar(&mf_path, mf_def, node, &mut mf_ignored)?
+                    }
+                } else {
+                    self.coerce_scalar(&mf_path, mf_def, node, &mut mf_ignored)?
+                };
+                if mf_ignored {
+                    self.record_ignored(&mf_path);
+                }
+                let Some(mf_val) = mf_val else {
+                    continue;
+                };
+                let emit_mf = match mf_def.field_type {
+                    FieldType::Text => mf_def.indexed,
+                    FieldType::Keyword => {
+                        let within_limit = match (&mf_val, mf_def.ignore_above) {
+                            (MappedValue::Keyword(s), Some(limit)) => s.len() <= limit as usize,
+                            _ => true,
+                        };
+                        within_limit && (mf_def.indexed || mf_def.doc_values)
+                    }
+                    _ => mf_def.indexed || mf_def.doc_values,
+                };
+                if emit_mf {
+                    self.record_emitted(&mf_path, mf_val.clone());
+                }
+                if !mf_def.copy_to.is_empty() {
+                    let mut visited = vec![mf_path.clone()];
+                    self.emit_copy_to(&mf_def.copy_to, &mf_val, &mut visited);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn emit_copy_to(
+        &mut self,
+        targets: &[String],
+        val: &MappedValue<'r>,
+        visited: &mut Vec<String>,
+    ) {
+        for target in targets {
+            if target.is_empty() || visited.iter().any(|v| v == target) {
+                continue;
+            }
+            visited.push(target.clone());
+            let target_field = self.lookup_field_cow(target);
+            let next_copy = target_field
+                .as_ref()
+                .map(|f| f.copy_to.clone())
+                .unwrap_or_default();
+            if let Some(tf) = target_field {
+                if tf.indexed || tf.doc_values {
+                    let copied = match (tf.field_type, val) {
+                        (FieldType::Text, MappedValue::Keyword(s)) => MappedValue::Text(s.clone()),
+                        (FieldType::Keyword, MappedValue::Text(s)) => {
+                            MappedValue::Keyword(s.clone())
+                        }
+                        _ => val.clone(),
+                    };
+                    let within_limit = match (tf.field_type, &copied, tf.ignore_above) {
+                        (FieldType::Keyword, MappedValue::Keyword(s), Some(lim)) => {
+                            s.len() <= lim as usize
+                        }
+                        _ => true,
+                    };
+                    if within_limit {
+                        self.record_emitted(target, copied);
+                    }
+                }
+            } else {
+                self.record_emitted(target, val.clone());
+            }
+            if !next_copy.is_empty() {
+                self.emit_copy_to(&next_copy, val, visited);
+            }
+            visited.pop();
+        }
+    }
+
+    fn coerce_scalar(
+        &self,
+        full_path: &str,
+        field: &FieldMapping,
+        node: SaxNode,
+        ignored: &mut bool,
+    ) -> QuorixResult<Option<MappedValue<'r>>> {
+        let coerce = field.coerce.unwrap_or(self.settings.coerce);
+        let ignore_malformed = field
+            .ignore_malformed
+            .unwrap_or(self.settings.ignore_malformed);
+        let mut fail_or_skip = |msg: String| -> QuorixResult<Option<MappedValue<'r>>> {
+            if ignore_malformed {
+                *ignored = true;
+                Ok(None)
+            } else {
+                Err(mapper_err(self.index_name, msg))
+            }
+        };
+
+        match field.field_type {
+            FieldType::Text => match node {
+                SaxNode::Str(span) => Ok(Some(MappedValue::Text(
+                    self.scratch.resolve_str_cow(span, self.raw_str),
+                ))),
+                SaxNode::Number(span) => {
+                    let s = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    Ok(Some(MappedValue::Text(Cow::Borrowed(s))))
+                }
+                SaxNode::Bool(b) => Ok(Some(MappedValue::Text(Cow::Borrowed(if b {
+                    "true"
+                } else {
+                    "false"
+                })))),
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::Keyword => {
+                let raw = match node {
+                    SaxNode::Str(span) => Some(MappedValue::Keyword(
+                        self.scratch.resolve_str_cow(span, self.raw_str),
+                    )),
+                    SaxNode::Number(span) => {
+                        let s =
+                            &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                        Some(MappedValue::Keyword(Cow::Borrowed(s)))
+                    }
+                    SaxNode::Bool(b) => Some(MappedValue::Keyword(Cow::Borrowed(if b {
+                        "true"
+                    } else {
+                        "false"
+                    }))),
+                    _ => unreachable!("non-scalar in coerce_scalar"),
+                };
+                Ok(raw.map(|val| match val {
+                    MappedValue::Keyword(s) => {
+                        MappedValue::Keyword(self.normalize_keyword(field, s))
+                    }
+                    other => other,
+                }))
+            }
+            FieldType::Long => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match parse_i64_from_number(raw, coerce) {
+                        Some(v) => Ok(Some(MappedValue::Long(v))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [long] in value [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_i64_from_str(s) {
+                        Some(v) => Ok(Some(MappedValue::Long(v))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [long] from string [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [long]: string coercion disabled for [{s}]"
+                    ))
+                }
+                SaxNode::Bool(b) => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [long] from boolean [{b}]"
+                )),
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::Integer => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match parse_i64_from_number(raw, coerce).and_then(|v| i32::try_from(v).ok()) {
+                        Some(v) => Ok(Some(MappedValue::Long(i64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [integer] in value [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_i64_from_str(s).and_then(|v| i32::try_from(v).ok()) {
+                        Some(v) => Ok(Some(MappedValue::Long(i64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [integer] from string [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [integer]: string coercion disabled for [{s}]"
+                    ))
+                }
+                SaxNode::Bool(b) => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [integer] from boolean [{b}]"
+                )),
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::UnsignedLong => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match parse_u64_from_number(raw, coerce) {
+                        Some(v) => Ok(Some(MappedValue::UnsignedLong(v))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [unsigned_long] in value [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_u64_from_str(s) {
+                        Some(v) => Ok(Some(MappedValue::UnsignedLong(v))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [unsigned_long] from string [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [unsigned_long]: string coercion disabled for [{s}]"
+                    ))
+                }
+                SaxNode::Bool(b) => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [unsigned_long] from boolean [{b}]"
+                )),
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::Double => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match raw.parse::<f64>().ok().filter(|v| v.is_finite()) {
+                        Some(v) => Ok(Some(MappedValue::Double(v))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [double]: non-finite number [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_finite_f64_str(s) {
+                        Some(v) => Ok(Some(MappedValue::Double(v))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [double] from string [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [double]: string coercion disabled for [{s}]"
+                    ))
+                }
+                SaxNode::Bool(b) => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [double] from boolean [{b}]"
+                )),
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::Float => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match raw.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                        Some(v) => Ok(Some(MappedValue::Double(f64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [float]: non-finite number [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_finite_f32_str(s) {
+                        Some(v) => Ok(Some(MappedValue::Double(f64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [float] from string [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [float]: string coercion disabled for [{s}]"
+                    ))
+                }
+                SaxNode::Bool(b) => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [float] from boolean [{b}]"
+                )),
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::Boolean => match node {
+                SaxNode::Bool(b) => Ok(Some(MappedValue::Boolean(b))),
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match s {
+                        "true" => Ok(Some(MappedValue::Boolean(true))),
+                        "false" | "" => Ok(Some(MappedValue::Boolean(false))),
+                        _ => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [boolean] from string [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [boolean]: string coercion disabled for [{s}]"
+                    ))
+                }
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [boolean] from number [{raw}]"
+                    ))
+                }
+                _ => unreachable!("non-scalar in coerce_scalar"),
+            },
+            FieldType::Date => {
+                let explicit_format = field_date_format(field);
+                match node {
+                    SaxNode::Str(span) => {
+                        let s = self.scratch.resolve_str(span, self.raw_str);
+                        let parsed = if let Some(fmt) = explicit_format {
+                            parse_date_with_format(s, fmt)
+                        } else {
+                            parse_explicit_date_str(s)
+                                .or_else(|| parse_slash_date(s))
+                                .or_else(|| {
+                                    self.mapping
+                                        .dynamic_date_formats
+                                        .as_deref()
+                                        .and_then(|fmts| parse_dynamic_date_with_formats(s, fmts))
+                                })
+                        };
+                        match parsed {
+                            Some(ms) => Ok(Some(MappedValue::DateEpochMillis(ms))),
+                            None => fail_or_skip(format!(
+                                "failed to parse field [{full_path}] of type [date] in value [{s}]"
+                            )),
+                        }
+                    }
+                    SaxNode::Number(span) => {
+                        let raw =
+                            &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                        let parsed = if let Some(fmt) = explicit_format {
+                            // Numbers are read as text: `20210203` fits `yyyyMMdd`.
+                            if is_float_lexical(raw) {
+                                None
+                            } else {
+                                parse_date_with_format(raw, fmt)
+                            }
+                        } else if !is_float_lexical(raw) {
+                            // Four digits are a year.
+                            if raw.trim_start_matches('-').len() == 4 {
+                                parse_strict_iso_date(raw)
+                            } else {
+                                parse_explicit_date_epoch_millis(raw)
+                            }
+                        } else {
+                            None
+                        };
+                        match parsed {
+                            Some(ms) => Ok(Some(MappedValue::DateEpochMillis(ms))),
+                            None => fail_or_skip(format!(
+                                "failed to parse field [{full_path}] of type [date] from number [{raw}]"
+                            )),
+                        }
+                    }
+                    SaxNode::Bool(b) => fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [date] from boolean [{b}]"
+                    )),
+                    _ => unreachable!("non-scalar in coerce_scalar"),
+                }
+            }
+            FieldType::ConstantKeyword => {
+                let expected = field.constant_value.as_deref().unwrap_or("");
+                let actual = self.scalar_as_cow(node);
+                if actual.as_ref() != expected {
+                    return fail_or_skip(format!(
+                        "constant_keyword field [{full_path}] cannot accept value [{actual}] (expected [{expected}])"
+                    ));
+                }
+                Ok(Some(MappedValue::Keyword(Cow::Owned(expected.to_owned()))))
+            }
+            FieldType::Wildcard | FieldType::FlatObject | FieldType::Completion => {
+                Ok(Some(MappedValue::Keyword(self.scalar_as_cow(node))))
+            }
+            FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
+                Ok(Some(MappedValue::Text(self.scalar_as_cow(node))))
+            }
+            FieldType::TokenCount => {
+                let text = self.scalar_as_cow(node);
+                let count = text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .count() as i64;
+                Ok(Some(MappedValue::Long(count)))
+            }
+            FieldType::Byte => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match parse_i64_from_number(raw, coerce).and_then(|v| i8::try_from(v).ok()) {
+                        Some(v) => Ok(Some(MappedValue::Long(i64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [byte] in value [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_i64_from_str(s).and_then(|v| i8::try_from(v).ok()) {
+                        Some(v) => Ok(Some(MappedValue::Long(i64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [byte] from string [{s}]"
+                        )),
+                    }
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [byte]"
+                )),
+            },
+            FieldType::Short => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match parse_i64_from_number(raw, coerce).and_then(|v| i16::try_from(v).ok()) {
+                        Some(v) => Ok(Some(MappedValue::Long(i64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [short] in value [{raw}]"
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_i64_from_str(s).and_then(|v| i16::try_from(v).ok()) {
+                        Some(v) => Ok(Some(MappedValue::Long(i64::from(v)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [short] from string [{s}]"
+                        )),
+                    }
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [short]"
+                )),
+            },
+            FieldType::HalfFloat | FieldType::RankFeature => match node {
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    match raw.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                        Some(v) => match finish_half_or_rank(field.field_type, v) {
+                            Some(d) => Ok(Some(MappedValue::Double(d))),
+                            None => fail_or_skip(format!(
+                                "failed to parse field [{full_path}] of type [{}]: value out of range",
+                                field.field_type
+                            )),
+                        },
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [{}] in value [{raw}]",
+                            field.field_type
+                        )),
+                    }
+                }
+                SaxNode::Str(span) if coerce => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match parse_finite_f32_str(s) {
+                        Some(v) => match finish_half_or_rank(field.field_type, v) {
+                            Some(d) => Ok(Some(MappedValue::Double(d))),
+                            None => fail_or_skip(format!(
+                                "failed to parse field [{full_path}] of type [{}]: value out of range",
+                                field.field_type
+                            )),
+                        },
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [{}] from string [{s}]",
+                            field.field_type
+                        )),
+                    }
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [{}]",
+                    field.field_type
+                )),
+            },
+            FieldType::ScaledFloat => {
+                let sf = field.scaling_factor.unwrap_or(1.0);
+                let parsed = match node {
+                    SaxNode::Number(span) => {
+                        let raw =
+                            &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                        raw.parse::<f64>().ok().filter(|v| v.is_finite())
+                    }
+                    SaxNode::Str(span) if coerce => {
+                        let s = self.scratch.resolve_str(span, self.raw_str);
+                        parse_finite_f64_str(s)
+                    }
+                    _ => None,
+                };
+                match parsed.and_then(|v| encode_scaled_float(v, sf)) {
+                    Some(scaled) => Ok(Some(MappedValue::Long(scaled))),
+                    None => fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [scaled_float] with scaling_factor [{sf}]"
+                    )),
+                }
+            }
+            FieldType::DateNanos => match node {
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match read_date_nanos(s, field_date_format(field)) {
+                        Some(ns) => Ok(Some(MappedValue::Long(ns))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [date_nanos] in value [{s}]"
+                        )),
+                    }
+                }
+                SaxNode::Number(span) => {
+                    let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    let parsed = (!is_float_lexical(raw))
+                        .then(|| read_date_nanos(raw, field_date_format(field)))
+                        .flatten();
+                    match parsed {
+                        Some(ns) => Ok(Some(MappedValue::Long(ns))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [date_nanos] from number [{raw}]"
+                        )),
+                    }
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [date_nanos]"
+                )),
+            },
+            FieldType::Binary => match node {
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str_cow(span, self.raw_str);
+                    if !validate_base64_rfc4648(s.as_ref()) {
+                        return fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [binary]: invalid RFC 4648 Base64"
+                        ));
+                    }
+                    Ok(Some(MappedValue::Keyword(s)))
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [binary]: expected Base64 string"
+                )),
+            },
+            FieldType::Version => match node {
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str(span, self.raw_str);
+                    match encode_version_sortable(s) {
+                        Some(encoded) => Ok(Some(MappedValue::Keyword(Cow::Owned(encoded)))),
+                        None => fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [version] in value [{s}]"
+                        )),
+                    }
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [version]: expected string"
+                )),
+            },
+            FieldType::Ip => match node {
+                SaxNode::Str(span) => {
+                    let s = self.scratch.resolve_str_cow(span, self.raw_str);
+                    if s.parse::<std::net::IpAddr>().is_err() {
+                        return fail_or_skip(format!(
+                            "failed to parse field [{full_path}] of type [ip] in value [{s}]"
+                        ));
+                    }
+                    Ok(Some(MappedValue::Keyword(s)))
+                }
+                _ => fail_or_skip(format!(
+                    "failed to parse field [{full_path}] of type [ip]: expected IP string"
+                )),
+            },
+            FieldType::Alias => Err(mapper_err(
+                self.index_name,
+                format!("cannot index values directly into alias field [{full_path}]"),
+            )),
+            FieldType::GeoPoint => {
+                let s = self.scalar_as_cow(node);
+                if !is_valid_geo_point_str(s.as_ref()) {
+                    return fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [geo_point] in value [{s}]"
+                    ));
+                }
+                Ok(Some(MappedValue::Keyword(s)))
+            }
+            FieldType::XyPoint
+            | FieldType::GeoShape
+            | FieldType::XyShape
+            | FieldType::KnnVector
+            | FieldType::SparseVector
+            | FieldType::RankFeatures
+            | FieldType::Derived
+            | FieldType::Percolator
+            | FieldType::Join => Ok(Some(MappedValue::Keyword(self.scalar_as_cow(node)))),
+            other if is_range_field_type(other) => {
+                // Scalar shorthand for a range field (e.g., exact point stored as [v,v], or
+                // CIDR notation like "10.0.0.0/8" for `ip_range`).
+                let s = self.scalar_as_cow(node);
+                if other == FieldType::IpRange && s.contains('/') {
+                    let ip_range = crate::IpRange::parse_cidr(s.as_ref()).map_err(|_| {
+                        QuorixError::MapperParsing {
+                            reason: format!("invalid ip_range CIDR [{s}]"),
+                            index: None,
+                            caused_by: None,
+                        }
+                    })?;
+                    let lo = crate::decode_ip_key(ip_range.min);
+                    let hi = crate::decode_ip_key(ip_range.max);
+                    Ok(Some(MappedValue::Keyword(Cow::Owned(format!(
+                        "[{lo},{hi}]"
+                    )))))
+                } else {
+                    let spec = RangeBoundsSpec {
+                        lower: Some(s.clone().into_owned()),
+                        lower_inclusive: true,
+                        upper: Some(s.into_owned()),
+                        upper_inclusive: true,
+                    };
+                    let encoded = spec.validate_and_encode(other)?;
+                    Ok(Some(MappedValue::Keyword(Cow::Owned(encoded))))
+                }
+            }
+            other => Err(mapper_err(
+                self.index_name,
+                format!("unsupported field type [{other}] for field [{full_path}]"),
+            )),
+        }
+    }
+
+    fn scalar_as_cow(&self, node: SaxNode) -> Cow<'r, str> {
+        match node {
+            SaxNode::Str(span) => self.scratch.resolve_str_cow(span, self.raw_str),
+            SaxNode::Number(span) => {
+                Cow::Borrowed(&self.raw_str[span.start as usize..(span.start + span.len) as usize])
+            }
+            SaxNode::Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
+            _ => Cow::Borrowed(""),
+        }
+    }
+
+    fn emit_null_value(&mut self, full_path: &str, field: &FieldMapping, null_val: &str) {
+        if !(field.indexed || field.doc_values) {
+            return;
+        }
+        let val = match field.field_type {
+            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
+                MappedValue::Text(Cow::Owned(null_val.to_owned()))
+            }
+            FieldType::Long
+            | FieldType::Integer
+            | FieldType::Byte
+            | FieldType::Short
+            | FieldType::TokenCount => {
+                if let Ok(v) = null_val.parse::<i64>() {
+                    MappedValue::Long(v)
+                } else {
+                    return;
+                }
+            }
+            FieldType::UnsignedLong => {
+                if let Ok(v) = null_val.parse::<u64>() {
+                    MappedValue::UnsignedLong(v)
+                } else {
+                    return;
+                }
+            }
+            FieldType::Double => {
+                if let Some(v) = parse_finite_f64_str(null_val) {
+                    MappedValue::Double(v)
+                } else {
+                    return;
+                }
+            }
+            // Same precision as a regular value: float is rounded to 32 bits, half_float to
+            // binary16, so null-valued documents sort, page, and match like explicit ones.
+            FieldType::Float | FieldType::HalfFloat => {
+                match parse_finite_f32_str(null_val)
+                    .and_then(|v| finish_half_or_rank(field.field_type, v))
+                {
+                    Some(d) => MappedValue::Double(d),
+                    None => return,
+                }
+            }
+            FieldType::ScaledFloat => {
+                let sf = field.scaling_factor.unwrap_or(1.0);
+                match parse_finite_f64_str(null_val).and_then(|v| encode_scaled_float(v, sf)) {
+                    Some(scaled) => MappedValue::Long(scaled),
+                    None => return,
+                }
+            }
+            FieldType::Boolean => match null_val {
+                "true" => MappedValue::Boolean(true),
+                "false" => MappedValue::Boolean(false),
+                _ => return,
+            },
+            FieldType::Version => match encode_version_sortable(null_val) {
+                Some(e) => MappedValue::Keyword(Cow::Owned(e)),
+                None => return,
+            },
+            _ => MappedValue::Keyword(Cow::Owned(null_val.to_owned())),
+        };
+        self.record_emitted(full_path, val);
+    }
+
+    fn flatten_flat_object(
+        &mut self,
+        root_path: &str,
+        field: &FieldMapping,
+        head_entry: u32,
+    ) -> QuorixResult<()> {
+        if !(field.indexed || field.doc_values) {
+            return Ok(());
+        }
+        let mut stack = vec![(root_path.to_owned(), head_entry)];
+        while let Some((cur_path, mut entry_idx)) = stack.pop() {
+            while entry_idx != NONE_IDX {
+                let entry = self.scratch.obj_entries[entry_idx as usize];
+                entry_idx = entry.next;
+                let key = self.scratch.resolve_str(entry.key, self.raw_str);
+                let child_path = join_path(&cur_path, key);
+
+                let mut val_stack = vec![entry.value];
+                while let Some(v_idx) = val_stack.pop() {
+                    let node = self.scratch.nodes[v_idx as usize];
+                    match node {
+                        SaxNode::Null => {}
+                        SaxNode::Object { head } => {
+                            stack.push((child_path.clone(), head));
+                        }
+                        SaxNode::Array { head } => {
+                            let mut cursor = head;
+                            while cursor != NONE_IDX {
+                                let item = self.scratch.arr_items[cursor as usize];
+                                val_stack.push(item.value);
+                                cursor = item.next;
+                            }
+                        }
+                        scalar => {
+                            let val_cow = self.scalar_as_cow(scalar);
+                            let within_limit = field
+                                .ignore_above
+                                .is_none_or(|lim| val_cow.len() <= lim as usize);
+                            if within_limit {
+                                // Emit under BOTH root flat_object field and full dotted sub-path
+                                // WITHOUT creating any dynamic FieldMapping entries!
+                                self.record_emitted(
+                                    root_path,
+                                    MappedValue::Keyword(val_cow.clone()),
+                                );
+                                self.record_emitted(&child_path, MappedValue::Keyword(val_cow));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_range_object(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        head_entry: u32,
+    ) -> QuorixResult<()> {
+        let mut spec = RangeBoundsSpec {
+            lower: None,
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: true,
+        };
+        let mut entry_idx = head_entry;
+        while entry_idx != NONE_IDX {
+            let entry = self.scratch.obj_entries[entry_idx as usize];
+            entry_idx = entry.next;
+            let key = self.scratch.resolve_str(entry.key, self.raw_str);
+            let node = self.scratch.nodes[entry.value as usize];
+            let val = self.scalar_as_cow(node).into_owned();
+            match key {
+                "gte" => {
+                    spec.lower = Some(val);
+                    spec.lower_inclusive = true;
+                }
+                "gt" => {
+                    spec.lower = Some(val);
+                    spec.lower_inclusive = false;
+                }
+                "lte" => {
+                    spec.upper = Some(val);
+                    spec.upper_inclusive = true;
+                }
+                "lt" => {
+                    spec.upper = Some(val);
+                    spec.upper_inclusive = false;
+                }
+                other => {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!("unknown range parameter [{other}] on field [{full_path}]"),
+                    ));
+                }
+            }
+        }
+        let encoded = spec.validate_and_encode(field.field_type)?;
+        if field.indexed || field.doc_values {
+            self.record_emitted(full_path, MappedValue::Keyword(Cow::Owned(encoded)));
+        }
+        Ok(())
+    }
+
+    fn validate_and_emit_sparse_object(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        head_entry: u32,
+    ) -> QuorixResult<()> {
+        let mut entry_idx = head_entry;
+        while entry_idx != NONE_IDX {
+            let entry = self.scratch.obj_entries[entry_idx as usize];
+            entry_idx = entry.next;
+            let key = self.scratch.resolve_str(entry.key, self.raw_str);
+            if key.is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("sparse field [{full_path}] does not allow empty token keys"),
+                });
+            }
+            let node = self.scratch.nodes[entry.value as usize];
+            let weight = match node {
+                SaxNode::Number(span) => {
+                    let s = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+                    s.parse::<f32>().map_err(|_| QuorixError::IllegalArgument {
+                        reason: format!(
+                            "sparse field [{full_path}] feature [{key}] has invalid number [{s}]"
+                        ),
+                    })?
+                }
+                _ => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "sparse field [{full_path}] feature [{key}] requires a positive numeric weight"
+                        ),
+                    });
+                }
+            };
+            crate::postings::validate_sparse_weight(weight).map_err(|_| {
+                QuorixError::IllegalArgument {
+                    reason: format!(
+                        "sparse field [{full_path}] feature [{key}] weight must be finite and strictly positive (> 0.0), got [{weight}]"
+                    ),
+                }
+            })?;
+        }
+        if field.indexed || field.doc_values {
+            self.record_emitted(full_path, MappedValue::Keyword(Cow::Borrowed("{}")));
+        }
+        Ok(())
+    }
+
+    fn normalize_keyword<'a>(&self, field: &FieldMapping, value: Cow<'a, str>) -> Cow<'a, str> {
+        let Some(normalizer) = crate::mapping::schema::field_normalizer(field) else {
+            return value;
+        };
+        let key = format!("__quorix_normalizer.{normalizer}");
+        let filters = self.settings.extra.get(&key).map_or_else(
+            || crate::mapping::schema::default_normalizer_filters(normalizer),
+            String::as_str,
+        );
+        crate::mapping::schema::apply_normalizer_filters(filters, value)
+    }
+
+    fn validate_knn_vector_node(
+        &self,
+        full_path: &str,
+        field: &FieldMapping,
+        node_idx: u32,
+    ) -> QuorixResult<()> {
+        let expected = field
+            .knn
+            .as_ref()
+            .map_or(0usize, |cfg| cfg.dimension as usize);
+        let node = self.scratch.nodes[node_idx as usize];
+        let SaxNode::Array { head, .. } = node else {
+            return Err(mapper_err(
+                self.index_name,
+                format!(
+                    "failed to parse field [{full_path}] of type [knn_vector]: expected an array of numbers"
+                ),
+            ));
+        };
+        let mut len = 0usize;
+        let mut cursor = head;
+        while cursor != NONE_IDX {
+            let item = self.scratch.arr_items[cursor as usize];
+            cursor = item.next;
+            let value_node = self.scratch.nodes[item.value as usize];
+            let SaxNode::Number(span) = value_node else {
+                return Err(mapper_err(
+                    self.index_name,
+                    format!(
+                        "failed to parse field [{full_path}] of type [knn_vector]: vector values must be numeric"
+                    ),
+                ));
+            };
+            let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
+            match raw.parse::<f32>() {
+                Ok(v) if v.is_finite() => {}
+                _ => {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "failed to parse field [{full_path}] of type [knn_vector]: non-finite vector value [{raw}]"
+                        ),
+                    ));
+                }
+            }
+            len += 1;
+        }
+        if expected > 0 && len != expected {
+            return Err(mapper_err(
+                self.index_name,
+                format!(
+                    "failed to parse field [{full_path}] of type [knn_vector]: expected vector dimension [{expected}], got [{len}]"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit_geo_point_node(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        node_idx: u32,
+    ) -> QuorixResult<()> {
+        let points = match self.parse_geo_points_node(full_path, node_idx) {
+            Ok(points) => points,
+            Err(err) => {
+                if field
+                    .ignore_malformed
+                    .unwrap_or(self.settings.ignore_malformed)
+                {
+                    self.record_ignored(full_path);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
+        if points.is_empty() {
+            return Ok(());
+        }
+        if field.indexed || field.doc_values {
+            for (lat, lon) in points {
+                self.record_emitted(
+                    full_path,
+                    MappedValue::Keyword(Cow::Owned(format!("{lat},{lon}"))),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_geo_points_node(
+        &self,
+        full_path: &str,
+        node_idx: u32,
+    ) -> QuorixResult<Vec<(f64, f64)>> {
+        let node = self.scratch.nodes[node_idx as usize];
+        match node {
+            SaxNode::Str(span) => {
+                let s = self.scratch.resolve_str(span, self.raw_str);
+                parse_geo_point_string(s).map(|pt| vec![pt]).ok_or_else(|| {
+                    mapper_err(
+                        self.index_name,
+                        format!(
+                            "failed to parse field [{full_path}] of type [geo_point] in value [{s}]"
+                        ),
+                    )
+                })
+            }
+            SaxNode::Object { head, .. } => {
+                let mut lat_node = None;
+                let mut lon_node = None;
+                let mut type_node = None;
+                let mut coordinates_node = None;
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let entry = self.scratch.obj_entries[cursor as usize];
+                    cursor = entry.next;
+                    let key = self.scratch.resolve_str(entry.key, self.raw_str);
+                    match key {
+                        "lat" => lat_node = Some(entry.value),
+                        "lon" => lon_node = Some(entry.value),
+                        "type" => type_node = Some(entry.value),
+                        "coordinates" => coordinates_node = Some(entry.value),
+                        _ => {}
+                    }
+                }
+                if let (Some(la), Some(lo)) = (lat_node, lon_node) {
+                    let lat = self.node_as_f64(la);
+                    let lon = self.node_as_f64(lo);
+                    if let (Some(lat), Some(lon)) = (lat, lon)
+                        && valid_lat_lon(lat, lon)
+                    {
+                        return Ok(vec![(lat, lon)]);
+                    }
+                } else if let (Some(ty), Some(coords)) = (type_node, coordinates_node) {
+                    let ty_node = self.scratch.nodes[ty as usize];
+                    if let SaxNode::Str(span) = ty_node {
+                        let ty_str = self.scratch.resolve_str(span, self.raw_str);
+                        if ty_str.eq_ignore_ascii_case("point") {
+                            return self.parse_geo_points_node(full_path, coords);
+                        }
+                    }
+                }
+                Err(mapper_err(
+                    self.index_name,
+                    format!(
+                        "failed to parse field [{full_path}] of type [geo_point]: expected valid lat/lon"
+                    ),
+                ))
+            }
+            SaxNode::Array { head, .. } => {
+                let mut items = Vec::new();
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let item = self.scratch.arr_items[cursor as usize];
+                    items.push(item.value);
+                    cursor = item.next;
+                }
+                if items.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if items.len() == 2
+                    && matches!(self.scratch.nodes[items[0] as usize], SaxNode::Number(_))
+                    && matches!(self.scratch.nodes[items[1] as usize], SaxNode::Number(_))
+                {
+                    // GeoJSON / OpenSearch `[lon, lat]` array form.
+                    let lon = self.node_as_f64(items[0]);
+                    let lat = self.node_as_f64(items[1]);
+                    if let (Some(lat), Some(lon)) = (lat, lon)
+                        && valid_lat_lon(lat, lon)
+                    {
+                        return Ok(vec![(lat, lon)]);
+                    }
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "failed to parse field [{full_path}] of type [geo_point]: invalid [lon, lat] coordinates"
+                        ),
+                    ));
+                }
+                let mut out = Vec::new();
+                for item in items {
+                    out.extend(self.parse_geo_points_node(full_path, item)?);
+                }
+                Ok(out)
+            }
+            _ => Err(mapper_err(
+                self.index_name,
+                format!(
+                    "failed to parse field [{full_path}] of type [geo_point]: expected valid lat/lon"
+                ),
+            )),
+        }
+    }
+
+    fn node_as_f64(&self, node_idx: u32) -> Option<f64> {
+        let node = self.scratch.nodes[node_idx as usize];
+        match node {
+            SaxNode::Number(span) => self.raw_str
+                [span.start as usize..(span.start + span.len) as usize]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite()),
+            SaxNode::Str(span) => self
+                .scratch
+                .resolve_str(span, self.raw_str)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite()),
+            _ => None,
+        }
+    }
+
+    fn emit_geo_point_object(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        head_entry: u32,
+    ) -> QuorixResult<()> {
+        let mut lat: Option<f64> = None;
+        let mut lon: Option<f64> = None;
+        let mut entry_idx = head_entry;
+        while entry_idx != NONE_IDX {
+            let entry = self.scratch.obj_entries[entry_idx as usize];
+            entry_idx = entry.next;
+            let key = self.scratch.resolve_str(entry.key, self.raw_str);
+            let node = self.scratch.nodes[entry.value as usize];
+            let parsed = self.scalar_as_cow(node).trim().parse::<f64>().ok();
+            match key {
+                "lat" => lat = parsed,
+                "lon" => lon = parsed,
+                _ => {}
+            }
+        }
+        let valid = match (lat, lon) {
+            (Some(la), Some(lo))
+                if la.is_finite()
+                    && lo.is_finite()
+                    && (-90.0..=90.0).contains(&la)
+                    && (-180.0..=180.0).contains(&lo) =>
+            {
+                Some((la, lo))
+            }
+            _ => None,
+        };
+        match valid {
+            Some((la, lo)) => {
+                if field.indexed || field.doc_values {
+                    self.record_emitted(
+                        full_path,
+                        MappedValue::Keyword(Cow::Owned(format!("{la},{lo}"))),
+                    );
+                }
+                Ok(())
+            }
+            None if field
+                .ignore_malformed
+                .unwrap_or(self.settings.ignore_malformed) =>
+            {
+                self.record_ignored(full_path);
+                Ok(())
+            }
+            None => Err(mapper_err(
+                self.index_name,
+                format!(
+                    "failed to parse field [{full_path}] of type [geo_point]: expected valid lat/lon"
+                ),
+            )),
+        }
+    }
+
+    fn record_ignored(&mut self, field_name: &str) {
+        if !self.ignored_fields.iter().any(|f| f == field_name) {
+            self.ignored_fields.push(field_name.to_owned());
+            self.emitted.push(MappedFieldValue {
+                field_name: "_ignored".to_owned(),
+                value: MappedValue::Keyword(Cow::Owned(field_name.to_owned())),
+            });
+        }
+    }
+
+    fn record_emitted(&mut self, field_name: &str, value: MappedValue<'r>) {
+        use std::hash::BuildHasher;
+        let hash = self.hash_builder.hash_one(field_name);
+        let first_of_path = {
+            let emitted = &self.emitted;
+            self.leaf_counts
+                .find_mut(hash, |&(first, _)| {
+                    emitted[first as usize].field_name == field_name
+                })
+                .map(|(_, count)| {
+                    *count = count.saturating_add(1);
+                    *count
+                })
+        };
+        match first_of_path {
+            Some(2) => self.multi_valued_paths.push(field_name.to_owned()),
+            Some(_) => {}
+            None => {
+                let first = u32::try_from(self.emitted.len()).unwrap_or(u32::MAX);
+                let hash_builder = &self.hash_builder;
+                let emitted = &self.emitted;
+                self.leaf_counts
+                    .insert_unique(hash, (first, 1), |&(first, _)| {
+                        hash_builder.hash_one(emitted[first as usize].field_name.as_str())
+                    });
+            }
+        }
+        self.emitted.push(MappedFieldValue {
+            field_name: field_name.to_owned(),
+            value,
+        });
+    }
+
+    fn finalize_multi_valued(&mut self) {
+        let paths = std::mem::take(&mut self.multi_valued_paths);
+        for path in paths {
+            if let Some(existing) = self.mapping.get_field_path(&path)
+                && existing.multi_valued
+            {
+                continue;
+            }
+            let _ = self.mark_path_multi_valued(&path);
+        }
+    }
+
+    fn mark_path_multi_valued(&mut self, dotted_path: &str) -> QuorixResult<()> {
+        let segments: Vec<&str> = dotted_path.split('.').collect();
+        let Some(first) = segments.first().copied() else {
+            return Ok(());
+        };
+        if segments.len() == 1 {
+            if let Some(field) = self.staged.get_mut(first) {
+                if !matches!(
+                    field.field_type,
+                    FieldType::FlatObject | FieldType::SearchAsYouType
+                ) {
+                    field.multi_valued = true;
+                }
+                return Ok(());
+            }
+            if let Some(existing) = self.mapping.fields.get(first) {
+                if matches!(
+                    existing.field_type,
+                    FieldType::FlatObject | FieldType::SearchAsYouType
+                ) {
+                    return Ok(());
+                }
+                let mut shell = field_shell_from_existing(existing);
+                shell.multi_valued = true;
+                self.staged.insert(first.to_owned(), shell);
+            }
+            return Ok(());
+        }
+
+        let mut node = if let Some(staged_root) = self.staged.remove(first) {
+            staged_root
+        } else if let Some(existing_root) = self.mapping.fields.get(first) {
+            if matches!(
+                existing_root.field_type,
+                FieldType::FlatObject | FieldType::SearchAsYouType
+            ) {
+                return Ok(());
+            }
+            field_shell_from_existing(existing_root)
+        } else {
+            return Ok(());
+        };
+
+        let cur_existing = self.mapping.fields.get(first);
+        mark_sub_path_multi_valued(&mut node, cur_existing, &segments[1..]);
+        self.staged.insert(first.to_owned(), node);
+        Ok(())
+    }
+
+    fn lookup_staged(&self, dotted_path: &str) -> Option<&FieldMapping> {
+        let mut segments = dotted_path.split('.');
+        let mut cur = self.staged.get(segments.next()?)?;
+        for seg in segments {
+            cur = cur.sub_fields.get(seg)?;
+        }
+        Some(cur)
+    }
+
+    /// Looks `dotted_path` up in the fields staged by this document first, then in the mapping.
+    /// A field of the mapping is borrowed; a staged one is cloned so the result does not borrow
+    /// `self`.
+    fn lookup_field_cow(&self, dotted_path: &str) -> Option<Cow<'m, FieldMapping>> {
+        if !self.staged.is_empty()
+            && let Some(staged) = self.lookup_staged(dotted_path)
+        {
+            return Some(Cow::Owned(staged.clone()));
+        }
+        let mapping: &'m IndexMapping = self.mapping;
+        mapping.get_field_path(dotted_path).map(Cow::Borrowed)
+    }
+
+    fn lookup_field(&self, dotted_path: &str) -> Option<&FieldMapping> {
+        if !self.staged.is_empty()
+            && let Some(staged) = self.lookup_staged(dotted_path)
+        {
+            return Some(staged);
+        }
+        self.mapping.get_field_path(dotted_path)
+    }
+
+    fn stage_object_path(&mut self, dotted_path: &str) -> QuorixResult<()> {
+        let segments: Vec<&str> = dotted_path.split('.').collect();
+        let first = segments[0];
+        let mut root = self.take_or_shell_root(first, FieldType::Object)?;
+        {
+            let mut cur = &mut root;
+            let mut existing_cur = self.mapping.fields.get(first);
+            for &seg in &segments[1..] {
+                let next_existing = existing_cur.and_then(|e| e.sub_fields.get(seg));
+                let added = if next_existing.is_none() { 1 } else { 0 };
+                if added > 0
+                    && self.current_field_count.saturating_add(added)
+                        > self.settings.total_fields_limit
+                {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "limit of total fields [{}] has been exceeded",
+                            self.settings.total_fields_limit
+                        ),
+                    ));
+                }
+                if !cur.sub_fields.contains_key(seg) {
+                    let child = match next_existing {
+                        Some(ex) => {
+                            if ex.field_type != FieldType::Object {
+                                return Err(mapper_err(
+                                    self.index_name,
+                                    format!(
+                                        "cannot stage object [{dotted_path}]: segment [{seg}] is [{}]",
+                                        ex.field_type
+                                    ),
+                                ));
+                            }
+                            field_shell_from_existing(ex)
+                        }
+                        None => {
+                            self.current_field_count = self.current_field_count.saturating_add(1);
+                            FieldMapping::new(seg, FieldType::Object)
+                        }
+                    };
+                    cur.sub_fields.insert(seg.to_owned(), child);
+                }
+                cur = cur.sub_fields.get_mut(seg).expect("just inserted");
+                existing_cur = next_existing;
+            }
+        }
+        self.staged.insert(first.to_owned(), root);
+        Ok(())
+    }
+
+    fn stage_leaf_field(&mut self, dotted_path: &str, leaf: FieldMapping) -> QuorixResult<()> {
+        let leaf_count = leaf.field_count();
+        let segments: Vec<&str> = dotted_path.split('.').collect();
+        if segments.len() == 1 {
+            if self.current_field_count.saturating_add(leaf_count)
+                > self.settings.total_fields_limit
+            {
+                return Err(mapper_err(
+                    self.index_name,
+                    format!(
+                        "limit of total fields [{}] has been exceeded",
+                        self.settings.total_fields_limit
+                    ),
+                ));
+            }
+            self.current_field_count = self.current_field_count.saturating_add(leaf_count);
+            self.staged.insert(segments[0].to_owned(), leaf);
+            return Ok(());
+        }
+
+        let first = segments[0];
+        let mut new_objects = 0usize;
+        let mut root = self.take_or_shell_root(first, FieldType::Object)?;
+        if !self.mapping.fields.contains_key(first) {
+            new_objects = new_objects.saturating_add(1);
+        }
+        {
+            let mut cur = &mut root;
+            let mut existing_cur = self.mapping.fields.get(first);
+            for &seg in &segments[1..segments.len() - 1] {
+                let next_existing = existing_cur.and_then(|e| e.sub_fields.get(seg));
+                if !cur.sub_fields.contains_key(seg) {
+                    let child = match next_existing {
+                        Some(ex) => field_shell_from_existing(ex),
+                        None => {
+                            new_objects = new_objects.saturating_add(1);
+                            FieldMapping::new(seg, FieldType::Object)
+                        }
+                    };
+                    cur.sub_fields.insert(seg.to_owned(), child);
+                }
+                cur = cur.sub_fields.get_mut(seg).expect("just inserted");
+                existing_cur = next_existing;
+            }
+            let total_added = new_objects.saturating_add(leaf_count);
+            if self.current_field_count.saturating_add(total_added)
+                > self.settings.total_fields_limit
+            {
+                return Err(mapper_err(
+                    self.index_name,
+                    format!(
+                        "limit of total fields [{}] has been exceeded",
+                        self.settings.total_fields_limit
+                    ),
+                ));
+            }
+            self.current_field_count = self.current_field_count.saturating_add(total_added);
+            let leaf_name = segments[segments.len() - 1];
+            cur.sub_fields.insert(leaf_name.to_owned(), leaf);
+        }
+        self.staged.insert(first.to_owned(), root);
+        Ok(())
+    }
+
+    fn take_or_shell_root(
+        &mut self,
+        root_name: &str,
+        expected_type: FieldType,
+    ) -> QuorixResult<FieldMapping> {
+        if let Some(staged_root) = self.staged.remove(root_name) {
+            return Ok(staged_root);
+        }
+        if let Some(existing_root) = self.mapping.fields.get(root_name) {
+            if existing_root.field_type != expected_type {
+                return Err(mapper_err(
+                    self.index_name,
+                    format!(
+                        "mapper [{root_name}] cannot be changed from type [{}] to [{expected_type}]",
+                        existing_root.field_type
+                    ),
+                ));
+            }
+            return Ok(field_shell_from_existing(existing_root));
+        }
+        Ok(FieldMapping::new(root_name, expected_type))
+    }
+}
+
+fn mark_sub_path_multi_valued(
+    cur_staged: &mut FieldMapping,
+    cur_existing: Option<&FieldMapping>,
+    remaining: &[&str],
+) {
+    let head = remaining[0];
+    let next_existing = cur_existing.and_then(|e| e.sub_fields.get(head));
+    if !cur_staged.sub_fields.contains_key(head) {
+        let Some(ex) = next_existing else {
+            return;
+        };
+        cur_staged
+            .sub_fields
+            .insert(head.to_owned(), field_shell_from_existing(ex));
+    }
+    let child = cur_staged.sub_fields.get_mut(head).expect("present");
+    if remaining.len() == 1 {
+        child.multi_valued = true;
+    } else {
+        mark_sub_path_multi_valued(child, next_existing, &remaining[1..]);
+    }
+}
+
+/// Constructs a lightweight shell copying immutable structural flags from `existing` while
+/// leaving optional parameters as `None` so `PutMappingDelta`'s `merge_field_mapping` preserves
+/// all existing parameters unchanged.
+fn field_shell_from_existing(existing: &FieldMapping) -> FieldMapping {
+    FieldMapping {
+        name: existing.name.clone(),
+        field_type: existing.field_type,
+        indexed: existing.indexed,
+        doc_values: existing.doc_values,
+        stored: existing.stored,
+        multi_valued: existing.multi_valued,
+        ignore_above: None,
+        analyzer: None,
+        dynamic: None,
+        enabled: None,
+        coerce: None,
+        ignore_malformed: None,
+        scaling_factor: None,
+        constant_value: None,
+        alias_path: None,
+        store: None,
+        meta: None,
+        null_value: None,
+        copy_to: Vec::new(),
+        knn: existing.knn,
+        sub_fields: BTreeMap::new(),
+    }
+}
+
+fn dynamic_template_matches(
+    tpl: &DynamicTemplate,
+    leaf_key: &str,
+    full_path: &str,
+    dynamic_type: &str,
+) -> bool {
+    if let Some(mmt) = tpl.match_mapping_type.as_deref()
+        && mmt != "*"
+        && mmt != dynamic_type
+    {
+        return false;
+    }
+    let is_regex = tpl.match_pattern.as_deref() == Some("regex");
+    if let Some(pat) = tpl.match_rule.as_deref()
+        && !pattern_matches(pat, leaf_key, is_regex)
+    {
+        return false;
+    }
+    if let Some(pat) = tpl.unmatch.as_deref()
+        && pattern_matches(pat, leaf_key, is_regex)
+    {
+        return false;
+    }
+    if let Some(pat) = tpl.path_match.as_deref()
+        && !pattern_matches(pat, full_path, is_regex)
+    {
+        return false;
+    }
+    if let Some(pat) = tpl.path_unmatch.as_deref()
+        && pattern_matches(pat, full_path, is_regex)
+    {
+        return false;
+    }
+    true
+}
+
+fn pattern_matches(pattern: &str, candidate: &str, is_regex: bool) -> bool {
+    if is_regex {
+        Regex::new(pattern).is_ok_and(|re| re.is_match(candidate))
+    } else {
+        simple_wildcard_match(pattern, candidate)
+    }
+}
+
+fn simple_wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn instantiate_template_mapping(
+    tpl: &DynamicTemplate,
+    leaf_key: &str,
+    dynamic_type: &str,
+    default_field_type: FieldType,
+) -> FieldMapping {
+    let mut field = instantiate_field_recursive(&tpl.mapping, leaf_key, leaf_key, dynamic_type);
+    if tpl.mapping_type_template.as_deref() == Some("{dynamic_type}") {
+        field.field_type = default_field_type;
+    }
+    field
+}
+
+fn instantiate_field_recursive(
+    template: &FieldMapping,
+    resolved_name: &str,
+    root_leaf_name: &str,
+    dynamic_type: &str,
+) -> FieldMapping {
+    let subst = |s: &str| -> String {
+        s.replace("{name}", root_leaf_name)
+            .replace("{dynamic_type}", dynamic_type)
+    };
+    let mut out = template.clone();
+    out.name = resolved_name.to_owned();
+    out.analyzer = out.analyzer.map(|a| subst(&a));
+    out.null_value = out.null_value.map(|n| subst(&n));
+    out.constant_value = out.constant_value.map(|v| subst(&v));
+    out.alias_path = out.alias_path.map(|p| subst(&p));
+    out.copy_to = out.copy_to.into_iter().map(|c| subst(&c)).collect();
+    if !template.sub_fields.is_empty() {
+        let mut new_subs = BTreeMap::new();
+        for (k, v) in &template.sub_fields {
+            let rk = subst(k);
+            let rv = instantiate_field_recursive(v, &rk, root_leaf_name, dynamic_type);
+            new_subs.insert(rk, rv);
+        }
+        out.sub_fields = new_subs;
+    }
+    out
+}
+
+fn valid_lat_lon(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+}
+
+fn parse_geo_point_string(raw: &str) -> Option<(f64, f64)> {
+    let trimmed = raw.trim();
+    if let Some((lat_s, lon_s)) = trimmed.split_once(',') {
+        let lat = lat_s.trim().parse::<f64>().ok()?;
+        let lon = lon_s.trim().parse::<f64>().ok()?;
+        if valid_lat_lon(lat, lon) {
+            return Some((lat, lon));
+        }
+        return None;
+    }
+    // WKT `POINT (lon lat)` (case-insensitive, optional Z/M suffix and parentheses).
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix("POINT") {
+        let rest = rest
+            .trim()
+            .trim_end_matches("ZM")
+            .trim_end_matches('Z')
+            .trim_end_matches('M');
+        if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let mut parts = inner.split_whitespace();
+            let lon = parts.next()?.parse::<f64>().ok()?;
+            let lat = parts.next()?.parse::<f64>().ok()?;
+            if valid_lat_lon(lat, lon) {
+                return Some((lat, lon));
+            }
+        }
+        return None;
+    }
+    decode_geohash_center(trimmed)
+}
+
+fn decode_geohash_center(hash: &str) -> Option<(f64, f64)> {
+    const BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+    let hash = hash.trim().to_ascii_lowercase();
+    let len = hash.len();
+    if len == 0 || len > 12 {
+        return None;
+    }
+    let mut lat_min = -90.0_f64;
+    let mut lat_max = 90.0_f64;
+    let mut lon_min = -180.0_f64;
+    let mut lon_max = 180.0_f64;
+    let mut is_lon = true;
+    for ch in hash.bytes() {
+        let idx = BASE32.iter().position(|&b| b == ch)? as u8;
+        for bit in (0..5).rev() {
+            let value = (idx >> bit) & 1;
+            if is_lon {
+                let mid = (lon_min + lon_max) / 2.0;
+                if value == 1 {
+                    lon_min = mid;
+                } else {
+                    lon_max = mid;
+                }
+            } else {
+                let mid = (lat_min + lat_max) / 2.0;
+                if value == 1 {
+                    lat_min = mid;
+                } else {
+                    lat_max = mid;
+                }
+            }
+            is_lon = !is_lon;
+        }
+    }
+    let lat = (lat_min + lat_max) / 2.0;
+    let lon = (lon_min + lon_max) / 2.0;
+    valid_lat_lon(lat, lon).then_some((lat, lon))
+}
+
+fn is_valid_geo_point_str(s: &str) -> bool {
+    let Some((lat_s, lon_s)) = s.split_once(',') else {
+        return false;
+    };
+    let (Ok(lat), Ok(lon)) = (lat_s.trim().parse::<f64>(), lon_s.trim().parse::<f64>()) else {
+        return false;
+    };
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+}
+
+fn is_null_or_empty_array(node_idx: u32, scratch: &MappingScratch) -> bool {
+    let mut stack = vec![node_idx];
+    while let Some(idx) = stack.pop() {
+        match scratch.nodes[idx as usize] {
+            SaxNode::Null => {}
+            SaxNode::Array { head, .. } => {
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let item = scratch.arr_items[cursor as usize];
+                    stack.push(item.value);
+                    cursor = item.next;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Streaming zero-DOM `sonic_rs::parser::Parser<Read<'a>>` root object parser with iterative
+/// container stack and OpenSearch/Jackson last-key-wins deduplication.
+fn parse_root_object_sax<'a>(
+    raw_json: &'a [u8],
+    raw_str: &'a str,
+    scratch: &mut MappingScratch,
+) -> QuorixResult<u32> {
+    scratch.reset();
+    let mut parser = Parser::new(Read::from(raw_json));
+
+    match parser.skip_space() {
+        Some(b'{') => {}
+        None => {
+            return Err(parsing_error(
+                raw_json,
+                parser.offset(),
+                "unexpected EOF while expecting JSON object",
+            ));
+        }
+        Some(_) => {
+            return Err(parsing_error(
+                raw_json,
+                parser.offset().saturating_sub(1),
+                "JSON document root must be an object",
+            ));
+        }
+    }
+
+    let mut step = ParseStep::StartObject;
+    let root_idx = loop {
+        match step {
+            ParseStep::StartObject => {
+                let depth = scratch.parse_stack.len() + 1;
+                if depth > MAX_JSON_DEPTH {
+                    return Err(parsing_error(
+                        raw_json,
+                        parser.offset().saturating_sub(1),
+                        format!("JSON nesting depth exceeded maximum ({MAX_JSON_DEPTH})"),
+                    ));
+                }
+
+                match parser.skip_space() {
+                    Some(b'}') => {
+                        let node_idx =
+                            push_node(&mut scratch.nodes, SaxNode::Object { head: NONE_IDX });
+                        step = ParseStep::CompleteValue(node_idx);
+                    }
+                    Some(b'"') => {
+                        let key = parse_str_span(&mut parser, raw_json, raw_str, scratch)?;
+                        let val_ch = read_object_val_ch(&mut parser, raw_json)?;
+                        scratch.parse_stack.push(OpenContainer::Object {
+                            depth,
+                            head: NONE_IDX,
+                            tail: NONE_IDX,
+                            count: 0,
+                            pending_key: key,
+                        });
+                        step = ParseStep::ParseValue(val_ch);
+                    }
+                    Some(_) => {
+                        return Err(parsing_error(
+                            raw_json,
+                            parser.offset().saturating_sub(1),
+                            "expected object key or `}`",
+                        ));
+                    }
+                    None => {
+                        return Err(parsing_error(
+                            raw_json,
+                            parser.offset(),
+                            "unexpected EOF while expecting object key or `}`",
+                        ));
+                    }
+                }
+            }
+            ParseStep::StartArray => {
+                let depth = scratch.parse_stack.len() + 1;
+                if depth > MAX_JSON_DEPTH {
+                    return Err(parsing_error(
+                        raw_json,
+                        parser.offset().saturating_sub(1),
+                        format!("JSON nesting depth exceeded maximum ({MAX_JSON_DEPTH})"),
+                    ));
+                }
+
+                match parser.skip_space() {
+                    Some(b']') => {
+                        let node_idx =
+                            push_node(&mut scratch.nodes, SaxNode::Array { head: NONE_IDX });
+                        step = ParseStep::CompleteValue(node_idx);
+                    }
+                    val_ch => {
+                        scratch.parse_stack.push(OpenContainer::Array {
+                            head: NONE_IDX,
+                            tail: NONE_IDX,
+                            len: 0,
+                        });
+                        step = ParseStep::ParseValue(val_ch);
+                    }
+                }
+            }
+            ParseStep::ParseValue(ch) => {
+                step = match ch {
+                    Some(b'"') => {
+                        let span = parse_str_span(&mut parser, raw_json, raw_str, scratch)?;
+                        ParseStep::CompleteValue(push_node(&mut scratch.nodes, SaxNode::Str(span)))
+                    }
+                    Some(c @ b'-' | c @ b'0'..=b'9') => {
+                        let start = parser.offset().saturating_sub(1);
+                        let raw_num = parser
+                            .skip_number(c)
+                            .map_err(|err| sonic_parsing_error(raw_json, &err))?;
+                        let span = ByteSpan {
+                            start: start as u32,
+                            len: raw_num.len() as u32,
+                        };
+                        debug_assert_eq!(
+                            &raw_str[span.start as usize..(span.start + span.len) as usize],
+                            raw_num
+                        );
+                        ParseStep::CompleteValue(push_node(
+                            &mut scratch.nodes,
+                            SaxNode::Number(span),
+                        ))
+                    }
+                    Some(b't') => {
+                        parser
+                            .parse_literal("rue")
+                            .map_err(|err| sonic_parsing_error(raw_json, &err))?;
+                        ParseStep::CompleteValue(push_node(&mut scratch.nodes, SaxNode::Bool(true)))
+                    }
+                    Some(b'f') => {
+                        parser
+                            .parse_literal("alse")
+                            .map_err(|err| sonic_parsing_error(raw_json, &err))?;
+                        ParseStep::CompleteValue(push_node(
+                            &mut scratch.nodes,
+                            SaxNode::Bool(false),
+                        ))
+                    }
+                    Some(b'n') => {
+                        parser
+                            .parse_literal("ull")
+                            .map_err(|err| sonic_parsing_error(raw_json, &err))?;
+                        ParseStep::CompleteValue(push_node(&mut scratch.nodes, SaxNode::Null))
+                    }
+                    Some(b'{') => ParseStep::StartObject,
+                    Some(b'[') => ParseStep::StartArray,
+                    Some(_) => {
+                        return Err(parsing_error(
+                            raw_json,
+                            parser.offset().saturating_sub(1),
+                            "invalid JSON value",
+                        ));
+                    }
+                    None => {
+                        return Err(parsing_error(
+                            raw_json,
+                            parser.offset(),
+                            "unexpected EOF while parsing JSON value",
+                        ));
+                    }
+                };
+            }
+            ParseStep::CompleteValue(mut val_idx) => {
+                while let Some(top) = scratch.parse_stack.last_mut() {
+                    enum Action {
+                        CloseObject(usize, u32),
+                        CloseArray(u32),
+                        ParseNext(Option<u8>),
+                    }
+
+                    let action = match top {
+                        OpenContainer::Object {
+                            depth,
+                            head,
+                            tail,
+                            count,
+                            pending_key,
+                        } => {
+                            let d = *depth;
+                            let key = *pending_key;
+                            upsert_object_entry(
+                                d,
+                                head,
+                                tail,
+                                count,
+                                key,
+                                val_idx,
+                                raw_str,
+                                &mut scratch.obj_entries,
+                                &scratch.escaped_buf,
+                                &mut scratch.hash_tables,
+                            );
+
+                            match parser.skip_space() {
+                                Some(b'}') => Action::CloseObject(d, *head),
+                                Some(b',') => match parser.skip_space() {
+                                    Some(b'"') => {
+                                        let next_key = parse_str_span_fields(
+                                            &mut parser,
+                                            raw_json,
+                                            raw_str,
+                                            &mut scratch.str_scratch,
+                                            &mut scratch.escaped_buf,
+                                        )?;
+                                        *pending_key = next_key;
+                                        let val_ch = read_object_val_ch(&mut parser, raw_json)?;
+                                        Action::ParseNext(val_ch)
+                                    }
+                                    Some(_) => {
+                                        return Err(parsing_error(
+                                            raw_json,
+                                            parser.offset().saturating_sub(1),
+                                            "expected object key after `,`",
+                                        ));
+                                    }
+                                    None => {
+                                        return Err(parsing_error(
+                                            raw_json,
+                                            parser.offset(),
+                                            "unexpected EOF after `,` in JSON object",
+                                        ));
+                                    }
+                                },
+                                Some(_) => {
+                                    return Err(parsing_error(
+                                        raw_json,
+                                        parser.offset().saturating_sub(1),
+                                        "expected `,` or `}` in JSON object",
+                                    ));
+                                }
+                                None => {
+                                    return Err(parsing_error(
+                                        raw_json,
+                                        parser.offset(),
+                                        "unexpected EOF while expecting `,` or `}` in JSON object",
+                                    ));
+                                }
+                            }
+                        }
+                        OpenContainer::Array { head, tail, len } => {
+                            let item_idx = scratch.arr_items.len() as u32;
+                            scratch.arr_items.push(ArrItem {
+                                value: val_idx,
+                                next: NONE_IDX,
+                            });
+                            if *head == NONE_IDX {
+                                *head = item_idx;
+                            } else {
+                                scratch.arr_items[*tail as usize].next = item_idx;
+                            }
+                            *tail = item_idx;
+                            *len = len.saturating_add(1);
+
+                            match parser.skip_space() {
+                                Some(b']') => Action::CloseArray(*head),
+                                Some(b',') => Action::ParseNext(parser.skip_space()),
+                                Some(_) => {
+                                    return Err(parsing_error(
+                                        raw_json,
+                                        parser.offset().saturating_sub(1),
+                                        "expected `,` or `]` in JSON array",
+                                    ));
+                                }
+                                None => {
+                                    return Err(parsing_error(
+                                        raw_json,
+                                        parser.offset(),
+                                        "unexpected EOF while expecting `,` or `]` in JSON array",
+                                    ));
+                                }
+                            }
+                        }
+                    };
+
+                    match action {
+                        Action::ParseNext(next_ch) => {
+                            step = ParseStep::ParseValue(next_ch);
+                            break;
+                        }
+                        Action::CloseObject(d, head) => {
+                            let slot = d.saturating_sub(1);
+                            if let Some(table) = scratch.hash_tables.get_mut(slot)
+                                && !table.is_empty()
+                            {
+                                table.clear();
+                            }
+                            scratch.parse_stack.pop();
+                            val_idx = push_node(&mut scratch.nodes, SaxNode::Object { head });
+                        }
+                        Action::CloseArray(head) => {
+                            scratch.parse_stack.pop();
+                            val_idx = push_node(&mut scratch.nodes, SaxNode::Array { head });
+                        }
+                    }
+
+                    if scratch.parse_stack.is_empty() {
+                        step = ParseStep::CompleteValue(val_idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let ParseStep::CompleteValue(done_idx) = step
+            && scratch.parse_stack.is_empty()
+        {
+            break done_idx;
+        }
+    };
+
+    if parser.skip_space().is_some() {
+        return Err(parsing_error(
+            raw_json,
+            parser.offset().saturating_sub(1),
+            "trailing characters after JSON document",
+        ));
+    }
+
+    Ok(root_idx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_object_entry(
+    depth: usize,
+    head: &mut u32,
+    tail: &mut u32,
+    count: &mut u32,
+    key: StrSpan,
+    value: u32,
+    raw_str: &str,
+    entries: &mut Vec<ObjEntry>,
+    escaped_buf: &str,
+    hash_tables: &mut Vec<CoarseMap<u64, u32>>,
+) {
+    let key_str = resolve_span(key, raw_str, escaped_buf);
+    if (*count as usize) < SMALL_OBJECT_LINEAR_LIMIT {
+        let mut cursor = *head;
+        while cursor != NONE_IDX {
+            let existing = &mut entries[cursor as usize];
+            if resolve_span(existing.key, raw_str, escaped_buf) == key_str {
+                existing.value = value;
+                return;
+            }
+            cursor = existing.next;
+        }
+        let new_idx = entries.len() as u32;
+        entries.push(ObjEntry {
+            key,
+            value,
+            next: NONE_IDX,
+            next_hash: NONE_IDX,
+        });
+        if *head == NONE_IDX {
+            *head = new_idx;
+        } else {
+            entries[*tail as usize].next = new_idx;
+        }
+        *tail = new_idx;
+        *count = count.saturating_add(1);
+        return;
+    }
+
+    let slot = depth.saturating_sub(1);
+    if hash_tables.len() <= slot {
+        hash_tables.resize_with(slot + 1, CoarseMap::new);
+    }
+    let table = &mut hash_tables[slot];
+    if table.is_empty() {
+        let mut cursor = *head;
+        while cursor != NONE_IDX {
+            let entry_key = entries[cursor as usize].key;
+            let h = xxh3_64(resolve_span(entry_key, raw_str, escaped_buf).as_bytes());
+            let prev = table.insert(h, cursor).unwrap_or(NONE_IDX);
+            entries[cursor as usize].next_hash = prev;
+            cursor = entries[cursor as usize].next;
+        }
+    }
+
+    let key_hash = xxh3_64(key_str.as_bytes());
+    let mut bucket = table.get(&key_hash).copied().unwrap_or(NONE_IDX);
+    while bucket != NONE_IDX {
+        let entry = &mut entries[bucket as usize];
+        if resolve_span(entry.key, raw_str, escaped_buf) == key_str {
+            entry.value = value;
+            return;
+        }
+        bucket = entry.next_hash;
+    }
+
+    let prev = table.get(&key_hash).copied().unwrap_or(NONE_IDX);
+    let new_idx = entries.len() as u32;
+    entries.push(ObjEntry {
+        key,
+        value,
+        next: NONE_IDX,
+        next_hash: prev,
+    });
+    table.insert(key_hash, new_idx);
+    if *head == NONE_IDX {
+        *head = new_idx;
+    } else {
+        entries[*tail as usize].next = new_idx;
+    }
+    *tail = new_idx;
+    *count = count.saturating_add(1);
+}
+
+#[inline]
+fn resolve_span<'a>(span: StrSpan, raw_str: &'a str, escaped_buf: &'a str) -> &'a str {
+    match span {
+        StrSpan::Input(s) => &raw_str[s.start as usize..(s.start + s.len) as usize],
+        StrSpan::Escaped(s) => &escaped_buf[s.start as usize..(s.start + s.len) as usize],
+    }
+}
+
+#[inline]
+fn push_node(nodes: &mut Vec<SaxNode>, node: SaxNode) -> u32 {
+    let idx = nodes.len() as u32;
+    nodes.push(node);
+    idx
+}
+
+#[inline]
+fn parse_str_span(
+    parser: &mut Parser<Read<'_>>,
+    raw_json: &[u8],
+    raw_str: &str,
+    scratch: &mut MappingScratch,
+) -> QuorixResult<StrSpan> {
+    parse_str_span_fields(
+        parser,
+        raw_json,
+        raw_str,
+        &mut scratch.str_scratch,
+        &mut scratch.escaped_buf,
+    )
+}
+
+#[inline]
+fn parse_str_span_fields(
+    parser: &mut Parser<Read<'_>>,
+    raw_json: &[u8],
+    raw_str: &str,
+    str_scratch: &mut Vec<u8>,
+    escaped_buf: &mut String,
+) -> QuorixResult<StrSpan> {
+    let content_start = parser.offset();
+    match parser
+        .parse_str(str_scratch)
+        .map_err(|err| sonic_parsing_error(raw_json, &err))?
+    {
+        Reference::Borrowed(s) => {
+            debug_assert_eq!(&raw_str[content_start..content_start + s.len()], s);
+            Ok(StrSpan::Input(ByteSpan {
+                start: content_start as u32,
+                len: s.len() as u32,
+            }))
+        }
+        Reference::Copied(s) => {
+            let start = u32::try_from(escaped_buf.len()).map_err(|_| {
+                parsing_error(
+                    raw_json,
+                    parser.offset(),
+                    "unescaped string arena exceeded u32::MAX bytes",
+                )
+            })?;
+            let len = u32::try_from(s.len()).map_err(|_| {
+                parsing_error(
+                    raw_json,
+                    parser.offset(),
+                    "unescaped string exceeded u32::MAX bytes",
+                )
+            })?;
+            escaped_buf.push_str(s);
+            Ok(StrSpan::Escaped(ByteSpan { start, len }))
+        }
+    }
+}
+
+#[inline]
+fn read_object_val_ch(parser: &mut Parser<Read<'_>>, raw_json: &[u8]) -> QuorixResult<Option<u8>> {
+    match parser.skip_space() {
+        Some(b':') => Ok(parser.skip_space()),
+        Some(_) => Err(parsing_error(
+            raw_json,
+            parser.offset().saturating_sub(1),
+            "expected `:` after object key",
+        )),
+        None => Err(parsing_error(
+            raw_json,
+            parser.offset(),
+            "unexpected EOF while expecting `:`",
+        )),
+    }
+}
+
+#[inline]
+fn line_col_at(input: &[u8], offset: usize) -> (u32, u32) {
+    let end = offset.min(input.len());
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for &b in &input[..end] {
+        if b == b'\n' {
+            line = line.saturating_add(1);
+            col = 1;
+        } else {
+            col = col.saturating_add(1);
+        }
+    }
+    (line, col)
+}
+
+#[cold]
+#[inline(never)]
+fn parsing_error(input: &[u8], offset: usize, reason: impl Into<String>) -> QuorixError {
+    let (line, col) = line_col_at(input, offset);
+    QuorixError::Parsing {
+        reason: reason.into(),
+        line: Some(line),
+        col: Some(col),
+        caused_by: None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sonic_parsing_error(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
+    let (line, col) = line_col_at(input, err.offset());
+    QuorixError::Parsing {
+        reason: err.to_string(),
+        line: Some(line),
+        col: Some(col),
+        caused_by: None,
+    }
+}
+
+fn mapper_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
+    QuorixError::MapperParsing {
+        reason: reason.into(),
+        index: Some(index_name.to_owned()),
+        caused_by: None,
+    }
+}
+
+fn strict_err(index_name: &str, leaf_key: &str, parent_ctx: &str) -> QuorixError {
+    QuorixError::StrictDynamicMapping {
+        reason: format!(
+            "mapping set to strict, dynamic introduction of [{leaf_key}] within [{parent_ctx}] is not allowed"
+        ),
+        index: Some(index_name.to_owned()),
+    }
+}
+
+fn join_path(parent: &str, leaf: &str) -> String {
+    if parent.is_empty() {
+        leaf.to_owned()
+    } else {
+        let mut out = String::with_capacity(parent.len() + 1 + leaf.len());
+        out.push_str(parent);
+        out.push('.');
+        out.push_str(leaf);
+        out
+    }
+}
+
+#[inline]
+fn is_float_lexical(raw: &str) -> bool {
+    raw.as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'.' | b'e' | b'E'))
+}
+
+fn is_strict_numeric_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    if bytes[pos] == b'-' {
+        pos += 1;
+        if pos >= bytes.len() {
+            return false;
+        }
+    }
+    let int_start = pos;
+    if bytes[pos] == b'0' {
+        pos += 1;
+        if pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            return false;
+        }
+    } else if bytes[pos].is_ascii_digit() {
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    } else {
+        return false;
+    }
+    if pos == int_start {
+        return false;
+    }
+
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return false;
+        }
+    }
+
+    if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
+        pos += 1;
+        if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+            pos += 1;
+        }
+        let exp_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == exp_start {
+            return false;
+        }
+    }
+
+    pos == bytes.len() && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn parse_i64_from_number(raw: &str, coerce: bool) -> Option<i64> {
+    if !is_float_lexical(raw) {
+        return raw.parse::<i64>().ok();
+    }
+    if !coerce {
+        return None;
+    }
+    let f = raw.parse::<f64>().ok()?.trunc();
+    if !f.is_finite() || f < (i64::MIN as f64) || f >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(f as i64)
+}
+
+fn parse_i64_from_str(s: &str) -> Option<i64> {
+    if !is_strict_numeric_literal(s) {
+        return None;
+    }
+    parse_i64_from_number(s, true)
+}
+
+fn parse_u64_from_number(raw: &str, coerce: bool) -> Option<u64> {
+    if !is_float_lexical(raw) {
+        return raw.parse::<u64>().ok();
+    }
+    if !coerce {
+        return None;
+    }
+    let f = raw.parse::<f64>().ok()?.trunc();
+    if !f.is_finite() || f < 0.0 || f >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    Some(f as u64)
+}
+
+fn parse_u64_from_str(s: &str) -> Option<u64> {
+    if !is_strict_numeric_literal(s) {
+        return None;
+    }
+    parse_u64_from_number(s, true)
+}
+
+fn parse_finite_f64_str(s: &str) -> Option<f64> {
+    if !is_strict_numeric_literal(s) {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Widens a parsed `half_float` / `rank_feature` value; `half_float` is first rounded to binary16
+/// precision (and rejected when it overflows that range) so doc values, sort values, and cursors
+/// all agree on the stored value.
+fn finish_half_or_rank(field_type: FieldType, v: f32) -> Option<f64> {
+    if field_type == FieldType::HalfFloat {
+        let q = quantize_half_float(v);
+        return q.is_finite().then(|| f64::from(q));
+    }
+    Some(f64::from(v))
+}
+
+fn parse_finite_f32_str(s: &str) -> Option<f32> {
+    if !is_strict_numeric_literal(s) {
+        return None;
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// Epoch nanoseconds of a `date_nanos` value read with the mapped `format`. Numbers are epoch
+/// milliseconds by default, and instants before 1970 cannot be stored.
+fn read_date_nanos(text: &str, format: Option<&str>) -> Option<i64> {
+    let format = format.unwrap_or("strict_date_optional_time_nanos||epoch_millis");
+    let (ns, _) = parse_date_format_bounds(text, format)?;
+    i64::try_from(ns).ok().filter(|ns| *ns >= 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_engine_handles_last_key_wins_large_objects_and_numeric_strings() {
+        let mut doc = String::from("{");
+        for i in 0..24 {
+            if i > 0 {
+                doc.push(',');
+            }
+            doc.push_str(&format!(r#""k{i}":{i}"#));
+        }
+        // Duplicate early key overrides earlier value (last-key-wins via hash table).
+        doc.push_str(r#","k0":999,"note":"hello \"world\""}"#);
+
+        let engine = MappingEngine::new();
+        let mapping = IndexMapping::new();
+        let prep = engine
+            .prepare_document("logs", &mapping, 0, doc.as_bytes())
+            .expect("prepare large object");
+
+        let k0 = prep
+            .fields
+            .iter()
+            .find(|f| f.field_name == "k0")
+            .expect("k0 present");
+        assert_eq!(k0.value, MappedValue::Long(999));
+
+        let note = prep
+            .fields
+            .iter()
+            .find(|f| f.field_name == "note")
+            .expect("note present");
+        assert_eq!(
+            note.value,
+            MappedValue::Text(Cow::Borrowed(r#"hello "world""#))
+        );
+
+        assert!(is_strict_numeric_literal("42"));
+        assert!(is_strict_numeric_literal("-3.14e+2"));
+        assert!(!is_strict_numeric_literal("NaN"));
+        assert!(!is_strict_numeric_literal("Infinity"));
+        assert!(!is_strict_numeric_literal("-inf"));
+        assert!(!is_strict_numeric_literal("01"));
+        assert!(!is_strict_numeric_literal(" 42"));
+    }
+
+    #[test]
+    fn field_id_registry_assigns_deterministically_from_mapping() {
+        let mapping = IndexMapping::new().with_fields(BTreeMap::from([
+            (
+                "title".to_owned(),
+                FieldMapping::new("title", FieldType::Text).with_sub_field(
+                    FieldMapping::new("keyword", FieldType::Keyword).with_ignore_above(256),
+                ),
+            ),
+            (
+                "count".to_owned(),
+                FieldMapping::new("count", FieldType::Long),
+            ),
+        ]));
+        let mut reg = FieldIdRegistry::from_mapping(&mapping);
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.get("count"), Some(FieldId::new(0)));
+        assert_eq!(reg.get("title"), Some(FieldId::new(1)));
+        assert_eq!(reg.get("title.keyword"), Some(FieldId::new(2)));
+        assert_eq!(reg.name_of(FieldId::new(2)), Some("title.keyword"));
+        assert_eq!(reg.get_or_assign("extra"), FieldId::new(3));
+        assert_eq!(reg.get_or_assign("title"), FieldId::new(1));
+    }
+
+    #[test]
+    fn repeated_path_values_keep_emission_order_and_mark_multi_valued() {
+        let engine = MappingEngine::new();
+        let mapping = IndexMapping::new();
+        let prep = engine
+            .prepare_document(
+                "logs",
+                &mapping,
+                0,
+                br#"{"tags":["a","b","c"],"n":1,"user.name":"x","user":{"age":3}}"#,
+            )
+            .expect("prepare");
+        let names: Vec<&str> = prep.fields.iter().map(|f| f.field_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "tags",
+                "tags.keyword",
+                "tags",
+                "tags.keyword",
+                "tags",
+                "tags.keyword",
+                "n",
+                "user.name",
+                "user.name.keyword",
+                "user.age"
+            ]
+        );
+        let delta = prep.discovered_delta.expect("staged fields");
+        let tags = delta
+            .fields
+            .iter()
+            .find(|f| f.name == "tags")
+            .expect("tags staged");
+        assert!(tags.multi_valued);
+        let n = delta
+            .fields
+            .iter()
+            .find(|f| f.name == "n")
+            .expect("n staged");
+        assert!(!n.multi_valued);
+    }
+
+    #[test]
+    fn strict_dynamic_error_names_document_root_and_parent_path() {
+        let engine = MappingEngine::new();
+        let mut mapping = IndexMapping::new();
+        mapping.dynamic = DynamicMappingMode::Strict;
+        let err = engine
+            .prepare_document("logs", &mapping, 0, br#"{"a.b":1}"#)
+            .expect_err("strict root");
+        assert!(err.to_string().contains("[a] within [_doc]"), "{err}");
+
+        let mapping = IndexMapping::new().with_fields(BTreeMap::from([(
+            "o".to_owned(),
+            FieldMapping::new("o", FieldType::Object).with_dynamic(DynamicMappingMode::Strict),
+        )]));
+        let err = engine
+            .prepare_document("logs", &mapping, 0, br#"{"o":{"x":1}}"#)
+            .expect_err("strict object");
+        assert!(err.to_string().contains("[x] within [o]"), "{err}");
+    }
+}

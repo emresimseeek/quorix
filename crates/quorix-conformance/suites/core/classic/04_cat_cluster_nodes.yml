@@ -1,0 +1,56 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: p1_obs_idx
+---
+"cat, cluster, and nodes observability operations succeed":
+  - do:
+      cat.health:
+        format: json
+  - is_true: ""
+  - do:
+      cat.indices:
+        index: p1_obs_idx
+        format: json
+  - is_true: ""
+  - do:
+      cat.nodes:
+        format: json
+  - is_true: ""
+  - do:
+      cat.shards:
+        index: p1_obs_idx
+        format: json
+  - is_true: ""
+  - do:
+      cluster.health:
+        index: p1_obs_idx
+  - is_true: cluster_name
+  - match:
+      status: "/^(green|yellow)$/"
+  - do:
+      cluster.get_settings: {}
+  - match:
+      persistent: {}
+      transient: {}
+  - do:
+      cluster.put_settings:
+        body:
+          transient:
+            action.auto_create_index: "true"
+  - is_true: acknowledged
+  - do:
+      cluster.stats: {}
+  - is_true: cluster_name
+  - do:
+      nodes.info: {}
+  - is_true: nodes
+  - do:
+      nodes.stats: {}
+  - is_true: nodes
+---
+teardown:
+  - do:
+      indices.delete:
+        index: p1_obs_idx

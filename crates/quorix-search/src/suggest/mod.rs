@@ -1,0 +1,321 @@
+//! OpenSearch 3.10.1 Suggesters (`completion`, `context`, `term`, `phrase`).
+//!
+//! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks) and zero DOM JSON
+//! parsing (`sonic_rs::from_slice` / `serde::Deserialize` directly into typed structs).
+
+pub mod completion;
+pub mod phrase;
+pub mod term;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_index::SegmentReader;
+use quorix_query::AnalyzerRegistry;
+use serde::{Deserialize, Serialize};
+
+pub use completion::{
+    CategoryContextFilter, CompletionEntry, CompletionFuzzy, CompletionIndex, CompletionRegistry,
+    CompletionSuggestSpec, ContextFilterValue, DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM,
+    GeoContextFilter, GeoPoint,
+};
+pub use phrase::{
+    CollateOptions, DEFAULT_PHRASE_SIZE, PhraseSuggestSpec, SuggestHighlight,
+    execute_phrase_suggest,
+};
+pub use term::{
+    DEFAULT_TERM_SIZE, SuggestMode, SuggestSort, TermSuggestSpec, execute_term_suggest,
+};
+
+/// Single OpenSearch suggest option returned inside a [`SuggestResultEntry`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestOption {
+    /// Suggested text.
+    pub text: String,
+    /// Ranking score (weight/context boosted for completion, similarity for term, LM prob for phrase).
+    pub score: f32,
+    /// Optional document frequency (`term` suggester).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freq: Option<u64>,
+    /// Optional collation match flag (`phrase` suggester with `collate`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collate_match: Option<bool>,
+    /// Optional highlighted suggestion text (`phrase` suggester with `highlight`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlighted: Option<String>,
+    /// Optional backing document `_id` (`completion` suggester).
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional owning index name (`completion` suggester over named indices).
+    #[serde(rename = "_index", default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// Optional payload (`completion` suggester).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+}
+
+/// Single entry inside a suggester response array (one per input token for `term`, one for
+/// `completion`/`phrase`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestResultEntry {
+    /// Original input text or token.
+    pub text: String,
+    /// UTF-16 start offset within the request text.
+    pub offset: usize,
+    /// UTF-16 length within the request text.
+    pub length: usize,
+    /// Ranked suggestion options.
+    pub options: Vec<SuggestOption>,
+}
+
+/// Top-level OpenSearch `suggest` response map (`suggester_name -> Vec<SuggestResultEntry>`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SuggestResponse {
+    /// Named suggestion entries mirroring the request keys.
+    pub suggest: BTreeMap<String, Vec<SuggestResultEntry>>,
+}
+
+/// A single named suggester clause in an OpenSearch `suggest` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestClause {
+    /// Optional per-clause text (falls back to `SuggestRequest::text`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional per-clause prefix (`completion` shorthand matching OpenSearch 3.10.1).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Optional per-clause regular expression (`completion` only), matched against the start of
+    /// every completion input.
+    #[serde(default)]
+    pub regex: Option<String>,
+    /// Completion suggester specification.
+    #[serde(default)]
+    pub completion: Option<CompletionSuggestSpec>,
+    /// Term suggester specification.
+    #[serde(default)]
+    pub term: Option<TermSuggestSpec>,
+    /// Phrase suggester specification.
+    #[serde(default)]
+    pub phrase: Option<PhraseSuggestSpec>,
+}
+
+/// OpenSearch 3.10.1 `suggest` request payload (typed, zero-DOM deserialization).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SuggestRequest {
+    /// Optional global suggest text shared by clauses without local `text`/`prefix`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Named suggester clauses.
+    #[serde(default)]
+    pub suggest: BTreeMap<String, SuggestClause>,
+}
+
+impl SuggestRequest {
+    /// Parses an OpenSearch `suggest` JSON request payload directly into typed structs without
+    /// allocating a DOM (`sonic_rs::Value`).
+    pub fn from_json_bytes(bytes: &[u8]) -> QuorixResult<Self> {
+        sonic_rs::from_slice(bytes).map_err(|e| QuorixError::Parsing {
+            reason: format!("invalid suggest request JSON: {e}"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })
+    }
+}
+
+impl SuggestResponse {
+    /// Serializes this [`SuggestResponse`] to UTF-8 JSON bytes using `sonic-rs`.
+    pub fn to_json_bytes(&self) -> QuorixResult<Vec<u8>> {
+        sonic_rs::to_vec(self).map_err(|e| QuorixError::Internal {
+            reason: format!("failed to serialize suggest response: {e}"),
+            caused_by: None,
+        })
+    }
+}
+
+/// Executes all clauses in a [`SuggestRequest`] against `segments` and optional `completions`.
+pub fn execute_suggest(
+    request: &SuggestRequest,
+    segments: &[Arc<dyn SegmentReader>],
+    completions: Option<&CompletionRegistry>,
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<SuggestResponse> {
+    let mut suggest = BTreeMap::new();
+    for (name, clause) in &request.suggest {
+        let input_text = clause
+            .prefix
+            .as_deref()
+            .or(clause.text.as_deref())
+            .or(request.text.as_deref())
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!("suggester [{name}] requires [text] or [prefix]"),
+            })?;
+
+        let entries = if let Some(ref comp_spec) = clause.completion {
+            let registry = completions.ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!(
+                    "no completion index registry provided for suggester [{name}] on field [{}]",
+                    comp_spec.field
+                ),
+            })?;
+            let index =
+                registry
+                    .get(&comp_spec.field)
+                    .ok_or_else(|| QuorixError::IllegalArgument {
+                        reason: format!(
+                            "completion index not found for field [{}]",
+                            comp_spec.field
+                        ),
+                    })?;
+            vec![index.suggest(input_text, comp_spec, segments, sec)?]
+        } else if let Some(ref term_spec) = clause.term {
+            execute_term_suggest(input_text, term_spec, segments, analyzers, sec)?
+        } else if let Some(ref phrase_spec) = clause.phrase {
+            execute_phrase_suggest(input_text, phrase_spec, segments, analyzers, sec)?
+        } else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "suggester [{name}] must specify one of [completion], [term], or [phrase]"
+                ),
+            });
+        };
+
+        suggest.insert(name.clone(), entries);
+    }
+
+    Ok(SuggestResponse { suggest })
+}
+
+/// Which suggester a clause of a `_search` body `suggest` section runs.
+#[must_use]
+pub fn suggester_kind(clause: &SuggestClause) -> Option<&'static str> {
+    if clause.term.is_some() {
+        Some("term")
+    } else if clause.phrase.is_some() {
+        Some("phrase")
+    } else if clause.completion.is_some() {
+        Some("completion")
+    } else {
+        None
+    }
+}
+
+/// Executes the `suggest` section of a `_search` body over `segments`.
+///
+/// Unlike [`execute_suggest`], completion lookups are built on demand from the indexed values of
+/// the segments (see [`CompletionIndex::from_segments`]), so every suggester sees exactly the live,
+/// DLS- and FLS-scoped documents. `segment_indices` names the index owning each segment and
+/// `field_is_mapped` tells whether a field exists in the searched mappings. A field that is
+/// unmapped or hidden from the caller is treated identically: the term suggester returns empty
+/// options and the phrase and completion suggesters reject the request, so a suggester never
+/// reveals whether a restricted field exists nor any of its terms.
+pub fn execute_search_suggest(
+    request: &SuggestRequest,
+    segments: &[Arc<dyn SegmentReader>],
+    segment_indices: &[String],
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+    field_is_mapped: &dyn Fn(&str) -> bool,
+) -> QuorixResult<SuggestResponse> {
+    let mut suggest = BTreeMap::new();
+    for (name, clause) in &request.suggest {
+        let input_text = clause
+            .regex
+            .as_deref()
+            .or(clause.prefix.as_deref())
+            .or(clause.text.as_deref())
+            .or(request.text.as_deref())
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!("suggester [{name}] requires [text] or [prefix]"),
+            })?;
+        let visible = |field: &str| field_is_mapped(field) && sec.can_access_field_unmasked(field);
+        let no_mapping = |field: &str| QuorixError::IllegalArgument {
+            reason: format!("no mapping found for field [{field}]"),
+        };
+
+        let entries = if let Some(ref spec) = clause.term {
+            if visible(&spec.field) {
+                execute_term_suggest(input_text, spec, segments, analyzers, sec)?
+            } else {
+                // Same tokens and no options as for a field without any indexed term.
+                execute_term_suggest(
+                    input_text,
+                    spec,
+                    &[],
+                    analyzers,
+                    &SecurityContext::unrestricted(),
+                )?
+            }
+        } else if let Some(ref spec) = clause.phrase {
+            if !visible(&spec.field) {
+                return Err(no_mapping(&spec.field));
+            }
+            execute_phrase_suggest(input_text, spec, segments, analyzers, sec)?
+        } else if let Some(ref spec) = clause.completion {
+            if !visible(&spec.field) {
+                return Err(no_mapping(&spec.field));
+            }
+            vec![execute_completion_clause(
+                clause,
+                spec,
+                input_text,
+                segments,
+                segment_indices,
+                sec,
+            )?]
+        } else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "suggester [{name}] must specify one of [completion], [term], or [phrase]"
+                ),
+            });
+        };
+        suggest.insert(name.clone(), entries);
+    }
+    Ok(SuggestResponse { suggest })
+}
+
+fn execute_completion_clause(
+    clause: &SuggestClause,
+    spec: &CompletionSuggestSpec,
+    input_text: &str,
+    segments: &[Arc<dyn SegmentReader>],
+    segment_indices: &[String],
+    sec: &SecurityContext,
+) -> QuorixResult<SuggestResultEntry> {
+    let (index, lookup_text) = if let Some(pattern) = clause.regex.as_deref() {
+        // A regex completion matches every input that starts with a string the pattern accepts.
+        let compiled = regex::Regex::new(&format!("^(?:{pattern})")).map_err(|e| {
+            QuorixError::IllegalArgument {
+                reason: format!("invalid regular expression [{pattern}] for completion: {e}"),
+            }
+        })?;
+        let index =
+            CompletionIndex::from_segments(&spec.field, segments, segment_indices, sec, &|term| {
+                compiled.is_match(term)
+            })?;
+        (index, "")
+    } else {
+        // Only inputs that can still match the lookup are collected: the whole prefix, or the
+        // leading characters that fuzzy matching keeps exact.
+        let lowered = input_text.to_lowercase();
+        let fixed_len = match &spec.fuzzy {
+            Some(fuzzy) if fuzzy.fuzziness > 0 => fuzzy.prefix_length,
+            _ => usize::MAX,
+        };
+        let fixed: String = lowered.chars().take(fixed_len).collect();
+        let index =
+            CompletionIndex::from_segments(&spec.field, segments, segment_indices, sec, &|term| {
+                term.to_lowercase().starts_with(&fixed)
+            })?;
+        (index, input_text)
+    };
+    let mut entry = index.suggest(lookup_text, spec, segments, sec)?;
+    if clause.regex.is_some() {
+        entry.text = input_text.to_owned();
+        entry.length = input_text.encode_utf16().count();
+    }
+    Ok(entry)
+}

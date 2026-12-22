@@ -1,0 +1,547 @@
+//! End-to-end HTTP integration tests for OpenSearch 3.10.1 `search_pipeline`:
+//! - All 4 `search_pipeline` CRUD routes: `PUT`, `GET`, `GET /{id}`, `DELETE`
+//!   (including wildcard/CSV matching, `404` on missing id, `400` on invalid config)
+//! - `_search` with `hybrid` query + `normalization-processor` (Min-Max & L2 with weights)
+//!   and `score-ranker-processor` (RRF) matching exact fused scores (`< 1e-5`)
+//! - `request_processors` (`filter_query`) and `response_processors`
+//!   (`rename_field`, `truncate_hits`, `collapse`)
+//! - `index.search.default_pipeline` auto-application AND `?search_pipeline=_none` bypass
+//! - `?verbose_pipeline=true` and `profile: true` execution telemetry.
+
+#![deny(unsafe_code)]
+#![cfg(not(miri))]
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hyper::body::{Body, Bytes, Incoming};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
+use quorix_http::{
+    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
+    UnifiedHttpHandler,
+};
+use serde_json::Value;
+use tokio::net::TcpStream;
+
+async fn read_response_bytes(body: Incoming) -> Bytes {
+    let mut out = Vec::new();
+    let mut body = pin!(body);
+    while let Some(frame_res) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let frame = frame_res.expect("response body frame");
+        if let Ok(chunk) = frame.into_data() {
+            out.extend_from_slice(&chunk);
+        }
+    }
+    Bytes::from(out)
+}
+
+fn breakers() -> CircuitBreakerRegistry {
+    let limit = 256 * 1024 * 1024;
+    CircuitBreakerRegistry::with_batch_size(
+        BreakerLimits {
+            parent: limit,
+            request: limit,
+            in_flight_requests: limit,
+            fielddata: limit,
+            knn: limit,
+            script: limit,
+        },
+        0,
+    )
+}
+
+struct Node {
+    addr: SocketAddr,
+    handle: Option<ServerHandle>,
+}
+
+impl Node {
+    async fn start() -> Self {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let config = HttpServerConfig::default()
+            .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .with_header_read_timeout(Duration::from_secs(5));
+        let info = config.handshake.clone();
+        let server = QuorixHttpServer::bind(config, breakers())
+            .await
+            .expect("bind");
+        let addr = server.local_addr();
+        let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
+        let handle = server.start(handler);
+        Self {
+            addr,
+            handle: Some(handle),
+        }
+    }
+
+    async fn send(&self, method: Method, uri: &str, body: &str) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(self.addr).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .body(FullBytesBody::new(Bytes::from(body.to_owned())))
+            .expect("request");
+        if !body.is_empty() {
+            req.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let bytes = read_response_bytes(resp.into_body()).await;
+        let json: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("invalid JSON from {uri} ({status}): {e}: {:?}", bytes));
+        (status, json)
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown_and_wait().await.expect("shutdown");
+        }
+    }
+}
+
+fn assert_approx(actual: f64, expected: f64) {
+    let diff = (actual - expected).abs();
+    assert!(
+        diff < 1e-5,
+        "expected {expected:.8}, got {actual:.8} (diff={diff:.8})"
+    );
+}
+
+#[tokio::test]
+async fn search_pipeline_crud_four_ops_and_errors() {
+    let node = Node::start().await;
+
+    // GET missing -> 404 resource_not_found_exception
+    let (st, err) = node
+        .send(Method::GET, "/_search/pipeline/missing", "")
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["error"]["type"], "resource_not_found_exception");
+
+    // DELETE missing -> 404
+    let (st, err) = node
+        .send(Method::DELETE, "/_search/pipeline/missing", "")
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["error"]["type"], "resource_not_found_exception");
+
+    // PUT invalid processor config -> 400
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/bad",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"invalid"}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // PUT valid pipelines
+    let (st, body) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/p-alpha",
+            r#"{"description":"alpha","phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"min_max"},"combination":{"technique":"arithmetic_mean","parameters":{"weights":[0.7,0.3]}}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["acknowledged"], true);
+
+    let (st, body) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/p-beta",
+            r#"{"description":"beta","phase_results_processors":[{"score-ranker-processor":{"combination":{"technique":"rrf","parameters":{"rank_constant":60}}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["acknowledged"], true);
+
+    // GET all
+    let (st, all) = node.send(Method::GET, "/_search/pipeline", "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(all.get("p-alpha").is_some());
+    assert!(all.get("p-beta").is_some());
+
+    // GET by explicit id
+    let (st, one) = node
+        .send(Method::GET, "/_search/pipeline/p-alpha", "")
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(one["p-alpha"]["description"], "alpha");
+    assert!(one.get("p-beta").is_none());
+
+    // GET by wildcard
+    let (st, wc) = node.send(Method::GET, "/_search/pipeline/p-*", "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(wc.as_object().expect("obj").len(), 2);
+
+    // DELETE existing
+    let (st, del) = node
+        .send(Method::DELETE, "/_search/pipeline/p-alpha", "")
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["acknowledged"], true);
+
+    // GET deleted -> 404
+    let (st, _) = node
+        .send(Method::GET, "/_search/pipeline/p-alpha", "")
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn search_hybrid_with_normalization_l2_rrf_default_and_telemetry() {
+    let node = Node::start().await;
+
+    // Create index with mapping
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/articles",
+            r#"{
+                "mappings": {
+                    "properties": {
+                        "title": { "type": "text" },
+                        "body": { "type": "text" },
+                        "category": { "type": "keyword" }
+                    }
+                }
+            }"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Index 4 docs with distinct lexical ranks for title vs body queries
+    let docs = [
+        (
+            "1",
+            r#"{"title":"rust rust fast","body":"db","category":"tech"}"#,
+        ),
+        (
+            "2",
+            r#"{"title":"rust fast","body":"vector vector","category":"tech"}"#,
+        ),
+        (
+            "3",
+            r#"{"title":"guide","body":"vector","category":"books"}"#,
+        ),
+        (
+            "4",
+            r#"{"title":"rust","body":"vector vector vector","category":"books"}"#,
+        ),
+    ];
+    for (id, doc) in docs {
+        let (st, _) = node
+            .send(Method::PUT, &format!("/articles/_doc/{id}"), doc)
+            .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, _) = node.send(Method::POST, "/articles/_refresh", "").await;
+    assert_eq!(st, StatusCode::OK);
+
+    let hybrid_query = r#"{
+        "size": 10,
+        "query": {
+            "hybrid": {
+                "queries": [
+                    { "term": { "title": "rust" } },
+                    { "term": { "body": "vector" } }
+                ]
+            }
+        }
+    }"#;
+
+    // Collect raw sub-query scores to compute exact expected fused scores
+    let (_, r1) = node
+        .send(
+            Method::POST,
+            "/articles/_search",
+            r#"{"size":10,"query":{"term":{"title":"rust"}}}"#,
+        )
+        .await;
+    let (_, r2) = node
+        .send(
+            Method::POST,
+            "/articles/_search",
+            r#"{"size":10,"query":{"term":{"body":"vector"}}}"#,
+        )
+        .await;
+    let q1_hits: Vec<(String, f64)> = r1["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["_id"].as_str().unwrap().to_owned(),
+                h["_score"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let q2_hits: Vec<(String, f64)> = r2["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["_id"].as_str().unwrap().to_owned(),
+                h["_score"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+
+    // 1. Register Min-Max normalization pipeline with weights [0.7, 0.3]
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/minmax-pipe",
+            r#"{
+                "phase_results_processors": [
+                    {
+                        "normalization-processor": {
+                            "tag": "mm",
+                            "normalization": { "technique": "min_max" },
+                            "combination": {
+                                "technique": "arithmetic_mean",
+                                "parameters": { "weights": [0.7, 0.3] }
+                            }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, res_mm) = node
+        .send(
+            Method::POST,
+            "/articles/_search?search_pipeline=minmax-pipe&verbose_pipeline=true",
+            hybrid_query,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // Verify telemetry is attached
+    assert_eq!(
+        res_mm["ext"]["search_pipeline"]["pipeline_id"],
+        "minmax-pipe"
+    );
+    let proc_results = res_mm["ext"]["search_pipeline"]["processor_results"]
+        .as_array()
+        .expect("processor_results");
+    assert_eq!(proc_results.len(), 1);
+    assert_eq!(proc_results[0]["processor_type"], "normalization-processor");
+    assert_eq!(proc_results[0]["tag"], "mm");
+    assert_eq!(proc_results[0]["status"], "success");
+
+    // Compute exact expected Min-Max weighted arithmetic mean
+    let mm_norm = |hits: &[(String, f64)]| {
+        let min = hits.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+        let max = hits
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut map = std::collections::BTreeMap::new();
+        for (id, s) in hits {
+            map.insert(id.clone(), (s - min) / (max - min));
+        }
+        map
+    };
+    let n1 = mm_norm(&q1_hits);
+    let n2 = mm_norm(&q2_hits);
+    for h in res_mm["hits"]["hits"].as_array().unwrap() {
+        let id = h["_id"].as_str().unwrap();
+        let expected =
+            0.7 * n1.get(id).copied().unwrap_or(0.0) + 0.3 * n2.get(id).copied().unwrap_or(0.0);
+        assert_approx(h["_score"].as_f64().unwrap(), expected);
+    }
+
+    // 2. Register L2 normalization pipeline with weights [0.5, 0.5]
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/l2-pipe",
+            r#"{
+                "phase_results_processors": [
+                    {
+                        "normalization-processor": {
+                            "normalization": { "technique": "l2" },
+                            "combination": {
+                                "technique": "arithmetic_mean",
+                                "parameters": { "weights": [0.5, 0.5] }
+                            }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, res_l2) = node
+        .send(
+            Method::POST,
+            "/articles/_search?search_pipeline=l2-pipe",
+            hybrid_query,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // No telemetry without verbose_pipeline / profile
+    assert!(res_l2.get("ext").is_none());
+
+    let l2_norm = |hits: &[(String, f64)]| {
+        let norm = hits.iter().map(|(_, s)| s * s).sum::<f64>().sqrt();
+        let mut map = std::collections::BTreeMap::new();
+        for (id, s) in hits {
+            map.insert(id.clone(), s / norm);
+        }
+        map
+    };
+    let l1 = l2_norm(&q1_hits);
+    let l2 = l2_norm(&q2_hits);
+    for h in res_l2["hits"]["hits"].as_array().unwrap() {
+        let id = h["_id"].as_str().unwrap();
+        let expected =
+            0.5 * l1.get(id).copied().unwrap_or(0.0) + 0.5 * l2.get(id).copied().unwrap_or(0.0);
+        assert_approx(h["_score"].as_f64().unwrap(), expected);
+    }
+
+    // 3. Register RRF pipeline (`score-ranker-processor`) and test `profile: true`
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/rrf-pipe",
+            r#"{
+                "phase_results_processors": [
+                    {
+                        "score-ranker-processor": {
+                            "combination": {
+                                "technique": "rrf",
+                                "parameters": {
+                                    "rank_constant": 60,
+                                    "weights": [0.6, 0.4]
+                                }
+                            }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, res_rrf) = node
+        .send(
+            Method::POST,
+            "/articles/_search?search_pipeline=rrf-pipe",
+            r#"{
+                "profile": true,
+                "size": 10,
+                "query": {
+                    "hybrid": {
+                        "queries": [
+                            { "term": { "title": "rust" } },
+                            { "term": { "body": "vector" } }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_rrf["ext"]["search_pipeline"]["pipeline_id"], "rrf-pipe");
+
+    let mut rrf_expected = std::collections::BTreeMap::<String, f64>::new();
+    for (rank, (id, _)) in q1_hits.iter().enumerate() {
+        *rrf_expected.entry(id.clone()).or_insert(0.0) += 0.6 / (60.0 + (rank + 1) as f64);
+    }
+    for (rank, (id, _)) in q2_hits.iter().enumerate() {
+        *rrf_expected.entry(id.clone()).or_insert(0.0) += 0.4 / (60.0 + (rank + 1) as f64);
+    }
+    for h in res_rrf["hits"]["hits"].as_array().unwrap() {
+        let id = h["_id"].as_str().unwrap();
+        assert_approx(h["_score"].as_f64().unwrap(), rrf_expected[id]);
+    }
+
+    // 4. Request + Response processors (`filter_query`, `rename_field`, `collapse`, `truncate_hits`)
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/transform-pipe",
+            r#"{
+                "request_processors": [
+                    { "filter_query": { "filter": { "term": { "category": "tech" } } } }
+                ],
+                "response_processors": [
+                    { "rename_field": { "field": "title", "target_field": "heading", "ignore_missing": true } },
+                    { "collapse": { "field": "category" } },
+                    { "truncate_hits": { "size": 1 } }
+                ]
+            }"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Set as `index.search.default_pipeline`
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/articles/_settings",
+            r#"{"index":{"search":{"default_pipeline":"transform-pipe"}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Default pipeline applies automatically
+    let (st, def_res) = node
+        .send(
+            Method::POST,
+            "/articles/_search",
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let hits = def_res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["_source"]["category"], "tech");
+    assert!(hits[0]["_source"].get("heading").is_some());
+    assert!(hits[0]["_source"].get("title").is_none());
+
+    // `?search_pipeline=_none` explicitly bypasses `index.search.default_pipeline`
+    let (st, bypass_res) = node
+        .send(
+            Method::POST,
+            "/articles/_search?search_pipeline=_none",
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let bypass_hits = bypass_res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(bypass_hits.len(), 4);
+    assert!(bypass_hits[0]["_source"].get("title").is_some());
+
+    // Unknown `?search_pipeline=` -> 404
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/articles/_search?search_pipeline=does-not-exist",
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(err["error"]["type"], "resource_not_found_exception");
+
+    node.shutdown().await;
+}

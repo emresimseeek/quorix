@@ -1,0 +1,2122 @@
+//! Bounded finite-automaton engine for `wildcard`, `regexp`, and `fuzzy` queries.
+//!
+//! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks) with zero external
+//! regex/automaton dependencies.
+//!
+//! Features:
+//! - Byte-level Thompson NFA with disjoint byte-interval subset construction.
+//! - Hard `max_determinized_states` enforcement (default `10_000`) returning
+//!   [`QuorixError::TooComplexToDeterminize`] immediately on pathological patterns.
+//! - Leading-literal prefix extraction for fast `ScopedTermDict::prefix_iter` / `seek_ceil`
+//!   skipping.
+//! - Lucene `RegExp` syntax: alternation (`|`), concatenation, quantifiers (`?`, `*`, `+`,
+//!   `{n}`, `{n,}`, `{n,m}`), character classes (`[a-z]`, `[^a-z]`), wildcard `.`, escapes `\`,
+//!   numeric intervals (`<1-100>`), complement (`~`), intersection (`&`), and any-string (`@`).
+//! - Parametric Levenshtein / Damerau-Levenshtein (transpositions) matching with `AUTO:low,high`
+//!   fuzziness resolution and `prefix_length` / `max_expansions` bounds.
+//! - OpenSearch 3.10.1 multi-term `rewrite` modes.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use quorix_common::{QuorixError, QuorixResult};
+use quorix_index::{ScopedTermDict, TermMeta, extract_wildcard_trigrams};
+
+/// Default `max_determinized_states` matching Lucene / OpenSearch 3.10.1 (`10_000`).
+pub const DEFAULT_MAX_DETERMINIZED_STATES: usize = 10_000;
+
+/// Default `max_expansions` for `fuzzy` queries matching OpenSearch 3.10.1 (`50`).
+pub const DEFAULT_FUZZY_MAX_EXPANSIONS: usize = 50;
+
+/// Default `AUTO` fuzziness low threshold (`AUTO:3,6`).
+pub const DEFAULT_FUZZY_AUTO_LOW: usize = 3;
+
+/// Default `AUTO` fuzziness high threshold (`AUTO:3,6`).
+pub const DEFAULT_FUZZY_AUTO_HIGH: usize = 6;
+
+/// OpenSearch 3.10.1 multi-term query `rewrite` mode for `wildcard`, `regexp`, and `fuzzy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RewriteMode {
+    /// Constant score equal to `boost` for every matching document (default).
+    #[default]
+    ConstantScore,
+    /// Boolean disjunction scored with constant score equal to `boost`.
+    ConstantScoreBoolean,
+    /// Boolean disjunction summing BM25 scores of every matching term.
+    ScoringBoolean,
+    /// Top `N` matching terms by document frequency, summing BM25 scores.
+    TopTerms(usize),
+    /// Top `N` matching terms scored using `boost * term_boost`.
+    TopTermsBoost(usize),
+    /// Top `N` matching terms scored with blended document frequencies (`max(df)`).
+    TopTermsBlendedFreqs(usize),
+}
+
+impl RewriteMode {
+    /// Parses an OpenSearch `rewrite` parameter string.
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        match trimmed {
+            "constant_score" | "constant_score_filter" => Some(Self::ConstantScore),
+            "constant_score_boolean" => Some(Self::ConstantScoreBoolean),
+            "scoring_boolean" => Some(Self::ScoringBoolean),
+            _ => {
+                if let Some(n) = trimmed
+                    .strip_prefix("top_terms_blended_freqs_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    return (n > 0).then_some(Self::TopTermsBlendedFreqs(n));
+                }
+                if let Some(n) = trimmed
+                    .strip_prefix("top_terms_boost_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    return (n > 0).then_some(Self::TopTermsBoost(n));
+                }
+                if let Some(n) = trimmed
+                    .strip_prefix("top_terms_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    return (n > 0).then_some(Self::TopTerms(n));
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Bitmask of enabled Lucene `RegExp` syntax extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegexpFlags(u32);
+
+impl RegexpFlags {
+    /// No extended operators enabled.
+    pub const NONE: Self = Self(0);
+    /// Enables `~` complement operator.
+    pub const COMPLEMENT: Self = Self(1 << 0);
+    /// Enables `&` intersection operator.
+    pub const INTERSECTION: Self = Self(1 << 1);
+    /// Enables `<min-max>` numeric interval operator.
+    pub const INTERVAL: Self = Self(1 << 2);
+    /// Enables `@` any-string operator.
+    pub const ANYSTRING: Self = Self(1 << 3);
+    /// Enables all Lucene `RegExp` operators (OpenSearch default).
+    pub const ALL: Self =
+        Self(Self::COMPLEMENT.0 | Self::INTERSECTION.0 | Self::INTERVAL.0 | Self::ANYSTRING.0);
+
+    /// Returns `true` if `flag` is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Returns the raw bitmask value.
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Parses a pipe-separated OpenSearch `flags` string (e.g. `"ALL"`, `"INTERSECTION|INTERVAL"`).
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Some(Self::NONE);
+        }
+        let mut bits = 0_u32;
+        for part in trimmed.split('|') {
+            match part.trim().to_ascii_uppercase().as_str() {
+                "NONE" => {}
+                "ALL" => bits |= Self::ALL.0,
+                "COMPLEMENT" => bits |= Self::COMPLEMENT.0,
+                "INTERSECTION" => bits |= Self::INTERSECTION.0,
+                "INTERVAL" => bits |= Self::INTERVAL.0,
+                "ANYSTRING" => bits |= Self::ANYSTRING.0,
+                _ => return None,
+            }
+        }
+        Some(Self(bits))
+    }
+}
+
+impl Default for RegexpFlags {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Fuzziness setting for `fuzzy` queries matching OpenSearch 3.10.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fuzziness {
+    /// Automatic edit distance based on term length in Unicode scalar values.
+    ///
+    /// - `len < low` => `0`
+    /// - `low <= len < high` => `1`
+    /// - `len >= high` => `2`
+    Auto {
+        /// Lower length threshold (default `3`).
+        low: usize,
+        /// Upper length threshold (default `6`).
+        high: usize,
+    },
+    /// Fixed maximum edit distance (`0`, `1`, or `2`).
+    EditDistance(usize),
+}
+
+impl Default for Fuzziness {
+    fn default() -> Self {
+        Self::Auto {
+            low: DEFAULT_FUZZY_AUTO_LOW,
+            high: DEFAULT_FUZZY_AUTO_HIGH,
+        }
+    }
+}
+
+impl Fuzziness {
+    /// Parses a string fuzziness value (`"AUTO"`, `"AUTO:low,high"`, `"0"`, `"1"`, `"2"`).
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("AUTO") {
+            return Some(Self::default());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("AUTO:")
+            .or_else(|| trimmed.strip_prefix("auto:"))
+        {
+            let (low_s, high_s) = rest.split_once(',')?;
+            let low = low_s.trim().parse::<usize>().ok()?;
+            let high = high_s.trim().parse::<usize>().ok()?;
+            if low > high {
+                return None;
+            }
+            return Some(Self::Auto { low, high });
+        }
+        let d = trimmed.parse::<usize>().ok()?;
+        (d <= 2).then_some(Self::EditDistance(d))
+    }
+
+    /// Resolves the maximum allowed edit distance for a query term of length `char_len`.
+    #[must_use]
+    pub const fn resolve_max_edits(self, char_len: usize) -> usize {
+        match self {
+            Self::EditDistance(d) => {
+                if d > 2 {
+                    2
+                } else {
+                    d
+                }
+            }
+            Self::Auto { low, high } => {
+                if char_len < low {
+                    0
+                } else if char_len < high {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+}
+
+/// Byte-range transition `[lo, hi] -> target` (inclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ByteRangeTrans {
+    /// Inclusive lower byte bound.
+    pub lo: u8,
+    /// Inclusive upper byte bound.
+    pub hi: u8,
+    /// Destination state index.
+    pub target: u32,
+}
+
+/// Single state inside a compiled deterministic finite automaton ([`Dfa`]).
+#[derive(Debug, Clone, Default)]
+pub struct DfaState {
+    /// Whether this state accepts the input string.
+    pub accept: bool,
+    /// Non-overlapping, ascending-sorted byte-range transitions.
+    pub trans: Vec<ByteRangeTrans>,
+}
+
+impl DfaState {
+    #[inline]
+    fn step(&self, byte: u8) -> Option<u32> {
+        let idx = self
+            .trans
+            .binary_search_by(|t| {
+                if byte < t.lo {
+                    std::cmp::Ordering::Greater
+                } else if byte > t.hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()?;
+        Some(self.trans[idx].target)
+    }
+
+    /// Smallest outgoing byte `>= min_byte`, or `None` if no transition covers `[min_byte, 255]`.
+    #[inline]
+    fn next_byte_ge(&self, min_byte: u8) -> Option<(u8, u32)> {
+        for t in &self.trans {
+            if t.hi >= min_byte {
+                return Some((t.lo.max(min_byte), t.target));
+            }
+        }
+        None
+    }
+}
+
+/// Compiled bounded deterministic finite automaton over UTF-8 byte sequences.
+#[derive(Debug, Clone)]
+pub struct Dfa {
+    /// Automaton states; `start` indexes into this slice.
+    pub states: Vec<DfaState>,
+    /// Start state index.
+    pub start: u32,
+}
+
+impl Dfa {
+    /// Constructs a DFA accepting no strings (empty language).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            states: vec![DfaState::default()],
+            start: 0,
+        }
+    }
+
+    /// Constructs a DFA accepting only the empty string `""`.
+    #[must_use]
+    pub fn empty_string() -> Self {
+        Self {
+            states: vec![DfaState {
+                accept: true,
+                trans: Vec::new(),
+            }],
+            start: 0,
+        }
+    }
+
+    /// Constructs a DFA accepting all byte strings (`.*`).
+    #[must_use]
+    pub fn any_string() -> Self {
+        Self {
+            states: vec![DfaState {
+                accept: true,
+                trans: vec![ByteRangeTrans {
+                    lo: 0x00,
+                    hi: 0xFF,
+                    target: 0,
+                }],
+            }],
+            start: 0,
+        }
+    }
+
+    /// Returns `true` if `input` is accepted by this DFA (anchored full-term match).
+    #[must_use]
+    pub fn matches(&self, input: &[u8]) -> bool {
+        let mut state = self.start;
+        for &b in input {
+            let Some(next) = self.states[state as usize].step(b) else {
+                return false;
+            };
+            state = next;
+        }
+        self.states[state as usize].accept
+    }
+
+    /// Extracts the longest guaranteed literal byte prefix shared by every accepted string.
+    ///
+    /// Used to drive `ScopedTermDict::prefix_iter` / `seek_ceil` prefix skipping.
+    #[must_use]
+    pub fn leading_literal_prefix(&self) -> Vec<u8> {
+        let mut prefix = Vec::new();
+        let mut visited = vec![false; self.states.len()];
+        let mut state = self.start as usize;
+        loop {
+            if visited[state] {
+                break;
+            }
+            visited[state] = true;
+            let st = &self.states[state];
+            if st.accept || st.trans.len() != 1 {
+                break;
+            }
+            let t = st.trans[0];
+            if t.lo != t.hi {
+                break;
+            }
+            prefix.push(t.lo);
+            state = t.target as usize;
+        }
+        prefix
+    }
+
+    /// Returns the number of states in this DFA.
+    #[inline]
+    #[must_use]
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Returns the next matching byte-string lexicographically `>= probe`, or `None` if no
+    /// accepted string is `>= probe`.
+    ///
+    /// This mirrors Lucene `CompiledAutomaton.getTermsEnum` / `nextSeekTerm` skipping so large
+    /// gaps in a [`ScopedTermDict`] are jumped over with `seek_ceil`.
+    #[must_use]
+    pub fn next_accepted_ge(&self, probe: &[u8]) -> Option<Vec<u8>> {
+        // Track state stack along `probe` up to the first mismatch or end.
+        let mut path: Vec<u32> = Vec::with_capacity(probe.len() + 1);
+        let mut cur = self.start;
+        path.push(cur);
+        for &b in probe {
+            if let Some(next) = self.states[cur as usize].step(b) {
+                cur = next;
+                path.push(cur);
+            } else {
+                break;
+            }
+        }
+
+        // Exact match on probe.
+        if path.len() == probe.len() + 1 && self.states[cur as usize].accept {
+            return Some(probe.to_vec());
+        }
+
+        // Try extending directly from the end of `probe` with the smallest accepting suffix.
+        if path.len() == probe.len() + 1
+            && let Some(suffix) = self.min_suffix_from(cur)
+        {
+            let mut out = Vec::with_capacity(probe.len() + suffix.len());
+            out.extend_from_slice(probe);
+            out.extend_from_slice(&suffix);
+            return Some(out);
+        }
+
+        // Backtrack along `path`, bumping the transition byte strictly above `probe[depth]`.
+        let max_depth = (path.len() - 1).min(probe.len());
+        let mut depth = max_depth;
+        loop {
+            let st_id = path[depth];
+            let min_byte = if depth < probe.len() {
+                match probe[depth].checked_add(1) {
+                    Some(b) => b,
+                    None => {
+                        if depth == 0 {
+                            return None;
+                        }
+                        depth -= 1;
+                        continue;
+                    }
+                }
+            } else {
+                0
+            };
+
+            let st = &self.states[st_id as usize];
+            if let Some((b, target)) = st.next_byte_ge(min_byte) {
+                if let Some(suffix) = self.min_suffix_from(target) {
+                    let mut out = Vec::with_capacity(depth + 1 + suffix.len());
+                    out.extend_from_slice(&probe[..depth]);
+                    out.push(b);
+                    out.extend_from_slice(&suffix);
+                    return Some(out);
+                }
+                // Try higher byte values from the same state if this target is a dead end.
+                let mut try_byte = b.checked_add(1);
+                while let Some(nb) = try_byte {
+                    let Some((found_b, ntarget)) = st.next_byte_ge(nb) else {
+                        break;
+                    };
+                    if let Some(suffix) = self.min_suffix_from(ntarget) {
+                        let mut out = Vec::with_capacity(depth + 1 + suffix.len());
+                        out.extend_from_slice(&probe[..depth]);
+                        out.push(found_b);
+                        out.extend_from_slice(&suffix);
+                        return Some(out);
+                    }
+                    try_byte = found_b.checked_add(1);
+                }
+            }
+
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+        }
+    }
+
+    /// Computes the lexicographically smallest byte suffix from `start` to an accept state.
+    fn min_suffix_from(&self, start: u32) -> Option<Vec<u8>> {
+        if self.states[start as usize].accept {
+            return Some(Vec::new());
+        }
+        // BFS checking lowest bytes first guarantees reaching an accepting state if any exists;
+        // DFS with visited tracking finds a valid suffix quickly (non-empty minimum).
+        let n = self.states.len();
+        let mut parent: Vec<Option<(u32, u8)>> = vec![None; n];
+        let mut visited = vec![false; n];
+        let mut queue = VecDeque::new();
+        visited[start as usize] = true;
+        queue.push_back(start);
+
+        while let Some(u) = queue.pop_front() {
+            for t in &self.states[u as usize].trans {
+                let v = t.target;
+                if visited[v as usize] {
+                    continue;
+                }
+                visited[v as usize] = true;
+                parent[v as usize] = Some((u, t.lo));
+                if self.states[v as usize].accept {
+                    let mut suffix = Vec::new();
+                    let mut cur = v;
+                    while let Some((p, byte)) = parent[cur as usize] {
+                        suffix.push(byte);
+                        cur = p;
+                    }
+                    suffix.reverse();
+                    return Some(suffix);
+                }
+                queue.push_back(v);
+            }
+        }
+        None
+    }
+
+    /// Intersects this DFA with a [`ScopedTermDict`] using leading-literal prefix iteration and
+    /// `seek_ceil` skipping.
+    pub fn intersect_term_dict(
+        &self,
+        dict: &ScopedTermDict<'_>,
+        max_expansions: Option<usize>,
+    ) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
+        if max_expansions == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let prefix = self.leading_literal_prefix();
+
+        // Check if this DFA accepts only a single exact literal string (`^foo$`).
+        if self.is_single_literal(&prefix) {
+            if let Some(meta) = dict.seek_exact(&prefix)? {
+                out.push((prefix, meta));
+            }
+            return Ok(out);
+        }
+
+        // Fast path: prefix_iter scans only the contiguous range sharing `prefix`.
+        // For sparse DFAs with bounded alphabet branches, alternate `seek_ceil`.
+        let mut iter = if prefix.is_empty() {
+            dict.iter_all()
+        } else {
+            dict.prefix_iter(&prefix)
+        };
+        while let Some((term, meta)) = iter.next_ref()? {
+            if self.matches(term) {
+                out.push((term.to_vec(), meta));
+                if let Some(limit) = max_expansions
+                    && out.len() >= limit
+                {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_single_literal(&self, prefix: &[u8]) -> bool {
+        let mut cur = self.start;
+        for &b in prefix {
+            let st = &self.states[cur as usize];
+            if st.accept || st.trans.len() != 1 || st.trans[0].lo != b || st.trans[0].hi != b {
+                return false;
+            }
+            cur = st.trans[0].target;
+        }
+        let end = &self.states[cur as usize];
+        end.accept && end.trans.is_empty()
+    }
+
+    /// Returns a completed DFA with a dead sink state for missing byte transitions, and flips
+    /// accept flags (language complement).
+    fn complement(mut self, max_states: usize) -> QuorixResult<Self> {
+        let mut dead_state: Option<u32> = None;
+        let orig_len = self.states.len();
+        for i in 0..orig_len {
+            let mut cursor = 0_u16;
+            let mut gaps: Vec<(u8, u8)> = Vec::new();
+            for t in &self.states[i].trans {
+                if u16::from(t.lo) > cursor {
+                    gaps.push((cursor as u8, t.lo - 1));
+                }
+                cursor = u16::from(t.hi) + 1;
+            }
+            if cursor <= 255 {
+                gaps.push((cursor as u8, 255));
+            }
+            if !gaps.is_empty() {
+                let dead = ensure_dead_state(&mut self.states, &mut dead_state, max_states)?;
+                for (lo, hi) in gaps {
+                    self.states[i].trans.push(ByteRangeTrans {
+                        lo,
+                        hi,
+                        target: dead,
+                    });
+                }
+                self.states[i].trans.sort_unstable();
+            }
+        }
+        for st in &mut self.states {
+            st.accept = !st.accept;
+        }
+        Ok(self)
+    }
+
+    /// Computes the language intersection of `self` and `other`, enforcing `max_states`.
+    fn intersect(&self, other: &Self, max_states: usize) -> QuorixResult<Self> {
+        let mut state_map: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut queue: VecDeque<(u32, u32, u32)> = VecDeque::new();
+        let mut states: Vec<DfaState> = Vec::new();
+
+        state_map.insert((self.start, other.start), 0);
+        states.push(DfaState {
+            accept: self.states[self.start as usize].accept
+                && other.states[other.start as usize].accept,
+            trans: Vec::new(),
+        });
+        queue.push_back((self.start, other.start, 0));
+
+        let step_budget = max_states.saturating_mul(32).max(1024);
+        let mut steps = 0_usize;
+
+        while let Some((a_id, b_id, out_id)) = queue.pop_front() {
+            let a_trans = &self.states[a_id as usize].trans;
+            let b_trans = &other.states[b_id as usize].trans;
+            let mut ia = 0_usize;
+            let mut ib = 0_usize;
+            let mut out_trans = Vec::new();
+
+            while ia < a_trans.len() && ib < b_trans.len() {
+                steps = steps.saturating_add(1);
+                if steps > step_budget {
+                    return Err(too_complex("DFA intersection exceeded work budget"));
+                }
+                let ta = a_trans[ia];
+                let tb = b_trans[ib];
+                let lo = ta.lo.max(tb.lo);
+                let hi = ta.hi.min(tb.hi);
+                if lo <= hi {
+                    let pair = (ta.target, tb.target);
+                    let target_id = if let Some(&existing) = state_map.get(&pair) {
+                        existing
+                    } else {
+                        if states.len() >= max_states {
+                            return Err(too_complex(format!(
+                                "Determinizing intersection automaton would exceed max_determinized_states ({max_states})"
+                            )));
+                        }
+                        let new_id = states.len() as u32;
+                        state_map.insert(pair, new_id);
+                        states.push(DfaState {
+                            accept: self.states[pair.0 as usize].accept
+                                && other.states[pair.1 as usize].accept,
+                            trans: Vec::new(),
+                        });
+                        queue.push_back((pair.0, pair.1, new_id));
+                        new_id
+                    };
+                    out_trans.push(ByteRangeTrans {
+                        lo,
+                        hi,
+                        target: target_id,
+                    });
+                }
+                if ta.hi < tb.hi {
+                    ia += 1;
+                } else {
+                    ib += 1;
+                }
+            }
+            states[out_id as usize].trans = coalesce_transitions(out_trans);
+        }
+
+        Ok(Self { states, start: 0 })
+    }
+}
+
+fn ensure_dead_state(
+    states: &mut Vec<DfaState>,
+    dead_state: &mut Option<u32>,
+    max_states: usize,
+) -> QuorixResult<u32> {
+    if let Some(id) = *dead_state {
+        return Ok(id);
+    }
+    if states.len() >= max_states {
+        return Err(too_complex(format!(
+            "Complementing automaton would exceed max_determinized_states ({max_states})"
+        )));
+    }
+    let id = states.len() as u32;
+    states.push(DfaState {
+        accept: false,
+        trans: vec![ByteRangeTrans {
+            lo: 0x00,
+            hi: 0xFF,
+            target: id,
+        }],
+    });
+    *dead_state = Some(id);
+    Ok(id)
+}
+
+#[inline]
+fn too_complex(reason: impl Into<String>) -> QuorixError {
+    QuorixError::TooComplexToDeterminize {
+        reason: reason.into(),
+    }
+}
+
+fn coalesce_transitions(mut trans: Vec<ByteRangeTrans>) -> Vec<ByteRangeTrans> {
+    if trans.len() <= 1 {
+        return trans;
+    }
+    trans.sort_unstable();
+    let mut merged: Vec<ByteRangeTrans> = Vec::with_capacity(trans.len());
+    for t in trans {
+        if let Some(last) = merged.last_mut()
+            && last.target == t.target
+            && u16::from(last.hi) + 1 >= u16::from(t.lo)
+        {
+            last.hi = last.hi.max(t.hi);
+            continue;
+        }
+        merged.push(t);
+    }
+    merged
+}
+
+// ============================================================================
+// Thompson NFA & Subset-Construction Determinization
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+struct NfaState {
+    eps: Vec<u32>,
+    trans: Vec<ByteRangeTrans>,
+}
+
+#[derive(Debug, Clone)]
+struct Nfa {
+    states: Vec<NfaState>,
+    max_states: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Frag {
+    start: u32,
+    accept: u32,
+}
+
+impl Nfa {
+    fn new(max_states: usize) -> Self {
+        Self {
+            states: Vec::new(),
+            max_states,
+        }
+    }
+
+    fn push_state(&mut self) -> QuorixResult<u32> {
+        // Allow slightly more NFA states than DFA states for compact Thompson graphs,
+        // but still cap tightly so huge repetition counts like `a{50000}` fail fast.
+        let nfa_limit = self.max_states.saturating_mul(4).max(4096);
+        if self.states.len() >= nfa_limit {
+            return Err(too_complex(format!(
+                "Automaton NFA exceeded state limit ({nfa_limit}) derived from max_determinized_states ({})",
+                self.max_states
+            )));
+        }
+        let id = self.states.len() as u32;
+        self.states.push(NfaState::default());
+        Ok(id)
+    }
+
+    fn add_eps(&mut self, from: u32, to: u32) {
+        self.states[from as usize].eps.push(to);
+    }
+
+    fn add_range(&mut self, from: u32, lo: u8, hi: u8, to: u32) {
+        self.states[from as usize]
+            .trans
+            .push(ByteRangeTrans { lo, hi, target: to });
+    }
+
+    fn empty_string(&mut self) -> QuorixResult<Frag> {
+        let s = self.push_state()?;
+        Ok(Frag {
+            start: s,
+            accept: s,
+        })
+    }
+
+    fn bytes_literal(&mut self, bytes: &[u8]) -> QuorixResult<Frag> {
+        if bytes.is_empty() {
+            return self.empty_string();
+        }
+        let start = self.push_state()?;
+        let mut cur = start;
+        for &b in bytes {
+            let next = self.push_state()?;
+            self.add_range(cur, b, b, next);
+            cur = next;
+        }
+        Ok(Frag { start, accept: cur })
+    }
+
+    fn concat(&mut self, a: Frag, b: Frag) -> Frag {
+        self.add_eps(a.accept, b.start);
+        Frag {
+            start: a.start,
+            accept: b.accept,
+        }
+    }
+
+    fn union(&mut self, a: Frag, b: Frag) -> QuorixResult<Frag> {
+        let start = self.push_state()?;
+        let accept = self.push_state()?;
+        self.add_eps(start, a.start);
+        self.add_eps(start, b.start);
+        self.add_eps(a.accept, accept);
+        self.add_eps(b.accept, accept);
+        Ok(Frag { start, accept })
+    }
+
+    fn optional(&mut self, a: Frag) -> QuorixResult<Frag> {
+        let start = self.push_state()?;
+        let accept = self.push_state()?;
+        self.add_eps(start, a.start);
+        self.add_eps(start, accept);
+        self.add_eps(a.accept, accept);
+        Ok(Frag { start, accept })
+    }
+
+    fn star(&mut self, a: Frag) -> QuorixResult<Frag> {
+        let start = self.push_state()?;
+        let accept = self.push_state()?;
+        self.add_eps(start, a.start);
+        self.add_eps(start, accept);
+        self.add_eps(a.accept, a.start);
+        self.add_eps(a.accept, accept);
+        Ok(Frag { start, accept })
+    }
+
+    fn plus(&mut self, a: Frag) -> QuorixResult<Frag> {
+        let start = self.push_state()?;
+        let accept = self.push_state()?;
+        self.add_eps(start, a.start);
+        self.add_eps(a.accept, a.start);
+        self.add_eps(a.accept, accept);
+        Ok(Frag { start, accept })
+    }
+
+    fn any_byte_star(&mut self) -> QuorixResult<Frag> {
+        let s = self.push_state()?;
+        self.add_range(s, 0x00, 0xFF, s);
+        Ok(Frag {
+            start: s,
+            accept: s,
+        })
+    }
+
+    /// Clones a sub-fragment reachable from `frag.start` to `frag.accept` for `{n,m}` expansion.
+    fn clone_frag(&mut self, frag: Frag) -> QuorixResult<Frag> {
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        let mut queue = VecDeque::new();
+        let new_start = self.push_state()?;
+        map.insert(frag.start, new_start);
+        queue.push_back(frag.start);
+
+        while let Some(old) = queue.pop_front() {
+            let eps = self.states[old as usize].eps.clone();
+            let trans = self.states[old as usize].trans.clone();
+            let mapped_from = map[&old];
+            for to in eps {
+                let mapped_to = if let Some(&id) = map.get(&to) {
+                    id
+                } else {
+                    let id = self.push_state()?;
+                    map.insert(to, id);
+                    queue.push_back(to);
+                    id
+                };
+                self.add_eps(mapped_from, mapped_to);
+            }
+            for t in trans {
+                let mapped_to = if let Some(&id) = map.get(&t.target) {
+                    id
+                } else {
+                    let id = self.push_state()?;
+                    map.insert(t.target, id);
+                    queue.push_back(t.target);
+                    id
+                };
+                self.add_range(mapped_from, t.lo, t.hi, mapped_to);
+            }
+        }
+
+        let new_accept = if let Some(&id) = map.get(&frag.accept) {
+            id
+        } else {
+            self.push_state()?
+        };
+        Ok(Frag {
+            start: new_start,
+            accept: new_accept,
+        })
+    }
+
+    fn char_variants(&mut self, c: char, case_insensitive: bool) -> QuorixResult<Frag> {
+        let mut buf = [0_u8; 4];
+        if !case_insensitive {
+            return self.bytes_literal(c.encode_utf8(&mut buf).as_bytes());
+        }
+        let mut variants: Vec<String> = Vec::with_capacity(4);
+        let orig = c.to_string();
+        variants.push(orig);
+        for lc in c.to_lowercase() {
+            let s = lc.to_string();
+            if !variants.contains(&s) {
+                variants.push(s);
+            }
+        }
+        for uc in c.to_uppercase() {
+            let s = uc.to_string();
+            if !variants.contains(&s) {
+                variants.push(s);
+            }
+        }
+        let mut acc = self.bytes_literal(variants[0].as_bytes())?;
+        for v in &variants[1..] {
+            let f = self.bytes_literal(v.as_bytes())?;
+            acc = self.union(acc, f)?;
+        }
+        Ok(acc)
+    }
+
+    /// Matches any single valid UTF-8 scalar value (1 to 4 bytes).
+    fn any_utf8_char(&mut self) -> QuorixResult<Frag> {
+        let start = self.push_state()?;
+        let accept = self.push_state()?;
+        // 1-byte ASCII: 0x00..=0x7F
+        self.add_range(start, 0x00, 0x7F, accept);
+        // 2-byte: 0xC2..=0xDF, 0x80..=0xBF
+        let s2 = self.push_state()?;
+        self.add_range(start, 0xC2, 0xDF, s2);
+        self.add_range(s2, 0x80, 0xBF, accept);
+        // 3-byte: 0xE0..=0xEF, 0x80..=0xBF, 0x80..=0xBF
+        let s3a = self.push_state()?;
+        let s3b = self.push_state()?;
+        self.add_range(start, 0xE0, 0xEF, s3a);
+        self.add_range(s3a, 0x80, 0xBF, s3b);
+        self.add_range(s3b, 0x80, 0xBF, accept);
+        // 4-byte: 0xF0..=0xF4, 0x80..=0xBF, 0x80..=0xBF, 0x80..=0xBF
+        let s4a = self.push_state()?;
+        let s4b = self.push_state()?;
+        let s4c = self.push_state()?;
+        self.add_range(start, 0xF0, 0xF4, s4a);
+        self.add_range(s4a, 0x80, 0xBF, s4b);
+        self.add_range(s4b, 0x80, 0xBF, s4c);
+        self.add_range(s4c, 0x80, 0xBF, accept);
+        Ok(Frag { start, accept })
+    }
+
+    fn embed_dfa(&mut self, dfa: &Dfa) -> QuorixResult<Frag> {
+        let base = self.states.len() as u32;
+        let accept = self.push_state()?;
+        let mut map = Vec::with_capacity(dfa.states.len());
+        for _ in 0..dfa.states.len() {
+            map.push(self.push_state()?);
+        }
+        let _ = base;
+        for (idx, st) in dfa.states.iter().enumerate() {
+            let from = map[idx];
+            if st.accept {
+                self.add_eps(from, accept);
+            }
+            for t in &st.trans {
+                self.add_range(from, t.lo, t.hi, map[t.target as usize]);
+            }
+        }
+        Ok(Frag {
+            start: map[dfa.start as usize],
+            accept,
+        })
+    }
+
+    fn epsilon_closure_stamped(
+        &self,
+        seeds: &[u32],
+        accept: u32,
+        seen_stamp: &mut [u32],
+        cur_stamp: &mut u32,
+        stack: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        *cur_stamp = cur_stamp.wrapping_add(1);
+        if *cur_stamp == 0 {
+            seen_stamp.fill(0);
+            *cur_stamp = 1;
+        }
+        let stamp = *cur_stamp;
+        stack.clear();
+        out.clear();
+        for &s in seeds {
+            if seen_stamp[s as usize] != stamp {
+                seen_stamp[s as usize] = stamp;
+                stack.push(s);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            let st = &self.states[u as usize];
+            if u == accept || !st.trans.is_empty() {
+                out.push(u);
+            }
+            for &v in &st.eps {
+                if seen_stamp[v as usize] != stamp {
+                    seen_stamp[v as usize] = stamp;
+                    stack.push(v);
+                }
+            }
+        }
+        out.sort_unstable();
+    }
+
+    fn determinize(&self, frag: Frag) -> QuorixResult<Dfa> {
+        let max_states = self.max_states;
+        if max_states == 0 {
+            return Err(too_complex("max_determinized_states must be > 0"));
+        }
+
+        let mut seen_stamp = vec![0_u32; self.states.len()];
+        let mut cur_stamp = 0_u32;
+        let mut eps_stack: Vec<u32> = Vec::with_capacity(64);
+        let mut start_set: Vec<u32> = Vec::with_capacity(64);
+        self.epsilon_closure_stamped(
+            &[frag.start],
+            frag.accept,
+            &mut seen_stamp,
+            &mut cur_stamp,
+            &mut eps_stack,
+            &mut start_set,
+        );
+        let start_accept = start_set.binary_search(&frag.accept).is_ok();
+
+        let mut set_to_id: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut id_to_set: Vec<Vec<u32>> = Vec::new();
+        let mut dfa_states: Vec<DfaState> = Vec::new();
+
+        set_to_id.insert(start_set.clone(), 0);
+        id_to_set.push(start_set);
+        dfa_states.push(DfaState {
+            accept: start_accept,
+            trans: Vec::new(),
+        });
+
+        let mut head = 0_usize;
+        let mut endpoints: Vec<u16> = Vec::new();
+        let mut active_trans: Vec<ByteRangeTrans> = Vec::new();
+        let mut next_seeds: Vec<u32> = Vec::new();
+        let mut closure: Vec<u32> = Vec::new();
+        let step_budget = max_states.saturating_mul(64).max(4096);
+        let mut steps = 0_usize;
+
+        while head < id_to_set.len() {
+            steps = steps.saturating_add(1);
+            if steps > step_budget {
+                return Err(too_complex(format!(
+                    "Determinizing automaton exceeded work budget for max_determinized_states ({max_states})"
+                )));
+            }
+
+            endpoints.clear();
+            active_trans.clear();
+            for &s in &id_to_set[head] {
+                for &t in &self.states[s as usize].trans {
+                    active_trans.push(t);
+                    endpoints.push(u16::from(t.lo));
+                    endpoints.push(u16::from(t.hi) + 1);
+                }
+            }
+            if active_trans.is_empty() {
+                head += 1;
+                continue;
+            }
+            endpoints.sort_unstable();
+            endpoints.dedup();
+
+            let mut out_trans: Vec<ByteRangeTrans> = Vec::new();
+            for win in endpoints.windows(2) {
+                let lo = win[0];
+                let hi_excl = win[1];
+                if lo >= hi_excl || lo > 255 {
+                    continue;
+                }
+                let hi = (hi_excl - 1).min(255) as u8;
+                let lo_u8 = lo as u8;
+                next_seeds.clear();
+                for t in &active_trans {
+                    if t.lo <= lo_u8 && t.hi >= hi {
+                        next_seeds.push(t.target);
+                    }
+                }
+                if next_seeds.is_empty() {
+                    continue;
+                }
+                self.epsilon_closure_stamped(
+                    &next_seeds,
+                    frag.accept,
+                    &mut seen_stamp,
+                    &mut cur_stamp,
+                    &mut eps_stack,
+                    &mut closure,
+                );
+                let target_id = if let Some(&existing) = set_to_id.get(&closure) {
+                    existing
+                } else {
+                    if dfa_states.len() >= max_states {
+                        return Err(too_complex(format!(
+                            "Determinizing automaton would exceed max_determinized_states ({max_states})"
+                        )));
+                    }
+                    let new_id = dfa_states.len() as u32;
+                    let accept = closure.binary_search(&frag.accept).is_ok();
+                    set_to_id.insert(closure.clone(), new_id);
+                    id_to_set.push(closure.clone());
+                    dfa_states.push(DfaState {
+                        accept,
+                        trans: Vec::new(),
+                    });
+                    new_id
+                };
+                out_trans.push(ByteRangeTrans {
+                    lo: lo_u8,
+                    hi,
+                    target: target_id,
+                });
+            }
+            dfa_states[head].trans = coalesce_transitions(out_trans);
+            head += 1;
+        }
+
+        Ok(Dfa {
+            states: dfa_states,
+            start: 0,
+        })
+    }
+}
+
+// ============================================================================
+// Wildcard Compiler
+// ============================================================================
+
+/// Compiles an OpenSearch `wildcard` pattern (`*`, `?`, `\`) into a bounded [`Dfa`].
+pub fn compile_wildcard(
+    pattern: &str,
+    case_insensitive: bool,
+    max_determinized_states: usize,
+) -> QuorixResult<Dfa> {
+    let mut nfa = Nfa::new(max_determinized_states);
+    let mut cur = nfa.empty_string()?;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        let part = match c {
+            '*' => {
+                // Collapse consecutive `*` to avoid redundant NFA states.
+                while chars.peek() == Some(&'*') {
+                    let _ = chars.next();
+                }
+                nfa.any_byte_star()?
+            }
+            '?' => nfa.any_utf8_char()?,
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    nfa.char_variants(escaped, case_insensitive)?
+                } else {
+                    nfa.char_variants('\\', case_insensitive)?
+                }
+            }
+            other => nfa.char_variants(other, case_insensitive)?,
+        };
+        cur = nfa.concat(cur, part);
+    }
+    nfa.determinize(cur)
+}
+
+/// Extracts deduplicated literal character 3-grams from a wildcard pattern for `wildcard` field
+/// type acceleration (`quorix_index::extract_wildcard_trigrams`).
+///
+/// Unescaped `*` and `?` split literal runs; escaped characters (`\*`, `\?`, `\\`) stay literal.
+#[must_use]
+pub fn extract_wildcard_pattern_trigrams(pattern: &str, case_insensitive: bool) -> Vec<String> {
+    if case_insensitive {
+        // Case-insensitive search cannot safely filter by case-sensitive stored trigrams.
+        return Vec::new();
+    }
+    let mut literal = String::new();
+    let mut grams = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => {
+                if literal.chars().count() >= 3 {
+                    for g in extract_wildcard_trigrams(&literal) {
+                        if !grams.contains(&g) {
+                            grams.push(g);
+                        }
+                    }
+                }
+                literal.clear();
+            }
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    literal.push(esc);
+                } else {
+                    literal.push('\\');
+                }
+            }
+            other => literal.push(other),
+        }
+    }
+    if literal.chars().count() >= 3 {
+        for g in extract_wildcard_trigrams(&literal) {
+            if !grams.contains(&g) {
+                grams.push(g);
+            }
+        }
+    }
+    grams
+}
+
+// ============================================================================
+// Lucene RegExp Compiler
+// ============================================================================
+
+/// Compiles a Lucene `RegExp` pattern into a bounded [`Dfa`].
+///
+/// Always performs anchored full-term matching (matching OpenSearch 3.10.1 `regexp` query).
+pub fn compile_regexp(
+    pattern: &str,
+    flags: RegexpFlags,
+    case_insensitive: bool,
+    max_determinized_states: usize,
+) -> QuorixResult<Dfa> {
+    let mut parser = RegexpParser {
+        input: pattern.chars().collect(),
+        pos: 0,
+        flags,
+        case_insensitive,
+        max_states: max_determinized_states,
+    };
+    let dfa = parser.parse_union()?;
+    if parser.pos < parser.input.len() {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "invalid regexp pattern [{pattern}]: unexpected character '{}' at position {}",
+                parser.input[parser.pos], parser.pos
+            ),
+        });
+    }
+    Ok(dfa)
+}
+
+struct RegexpParser {
+    input: Vec<char>,
+    pos: usize,
+    flags: RegexpFlags,
+    case_insensitive: bool,
+    max_states: usize,
+}
+
+impl RegexpParser {
+    #[inline]
+    fn peek(&self) -> Option<char> {
+        self.input.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_union(&mut self) -> QuorixResult<Dfa> {
+        let mut left = self.parse_intersection()?;
+        while self.peek() == Some('|') {
+            self.bump();
+            let right = self.parse_intersection()?;
+            let mut nfa = Nfa::new(self.max_states);
+            let f_left = nfa.embed_dfa(&left)?;
+            let f_right = nfa.embed_dfa(&right)?;
+            let combined = nfa.union(f_left, f_right)?;
+            left = nfa.determinize(combined)?;
+        }
+        Ok(left)
+    }
+
+    fn parse_intersection(&mut self) -> QuorixResult<Dfa> {
+        let mut left = self.parse_concat()?;
+        while self.flags.contains(RegexpFlags::INTERSECTION) && self.peek() == Some('&') {
+            self.bump();
+            let right = self.parse_concat()?;
+            left = left.intersect(&right, self.max_states)?;
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> QuorixResult<Dfa> {
+        let mut acc: Option<Dfa> = None;
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' || (c == '&' && self.flags.contains(RegexpFlags::INTERSECTION))
+            {
+                break;
+            }
+            let part = self.parse_repeat()?;
+            acc = Some(match acc {
+                None => part,
+                Some(prev) => {
+                    let mut nfa = Nfa::new(self.max_states);
+                    let f_prev = nfa.embed_dfa(&prev)?;
+                    let f_part = nfa.embed_dfa(&part)?;
+                    let combined = nfa.concat(f_prev, f_part);
+                    nfa.determinize(combined)?
+                }
+            });
+        }
+        Ok(acc.unwrap_or_else(Dfa::empty_string))
+    }
+
+    fn parse_repeat(&mut self) -> QuorixResult<Dfa> {
+        let mut base = self.parse_complement()?;
+        loop {
+            match self.peek() {
+                Some('?') => {
+                    self.bump();
+                    let mut nfa = Nfa::new(self.max_states);
+                    let f = nfa.embed_dfa(&base)?;
+                    let opt = nfa.optional(f)?;
+                    base = nfa.determinize(opt)?;
+                }
+                Some('*') => {
+                    self.bump();
+                    let mut nfa = Nfa::new(self.max_states);
+                    let f = nfa.embed_dfa(&base)?;
+                    let st = nfa.star(f)?;
+                    base = nfa.determinize(st)?;
+                }
+                Some('+') => {
+                    self.bump();
+                    let mut nfa = Nfa::new(self.max_states);
+                    let f = nfa.embed_dfa(&base)?;
+                    let pl = nfa.plus(f)?;
+                    base = nfa.determinize(pl)?;
+                }
+                Some('{') => {
+                    let save = self.pos;
+                    if let Some((min_rep, max_rep)) = self.try_parse_brace_quantifier()? {
+                        base = apply_quantifier(&base, min_rep, max_rep, self.max_states)?;
+                    } else {
+                        self.pos = save;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(base)
+    }
+
+    fn try_parse_brace_quantifier(&mut self) -> QuorixResult<Option<(usize, Option<usize>)>> {
+        if self.bump() != Some('{') {
+            return Ok(None);
+        }
+        let min = match self.read_usize_digits() {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        match self.peek() {
+            Some('}') => {
+                self.bump();
+                Ok(Some((min, Some(min))))
+            }
+            Some(',') => {
+                self.bump();
+                if self.peek() == Some('}') {
+                    self.bump();
+                    return Ok(Some((min, None)));
+                }
+                let max = match self.read_usize_digits() {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                if self.bump() != Some('}') {
+                    return Ok(None);
+                }
+                if max < min {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid regexp quantifier {{{min},{max}}}: max < min"),
+                    });
+                }
+                Ok(Some((min, Some(max))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn read_usize_digits(&mut self) -> Option<usize> {
+        let start = self.pos;
+        let mut val = 0_usize;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                let d = (c as u8 - b'0') as usize;
+                val = val.saturating_mul(10).saturating_add(d);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        (self.pos > start).then_some(val)
+    }
+
+    fn parse_complement(&mut self) -> QuorixResult<Dfa> {
+        if self.flags.contains(RegexpFlags::COMPLEMENT) && self.peek() == Some('~') {
+            self.bump();
+            let inner = self.parse_complement()?;
+            return inner.complement(self.max_states);
+        }
+        self.parse_atom()
+    }
+
+    fn parse_atom(&mut self) -> QuorixResult<Dfa> {
+        let Some(c) = self.bump() else {
+            return Err(QuorixError::IllegalArgument {
+                reason: "unexpected end of regexp pattern".to_owned(),
+            });
+        };
+        match c {
+            '(' => {
+                if self.peek() == Some(')') {
+                    self.bump();
+                    return Ok(Dfa::empty_string());
+                }
+                let inner = self.parse_union()?;
+                if self.bump() != Some(')') {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "unclosed '(' in regexp pattern".to_owned(),
+                    });
+                }
+                Ok(inner)
+            }
+            '[' => self.parse_char_class(),
+            '.' => {
+                let mut nfa = Nfa::new(self.max_states);
+                let f = nfa.any_utf8_char()?;
+                nfa.determinize(f)
+            }
+            '@' if self.flags.contains(RegexpFlags::ANYSTRING) => Ok(Dfa::any_string()),
+            '<' if self.flags.contains(RegexpFlags::INTERVAL) => self.parse_interval(),
+            '\\' => {
+                let escaped = self.bump().ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "trailing '\\' in regexp pattern".to_owned(),
+                })?;
+                let mut nfa = Nfa::new(self.max_states);
+                let f = nfa.char_variants(escaped, self.case_insensitive)?;
+                nfa.determinize(f)
+            }
+            '"' => self.parse_quoted_literal(),
+            other => {
+                let mut nfa = Nfa::new(self.max_states);
+                let f = nfa.char_variants(other, self.case_insensitive)?;
+                nfa.determinize(f)
+            }
+        }
+    }
+
+    fn parse_quoted_literal(&mut self) -> QuorixResult<Dfa> {
+        let mut nfa = Nfa::new(self.max_states);
+        let mut cur = nfa.empty_string()?;
+        while let Some(c) = self.bump() {
+            if c == '"' {
+                return nfa.determinize(cur);
+            }
+            let part = nfa.char_variants(c, self.case_insensitive)?;
+            cur = nfa.concat(cur, part);
+        }
+        Err(QuorixError::IllegalArgument {
+            reason: "unclosed '\"' in regexp pattern".to_owned(),
+        })
+    }
+
+    fn parse_char_class(&mut self) -> QuorixResult<Dfa> {
+        let negated = if self.peek() == Some('^') {
+            self.bump();
+            true
+        } else {
+            false
+        };
+
+        let mut ranges: Vec<(char, char)> = Vec::new();
+        let mut closed = false;
+        while let Some(c) = self.bump() {
+            if c == ']' && !ranges.is_empty() {
+                closed = true;
+                break;
+            }
+            if c == ']' && negated && ranges.is_empty() {
+                // `[^]]` treats first `]` as literal.
+                ranges.push((']', ']'));
+                continue;
+            }
+            let start_c = if c == '\\' {
+                self.bump().ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "trailing '\\' in regexp character class".to_owned(),
+                })?
+            } else {
+                c
+            };
+            if self.peek() == Some('-') {
+                let save = self.pos;
+                self.bump();
+                if let Some(end_raw) = self.peek()
+                    && end_raw != ']'
+                {
+                    self.bump();
+                    let end_c = if end_raw == '\\' {
+                        self.bump().ok_or_else(|| QuorixError::IllegalArgument {
+                            reason: "trailing '\\' in regexp character class".to_owned(),
+                        })?
+                    } else {
+                        end_raw
+                    };
+                    if start_c > end_c {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "invalid character range [{start_c}-{end_c}] in regexp"
+                            ),
+                        });
+                    }
+                    ranges.push((start_c, end_c));
+                    continue;
+                }
+                self.pos = save;
+            }
+            ranges.push((start_c, start_c));
+        }
+
+        if !closed {
+            return Err(QuorixError::IllegalArgument {
+                reason: "unclosed '[' in regexp pattern".to_owned(),
+            });
+        }
+
+        let mut nfa = Nfa::new(self.max_states);
+        if negated {
+            // Match any single UTF-8 char NOT in `ranges`.
+            let pos = build_char_class_nfa(&mut nfa, &ranges, self.case_insensitive)?;
+            let pos_dfa = nfa.determinize(pos)?;
+            let any_char = {
+                let mut n2 = Nfa::new(self.max_states);
+                let f = n2.any_utf8_char()?;
+                n2.determinize(f)?
+            };
+            let comp = pos_dfa.complement(self.max_states)?;
+            return any_char.intersect(&comp, self.max_states);
+        }
+
+        let frag = build_char_class_nfa(&mut nfa, &ranges, self.case_insensitive)?;
+        nfa.determinize(frag)
+    }
+
+    fn parse_interval(&mut self) -> QuorixResult<Dfa> {
+        let mut lo_s = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                lo_s.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if self.bump() != Some('-') {
+            return Err(QuorixError::IllegalArgument {
+                reason: "expected '-' inside regexp numeric interval <min-max>".to_owned(),
+            });
+        }
+        let mut hi_s = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                hi_s.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if self.bump() != Some('>') || lo_s.is_empty() || hi_s.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "malformed regexp numeric interval <min-max>".to_owned(),
+            });
+        }
+        let lo = lo_s
+            .parse::<u64>()
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!("invalid interval lower bound [{lo_s}]"),
+            })?;
+        let hi = hi_s
+            .parse::<u64>()
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!("invalid interval upper bound [{hi_s}]"),
+            })?;
+        if lo > hi {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("invalid regexp interval <{lo}-{hi}>: lower > upper"),
+            });
+        }
+        // Preserve zero-padding width when both bounds have the same length with leading zeros.
+        let fixed_width = if (lo_s.starts_with('0') && lo_s.len() > 1)
+            || (hi_s.starts_with('0') && hi_s.len() > 1)
+        {
+            Some(lo_s.len().max(hi_s.len()))
+        } else {
+            None
+        };
+        compile_numeric_interval(lo, hi, fixed_width, self.max_states)
+    }
+}
+
+fn build_char_class_nfa(
+    nfa: &mut Nfa,
+    ranges: &[(char, char)],
+    case_insensitive: bool,
+) -> QuorixResult<Frag> {
+    let mut acc: Option<Frag> = None;
+    let start = nfa.push_state()?;
+    let accept = nfa.push_state()?;
+
+    for &(lo, hi) in ranges {
+        if lo.is_ascii() && hi.is_ascii() {
+            let lo_b = lo as u8;
+            let hi_b = hi as u8;
+            nfa.add_range(start, lo_b, hi_b, accept);
+            if case_insensitive {
+                for b in lo_b..=hi_b {
+                    if b.is_ascii_lowercase() {
+                        let up = b.to_ascii_uppercase();
+                        nfa.add_range(start, up, up, accept);
+                    } else if b.is_ascii_uppercase() {
+                        let low = b.to_ascii_lowercase();
+                        nfa.add_range(start, low, low, accept);
+                    }
+                }
+            }
+            continue;
+        }
+        // Non-ASCII range: cap enumeration to protect against huge pathological ranges.
+        let span = (hi as u32).saturating_sub(lo as u32);
+        if span > 1024 {
+            return Err(too_complex(format!(
+                "Unicode character class range too large ({span} codepoints)"
+            )));
+        }
+        for cp in (lo as u32)..=(hi as u32) {
+            if let Some(ch) = char::from_u32(cp) {
+                let f = nfa.char_variants(ch, case_insensitive)?;
+                acc = Some(match acc {
+                    None => f,
+                    Some(prev) => nfa.union(prev, f)?,
+                });
+            }
+        }
+    }
+
+    let ascii_frag = Frag { start, accept };
+    match acc {
+        None => Ok(ascii_frag),
+        Some(unicode_frag) => nfa.union(ascii_frag, unicode_frag),
+    }
+}
+
+fn apply_quantifier(
+    base: &Dfa,
+    min_rep: usize,
+    max_rep: Option<usize>,
+    max_states: usize,
+) -> QuorixResult<Dfa> {
+    if min_rep > max_states || max_rep.is_some_and(|m| m > max_states) {
+        return Err(too_complex(format!(
+            "Quantifier bound exceeds max_determinized_states ({max_states})"
+        )));
+    }
+    let mut nfa = Nfa::new(max_states);
+    let proto = nfa.embed_dfa(base)?;
+    let mut cur = nfa.empty_string()?;
+
+    for _ in 0..min_rep {
+        let copy = nfa.clone_frag(proto)?;
+        cur = nfa.concat(cur, copy);
+    }
+
+    match max_rep {
+        None => {
+            let copy = nfa.clone_frag(proto)?;
+            let tail = nfa.star(copy)?;
+            cur = nfa.concat(cur, tail);
+        }
+        Some(max) => {
+            for _ in min_rep..max {
+                let copy = nfa.clone_frag(proto)?;
+                let opt = nfa.optional(copy)?;
+                cur = nfa.concat(cur, opt);
+            }
+        }
+    }
+
+    nfa.determinize(cur)
+}
+
+/// Compiles an integer interval `<lo-hi>` into a compact bounded [`Dfa`].
+fn compile_numeric_interval(
+    lo: u64,
+    hi: u64,
+    fixed_width: Option<usize>,
+    max_states: usize,
+) -> QuorixResult<Dfa> {
+    let mut ranges: Vec<(String, String)> = Vec::new();
+    let max_len = hi.to_string().len();
+    let min_len = fixed_width.unwrap_or_else(|| lo.to_string().len());
+
+    for len in min_len..=max_len {
+        let pow_lo = if len <= 1 {
+            0
+        } else {
+            10_u64.saturating_pow((len - 1) as u32)
+        };
+        let pow_hi = 10_u64.saturating_pow(len as u32).saturating_sub(1);
+        let seg_lo = lo.max(if fixed_width.is_some() { 0 } else { pow_lo });
+        let seg_hi = hi.min(pow_hi);
+        if seg_lo > seg_hi {
+            continue;
+        }
+        let lo_s = format!("{seg_lo:0len$}");
+        let hi_s = format!("{seg_hi:0len$}");
+        decompose_same_length_interval(&lo_s, &hi_s, &mut ranges);
+    }
+
+    if ranges.is_empty() {
+        return Ok(Dfa::empty());
+    }
+
+    let mut nfa = Nfa::new(max_states);
+    let mut acc: Option<Frag> = None;
+    for (a, b) in ranges {
+        let start = nfa.push_state()?;
+        let mut cur = start;
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let next = nfa.push_state()?;
+            nfa.add_range(cur, ba, bb, next);
+            cur = next;
+        }
+        let frag = Frag { start, accept: cur };
+        acc = Some(match acc {
+            None => frag,
+            Some(prev) => nfa.union(prev, frag)?,
+        });
+    }
+    nfa.determinize(acc.expect("ranges non-empty"))
+}
+
+fn decompose_same_length_interval(lo: &str, hi: &str, out: &mut Vec<(String, String)>) {
+    debug_assert_eq!(lo.len(), hi.len());
+    let lo_b = lo.as_bytes();
+    let hi_b = hi.as_bytes();
+    if lo_b == hi_b {
+        out.push((lo.to_owned(), hi.to_owned()));
+        return;
+    }
+
+    let mut prefix_len = 0_usize;
+    while prefix_len < lo_b.len() && lo_b[prefix_len] == hi_b[prefix_len] {
+        prefix_len += 1;
+    }
+
+    let n = lo_b.len();
+    let lo_digit = lo_b[prefix_len];
+    let hi_digit = hi_b[prefix_len];
+
+    // All remaining positions are unrestricted 0..9 if both sides hit extremes.
+    if lo_b[prefix_len + 1..].iter().all(|&b| b == b'0')
+        && hi_b[prefix_len + 1..].iter().all(|&b| b == b'9')
+    {
+        out.push((lo.to_owned(), hi.to_owned()));
+        return;
+    }
+
+    let prefix = &lo[..prefix_len];
+    let rem = n - prefix_len - 1;
+
+    // Lower tail: lo .. (lo_digit)999...
+    let lo_tail_hi = format!("{prefix}{}{}", lo_digit as char, "9".repeat(rem));
+    decompose_same_length_interval(lo, &lo_tail_hi, out);
+
+    // Middle full range: (lo_digit+1)000... .. (hi_digit-1)999...
+    if lo_digit + 1 < hi_digit {
+        let mid_lo = format!("{prefix}{}{}", (lo_digit + 1) as char, "0".repeat(rem));
+        let mid_hi = format!("{prefix}{}{}", (hi_digit - 1) as char, "9".repeat(rem));
+        out.push((mid_lo, mid_hi));
+    }
+
+    // Upper tail: (hi_digit)000... .. hi
+    let hi_tail_lo = format!("{prefix}{}{}", hi_digit as char, "0".repeat(rem));
+    decompose_same_length_interval(&hi_tail_lo, hi, out);
+}
+
+// ============================================================================
+// Fuzzy (Levenshtein / Damerau-Levenshtein) Term-Dictionary Intersection
+// ============================================================================
+
+/// Computes the Levenshtein (or Optimal String Alignment Damerau-Levenshtein when
+/// `transpositions == true`) edit distance between `a` and `b`, returning `None` if the distance
+/// exceeds `max_edits`.
+#[must_use]
+pub fn bounded_edit_distance(
+    a: &[char],
+    b: &[char],
+    max_edits: usize,
+    transpositions: bool,
+) -> Option<usize> {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > max_edits {
+        return None;
+    }
+    if max_edits == 0 {
+        return (a == b).then_some(0);
+    }
+    if m == 0 {
+        return (n <= max_edits).then_some(n);
+    }
+    if n == 0 {
+        return (m <= max_edits).then_some(m);
+    }
+
+    let inf = max_edits + 1;
+    let width = n + 1;
+    let mut prev2 = vec![inf; width];
+    let mut prev = vec![inf; width];
+    let mut curr = vec![inf; width];
+
+    for (j, slot) in prev.iter_mut().enumerate().take(width) {
+        *slot = j.min(inf);
+    }
+
+    for i in 1..=m {
+        curr.fill(inf);
+        let j_lo = i.saturating_sub(max_edits).max(1);
+        let j_hi = (i + max_edits).min(n);
+        if j_lo == 1 {
+            curr[0] = i.min(inf);
+        }
+        let mut row_min = curr[0];
+        let ai = a[i - 1];
+
+        for j in j_lo..=j_hi {
+            let bj = b[j - 1];
+            let cost = usize::from(ai != bj);
+            let del = prev[j].saturating_add(1);
+            let ins = curr[j - 1].saturating_add(1);
+            let sub = prev[j - 1].saturating_add(cost);
+            let mut best = del.min(ins).min(sub);
+
+            if transpositions && i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj {
+                best = best.min(prev2[j - 2].saturating_add(1));
+            }
+
+            curr[j] = best.min(inf);
+            if curr[j] < row_min {
+                row_min = curr[j];
+            }
+        }
+
+        if row_min > max_edits {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    let dist = prev[n];
+    (dist <= max_edits).then_some(dist)
+}
+
+/// Computes OpenSearch's fuzzy term boost factor for an edit distance match:
+/// `1.0 - edit_distance / min(query_len, term_len)`.
+#[inline]
+#[must_use]
+pub fn fuzzy_term_boost(edit_distance: usize, query_len: usize, term_len: usize) -> f32 {
+    let denom = query_len.min(term_len);
+    if denom == 0 {
+        return 1.0;
+    }
+    let ratio = edit_distance as f32 / denom as f32;
+    (1.0 - ratio).max(0.0)
+}
+
+/// Matched term candidate produced by fuzzy term-dictionary expansion.
+#[derive(Debug, Clone)]
+pub struct FuzzyExpandedTerm {
+    /// Matched UTF-8 term bytes.
+    pub term: Vec<u8>,
+    /// Inverted-index term metadata.
+    pub meta: TermMeta,
+    /// Edit distance from the query term (`0..=2`).
+    pub edit_distance: usize,
+    /// OpenSearch fuzzy boost factor (`1.0 - dist / min(qlen, tlen)`).
+    pub term_boost: f32,
+}
+
+/// Intersects a fuzzy query against a [`ScopedTermDict`] honoring `prefix_length`, `fuzziness`,
+/// `transpositions`, and `max_expansions`.
+pub fn expand_fuzzy_terms(
+    dict: &ScopedTermDict<'_>,
+    value: &str,
+    fuzziness: Fuzziness,
+    prefix_length: usize,
+    max_expansions: usize,
+    transpositions: bool,
+) -> QuorixResult<Vec<FuzzyExpandedTerm>> {
+    if max_expansions == 0 {
+        return Ok(Vec::new());
+    }
+    let query_chars: Vec<char> = value.chars().collect();
+    let max_edits = fuzziness.resolve_max_edits(query_chars.len());
+    if max_edits == 0 {
+        let mut out = Vec::new();
+        if let Some(meta) = dict.seek_exact(value.as_bytes())? {
+            out.push(FuzzyExpandedTerm {
+                term: value.as_bytes().to_vec(),
+                meta,
+                edit_distance: 0,
+                term_boost: 1.0,
+            });
+        }
+        return Ok(out);
+    }
+
+    let eff_prefix_len = prefix_length.min(query_chars.len());
+    let prefix_str: String = query_chars[..eff_prefix_len].iter().collect();
+    let query_suffix = &query_chars[eff_prefix_len..];
+
+    let mut iter = if prefix_str.is_empty() {
+        dict.iter_all()
+    } else {
+        dict.prefix_iter(prefix_str.as_bytes())
+    };
+
+    // Keep best matches up to `max_expansions`, ordered by (edit_distance ASC, term ASC).
+    let mut best: BTreeMap<(usize, Vec<u8>), (TermMeta, usize)> = BTreeMap::new();
+    let mut cand_chars: Vec<char> = Vec::with_capacity(query_chars.len() + max_edits + 2);
+
+    while let Some((term_bytes, meta)) = iter.next_ref()? {
+        let Ok(term_str) = std::str::from_utf8(term_bytes) else {
+            continue;
+        };
+        cand_chars.clear();
+        cand_chars.extend(term_str.chars());
+        if cand_chars.len() < eff_prefix_len {
+            continue;
+        }
+        let cand_suffix = &cand_chars[eff_prefix_len..];
+        let Some(dist) =
+            bounded_edit_distance(query_suffix, cand_suffix, max_edits, transpositions)
+        else {
+            continue;
+        };
+
+        let cand_len = cand_chars.len();
+        if best.len() < max_expansions {
+            best.insert((dist, term_bytes.to_vec()), (meta, cand_len));
+        } else if let Some(last_key) = best.keys().next_back()
+            && dist < last_key.0
+        {
+            best.pop_last();
+            best.insert((dist, term_bytes.to_vec()), (meta, cand_len));
+        }
+    }
+
+    let q_len = query_chars.len();
+    Ok(best
+        .into_iter()
+        .map(
+            |((edit_distance, term), (meta, cand_len))| FuzzyExpandedTerm {
+                term,
+                meta,
+                edit_distance,
+                term_boost: fuzzy_term_boost(edit_distance, q_len, cand_len),
+            },
+        )
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_matches_and_escapes() {
+        let dfa = compile_wildcard("foo*bar?baz", false, DEFAULT_MAX_DETERMINIZED_STATES).unwrap();
+        assert_eq!(dfa.leading_literal_prefix(), b"foo");
+        assert!(dfa.matches(b"foobarxbaz"));
+        assert!(dfa.matches(b"foo12345bar_baz"));
+        assert!(!dfa.matches(b"foobarbaz"));
+        assert!(!dfa.matches(b"FOObarxbaz"));
+
+        let escaped =
+            compile_wildcard(r"a\*b\?c\\d", false, DEFAULT_MAX_DETERMINIZED_STATES).unwrap();
+        assert_eq!(escaped.leading_literal_prefix(), b"a*b?c\\d");
+        assert!(escaped.matches(b"a*b?c\\d"));
+        assert!(!escaped.matches(b"axbyczd"));
+
+        let ci = compile_wildcard("HeLLo*", true, DEFAULT_MAX_DETERMINIZED_STATES).unwrap();
+        assert!(ci.matches(b"hello world"));
+        assert!(ci.matches(b"HELLO"));
+        assert!(!ci.matches(b"hi"));
+    }
+
+    #[test]
+    fn regexp_operators_and_intervals() {
+        let dfa = compile_regexp(
+            "foo(bar|baz)+",
+            RegexpFlags::ALL,
+            false,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .unwrap();
+        assert_eq!(dfa.leading_literal_prefix(), b"fooba");
+        assert!(dfa.matches(b"foobar"));
+        assert!(dfa.matches(b"foobazbar"));
+        assert!(!dfa.matches(b"foo"));
+
+        let interval = compile_regexp(
+            "item-<1-100>",
+            RegexpFlags::ALL,
+            false,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .unwrap();
+        assert!(interval.matches(b"item-1"));
+        assert!(interval.matches(b"item-42"));
+        assert!(interval.matches(b"item-100"));
+        assert!(!interval.matches(b"item-0"));
+        assert!(!interval.matches(b"item-101"));
+
+        let inter = compile_regexp(
+            "[a-z]+&.*foo.*",
+            RegexpFlags::ALL,
+            false,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .unwrap();
+        assert!(inter.matches(b"barfoobaz"));
+        assert!(!inter.matches(b"barbaz"));
+        assert!(!inter.matches(b"123foo"));
+
+        let comp = compile_regexp(
+            "~(foo|bar)",
+            RegexpFlags::ALL,
+            false,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .unwrap();
+        assert!(!comp.matches(b"foo"));
+        assert!(!comp.matches(b"bar"));
+        assert!(comp.matches(b"baz"));
+        assert!(comp.matches(b""));
+    }
+
+    #[test]
+    fn regexp_pathological_returns_too_complex_fast() {
+        let max_states = if cfg!(miri) { 64 } else { 10_000 };
+        let start = std::time::Instant::now();
+        let err = compile_regexp(".*a.{20}", RegexpFlags::ALL, false, max_states).unwrap_err();
+        assert!(matches!(err, QuorixError::TooComplexToDeterminize { .. }));
+        #[cfg(not(miri))]
+        {
+            let budget = if cfg!(debug_assertions) {
+                std::time::Duration::from_millis(500)
+            } else {
+                std::time::Duration::from_millis(50)
+            };
+            assert!(
+                start.elapsed() < budget,
+                "took {:?}, expected < {budget:?}",
+                start.elapsed()
+            );
+        }
+        let _ = start;
+    }
+
+    #[test]
+    fn fuzzy_distance_and_auto() {
+        assert_eq!(Fuzziness::default().resolve_max_edits(2), 0);
+        assert_eq!(Fuzziness::default().resolve_max_edits(3), 1);
+        assert_eq!(Fuzziness::default().resolve_max_edits(5), 1);
+        assert_eq!(Fuzziness::default().resolve_max_edits(6), 2);
+        assert_eq!(
+            Fuzziness::parse("AUTO:2,5"),
+            Some(Fuzziness::Auto { low: 2, high: 5 })
+        );
+
+        let a: Vec<char> = "ab".chars().collect();
+        let b: Vec<char> = "ba".chars().collect();
+        assert_eq!(bounded_edit_distance(&a, &b, 1, true), Some(1));
+        assert_eq!(bounded_edit_distance(&a, &b, 1, false), None);
+        assert_eq!(bounded_edit_distance(&a, &b, 2, false), Some(2));
+    }
+
+    #[test]
+    fn rewrite_mode_parsing() {
+        assert_eq!(
+            RewriteMode::parse("constant_score"),
+            Some(RewriteMode::ConstantScore)
+        );
+        assert_eq!(
+            RewriteMode::parse("constant_score_boolean"),
+            Some(RewriteMode::ConstantScoreBoolean)
+        );
+        assert_eq!(
+            RewriteMode::parse("scoring_boolean"),
+            Some(RewriteMode::ScoringBoolean)
+        );
+        assert_eq!(
+            RewriteMode::parse("top_terms_10"),
+            Some(RewriteMode::TopTerms(10))
+        );
+        assert_eq!(
+            RewriteMode::parse("top_terms_boost_25"),
+            Some(RewriteMode::TopTermsBoost(25))
+        );
+        assert_eq!(
+            RewriteMode::parse("top_terms_blended_freqs_50"),
+            Some(RewriteMode::TopTermsBlendedFreqs(50))
+        );
+        assert_eq!(RewriteMode::parse("top_terms_0"), None);
+    }
+}

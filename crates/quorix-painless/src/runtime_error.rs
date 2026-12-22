@@ -1,0 +1,318 @@
+//! Runtime script errors mapped to OpenSearch `script_exception` envelopes.
+
+use std::error::Error;
+use std::fmt;
+
+use quorix_common::{CausedBy, OpenSearchErrorBody, OpenSearchErrorEnvelope, RootCause};
+
+use crate::error::CompileError;
+
+/// Stable non-zero status codes returned across the `extern "C"` JIT helper ABI.
+pub const ERR_MEMORY_LIMIT_EXCEEDED: i32 = 1;
+/// Status code for exhausted loop/JIT fuel.
+pub const ERR_FUEL_EXHAUSTED: i32 = 2;
+/// Status code for exceeding the maximum call depth.
+pub const ERR_CALL_DEPTH_EXCEEDED: i32 = 3;
+/// Status code for a null dereference or null trampoline pointer.
+pub const ERR_NULL_POINTER: i32 = 4;
+/// Status code for division by zero.
+pub const ERR_DIVISION_BY_ZERO: i32 = 5;
+/// Status code for an out-of-bounds index.
+pub const ERR_INDEX_OUT_OF_BOUNDS: i32 = 6;
+/// Status code for a dynamic type mismatch.
+pub const ERR_TYPE_ERROR: i32 = 7;
+/// Status code for an illegal argument.
+pub const ERR_ILLEGAL_ARGUMENT: i32 = 8;
+/// Status code for an illegal state.
+pub const ERR_ILLEGAL_STATE: i32 = 9;
+/// Status code for a string exceeding the single-chunk payload cap.
+pub const ERR_STRING_TOO_LONG: i32 = 10;
+/// Status code for a user-thrown exception.
+pub const ERR_USER_THROWN: i32 = 11;
+/// Status code for a compile-time script error surfaced at runtime.
+pub const ERR_COMPILE_ERROR: i32 = 12;
+/// Status code for exceeding the bounded backtracking limit of a fancy regex.
+pub const ERR_REGEX_LIMIT_EXCEEDED: i32 = 13;
+/// Status code for a Java `NumberFormatException`-style parse failure.
+pub const ERR_NUMBER_FORMAT: i32 = 14;
+/// Status code for an illegal argument carrying an explicit diagnostic message.
+pub const ERR_ILLEGAL_ARGUMENT_MESSAGE: i32 = 15;
+/// Status code for an illegal state carrying an explicit diagnostic message.
+pub const ERR_ILLEGAL_STATE_MESSAGE: i32 = 16;
+/// Status code for exceeding a bounded stdlib stream step/element budget.
+pub const ERR_STREAM_LIMIT_EXCEEDED: i32 = 17;
+
+/// A deterministic Painless runtime or ABI-boundary failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptError {
+    /// The per-script 2-level arena exceeded its configured hard memory cap.
+    MemoryLimitExceeded {
+        /// Bytes requested by the failed allocation.
+        requested: usize,
+        /// Configured arena cap in bytes.
+        limit: usize,
+        /// Bytes already used in the current document before the request.
+        used: usize,
+    },
+    /// JIT/loop fuel reached zero.
+    FuelExhausted,
+    /// Recursive calls exceeded the configured maximum call depth.
+    CallDepthExceeded,
+    /// A null value, pointer, or arena handle was dereferenced.
+    NullPointer,
+    /// Division or remainder by zero.
+    DivisionByZero,
+    /// List/segment index was outside the valid range.
+    IndexOutOfBounds,
+    /// Dynamic value tag did not match the requested operation.
+    TypeError,
+    /// An argument was outside the accepted domain.
+    IllegalArgument,
+    /// An internal or script state invariant was violated.
+    IllegalState,
+    /// A string exceeds the single-chunk payload cap.
+    StringTooLong,
+    /// A script explicitly threw a user exception.
+    UserThrown,
+    /// A compile-time diagnostic surfaced during execution.
+    Compile(CompileError),
+    /// A non-linear regex exceeded its `script.painless.regex.limit-factor`
+    /// bounded backtracking budget.
+    RegexLimitExceeded,
+    /// A primitive parser rejected its input (Java `NumberFormatException`).
+    NumberFormat(String),
+    /// An argument was invalid, with an explicit OpenSearch-style diagnostic.
+    IllegalArgumentMessage(String),
+    /// A runtime invariant was violated, with an explicit OpenSearch-style diagnostic.
+    IllegalStateMessage(String),
+    /// A bounded stdlib stream exceeded its configured step or element budget.
+    StreamLimitExceeded {
+        /// `"steps"` or `"elements"`.
+        kind: &'static str,
+        /// Configured hard cap.
+        limit: usize,
+    },
+}
+
+impl ScriptError {
+    /// Canonical OpenSearch exception identifier mapped for all script errors.
+    #[must_use]
+    pub const fn error_type(&self) -> &'static str {
+        "script_exception"
+    }
+
+    /// Stable non-zero numeric status code used by `extern "C"` helper trampolines.
+    #[must_use]
+    pub const fn error_code(&self) -> i32 {
+        match self {
+            Self::MemoryLimitExceeded { .. } => ERR_MEMORY_LIMIT_EXCEEDED,
+            Self::FuelExhausted => ERR_FUEL_EXHAUSTED,
+            Self::CallDepthExceeded => ERR_CALL_DEPTH_EXCEEDED,
+            Self::NullPointer => ERR_NULL_POINTER,
+            Self::DivisionByZero => ERR_DIVISION_BY_ZERO,
+            Self::IndexOutOfBounds => ERR_INDEX_OUT_OF_BOUNDS,
+            Self::TypeError => ERR_TYPE_ERROR,
+            Self::IllegalArgument => ERR_ILLEGAL_ARGUMENT,
+            Self::IllegalState => ERR_ILLEGAL_STATE,
+            Self::StringTooLong => ERR_STRING_TOO_LONG,
+            Self::UserThrown => ERR_USER_THROWN,
+            Self::Compile(_) => ERR_COMPILE_ERROR,
+            Self::RegexLimitExceeded => ERR_REGEX_LIMIT_EXCEEDED,
+            Self::NumberFormat(_) => ERR_NUMBER_FORMAT,
+            Self::IllegalArgumentMessage(_) => ERR_ILLEGAL_ARGUMENT_MESSAGE,
+            Self::IllegalStateMessage(_) => ERR_ILLEGAL_STATE_MESSAGE,
+            Self::StreamLimitExceeded { .. } => ERR_STREAM_LIMIT_EXCEEDED,
+        }
+    }
+
+    /// Short root-cause reason string used in OpenSearch error envelopes.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::MemoryLimitExceeded { .. } => "memory limit exceeded",
+            Self::FuelExhausted => "script execution fuel exhausted",
+            Self::CallDepthExceeded => "maximum call depth exceeded",
+            Self::NullPointer => "null pointer",
+            Self::DivisionByZero => "division by zero",
+            Self::IndexOutOfBounds => "index out of bounds",
+            Self::TypeError => "type error",
+            Self::IllegalArgument => "illegal argument",
+            Self::IllegalState => "illegal state",
+            Self::StringTooLong => "string too long",
+            Self::UserThrown => "user thrown exception",
+            Self::Compile(_) => "compile error",
+            Self::RegexLimitExceeded => "regex limit exceeded",
+            Self::NumberFormat(_) => "number format error",
+            Self::IllegalArgumentMessage(_) => "illegal argument",
+            Self::IllegalStateMessage(_) => "illegal state",
+            Self::StreamLimitExceeded { .. } => "stream limit exceeded",
+        }
+    }
+
+    /// Detailed diagnostic message embedded in the `caused_by` chain.
+    #[must_use]
+    pub fn detail_message(&self) -> String {
+        match self {
+            Self::MemoryLimitExceeded {
+                requested,
+                limit,
+                used,
+            } => format!(
+                "script arena memory limit exceeded: requested {requested} bytes (used {used} of {limit} bytes)"
+            ),
+            Self::Compile(err) => err.detail_message(),
+            Self::RegexLimitExceeded => "regex backtracking limit exceeded".to_owned(),
+            Self::NumberFormat(message)
+            | Self::IllegalArgumentMessage(message)
+            | Self::IllegalStateMessage(message) => message.clone(),
+            Self::StreamLimitExceeded { kind, limit } => {
+                format!("bounded stream exceeded its {kind} budget of {limit}")
+            }
+            other => format!("painless runtime error: {}", other.reason()),
+        }
+    }
+
+    /// Concrete nested exception type matching OpenSearch script failure chains.
+    #[must_use]
+    pub const fn cause_type(&self) -> &'static str {
+        match self {
+            Self::MemoryLimitExceeded { .. } => "circuit_breaking_exception",
+            Self::Compile(_) => "illegal_argument_exception",
+            Self::NullPointer => "null_pointer_exception",
+            Self::DivisionByZero => "arithmetic_exception",
+            Self::IndexOutOfBounds => "index_out_of_bounds_exception",
+            Self::TypeError => "class_cast_exception",
+            Self::UserThrown => "user_exception",
+            Self::RegexLimitExceeded => "regex_limit_exceeded",
+            Self::NumberFormat(_) => "number_format_exception",
+            Self::IllegalArgument | Self::IllegalArgumentMessage(_) => "illegal_argument_exception",
+            Self::StreamLimitExceeded { .. } => "circuit_breaking_exception",
+            _ => "illegal_state_exception",
+        }
+    }
+
+    /// Builds an OpenSearch-compatible `script_exception` envelope (HTTP 400).
+    #[must_use]
+    pub fn to_envelope(&self) -> OpenSearchErrorEnvelope {
+        if let Self::Compile(err) = self {
+            return err.to_envelope();
+        }
+        let root = RootCause::new(self.error_type(), self.reason());
+        let outer_cause = CausedBy::new("script_exception", self.detail_message())
+            .with_cause(CausedBy::new(self.cause_type(), self.reason()));
+        OpenSearchErrorEnvelope {
+            error: OpenSearchErrorBody::from_root_cause(root, Some(Box::new(outer_cause))),
+            status: 400,
+        }
+    }
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MemoryLimitExceeded {
+                requested,
+                limit,
+                used,
+            } => write!(
+                f,
+                "script arena memory limit exceeded: requested {requested} bytes (used {used} of {limit} bytes)"
+            ),
+            Self::Compile(err) => write!(f, "{err}"),
+            Self::NumberFormat(message)
+            | Self::IllegalArgumentMessage(message)
+            | Self::IllegalStateMessage(message) => f.write_str(message),
+            Self::StreamLimitExceeded { kind, limit } => {
+                write!(f, "bounded stream exceeded its {kind} budget of {limit}")
+            }
+            other => write!(f, "{}", other.reason()),
+        }
+    }
+}
+
+impl Error for ScriptError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Compile(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<CompileError> for ScriptError {
+    fn from(value: CompileError) -> Self {
+        Self::Compile(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_errors_map_to_script_exception_envelopes() {
+        let err = ScriptError::MemoryLimitExceeded {
+            requested: 128,
+            limit: 1024,
+            used: 1000,
+        };
+        assert_eq!(err.error_type(), "script_exception");
+        assert_ne!(err.error_code(), 0);
+        assert!(err.to_string().contains("memory limit exceeded"));
+
+        let envelope = err.to_envelope();
+        assert_eq!(envelope.status, 400);
+        assert_eq!(envelope.error.error_type, "script_exception");
+        let json = envelope.to_json_string().expect("serialize envelope");
+        assert!(json.contains("\"type\":\"script_exception\""));
+        assert!(json.contains("circuit_breaking_exception"));
+    }
+
+    #[test]
+    fn compile_errors_forward_to_standard_compile_envelope() {
+        let compile = CompileError::new(3, 7, 42, "unexpected token", "!~");
+        let err = ScriptError::from(compile);
+        assert_eq!(err.error_code(), ERR_COMPILE_ERROR);
+        assert!(err.source().is_some());
+        let envelope = err.to_envelope();
+        assert_eq!(envelope.status, 400);
+        assert_eq!(envelope.error.error_type, "script_exception");
+        assert_eq!(envelope.error.line, Some(3));
+        assert_eq!(envelope.error.col, Some(7));
+    }
+
+    #[test]
+    fn all_variants_have_distinct_nonzero_codes() {
+        let variants = [
+            ScriptError::MemoryLimitExceeded {
+                requested: 1,
+                limit: 1,
+                used: 0,
+            },
+            ScriptError::FuelExhausted,
+            ScriptError::CallDepthExceeded,
+            ScriptError::NullPointer,
+            ScriptError::DivisionByZero,
+            ScriptError::IndexOutOfBounds,
+            ScriptError::TypeError,
+            ScriptError::IllegalArgument,
+            ScriptError::IllegalState,
+            ScriptError::StringTooLong,
+            ScriptError::UserThrown,
+            ScriptError::from(CompileError::new(1, 1, 0, "bad", "x")),
+            ScriptError::RegexLimitExceeded,
+            ScriptError::NumberFormat("bad".to_owned()),
+            ScriptError::IllegalArgumentMessage("bad".to_owned()),
+            ScriptError::IllegalStateMessage("bad".to_owned()),
+            ScriptError::StreamLimitExceeded {
+                kind: "steps",
+                limit: 1,
+            },
+        ];
+        let mut codes: Vec<i32> = variants.iter().map(ScriptError::error_code).collect();
+        assert!(codes.iter().all(|code| *code != 0));
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), variants.len());
+    }
+}

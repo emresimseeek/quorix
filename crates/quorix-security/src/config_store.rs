@@ -1,0 +1,1928 @@
+//! Thread-safe OpenSearch security configuration store, audit log, RFC 6902 JSON Patch engine,
+//! and optional metadata persistence hook.
+//!
+//! Every mutating operation applies atomically under a write lock, invokes the optional
+//! persistence hook, increments `security_epoch`, and synchronously appends a structured
+//! [`SecurityAuditEvent`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll, Waker};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use quorix_common::{ClusterStateDelta, MetadataStore, QuorixError, QuorixResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::audit::{AuditError, AuditLogger};
+use crate::dls::compute_effective_dls;
+use crate::password::{PasswordAlgorithm, hash_password};
+use crate::rbac::{
+    ActionGroupRegistry, IndexPermission, RbacEvaluator, RoleDefinition, RoleMapping, UserIdentity,
+};
+
+/// Name of the administrator created by [`SecurityConfigStore::bootstrap_initial_admin`].
+pub const INITIAL_ADMIN_USER: &str = "admin";
+
+/// Principal recorded in audit events for the initial administrator bootstrap.
+const BOOTSTRAP_PRINCIPAL: &str = "quorix-bootstrap";
+
+/// Minimum accepted length of the initial administrator password.
+pub const MIN_INITIAL_ADMIN_PASSWORD_LEN: usize = 8;
+
+/// Passwords rejected regardless of other rules (compared case-insensitively).
+const COMMON_PASSWORDS: &[&str] = &[
+    "password",
+    "admin",
+    "administrator",
+    "opensearch",
+    "quorix",
+    "changeme",
+    "12345678",
+    "123456789",
+    "qwertyui",
+    "qwerty123",
+    "letmein",
+    "welcome1",
+];
+
+/// Validates the strength of an initial administrator password.
+///
+/// Requires at least [`MIN_INITIAL_ADMIN_PASSWORD_LEN`] characters, at least three of the four
+/// character classes (lowercase, uppercase, digit, other) and rejects well-known passwords.
+pub fn validate_initial_admin_password(password: &str) -> Result<(), SecurityConfigError> {
+    let weak = |why: &str| SecurityConfigError::InvalidResource {
+        reason: format!("initial admin password is too weak: {why}"),
+    };
+    if password.chars().count() < MIN_INITIAL_ADMIN_PASSWORD_LEN {
+        return Err(weak(&format!(
+            "it must have at least {MIN_INITIAL_ADMIN_PASSWORD_LEN} characters"
+        )));
+    }
+    let lowered = password.to_lowercase();
+    if COMMON_PASSWORDS.iter().any(|common| lowered == *common) {
+        return Err(weak("it is a commonly used password"));
+    }
+    let classes = [
+        password.chars().any(|c| c.is_lowercase()),
+        password.chars().any(|c| c.is_uppercase()),
+        password.chars().any(|c| c.is_ascii_digit()),
+        password.chars().any(|c| !c.is_alphanumeric()),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if classes < 3 {
+        return Err(weak(
+            "it must mix at least three of: lowercase, uppercase, digits, symbols",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_list_member(doc: &mut Value, field: &str, member: &str) {
+    if let Some(map) = doc.as_object_mut() {
+        let entry = map
+            .entry(field.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = entry.as_array_mut() {
+            if !list.iter().any(|v| v.as_str() == Some(member)) {
+                list.push(Value::String(member.to_owned()));
+            }
+        } else {
+            *entry = json!([member]);
+        }
+    }
+}
+
+/// Default principal used when a request carries no explicit security principal.
+pub const DEFAULT_PRINCIPAL: &str = "admin";
+
+/// Canonical list of all security configuration resource kinds managed by [`SecurityConfigStore`].
+pub const SECURITY_CONFIG_RESOURCE_KINDS: &[&str] = &[
+    "internalusers",
+    "roles",
+    "rolesmapping",
+    "actiongroups",
+    "tenants",
+    "securityconfig",
+    "audit",
+    "allowlist",
+    "nodesdn",
+    "distinguishednames",
+    "authtoken",
+    "account",
+    "permissionsinfo",
+    "authinfo",
+    "cache",
+    "certificates",
+    "health",
+    "migrate",
+    "validate",
+    "dashboardsinfo",
+    "tenantinfo",
+    "sslinfo",
+    "resource_sharing",
+];
+
+/// Named collection resource kinds stored as JSON object maps (`id -> definition`).
+pub const SECURITY_CONFIG_COLLECTION_KINDS: &[&str] = &[
+    "internalusers",
+    "roles",
+    "rolesmapping",
+    "actiongroups",
+    "tenants",
+    "nodesdn",
+    "distinguishednames",
+];
+
+/// Structured audit event appended synchronously on every security configuration mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityAuditEvent {
+    /// Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Monotonic `security_epoch` committed by the mutation.
+    pub security_epoch: u64,
+    /// Authenticated principal that issued the mutation.
+    pub principal: String,
+    /// Mutation action (`PUT`, `PATCH`, `DELETE`, `POST`, ...).
+    pub action: String,
+    /// Resource kind (e.g. `"internalusers"`, `"roles"`, `"securityconfig"`).
+    pub resource_kind: String,
+    /// Resource identifier (`"*"` for collection/singleton operations).
+    pub resource_id: String,
+    /// Outcome status (`"OK"`, `"CREATED"`, ...).
+    pub status: String,
+}
+
+/// Summary of one committed mutation passed to the optional persistence hook.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecurityConfigMutation {
+    /// Newly committed `security_epoch`.
+    pub security_epoch: u64,
+    /// Principal that issued the mutation.
+    pub principal: String,
+    /// Mutation action.
+    pub action: String,
+    /// Resource kind.
+    pub resource_kind: String,
+    /// Resource identifier.
+    pub resource_id: String,
+    /// Mutation status.
+    pub status: String,
+    /// New resource/configuration value, if any (`None` for deletes/operations).
+    pub value: Option<Value>,
+}
+
+/// Callback invoked synchronously after each committed mutation.
+pub type SecurityAuditCallback = Arc<dyn Fn(&SecurityAuditEvent) + Send + Sync>;
+
+/// Optional persistence callback invoked atomically before state commit (e.g. Raft delta append).
+pub type SecurityConfigPersistenceHook =
+    Arc<dyn Fn(&SecurityConfigMutation) -> QuorixResult<()> + Send + Sync>;
+
+/// Durable state sink invoked before a mutation is committed in memory.
+///
+/// Receives the committed `security_epoch` and, when a resource kind changed, its canonical kind
+/// name together with the complete post-mutation value of that kind (`None` for epoch-only
+/// operations). A returned error aborts the mutation and leaves the in-memory state untouched.
+pub type SecurityStatePersister =
+    Arc<dyn Fn(u64, Option<(&str, &Value)>) -> QuorixResult<()> + Send + Sync>;
+
+/// Result of one committed security configuration mutation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecurityMutationOutcome {
+    /// `true` when a named resource was newly created.
+    pub created: bool,
+    /// Committed `security_epoch`.
+    pub security_epoch: u64,
+    /// New resource or configuration value (sanitized), if any.
+    pub value: Option<Value>,
+    /// Synchronously recorded audit event.
+    pub audit_event: SecurityAuditEvent,
+}
+
+/// Errors returned by [`SecurityConfigStore`] and the RFC 6902 JSON Patch engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityConfigError {
+    /// Requested resource does not exist.
+    NotFound {
+        /// Resource kind.
+        resource_kind: String,
+        /// Resource identifier.
+        resource_id: String,
+    },
+    /// Resource payload is malformed.
+    InvalidResource {
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// RFC 6902 patch operation failed; no state was modified.
+    InvalidPatch(JsonPatchError),
+    /// Password hashing failed.
+    PasswordHashing(String),
+    /// Persistence hook or metadata store failed.
+    Persistence(String),
+    /// Audit logger rejected or failed to durably persist an audit record (fail-closed).
+    Audit(AuditError),
+}
+
+impl SecurityConfigError {
+    /// Maps this error to the equivalent [`QuorixError`].
+    #[must_use]
+    pub fn to_quorix_error(&self) -> QuorixError {
+        match self {
+            Self::NotFound {
+                resource_kind,
+                resource_id,
+            } => QuorixError::ResourceNotFound {
+                resource_type: resource_kind.clone(),
+                resource_id: resource_id.clone(),
+                reason: format!("{resource_kind} [{resource_id}] not found"),
+            },
+            Self::InvalidResource { reason } => QuorixError::IllegalArgument {
+                reason: reason.clone(),
+            },
+            Self::InvalidPatch(err) => QuorixError::IllegalArgument {
+                reason: err.to_string(),
+            },
+            Self::PasswordHashing(reason) => QuorixError::Internal {
+                reason: reason.clone(),
+                caused_by: None,
+            },
+            Self::Persistence(reason) => QuorixError::Internal {
+                reason: reason.clone(),
+                caused_by: None,
+            },
+            Self::Audit(err) => err.to_quorix_error(),
+        }
+    }
+}
+
+impl fmt::Display for SecurityConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound {
+                resource_kind,
+                resource_id,
+            } => write!(f, "{resource_kind} [{resource_id}] not found"),
+            Self::InvalidResource { reason } => f.write_str(reason),
+            Self::InvalidPatch(err) => write!(f, "invalid JSON patch: {err}"),
+            Self::PasswordHashing(reason) => write!(f, "password hashing failed: {reason}"),
+            Self::Persistence(reason) => write!(f, "security config persistence failed: {reason}"),
+            Self::Audit(err) => write!(f, "security audit persistence failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SecurityConfigError {}
+
+impl From<SecurityConfigError> for QuorixError {
+    fn from(value: SecurityConfigError) -> Self {
+        value.to_quorix_error()
+    }
+}
+
+impl From<JsonPatchError> for SecurityConfigError {
+    fn from(value: JsonPatchError) -> Self {
+        Self::InvalidPatch(value)
+    }
+}
+
+/// Error returned by [`apply_json_patch`] when any RFC 6902 operation fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonPatchError {
+    /// Zero-based index of the failing operation, if applicable.
+    pub op_index: Option<usize>,
+    /// Human-readable failure reason.
+    pub reason: String,
+}
+
+impl JsonPatchError {
+    fn new(op_index: usize, reason: impl Into<String>) -> Self {
+        Self {
+            op_index: Some(op_index),
+            reason: reason.into(),
+        }
+    }
+
+    fn global(reason: impl Into<String>) -> Self {
+        Self {
+            op_index: None,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for JsonPatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.op_index {
+            Some(index) => write!(f, "operation {index}: {}", self.reason),
+            None => f.write_str(&self.reason),
+        }
+    }
+}
+
+impl std::error::Error for JsonPatchError {}
+
+fn now_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Maps an alias resource kind to its canonical storage key.
+#[must_use]
+pub const fn canonical_resource_kind(kind: &str) -> &str {
+    match kind.as_bytes() {
+        b"distinguishednames" => "nodesdn",
+        _ => kind,
+    }
+}
+
+/// Returns `true` when `kind` is a named collection resource.
+#[must_use]
+pub fn is_collection_kind(kind: &str) -> bool {
+    SECURITY_CONFIG_COLLECTION_KINDS.contains(&canonical_resource_kind(kind))
+}
+
+fn default_security_config() -> Value {
+    json!({
+        "dynamic": {
+            "hosts": { "allow_unsafe_democertificates": false },
+            "authc": {},
+            "authz": {},
+            "http": { "anonymous_auth_enabled": false },
+            "kibana": {
+                "multitenancy_enabled": true,
+                "private_tenant_enabled": true,
+                "default_tenant": ""
+            },
+            "do_not_fail_on_forbidden": false
+        }
+    })
+}
+
+fn default_audit_config() -> Value {
+    json!({
+        "enabled": false,
+        "overflow_policy": "drop_with_metric",
+        "audit": {
+            "enable_rest": false,
+            "disabled_rest_categories": ["AUTHENTICATED", "GRANTED_PRIVILEGES"],
+            "enable_transport": false,
+            "disabled_transport_categories": ["AUTHENTICATED", "GRANTED_PRIVILEGES"],
+            "resolve_indices": true,
+            "resolve_backends": true,
+            "ignore_users": [],
+            "ignore_requests": []
+        },
+        "compliance": {
+            "enabled": false,
+            "internal_config": true,
+            "external_config": false,
+            "read_metadata_only": true,
+            "read_watched_fields": {},
+            "read_ignore_users": [],
+            "write_metadata_only": true,
+            "write_log_diffs": false,
+            "write_watched_indices": [],
+            "write_ignore_users": [],
+            "write_ignore_requests": []
+        }
+    })
+}
+
+fn default_allowlist() -> Value {
+    json!({
+        "enabled": false,
+        "requests": {}
+    })
+}
+
+fn default_tenancy_config() -> Value {
+    json!({
+        "enabled": true,
+        "allow_private_tenants": true,
+        "default_tenant": ""
+    })
+}
+
+fn default_resource_value(kind: &str) -> Value {
+    match canonical_resource_kind(kind) {
+        "internalusers" | "roles" | "rolesmapping" | "actiongroups" | "tenants" | "nodesdn" => {
+            json!({})
+        }
+        "securityconfig" => default_security_config(),
+        "audit" => default_audit_config(),
+        "allowlist" => default_allowlist(),
+        "tenancy" => default_tenancy_config(),
+        "resource_sharing" => json!({"enabled": false}),
+        _ => json!({}),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ConfigState {
+    resources: BTreeMap<String, Value>,
+}
+
+impl ConfigState {
+    fn new() -> Self {
+        let mut resources = BTreeMap::new();
+        for kind in SECURITY_CONFIG_RESOURCE_KINDS {
+            resources.insert(
+                canonical_resource_kind(kind).to_owned(),
+                default_resource_value(kind),
+            );
+        }
+        resources.insert("tenancy".to_owned(), default_tenancy_config());
+        Self { resources }
+    }
+
+    fn get(&self, kind: &str) -> Value {
+        let key = canonical_resource_kind(kind);
+        self.resources
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default_resource_value(kind))
+    }
+}
+
+/// Thread-safe atomic OpenSearch security configuration store.
+pub struct SecurityConfigStore {
+    state: RwLock<ConfigState>,
+    security_epoch: AtomicU64,
+    audit_log: Mutex<Vec<SecurityAuditEvent>>,
+    audit_callback: RwLock<Option<SecurityAuditCallback>>,
+    audit_logger: RwLock<Option<Arc<AuditLogger>>>,
+    persistence_hook: RwLock<Option<SecurityConfigPersistenceHook>>,
+    state_persister: RwLock<Option<SecurityStatePersister>>,
+    metadata_store: RwLock<Option<Arc<dyn MetadataStore>>>,
+}
+
+impl fmt::Debug for SecurityConfigStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityConfigStore")
+            .field("security_epoch", &self.current_security_epoch())
+            .field("audit_events", &self.audit_events().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SecurityConfigStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecurityConfigStore {
+    /// Creates a store seeded with empty defaults for all security resource kinds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: RwLock::new(ConfigState::new()),
+            security_epoch: AtomicU64::new(0),
+            audit_log: Mutex::new(Vec::new()),
+            audit_callback: RwLock::new(None),
+            audit_logger: RwLock::new(None),
+            persistence_hook: RwLock::new(None),
+            state_persister: RwLock::new(None),
+            metadata_store: RwLock::new(None),
+        }
+    }
+
+    /// Convenience constructor returning an `Arc`-wrapped store.
+    #[must_use]
+    pub fn shared() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
+    /// Returns the current monotonically increasing `security_epoch`.
+    #[must_use]
+    pub fn current_security_epoch(&self) -> u64 {
+        self.security_epoch.load(Ordering::Acquire)
+    }
+
+    /// Atomically increments `security_epoch` and returns the new value.
+    pub fn bump_security_epoch(&self) -> u64 {
+        self.security_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns a snapshot of all recorded audit events.
+    #[must_use]
+    pub fn audit_events(&self) -> Vec<SecurityAuditEvent> {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Alias for [`Self::audit_events`].
+    #[must_use]
+    pub fn audit_log(&self) -> Vec<SecurityAuditEvent> {
+        self.audit_events()
+    }
+
+    /// Drains all recorded audit events.
+    pub fn take_audit_events(&self) -> Vec<SecurityAuditEvent> {
+        let mut guard = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    /// Clears all recorded audit events.
+    pub fn clear_audit_log(&self) {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Installs or clears the synchronous audit callback.
+    pub fn set_audit_callback(&self, callback: Option<SecurityAuditCallback>) {
+        *self
+            .audit_callback
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = callback;
+    }
+
+    /// Builder variant of [`Self::set_audit_callback`].
+    #[must_use]
+    pub fn with_audit_callback(self, callback: SecurityAuditCallback) -> Self {
+        self.set_audit_callback(Some(callback));
+        self
+    }
+
+    /// Installs or clears the synchronous/overflow-aware [`AuditLogger`].
+    pub fn set_audit_logger(&self, audit_logger: Option<Arc<AuditLogger>>) {
+        *self.audit_logger.write().unwrap_or_else(|e| e.into_inner()) = audit_logger;
+    }
+
+    /// Builder variant of [`Self::set_audit_logger`].
+    ///
+    /// Administrative security configuration mutations are persisted synchronously to the audit
+    /// logger's primary sink before returning `Ok`, failing closed on sink errors.
+    #[must_use]
+    pub fn with_audit_logger(self, audit_logger: Arc<AuditLogger>) -> Self {
+        self.set_audit_logger(Some(audit_logger));
+        self
+    }
+
+    /// Returns the attached [`AuditLogger`], if any.
+    #[must_use]
+    pub fn audit_logger(&self) -> Option<Arc<AuditLogger>> {
+        self.audit_logger
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Installs or clears the pre-commit persistence hook.
+    pub fn set_persistence_hook(&self, hook: Option<SecurityConfigPersistenceHook>) {
+        *self
+            .persistence_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Installs or clears the durable state sink (see [`SecurityStatePersister`]).
+    pub fn set_state_persister(&self, persister: Option<SecurityStatePersister>) {
+        *self
+            .state_persister
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = persister;
+    }
+
+    /// Replaces the in-memory configuration with previously persisted state.
+    ///
+    /// `resources` maps canonical resource kinds to their stored values; kinds not present keep
+    /// their defaults. The epoch never moves backwards.
+    pub fn restore_state(
+        &self,
+        resources: BTreeMap<String, Value>,
+        epoch: u64,
+    ) -> Result<(), SecurityConfigError> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        for (kind, value) in resources {
+            let key = canonical_resource_kind(&kind).to_owned();
+            if !value.is_object() {
+                return Err(SecurityConfigError::InvalidResource {
+                    reason: format!("persisted security resource [{kind}] is not a JSON object"),
+                });
+            }
+            state.resources.insert(key, value);
+        }
+        self.security_epoch.fetch_max(epoch, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::set_persistence_hook`].
+    #[must_use]
+    pub fn with_persistence_hook(self, hook: SecurityConfigPersistenceHook) -> Self {
+        self.set_persistence_hook(Some(hook));
+        self
+    }
+
+    /// Attaches a [`MetadataStore`] that receives `AdvanceSecurityEpoch` deltas on mutation.
+    pub fn set_metadata_store(&self, store: Option<Arc<dyn MetadataStore>>) {
+        *self
+            .metadata_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = store;
+    }
+
+    /// Builder variant of [`Self::set_metadata_store`].
+    #[must_use]
+    pub fn with_metadata_store(self, store: Arc<dyn MetadataStore>) -> Self {
+        self.set_metadata_store(Some(store));
+        self
+    }
+
+    /// Returns the raw collection/singleton value without sanitization (internal use).
+    #[must_use]
+    pub fn get_raw(&self, kind: &str) -> Value {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(kind)
+    }
+
+    /// Returns a sanitized read-only snapshot of a collection/singleton resource.
+    #[must_use]
+    pub fn get_collection(&self, kind: &str) -> Value {
+        sanitize_for_kind(kind, self.get_raw(kind))
+    }
+
+    /// Alias for [`Self::get_collection`] for singleton resources.
+    #[must_use]
+    pub fn get_singleton(&self, kind: &str) -> Value {
+        self.get_collection(kind)
+    }
+
+    /// Returns one named resource value, sanitized for read responses.
+    #[must_use]
+    pub fn get_resource(&self, kind: &str, id: &str) -> Option<Value> {
+        let raw = self.get_raw(kind);
+        raw.as_object()
+            .and_then(|map| map.get(id))
+            .cloned()
+            .map(|value| sanitize_for_kind(kind, value))
+    }
+
+    /// Returns `true` when `id` exists in collection `kind`.
+    #[must_use]
+    pub fn contains_resource(&self, kind: &str, id: &str) -> bool {
+        self.get_raw(kind)
+            .as_object()
+            .is_some_and(|map| map.contains_key(id))
+    }
+
+    /// Evaluates stored `roles` + `rolesmapping` for `username` on `index`/`action` and returns
+    /// the resolved roles plus the effective multi-role DLS OR-union policy.
+    ///
+    /// Useful for security conformance verification and diagnostics without exposing internal
+    /// evaluator types across crate boundaries.
+    #[must_use]
+    pub fn evaluate_rbac_dls_for_principal(
+        &self,
+        username: &str,
+        backend_roles: &[String],
+        index: &str,
+        action: &str,
+    ) -> Value {
+        let mut evaluator = RbacEvaluator::new(ActionGroupRegistry::with_builtins());
+        if let Some(roles) = self.get_raw("roles").as_object() {
+            for (name, value) in roles {
+                if let Some(role) = parse_role_definition(name, value) {
+                    evaluator.add_role(role);
+                }
+            }
+        }
+        if let Some(mappings) = self.get_raw("rolesmapping").as_object() {
+            for (role_name, value) in mappings {
+                if let Some(mapping) = parse_role_mapping(role_name, value) {
+                    evaluator.add_role_mapping(mapping);
+                }
+            }
+        }
+        let user = UserIdentity::new(username).with_backend_roles(backend_roles.iter().cloned());
+        let resolved = evaluator.resolve_roles(&user);
+        let role_names: Vec<String> = resolved.iter().map(|role| role.name.clone()).collect();
+        let mut matching: Vec<IndexPermission> = Vec::new();
+        for role in &resolved {
+            for perm in &role.index_permissions {
+                if perm.matches_index(index)
+                    && evaluator
+                        .action_groups()
+                        .grants_action(&perm.allowed_actions, action)
+                {
+                    matching.push(perm.clone());
+                }
+            }
+        }
+        let effective = compute_effective_dls(&matching, &user);
+        json!({
+            "roles": role_names,
+            "authorized": !matching.is_empty(),
+            "bypass_cache": effective.bypass_cache(),
+            "effective_dls": effective,
+            "dls_filter": effective.to_dls_filter(),
+            "raw_union_json": effective.raw_union_json(),
+        })
+    }
+
+    /// Returns a sanitized snapshot of every managed resource kind.
+    #[must_use]
+    pub fn snapshot(&self) -> Value {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Map::new();
+        for (kind, value) in &state.resources {
+            out.insert(kind.clone(), sanitize_for_kind(kind, value.clone()));
+        }
+        Value::Object(out)
+    }
+
+    /// Creates or replaces one named resource (`PUT /.../{kind}/{id}`).
+    pub fn upsert_resource(
+        &self,
+        kind: &str,
+        id: &str,
+        value: Value,
+        principal: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        if id.is_empty() {
+            return Err(SecurityConfigError::InvalidResource {
+                reason: format!("[{kind}] resource id must not be empty"),
+            });
+        }
+        let prepared = prepare_resource_value(kind, value)?;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut collection = state.get(kind);
+        let map =
+            collection
+                .as_object_mut()
+                .ok_or_else(|| SecurityConfigError::InvalidResource {
+                    reason: format!("resource kind [{kind}] is not a named collection"),
+                })?;
+        let created = !map.contains_key(id);
+        map.insert(id.to_owned(), prepared.clone());
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let status = if created { "CREATED" } else { "OK" };
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PUT".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: id.to_owned(),
+            status: status.to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PUT".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: id.to_owned(),
+            status: status.to_owned(),
+            value: Some(prepared.clone()),
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(
+            next_epoch,
+            Some((canonical_resource_kind(kind), &collection)),
+        )?;
+        let key = canonical_resource_kind(kind).to_owned();
+        state.resources.insert(key, collection);
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created,
+            security_epoch: next_epoch,
+            value: Some(sanitize_for_kind(kind, prepared)),
+            audit_event: event,
+        })
+    }
+
+    /// Deletes one named resource (`DELETE /.../{kind}/{id}`).
+    pub fn delete_resource(
+        &self,
+        kind: &str,
+        id: &str,
+        principal: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut collection = state.get(kind);
+        let map =
+            collection
+                .as_object_mut()
+                .ok_or_else(|| SecurityConfigError::InvalidResource {
+                    reason: format!("resource kind [{kind}] is not a named collection"),
+                })?;
+        let removed = map.remove(id);
+        if removed.is_none() {
+            return Err(SecurityConfigError::NotFound {
+                resource_kind: kind.to_owned(),
+                resource_id: id.to_owned(),
+            });
+        }
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "DELETE".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: id.to_owned(),
+            status: "OK".to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "DELETE".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: id.to_owned(),
+            status: "OK".to_owned(),
+            value: None,
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(
+            next_epoch,
+            Some((canonical_resource_kind(kind), &collection)),
+        )?;
+        state
+            .resources
+            .insert(canonical_resource_kind(kind).to_owned(), collection);
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created: false,
+            security_epoch: next_epoch,
+            value: None,
+            audit_event: event,
+        })
+    }
+
+    /// Replaces a singleton configuration (`PUT /.../{kind}`).
+    pub fn replace_singleton(
+        &self,
+        kind: &str,
+        value: Value,
+        principal: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let prepared = prepare_singleton_value(kind, value)?;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PUT".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: "*".to_owned(),
+            status: "OK".to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PUT".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: "*".to_owned(),
+            status: "OK".to_owned(),
+            value: Some(prepared.clone()),
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(
+            next_epoch,
+            Some((canonical_resource_kind(kind), &prepared)),
+        )?;
+        state
+            .resources
+            .insert(canonical_resource_kind(kind).to_owned(), prepared.clone());
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created: false,
+            security_epoch: next_epoch,
+            value: Some(sanitize_for_kind(kind, prepared)),
+            audit_event: event,
+        })
+    }
+
+    /// Applies an RFC 6902 JSON Patch to a resource collection (`PATCH /.../{kind}`).
+    pub fn patch_collection(
+        &self,
+        kind: &str,
+        patch: &Value,
+        principal: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut collection = state.get(kind);
+        let mut working = collection.clone();
+        let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
+        apply_json_patch(&mut working, &normalized_patch)?;
+        working = prepare_collection_post_patch(kind, working)?;
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PATCH".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: "*".to_owned(),
+            status: "OK".to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PATCH".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: "*".to_owned(),
+            status: "OK".to_owned(),
+            value: Some(sanitize_for_kind(kind, working.clone())),
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(
+            next_epoch,
+            Some((canonical_resource_kind(kind), &working)),
+        )?;
+        collection = working;
+        state
+            .resources
+            .insert(canonical_resource_kind(kind).to_owned(), collection.clone());
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created: false,
+            security_epoch: next_epoch,
+            value: Some(sanitize_for_kind(kind, collection)),
+            audit_event: event,
+        })
+    }
+
+    /// Applies an RFC 6902 JSON Patch to one named resource (`PATCH /.../{kind}/{id}`).
+    pub fn patch_resource(
+        &self,
+        kind: &str,
+        id: &str,
+        patch: &Value,
+        principal: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut collection = state.get(kind);
+        let map = collection
+            .as_object()
+            .ok_or_else(|| SecurityConfigError::InvalidResource {
+                reason: format!("resource kind [{kind}] is not a named collection"),
+            })?;
+        let Some(existing) = map.get(id).cloned() else {
+            return Err(SecurityConfigError::NotFound {
+                resource_kind: kind.to_owned(),
+                resource_id: id.to_owned(),
+            });
+        };
+        let mut working = existing;
+        let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
+        apply_json_patch(&mut working, &normalized_patch)?;
+        let prepared = prepare_resource_value(kind, working)?;
+        let map = collection
+            .as_object_mut()
+            .expect("collection verified as object above");
+        map.insert(id.to_owned(), prepared.clone());
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PATCH".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: id.to_owned(),
+            status: "OK".to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PATCH".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: id.to_owned(),
+            status: "OK".to_owned(),
+            value: Some(sanitize_for_kind(kind, prepared.clone())),
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(
+            next_epoch,
+            Some((canonical_resource_kind(kind), &collection)),
+        )?;
+        state
+            .resources
+            .insert(canonical_resource_kind(kind).to_owned(), collection);
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created: false,
+            security_epoch: next_epoch,
+            value: Some(sanitize_for_kind(kind, prepared)),
+            audit_event: event,
+        })
+    }
+
+    /// Applies an RFC 6902 JSON Patch to a singleton configuration.
+    pub fn patch_singleton(
+        &self,
+        kind: &str,
+        patch: &Value,
+        principal: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut working = state.get(kind);
+        apply_json_patch(&mut working, patch)?;
+        working = prepare_singleton_value(kind, working)?;
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PATCH".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: "*".to_owned(),
+            status: "OK".to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: "PATCH".to_owned(),
+            resource_kind: kind.to_owned(),
+            resource_id: "*".to_owned(),
+            status: "OK".to_owned(),
+            value: Some(working.clone()),
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(
+            next_epoch,
+            Some((canonical_resource_kind(kind), &working)),
+        )?;
+        state
+            .resources
+            .insert(canonical_resource_kind(kind).to_owned(), working.clone());
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created: false,
+            security_epoch: next_epoch,
+            value: Some(sanitize_for_kind(kind, working)),
+            audit_event: event,
+        })
+    }
+
+    /// Records a non-config mutation (cache flush, token issue, password change, migration) with
+    /// the same epoch bump and synchronous audit event guarantees.
+    pub fn record_operation(
+        &self,
+        principal: &str,
+        action: &str,
+        resource_kind: &str,
+        resource_id: &str,
+        status: &str,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let _state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
+        let event = SecurityAuditEvent {
+            timestamp_ms: now_epoch_millis(),
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: action.to_owned(),
+            resource_kind: resource_kind.to_owned(),
+            resource_id: resource_id.to_owned(),
+            status: status.to_owned(),
+        };
+        let mutation = SecurityConfigMutation {
+            security_epoch: next_epoch,
+            principal: principal.to_owned(),
+            action: action.to_owned(),
+            resource_kind: resource_kind.to_owned(),
+            resource_id: resource_id.to_owned(),
+            status: status.to_owned(),
+            value: None,
+        };
+        self.persist_before_commit(&mutation)?;
+        self.persist_audit_before_commit(&event)?;
+        self.persist_state_before_commit(next_epoch, None)?;
+        self.security_epoch.store(next_epoch, Ordering::Release);
+        self.record_audit_event(event.clone());
+        Ok(SecurityMutationOutcome {
+            created: false,
+            security_epoch: next_epoch,
+            value: None,
+            audit_event: event,
+        })
+    }
+
+    /// Returns `true` when the `internalusers` collection holds no user.
+    #[must_use]
+    pub fn has_no_internal_users(&self) -> bool {
+        self.get_raw("internalusers")
+            .as_object()
+            .is_none_or(Map::is_empty)
+    }
+
+    /// Creates the initial administrator when no internal user exists.
+    ///
+    /// Creates internal user [`INITIAL_ADMIN_USER`] with backend role `admin`, the `all_access`
+    /// role and a role mapping from that backend role / user to `all_access`. Everything goes
+    /// through the regular mutation path (hashing, persistence, audit). Existing users are never
+    /// touched: returns `Ok(false)` without changes when any internal user exists.
+    pub fn bootstrap_initial_admin(&self, password: &str) -> Result<bool, SecurityConfigError> {
+        if !self.has_no_internal_users() {
+            return Ok(false);
+        }
+        validate_initial_admin_password(password)?;
+        let principal = BOOTSTRAP_PRINCIPAL;
+        if !self.contains_resource("roles", "all_access") {
+            self.upsert_resource(
+                "roles",
+                "all_access",
+                json!({
+                    "reserved": true,
+                    "description": "Allow full access to all indices and all cluster APIs",
+                    "cluster_permissions": ["*"],
+                    "index_permissions": [{
+                        "index_patterns": ["*"],
+                        "allowed_actions": ["*"]
+                    }],
+                    "tenant_permissions": [{
+                        "tenant_patterns": ["*"],
+                        "allowed_actions": ["kibana_all_write"]
+                    }]
+                }),
+                principal,
+            )?;
+        }
+        let mut mapping = self
+            .get_resource("rolesmapping", "all_access")
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        ensure_list_member(&mut mapping, "backend_roles", "admin");
+        ensure_list_member(&mut mapping, "users", INITIAL_ADMIN_USER);
+        self.upsert_resource("rolesmapping", "all_access", mapping, principal)?;
+        self.upsert_resource(
+            "internalusers",
+            INITIAL_ADMIN_USER,
+            json!({
+                "password": password,
+                "backend_roles": ["admin"],
+                "description": "Initial administrator created at first startup",
+            }),
+            principal,
+        )?;
+        Ok(true)
+    }
+
+    fn persist_state_before_commit(
+        &self,
+        epoch: u64,
+        change: Option<(&str, &Value)>,
+    ) -> Result<(), SecurityConfigError> {
+        let persister = self
+            .state_persister
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(persister) = persister {
+            persister(epoch, change)
+                .map_err(|err| SecurityConfigError::Persistence(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn persist_before_commit(
+        &self,
+        mutation: &SecurityConfigMutation,
+    ) -> Result<(), SecurityConfigError> {
+        let hook = self
+            .persistence_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(mutation).map_err(|err| SecurityConfigError::Persistence(err.to_string()))?;
+        }
+        let metadata = self
+            .metadata_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(metadata) = metadata {
+            let mut future = metadata.apply_delta(ClusterStateDelta::AdvanceSecurityEpoch {
+                new_epoch: Some(mutation.security_epoch),
+            });
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            match Pin::new(&mut future).poll(&mut cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(err)) => {
+                    return Err(SecurityConfigError::Persistence(err.to_string()));
+                }
+                Poll::Pending => {
+                    return Err(SecurityConfigError::Persistence(
+                        "metadata store did not complete security epoch delta synchronously"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_audit_event(&self, event: SecurityAuditEvent) {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event.clone());
+        let callback = self
+            .audit_callback
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback(&event);
+        }
+    }
+
+    /// Persists an audit event through the attached [`AuditLogger`] before state commit.
+    ///
+    /// Administrative mutations use the synchronous durability path; non-admin operations use the
+    /// bounded queue honoring the configured overflow policy.
+    fn persist_audit_before_commit(
+        &self,
+        event: &SecurityAuditEvent,
+    ) -> Result<(), SecurityConfigError> {
+        let Some(logger) = self.audit_logger() else {
+            return Ok(());
+        };
+        let record = crate::audit::AuditRecord::from(event);
+        if record.is_admin_mutation() {
+            logger
+                .log_admin_mutation_sync(&record)
+                .map_err(SecurityConfigError::Audit)
+        } else {
+            logger
+                .log_event_sync(&record)
+                .map(|_| ())
+                .map_err(SecurityConfigError::Audit)
+        }
+    }
+}
+
+/// Parses a stored `roles/{name}` JSON object into a [`RoleDefinition`].
+fn parse_role_definition(name: &str, value: &Value) -> Option<RoleDefinition> {
+    let mut obj = value.as_object()?.clone();
+    obj.insert("name".to_owned(), Value::String(name.to_owned()));
+    obj.entry("cluster_permissions".to_owned())
+        .or_insert_with(|| json!([]));
+    obj.entry("tenant_permissions".to_owned())
+        .or_insert_with(|| json!([]));
+    let perms_entry = obj
+        .entry("index_permissions".to_owned())
+        .or_insert_with(|| json!([]));
+    if let Some(perms) = perms_entry.as_array_mut() {
+        for perm in perms {
+            if let Some(perm_obj) = perm.as_object_mut() {
+                perm_obj
+                    .entry("index_patterns".to_owned())
+                    .or_insert_with(|| json!([]));
+                perm_obj
+                    .entry("fls".to_owned())
+                    .or_insert_with(|| json!([]));
+                perm_obj
+                    .entry("masked_fields".to_owned())
+                    .or_insert_with(|| json!([]));
+                perm_obj
+                    .entry("allowed_actions".to_owned())
+                    .or_insert_with(|| json!([]));
+            }
+        }
+    }
+    if let Some(tenants) = obj
+        .get_mut("tenant_permissions")
+        .and_then(Value::as_array_mut)
+    {
+        for tenant in tenants {
+            if let Some(t_obj) = tenant.as_object_mut() {
+                t_obj
+                    .entry("tenant_patterns".to_owned())
+                    .or_insert_with(|| json!([]));
+                t_obj
+                    .entry("allowed_actions".to_owned())
+                    .or_insert_with(|| json!([]));
+            }
+        }
+    }
+    let definition: RoleDefinition = serde_json::from_value(Value::Object(obj)).ok()?;
+    Some(definition)
+}
+
+/// Parses a stored `rolesmapping/{role}` JSON object into a [`RoleMapping`].
+fn parse_role_mapping(role_name: &str, value: &Value) -> Option<RoleMapping> {
+    let mut obj = value.as_object()?.clone();
+    obj.insert("role_name".to_owned(), Value::String(role_name.to_owned()));
+    obj.entry("backend_roles".to_owned())
+        .or_insert_with(|| json!([]));
+    obj.entry("users".to_owned()).or_insert_with(|| json!([]));
+    obj.entry("hosts".to_owned()).or_insert_with(|| json!([]));
+    serde_json::from_value(Value::Object(obj)).ok()
+}
+
+/// Internal-user password hashes are stored under `hash` (never `password`), so OpenSearch-style
+/// `replace /password` operations are treated as `add` when the plaintext field is absent.
+fn normalize_patch_for_kind(kind: &str, patch: &Value, document: &Value) -> Value {
+    if canonical_resource_kind(kind) != "internalusers" {
+        return patch.clone();
+    }
+    let Some(ops) = patch.as_array() else {
+        return patch.clone();
+    };
+    let mut normalized = ops.clone();
+    for op in &mut normalized {
+        let Some(obj) = op.as_object_mut() else {
+            continue;
+        };
+        let Some(op_name) = obj.get("op").and_then(Value::as_str) else {
+            continue;
+        };
+        if op_name != "replace" {
+            continue;
+        }
+        let Some(path) = obj.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let is_password = path == "/password" || path.ends_with("/password");
+        if !is_password {
+            continue;
+        }
+        let target_missing = parse_pointer(path)
+            .ok()
+            .is_some_and(|tokens| get_at(document, &tokens).is_err());
+        if target_missing {
+            obj.insert("op".to_owned(), Value::String("add".to_owned()));
+        }
+    }
+    Value::Array(normalized)
+}
+
+fn prepare_resource_value(kind: &str, value: Value) -> Result<Value, SecurityConfigError> {
+    if !value.is_object() {
+        return Err(SecurityConfigError::InvalidResource {
+            reason: format!("[{kind}] resource must be a JSON object"),
+        });
+    }
+    if canonical_resource_kind(kind) == "internalusers" {
+        prepare_internal_user(value)
+    } else {
+        Ok(value)
+    }
+}
+
+fn prepare_singleton_value(_kind: &str, value: Value) -> Result<Value, SecurityConfigError> {
+    if !value.is_object() {
+        return Err(SecurityConfigError::InvalidResource {
+            reason: "configuration resource must be a JSON object".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
+fn prepare_collection_post_patch(
+    kind: &str,
+    collection: Value,
+) -> Result<Value, SecurityConfigError> {
+    if !collection.is_object() {
+        return Err(SecurityConfigError::InvalidResource {
+            reason: format!("[{kind}] collection must be a JSON object"),
+        });
+    }
+    if canonical_resource_kind(kind) != "internalusers" {
+        return Ok(collection);
+    }
+    let Value::Object(map) = collection else {
+        unreachable!("collection verified as object");
+    };
+    let mut out = Map::with_capacity(map.len());
+    for (id, value) in map {
+        out.insert(id, prepare_internal_user(value)?);
+    }
+    Ok(Value::Object(out))
+}
+
+fn prepare_internal_user(value: Value) -> Result<Value, SecurityConfigError> {
+    let Value::Object(mut map) = value else {
+        return Err(SecurityConfigError::InvalidResource {
+            reason: "[internalusers] user definition must be a JSON object".to_owned(),
+        });
+    };
+    if let Some(password) = map.remove("password") {
+        match password {
+            Value::String(plain) => {
+                let hash = hash_password(&plain, PasswordAlgorithm::Bcrypt)
+                    .map_err(|err| SecurityConfigError::PasswordHashing(err.to_string()))?;
+                map.insert("hash".to_owned(), Value::String(hash));
+            }
+            Value::Null => {}
+            _ => {
+                return Err(SecurityConfigError::InvalidResource {
+                    reason: "[password] must be a string".to_owned(),
+                });
+            }
+        }
+    }
+    // Never persist or expose plaintext passwords.
+    map.remove("password");
+    Ok(Value::Object(map))
+}
+
+fn sanitize_for_kind(kind: &str, mut value: Value) -> Value {
+    if canonical_resource_kind(kind) == "internalusers" {
+        match &mut value {
+            Value::Object(map) => {
+                map.remove("password");
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::Object(map) = item {
+                        map.remove("password");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    value
+}
+
+/// Applies an RFC 6902 JSON Patch atomically to `document`.
+///
+/// Supported operations: `add`, `remove`, `replace`, `move`, `copy`, and `test` over JSON Pointer
+/// paths (`/foo/bar`, `/roles/0`, `/-`, with `~0`/`~1` unescaping). If any operation fails, the
+/// original document is left untouched.
+pub fn apply_json_patch(document: &mut Value, patch: &Value) -> Result<(), JsonPatchError> {
+    let Some(ops) = patch.as_array() else {
+        return Err(JsonPatchError::global(
+            "JSON patch payload must be an array of operations",
+        ));
+    };
+    let mut working = document.clone();
+    for (index, op) in ops.iter().enumerate() {
+        apply_patch_op(&mut working, op, index)?;
+    }
+    *document = working;
+    Ok(())
+}
+
+fn apply_patch_op(document: &mut Value, op: &Value, index: usize) -> Result<(), JsonPatchError> {
+    let Some(obj) = op.as_object() else {
+        return Err(JsonPatchError::new(
+            index,
+            "patch operation must be an object",
+        ));
+    };
+    let op_name = obj
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonPatchError::new(index, "patch operation is missing string [op]"))?;
+    let path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonPatchError::new(index, "patch operation is missing string [path]"))?;
+    let tokens = parse_pointer(path).map_err(|reason| JsonPatchError::new(index, reason))?;
+
+    match op_name {
+        "add" => {
+            let value = obj
+                .get("value")
+                .cloned()
+                .ok_or_else(|| JsonPatchError::new(index, "[add] operation requires [value]"))?;
+            add_at(document, &tokens, value)
+                .map_err(|reason| JsonPatchError::new(index, reason))?;
+        }
+        "remove" => {
+            remove_at(document, &tokens).map_err(|reason| JsonPatchError::new(index, reason))?;
+        }
+        "replace" => {
+            let value = obj.get("value").cloned().ok_or_else(|| {
+                JsonPatchError::new(index, "[replace] operation requires [value]")
+            })?;
+            replace_at(document, &tokens, value)
+                .map_err(|reason| JsonPatchError::new(index, reason))?;
+        }
+        "move" => {
+            let from = obj
+                .get("from")
+                .and_then(Value::as_str)
+                .ok_or_else(|| JsonPatchError::new(index, "[move] operation requires [from]"))?;
+            let from_tokens =
+                parse_pointer(from).map_err(|reason| JsonPatchError::new(index, reason))?;
+            if from_tokens.len() < tokens.len()
+                && from_tokens.iter().zip(tokens.iter()).all(|(a, b)| a == b)
+            {
+                return Err(JsonPatchError::new(
+                    index,
+                    "[move] cannot place a value inside one of its own children",
+                ));
+            }
+            if from_tokens == tokens {
+                return Ok(());
+            }
+            let removed = remove_at(document, &from_tokens)
+                .map_err(|reason| JsonPatchError::new(index, reason))?;
+            add_at(document, &tokens, removed)
+                .map_err(|reason| JsonPatchError::new(index, reason))?;
+        }
+        "copy" => {
+            let from = obj
+                .get("from")
+                .and_then(Value::as_str)
+                .ok_or_else(|| JsonPatchError::new(index, "[copy] operation requires [from]"))?;
+            let from_tokens =
+                parse_pointer(from).map_err(|reason| JsonPatchError::new(index, reason))?;
+            let copied = get_at(document, &from_tokens)
+                .cloned()
+                .map_err(|reason| JsonPatchError::new(index, reason))?;
+            add_at(document, &tokens, copied)
+                .map_err(|reason| JsonPatchError::new(index, reason))?;
+        }
+        "test" => {
+            let expected = obj
+                .get("value")
+                .cloned()
+                .ok_or_else(|| JsonPatchError::new(index, "[test] operation requires [value]"))?;
+            let actual =
+                get_at(document, &tokens).map_err(|reason| JsonPatchError::new(index, reason))?;
+            if !json_equal(actual, &expected) {
+                return Err(JsonPatchError::new(
+                    index,
+                    format!("test operation failed at [{path}]"),
+                ));
+            }
+        }
+        other => {
+            return Err(JsonPatchError::new(
+                index,
+                format!("unsupported JSON patch op [{other}]"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_pointer(pointer: &str) -> Result<Vec<String>, String> {
+    if pointer.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(rest) = pointer.strip_prefix('/') else {
+        return Err(format!(
+            "JSON pointer [{pointer}] must be empty or start with '/'"
+        ));
+    };
+    rest.split('/')
+        .map(|token| {
+            let mut out = String::with_capacity(token.len());
+            let mut chars = token.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '~' {
+                    match chars.next() {
+                        Some('0') => out.push('~'),
+                        Some('1') => out.push('/'),
+                        _ => {
+                            return Err(format!(
+                                "invalid escape sequence in JSON pointer token [{token}]"
+                            ));
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+fn parse_array_index(token: &str) -> Result<usize, String> {
+    if token.is_empty() || (token.len() > 1 && token.starts_with('0')) {
+        return Err(format!("invalid array index [{token}]"));
+    }
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid array index [{token}]"));
+    }
+    token
+        .parse::<usize>()
+        .map_err(|_| format!("array index [{token}] out of range"))
+}
+
+fn get_at<'a>(document: &'a Value, tokens: &[String]) -> Result<&'a Value, String> {
+    let mut current = document;
+    for token in tokens {
+        current = match current {
+            Value::Object(map) => map
+                .get(token)
+                .ok_or_else(|| format!("path token [{token}] does not exist"))?,
+            Value::Array(items) => {
+                let index = parse_array_index(token)?;
+                items
+                    .get(index)
+                    .ok_or_else(|| format!("array index [{index}] does not exist"))?
+            }
+            _ => {
+                return Err(format!("cannot traverse through scalar at token [{token}]"));
+            }
+        };
+    }
+    Ok(current)
+}
+
+fn add_at(document: &mut Value, tokens: &[String], value: Value) -> Result<(), String> {
+    let Some((last, parents)) = tokens.split_last() else {
+        *document = value;
+        return Ok(());
+    };
+    let parent = get_at_mut(document, parents)?;
+    match parent {
+        Value::Object(map) => {
+            map.insert(last.clone(), value);
+            Ok(())
+        }
+        Value::Array(items) => {
+            if last == "-" {
+                items.push(value);
+                return Ok(());
+            }
+            let index = parse_array_index(last)?;
+            if index > items.len() {
+                return Err(format!(
+                    "array index [{index}] is out of bounds for add (len {})",
+                    items.len()
+                ));
+            }
+            items.insert(index, value);
+            Ok(())
+        }
+        _ => Err(format!("cannot add at token [{last}] on a scalar parent")),
+    }
+}
+
+fn get_at_mut<'a>(document: &'a mut Value, tokens: &[String]) -> Result<&'a mut Value, String> {
+    let mut current = document;
+    for token in tokens {
+        current = match current {
+            Value::Object(map) => map
+                .get_mut(token)
+                .ok_or_else(|| format!("path token [{token}] does not exist"))?,
+            Value::Array(items) => {
+                let index = parse_array_index(token)?;
+                items
+                    .get_mut(index)
+                    .ok_or_else(|| format!("array index [{index}] does not exist"))?
+            }
+            _ => {
+                return Err(format!("cannot traverse through scalar at token [{token}]"));
+            }
+        };
+    }
+    Ok(current)
+}
+
+fn remove_at(document: &mut Value, tokens: &[String]) -> Result<Value, String> {
+    let Some((last, parents)) = tokens.split_last() else {
+        return Ok(std::mem::replace(document, Value::Null));
+    };
+    let parent = get_at_mut(document, parents)?;
+    match parent {
+        Value::Object(map) => map
+            .remove(last)
+            .ok_or_else(|| format!("path token [{last}] does not exist")),
+        Value::Array(items) => {
+            if last == "-" {
+                return Err("'-' is not a valid remove target".to_owned());
+            }
+            let index = parse_array_index(last)?;
+            if index >= items.len() {
+                return Err(format!(
+                    "array index [{index}] is out of bounds for remove (len {})",
+                    items.len()
+                ));
+            }
+            Ok(items.remove(index))
+        }
+        _ => Err(format!("cannot remove token [{last}] from a scalar parent")),
+    }
+}
+
+fn replace_at(document: &mut Value, tokens: &[String], value: Value) -> Result<(), String> {
+    let Some((last, parents)) = tokens.split_last() else {
+        *document = value;
+        return Ok(());
+    };
+    let parent = get_at_mut(document, parents)?;
+    match parent {
+        Value::Object(map) => {
+            if !map.contains_key(last) {
+                return Err(format!("path token [{last}] does not exist"));
+            }
+            map.insert(last.clone(), value);
+            Ok(())
+        }
+        Value::Array(items) => {
+            let index = parse_array_index(last)?;
+            if index >= items.len() {
+                return Err(format!(
+                    "array index [{index}] is out of bounds for replace (len {})",
+                    items.len()
+                ));
+            }
+            items[index] = value;
+            Ok(())
+        }
+        _ => Err(format!("cannot replace token [{last}] on a scalar parent")),
+    }
+}
+
+fn json_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            if x == y {
+                true
+            } else {
+                match (x.as_f64(), y.as_f64()) {
+                    (Some(xf), Some(yf)) => xf == yf,
+                    _ => false,
+                }
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(left, right)| json_equal(left, right))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, left)| y.get(key).is_some_and(|right| json_equal(left, right)))
+        }
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_patch_supports_all_operations_and_is_atomic() {
+        let mut doc = json!({
+            "roles": {"admin": {"cluster_permissions": ["*"], "index_permissions": []}},
+            "list": [1, 2]
+        });
+        let patch = json!([
+            {"op": "add", "path": "/roles/viewer", "value": {"cluster_permissions": ["cluster_composite_ops"]}},
+            {"op": "replace", "path": "/roles/admin/cluster_permissions", "value": ["cluster_monitor"]},
+            {"op": "add", "path": "/list/-", "value": 3},
+            {"op": "copy", "from": "/roles/viewer", "path": "/roles/copied"},
+            {"op": "move", "from": "/roles/copied", "path": "/roles/moved"},
+            {"op": "test", "path": "/list/0", "value": 1},
+            {"op": "remove", "path": "/list/1"}
+        ]);
+        apply_json_patch(&mut doc, &patch).expect("valid patch");
+        assert_eq!(
+            doc["roles"]["admin"]["cluster_permissions"],
+            json!(["cluster_monitor"])
+        );
+        assert_eq!(
+            doc["roles"]["moved"]["cluster_permissions"],
+            json!(["cluster_composite_ops"])
+        );
+        assert_eq!(doc["list"], json!([1, 3]));
+
+        let before = doc.clone();
+        let bad = json!([
+            {"op": "replace", "path": "/list/0", "value": 9},
+            {"op": "remove", "path": "/missing"}
+        ]);
+        assert!(apply_json_patch(&mut doc, &bad).is_err());
+        assert_eq!(doc, before, "failed patch must roll back atomically");
+    }
+
+    #[test]
+    fn json_pointer_unescaping() {
+        let mut doc = json!({"a/b": {"m~n": 1}});
+        apply_json_patch(
+            &mut doc,
+            &json!([{"op": "replace", "path": "/a~1b/m~0n", "value": 2}]),
+        )
+        .expect("escaped pointer");
+        assert_eq!(doc["a/b"]["m~n"], 2);
+    }
+
+    #[test]
+    fn internal_user_passwords_are_hashed_and_never_returned_plaintext() {
+        let store = SecurityConfigStore::new();
+        let outcome = store
+            .upsert_resource(
+                "internalusers",
+                "alice",
+                json!({"password": "s3cret", "roles": ["admin"]}),
+                "admin",
+            )
+            .expect("create user");
+        assert!(outcome.created);
+        assert_eq!(store.current_security_epoch(), 1);
+        let raw = store.get_raw("internalusers");
+        assert!(!raw["alice"].to_string().contains("s3cret"));
+        let hash = raw["alice"]["hash"].as_str().expect("bcrypt hash");
+        assert!(hash.starts_with("$2"));
+        assert_eq!(
+            store
+                .get_resource("internalusers", "alice")
+                .unwrap()
+                .get("password"),
+            None
+        );
+
+        let patched = store
+            .patch_resource(
+                "internalusers",
+                "alice",
+                &json!([{"op": "replace", "path": "/password", "value": "newpass"}]),
+                "admin",
+            )
+            .expect("patch password");
+        assert_eq!(patched.security_epoch, 2);
+        let raw = store.get_raw("internalusers");
+        assert!(!raw.to_string().contains("newpass"));
+        assert_eq!(store.audit_events().len(), 2);
+        assert_eq!(store.audit_events()[1].resource_id, "alice");
+    }
+
+    #[test]
+    fn failed_patch_does_not_bump_epoch_or_record_audit() {
+        let store = SecurityConfigStore::new();
+        store
+            .upsert_resource(
+                "roles",
+                "admin",
+                json!({"cluster_permissions": ["*"]}),
+                "admin",
+            )
+            .unwrap();
+        let epoch = store.current_security_epoch();
+        let events = store.audit_events().len();
+        let err = store
+            .patch_resource(
+                "roles",
+                "admin",
+                &json!([
+                    {"op": "replace", "path": "/cluster_permissions", "value": []},
+                    {"op": "remove", "path": "/does_not_exist"}
+                ]),
+                "admin",
+            )
+            .expect_err("patch must fail");
+        assert!(matches!(err, SecurityConfigError::InvalidPatch(_)));
+        assert_eq!(store.current_security_epoch(), epoch);
+        assert_eq!(store.audit_events().len(), events);
+        assert_eq!(
+            store.get_resource("roles", "admin").unwrap()["cluster_permissions"],
+            json!(["*"])
+        );
+    }
+
+    #[test]
+    fn audit_callback_and_persistence_hook_fire_synchronously() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let persisted = Arc::new(Mutex::new(Vec::new()));
+        let persisted_cb = Arc::clone(&persisted);
+        let store = SecurityConfigStore::new()
+            .with_audit_callback(Arc::new(move |event| {
+                seen_cb.lock().unwrap().push(event.clone());
+            }))
+            .with_persistence_hook(Arc::new(move |mutation| {
+                persisted_cb.lock().unwrap().push(mutation.security_epoch);
+                Ok(())
+            }));
+        store
+            .replace_singleton("allowlist", json!({"enabled": true}), "admin")
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(persisted.lock().unwrap().as_slice(), &[1]);
+        assert_eq!(store.get_collection("allowlist")["enabled"], true);
+    }
+}

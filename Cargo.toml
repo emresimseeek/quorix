@@ -1,0 +1,119 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/emresimseeek/quorix"
+keywords = ["search", "opensearch", "vector-search", "analytics", "lucene"]
+categories = ["database-implementations", "data-structures", "text-processing"]
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+# Internal Quorix workspace crates (19-crate acyclic DAG)
+quorix-common = { path = "crates/quorix-common" }
+quorix-storage = { path = "crates/quorix-storage" }
+quorix-analysis = { path = "crates/quorix-analysis" }
+quorix-vector = { path = "crates/quorix-vector" }
+quorix-index = { path = "crates/quorix-index" }
+quorix-painless = { path = "crates/quorix-painless" }
+quorix-query = { path = "crates/quorix-query" }
+quorix-agg = { path = "crates/quorix-agg" }
+quorix-search = { path = "crates/quorix-search" }
+quorix-transport = { path = "crates/quorix-transport" }
+quorix-raft = { path = "crates/quorix-raft" }
+quorix-cluster = { path = "crates/quorix-cluster" }
+quorix-security = { path = "crates/quorix-security" }
+quorix-sql-ppl = { path = "crates/quorix-sql-ppl" }
+quorix-ml = { path = "crates/quorix-ml" }
+quorix-plugins = { path = "crates/quorix-plugins" }
+quorix-http = { path = "crates/quorix-http" }
+quorix-cli = { path = "crates/quorix-cli" }
+quorix-conformance = { path = "crates/quorix-conformance" }
+
+# Core runtime, networking & serialization
+tokio = "1.54.2"
+hyper = "1.13.1"
+hyper-util = "0.1.22"
+rustls = "0.23.49"
+sonic-rs = "0.5.12"
+quinn = "0.11.12"
+openraft = "0.10.2"
+prost = "0.14.6"
+rkyv = { version = "0.8.18", features = ["little_endian"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Storage, compression, SIMD & indexing
+pulp = "0.22.3"
+io-uring = "0.7.17"
+memmap2 = "0.9.12"
+foyer = "0.22.6"
+roaring = "0.12.0"
+fst = "0.4.7"
+object_store = "0.14.3"
+xxhash-rust = "0.8.21"
+arc-swap = "1.9.5"
+hashbrown = "0.17.2"
+bumpalo = "3.20.4"
+crossbeam-queue = "0.3.14"
+rayon = "1.12.0"
+
+# Execution, scripting, analysis, SQL/PPL, ML & plugins
+libc = "0.2.191"
+object = { version = "0.40.0", default-features = false, features = ["read", "std"] }
+cranelift-jit = "0.138.2"
+cranelift-object = "0.138.2"
+cranelift-codegen = "0.138.2"
+cranelift-frontend = "0.138.2"
+cranelift-module = "0.138.2"
+cranelift-native = "0.138.2"
+datafusion = "56.0.0"
+wasmtime = "51.0.2"
+icu_segmenter = "2.4.0"
+icu_casemap = "2.4.0"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+candle-core = "0.11.1"
+ciborium = "0.2.2"
+jiff = "1.1.1"
+regex = "1.13.2"
+fancy-regex = "0.21.0"
+
+# Allocators, async traits, DST & benchmarks
+ring = "0.17.14"
+zeroize = "1.9.2"
+mimalloc = "0.1.52"
+tikv-jemallocator = "0.8.0"
+turmoil = "0.7.2"
+trait-variant = "0.1.3"
+criterion = "0.8.2"
+
+# Line tables keep backtraces readable at a fraction of the disk space.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

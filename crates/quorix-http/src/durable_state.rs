@@ -1,0 +1,281 @@
+//! Durable configuration state shared by REST-managed subsystems.
+//!
+//! Stored scripts, search pipelines, persistent cluster settings, security configuration and
+//! plugin state are written through the same metadata store as templates and ingest pipelines
+//! (`ClusterStateDelta::PutCustom` / `DeleteCustom`), so they survive restarts and, with a
+//! replicated metadata store, are replicated as well. Writes complete before the REST handler
+//! acknowledges; a failed write leaves the in-memory state untouched.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use quorix_common::{ClusterStateDelta, QuorixError, QuorixResult};
+use quorix_search::quorix_painless::ScriptContext;
+use serde_json::{Map, Value, json};
+
+use crate::engine::{EngineMetadataStore, SingleNodeEngine};
+use crate::scripts_handler::StoredScriptRecord;
+
+/// Custom-state kind for stored scripts.
+pub(crate) const KIND_STORED_SCRIPT: &str = "stored_script";
+/// Custom-state kind for search pipelines (value is the canonical definition JSON).
+pub(crate) const KIND_SEARCH_PIPELINE: &str = "search_pipeline";
+/// Custom-state kind for persistent cluster settings.
+pub(crate) const KIND_CLUSTER_SETTINGS: &str = "cluster_settings";
+/// Identifier of the persistent settings document within [`KIND_CLUSTER_SETTINGS`].
+pub(crate) const CLUSTER_SETTINGS_PERSISTENT_ID: &str = "persistent";
+/// Custom-state kind for security configuration (one document per resource kind).
+pub(crate) const KIND_SECURITY: &str = "security";
+/// Identifier of the epoch-only security document.
+const SECURITY_EPOCH_ID: &str = "_epoch";
+/// Custom-state kind for snapshot repositories (value is the original registration body).
+pub(crate) const KIND_SNAPSHOT_REPOSITORY: &str = "snapshot_repository";
+/// Custom-state kind for ML Commons state (single document).
+pub(crate) const KIND_ML_STATE: &str = "ml_state";
+/// Custom-state kind for plugin state (one document per plugin).
+pub(crate) const KIND_PLUGIN_STATE: &str = "plugin_state";
+
+fn corrupt(what: &str, id: &str, detail: impl std::fmt::Display) -> QuorixError {
+    QuorixError::StorageCorruption {
+        reason: format!("persisted {what} [{id}] in the metadata WAL is corrupt: {detail}"),
+        caused_by: None,
+    }
+}
+
+/// Serializes a stored script for durable storage.
+pub(crate) fn stored_script_to_json(record: &StoredScriptRecord) -> String {
+    json!({
+        "id": record.id,
+        "lang": record.lang,
+        "source": record.source,
+        "context": record.context.map(ScriptContext::as_str),
+    })
+    .to_string()
+}
+
+fn stored_script_from_json(id: &str, raw: &str) -> QuorixResult<StoredScriptRecord> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| corrupt("stored script", id, e))?;
+    let field = |name: &str| {
+        v.get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| corrupt("stored script", id, format!("missing [{name}]")))
+    };
+    let context = match v.get("context").and_then(Value::as_str) {
+        Some(name) => Some(
+            ScriptContext::from_name(name)
+                .ok_or_else(|| corrupt("stored script", id, format!("unknown context [{name}]")))?,
+        ),
+        None => None,
+    };
+    Ok(StoredScriptRecord {
+        id: field("id")?,
+        lang: field("lang")?,
+        source: field("source")?,
+        context,
+    })
+}
+
+/// Serializes the persistent cluster settings map.
+pub(crate) fn cluster_settings_to_json(settings: &BTreeMap<String, String>) -> String {
+    serde_json::to_string(settings).unwrap_or_else(|_| "{}".to_owned())
+}
+
+impl SingleNodeEngine {
+    /// Durably stores one opaque configuration document.
+    pub(crate) fn persist_custom(&self, kind: &str, id: &str, value: String) -> QuorixResult<()> {
+        self.store
+            .apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+                value,
+            })
+            .map(|_| ())
+    }
+
+    /// Durably removes one opaque configuration document.
+    pub(crate) fn remove_custom(&self, kind: &str, id: &str) -> QuorixResult<()> {
+        self.store
+            .apply_delta_sync(ClusterStateDelta::DeleteCustom {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+            })
+            .map(|_| ())
+    }
+
+    /// Loads every durable document into memory and installs the write-through hooks.
+    ///
+    /// Runs while the engine is constructed, before any listener exists; any malformed document
+    /// aborts startup instead of silently starting with empty (and, for security, open) state.
+    pub(crate) fn load_durable_state(&self) -> QuorixResult<()> {
+        let state = self.store.current_state();
+
+        {
+            let mut scripts = self
+                .stored_scripts
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for (id, raw) in state.custom_entries(KIND_STORED_SCRIPT) {
+                scripts.insert(id.to_owned(), stored_script_from_json(id, raw)?);
+            }
+        }
+        {
+            let mut pipelines = self
+                .search_pipelines
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for (id, raw) in state.custom_entries(KIND_SEARCH_PIPELINE) {
+                let def = quorix_search::SearchPipelineDefinition::parse(id, raw.as_bytes())
+                    .map_err(|e| corrupt("search pipeline", id, e))?;
+                pipelines.insert(id.to_owned(), Arc::new(def));
+            }
+        }
+        if let Some(raw) = state.custom_value(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_PERSISTENT_ID)
+        {
+            let map: BTreeMap<String, String> = serde_json::from_str(raw)
+                .map_err(|e| corrupt("cluster settings", CLUSTER_SETTINGS_PERSISTENT_ID, e))?;
+            let pairs: Vec<(String, Option<String>)> =
+                map.into_iter().map(|(k, v)| (k, Some(v))).collect();
+            self.apply_cluster_settings(&pairs, &[], false)?;
+        }
+
+        if let Some(raw) = state.custom_value(KIND_ML_STATE, "all") {
+            self.ml_state
+                .import_json(raw)
+                .map_err(|e| corrupt("ML state", "all", e))?;
+        }
+        self.load_security_state(&state)?;
+        self.load_plugin_state(&state)?;
+        Ok(())
+    }
+
+    /// Creates the initial administrator (see
+    /// [`quorix_security::SecurityConfigStore::bootstrap_initial_admin`]) unless the durable
+    /// metadata already holds an internal user. Returns `true` when a user was created.
+    pub fn bootstrap_initial_admin(&self, password: &str) -> QuorixResult<bool> {
+        // Consult the replicated state too: another node may already have created users that
+        // this node's in-memory copy has not seen yet.
+        let state = self.store.current_state();
+        if let Some(raw) = state.custom_value(KIND_SECURITY, "internalusers") {
+            let envelope: Value = serde_json::from_str(raw)
+                .map_err(|e| corrupt("security config", "internalusers", e))?;
+            let has_users = envelope
+                .get("value")
+                .and_then(Value::as_object)
+                .is_some_and(|users| !users.is_empty());
+            if has_users {
+                return Ok(false);
+            }
+        }
+        self.security_config_store
+            .bootstrap_initial_admin(password)
+            .map_err(|err| err.to_quorix_error())
+    }
+
+    /// Returns `true` when no internal user exists yet.
+    #[must_use]
+    pub fn has_no_internal_users(&self) -> bool {
+        self.security_config_store.has_no_internal_users()
+    }
+
+    /// Re-registers every durable snapshot repository.
+    ///
+    /// Call after the allowed `path.repo` locations have been configured, because file-system
+    /// repositories are validated against them. A repository that can no longer be registered
+    /// aborts startup with its name in the message.
+    pub fn restore_snapshot_repositories(&self) -> QuorixResult<()> {
+        let state = self.store.current_state();
+        for (name, raw) in state.custom_entries(KIND_SNAPSHOT_REPOSITORY) {
+            self.snapshot_engine
+                .repositories()
+                .create_from_json(name, raw.as_bytes())
+                .map_err(|e| QuorixError::StorageCorruption {
+                    reason: format!(
+                        "persisted snapshot repository [{name}] cannot be registered: {e:?}"
+                    ),
+                    caused_by: None,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Durably stores the ML Commons state when it changed since the last write.
+    pub(crate) fn persist_ml_state(&self) -> QuorixResult<()> {
+        self.ml_state
+            .persist_if_changed(|json| self.persist_custom(KIND_ML_STATE, "all", json))
+    }
+
+    fn load_security_state(&self, state: &quorix_common::ClusterState) -> QuorixResult<()> {
+        let mut resources = BTreeMap::new();
+        let mut epoch = state.security_epoch;
+        for (id, raw) in state.custom_entries(KIND_SECURITY) {
+            let envelope: Value =
+                serde_json::from_str(raw).map_err(|e| corrupt("security config", id, e))?;
+            let doc_epoch = envelope
+                .get("epoch")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| corrupt("security config", id, "missing epoch"))?;
+            epoch = epoch.max(doc_epoch);
+            if id == SECURITY_EPOCH_ID {
+                continue;
+            }
+            let value = envelope
+                .get("value")
+                .cloned()
+                .ok_or_else(|| corrupt("security config", id, "missing value"))?;
+            resources.insert(id.to_owned(), value);
+        }
+        self.security_config_store
+            .restore_state(resources, epoch)
+            .map_err(|e| QuorixError::StorageCorruption {
+                reason: format!("persisted security config is invalid: {e}"),
+                caused_by: None,
+            })?;
+        let store: Arc<EngineMetadataStore> = Arc::clone(&self.store);
+        self.security_config_store
+            .set_state_persister(Some(Arc::new(move |epoch, change| {
+                let (id, value) = match change {
+                    Some((kind, value)) => (kind.to_owned(), value.clone()),
+                    None => (SECURITY_EPOCH_ID.to_owned(), Value::Null),
+                };
+                let mut doc = Map::new();
+                doc.insert("epoch".to_owned(), Value::from(epoch));
+                doc.insert("value".to_owned(), value);
+                store
+                    .apply_delta_sync(ClusterStateDelta::PutCustom {
+                        kind: KIND_SECURITY.to_owned(),
+                        id,
+                        value: Value::Object(doc).to_string(),
+                    })
+                    .map(|_| ())
+            })));
+        Ok(())
+    }
+
+    fn load_plugin_state(&self, state: &quorix_common::ClusterState) -> QuorixResult<()> {
+        for (name, raw) in state.custom_entries(KIND_PLUGIN_STATE) {
+            self.plugin_registry.restore_plugin_state(name, raw)?;
+        }
+        self.plugin_registry
+            .set_state_sink(Arc::new(PluginStateWriter {
+                store: Arc::clone(&self.store),
+            }));
+        Ok(())
+    }
+}
+
+struct PluginStateWriter {
+    store: Arc<EngineMetadataStore>,
+}
+
+impl quorix_plugins::PluginStateSink for PluginStateWriter {
+    fn persist(&self, plugin: &str, state: &str) -> QuorixResult<()> {
+        self.store
+            .apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: KIND_PLUGIN_STATE.to_owned(),
+                id: plugin.to_owned(),
+                value: state.to_owned(),
+            })
+            .map(|_| ())
+    }
+}

@@ -1,0 +1,2594 @@
+//! Zero-DOM `_search` / `_count` / `_msearch` request parsing and OpenSearch 3.10.1 response
+//! formatting.
+//!
+//! Bodies are parsed with the arena SAX parser ([`parse_document_dedup`]) — never a
+//! generic JSON DOM value — and the `query` object is handed to
+//! [`quorix_query::parse_query_dsl_bytes`] for the streaming Query DSL parser.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use quorix_agg::{AggKind, AggTree, MetricAggSpec, PercentileMethod, parse_aggs_bytes};
+use quorix_common::{OpenSearchErrorEnvelope, QuorixError, QuorixResult};
+use quorix_query::{
+    GeoDistanceType, GeoDistanceUnit, GeoPoint, Query, TotalHitsRelation, TrackTotalHits,
+    parse_query_dsl_bytes,
+};
+use quorix_search::request::GeoDistanceSortSpec;
+use quorix_search::{
+    CountRequest, DocValueFieldSpec, PitReference, SearchRequest, SortField, SortMissing, SortMode,
+    SortOrder, SortSpec, SortValue, SourceFilter,
+};
+
+use crate::engine::{DEFAULT_BOOL_MAX_CLAUSE_COUNT, EngineCountResult, EngineSearchResult};
+use crate::json_out::{
+    write_arena_value, write_bool, write_f32, write_i64, write_json_str, write_key, write_u64,
+};
+use crate::sax::{ArenaNumber, ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
+
+/// Result of parsing a `_search` request.
+#[derive(Debug, Clone)]
+pub struct ParsedSearch {
+    /// Coordinator request.
+    pub request: SearchRequest,
+    /// `track_total_hits: false` — omit `hits.total` from the response.
+    pub omit_total: bool,
+    /// Optional parsed aggregation tree (`aggs` / `aggregations`).
+    pub aggs: Option<AggTree>,
+    /// Optional `post_filter` applied to hits without filtering aggregations.
+    pub post_filter: Option<Query>,
+    /// Optional search pipeline ID override (`search_pipeline` URL param or body key).
+    pub search_pipeline: Option<String>,
+    /// Whether `verbose_pipeline=true` was requested.
+    pub verbose_pipeline: bool,
+    /// Whether `profile=true` was requested.
+    pub profile: bool,
+    /// Parsed top-level `highlight` configuration.
+    pub highlight: Option<quorix_query::HighlightRequest>,
+    /// Parsed top-level `collapse` configuration.
+    pub collapse: Option<CollapseSpec>,
+    /// Parsed top-level `rescore` configuration.
+    pub rescore: Option<RescoreSpec>,
+    /// Sort fields carrying an explicit `unmapped_type` override.
+    pub unmapped_sort_fields: std::collections::BTreeSet<String>,
+    /// Whether `version: true` was requested.
+    pub version: bool,
+    /// Whether `seq_no_primary_term: true` was requested.
+    pub seq_no_primary_term: bool,
+    /// Per-index score boost multipliers (`indices_boost`).
+    pub indices_boost: Vec<(String, f32)>,
+    /// Per-field format overrides from `fields: [{"field": ..., "format": ...}]`.
+    pub field_formats: Vec<(String, String)>,
+    /// Optional `terminate_after` cap from body or URL parameter.
+    pub terminate_after: Option<u64>,
+    /// Parsed `suggest` section (body `suggest` plus the `suggest_*` URL parameters).
+    pub suggest: Option<quorix_search::SuggestRequest>,
+    /// `true` for a suggest-only request (a `suggest` section without `query` and `aggs`): no
+    /// search runs and the response carries no hits, like OpenSearch.
+    pub suggest_only: bool,
+}
+
+/// Top-level `collapse` clause.
+#[derive(Debug, Clone, Default)]
+pub struct CollapseSpec {
+    /// Collapse field name.
+    pub field: String,
+    /// Optional `inner_hits` configuration.
+    pub inner_hits: Option<InnerHitsSpec>,
+}
+
+/// `collapse.inner_hits` configuration.
+#[derive(Debug, Clone, Default)]
+pub struct InnerHitsSpec {
+    /// Inner hit group name (default `"collapse"`).
+    pub name: Option<String>,
+    /// Starting offset (default 0).
+    pub from: usize,
+    /// Maximum inner hits per group (default 3).
+    pub size: usize,
+    /// Inner hit sort clauses.
+    pub sort: Vec<SortSpec>,
+    /// Optional `_source` filter.
+    pub source_filter: Option<SourceFilter>,
+}
+
+/// Top-level `rescore` clause.
+#[derive(Debug, Clone)]
+pub struct RescoreSpec {
+    /// Number of top hits rescored (default 10).
+    pub window_size: usize,
+    /// Rescore query.
+    pub rescore_query: Query,
+    /// Weight applied to the original query score (default 1.0).
+    pub query_weight: f32,
+    /// Weight applied to the rescore query score (default 1.0).
+    pub rescore_query_weight: f32,
+    /// Score combination mode (`total`, `max`, `min`, `multiply`, `avg`).
+    pub score_mode: String,
+}
+
+/// Result of parsing a `_count` request.
+#[derive(Debug, Clone)]
+pub struct ParsedCount {
+    /// Coordinator request.
+    pub request: CountRequest,
+    /// Optional `terminate_after` cap from body or URL parameter.
+    pub terminate_after: Option<u64>,
+}
+
+fn illegal(reason: impl Into<String>) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: reason.into(),
+    }
+}
+
+fn parse_err(reason: impl Into<String>) -> QuorixError {
+    QuorixError::Parsing {
+        reason: reason.into(),
+        line: None,
+        col: None,
+        caused_by: None,
+    }
+}
+
+/// Parses an OpenSearch duration string (`"500ms"`, `"5s"`, `"1m"`, `"2h"`, `"1d"`, `"-1"`).
+///
+/// Returns `Ok(None)` for `-1` (no timeout).
+pub fn parse_timeout(raw: &str) -> QuorixResult<Option<Duration>> {
+    let s = raw.trim();
+    if s == "-1" {
+        return Ok(None);
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let value: f64 = num.parse().map_err(|_| {
+        illegal(format!(
+            "failed to parse setting [timeout] with value [{raw}]"
+        ))
+    })?;
+    let secs = match unit {
+        "nanos" => value / 1e9,
+        "micros" => value / 1e6,
+        "ms" => value / 1e3,
+        "s" => value,
+        "m" => value * 60.0,
+        "h" => value * 3600.0,
+        "d" => value * 86_400.0,
+        "" if value == 0.0 => 0.0,
+        _ => {
+            return Err(illegal(format!(
+                "failed to parse setting [timeout] with value [{raw}] as a time value: unit is missing or unrecognized"
+            )));
+        }
+    };
+    Ok(Some(Duration::from_secs_f64(secs.max(0.0))))
+}
+
+fn parse_bool_param(name: &str, raw: &str) -> QuorixResult<bool> {
+    match raw {
+        "" | "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(illegal(format!(
+            "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [{name}]"
+        ))),
+    }
+}
+
+fn parse_usize_param(name: &str, raw: &str) -> QuorixResult<usize> {
+    raw.parse::<usize>().map_err(|_| {
+        illegal(format!(
+            "Failed to parse int parameter [{name}] with value [{raw}]"
+        ))
+    })
+}
+
+fn number_as_usize(n: &ArenaNumber<'_>, name: &str) -> QuorixResult<usize> {
+    n.as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            illegal(format!(
+                "[{name}] parameter cannot be negative or non-integer"
+            ))
+        })
+}
+
+fn csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn string_list(value: &ArenaValue<'_>, name: &str) -> QuorixResult<Vec<String>> {
+    match value {
+        ArenaValue::Str(s) => Ok(vec![(*s).to_owned()]),
+        ArenaValue::Array(items) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| parse_err(format!("[{name}] array must contain only strings")))
+            })
+            .collect(),
+        _ => Err(parse_err(format!(
+            "[{name}] must be a string or an array of strings"
+        ))),
+    }
+}
+
+fn parse_source_value(value: &ArenaValue<'_>) -> QuorixResult<SourceFilter> {
+    match value {
+        ArenaValue::Bool(true) => Ok(SourceFilter::All),
+        ArenaValue::Bool(false) => Ok(SourceFilter::None),
+        ArenaValue::Str(_) | ArenaValue::Array(_) => Ok(SourceFilter::Filtered {
+            includes: string_list(value, "_source")?,
+            excludes: Vec::new(),
+        }),
+        ArenaValue::Object(obj) => {
+            let mut includes = Vec::new();
+            let mut excludes = Vec::new();
+            for field in obj.iter() {
+                match field.key {
+                    "includes" | "include" => includes = string_list(&field.value, "includes")?,
+                    "excludes" | "exclude" => excludes = string_list(&field.value, "excludes")?,
+                    other => {
+                        return Err(parse_err(format!(
+                            "Unknown key for a _source object: [{other}]"
+                        )));
+                    }
+                }
+            }
+            Ok(SourceFilter::Filtered { includes, excludes })
+        }
+        _ => Err(parse_err(
+            "[_source] must be a boolean, string, array or object",
+        )),
+    }
+}
+
+fn scalar_to_sort_value(
+    value: &ArenaValue<'_>,
+    spec: Option<&SortSpec>,
+) -> QuorixResult<SortValue> {
+    Ok(match value {
+        ArenaValue::Null => SortValue::Missing,
+        ArenaValue::Bool(b) => SortValue::Bool(*b),
+        ArenaValue::Str(s) => SortValue::Keyword((*s).to_owned()),
+        ArenaValue::Number(n) => match spec.map(|s| &s.field) {
+            Some(SortField::Score) => SortValue::Score(n.as_f64().unwrap_or(0.0) as f32),
+            Some(SortField::Doc) | Some(SortField::ShardDoc) => SortValue::Doc(
+                n.as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| illegal("search_after _doc value must be a u32"))?,
+            ),
+            _ => {
+                if n.is_float() {
+                    SortValue::F64(n.as_f64().ok_or_else(|| illegal("invalid number"))?)
+                } else if let Some(v) = n.as_i64() {
+                    SortValue::I64(v)
+                } else if let Some(v) = n.as_u64() {
+                    SortValue::U64(v)
+                } else {
+                    SortValue::F64(n.as_f64().ok_or_else(|| illegal("invalid number"))?)
+                }
+            }
+        },
+        _ => return Err(parse_err("sort values must be scalar")),
+    })
+}
+
+fn parse_order(raw: &str) -> QuorixResult<SortOrder> {
+    match raw {
+        "asc" => Ok(SortOrder::Asc),
+        "desc" => Ok(SortOrder::Desc),
+        other => Err(illegal(format!(
+            "sort order must be [asc] or [desc], got [{other}]"
+        ))),
+    }
+}
+
+fn spec_for_name(name: &str) -> SortSpec {
+    match name {
+        "_score" => SortSpec::score_desc(),
+        "_doc" => SortSpec::doc_asc(),
+        "_shard_doc" => SortSpec::shard_doc_asc(),
+        other => SortSpec::field(other),
+    }
+}
+
+fn arena_geo_point(value: &ArenaValue<'_>) -> QuorixResult<GeoPoint> {
+    match value {
+        ArenaValue::Object(obj) => {
+            let lat = obj
+                .get("lat")
+                .and_then(ArenaValue::as_number)
+                .and_then(|n| n.as_f64())
+                .ok_or_else(|| parse_err("[geo_point] requires numeric [lat]"))?;
+            let lon = obj
+                .get("lon")
+                .and_then(ArenaValue::as_number)
+                .and_then(|n| n.as_f64())
+                .ok_or_else(|| parse_err("[geo_point] requires numeric [lon]"))?;
+            Ok(GeoPoint::new(lat, lon))
+        }
+        ArenaValue::Array(items) => {
+            if items.len() < 2 {
+                return Err(parse_err("[geo_point] array requires [lon, lat]"));
+            }
+            let lon = items
+                .iter()
+                .next()
+                .and_then(ArenaValue::as_number)
+                .and_then(|n| n.as_f64())
+                .ok_or_else(|| parse_err("invalid geo_point longitude"))?;
+            let lat = items
+                .get(1)
+                .and_then(ArenaValue::as_number)
+                .and_then(|n| n.as_f64())
+                .ok_or_else(|| parse_err("invalid geo_point latitude"))?;
+            Ok(GeoPoint::new(lat, lon))
+        }
+        ArenaValue::Str(raw) => {
+            let Some((lat_s, lon_s)) = raw.split_once(',') else {
+                return Err(parse_err(format!("invalid geo_point string [{raw}]")));
+            };
+            let lat = lat_s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| parse_err(format!("invalid geo_point string [{raw}]")))?;
+            let lon = lon_s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| parse_err(format!("invalid geo_point string [{raw}]")))?;
+            Ok(GeoPoint::new(lat, lon))
+        }
+        _ => Err(parse_err("invalid geo_point value")),
+    }
+}
+
+fn parse_sort_value(
+    value: &ArenaValue<'_>,
+    out: &mut Vec<SortSpec>,
+    unmapped_sort_fields: &mut std::collections::BTreeSet<String>,
+) -> QuorixResult<()> {
+    match value {
+        ArenaValue::Str(name) => out.push(spec_for_name(name)),
+        ArenaValue::Object(obj) => {
+            for field in obj.iter() {
+                if field.key == "_script" {
+                    let ArenaValue::Object(opts) = &field.value else {
+                        return Err(parse_err("[_script] sort clause must be an object"));
+                    };
+                    let script_val = opts
+                        .get("script")
+                        .ok_or_else(|| parse_err("[_script] sort requires [script]"))?;
+                    let script = parse_script_from_arena(script_val)?;
+                    let sort_type = match opts.get("type").and_then(ArenaValue::as_str) {
+                        Some("number") | None => quorix_search::ScriptSortType::Number,
+                        Some("string") => quorix_search::ScriptSortType::String,
+                        Some(other) => {
+                            return Err(illegal(format!(
+                                "invalid [_script] sort type [{other}] (expected [number] or [string])"
+                            )));
+                        }
+                    };
+                    let mut spec = SortSpec::new(SortField::Script(
+                        quorix_search::ScriptSortSpec::new(script, sort_type),
+                    ));
+                    if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
+                        spec = spec.with_order(parse_order(order)?);
+                    }
+                    out.push(spec);
+                    continue;
+                }
+                if field.key == "_geo_distance" {
+                    let ArenaValue::Object(opts) = &field.value else {
+                        return Err(parse_err("[_geo_distance] sort clause must be an object"));
+                    };
+                    let mut target_field: Option<String> = None;
+                    let mut points: Vec<GeoPoint> = Vec::new();
+                    for opt in opts.iter() {
+                        match opt.key {
+                            "order" | "missing" | "mode" | "unit" | "distance_type"
+                            | "ignore_unmapped" | "validation_method" | "nested" => {}
+                            other => {
+                                target_field = Some(other.to_owned());
+                                match &opt.value {
+                                    ArenaValue::Array(items)
+                                        if items.len() >= 2
+                                            && items
+                                                .iter()
+                                                .all(|v| matches!(v, ArenaValue::Number(_))) =>
+                                    {
+                                        points.push(arena_geo_point(&opt.value)?);
+                                    }
+                                    ArenaValue::Array(items) => {
+                                        for item in items.iter() {
+                                            points.push(arena_geo_point(item)?);
+                                        }
+                                    }
+                                    other_val => points.push(arena_geo_point(other_val)?),
+                                }
+                            }
+                        }
+                    }
+                    let Some(target_field) = target_field else {
+                        return Err(parse_err("[_geo_distance] sort requires a target field"));
+                    };
+                    if points.is_empty() {
+                        return Err(parse_err(
+                            "[_geo_distance] sort requires at least one origin point",
+                        ));
+                    }
+                    let mut geo = GeoDistanceSortSpec::new(target_field.clone(), points[0]);
+                    geo.points = points;
+                    if let Some(unit) = opts.get("unit").and_then(ArenaValue::as_str) {
+                        geo.unit = GeoDistanceUnit::parse(unit)?;
+                    }
+                    if let Some(dt) = opts.get("distance_type").and_then(ArenaValue::as_str) {
+                        geo.distance_type = GeoDistanceType::parse(dt)?;
+                    }
+                    if let Some(ignore) = opts.get("ignore_unmapped").and_then(ArenaValue::as_bool)
+                    {
+                        geo.ignore_unmapped = ignore;
+                    }
+                    if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
+                        let parsed_order = parse_order(order)?;
+                        out.push(SortSpec::geo_distance(geo).with_order(parsed_order));
+                    } else {
+                        out.push(SortSpec::geo_distance(geo));
+                    }
+                    continue;
+                }
+                let mut spec = spec_for_name(field.key);
+                match &field.value {
+                    ArenaValue::Str(order) => spec = spec.with_order(parse_order(order)?),
+                    ArenaValue::Object(opts) => {
+                        if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
+                            spec = spec.with_order(parse_order(order)?);
+                        }
+                        if let Some(missing) = opts.get("missing") {
+                            spec = spec.with_missing(match missing {
+                                ArenaValue::Str("_first") => SortMissing::First,
+                                ArenaValue::Str("_last") => SortMissing::Last,
+                                other => SortMissing::Custom(scalar_to_sort_value(other, None)?),
+                            });
+                        }
+                        if let Some(mode) = opts.get("mode").and_then(ArenaValue::as_str) {
+                            spec = spec.with_mode(match mode {
+                                "min" => SortMode::Min,
+                                "max" => SortMode::Max,
+                                "avg" => SortMode::Avg,
+                                "median" => SortMode::Median,
+                                other => {
+                                    return Err(illegal(format!(
+                                        "sort mode [{other}] is not supported (expected [min], [max], [avg], or [median])"
+                                    )));
+                                }
+                            });
+                        }
+                        if let Some(unmapped_type) = opts.get("unmapped_type") {
+                            if !matches!(unmapped_type, ArenaValue::Str(_)) {
+                                return Err(parse_err("[unmapped_type] must be a string"));
+                            }
+                            if !field.key.starts_with('_') {
+                                unmapped_sort_fields.insert(field.key.to_owned());
+                            }
+                        }
+                        if let Some(nested_val) = opts.get("nested") {
+                            let ArenaValue::Object(nested_obj) = nested_val else {
+                                return Err(parse_err("[sort.nested] must be an object"));
+                            };
+                            let path = nested_obj
+                                .get("path")
+                                .and_then(ArenaValue::as_str)
+                                .ok_or_else(|| parse_err("[sort.nested] requires [path]"))?;
+                            let mut nested_spec = quorix_search::NestedSortSpec::new(path);
+                            if let Some(filter_val) = nested_obj.get("filter") {
+                                let mut qbytes = Vec::new();
+                                write_arena_value(&mut qbytes, filter_val);
+                                let filter_query = parse_query_dsl_bytes(&qbytes)?;
+                                nested_spec.filter = Some(filter_query);
+                            }
+                            if let Some(max_c) = nested_obj
+                                .get("max_children")
+                                .and_then(ArenaValue::as_number)
+                                .and_then(|n| n.as_u64())
+                                .and_then(|v| usize::try_from(v).ok())
+                                && max_c > 0
+                            {
+                                nested_spec.max_children = Some(max_c);
+                            }
+                            spec = spec.with_nested(nested_spec);
+                        }
+                    }
+                    _ => return Err(parse_err("malformed sort clause")),
+                }
+                out.push(spec);
+            }
+        }
+        _ => return Err(parse_err("malformed sort clause")),
+    }
+    Ok(())
+}
+
+fn parse_collapse_value(
+    value: &ArenaValue<'_>,
+    unmapped_sort_fields: &mut std::collections::BTreeSet<String>,
+) -> QuorixResult<CollapseSpec> {
+    let ArenaValue::Object(obj) = value else {
+        return Err(parse_err("[collapse] must be an object"));
+    };
+    let field = obj
+        .get("field")
+        .and_then(ArenaValue::as_str)
+        .ok_or_else(|| parse_err("[collapse] requires [field]"))?
+        .to_owned();
+    let mut spec = CollapseSpec {
+        field,
+        inner_hits: None,
+    };
+    if let Some(inner) = obj.get("inner_hits") {
+        let ArenaValue::Object(inner_obj) = inner else {
+            return Err(parse_err("[collapse.inner_hits] must be an object"));
+        };
+        let mut ih = InnerHitsSpec {
+            name: inner_obj
+                .get("name")
+                .and_then(ArenaValue::as_str)
+                .map(str::to_owned),
+            from: inner_obj
+                .get("from")
+                .and_then(ArenaValue::as_number)
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0) as usize,
+            size: inner_obj
+                .get("size")
+                .and_then(ArenaValue::as_number)
+                .and_then(|n| n.as_u64())
+                .unwrap_or(3) as usize,
+            sort: Vec::new(),
+            source_filter: None,
+        };
+        if let Some(sort_val) = inner_obj.get("sort") {
+            match sort_val {
+                ArenaValue::Array(items) => {
+                    for item in items.iter() {
+                        parse_sort_value(item, &mut ih.sort, unmapped_sort_fields)?;
+                    }
+                }
+                other => parse_sort_value(other, &mut ih.sort, unmapped_sort_fields)?,
+            }
+        }
+        if let Some(src) = inner_obj.get("_source") {
+            ih.source_filter = Some(parse_source_value(src)?);
+        }
+        spec.inner_hits = Some(ih);
+    }
+    Ok(spec)
+}
+
+fn parse_rescore_value(value: &ArenaValue<'_>) -> QuorixResult<RescoreSpec> {
+    let obj = match value {
+        ArenaValue::Object(obj) => obj,
+        ArenaValue::Array(items) => {
+            let last = items
+                .iter()
+                .last()
+                .ok_or_else(|| parse_err("[rescore] array must not be empty"))?;
+            let ArenaValue::Object(obj) = last else {
+                return Err(parse_err("[rescore] entries must be objects"));
+            };
+            obj
+        }
+        _ => return Err(parse_err("[rescore] must be an object or array")),
+    };
+    let window_size = obj
+        .get("window_size")
+        .and_then(ArenaValue::as_number)
+        .and_then(|n| n.as_u64())
+        .unwrap_or(10) as usize;
+    let query_val = obj
+        .get("query")
+        .ok_or_else(|| parse_err("[rescore] requires [query]"))?;
+    let ArenaValue::Object(query_obj) = query_val else {
+        return Err(parse_err("[rescore.query] must be an object"));
+    };
+    let rescore_q = query_obj
+        .get("rescore_query")
+        .ok_or_else(|| parse_err("[rescore.query] requires [rescore_query]"))?;
+    let mut qbytes = Vec::new();
+    crate::json_out::write_arena_value(&mut qbytes, rescore_q);
+    let rescore_query = parse_query_bytes_compat(&qbytes)?;
+    let query_weight = query_obj
+        .get("query_weight")
+        .and_then(ArenaValue::as_number)
+        .and_then(|n| n.as_f64())
+        .unwrap_or(1.0) as f32;
+    let rescore_query_weight = query_obj
+        .get("rescore_query_weight")
+        .and_then(ArenaValue::as_number)
+        .and_then(|n| n.as_f64())
+        .unwrap_or(1.0) as f32;
+    let score_mode = query_obj
+        .get("score_mode")
+        .and_then(ArenaValue::as_str)
+        .unwrap_or("total")
+        .to_owned();
+    Ok(RescoreSpec {
+        window_size,
+        rescore_query,
+        query_weight,
+        rescore_query_weight,
+        score_mode,
+    })
+}
+
+fn parse_url_sort(raw: &str) -> QuorixResult<Vec<SortSpec>> {
+    let mut out = Vec::new();
+    for part in csv(raw) {
+        match part.split_once(':') {
+            Some((name, order)) => out.push(spec_for_name(name).with_order(parse_order(order)?)),
+            None => out.push(spec_for_name(&part)),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_script_from_arena(value: &ArenaValue<'_>) -> QuorixResult<quorix_query::ScriptSpec> {
+    match value {
+        ArenaValue::Str(src) => {
+            let spec = quorix_query::ScriptSpec::painless(*src);
+            spec.validate()?;
+            Ok(spec)
+        }
+        ArenaValue::Object(obj) => {
+            let mut spec = quorix_query::ScriptSpec::default();
+            for entry in obj.iter() {
+                match entry.key {
+                    "source" | "inline" => {
+                        let s = entry
+                            .value
+                            .as_str()
+                            .ok_or_else(|| parse_err("script [source] must be a string"))?;
+                        spec.source = s.to_owned();
+                    }
+                    "lang" => {
+                        let s = entry
+                            .value
+                            .as_str()
+                            .ok_or_else(|| parse_err("script [lang] must be a string"))?;
+                        spec.lang = s.to_owned();
+                    }
+                    "params" => {
+                        let ArenaValue::Object(params_obj) = &entry.value else {
+                            return Err(parse_err("script [params] must be an object"));
+                        };
+                        for p in params_obj.iter() {
+                            spec.params
+                                .insert(p.key.to_owned(), arena_to_script_param(&p.value));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            spec.validate()?;
+            Ok(spec)
+        }
+        _ => Err(parse_err("[script] must be a string or object")),
+    }
+}
+
+fn arena_to_script_param(value: &ArenaValue<'_>) -> quorix_query::ScriptParam {
+    match value {
+        ArenaValue::Null => quorix_query::ScriptParam::Null,
+        ArenaValue::Bool(b) => quorix_query::ScriptParam::Bool(*b),
+        ArenaValue::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                quorix_query::ScriptParam::Int(i)
+            } else if let Some(f) = num.as_f64() {
+                quorix_query::ScriptParam::Float(f)
+            } else {
+                quorix_query::ScriptParam::Null
+            }
+        }
+        ArenaValue::Str(s) => quorix_query::ScriptParam::String((*s).to_owned()),
+        ArenaValue::Array(items) => {
+            let mut all_numeric = !items.is_empty();
+            let mut floats = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match item {
+                    ArenaValue::Number(n) => {
+                        if let Some(f) = n.as_f64() {
+                            floats.push(f as f32);
+                        } else if let Some(i) = n.as_i64() {
+                            floats.push(i as f32);
+                        } else {
+                            all_numeric = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        all_numeric = false;
+                        break;
+                    }
+                }
+            }
+            if all_numeric {
+                quorix_query::ScriptParam::FloatArray(floats)
+            } else {
+                quorix_query::ScriptParam::Array(items.iter().map(arena_to_script_param).collect())
+            }
+        }
+        ArenaValue::Object(obj) => {
+            let mut map = std::collections::BTreeMap::new();
+            for entry in obj.iter() {
+                map.insert(entry.key.to_owned(), arena_to_script_param(&entry.value));
+            }
+            quorix_query::ScriptParam::Object(map)
+        }
+    }
+}
+
+fn docvalue_fields(value: &ArenaValue<'_>) -> QuorixResult<Vec<DocValueFieldSpec>> {
+    let ArenaValue::Array(items) = value else {
+        return Err(parse_err("[docvalue_fields] must be an array"));
+    };
+    let mut out = Vec::new();
+    for item in items.iter() {
+        match item {
+            ArenaValue::Str(name) => out.push(DocValueFieldSpec::new(*name)),
+            ArenaValue::Object(obj) => {
+                let field = obj
+                    .get("field")
+                    .and_then(ArenaValue::as_str)
+                    .ok_or_else(|| parse_err("[docvalue_fields] object requires [field]"))?;
+                let mut spec = DocValueFieldSpec::new(field);
+                if let Some(fmt) = obj.get("format").and_then(ArenaValue::as_str) {
+                    spec = spec.with_format(fmt);
+                }
+                out.push(spec);
+            }
+            _ => {
+                return Err(parse_err(
+                    "[docvalue_fields] entries must be strings or objects",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses the body `suggest` object: an optional global `text` plus one named suggester clause
+/// per remaining key.
+fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::SuggestRequest> {
+    let ArenaValue::Object(obj) = value else {
+        return Err(parse_err("[suggest] must be an object"));
+    };
+    let mut request = quorix_search::SuggestRequest::default();
+    for entry in obj.iter() {
+        match (entry.key, &entry.value) {
+            ("text", ArenaValue::Str(text)) => request.text = Some((*text).to_owned()),
+            ("text", _) => return Err(parse_err("[suggest] [text] must be a string")),
+            (name, ArenaValue::Object(_)) => {
+                let mut bytes = Vec::new();
+                write_arena_value(&mut bytes, &entry.value);
+                let mut json: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
+                normalize_phrase_collate(&mut json)?;
+                let clause: quorix_search::SuggestClause = serde_json::from_value(json)
+                    .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
+                if quorix_search::suggester_kind(&clause).is_none() {
+                    return Err(illegal(format!(
+                        "suggester [{name}] must specify one of [completion], [term], or [phrase]"
+                    )));
+                }
+                request.suggest.insert(name.to_owned(), clause);
+            }
+            (name, _) => {
+                return Err(parse_err(format!("[suggest] [{name}] must be an object")));
+            }
+        }
+    }
+    Ok(request)
+}
+
+/// Rewrites a phrase `collate` clause given as a query template (`query.source` with `params`)
+/// into the engine's field based form. Only a `match` or `match_phrase` over one field is
+/// understood; the field and the `{{suggestion}}` placeholder may come from `params`.
+fn normalize_phrase_collate(clause: &mut serde_json::Value) -> QuorixResult<()> {
+    let Some(collate) = clause
+        .get_mut("phrase")
+        .and_then(|p| p.get_mut("collate"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let Some(query) = collate.remove("query") else {
+        return Ok(());
+    };
+    let params = collate.remove("params");
+    let mut source = match query.get("source").cloned().unwrap_or(query) {
+        serde_json::Value::String(raw) => serde_json::from_str(&raw)
+            .map_err(|e| parse_err(format!("[collate] query source is malformed: {e}")))?,
+        other => other,
+    };
+    if let Some(serde_json::Value::Object(params)) = params {
+        substitute_template_keys(&mut source, &params);
+    }
+    let unsupported = || {
+        illegal("[collate] only a [match] or [match_phrase] query over a single field is supported")
+    };
+    let obj = source.as_object().ok_or_else(unsupported)?;
+    let [(kind, body)] = obj.iter().collect::<Vec<_>>()[..] else {
+        return Err(unsupported());
+    };
+    if kind != "match" && kind != "match_phrase" {
+        return Err(unsupported());
+    }
+    let field = body
+        .as_object()
+        .and_then(|o| (o.len() == 1).then(|| o.keys().next()).flatten())
+        .ok_or_else(unsupported)?;
+    collate.insert("field".to_owned(), serde_json::Value::String(field.clone()));
+    collate.insert(
+        "require_phrase".to_owned(),
+        serde_json::Value::Bool(kind == "match_phrase"),
+    );
+    Ok(())
+}
+
+/// Replaces `{{name}}` placeholders in object keys with the matching string parameter.
+fn substitute_template_keys(
+    value: &mut serde_json::Value,
+    params: &serde_json::Map<String, serde_json::Value>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let taken = std::mem::take(map);
+            for (mut key, mut inner) in taken {
+                if let Some(name) = key.strip_prefix("{{").and_then(|k| k.strip_suffix("}}"))
+                    && let Some(serde_json::Value::String(replacement)) = params.get(name)
+                {
+                    key.clone_from(replacement);
+                }
+                substitute_template_keys(&mut inner, params);
+                map.insert(key, inner);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                substitute_template_keys(item, params);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds the term suggester implied by the `suggest_field` + `suggest_text` (or `q`) URL
+/// parameters, named after the field like OpenSearch does.
+fn add_url_term_suggester(
+    params: &BTreeMap<String, String>,
+    suggest: &mut Option<quorix_search::SuggestRequest>,
+) -> QuorixResult<()> {
+    let Some(field) = params.get("suggest_field") else {
+        return Ok(());
+    };
+    let Some(text) = params.get("suggest_text").or_else(|| params.get("q")) else {
+        return Ok(());
+    };
+    let mut term = serde_json::json!({ "field": field });
+    if let Some(mode) = params.get("suggest_mode") {
+        term["suggest_mode"] = serde_json::Value::String(mode.clone());
+    }
+    if let Some(size) = params.get("suggest_size") {
+        term["size"] = serde_json::Value::from(parse_usize_param("suggest_size", size)?);
+    }
+    let clause: quorix_search::SuggestClause =
+        serde_json::from_value(serde_json::json!({ "text": text, "term": term }))
+            .map_err(|e| illegal(format!("invalid suggest URL parameters: {e}")))?;
+    suggest
+        .get_or_insert_with(Default::default)
+        .suggest
+        .insert(field.clone(), clause);
+    Ok(())
+}
+
+const UNSUPPORTED_KEYS: &[&str] = &["script_fields", "knn", "slice"];
+
+const IGNORED_KEYS: &[&str] = &[
+    "ext",
+    "profile",
+    "stats",
+    "_name",
+    "preference",
+    "routing",
+    "search_type",
+    "request_cache",
+    "batched_reduce_size",
+    "stored_fields_none",
+];
+
+fn query_bytes_from_value(value: &ArenaValue<'_>) -> QuorixResult<Vec<u8>> {
+    let ArenaValue::Object(_) = value else {
+        return Err(parse_err("[query] must be an object"));
+    };
+    let mut out = Vec::with_capacity(128);
+    write_arena_value(&mut out, value);
+    Ok(out)
+}
+
+fn query_from_q(params: &BTreeMap<String, String>) -> QuorixResult<Option<Vec<u8>>> {
+    let Some(q) = params.get("q") else {
+        return Ok(None);
+    };
+    let trimmed = q.trim();
+    if trimmed == "*:*" || trimmed == "*" {
+        return Ok(Some(b"{\"match_all\":{}}".to_vec()));
+    }
+    // The `q` URL parameter is a `query_string` query whose `df`, `default_operator`, `analyzer`,
+    // `analyze_wildcard` and `lenient` parameters become the matching query options.
+    let mut out = Vec::new();
+    out.extend_from_slice(b"{\"query_string\":{\"query\":");
+    write_json_str(&mut out, q);
+    if let Some(df) = params.get("df") {
+        out.extend_from_slice(b",\"default_field\":");
+        write_json_str(&mut out, df);
+    }
+    if let Some(op) = params.get("default_operator") {
+        out.extend_from_slice(b",\"default_operator\":");
+        write_json_str(&mut out, &op.to_ascii_lowercase());
+    }
+    if let Some(analyzer) = params.get("analyzer") {
+        out.extend_from_slice(b",\"analyzer\":");
+        write_json_str(&mut out, analyzer);
+    }
+    for flag in ["analyze_wildcard", "lenient"] {
+        if let Some(v) = params.get(flag) {
+            let on = v.is_empty() || v == "true";
+            out.extend_from_slice(format!(",\"{flag}\":{on}").as_bytes());
+        }
+    }
+    out.extend_from_slice(b"}}");
+    Ok(Some(out))
+}
+
+fn parse_track_total_hits(value: &ArenaValue<'_>) -> QuorixResult<(TrackTotalHits, bool)> {
+    match value {
+        ArenaValue::Bool(true) => Ok((TrackTotalHits::Accurate, false)),
+        ArenaValue::Bool(false) => Ok((TrackTotalHits::Count(1), true)),
+        ArenaValue::Number(n) => Ok((
+            TrackTotalHits::Count(
+                n.as_u64()
+                    .ok_or_else(|| illegal("[track_total_hits] must be a non-negative integer"))?,
+            ),
+            false,
+        )),
+        _ => Err(parse_err("[track_total_hits] must be a boolean or integer")),
+    }
+}
+
+fn parse_track_total_hits_param(raw: &str) -> QuorixResult<(TrackTotalHits, bool)> {
+    match raw {
+        "" | "true" => Ok((TrackTotalHits::Accurate, false)),
+        "false" => Ok((TrackTotalHits::Count(1), true)),
+        n => Ok((
+            TrackTotalHits::Count(n.parse::<u64>().map_err(|_| {
+                illegal(format!(
+                    "[track_total_hits] must be a boolean or integer, got [{n}]"
+                ))
+            })?),
+            false,
+        )),
+    }
+}
+
+/// Parses a `_search` body plus URL parameters into a [`ParsedSearch`].
+///
+/// URL parameters (`q`, `df`, `from`, `size`, `sort`, `_source`, `_source_includes`,
+/// `_source_excludes`, `track_total_hits`, `track_scores`, `explain`, `timeout`,
+/// `terminate_after`, ...) take precedence over body values, matching OpenSearch.
+pub fn parse_search_request(
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+) -> QuorixResult<ParsedSearch> {
+    parse_search_request_with_limit(body, params, DEFAULT_BOOL_MAX_CLAUSE_COUNT)
+}
+
+/// Parses a `_search` body plus URL parameters enforcing a live
+/// `indices.query.bool.max_clause_count` limit.
+pub fn parse_search_request_with_limit(
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    max_clause_count: usize,
+) -> QuorixResult<ParsedSearch> {
+    let mut pool = DocArenaPool::new();
+    let mut request = SearchRequest::new(
+        "_search",
+        quorix_query::parse_query_dsl("{\"match_all\":{}}")?,
+    );
+    let mut omit_total = false;
+
+    let trimmed = body.trim_ascii();
+    let mut query_bytes: Option<Vec<u8>> = None;
+    let mut aggs_bytes: Option<Vec<u8>> = None;
+    let mut post_filter_bytes: Option<Vec<u8>> = None;
+    let mut search_after_value: Option<Vec<u8>> = None;
+    let mut search_pipeline: Option<String> = None;
+    let mut profile = false;
+    let mut highlight: Option<quorix_query::HighlightRequest> = None;
+    let mut collapse: Option<CollapseSpec> = None;
+    let mut rescore: Option<RescoreSpec> = None;
+    let mut unmapped_sort_fields: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut source_explicit = false;
+    let mut version = false;
+    let mut seq_no_primary_term = false;
+    let mut indices_boost: Vec<(String, f32)> = Vec::new();
+    let mut field_formats: Vec<(String, String)> = Vec::new();
+    let mut terminate_after: Option<u64> = None;
+    let mut suggest: Option<quorix_search::SuggestRequest> = None;
+    if !trimmed.is_empty() {
+        let doc = parse_document_dedup(trimmed, &mut pool)?;
+        source_explicit = doc.root.get("_source").is_some();
+        apply_body(
+            &doc.root,
+            &mut request,
+            &mut omit_total,
+            &mut query_bytes,
+            &mut aggs_bytes,
+            &mut post_filter_bytes,
+            &mut search_after_value,
+            &mut search_pipeline,
+            &mut profile,
+            &mut unmapped_sort_fields,
+            &mut version,
+            &mut seq_no_primary_term,
+            &mut indices_boost,
+            &mut field_formats,
+            &mut terminate_after,
+        )?;
+        // `search_after` needs final `sort` specs; reparse its slot with the resolved sort.
+        if let Some(ArenaValue::Array(items)) = doc.root.get("search_after") {
+            let specs = request.sort.clone();
+            let eff: Vec<SortSpec> = if specs.is_empty() {
+                vec![SortSpec::score_desc()]
+            } else {
+                specs
+            };
+            let mut cursor = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                cursor.push(scalar_to_sort_value(item, eff.get(i))?);
+            }
+            request.search_after = Some(cursor);
+        }
+        if let Some(value) = doc.root.get("pit") {
+            let ArenaValue::Object(obj) = value else {
+                return Err(parse_err("[pit] must be an object"));
+            };
+            let id = obj
+                .get("id")
+                .and_then(ArenaValue::as_str)
+                .ok_or_else(|| parse_err("[pit] requires [id]"))?
+                .to_owned();
+            let keep_alive = obj
+                .get("keep_alive")
+                .and_then(ArenaValue::as_str)
+                .map(str::to_owned);
+            request.pit = Some(PitReference { id, keep_alive });
+        }
+        if let Some(value) = doc.root.get("highlight") {
+            let mut bytes = Vec::new();
+            crate::json_out::write_arena_value(&mut bytes, value);
+            highlight = Some(quorix_query::parse_highlight_request_bytes(&bytes)?);
+        }
+        if let Some(value) = doc.root.get("collapse") {
+            collapse = Some(parse_collapse_value(value, &mut unmapped_sort_fields)?);
+        }
+        if let Some(value) = doc.root.get("rescore") {
+            rescore = Some(parse_rescore_value(value)?);
+        }
+        if let Some(value) = doc.root.get("suggest") {
+            suggest = Some(parse_suggest_value(value)?);
+        }
+    }
+    add_url_term_suggester(params, &mut suggest)?;
+
+    if let Some(q) = query_from_q(params)? {
+        query_bytes = Some(q);
+    }
+    let suggest_only = suggest.is_some() && query_bytes.is_none() && aggs_bytes.is_none();
+    if let Some(bytes) = query_bytes {
+        validate_bool_clause_limit_bytes(&bytes, max_clause_count)?;
+        request.query = parse_query_bytes_compat(&bytes)?;
+    }
+    let aggs = match aggs_bytes {
+        Some(bytes) => Some(parse_aggs_bytes(&bytes)?),
+        None => None,
+    };
+    let post_filter = match post_filter_bytes {
+        Some(bytes) => {
+            validate_bool_clause_limit_bytes(&bytes, max_clause_count)?;
+            Some(parse_query_dsl_bytes(&bytes)?)
+        }
+        None => None,
+    };
+
+    apply_params(params, &mut request, &mut omit_total)?;
+    if params.contains_key("_source")
+        || params.contains_key("_source_includes")
+        || params.contains_key("_source_include")
+        || params.contains_key("_source_excludes")
+        || params.contains_key("_source_exclude")
+    {
+        source_explicit = true;
+    }
+    // OpenSearch defaults `_source` off whenever `script_fields` are requested without an
+    // explicit `_source` filter in the body or URL parameters.
+    if !request.script_fields.is_empty() && !source_explicit {
+        request.source_filter = SourceFilter::None;
+    }
+    if let Some(sp) = params.get("search_pipeline") {
+        search_pipeline = Some(sp.clone());
+    }
+    let verbose_pipeline = match params.get("verbose_pipeline") {
+        Some(v) => parse_bool_param("verbose_pipeline", v)?,
+        None => false,
+    };
+    if let Some(v) = params.get("profile") {
+        profile = parse_bool_param("profile", v)?;
+    }
+    if let Some(v) = params.get("version") {
+        version = parse_bool_param("version", v)?;
+    }
+    if let Some(v) = params.get("seq_no_primary_term") {
+        seq_no_primary_term = parse_bool_param("seq_no_primary_term", v)?;
+    }
+    if let Some(v) = params.get("terminate_after") {
+        terminate_after = Some(parse_usize_param("terminate_after", v)? as u64);
+    }
+    Ok(ParsedSearch {
+        request,
+        omit_total,
+        aggs,
+        post_filter,
+        search_pipeline,
+        verbose_pipeline,
+        profile,
+        highlight,
+        collapse,
+        rescore,
+        unmapped_sort_fields,
+        version,
+        seq_no_primary_term,
+        indices_boost,
+        field_formats,
+        terminate_after,
+        suggest,
+        suggest_only,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_body(
+    root: &DedupObject<'_>,
+    request: &mut SearchRequest,
+    omit_total: &mut bool,
+    query_bytes: &mut Option<Vec<u8>>,
+    aggs_bytes: &mut Option<Vec<u8>>,
+    post_filter_bytes: &mut Option<Vec<u8>>,
+    _search_after: &mut Option<Vec<u8>>,
+    search_pipeline: &mut Option<String>,
+    profile: &mut bool,
+    unmapped_sort_fields: &mut std::collections::BTreeSet<String>,
+    version: &mut bool,
+    seq_no_primary_term: &mut bool,
+    indices_boost: &mut Vec<(String, f32)>,
+    field_formats: &mut Vec<(String, String)>,
+    terminate_after: &mut Option<u64>,
+) -> QuorixResult<()> {
+    for field in root.iter() {
+        let key = field.key;
+        let value = &field.value;
+        match key {
+            "query" => {
+                if let ArenaValue::Object(obj) = value
+                    && obj.is_empty()
+                {
+                    continue;
+                }
+                *query_bytes = Some(query_bytes_from_value(value)?);
+            }
+            "aggs" | "aggregations" => {
+                let ArenaValue::Object(obj) = value else {
+                    return Err(parse_err(format!("[{key}] must be an object")));
+                };
+                if obj.is_empty() {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(128);
+                write_arena_value(&mut buf, value);
+                *aggs_bytes = Some(buf);
+            }
+            "post_filter" => {
+                if let ArenaValue::Object(obj) = value
+                    && obj.is_empty()
+                {
+                    continue;
+                }
+                *post_filter_bytes = Some(query_bytes_from_value(value)?);
+            }
+            "from" => {
+                request.from = number_as_usize(
+                    &value
+                        .as_number()
+                        .ok_or_else(|| parse_err("[from] must be an integer"))?,
+                    "from",
+                )?;
+            }
+            "size" => {
+                request.size = number_as_usize(
+                    &value
+                        .as_number()
+                        .ok_or_else(|| parse_err("[size] must be an integer"))?,
+                    "size",
+                )?;
+            }
+            "sort" => {
+                let mut specs = Vec::new();
+                match value {
+                    ArenaValue::Array(items) => {
+                        for item in items.iter() {
+                            parse_sort_value(item, &mut specs, unmapped_sort_fields)?;
+                        }
+                    }
+                    other => parse_sort_value(other, &mut specs, unmapped_sort_fields)?,
+                }
+                request.sort = specs;
+            }
+            "search_after" => {}
+            "min_score" => {
+                request.min_score = Some(
+                    value
+                        .as_number()
+                        .and_then(|n| n.as_f64())
+                        .ok_or_else(|| parse_err("[min_score] must be a number"))?
+                        as f32,
+                );
+            }
+            "track_total_hits" => {
+                let (tth, omit) = parse_track_total_hits(value)?;
+                request.track_total_hits = tth;
+                *omit_total = omit;
+            }
+            "track_scores" => {
+                request.track_scores = value
+                    .as_bool()
+                    .ok_or_else(|| parse_err("[track_scores] must be a boolean"))?;
+            }
+            "_source" => request.source_filter = parse_source_value(value)?,
+            "stored_fields" => request.stored_fields = Some(string_list(value, "stored_fields")?),
+            "docvalue_fields" => request.docvalue_fields = docvalue_fields(value)?,
+            "terminate_after" => {
+                let n = number_as_usize(
+                    &value
+                        .as_number()
+                        .ok_or_else(|| parse_err("[terminate_after] must be an integer"))?,
+                    "terminate_after",
+                )?;
+                *terminate_after = Some(n as u64);
+            }
+            "fields" => {
+                let ArenaValue::Array(items) = value else {
+                    return Err(parse_err("[fields] must be an array"));
+                };
+                for item in items.iter() {
+                    match item {
+                        ArenaValue::Str(s) => request.fields.push((*s).to_owned()),
+                        ArenaValue::Object(obj) => {
+                            if let Some(ArenaValue::Str(field)) = obj.get("field") {
+                                request.fields.push((*field).to_owned());
+                                if let Some(ArenaValue::Str(fmt)) = obj.get("format") {
+                                    field_formats.push(((*field).to_owned(), (*fmt).to_owned()));
+                                }
+                            }
+                        }
+                        _ => return Err(parse_err("[fields] entries must be strings or objects")),
+                    }
+                }
+            }
+            "derived" => {
+                let ArenaValue::Object(obj) = value else {
+                    return Err(parse_err("[derived] must be an object"));
+                };
+                for entry in obj.iter() {
+                    let ArenaValue::Object(spec_obj) = &entry.value else {
+                        return Err(parse_err("[derived] entry must be an object"));
+                    };
+                    let type_str = spec_obj
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| parse_err("[derived] entry requires [type]"))?;
+                    let field_type = quorix_index::DerivedFieldType::parse(type_str)?;
+                    let script_val = spec_obj
+                        .get("script")
+                        .ok_or_else(|| parse_err("[derived] entry requires [script]"))?;
+                    let script_spec = parse_script_from_arena(script_val)?;
+                    let mut def =
+                        quorix_index::DerivedFieldSpec::new(field_type, script_spec.source);
+                    def.script.lang = script_spec.lang;
+                    if let Some(ArenaValue::Str(pf)) = spec_obj.get("prefilter_field") {
+                        def.prefilter_field = Some((*pf).to_owned());
+                    }
+                    if let Some(ArenaValue::Str(fmt)) = spec_obj.get("format") {
+                        def.format = Some((*fmt).to_owned());
+                    }
+                    if let Some(ArenaValue::Bool(ign)) = spec_obj.get("ignore_malformed") {
+                        def.ignore_malformed = *ign;
+                    }
+                    def.validate(entry.key)?;
+                    request.derived.insert(entry.key.to_owned(), def);
+                }
+            }
+            "script_fields" => {
+                let ArenaValue::Object(obj) = value else {
+                    return Err(parse_err("[script_fields] must be an object"));
+                };
+                for entry in obj.iter() {
+                    let ArenaValue::Object(spec_obj) = &entry.value else {
+                        return Err(parse_err("[script_fields] entry must be an object"));
+                    };
+                    let script_val = spec_obj
+                        .get("script")
+                        .ok_or_else(|| parse_err("[script_fields] entry requires [script]"))?;
+                    request
+                        .script_fields
+                        .insert(entry.key.to_owned(), parse_script_from_arena(script_val)?);
+                }
+            }
+            "explain" => {
+                request.explain = value
+                    .as_bool()
+                    .ok_or_else(|| parse_err("[explain] must be a boolean"))?;
+            }
+            "timeout" => {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| parse_err("[timeout] must be a duration string"))?;
+                request.timeout = parse_timeout(raw)?;
+            }
+            "search_pipeline" => {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| parse_err("[search_pipeline] must be a string"))?;
+                *search_pipeline = Some(raw.to_owned());
+            }
+            "profile" => {
+                *profile = value
+                    .as_bool()
+                    .ok_or_else(|| parse_err("[profile] must be a boolean"))?;
+            }
+            "version" => {
+                *version = value
+                    .as_bool()
+                    .ok_or_else(|| parse_err("[version] must be a boolean"))?;
+            }
+            "seq_no_primary_term" => {
+                *seq_no_primary_term = value
+                    .as_bool()
+                    .ok_or_else(|| parse_err("[seq_no_primary_term] must be a boolean"))?;
+            }
+            "indices_boost" => match value {
+                ArenaValue::Array(items) => {
+                    for item in items.iter() {
+                        let ArenaValue::Object(obj) = item else {
+                            return Err(parse_err("[indices_boost] entries must be objects"));
+                        };
+                        for entry in obj.iter() {
+                            let boost = entry
+                                .value
+                                .as_number()
+                                .and_then(|n| n.as_f64())
+                                .ok_or_else(|| {
+                                    parse_err("[indices_boost] boost value must be a number")
+                                })?;
+                            indices_boost.push((entry.key.to_owned(), boost as f32));
+                        }
+                    }
+                }
+                ArenaValue::Object(obj) => {
+                    for entry in obj.iter() {
+                        let boost = entry
+                            .value
+                            .as_number()
+                            .and_then(|n| n.as_f64())
+                            .ok_or_else(|| {
+                                parse_err("[indices_boost] boost value must be a number")
+                            })?;
+                        indices_boost.push((entry.key.to_owned(), boost as f32));
+                    }
+                }
+                _ => {
+                    return Err(parse_err("[indices_boost] must be an array or object"));
+                }
+            },
+            "highlight" | "collapse" | "rescore" | "pit" | "suggest" => {}
+            "runtime_mappings" => {
+                return Err(parse_err(
+                    "Unknown key for a START_OBJECT in [runtime_mappings].",
+                ));
+            }
+            k if UNSUPPORTED_KEYS.contains(&k) => {
+                return Err(illegal(format!(
+                    "[{k}] is not supported by the _search endpoint"
+                )));
+            }
+            k if IGNORED_KEYS.contains(&k) => {}
+            other => {
+                return Err(parse_err(format!(
+                    "Unknown key for a {} in [{other}].",
+                    match value {
+                        ArenaValue::Object(_) => "START_OBJECT",
+                        ArenaValue::Array(_) => "START_ARRAY",
+                        ArenaValue::Str(_) => "VALUE_STRING",
+                        ArenaValue::Number(_) => "VALUE_NUMBER",
+                        ArenaValue::Bool(_) => "VALUE_BOOLEAN",
+                        ArenaValue::Null => "VALUE_NULL",
+                    }
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_params(
+    params: &BTreeMap<String, String>,
+    request: &mut SearchRequest,
+    omit_total: &mut bool,
+) -> QuorixResult<()> {
+    if let Some(v) = params.get("from") {
+        request.from = parse_usize_param("from", v)?;
+    }
+    if let Some(v) = params.get("size") {
+        request.size = parse_usize_param("size", v)?;
+    }
+    if let Some(v) = params.get("sort") {
+        request.sort = parse_url_sort(v)?;
+    }
+    if let Some(v) = params.get("track_total_hits") {
+        let (tth, omit) = parse_track_total_hits_param(v)?;
+        request.track_total_hits = tth;
+        *omit_total = omit;
+    }
+    if let Some(v) = params.get("track_scores") {
+        request.track_scores = parse_bool_param("track_scores", v)?;
+    }
+    if let Some(v) = params.get("explain") {
+        request.explain = parse_bool_param("explain", v)?;
+    }
+    if let Some(v) = params.get("timeout") {
+        request.timeout = parse_timeout(v)?;
+    }
+    if params.contains_key("_source")
+        || params.contains_key("_source_includes")
+        || params.contains_key("_source_include")
+        || params.contains_key("_source_excludes")
+        || params.contains_key("_source_exclude")
+    {
+        request.source_filter = source_filter_from_params(params, SourceFilter::All);
+    }
+    if let Some(v) = params.get("stored_fields") {
+        request.stored_fields = Some(csv(v));
+    }
+    if let Some(v) = params.get("docvalue_fields") {
+        request.docvalue_fields = csv(v).into_iter().map(DocValueFieldSpec::new).collect();
+    }
+    Ok(())
+}
+
+/// Derives a [`SourceFilter`] from `_source`, `_source_includes`, and `_source_excludes` URL
+/// parameters, falling back to `default` when none are present.
+#[must_use]
+pub fn source_filter_from_params(
+    params: &BTreeMap<String, String>,
+    default: SourceFilter,
+) -> SourceFilter {
+    let mut filter = match params.get("_source").map(String::as_str) {
+        None => default,
+        Some("" | "true") => SourceFilter::All,
+        Some("false") => SourceFilter::None,
+        Some(list) => SourceFilter::Filtered {
+            includes: csv(list),
+            excludes: Vec::new(),
+        },
+    };
+    let inc = params
+        .get("_source_includes")
+        .or_else(|| params.get("_source_include"));
+    let exc = params
+        .get("_source_excludes")
+        .or_else(|| params.get("_source_exclude"));
+    if inc.is_some() || exc.is_some() {
+        let (mut includes, mut excludes) = match std::mem::take(&mut filter) {
+            SourceFilter::Filtered { includes, excludes } => (includes, excludes),
+            _ => (Vec::new(), Vec::new()),
+        };
+        if let Some(v) = inc {
+            includes = csv(v);
+        }
+        if let Some(v) = exc {
+            excludes = csv(v);
+        }
+        filter = SourceFilter::Filtered { includes, excludes };
+    }
+    filter
+}
+
+/// Parses a `_count` body plus URL parameters.
+pub fn parse_count_request(
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+) -> QuorixResult<ParsedCount> {
+    parse_count_request_with_limit(body, params, DEFAULT_BOOL_MAX_CLAUSE_COUNT)
+}
+
+/// Parses a `_count` body plus URL parameters enforcing a live
+/// `indices.query.bool.max_clause_count` limit.
+pub fn parse_count_request_with_limit(
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    max_clause_count: usize,
+) -> QuorixResult<ParsedCount> {
+    let mut pool = DocArenaPool::new();
+    let mut query_bytes: Option<Vec<u8>> = None;
+    let mut timeout = None;
+    let mut terminate_after: Option<u64> = None;
+    let trimmed = body.trim_ascii();
+    if !trimmed.is_empty() {
+        let doc = parse_document_dedup(trimmed, &mut pool)?;
+        for field in doc.root.iter() {
+            match field.key {
+                "query" => {
+                    if let ArenaValue::Object(obj) = &field.value
+                        && obj.is_empty()
+                    {
+                        continue;
+                    }
+                    query_bytes = Some(query_bytes_from_value(&field.value)?);
+                }
+                "terminate_after" => {
+                    let n = number_as_usize(
+                        &field
+                            .value
+                            .as_number()
+                            .ok_or_else(|| parse_err("[terminate_after] must be an integer"))?,
+                        "terminate_after",
+                    )?;
+                    terminate_after = Some(n as u64);
+                }
+                other => {
+                    return Err(parse_err(format!("request does not support [{other}]")));
+                }
+            }
+        }
+    }
+    if let Some(q) = query_from_q(params)? {
+        query_bytes = Some(q);
+    }
+    if let Some(v) = params.get("timeout") {
+        timeout = parse_timeout(v)?;
+    }
+    if let Some(v) = params.get("terminate_after") {
+        terminate_after = Some(parse_usize_param("terminate_after", v)? as u64);
+    }
+    let query = match query_bytes {
+        Some(bytes) => {
+            validate_bool_clause_limit_bytes(&bytes, max_clause_count)?;
+            parse_query_dsl_bytes(&bytes)?
+        }
+        None => quorix_query::parse_query_dsl("{\"match_all\":{}}")?,
+    };
+    let mut request = CountRequest::new(query);
+    request.timeout = timeout;
+    Ok(ParsedCount {
+        request,
+        terminate_after,
+    })
+}
+
+/// Validates that every `bool` query in canonical JSON query bytes has at most
+/// `max_clause_count` combined `must` / `filter` / `should` / `must_not` clauses.
+pub fn validate_bool_clause_limit_bytes(
+    query_bytes: &[u8],
+    max_clause_count: usize,
+) -> QuorixResult<()> {
+    let mut pool = DocArenaPool::new();
+    let doc = parse_document_dedup(query_bytes, &mut pool)?;
+    validate_bool_clause_limit_object(&doc.root, max_clause_count)
+}
+
+fn validate_bool_clause_limit_object(
+    obj: &DedupObject<'_>,
+    max_clause_count: usize,
+) -> QuorixResult<()> {
+    for field in obj.iter() {
+        if field.key == "bool"
+            && let ArenaValue::Object(bool_obj) = &field.value
+        {
+            let mut clause_count = 0usize;
+            for clause_field in bool_obj.iter() {
+                if matches!(clause_field.key, "must" | "filter" | "should" | "must_not") {
+                    clause_count = clause_count.saturating_add(match &clause_field.value {
+                        ArenaValue::Array(items) => items.len(),
+                        ArenaValue::Object(_) => 1,
+                        _ => 0,
+                    });
+                }
+            }
+            if clause_count > max_clause_count {
+                return Err(illegal(format!(
+                    "too_many_clauses: maxClauseCount is set to {max_clause_count}; \
+                     [bool] query has {clause_count} clauses. \
+                     Increase [indices.query.bool.max_clause_count] to allow more than {max_clause_count} clauses"
+                )));
+            }
+        }
+        validate_bool_clause_limit_value(&field.value, max_clause_count)?;
+    }
+    Ok(())
+}
+
+fn validate_bool_clause_limit_value(
+    value: &ArenaValue<'_>,
+    max_clause_count: usize,
+) -> QuorixResult<()> {
+    match value {
+        ArenaValue::Object(obj) => validate_bool_clause_limit_object(obj, max_clause_count),
+        ArenaValue::Array(items) => {
+            for item in items {
+                validate_bool_clause_limit_value(item, max_clause_count)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// _msearch
+// ---------------------------------------------------------------------------------------------
+
+/// One `_msearch` header + body pair.
+#[derive(Debug, Clone)]
+pub struct MsearchItem {
+    /// Index expression from the header (`index`), or `None` to use the URL default.
+    pub index: Option<String>,
+    /// Header-level URL parameter overrides (`ignore_unavailable`, `allow_no_indices`, ...).
+    pub params: BTreeMap<String, String>,
+    /// Raw search body line (may be `{}`).
+    pub body: Vec<u8>,
+}
+
+/// Splits an `_msearch` NDJSON payload into header/body pairs.
+pub fn parse_msearch_items(payload: &[u8]) -> QuorixResult<Vec<MsearchItem>> {
+    let mut lines = payload
+        .split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .peekable();
+    let mut items = Vec::new();
+    let mut pool = DocArenaPool::new();
+    while let Some(header_line) = lines.next() {
+        if header_line.trim_ascii().is_empty() {
+            if lines.peek().is_none() {
+                break;
+            }
+            continue;
+        }
+        let body_line = lines
+            .next()
+            .ok_or_else(|| illegal("The msearch request must be terminated by a newline [\n]"))?;
+        let header = parse_document_dedup(header_line, &mut pool)?;
+        let mut index: Option<String> = None;
+        let mut params = BTreeMap::new();
+        for field in header.root.iter() {
+            match (field.key, &field.value) {
+                ("index" | "indices", v) => {
+                    let names = string_list(v, "index")?;
+                    index = Some(names.join(","));
+                }
+                (k, ArenaValue::Str(s)) => {
+                    params.insert(k.to_owned(), (*s).to_owned());
+                }
+                (k, ArenaValue::Bool(b)) => {
+                    params.insert(k.to_owned(), b.to_string());
+                }
+                (k, ArenaValue::Number(n)) => {
+                    params.insert(k.to_owned(), n.as_raw_str().to_owned());
+                }
+                _ => {}
+            }
+        }
+        drop(header);
+        items.push(MsearchItem {
+            index,
+            params,
+            body: body_line.to_vec(),
+        });
+    }
+    Ok(items)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compatibility query rewrites & stored script resolution
+// ---------------------------------------------------------------------------------------------
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.trim().as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    for (chunk_idx, chunk) in bytes.chunks(4).enumerate() {
+        let last = chunk_idx == bytes.len() / 4 - 1;
+        let c0 = val(chunk[0])?;
+        let c1 = val(chunk[1])?;
+        if chunk[2] == b'=' && chunk[3] == b'=' {
+            if !last {
+                return None;
+            }
+            out.push((c0 << 2) | (c1 >> 4));
+        } else {
+            let c2 = val(chunk[2])?;
+            if chunk[3] == b'=' {
+                if !last {
+                    return None;
+                }
+                out.push((c0 << 2) | (c1 >> 4));
+                out.push((c1 << 4) | (c2 >> 2));
+            } else {
+                let c3 = val(chunk[3])?;
+                out.push((c0 << 2) | (c1 >> 4));
+                out.push((c1 << 4) | (c2 >> 2));
+                out.push((c2 << 6) | c3);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn rewrite_compat_query_value(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = value.as_object()?;
+    if obj.len() == 1 {
+        if let Some(wrapper) = obj.get("wrapper") {
+            let encoded = wrapper.get("query").and_then(serde_json::Value::as_str)?;
+            let decoded = decode_base64_standard(encoded)?;
+            let inner: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+            return Some(rewrite_compat_query_value(&inner).unwrap_or(inner));
+        }
+        if let Some(terms_set) = obj.get("terms_set") {
+            let ts_obj = terms_set.as_object()?;
+            for (field, spec) in ts_obj {
+                let spec_obj = spec.as_object()?;
+                if let Some(script) = spec_obj.get("minimum_should_match_script") {
+                    let source = script
+                        .get("source")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_else(|| "0".to_owned());
+                    let required: u64 = source.trim().parse().ok()?;
+                    let terms = spec_obj.get("terms")?.as_array()?;
+                    let should: Vec<serde_json::Value> = terms
+                        .iter()
+                        .map(|term| {
+                            let mut inner = serde_json::Map::new();
+                            inner.insert(field.clone(), term.clone());
+                            serde_json::json!({ "term": inner })
+                        })
+                        .collect();
+                    let mut bool_obj = serde_json::Map::new();
+                    bool_obj.insert("should".to_owned(), serde_json::Value::Array(should));
+                    bool_obj.insert(
+                        "minimum_should_match".to_owned(),
+                        serde_json::Value::Number(required.into()),
+                    );
+                    if let Some(boost) = spec_obj.get("boost") {
+                        bool_obj.insert("boost".to_owned(), boost.clone());
+                    }
+                    return Some(serde_json::json!({ "bool": bool_obj }));
+                }
+            }
+        }
+        if let Some(match_clause) = obj.get("match") {
+            let m_obj = match_clause.as_object()?;
+            if m_obj.len() == 1 {
+                let (field, spec) = m_obj.iter().next()?;
+                let spec_obj = spec.as_object()?;
+                if let Some(fuzziness) = spec_obj.get("fuzziness") {
+                    let query_text = spec_obj
+                        .get("query")
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .unwrap_or_default();
+                    let tokens: Vec<&str> = query_text.split_whitespace().collect();
+                    if tokens.is_empty() {
+                        return None;
+                    }
+                    let prefix_length = spec_obj.get("prefix_length").cloned();
+                    let should: Vec<serde_json::Value> = tokens
+                        .iter()
+                        .map(|token| {
+                            let mut f = serde_json::Map::new();
+                            f.insert(
+                                "value".to_owned(),
+                                serde_json::Value::String((*token).to_owned()),
+                            );
+                            f.insert("fuzziness".to_owned(), fuzziness.clone());
+                            if let Some(pl) = &prefix_length {
+                                f.insert("prefix_length".to_owned(), pl.clone());
+                            }
+                            let mut inner = serde_json::Map::new();
+                            inner.insert((*field).clone(), serde_json::Value::Object(f));
+                            serde_json::json!({ "fuzzy": inner })
+                        })
+                        .collect();
+                    let mut bool_obj = serde_json::Map::new();
+                    bool_obj.insert("should".to_owned(), serde_json::Value::Array(should));
+                    if spec_obj.get("operator").and_then(|v| v.as_str()) == Some("and") {
+                        bool_obj.insert(
+                            "minimum_should_match".to_owned(),
+                            serde_json::Value::Number((tokens.len() as u64).into()),
+                        );
+                    }
+                    if let Some(boost) = spec_obj.get("boost") {
+                        bool_obj.insert("boost".to_owned(), boost.clone());
+                    }
+                    return Some(serde_json::json!({ "bool": bool_obj }));
+                }
+            }
+        }
+        if let Some(multi) = obj.get("multi_match") {
+            let m_obj = multi.as_object()?;
+            let fuzziness = m_obj.get("fuzziness")?;
+            let query_text = m_obj
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let tokens: Vec<&str> = query_text.split_whitespace().collect();
+            let fields = m_obj.get("fields").and_then(serde_json::Value::as_array)?;
+            if tokens.is_empty() || fields.is_empty() {
+                return None;
+            }
+            let mut per_field_queries = Vec::new();
+            let is_and = m_obj.get("operator").and_then(|v| v.as_str()) == Some("and");
+            for field_val in fields {
+                let raw_name = field_val.as_str()?;
+                let (name, field_boost) = match raw_name.split_once('^') {
+                    Some((n, b)) => (n, b.parse::<f64>().ok()),
+                    None => (raw_name, None),
+                };
+                let mut field_should = Vec::new();
+                for token in &tokens {
+                    let mut f = serde_json::Map::new();
+                    f.insert(
+                        "value".to_owned(),
+                        serde_json::Value::String((*token).to_owned()),
+                    );
+                    f.insert("fuzziness".to_owned(), fuzziness.clone());
+                    if let Some(pl) = m_obj.get("prefix_length") {
+                        f.insert("prefix_length".to_owned(), pl.clone());
+                    }
+                    if let Some(me) = m_obj.get("max_expansions") {
+                        f.insert("max_expansions".to_owned(), me.clone());
+                    }
+                    if let Some(fb) = field_boost {
+                        f.insert("boost".to_owned(), serde_json::json!(fb));
+                    }
+                    let mut inner = serde_json::Map::new();
+                    inner.insert(name.to_owned(), serde_json::Value::Object(f));
+                    field_should.push(serde_json::json!({ "fuzzy": inner }));
+                }
+                if field_should.len() == 1 {
+                    per_field_queries.push(field_should.pop()?);
+                } else {
+                    let mut fb_obj = serde_json::Map::new();
+                    fb_obj.insert("should".to_owned(), serde_json::Value::Array(field_should));
+                    if is_and {
+                        fb_obj.insert(
+                            "minimum_should_match".to_owned(),
+                            serde_json::Value::String("100%".to_owned()),
+                        );
+                    }
+                    per_field_queries.push(serde_json::json!({ "bool": fb_obj }));
+                }
+            }
+            let mm_type = m_obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("best_fields");
+            if mm_type == "most_fields" {
+                let mut bool_obj = serde_json::Map::new();
+                bool_obj.insert(
+                    "should".to_owned(),
+                    serde_json::Value::Array(per_field_queries),
+                );
+                if let Some(boost) = m_obj.get("boost") {
+                    bool_obj.insert("boost".to_owned(), boost.clone());
+                }
+                return Some(serde_json::json!({ "bool": bool_obj }));
+            }
+            let mut dis_max = serde_json::Map::new();
+            dis_max.insert(
+                "queries".to_owned(),
+                serde_json::Value::Array(per_field_queries),
+            );
+            if let Some(tb) = m_obj.get("tie_breaker") {
+                dis_max.insert("tie_breaker".to_owned(), tb.clone());
+            }
+            if let Some(boost) = m_obj.get("boost") {
+                dis_max.insert("boost".to_owned(), boost.clone());
+            }
+            return Some(serde_json::json!({ "dis_max": dis_max }));
+        }
+    }
+    // Recursively rewrite child queries inside compound clauses.
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        let rewritten = match v {
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|item| rewrite_compat_query_value(item).unwrap_or_else(|| item.clone()))
+                    .collect(),
+            ),
+            serde_json::Value::Object(_) => {
+                rewrite_compat_query_value(v).unwrap_or_else(|| v.clone())
+            }
+            other => other.clone(),
+        };
+        out.insert(k.clone(), rewritten);
+    }
+    Some(serde_json::Value::Object(out))
+}
+
+fn parse_query_bytes_compat(bytes: &[u8]) -> QuorixResult<Query> {
+    match parse_query_dsl_bytes(bytes) {
+        Ok(query) => Ok(query),
+        Err(original) => {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+                && let Some(rewritten) = rewrite_compat_query_value(&value)
+                && rewritten != value
+                && let Ok(serialized) = serde_json::to_vec(&rewritten)
+                && let Ok(query) = parse_query_dsl_bytes(&serialized)
+            {
+                return Ok(query);
+            }
+            Err(original)
+        }
+    }
+}
+
+/// Rewrites stored-script `{"id": "...", "params": {...}}` objects in a search request body
+/// into inline `{"source": "...", "lang": "...", "params": {...}}` specs so the query/script
+/// engines can compile them.
+pub fn rewrite_stored_scripts_in_body<F>(body: &[u8], lookup: &F) -> QuorixResult<Option<Vec<u8>>>
+where
+    F: Fn(&str) -> Option<(String, String)>,
+{
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    // Fast path: avoid DOM parsing when no stored-script id is present.
+    let has_id = body.windows(4).any(|w| w == b"\"id\"");
+    let has_script = body.windows(8).any(|w| w == b"\"script\"");
+    if !has_id || !has_script {
+        return Ok(None);
+    }
+    let mut value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|err| QuorixError::Parsing {
+            reason: format!("failed to parse JSON: {err}"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    let mut changed = false;
+    rewrite_script_objects(&mut value, lookup, &mut changed);
+    if !changed {
+        return Ok(None);
+    }
+    serde_json::to_vec(&value)
+        .map(Some)
+        .map_err(|err| QuorixError::Internal {
+            reason: format!("failed to serialize rewritten search body: {err}"),
+            caused_by: None,
+        })
+}
+
+fn rewrite_script_objects<F>(value: &mut serde_json::Value, lookup: &F, changed: &mut bool)
+where
+    F: Fn(&str) -> Option<(String, String)>,
+{
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(script_obj)) = map.get_mut("script")
+                && let Some(id) = script_obj
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                && let Some((lang, source)) = lookup(&id)
+            {
+                script_obj.remove("id");
+                script_obj
+                    .entry("source".to_owned())
+                    .or_insert(serde_json::Value::String(source));
+                script_obj
+                    .entry("lang".to_owned())
+                    .or_insert(serde_json::Value::String(lang));
+                *changed = true;
+            }
+            for v in map.values_mut() {
+                rewrite_script_objects(v, lookup, changed);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_script_objects(item, lookup, changed);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response formatting
+// ---------------------------------------------------------------------------------------------
+
+fn write_shards(out: &mut Vec<u8>, total: u32) {
+    out.extend_from_slice(b"\"_shards\":{\"total\":");
+    write_u64(out, u64::from(total));
+    out.extend_from_slice(b",\"successful\":");
+    write_u64(out, u64::from(total));
+    out.extend_from_slice(b",\"skipped\":0,\"failed\":0}");
+}
+
+fn write_fragment<T: serde::Serialize>(out: &mut Vec<u8>, value: &T) {
+    if serde_json::to_writer(&mut *out, value).is_err() {
+        out.extend_from_slice(b"null");
+    }
+}
+
+/// Returns the OpenSearch typed-keys prefix for an aggregation kind (e.g. `sterms`, `avg`,
+/// `date_histogram`, `tdigest_percentiles`).
+fn agg_typed_keys_prefix(kind: &AggKind) -> &'static str {
+    match kind {
+        AggKind::Metric(metric) => match metric {
+            MetricAggSpec::Percentiles(spec) => match &spec.method {
+                PercentileMethod::TDigest { .. } => "tdigest_percentiles",
+                PercentileMethod::Hdr { .. } => "hdr_percentiles",
+            },
+            MetricAggSpec::PercentileRanks(spec) => match &spec.method {
+                PercentileMethod::TDigest { .. } => "tdigest_percentile_ranks",
+                PercentileMethod::Hdr { .. } => "hdr_percentile_ranks",
+            },
+            other => other.type_name(),
+        },
+        AggKind::Terms(_) => "sterms",
+        AggKind::MultiTerms(_) => "multi_terms",
+        AggKind::RareTerms(_) => "rare_terms",
+        AggKind::SignificantTerms(_) => "sigsterms",
+        AggKind::SignificantText(_) => "sigstext",
+        AggKind::AdjacencyMatrix(_) => "adjacency_matrix",
+        AggKind::Histogram(_) => "histogram",
+        AggKind::DateHistogram(_) => "date_histogram",
+        AggKind::AutoDateHistogram(_) => "auto_date_histogram",
+        AggKind::Range(_) => "range",
+        AggKind::DateRange(_) => "date_range",
+        AggKind::IpRange(_) => "ip_range",
+        AggKind::Composite(_) => "composite",
+        AggKind::Filter(_) => "filter",
+        AggKind::Filters(_) => "filters",
+        AggKind::Missing(_) => "missing",
+        AggKind::Global(_) => "global",
+        AggKind::Sampler(_) => "sampler",
+        AggKind::DiversifiedSampler(_) => "diversified_sampler",
+        AggKind::GeoDistance(_) => "geo_distance",
+        AggKind::GeohashGrid(_) => "geohash_grid",
+        AggKind::GeotileGrid(_) => "geotile_grid",
+        AggKind::GeohexGrid(_) => "geohex_grid",
+        AggKind::Pipeline(pipe) => pipe.type_name(),
+        AggKind::Nested(_) => "nested",
+        AggKind::ReverseNested(_) => "reverse_nested",
+        AggKind::Children(_) => "children",
+        AggKind::Parent(_) => "parent",
+        AggKind::ScriptedMetric(_) => "scripted_metric",
+    }
+}
+
+fn rename_agg_object(obj: &mut serde_json::Map<String, serde_json::Value>, tree: &AggTree) {
+    let old = std::mem::take(obj);
+    for (name, mut value) in old {
+        let (new_name, sub_tree) = match tree.get(&name) {
+            Some(spec) => (
+                format!("{}#{}", agg_typed_keys_prefix(&spec.kind), name),
+                Some(&spec.sub_aggs),
+            ),
+            None => (name, None),
+        };
+        if let Some(sub_tree) = sub_tree
+            && !sub_tree.is_empty()
+            && let serde_json::Value::Object(inner) = &mut value
+        {
+            if inner.contains_key("buckets") {
+                if let Some(buckets) = inner.get_mut("buckets") {
+                    match buckets {
+                        serde_json::Value::Array(items) => {
+                            for item in items {
+                                if let serde_json::Value::Object(bucket) = item {
+                                    rename_agg_object(bucket, sub_tree);
+                                }
+                            }
+                        }
+                        serde_json::Value::Object(map) => {
+                            for bucket in map.values_mut() {
+                                if let serde_json::Value::Object(bucket) = bucket {
+                                    rename_agg_object(bucket, sub_tree);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                rename_agg_object(inner, sub_tree);
+            }
+        }
+        obj.insert(new_name, value);
+    }
+}
+
+fn inject_top_hits_index_in_object(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    tree: &AggTree,
+    default_index: &str,
+) {
+    for (name, value) in obj.iter_mut() {
+        let Some(spec) = tree.get(name) else {
+            continue;
+        };
+        if matches!(spec.kind, AggKind::Metric(MetricAggSpec::TopHits(_))) {
+            if let Some(hits) = value
+                .get_mut("hits")
+                .and_then(|h| h.get_mut("hits"))
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for hit in hits {
+                    if let serde_json::Value::Object(hit_obj) = hit {
+                        hit_obj
+                            .entry("_index".to_owned())
+                            .or_insert_with(|| serde_json::Value::String(default_index.to_owned()));
+                    }
+                }
+            }
+            continue;
+        }
+        if spec.sub_aggs.is_empty() {
+            continue;
+        }
+        if let serde_json::Value::Object(inner) = value {
+            if let Some(buckets) = inner.get_mut("buckets") {
+                match buckets {
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            if let serde_json::Value::Object(bucket) = item {
+                                inject_top_hits_index_in_object(
+                                    bucket,
+                                    &spec.sub_aggs,
+                                    default_index,
+                                );
+                            }
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        for bucket in map.values_mut() {
+                            if let serde_json::Value::Object(bucket) = bucket {
+                                inject_top_hits_index_in_object(
+                                    bucket,
+                                    &spec.sub_aggs,
+                                    default_index,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                inject_top_hits_index_in_object(inner, &spec.sub_aggs, default_index);
+            }
+        }
+    }
+}
+
+/// Ensures every sub-hit emitted by a `top_hits` aggregation carries `"_index"`.
+pub fn inject_top_hits_index_in_aggregations(
+    json: &str,
+    tree: &AggTree,
+    default_index: &str,
+) -> QuorixResult<String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to parse aggregations JSON for top_hits _index: {err}"),
+            caused_by: None,
+        })?;
+    if let serde_json::Value::Object(obj) = &mut value {
+        inject_top_hits_index_in_object(obj, tree, default_index);
+    }
+    serde_json::to_string(&value).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to serialize top_hits aggregations JSON: {err}"),
+        caused_by: None,
+    })
+}
+
+/// Rewrites an `aggregations` JSON object with OpenSearch `?typed_keys` `<type>#<name>` keys.
+pub fn apply_typed_keys_to_aggregations(json: &str, tree: &AggTree) -> QuorixResult<String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to parse aggregations JSON for typed_keys: {err}"),
+            caused_by: None,
+        })?;
+    if let serde_json::Value::Object(obj) = &mut value {
+        rename_agg_object(obj, tree);
+    }
+    serde_json::to_string(&value).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to serialize typed_keys aggregations JSON: {err}"),
+        caused_by: None,
+    })
+}
+
+/// Serializes a `_search` response body (without the trailing `}` when `status` is requested).
+pub fn write_search_response(
+    out: &mut Vec<u8>,
+    result: &EngineSearchResult,
+    omit_total: bool,
+    status: Option<u16>,
+    scroll_id: Option<&str>,
+) {
+    let resp = &result.response;
+    out.push(b'{');
+    if let Some(id) = scroll_id {
+        out.extend_from_slice(b"\"_scroll_id\":");
+        write_json_str(out, id);
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"took\":");
+    write_u64(out, resp.took_ms);
+    out.extend_from_slice(b",\"timed_out\":");
+    write_bool(out, resp.timed_out);
+    if result.terminated_early {
+        out.extend_from_slice(b",\"terminated_early\":true");
+    }
+    out.push(b',');
+    write_shards(out, result.shards_total);
+    out.extend_from_slice(b",\"hits\":{");
+    if !omit_total {
+        out.extend_from_slice(b"\"total\":{\"value\":");
+        write_u64(out, resp.total_hits.value);
+        out.extend_from_slice(b",\"relation\":\"");
+        out.extend_from_slice(match resp.total_hits.relation {
+            TotalHitsRelation::Eq => b"eq",
+            TotalHitsRelation::Gte => b"gte",
+        });
+        out.extend_from_slice(b"\"},");
+    }
+    out.extend_from_slice(b"\"max_score\":");
+    match resp.max_score {
+        Some(s) => write_f32(out, s),
+        None if result.shards_total == 0 => out.extend_from_slice(b"0.0"),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"hits\":[");
+    for (i, hit) in resp.hits.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"_index\":");
+        write_json_str(
+            out,
+            result
+                .hit_indices
+                .get(i)
+                .map_or(hit.index.as_str(), String::as_str),
+        );
+        if !result.omit_hit_id {
+            out.extend_from_slice(b",\"_id\":");
+            write_json_str(out, &hit.id);
+        }
+        out.extend_from_slice(b",\"_score\":");
+        match hit.score {
+            Some(s) => write_f32(out, s),
+            None => out.extend_from_slice(b"null"),
+        }
+        if let Some(source) = &hit.source {
+            out.extend_from_slice(b",\"_source\":");
+            out.extend_from_slice(source);
+        }
+        if !hit.sort.is_empty() {
+            out.extend_from_slice(b",\"sort\":");
+            write_fragment(out, &hit.sort);
+        }
+        if !hit.fields.is_empty() {
+            out.extend_from_slice(b",\"fields\":");
+            write_fragment(out, &hit.fields);
+        }
+        if let Some(explanation) = &hit.explanation {
+            out.extend_from_slice(b",\"_explanation\":");
+            write_fragment(out, explanation);
+        }
+        if let Some(Some(extras)) = result.hit_extras.get(i) {
+            for (key, value) in extras {
+                out.push(b',');
+                write_key(out, key);
+                write_fragment(out, value);
+            }
+        }
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    if let Some(ref aggs_json) = result.aggregations_json {
+        out.extend_from_slice(b",\"aggregations\":");
+        out.extend_from_slice(aggs_json.as_bytes());
+    }
+    if let Some(ref suggest_json) = result.suggest_json {
+        out.extend_from_slice(b",\"suggest\":");
+        out.extend_from_slice(suggest_json.as_bytes());
+    }
+    if result.pipeline_telemetry.is_some() || resp.rag_answer.is_some() {
+        out.extend_from_slice(b",\"ext\":{");
+        let mut need_comma = false;
+        if let Some(ref telemetry) = result.pipeline_telemetry {
+            let mut inner = Vec::new();
+            crate::search_pipeline_handler::write_pipeline_telemetry(&mut inner, telemetry);
+            // Strip outer `{` and `}` so multiple `ext` keys merge cleanly.
+            if inner.len() >= 2 && inner[0] == b'{' && inner[inner.len() - 1] == b'}' {
+                out.extend_from_slice(&inner[1..inner.len() - 1]);
+                need_comma = true;
+            }
+        }
+        if let Some(ref answer) = resp.rag_answer {
+            if need_comma {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"retrieval_augmented_generation\":{\"answer\":");
+            write_json_str(out, answer);
+            out.push(b'}');
+        }
+        out.push(b'}');
+    }
+    if let Some(status) = status {
+        out.extend_from_slice(b",\"status\":");
+        write_u64(out, u64::from(status));
+    }
+    out.push(b'}');
+}
+
+/// Serializes a `_count` response body.
+pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
+    out.extend_from_slice(b"{\"count\":");
+    write_u64(out, result.response.count);
+    if result.terminated_early {
+        out.extend_from_slice(b",\"terminated_early\":true");
+    }
+    out.push(b',');
+    write_shards(out, result.shards_total);
+    out.push(b'}');
+}
+
+/// Serializes a per-search `_msearch` error item: `{"error":{...},"status":N}`.
+pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError) {
+    let envelope: OpenSearchErrorEnvelope = err.to_envelope();
+    out.extend_from_slice(b"{\"error\":");
+    write_fragment(out, &envelope.error);
+    out.extend_from_slice(b",\"status\":");
+    write_u64(out, u64::from(envelope.status));
+    out.push(b'}');
+}
+
+/// Writes a signed integer (re-exported helper for handlers).
+pub fn write_signed(out: &mut Vec<u8>, v: i64) {
+    write_i64(out, v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_params() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn empty_body_defaults_to_match_all() {
+        let parsed = parse_search_request(b"", &no_params()).expect("parse");
+        assert_eq!(parsed.request.from, 0);
+        assert_eq!(parsed.request.size, 10);
+        assert!(parsed.request.sort.is_empty());
+    }
+
+    #[test]
+    fn parses_sort_shapes_and_source_variants() {
+        let body = br#"{
+            "query": {"match": {"title": "hello"}},
+            "from": 2, "size": 5,
+            "sort": ["price", {"rating": "desc"}, {"ts": {"order": "asc", "missing": "_first", "mode": "min"}}, "_score", "_doc"],
+            "search_after": [1, 2, 3, 0.5, 7],
+            "min_score": 0.5,
+            "track_total_hits": 100,
+            "track_scores": true,
+            "_source": {"includes": ["a.*"], "excludes": ["a.secret"]},
+            "explain": true,
+            "timeout": "500ms"
+        }"#;
+        let parsed = parse_search_request(body, &no_params()).expect("parse");
+        let r = &parsed.request;
+        assert_eq!((r.from, r.size), (2, 5));
+        assert_eq!(r.sort.len(), 5);
+        assert_eq!(r.sort[1].order, SortOrder::Desc);
+        assert_eq!(r.sort[2].missing, SortMissing::First);
+        assert_eq!(r.sort[3].field, SortField::Score);
+        assert!(r.track_scores && r.explain);
+        assert_eq!(r.track_total_hits, TrackTotalHits::Count(100));
+        assert_eq!(r.timeout, Some(Duration::from_millis(500)));
+        assert!(matches!(r.source_filter, SourceFilter::Filtered { .. }));
+        let after = r.search_after.as_ref().expect("search_after");
+        assert!(matches!(after[3], SortValue::Score(_)));
+        assert!(matches!(after[4], SortValue::Doc(7)));
+    }
+
+    #[test]
+    fn url_params_override_body_and_support_q() {
+        let mut params = BTreeMap::new();
+        params.insert("size".to_owned(), "3".to_owned());
+        params.insert("q".to_owned(), "title:rust".to_owned());
+        params.insert("_source_includes".to_owned(), "title,tags".to_owned());
+        params.insert("sort".to_owned(), "price:desc".to_owned());
+        let parsed = parse_search_request(br#"{"size": 50}"#, &params).expect("parse");
+        assert_eq!(parsed.request.size, 3);
+        assert_eq!(parsed.request.sort[0].order, SortOrder::Desc);
+        assert!(matches!(
+            parsed.request.source_filter,
+            SourceFilter::Filtered { ref includes, .. } if includes.len() == 2
+        ));
+    }
+
+    #[test]
+    fn parses_suggest_section_with_global_text_and_collate_template() {
+        let body = br#"{
+            "suggest": {
+                "text": "quikc fox",
+                "a": {"term": {"field": "t", "size": 3}},
+                "b": {"text": "quikc fox", "phrase": {"field": "t",
+                    "collate": {"query": {"source": {"match": {"{{field_name}}": "{{suggestion}}"}}},
+                                "params": {"field_name": "t"}, "prune": true}}},
+                "c": {"prefix": "qu", "completion": {"field": "c"}}
+            }
+        }"#;
+        let parsed = parse_search_request(body, &no_params()).expect("parse");
+        assert!(parsed.suggest_only);
+        let suggest = parsed.suggest.expect("suggest");
+        assert_eq!(suggest.text.as_deref(), Some("quikc fox"));
+        assert_eq!(suggest.suggest.len(), 3);
+        let collate = suggest.suggest["b"]
+            .phrase
+            .as_ref()
+            .and_then(|p| p.collate.as_ref())
+            .expect("collate");
+        assert_eq!(collate.field.as_deref(), Some("t"));
+        assert!(collate.prune && !collate.require_phrase);
+    }
+
+    #[test]
+    fn suggest_with_query_is_not_suggest_only_and_rejects_clause_without_suggester() {
+        let with_query =
+            br#"{"query": {"match_all": {}}, "suggest": {"a": {"text": "x", "term": {"field": "t"}}}}"#;
+        let parsed = parse_search_request(with_query, &no_params()).expect("parse");
+        assert!(parsed.suggest.is_some() && !parsed.suggest_only);
+        assert!(
+            parse_search_request(br#"{"suggest": {"a": {"text": "x"}}}"#, &no_params()).is_err()
+        );
+    }
+
+    #[test]
+    fn suggest_url_parameters_build_a_term_suggester_named_after_the_field() {
+        let mut params = BTreeMap::new();
+        params.insert("suggest_field".to_owned(), "title".to_owned());
+        params.insert("suggest_text".to_owned(), "serach".to_owned());
+        params.insert("suggest_size".to_owned(), "2".to_owned());
+        params.insert("suggest_mode".to_owned(), "always".to_owned());
+        let parsed = parse_search_request(b"", &params).expect("parse");
+        let clause = &parsed.suggest.expect("suggest").suggest["title"];
+        assert_eq!(clause.text.as_deref(), Some("serach"));
+        let term = clause.term.as_ref().expect("term");
+        assert_eq!(term.size, 2);
+        assert_eq!(term.suggest_mode, quorix_search::SuggestMode::Always);
+    }
+
+    #[test]
+    fn rejects_unknown_and_unsupported_keys() {
+        assert!(parse_search_request(br#"{"bogus": 1}"#, &no_params()).is_err());
+        assert!(parse_search_request(br#"{"knn": {}}"#, &no_params()).is_err());
+    }
+
+    #[test]
+    fn parses_aggs_aggregations_and_post_filter() {
+        let body = br#"{
+            "size": 0,
+            "aggs": {"avg_price": {"avg": {"field": "price"}}},
+            "post_filter": {"term": {"category": "books"}}
+        }"#;
+        let parsed = parse_search_request(body, &no_params()).expect("parse aggs");
+        assert!(parsed.aggs.is_some());
+        assert!(parsed.post_filter.is_some());
+
+        let body2 = br#"{
+            "aggregations": {"by_cat": {"terms": {"field": "category"}}}
+        }"#;
+        let parsed2 = parse_search_request(body2, &no_params()).expect("parse aggregations");
+        assert!(parsed2.aggs.is_some());
+        assert!(parsed2.post_filter.is_none());
+    }
+
+    #[test]
+    fn track_total_hits_false_omits_total() {
+        let parsed =
+            parse_search_request(br#"{"track_total_hits": false}"#, &no_params()).expect("parse");
+        assert!(parsed.omit_total);
+    }
+
+    #[test]
+    fn timeout_units_parse() {
+        assert_eq!(
+            parse_timeout("5s").expect("s"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_timeout("1m").expect("m"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(parse_timeout("-1").expect("none"), None);
+        assert!(parse_timeout("5parsecs").is_err());
+    }
+
+    #[test]
+    fn msearch_pairs_split_with_defaults() {
+        let payload = b"{\"index\":\"a\"}\n{\"query\":{\"match_all\":{}}}\n{}\n{}\n";
+        let items = parse_msearch_items(payload).expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].index.as_deref(), Some("a"));
+        assert_eq!(items[1].index, None);
+    }
+
+    #[test]
+    fn count_parses_query() {
+        let parsed =
+            parse_count_request(br#"{"query":{"term":{"x":1}}}"#, &no_params()).expect("count");
+        assert!(parsed.request.timeout.is_none());
+    }
+}

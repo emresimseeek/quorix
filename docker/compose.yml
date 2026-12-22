@@ -1,0 +1,28 @@
+# Single Quorix node with persistent data, reachable from this machine only.
+#
+#   docker build -f docker/Dockerfile -t quorix:1.0.0 .
+#   docker compose -f docker/compose.yml up -d
+#   curl -s http://127.0.0.1:9200/
+#
+# Security is off by default, so the port is published on the loopback interface only. To expose
+# the node, enable security first (plugins.security.disabled=false, http.tls.*, and
+# QUORIX_INITIAL_ADMIN_PASSWORD) and only then change the published address.
+
+services:
+  quorix:
+    image: ${QUORIX_IMAGE:-quorix:1.0.0}
+    restart: unless-stopped
+    mem_limit: 2g
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - quorix-data:/var/lib/quorix/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/quorix", "health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+volumes:
+  quorix-data:

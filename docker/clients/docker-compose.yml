@@ -1,0 +1,120 @@
+# Containerized CI matrix running the 5 official OpenSearch clients against a TLS + security enabled Quorix node.
+#
+# Usage:
+#   export QUORIX_ADMIN_PASSWORD=...  # choose any password
+#   docker compose -f docker/clients/docker-compose.yml up --abort-on-container-exit
+#
+# Security and TLS are enabled: `certs` creates a throwaway self-signed certificate for the
+# isolated compose network, and the first admin is created from QUORIX_INITIAL_ADMIN_PASSWORD
+# (set it in the environment; there is no default). Nothing is published beyond loopback.
+
+services:
+  certs:
+    image: debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl >/dev/null
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=quorix \
+          -addext "subjectAltName=DNS:quorix,DNS:localhost,IP:127.0.0.1" \
+          -keyout /certs/node.key -out /certs/node.crt
+        chmod 644 /certs/node.key /certs/node.crt
+    volumes:
+      - certs:/certs
+
+  quorix:
+    image: ${QUORIX_IMAGE:-quorix:1.0.0}
+    hostname: quorix
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    environment:
+      node.name: quorix-ci-node
+      plugins.security.disabled: "false"
+      http.tls.cert: /certs/node.crt
+      http.tls.key: /certs/node.key
+      QUORIX_INITIAL_ADMIN_PASSWORD: ${QUORIX_ADMIN_PASSWORD:?set QUORIX_ADMIN_PASSWORD}
+    volumes:
+      - certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/quorix", "health", "--url", "https://127.0.0.1:9200", "--insecure"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    ports:
+      - "127.0.0.1:9200:9200"
+
+  client-rs:
+    image: rust:1.100.1-slim
+    depends_on:
+      quorix:
+        condition: service_healthy
+    working_dir: /workspace
+    volumes:
+      - ./opensearch-rs:/workspace:ro
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    command: ["cargo", "run", "--release"]
+
+  client-py:
+    image: python:3.12-slim
+    depends_on:
+      quorix:
+        condition: service_healthy
+    working_dir: /workspace
+    volumes:
+      - ./opensearch-py:/workspace:ro
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    command: ["sh", "-c", "pip install --no-cache-dir -r requirements.txt && python verify.py"]
+
+  client-js:
+    image: node:22-slim
+    depends_on:
+      quorix:
+        condition: service_healthy
+    working_dir: /workspace
+    volumes:
+      - ./opensearch-js:/workspace:ro
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    command: ["sh", "-c", "npm install --no-audit --no-fund && node verify.mjs"]
+
+  client-go:
+    image: golang:1.24-alpine
+    depends_on:
+      quorix:
+        condition: service_healthy
+    working_dir: /workspace
+    volumes:
+      - ./opensearch-go:/workspace:ro
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    command: ["go", "run", "."]
+
+  client-java:
+    image: gradle:8.12-jdk21
+    depends_on:
+      quorix:
+        condition: service_healthy
+    working_dir: /workspace
+    volumes:
+      - ./opensearch-java:/workspace:ro
+    environment:
+      - QUORIX_URL=https://quorix:9200
+      - QUORIX_USER=admin
+      - QUORIX_PASSWORD=${QUORIX_ADMIN_PASSWORD}
+    command: ["gradle", "--no-daemon", "run"]
+
+volumes:
+  certs:

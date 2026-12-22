@@ -1,0 +1,804 @@
+//! Pure-Rust workspace automation and 19-crate acyclic DAG verification (`cargo xtask`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use serde::{Deserialize, Serialize};
+
+mod release_pipeline;
+
+/// Allowed internal dependency edges for all 19 Quorix production/conformance crates.
+///
+/// Key architectural invariant: `quorix-agg -> quorix-query` is strictly one-way,
+/// and `quorix-search` coordinates above both.
+const ALLOWED_DAG: &[(&str, &[&str])] = &[
+    ("quorix-common", &[]),
+    ("quorix-storage", &["quorix-common"]),
+    ("quorix-analysis", &["quorix-common"]),
+    ("quorix-painless", &["quorix-common"]),
+    ("quorix-vector", &["quorix-common", "quorix-storage"]),
+    ("quorix-transport", &["quorix-common", "quorix-storage"]),
+    (
+        "quorix-index",
+        &[
+            "quorix-common",
+            "quorix-storage",
+            "quorix-analysis",
+            "quorix-vector",
+        ],
+    ),
+    (
+        "quorix-raft",
+        &["quorix-common", "quorix-storage", "quorix-transport"],
+    ),
+    (
+        "quorix-query",
+        &[
+            "quorix-common",
+            "quorix-analysis",
+            "quorix-index",
+            "quorix-vector",
+            "quorix-painless",
+        ],
+    ),
+    (
+        "quorix-agg",
+        &[
+            "quorix-common",
+            "quorix-index",
+            "quorix-query",
+            "quorix-painless",
+        ],
+    ),
+    (
+        "quorix-security",
+        &["quorix-common", "quorix-index", "quorix-query"],
+    ),
+    (
+        "quorix-search",
+        &[
+            "quorix-common",
+            "quorix-index",
+            "quorix-query",
+            "quorix-agg",
+            "quorix-vector",
+            "quorix-painless",
+        ],
+    ),
+    (
+        "quorix-cluster",
+        &[
+            "quorix-common",
+            "quorix-storage",
+            "quorix-index",
+            "quorix-search",
+            "quorix-transport",
+            "quorix-raft",
+        ],
+    ),
+    (
+        "quorix-sql-ppl",
+        &[
+            "quorix-common",
+            "quorix-index",
+            "quorix-query",
+            "quorix-agg",
+            "quorix-search",
+        ],
+    ),
+    (
+        "quorix-ml",
+        &["quorix-common", "quorix-vector", "quorix-search"],
+    ),
+    (
+        "quorix-plugins",
+        &[
+            "quorix-common",
+            "quorix-storage",
+            "quorix-index",
+            "quorix-search",
+            "quorix-raft",
+            "quorix-cluster",
+            "quorix-security",
+            "quorix-sql-ppl",
+            "quorix-ml",
+        ],
+    ),
+    (
+        "quorix-http",
+        &[
+            "quorix-common",
+            "quorix-analysis",
+            "quorix-index",
+            "quorix-query",
+            "quorix-agg",
+            "quorix-search",
+            "quorix-cluster",
+            "quorix-security",
+            "quorix-plugins",
+        ],
+    ),
+    (
+        "quorix-cli",
+        &[
+            "quorix-common",
+            "quorix-storage",
+            "quorix-index",
+            "quorix-search",
+            "quorix-transport",
+            "quorix-raft",
+            "quorix-cluster",
+            "quorix-security",
+            "quorix-plugins",
+            "quorix-http",
+        ],
+    ),
+    (
+        "quorix-conformance",
+        &[
+            "quorix-common",
+            "quorix-storage",
+            "quorix-transport",
+            "quorix-raft",
+            "quorix-index",
+            "quorix-search",
+            "quorix-cluster",
+            "quorix-http",
+            "quorix-cli",
+        ],
+    ),
+];
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadata {
+    packages: Vec<MetadataPackage>,
+    workspace_members: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataPackage {
+    id: String,
+    name: String,
+    dependencies: Vec<MetadataDependency>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataDependency {
+    name: String,
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("check-dag") => match run_check_dag() {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("DAG verification failed:\n{err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("bench-all") => match run_bench_all() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("bench-all failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("bench-check") => {
+            match parse_bench_check_args(args.collect()).and_then(|opts| run_bench_check(&opts)) {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("bench-check failed:\n{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("verify-release-pipeline") => match release_pipeline::run_verify_release_pipeline() {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("release pipeline verification failed:\n{err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("ci") => match run_ci() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("CI gate failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!(
+                "Usage: cargo xtask <check-dag | bench-all | bench-check | verify-release-pipeline | ci>"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_check_dag() -> Result<String, String> {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo metadata` exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("failed to parse `cargo metadata` JSON: {e}"))?;
+
+    let member_ids: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let all_member_names: BTreeSet<String> = metadata
+        .packages
+        .iter()
+        .filter(|pkg| member_ids.contains(pkg.id.as_str()))
+        .map(|pkg| pkg.name.clone())
+        .collect();
+
+    for pkg in &metadata.packages {
+        if !member_ids.contains(pkg.id.as_str()) {
+            continue;
+        }
+        let internal_deps: BTreeSet<String> = pkg
+            .dependencies
+            .iter()
+            .filter(|dep| all_member_names.contains(&dep.name))
+            .map(|dep| dep.name.clone())
+            .collect();
+        graph.insert(pkg.name.clone(), internal_deps);
+    }
+
+    validate_workspace_dag(&graph)
+}
+
+fn validate_workspace_dag(graph: &BTreeMap<String, BTreeSet<String>>) -> Result<String, String> {
+    let mut errors = Vec::new();
+    let allowed: BTreeMap<&str, BTreeSet<&str>> = ALLOWED_DAG
+        .iter()
+        .map(|(crate_name, deps)| (*crate_name, deps.iter().copied().collect()))
+        .collect();
+
+    let quorix_crates: BTreeSet<&str> = graph
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("quorix-"))
+        .collect();
+
+    if quorix_crates.len() != ALLOWED_DAG.len() {
+        errors.push(format!(
+            "expected exactly {} `quorix-*` workspace crates, found {}",
+            ALLOWED_DAG.len(),
+            quorix_crates.len()
+        ));
+    }
+
+    for &expected in allowed.keys() {
+        if !quorix_crates.contains(expected) {
+            errors.push(format!("missing expected workspace crate `{expected}`"));
+        }
+    }
+
+    for &actual in &quorix_crates {
+        if !allowed.contains_key(actual) {
+            errors.push(format!("unexpected `quorix-*` workspace crate `{actual}`"));
+        }
+    }
+
+    let mut edge_count = 0usize;
+    for (crate_name, deps) in graph {
+        if crate_name == "xtask" {
+            for dep in deps {
+                if dep.starts_with("quorix-") {
+                    errors.push(format!(
+                        "`xtask` must remain decoupled from production crate `{dep}`"
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if let Some(allowed_deps) = allowed.get(crate_name.as_str()) {
+            for dep in deps {
+                if dep == crate_name {
+                    errors.push(format!("self-dependency in `{crate_name}`"));
+                    continue;
+                }
+                if dep == "xtask" {
+                    errors.push(format!(
+                        "production crate `{crate_name}` must not depend on `xtask`"
+                    ));
+                    continue;
+                }
+                if !allowed_deps.contains(dep.as_str()) {
+                    errors.push(format!(
+                        "disallowed workspace dependency edge: `{crate_name}` -> `{dep}`"
+                    ));
+                } else {
+                    edge_count += 1;
+                }
+            }
+        }
+    }
+
+    if let Err(cycle_msg) = verify_acyclic(graph) {
+        errors.push(cycle_msg);
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+
+    Ok(format!(
+        "DAG verified: {} `quorix-*` crates, {} internal edges, 0 cycles, 0 forbidden edges.",
+        quorix_crates.len(),
+        edge_count
+    ))
+}
+
+fn verify_acyclic(graph: &BTreeMap<String, BTreeSet<String>>) -> Result<(), String> {
+    let mut in_degree: BTreeMap<&str, usize> =
+        graph.keys().map(|name| (name.as_str(), 0)).collect();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+    for (node, deps) in graph {
+        for dep in deps {
+            if graph.contains_key(dep) {
+                *in_degree.entry(node.as_str()).or_insert(0) += 1;
+                dependents
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(node.as_str());
+            }
+        }
+    }
+
+    let mut queue: VecDeque<&str> = in_degree
+        .iter()
+        .filter_map(|(&node, &deg)| (deg == 0).then_some(node))
+        .collect();
+
+    let mut visited = 0usize;
+    while let Some(node) = queue.pop_front() {
+        visited += 1;
+        if let Some(children) = dependents.get(node) {
+            for &child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != graph.len() {
+        let cyclic: Vec<&str> = in_degree
+            .into_iter()
+            .filter_map(|(node, deg)| (deg > 0).then_some(node))
+            .collect();
+        return Err(format!(
+            "dependency cycle detected among workspace crates: {}",
+            cyclic.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+const LOCKED_BENCHES: &[(&str, &str)] = &[
+    ("quorix-storage", "wal_group_commit"),
+    ("quorix-index", "dwpt_indexing"),
+    ("quorix-index", "simd_bp128_decode"),
+    ("quorix-query", "bm25_scoring"),
+    ("quorix-http", "dfa_routing"),
+];
+
+const DEFAULT_BENCH_THRESHOLD_PCT: f64 = 5.0;
+const DEFAULT_CRITERION_DIR: &str = "target/criterion";
+const DEFAULT_BASELINE_PATH: &str = "benches/baseline.json";
+
+#[derive(Debug, Clone, PartialEq)]
+struct BenchCheckOptions {
+    record: bool,
+    threshold_pct: f64,
+    criterion_dir: PathBuf,
+    baseline_path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct CriterionEstimateFile {
+    median: CriterionPointEstimate,
+}
+
+#[derive(Debug, Deserialize)]
+struct CriterionPointEstimate {
+    point_estimate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct BenchBaseline {
+    threshold_pct: f64,
+    benchmarks: BTreeMap<String, f64>,
+}
+
+fn parse_bench_check_args(args: Vec<String>) -> Result<BenchCheckOptions, String> {
+    let mut record = false;
+    let mut threshold_pct = DEFAULT_BENCH_THRESHOLD_PCT;
+    let mut criterion_dir = PathBuf::from(DEFAULT_CRITERION_DIR);
+    let mut baseline_path = PathBuf::from(DEFAULT_BASELINE_PATH);
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--record" => record = true,
+            "--threshold" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value after `--threshold`".to_owned())?;
+                threshold_pct = raw
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid `--threshold` value `{raw}`: {e}"))?;
+                if !threshold_pct.is_finite() || threshold_pct < 0.0 {
+                    return Err(format!(
+                        "`--threshold` must be a finite non-negative percentage, got `{raw}`"
+                    ));
+                }
+            }
+            "--criterion-dir" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value after `--criterion-dir`".to_owned())?;
+                criterion_dir = PathBuf::from(raw);
+            }
+            "--baseline" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value after `--baseline`".to_owned())?;
+                baseline_path = PathBuf::from(raw);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` (expected --record, --threshold <pct>, --criterion-dir <dir>, --baseline <path>)"
+                ));
+            }
+        }
+    }
+
+    Ok(BenchCheckOptions {
+        record,
+        threshold_pct,
+        criterion_dir,
+        baseline_path,
+    })
+}
+
+fn run_bench_all() -> Result<(), String> {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    for &(pkg, bench) in LOCKED_BENCHES {
+        println!(">>> cargo bench -p {pkg} --bench {bench}");
+        let status = Command::new(&cargo)
+            .args(["bench", "-p", pkg, "--bench", bench])
+            .status()
+            .map_err(|e| format!("failed to run `cargo bench -p {pkg} --bench {bench}`: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "`cargo bench -p {pkg} --bench {bench}` failed with status {status}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_criterion_estimates(criterion_dir: &Path) -> Result<BTreeMap<String, f64>, String> {
+    let mut results = BTreeMap::new();
+    collect_criterion_estimates_recursive(criterion_dir, criterion_dir, &mut results)?;
+    Ok(results)
+}
+
+fn collect_criterion_estimates_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, f64>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry inside `{}`: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_criterion_estimates_recursive(root, &path, out)?;
+        } else if path.file_name().and_then(|s| s.to_str()) == Some("estimates.json")
+            && path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                == Some("new")
+        {
+            let bench_dir = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| format!("unexpected estimate path `{}`", path.display()))?;
+            let rel = bench_dir
+                .strip_prefix(root)
+                .map_err(|e| format!("failed to strip prefix for `{}`: {e}", path.display()))?;
+            let name = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let raw =
+                fs::read(&path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+            let parsed: CriterionEstimateFile = serde_json::from_slice(&raw)
+                .map_err(|e| format!("failed to parse `{}`: {e}", path.display()))?;
+            let value = parsed.median.point_estimate;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!(
+                    "invalid median point_estimate `{value}` in `{}`",
+                    path.display()
+                ));
+            }
+            out.insert(name, value);
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_benchmarks(
+    baseline: &BTreeMap<String, f64>,
+    current: &BTreeMap<String, f64>,
+    threshold_pct: f64,
+) -> Result<String, String> {
+    let mut lines = vec![
+        "| Benchmark | Baseline (ns) | Current (ns) | Delta % | Status |".to_owned(),
+        "| --- | ---: | ---: | ---: | --- |".to_owned(),
+    ];
+    let mut failures = Vec::new();
+
+    for (name, &base_ns) in baseline {
+        if !base_ns.is_finite() || base_ns <= 0.0 {
+            failures.push(format!(
+                "{name}: invalid baseline value {base_ns} ns (must be > 0)"
+            ));
+            continue;
+        }
+        match current.get(name) {
+            None => {
+                lines.push(format!(
+                    "| `{name}` | {base_ns:.2} | MISSING | N/A | FAIL |"
+                ));
+                failures.push(format!("{name}: missing from current Criterion results"));
+            }
+            Some(&curr_ns) => {
+                let delta_pct = ((curr_ns - base_ns) / base_ns) * 100.0;
+                let regressed = delta_pct > threshold_pct;
+                let status = if regressed { "FAIL" } else { "PASS" };
+                lines.push(format!(
+                    "| `{name}` | {base_ns:.2} | {curr_ns:.2} | {delta_pct:+.2}% | {status} |"
+                ));
+                if regressed {
+                    failures.push(format!(
+                        "{name}: regressed by {delta_pct:+.2}% (threshold: +{threshold_pct:.2}%)"
+                    ));
+                }
+            }
+        }
+    }
+
+    let table = lines.join("\n");
+    if !failures.is_empty() {
+        return Err(format!(
+            "{table}\n\nRegressions/missing:\n- {}",
+            failures.join("\n- ")
+        ));
+    }
+    Ok(table)
+}
+
+fn run_bench_check(opts: &BenchCheckOptions) -> Result<String, String> {
+    let current = collect_criterion_estimates(&opts.criterion_dir)?;
+    if current.is_empty() {
+        return Err(format!(
+            "no `**/new/estimates.json` files found under `{}`",
+            opts.criterion_dir.display()
+        ));
+    }
+
+    if opts.record {
+        let baseline = BenchBaseline {
+            threshold_pct: opts.threshold_pct,
+            benchmarks: current.clone(),
+        };
+        if let Some(parent) = opts.baseline_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+        }
+        let mut json = serde_json::to_string_pretty(&baseline)
+            .map_err(|e| format!("failed to serialize baseline JSON: {e}"))?;
+        json.push('\n');
+        fs::write(&opts.baseline_path, json)
+            .map_err(|e| format!("failed to write `{}`: {e}", opts.baseline_path.display()))?;
+        let table = evaluate_benchmarks(&current, &current, opts.threshold_pct)?;
+        return Ok(format!(
+            "Recorded {} benchmark baselines to `{}`.\n\n{table}",
+            current.len(),
+            opts.baseline_path.display()
+        ));
+    }
+
+    let raw = fs::read(&opts.baseline_path).map_err(|e| {
+        format!(
+            "failed to read baseline `{}`: {e}",
+            opts.baseline_path.display()
+        )
+    })?;
+    let baseline: BenchBaseline = serde_json::from_slice(&raw).map_err(|e| {
+        format!(
+            "failed to parse baseline `{}`: {e}",
+            opts.baseline_path.display()
+        )
+    })?;
+    evaluate_benchmarks(&baseline.benchmarks, &current, opts.threshold_pct)
+}
+
+fn run_ci() -> Result<(), String> {
+    println!("{}", run_check_dag()?);
+
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let checks: &[&[&str]] = &[
+        &["fmt", "--all", "--", "--check"],
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &["nextest", "run", "--workspace"],
+        &["deny", "check"],
+    ];
+
+    for cmd_args in checks {
+        println!(">>> cargo {}", cmd_args.join(" "));
+        let status = Command::new(&cargo)
+            .args(*cmd_args)
+            .status()
+            .map_err(|e| format!("failed to run `cargo {}`: {e}", cmd_args.join(" ")))?;
+        if !status.success() {
+            return Err(format!(
+                "`cargo {}` failed with status {status}",
+                cmd_args.join(" ")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical_graph() -> BTreeMap<String, BTreeSet<String>> {
+        let mut graph = BTreeMap::new();
+        for (crate_name, deps) in ALLOWED_DAG {
+            graph.insert(
+                (*crate_name).to_owned(),
+                deps.iter().map(|d| (*d).to_owned()).collect(),
+            );
+        }
+        graph.insert("xtask".to_owned(), BTreeSet::new());
+        graph
+    }
+
+    #[test]
+    fn canonical_19_crate_dag_passes() {
+        let res = validate_workspace_dag(&canonical_graph());
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+    }
+
+    #[test]
+    fn illegal_query_to_agg_edge_fails() {
+        let mut graph = canonical_graph();
+        graph
+            .get_mut("quorix-query")
+            .expect("quorix-query must exist")
+            .insert("quorix-agg".to_owned());
+        let err = validate_workspace_dag(&graph).expect_err("illegal edge must fail");
+        assert!(
+            err.contains("disallowed workspace dependency edge: `quorix-query` -> `quorix-agg`")
+        );
+        assert!(err.contains("cycle detected"));
+    }
+
+    #[test]
+    fn cycle_without_query_agg_still_fails() {
+        let mut graph = canonical_graph();
+        graph
+            .get_mut("quorix-common")
+            .expect("quorix-common must exist")
+            .insert("quorix-storage".to_owned());
+        let err = validate_workspace_dag(&graph).expect_err("cycle must fail");
+        assert!(err.contains("cycle detected"));
+    }
+
+    #[test]
+    fn production_crate_depending_on_xtask_fails() {
+        let mut graph = canonical_graph();
+        graph
+            .get_mut("quorix-cli")
+            .expect("quorix-cli must exist")
+            .insert("xtask".to_owned());
+        let err = validate_workspace_dag(&graph).expect_err("xtask dep must fail");
+        assert!(err.contains("must not depend on `xtask`"));
+    }
+
+    #[test]
+    fn bench_check_at_threshold_boundary_passes() {
+        let baseline = BTreeMap::from([("bm25".to_owned(), 100.0)]);
+        let current = BTreeMap::from([("bm25".to_owned(), 105.0)]);
+        let table = evaluate_benchmarks(&baseline, &current, 5.0).expect("5.0% should pass");
+        assert!(table.contains("+5.00%"));
+        assert!(table.contains("| PASS |"));
+    }
+
+    #[test]
+    fn bench_check_regression_above_threshold_fails_with_exact_name_and_pct() {
+        let baseline = BTreeMap::from([("lucene10_bm25_scoring/score".to_owned(), 1000.0)]);
+        let current = BTreeMap::from([("lucene10_bm25_scoring/score".to_owned(), 1051.0)]);
+        let err = evaluate_benchmarks(&baseline, &current, 5.0).expect_err("5.1% must fail");
+        assert!(err.contains("lucene10_bm25_scoring/score"));
+        assert!(err.contains("+5.10%"));
+        assert!(err.contains("| FAIL |"));
+    }
+
+    #[test]
+    fn bench_check_improvement_passes() {
+        let baseline = BTreeMap::from([("simd_bp128_decode/bw".to_owned(), 200.0)]);
+        let current = BTreeMap::from([("simd_bp128_decode/bw".to_owned(), 180.0)]);
+        let table = evaluate_benchmarks(&baseline, &current, 5.0).expect("-10% should pass");
+        assert!(table.contains("-10.00%"));
+        assert!(table.contains("| PASS |"));
+    }
+
+    #[test]
+    fn bench_check_missing_benchmark_fails() {
+        let baseline = BTreeMap::from([
+            ("wal_group_commit/frame".to_owned(), 100.0),
+            ("priority_dfa_routing/mixed".to_owned(), 50.0),
+        ]);
+        let current = BTreeMap::from([("wal_group_commit/frame".to_owned(), 100.0)]);
+        let err = evaluate_benchmarks(&baseline, &current, 5.0).expect_err("missing must fail");
+        assert!(err.contains("priority_dfa_routing/mixed"));
+        assert!(err.contains("MISSING"));
+    }
+}
