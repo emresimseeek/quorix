@@ -374,7 +374,19 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         &self,
         cmd: RaftCommand,
     ) -> QuorixResult<openraft::raft::ClientWriteResponse<QuorixRaftTypeConfig>> {
-        match self.raft.client_write(cmd).await {
+        let written = match tokio::time::timeout(WRITE_DEADLINE, self.raft.client_write(cmd)).await
+        {
+            Ok(written) => written,
+            Err(_) => {
+                return Err(QuorixError::Timeout {
+                    reason: format!(
+                        "node {} did not commit the write within {WRITE_DEADLINE:?}; its commit status is unknown",
+                        self.node_id
+                    ),
+                });
+            }
+        };
+        match written {
             Ok(resp) => {
                 self.touch_leader_contact();
                 Ok(resp)
@@ -545,20 +557,43 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         catchup_timeout: Duration,
     ) -> QuorixResult<()> {
         self.require_leader()?;
-        let raft_id = node.node_id;
-        if as_voter {
-            self.join_cluster_manager(raft_id, node, catchup_timeout)
-                .await
-                .map(|_| ())
-        } else {
-            self.add_learner_only(raft_id, node).await
+        if node.node_id == 0
+            || node.rpc_addr.len() > MAX_JOIN_ADDR_LEN
+            || node.control_addr.len() > MAX_JOIN_ADDR_LEN
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: "join request has a zero node id or an address that is too long".to_owned(),
+            });
         }
+        let raft_id = node.node_id;
+        // The catch-up inside the join waits for the new node; bound the whole call.
+        let bound = catchup_timeout.saturating_add(Duration::from_secs(2));
+        let join = async {
+            if as_voter {
+                self.join_cluster_manager(raft_id, node, catchup_timeout)
+                    .await
+                    .map(|_| ())
+            } else {
+                self.add_learner_only(raft_id, node).await
+            }
+        };
+        tokio::time::timeout(bound, join).await.unwrap_or_else(|_| {
+            Err(QuorixError::Timeout {
+                reason: format!("node {raft_id} did not catch up within {bound:?}"),
+            })
+        })
     }
 
     /// Handles a request to remove a node from the Raft group (run on the leader). Safe to repeat.
     pub async fn handle_remove_request(&self, raft_id: u64) -> QuorixResult<()> {
         self.require_leader()?;
-        self.remove_member(raft_id).await
+        tokio::time::timeout(WRITE_DEADLINE, self.remove_member(raft_id))
+            .await
+            .unwrap_or_else(|_| {
+                Err(QuorixError::Timeout {
+                    reason: format!("removing node {raft_id} did not finish in {WRITE_DEADLINE:?}"),
+                })
+            })
     }
 
     fn require_leader(&self) -> QuorixResult<()> {
@@ -576,6 +611,11 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         Err(self.not_leader(metrics.current_leader, leader.as_ref()))
     }
 }
+
+/// Longest a single write waits for its commit (no quorum, partitioned leader).
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
+/// Longest address text accepted from a joining node.
+const MAX_JOIN_ADDR_LEN: usize = 1_024;
 
 /// Sends a delta to the node that leads the Raft group (supplied by the caller, for example
 /// over the node-to-node transport).

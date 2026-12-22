@@ -2126,8 +2126,9 @@ pub enum ClusterStateDelta {
         /// Node that left.
         node_id: NodeId,
     },
-    /// Removes an absent node from `data_order` so its copies are placed elsewhere. Rejected
-    /// while the node is present or holds the only in-sync copy of an index.
+    /// Forgets an absent node: it leaves `data_order` and the node table so its copies are placed
+    /// elsewhere. Rejected while the node is present or holds the only in-sync copy of an index;
+    /// an unknown node is a no-op.
     NodeReleased {
         /// Node to release.
         node_id: NodeId,

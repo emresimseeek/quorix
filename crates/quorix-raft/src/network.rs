@@ -47,6 +47,8 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
 pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1 << 20;
 /// Largest snapshot chunk a node accepts.
 pub const MAX_SNAPSHOT_CHUNK_BYTES: usize = 8 << 20;
+/// How long a half-received snapshot is kept without a new chunk.
+const SNAPSHOT_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
 /// Largest Raft message a node decodes.
 pub const MAX_RPC_BYTES: usize = 64 << 20;
 
@@ -715,6 +717,7 @@ impl TransportNetwork {
 // ---------------------------------------------------------------------------------------------
 
 struct Assembly {
+    touched: Instant,
     vote: QVote,
     last_log_id: Option<QLogId>,
     membership_json: Vec<u8>,
@@ -748,12 +751,16 @@ impl<S: StorageIo> RaftRpcServer<S> {
         match kind {
             RaftRpcKind::AppendEntries => {
                 let rpc = decode_append_request(body)?;
-                self.touch();
+                self.drop_stale_assembly();
                 let result = self
                     .raft
                     .append_entries(rpc)
                     .await
                     .map_err(io::Error::other)?;
+                // A leader with an outdated vote is not a leader this node has contact with.
+                if !matches!(result, Err(AppendError::HigherVote(_))) {
+                    self.touch();
+                }
                 Ok(encode_append_result(&result))
             }
             RaftRpcKind::Vote => {
@@ -776,6 +783,17 @@ impl<S: StorageIo> RaftRpcServer<S> {
                 Ok(encode_transfer_response(&resp))
             }
             RaftRpcKind::SnapshotChunk => self.handle_snapshot_chunk(body).await,
+        }
+    }
+
+    /// Forgets a half-received snapshot whose sender went quiet, so it cannot pin memory.
+    fn drop_stale_assembly(&self) {
+        if let Ok(mut slot) = self.assembly.try_lock()
+            && slot
+                .as_ref()
+                .is_some_and(|a| a.touched.elapsed() > SNAPSHOT_ASSEMBLY_TTL)
+        {
+            *slot = None;
         }
     }
 
@@ -802,6 +820,7 @@ impl<S: StorageIo> RaftRpcServer<S> {
         let mut slot = self.assembly.lock().await;
         if msg.offset == 0 {
             *slot = Some(Assembly {
+                touched: Instant::now(),
                 vote,
                 last_log_id,
                 membership_json: msg.membership_json.clone(),
@@ -831,6 +850,7 @@ impl<S: StorageIo> RaftRpcServer<S> {
             return Err(bad_data("snapshot chunk exceeds the announced length"));
         }
         assembly.buf.extend_from_slice(&msg.data);
+        assembly.touched = Instant::now();
 
         if !msg.last {
             return Ok(SnapshotReplyMsg {

@@ -545,19 +545,17 @@ impl ClusterState {
     }
 
     pub(super) fn apply_node_released(&self, node_id: NodeId) -> QuorixResult<StateTransition> {
-        let Some(known) = self.nodes.get(&node_id) else {
-            return Err(unknown_node(&node_id));
-        };
         let delta = ClusterStateDelta::NodeReleased {
             node_id: node_id.clone(),
+        };
+        let Some(known) = self.nodes.get(&node_id) else {
+            // Already released (the same delta sent again).
+            return Ok(self.unchanged_transition(delta));
         };
         if known.present {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("node [{node_id}] is present and cannot be released"),
             });
-        }
-        if !self.data_order.contains(&node_id) {
-            return Ok(self.unchanged_transition(delta));
         }
         let order: Vec<NodeId> = self
             .data_order
@@ -565,6 +563,8 @@ impl ClusterState {
             .filter(|n| **n != node_id)
             .cloned()
             .collect();
+        let mut nodes = (*self.nodes).clone();
+        nodes.remove(&node_id);
 
         // Drop the node from every index; an index with no other in-sync copy blocks the release.
         let mut placement = Placement::new(&self.nodes, &self.data_order, &self.indices);
@@ -589,12 +589,12 @@ impl ClusterState {
             indices: stripped.map_or_else(|| Arc::clone(&self.indices), Arc::new),
             ..self.clone()
         };
-        let indices = match base.reconcile_all(&self.nodes, &order) {
+        let indices = match base.reconcile_all(&nodes, &order) {
             Some(replaced) => Some(replaced),
             None if Arc::ptr_eq(&base.indices, &self.indices) => None,
             None => Some((*base.indices).clone()),
         };
-        self.membership_transition((*self.nodes).clone(), order, indices, delta)
+        self.membership_transition(nodes, order, indices, delta)
     }
 
     pub(super) fn apply_copy_event(

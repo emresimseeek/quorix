@@ -227,6 +227,17 @@ fn release_moves_wanted_copies_and_refuses_the_only_copy() {
         (1, Some("a".into()), strs(&["a"]), strs(&["c"]))
     );
 
+    // A released node is forgotten and may join again later at the end of the order.
+    assert!(state.node(&nid("b")).is_none());
+    let back = join(&state, "b");
+    assert_eq!(
+        back.data_order
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        strs(&["a", "c", "b"])
+    );
+
     // Releasing twice changes nothing.
     let again = state
         .apply_delta_pure(ClusterStateDelta::NodeReleased { node_id: nid("b") })
@@ -354,6 +365,42 @@ fn membership_deltas_are_safe_to_repeat() {
     );
     let unknown = state.apply_delta_pure(ClusterStateDelta::NodeLeft { node_id: nid("zz") });
     assert!(matches!(unknown, Err(QuorixError::ResourceNotFound { .. })));
+}
+
+#[test]
+fn repeat_safe_flags_match_what_a_second_application_does() {
+    let state = create(&join(&empty(), "a"), 1, 0);
+    let uuid = IndexUuid::from_bytes([1; 16]);
+
+    let create_again = ClusterStateDelta::CreateIndex {
+        uuid,
+        name: "index-1".to_owned(),
+        settings: IndexSettings::new(1, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+    };
+    assert!(create_again.is_repeat_safe());
+    let again = state.apply_delta_pure(create_again).expect("create twice");
+    assert!(!again.mutated);
+    assert_eq!(again.next_state, state);
+
+    // Another index under the same name is still refused.
+    let other = ClusterStateDelta::CreateIndex {
+        uuid: IndexUuid::from_bytes([2; 16]),
+        name: "index-1".to_owned(),
+        settings: IndexSettings::new(1, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+    };
+    assert!(matches!(
+        state.apply_delta_pure(other),
+        Err(QuorixError::ResourceAlreadyExists { .. })
+    ));
+
+    let delete = ClusterStateDelta::DeleteIndex { index_uuid: uuid };
+    assert!(!delete.is_repeat_safe());
+    let gone = step(&state, delete.clone());
+    assert!(gone.apply_delta_pure(delete).is_err());
 }
 
 #[test]
