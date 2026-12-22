@@ -288,7 +288,7 @@ async fn limit_on_running_searches_rejects_new_ones() {
     let rejected = rejected.json();
     assert_eq!(
         rejected["error"]["type"],
-        json!("es_rejected_execution_exception")
+        json!("rejected_execution_exception")
     );
     assert!(rejected["error"]["reason"].as_str().unwrap().starts_with(
         "Trying to create too many concurrent searches. Must be less than or equal to: [0]."

@@ -7,8 +7,8 @@ pub use hyper::{Method, Response, StatusCode};
 
 mod access;
 pub mod admin_handler;
-mod by_query;
 mod async_search;
+mod by_query;
 pub mod cat_list;
 pub mod cat_list_handler;
 pub mod cluster_alloc_handler;

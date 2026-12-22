@@ -5112,10 +5112,10 @@ impl<'a> AggParser<'a> {
     }
 
     fn read_i64_value(&mut self, field_name: &str) -> QuorixResult<i64> {
-        let b = self
-            .peek_ws()
+        let first = self
+            .skip_ws()
             .ok_or_else(|| self.error_at_prev(format!("expected integer for [{field_name}]")))?;
-        let raw = self.read_number_raw(b)?;
+        let raw = self.read_number_raw(first)?;
         raw.parse::<i64>()
             .map_err(|_| self.error_at_prev(format!("invalid integer [{raw}] for [{field_name}]")))
     }
@@ -5860,8 +5860,8 @@ impl<'a> AggParser<'a> {
             self.expect_byte(b':', "sampler")?;
             match key.as_str() {
                 "shard_size" => {
-                    let v = self.read_u64_value("shard_size")?;
-                    shard_size = Some(v as usize);
+                    let v = self.read_i64_value("shard_size")?;
+                    shard_size = Some(usize::try_from(v).unwrap_or(0));
                 }
                 other => {
                     return Err(names::parsing(format!(
@@ -5873,7 +5873,9 @@ impl<'a> AggParser<'a> {
         }
         if shard_size == Some(0) {
             return Err(QuorixError::IllegalArgument {
-                reason: "sampler [shard_size] must be > 0".to_owned(),
+                reason: "numHits must be > 0; please use TotalHitCountCollectorManager if you \
+                         just need the total hit count"
+                    .to_owned(),
             });
         }
         Ok(SamplerSpec {
@@ -5948,9 +5950,10 @@ impl<'a> AggParser<'a> {
                 reason: "diversified_sampler [shard_size] must be > 0".to_owned(),
             });
         }
-        if max_docs_per_value == Some(0) {
+        if field.is_none() {
             return Err(QuorixError::IllegalArgument {
-                reason: "diversified_sampler [max_docs_per_value] must be > 0".to_owned(),
+                reason: "Required one of fields [field, script], but none were specified. "
+                    .to_owned(),
             });
         }
         Ok(DiversifiedSamplerSpec {

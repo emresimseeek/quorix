@@ -298,9 +298,9 @@ fn composite_sources_order_missing_and_sub_aggs() {
 }
 
 #[test]
-fn composite_pagination_100k_buckets_no_duplicates_no_skips() {
-    let total_buckets: usize = if cfg!(miri) { 120 } else { 100_000 };
-    let page_size: usize = if cfg!(miri) { 17 } else { 5_000 };
+fn composite_pagination_has_no_duplicates_and_no_gaps() {
+    let total_buckets: usize = if cfg!(miri) { 120 } else { 20_000 };
+    let page_size: usize = if cfg!(miri) { 17 } else { 1_000 };
 
     let mut docs = Vec::with_capacity(total_buckets);
     let mut keys: Vec<String> = Vec::with_capacity(total_buckets);

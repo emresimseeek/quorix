@@ -6,12 +6,12 @@
 //! `EffectiveLiveDocs = live_docs & dls_bitset` and FLS).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
 use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
-use quorix_index::{ColumnKind, SegmentReader};
+use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{
     AnalyzerRegistry, MICRO_BATCH_DOCS, Query, QueryExecOptions, SelectionMask,
     execute_query_to_bitset,
@@ -464,40 +464,111 @@ pub fn execute_global_agg(
     })
 }
 
-/// Min-heap wrapper keeping the top-`k` `(score DESC, doc_id ASC)` entries.
+/// A document that competes for a place in a sample. The best one (highest score, then first in
+/// the shard) orders first.
 #[derive(Debug, Clone, Copy)]
-struct ScoredDoc {
+struct SampledDoc {
     score: f32,
+    segment: usize,
     doc_id: u32,
 }
 
-impl PartialEq for ScoredDoc {
+impl PartialEq for SampledDoc {
     fn eq(&self, other: &Self) -> bool {
-        self.score.to_bits() == other.score.to_bits() && self.doc_id == other.doc_id
+        self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for ScoredDoc {}
+impl Eq for SampledDoc {}
 
-impl PartialOrd for ScoredDoc {
+impl PartialOrd for SampledDoc {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for ScoredDoc {
+impl Ord for SampledDoc {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed for `BinaryHeap` (min-heap on score, max-heap on doc_id so worst is on top).
-        let s_cmp = other.score.total_cmp(&self.score);
-        if s_cmp != Ordering::Equal {
-            return s_cmp;
-        }
-        self.doc_id.cmp(&other.doc_id)
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.segment.cmp(&other.segment))
+            .then_with(|| self.doc_id.cmp(&other.doc_id))
     }
 }
 
-/// Executes a `sampler` bucket aggregation selecting the top `shard_size` scored documents per
-/// shard/segment.
+/// Visits every matching document of all segments with its score.
+fn for_each_scored_doc<F, S>(
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    fill_mask: &mut F,
+    score_for_doc: &mut S,
+    mut visit: impl FnMut(SampledDoc) -> QuorixResult<()>,
+) -> QuorixResult<()>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+    S: FnMut(usize, u32) -> f32,
+{
+    let mut mask = SelectionMask::new_empty();
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let max_doc = segment.effective_live_docs(sec).max_doc();
+        for base_doc in (0..max_doc).step_by(MICRO_BATCH_DOCS) {
+            mask.clear_all();
+            fill_mask(seg_idx, base_doc, &mut mask);
+            let rem = (max_doc - base_doc) as usize;
+            if rem < MICRO_BATCH_DOCS {
+                mask.mask_tail(rem);
+            }
+            let (words, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+            if active == 0 {
+                continue;
+            }
+            for (w_idx, mut word) in words.into_iter().enumerate() {
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let doc_id = base_doc + (w_idx * 64 + bit) as u32;
+                    visit(SampledDoc {
+                        score: score_for_doc(seg_idx, doc_id),
+                        segment: seg_idx,
+                        doc_id,
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the sub-aggregations over the sampled documents.
+fn sample_result(
+    sample: impl Iterator<Item = SampledDoc>,
+    sub_aggs: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+) -> QuorixResult<SingleBucketResult> {
+    let mut per_seg = vec![Vec::new(); segments.len()];
+    let mut doc_count = 0_u64;
+    for doc in sample {
+        per_seg[doc.segment].push(doc.doc_id);
+        doc_count += 1;
+    }
+    for docs in &mut per_seg {
+        docs.sort_unstable();
+    }
+    let sub_aggs = if !sub_aggs.is_empty() && doc_count > 0 {
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(SingleBucketResult {
+        doc_count,
+        sub_aggs,
+    })
+}
+
+/// Executes a `sampler` bucket aggregation over the `shard_size` best documents of the shard.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_sampler_agg<F, S>(
     spec: &SamplerSpec,
@@ -514,71 +585,112 @@ where
     S: FnMut(usize, u32) -> f32,
 {
     let shard_size = spec.shard_size.unwrap_or(DEFAULT_SAMPLER_SHARD_SIZE);
-    tracker.reserve((shard_size as u64).saturating_mul(16))?;
+    tracker.reserve((shard_size as u64).saturating_mul(size_of::<SampledDoc>() as u64))?;
 
-    let mut per_seg = vec![Vec::new(); segments.len()];
-    let mut doc_count = 0_u64;
-    let mut mask = SelectionMask::new_empty();
-
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::new();
-        let max_doc = segment.effective_live_docs(sec).max_doc();
-        let mut base_doc = 0_u32;
-
-        while base_doc < max_doc {
-            mask.clear_all();
-            fill_mask(seg_idx, base_doc, &mut mask);
-            let rem = (max_doc - base_doc) as usize;
-            if rem < MICRO_BATCH_DOCS {
-                mask.mask_tail(rem);
-            }
-            let (eff, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
-            if active > 0 {
-                for (w_idx, mut word) in eff.into_iter().enumerate() {
-                    while word != 0 {
-                        let bit = word.trailing_zeros() as usize;
-                        word &= word - 1;
-                        let doc_id = base_doc + (w_idx * 64 + bit) as u32;
-                        let score = score_for_doc(seg_idx, doc_id);
-                        let candidate = ScoredDoc { score, doc_id };
-                        if heap.len() < shard_size {
-                            heap.push(candidate);
-                        } else if let Some(worst) = heap.peek()
-                            && candidate < *worst
-                        {
-                            heap.pop();
-                            heap.push(candidate);
-                        }
-                    }
-                }
-            }
-            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                break;
-            };
-            base_doc = next;
+    // The worst document of the sample is on top.
+    let mut heap: BinaryHeap<SampledDoc> = BinaryHeap::new();
+    for_each_scored_doc(segments, sec, fill_mask, score_for_doc, |doc| {
+        if heap.len() < shard_size {
+            heap.push(doc);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && doc < *worst
+        {
+            *worst = doc;
         }
-
-        let mut docs: Vec<u32> = heap.into_iter().map(|sd| sd.doc_id).collect();
-        docs.sort_unstable();
-        doc_count += docs.len() as u64;
-        per_seg[seg_idx] = docs;
-    }
-
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
-    } else {
-        BTreeMap::new()
-    };
-
-    Ok(SingleBucketResult {
-        doc_count,
-        sub_aggs: sub_res,
-    })
+        Ok(())
+    })?;
+    sample_result(heap.into_iter(), sub_aggs, segments, sec, breaker)
 }
 
-/// Executes a `diversified_sampler` bucket aggregation selecting up to `shard_size` top-scored
-/// documents per shard while capping each distinct value of `spec.field` at
-/// `max_docs_per_value`.
+/// Value that limits how often similar documents are sampled. Documents without a value share
+/// one key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum SampleKey {
+    Missing,
+    Number(i64),
+    Term(Vec<u8>),
+}
+
+fn sample_key(dv: Option<&ScopedDocValues<'_>>, doc_id: u32) -> QuorixResult<SampleKey> {
+    fn single<T>(
+        mut values: impl Iterator<Item = T>,
+        key: impl Fn(T) -> SampleKey,
+    ) -> QuorixResult<SampleKey> {
+        let Some(value) = values.next() else {
+            return Ok(SampleKey::Missing);
+        };
+        if values.next().is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Sample diversifying key must be a single valued-field".to_owned(),
+            });
+        }
+        Ok(key(value))
+    }
+    let Some(dv) = dv else {
+        return Ok(SampleKey::Missing);
+    };
+    match dv.column_kind() {
+        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+            single(dv.iter_doc_values_i64(doc_id)?, SampleKey::Number)
+        }
+        ColumnKind::NumericU64 => single(dv.iter_doc_values_u64(doc_id)?, |v| {
+            SampleKey::Number(v.cast_signed())
+        }),
+        // Fractions are cut off, as in OpenSearch.
+        ColumnKind::NumericF64 => single(dv.iter_doc_values_f64(doc_id)?, |v| {
+            SampleKey::Number(v as i64)
+        }),
+        ColumnKind::Boolean => single(dv.iter_doc_values_bool(doc_id)?, |v| {
+            SampleKey::Number(i64::from(v))
+        }),
+        _ => single(dv.doc_terms(doc_id)?.into_iter(), SampleKey::Term),
+    }
+}
+
+/// The best documents of a shard with at most `max_per_key` documents per key.
+struct DiverseSample {
+    size: usize,
+    max_per_key: usize,
+    best: BTreeMap<SampledDoc, SampleKey>,
+    per_key: HashMap<SampleKey, BTreeSet<SampledDoc>>,
+}
+
+impl DiverseSample {
+    /// Whether the sample is full and `doc` is worse than all of its documents.
+    fn rejects(&self, doc: &SampledDoc) -> bool {
+        self.best.len() >= self.size
+            && self
+                .best
+                .last_key_value()
+                .is_none_or(|(worst, _)| doc > worst)
+    }
+
+    fn insert(&mut self, doc: SampledDoc, key: SampleKey) {
+        let of_key = self.per_key.entry(key.clone()).or_default();
+        if of_key.len() >= self.max_per_key {
+            if of_key.last().is_none_or(|worst| doc > *worst) {
+                return;
+            }
+            if let Some(worst) = of_key.pop_last() {
+                self.best.remove(&worst);
+            }
+        }
+        of_key.insert(doc);
+        self.best.insert(doc, key);
+        if self.best.len() > self.size
+            && let Some((worst, key)) = self.best.pop_last()
+            && let Some(of_key) = self.per_key.get_mut(&key)
+        {
+            of_key.remove(&worst);
+            if of_key.is_empty() {
+                self.per_key.remove(&key);
+            }
+        }
+    }
+}
+
+/// Executes a `diversified_sampler` bucket aggregation over the `shard_size` best documents of
+/// the shard, with at most `max_docs_per_value` documents for each value of `spec.field`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_diversified_sampler_agg<F, S>(
     spec: &DiversifiedSamplerSpec,
@@ -594,164 +706,99 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
     S: FnMut(usize, u32) -> f32,
 {
-    let Some(ref field) = spec.field else {
-        return execute_sampler_agg(
-            &SamplerSpec {
-                shard_size: spec.shard_size,
-            },
-            sub_aggs,
-            segments,
-            sec,
-            breaker,
-            tracker,
-            fill_mask,
-            score_for_doc,
-        );
-    };
-
     let shard_size = spec.shard_size.unwrap_or(DEFAULT_SAMPLER_SHARD_SIZE);
-    let max_per_value = spec
-        .max_docs_per_value
-        .unwrap_or(DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE);
-    tracker.reserve((shard_size as u64).saturating_mul(24))?;
+    let columns: Vec<Option<ScopedDocValues<'_>>> = segments
+        .iter()
+        .map(|segment| {
+            let field = spec.field.as_deref()?;
+            segment.agg_doc_values(segment.field_id_by_name(field, sec)?, sec)
+        })
+        .collect();
+    let mut sample = DiverseSample {
+        size: shard_size,
+        max_per_key: spec
+            .max_docs_per_value
+            .unwrap_or(DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE),
+        best: BTreeMap::new(),
+        per_key: HashMap::new(),
+    };
+    tracker.reserve((shard_size as u64).saturating_mul(4 * size_of::<SampledDoc>() as u64))?;
 
-    let mut per_seg = vec![Vec::new(); segments.len()];
-    let mut doc_count = 0_u64;
-    let mut mask = SelectionMask::new_empty();
-
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let mut candidates: Vec<ScoredDoc> = Vec::new();
-        let max_doc = segment.effective_live_docs(sec).max_doc();
-        let mut base_doc = 0_u32;
-
-        while base_doc < max_doc {
-            mask.clear_all();
-            fill_mask(seg_idx, base_doc, &mut mask);
-            let rem = (max_doc - base_doc) as usize;
-            if rem < MICRO_BATCH_DOCS {
-                mask.mask_tail(rem);
+    // A field that no segment has cannot tell documents apart; the sample stays empty.
+    if sample.max_per_key > 0 && columns.iter().any(Option::is_some) {
+        for_each_scored_doc(segments, sec, fill_mask, score_for_doc, |doc| {
+            if !sample.rejects(&doc) {
+                let key = sample_key(columns[doc.segment].as_ref(), doc.doc_id)?;
+                sample.insert(doc, key);
             }
-            let (eff, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
-            if active > 0 {
-                for (w_idx, mut word) in eff.into_iter().enumerate() {
-                    while word != 0 {
-                        let bit = word.trailing_zeros() as usize;
-                        word &= word - 1;
-                        let doc_id = base_doc + (w_idx * 64 + bit) as u32;
-                        let score = score_for_doc(seg_idx, doc_id);
-                        candidates.push(ScoredDoc { score, doc_id });
-                    }
-                }
-            }
-            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                break;
+            Ok(())
+        })?;
+    }
+    sample_result(sample.best.into_keys(), sub_aggs, segments, sec, breaker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(
+        size: usize,
+        max_per_key: usize,
+        docs: &[(f32, usize, u32, &str)],
+    ) -> Vec<(usize, u32)> {
+        let mut sample = DiverseSample {
+            size,
+            max_per_key,
+            best: BTreeMap::new(),
+            per_key: HashMap::new(),
+        };
+        for &(score, segment, doc_id, key) in docs {
+            let doc = SampledDoc {
+                score,
+                segment,
+                doc_id,
             };
-            base_doc = next;
-        }
-
-        // Sort highest score first, then doc_id ascending.
-        candidates.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-
-        let dv_opt = segment
-            .field_id_by_name(field, sec)
-            .and_then(|id| segment.agg_doc_values(id, sec));
-        let mut doc_keys: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
-        if let Some(ref dv) = dv_opt {
-            let mut full_base = 0_u32;
-            while full_base < max_doc {
-                let mut batch_mask = SelectionMask::new_empty();
-                fill_mask(seg_idx, full_base, &mut batch_mask);
-                let rem = (max_doc - full_base) as usize;
-                if rem < MICRO_BATCH_DOCS {
-                    batch_mask.mask_tail(rem);
-                }
-                let (eff, active) =
-                    effective_mask_1024(segment.as_ref(), sec, full_base, &batch_mask);
-                if active > 0 {
-                    match dv.column_kind() {
-                        ColumnKind::SortedKeyword => {
-                            let mut scratch = Vec::with_capacity(32);
-                            let _ = dv.for_each_batch_1024_ordinals(full_base, &eff, |d, ord| {
-                                scratch.clear();
-                                if let Ok(true) = dv.decode_ord_into(ord, &mut scratch) {
-                                    doc_keys.entry(d).or_default().push(scratch.clone());
-                                }
-                            });
-                        }
-                        ColumnKind::NumericI64 => {
-                            let _ = dv.for_each_batch_1024_i64(full_base, &eff, |d, vals| {
-                                doc_keys
-                                    .entry(d)
-                                    .or_default()
-                                    .extend(vals.iter().map(|v| v.to_le_bytes().to_vec()));
-                            });
-                        }
-                        ColumnKind::NumericU64 => {
-                            let _ = dv.for_each_batch_1024_u64(full_base, &eff, |d, vals| {
-                                doc_keys
-                                    .entry(d)
-                                    .or_default()
-                                    .extend(vals.iter().map(|v| v.to_le_bytes().to_vec()));
-                            });
-                        }
-                        ColumnKind::NumericF64 => {
-                            let _ = dv.for_each_batch_1024_f64(full_base, &eff, |d, vals| {
-                                doc_keys.entry(d).or_default().extend(
-                                    vals.iter().map(|v| v.to_bits().to_le_bytes().to_vec()),
-                                );
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(next) = full_base.checked_add(MICRO_BATCH_DOCS as u32) else {
-                    break;
-                };
-                full_base = next;
-            }
-        }
-
-        let mut value_counts: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut selected = Vec::with_capacity(shard_size.min(candidates.len()));
-        for cand in candidates {
-            if selected.len() >= shard_size {
-                break;
-            }
-            if let Some(keys) = doc_keys.get(&cand.doc_id)
-                && !keys.is_empty()
-            {
-                let allowed = keys
-                    .iter()
-                    .all(|k| value_counts.get(k).copied().unwrap_or(0) < max_per_value);
-                if allowed {
-                    for k in keys {
-                        *value_counts.entry(k.clone()).or_insert(0) += 1;
-                    }
-                    selected.push(cand.doc_id);
-                }
+            let key = if key.is_empty() {
+                SampleKey::Missing
             } else {
-                // Document missing the diversification field: still eligible.
-                selected.push(cand.doc_id);
+                SampleKey::Term(key.as_bytes().to_vec())
+            };
+            if !sample.rejects(&doc) {
+                sample.insert(doc, key);
             }
         }
-
-        selected.sort_unstable();
-        doc_count += selected.len() as u64;
-        per_seg[seg_idx] = selected;
+        sample
+            .best
+            .into_keys()
+            .map(|d| (d.segment, d.doc_id))
+            .collect()
     }
 
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
-    } else {
-        BTreeMap::new()
-    };
+    #[test]
+    fn a_diverse_sample_keeps_the_best_documents_of_every_key_over_all_segments() {
+        let docs = [
+            (1.0, 0, 0, "a"),
+            (3.0, 0, 1, "a"),
+            (2.0, 1, 0, "a"),
+            (2.0, 1, 1, "b"),
+            (0.5, 1, 2, ""),
+            (4.0, 2, 0, ""),
+            (0.1, 2, 1, "c"),
+        ];
+        assert_eq!(sample(10, 1, &docs), [(2, 0), (0, 1), (1, 1), (2, 1)]);
+        assert_eq!(sample(3, 1, &docs), [(2, 0), (0, 1), (1, 1)]);
+        assert_eq!(sample(3, 2, &docs), [(2, 0), (0, 1), (1, 0)]);
+        assert_eq!(sample(2, 9, &docs), [(2, 0), (0, 1)]);
+    }
 
-    Ok(SingleBucketResult {
-        doc_count,
-        sub_aggs: sub_res,
-    })
+    #[test]
+    fn equal_scores_keep_the_first_documents() {
+        let docs = [
+            (1.0, 0, 5, "a"),
+            (1.0, 0, 6, "b"),
+            (1.0, 1, 0, "c"),
+            (1.0, 1, 1, "a"),
+        ];
+        assert_eq!(sample(2, 1, &docs), [(0, 5), (0, 6)]);
+    }
 }

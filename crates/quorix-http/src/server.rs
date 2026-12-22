@@ -686,6 +686,8 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             || reason.starts_with("script score function must not produce negative scores")
             || reason.ends_with("doesn't support formats.")
             || reason.starts_with("Unrecognized geometry format [")
+            || reason.starts_with("numHits must be > 0;")
+            || reason == "Sample diversifying key must be a single valued-field"
             || reason.starts_with("subsetFreq > supersetFreq")
             || reason.starts_with("subsetSize > supersetSize")
             || reason.starts_with("supersetFreq - subsetFreq > supersetSize - subsetSize")

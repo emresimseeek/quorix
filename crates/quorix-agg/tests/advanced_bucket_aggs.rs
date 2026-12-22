@@ -320,11 +320,21 @@ fn rare_terms_bounds_validation_sorting_and_circuit_breaker() {
     // Reject max_doc_count == 0 and > 100 matching OpenSearch limits.
     let err_zero = parse_aggs(r#"{"r":{"rare_terms":{"field":"category","max_doc_count":0}}}"#)
         .expect_err("max_doc_count=0 must fail");
-    assert!(matches!(err_zero, QuorixError::IllegalArgument { .. }));
+    assert!(
+        err_zero
+            .to_string()
+            .contains("[rare_terms] failed to parse field [max_doc_count]"),
+        "{err_zero}"
+    );
 
     let err_over = parse_aggs(r#"{"r":{"rare_terms":{"field":"category","max_doc_count":101}}}"#)
         .expect_err("max_doc_count=101 must fail");
-    assert!(matches!(err_over, QuorixError::IllegalArgument { .. }));
+    assert!(
+        err_over
+            .to_string()
+            .contains("[rare_terms] failed to parse field [max_doc_count]"),
+        "{err_over}"
+    );
 
     let seg = build_segment(2, &sample_docs(), None);
     let sec = SecurityContext::unrestricted();

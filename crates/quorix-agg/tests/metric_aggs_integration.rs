@@ -204,9 +204,11 @@ fn zero_dom_parser_parses_all_8_metrics_and_nested_aggs() {
                 && s.weight.missing == Some(1.0)
     ));
 
-    // Error cases with line/col coordinates.
     let bad = parse_aggs("{\n  \"x\": { \"bogus\": { \"field\": \"p\" } }\n}").unwrap_err();
-    assert!(matches!(bad, QuorixError::Parsing { line: Some(2), .. }));
+    assert!(
+        matches!(bad, QuorixError::Parsing { line: Some(2), .. }),
+        "{bad:?}"
+    );
 
     let missing_field = parse_aggs(r#"{"x": {"avg": {}}}"#).unwrap_err();
     assert!(matches!(missing_field, QuorixError::Parsing { .. }));
