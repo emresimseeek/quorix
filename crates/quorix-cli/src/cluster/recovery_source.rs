@@ -26,7 +26,7 @@ use super::repl_wire::{
     RecoveryReadReply, RecoveryReadRequest, RecoveryReleaseReply, RecoveryReleaseRequest,
     RecoveryStartReply, RecoveryStartRequest,
 };
-use super::tracker::{NO_CHECKPOINT, Phase, ShardTracker, TrackerRefusal, Trackers};
+use super::tracker::{NO_CHECKPOINT, Phase, RecoveryPhase, ShardTracker, TrackerRefusal, Trackers};
 
 /// Sources a node serves at the same time, at most.
 const MAX_SOURCES: usize = 256;
@@ -499,30 +499,39 @@ impl RecoveryService {
                 reason: format!("the recovery of [{name}] runs in term [{}]", live.term),
             });
         }
-        let verdict = {
-            // New writes wait; the ones in flight end. Writes go on to the copy afterwards
-            // because it stays in the set of copies until the state shows it in sync.
-            let _block = live.tracker.block_writes();
-            let limit = deadline.min(Instant::now() + FINALIZE_BLOCK_LIMIT);
-            let drained = wait_for_no_writes(&live.tracker, limit).await;
-            let primary_local = self.engine.checkpoints(&live.uuid)?.local;
-            live.tracker
-                .record_checkpoint(&live.target, request.local_checkpoint);
-            if drained {
-                judge(request.local_checkpoint, primary_local)
-            } else {
-                CatchUp::Behind {
-                    needed: primary_local,
-                }
+        // New writes wait from the check until the copy is in the state: a write that failed
+        // to reach the copy in between would cancel its recovery after the check and the copy
+        // would join the set without that operation.
+        let block = live.tracker.block_writes();
+        let limit = deadline.min(Instant::now() + FINALIZE_BLOCK_LIMIT);
+        let drained = wait_for_no_writes(&live.tracker, limit).await;
+        let primary_local = self.engine.checkpoints(&live.uuid)?.local;
+        live.tracker
+            .record_checkpoint(&live.target, request.local_checkpoint);
+        let verdict = if drained {
+            judge(request.local_checkpoint, primary_local)
+        } else {
+            CatchUp::Behind {
+                needed: primary_local,
             }
         };
         if let CatchUp::Behind { needed } = verdict {
+            drop(block);
             return Ok(RecoveryFinalizeReply {
                 started: false,
                 global_checkpoint: live.tracker.global_checkpoint(),
                 needed_checkpoint: needed,
                 fault: None,
             });
+        }
+        if live
+            .tracker
+            .recovering_copies()
+            .iter()
+            .all(|(node, copy)| *node != live.target || copy.phase != RecoveryPhase::Started)
+        {
+            drop(block);
+            return Err(not_primary(&name));
         }
         let delta = ClusterStateDelta::CopyStarted {
             index_uuid: live.uuid,
@@ -533,10 +542,13 @@ impl RecoveryService {
             .saturating_duration_since(Instant::now())
             .min(self.core.settings.manager_timeout)
             .max(Duration::from_millis(1));
-        self.core
+        let committed = self
+            .core
             .raft
             .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
-            .await?;
+            .await;
+        drop(block);
+        committed?;
         Ok(RecoveryFinalizeReply {
             started: true,
             global_checkpoint: live.tracker.global_checkpoint(),

@@ -109,6 +109,9 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
             false,
         ));
     }
+    if let Some(gate) = core.gate.get() {
+        gate.admit(&call.peer.node_id, &call.method).await?;
+    }
     match call.method.as_str() {
         METHOD_RAFT => raft_message(core, call).await,
         METHOD_DISCOVER => discover(core, call).await,

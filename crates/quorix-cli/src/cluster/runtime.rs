@@ -54,6 +54,17 @@ impl ClusterRuntime {
         Self { core, stop, tasks }
     }
 
+    /// A receiver that turns `true` when the runtime stops.
+    #[must_use]
+    pub fn stop_signal(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    /// Hands a task to the runtime: it is ended together with the other tasks.
+    pub fn adopt(&mut self, task: JoinHandle<()>) {
+        self.tasks.push(task);
+    }
+
     /// The core of the node.
     #[must_use]
     pub fn core(&self) -> &Arc<ClusterCore> {

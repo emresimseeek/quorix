@@ -39,6 +39,18 @@ pub trait NodeCallHandler: Send + Sync {
     fn handle(&self, call: NodeCallContext) -> BoxFuture<'_, Result<(), NodeCallError>>;
 }
 
+/// Decides about every call that reaches this node before a handler sees it: it may refuse the
+/// call, or hold it until the caller's deadline ends the handler. No gate is set in production;
+/// the tests of the cluster use it to cut and delay links on command.
+pub trait CallGate: Send + Sync {
+    /// Lets the call from `from` pass (`Ok`) or refuses it.
+    fn admit<'a>(
+        &'a self,
+        from: &'a NodeId,
+        method: &'a str,
+    ) -> BoxFuture<'a, Result<(), NodeCallError>>;
+}
+
 /// Handlers of node calls by method prefix; the longest matching prefix wins.
 #[derive(Default)]
 pub struct MethodTable {
@@ -87,6 +99,8 @@ pub struct ClusterCore {
     pub rpc: RaftRpcServer<NativeStorageIo>,
     /// Handlers of other method families.
     pub methods: MethodTable,
+    /// Optional filter of incoming calls.
+    pub gate: OnceLock<Arc<dyn CallGate>>,
     /// Client of the internal HTTP listener, set when the listener is bound.
     pub local_http: OnceLock<LocalHttp>,
     /// Sends state changes to the leader.
@@ -240,6 +254,7 @@ impl ClusterCore {
             raft,
             rpc,
             methods: MethodTable::default(),
+            gate: OnceLock::new(),
             local_http: OnceLock::new(),
             forwarder,
             logger,

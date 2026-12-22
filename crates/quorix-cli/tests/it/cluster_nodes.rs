@@ -1,121 +1,11 @@
 //! Three nodes of one cluster in one process, on real sockets and real files.
 
-use std::future::Future;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use quorix_cli::{QuorixNode, http_request};
 
-use quorix_cli::config::FollowerCheckConfig;
-use quorix_cli::{NodeConfig, QuorixNode, http_request};
-
-const WAIT: Duration = Duration::from_secs(90);
-const GRACE: Duration = Duration::from_secs(10);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "quorix-cluster-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Fixed ports of a node, so that a restarted node comes back on its addresses.
-#[derive(Clone, Copy, Default)]
-struct Ports {
-    control: u16,
-    data: u16,
-}
-
-fn config(name: &str, dir: &TempDir, seeds: Vec<String>, ports: Ports) -> NodeConfig {
-    NodeConfig {
-        cluster_name: "test-cluster".to_owned(),
-        node_name: name.to_owned(),
-        http_port: 0,
-        transport_port: ports.data,
-        transport_control_port: ports.control,
-        path_data: vec![dir.0.join(name)],
-        discovery_seed_hosts: seeds,
-        initial_cluster_manager_nodes: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
-        follower_check: FollowerCheckConfig {
-            interval: Duration::from_millis(200),
-            timeout: Duration::from_secs(2),
-            retry_count: 2,
-        },
-        node_left_delay: Duration::from_secs(600),
-        ..NodeConfig::default()
-    }
-}
-
-async fn wait_for<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !check().await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "gave up waiting for: {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-fn ports_of(node: &QuorixNode) -> Ports {
-    let core = node.cluster_core().expect("clustered node");
-    Ports {
-        control: core.transport.control_addr().port(),
-        data: core.transport.data_addr().port(),
-    }
-}
-
-fn seed_of(node: &QuorixNode) -> String {
-    format!("127.0.0.1:{}", ports_of(node).control)
-}
-
-/// `true` when the node's own state lists `count` present nodes and a leader is known.
-fn formed(node: &QuorixNode, count: usize) -> bool {
-    let core = node.cluster_core().expect("clustered node");
-    let state = core.state();
-    core.leader_id().is_some() && state.nodes.values().filter(|n| n.present).count() == count
-}
-
-async fn start_cluster(dir: &TempDir) -> (QuorixNode, QuorixNode, QuorixNode) {
-    let a = QuorixNode::start(config("a", dir, Vec::new(), Ports::default()))
-        .await
-        .expect("start a");
-    let seed = seed_of(&a);
-    let b = QuorixNode::start(config("b", dir, vec![seed.clone()], Ports::default()))
-        .await
-        .expect("start b");
-    let c = QuorixNode::start(config("c", dir, vec![seed], Ports::default()))
-        .await
-        .expect("start c");
-    (a, b, c)
-}
-
-async fn stop(node: QuorixNode) {
-    node.shutdown_gracefully(GRACE).await.expect("shutdown");
-}
-
-fn addr(node: &QuorixNode) -> SocketAddr {
-    node.local_addr()
-}
+use super::cluster_support::{
+    Ports, TempDir, addr, config, formed, free_port, ports_of, seed_of, start_cluster, stop,
+    wait_for,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nodes_find_each_other_and_share_changes() {
@@ -200,14 +90,6 @@ async fn nodes_may_start_in_any_order() {
     stop(c).await;
     stop(b).await;
     stop(a).await;
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
