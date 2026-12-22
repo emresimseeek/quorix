@@ -113,6 +113,12 @@ pub trait SegmentReader: Send + Sync {
         None
     }
 
+    /// Comma-separated normalizer filter list of the `keyword` field `field_id`, if it has a
+    /// `normalizer`. Query literals on the field are normalized with it.
+    fn keyword_normalizer(&self, _field_id: FieldId, _sec: &SecurityContext) -> Option<String> {
+        None
+    }
+
     /// Per-shard salt of `random_score` (`index name hash << 10 | shard id`), `0` when unknown.
     fn random_score_salt(&self) -> i32 {
         0
@@ -973,6 +979,8 @@ struct QsegSegmentInner {
     field_aliases: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
     /// `field path -> mapped date format` of `date` fields with an explicit `format`.
     date_formats: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
+    /// `field path -> normalizer filter list` of the mapping's normalized `keyword` fields.
+    keyword_normalizers: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
     /// Shard salt mixed into `random_score` seeds.
     random_score_salt: std::sync::atomic::AtomicI32,
     bkd_fields: BTreeSet<u32>,
@@ -1248,6 +1256,9 @@ impl QsegSegmentInner {
             scaled_fields: crate::arc_swap::ArcSwap::from_pointee(Vec::new()),
             field_aliases: crate::arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()),
             date_formats: crate::arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()),
+            keyword_normalizers: crate::arc_swap::ArcSwap::from_pointee(
+                std::collections::BTreeMap::new(),
+            ),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
             bkd_fields,
             bkd_nd_fields,
@@ -1493,6 +1504,17 @@ impl QsegSegmentReader {
     /// used to render their values and bucket keys. Shared by all clones of this reader.
     pub fn set_date_formats(&self, formats: &std::collections::BTreeMap<String, String>) {
         self.inner.date_formats.store(Arc::new(formats.clone()));
+    }
+
+    /// Declares the normalizer filter lists of the mapping's normalized `keyword` fields
+    /// (`field path -> filters`). Shared by all clones of this reader.
+    pub fn set_keyword_normalizers(
+        &self,
+        normalizers: &std::collections::BTreeMap<String, String>,
+    ) {
+        self.inner
+            .keyword_normalizers
+            .store(Arc::new(normalizers.clone()));
     }
 
     /// Panicking convenience wrapper around [`Self::try_with_live_docs`] for validated `.del`
@@ -1922,6 +1944,15 @@ impl SegmentReader for QsegSegmentReader {
         }
         let name = &self.field_info(field_id, sec)?.name;
         formats.get(name.as_str()).cloned()
+    }
+
+    fn keyword_normalizer(&self, field_id: FieldId, sec: &SecurityContext) -> Option<String> {
+        let normalizers = self.inner.keyword_normalizers.load();
+        if normalizers.is_empty() {
+            return None;
+        }
+        let name = &self.field_info(field_id, sec)?.name;
+        normalizers.get(name.as_str()).cloned()
     }
 
     fn scaling_factor(&self, field_id: FieldId, sec: &SecurityContext) -> Option<f64> {

@@ -404,3 +404,43 @@ async fn flat_object_root_has_no_doc_values() {
     );
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn query_strings_apply_normalizers_and_aliases() {
+    let n = node().await;
+    seeded(&n).await;
+    for (body, want) in [
+        (
+            r#"{"query":{"query_string":{"query":"kn:FOO"}}}"#,
+            vec!["0", "2"],
+        ),
+        (
+            r#"{"query":{"query_string":{"query":"kn:\"FOO\""}}}"#,
+            vec!["0", "2"],
+        ),
+        (
+            r#"{"query":{"simple_query_string":{"query":"\"FOO\"","fields":["kn"]}}}"#,
+            vec!["0", "2"],
+        ),
+        (
+            r#"{"query":{"query_string":{"query":"al:\"6\""}}}"#,
+            vec!["2"],
+        ),
+        (
+            r#"{"query":{"match_bool_prefix":{"kn":"FO"}}}"#,
+            vec!["0", "2"],
+        ),
+    ] {
+        let (st, r) = search(&n, body).await;
+        assert_eq!(st, StatusCode::OK, "{body}: {r}");
+        assert_eq!(hit_ids(&r), want, "{body}: {r}");
+    }
+    let (st, r) = search(
+        &n,
+        r#"{"query":{"multi_match":{"query":"bar","fields":["kn"],"type":"phrase"}}}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(r["hits"]["hits"][0]["_score"], 1.0, "{r}");
+    n.shutdown().await;
+}

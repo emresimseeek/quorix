@@ -754,6 +754,9 @@ pub(crate) struct PublishedReaders {
     field_aliases: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
     /// Explicit `format` per `date` field of the mapping, applied to every reader published here.
     date_formats: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
+    /// Normalizer filter list per normalized `keyword` field, applied to every reader published
+    /// here.
+    keyword_normalizers: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
     /// `random_score` salt of the shard, applied to every reader published here.
     random_score_salt: std::sync::atomic::AtomicI32,
 }
@@ -765,6 +768,7 @@ impl PublishedReaders {
             scaled_fields: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             field_aliases: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             date_formats: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
+            keyword_normalizers: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
         }
     }
@@ -785,6 +789,14 @@ impl PublishedReaders {
         self.date_formats.store(Arc::clone(&formats));
         for reader in self.readers.load().iter() {
             reader.set_date_formats(&formats);
+        }
+    }
+
+    pub(crate) fn set_keyword_normalizers(&self, normalizers: BTreeMap<String, String>) {
+        let normalizers = Arc::new(normalizers);
+        self.keyword_normalizers.store(Arc::clone(&normalizers));
+        for reader in self.readers.load().iter() {
+            reader.set_keyword_normalizers(&normalizers);
         }
     }
 
@@ -814,6 +826,7 @@ impl PublishedReaders {
         let factors = self.scaled_fields.load();
         let aliases = self.field_aliases.load();
         let formats = self.date_formats.load();
+        let normalizers = self.keyword_normalizers.load();
         let salt = self
             .random_score_salt
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -822,6 +835,7 @@ impl PublishedReaders {
             reader.set_scaled_fields(&factors);
             reader.set_field_aliases(&aliases);
             reader.set_date_formats(&formats);
+            reader.set_keyword_normalizers(&normalizers);
         }
         self.readers.store(Arc::new(readers));
     }
@@ -3485,6 +3499,10 @@ impl SingleNodeEngine {
         readers.set_scaled_fields(scaled_field_factors(&metadata.mapping));
         readers.set_field_aliases(alias_field_targets(&metadata.mapping));
         readers.set_date_formats(date_field_formats(&metadata.mapping));
+        readers.set_keyword_normalizers(keyword_normalizer_filters(
+            &metadata.mapping,
+            &metadata.settings.extra,
+        ));
         readers.set_random_score_salt(random_score_salt(name, 0));
         self.index_analyzers
             .write()
@@ -4391,6 +4409,12 @@ impl SingleNodeEngine {
         shard
             .readers
             .set_date_formats(date_field_formats(&metadata.mapping));
+        shard
+            .readers
+            .set_keyword_normalizers(keyword_normalizer_filters(
+                &metadata.mapping,
+                &metadata.settings.extra,
+            ));
         state.metadata = metadata;
         Ok(())
     }
@@ -6863,6 +6887,12 @@ impl SingleNodeEngine {
             shard
                 .readers
                 .set_date_formats(date_field_formats(&metadata.mapping));
+            shard
+                .readers
+                .set_keyword_normalizers(keyword_normalizer_filters(
+                    &metadata.mapping,
+                    &metadata.settings.extra,
+                ));
             state.metadata = metadata;
         }
 
@@ -10574,6 +10604,38 @@ fn date_field_formats(mapping: &IndexMapping) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     walk("", &mapping.fields, &mut out);
+    out
+}
+
+/// Collects `field path -> normalizer filter list` of every normalized `keyword` field,
+/// including multi-fields.
+fn keyword_normalizer_filters(
+    mapping: &IndexMapping,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    fn walk(
+        prefix: &str,
+        fields: &BTreeMap<String, FieldMapping>,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        for (name, field) in fields {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            if field.field_type == FieldType::Keyword
+                && quorix_index::field_normalizer(field).is_some()
+                && let Some(filters) = quorix_index::field_normalizer_filters(field)
+            {
+                out.insert(path.clone(), filters.to_owned());
+            }
+            walk(&path, &field.sub_fields, out);
+        }
+    }
+    let snapshot = quorix_index::mapping_with_normalizer_filters(mapping, extra);
+    let mut out = BTreeMap::new();
+    walk("", &snapshot.fields, &mut out);
     out
 }
 

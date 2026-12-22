@@ -7,6 +7,7 @@
 //! This pass makes that decision once per query (never per document) and leaves the executor
 //! with `term` / `range` leaves it already evaluates with bitsets, windows and filter caches.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
@@ -14,8 +15,8 @@ use quorix_common::{QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
 
 use crate::dsl::{
-    BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchPhraseQuery, MatchQuery, Query,
-    RangeBound, RangeQuery, RangeRelation, RangeValue, TermQuery, TermValue, TermsQuery,
+    BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchPhraseQuery, MatchQuery, PrefixQuery,
+    Query, RangeBound, RangeQuery, RangeRelation, RangeValue, TermQuery, TermValue, TermsQuery,
 };
 
 const NS_PER_MS: i128 = 1_000_000;
@@ -47,6 +48,60 @@ fn date_format_of(
         segment.field_info(fid, sec)?;
         segment.date_format(fid, sec)
     })
+}
+
+/// Normalizer filter list of the `keyword` field `field`, when it is mapped with a normalizer.
+fn normalizer_of(
+    field: &str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Option<String> {
+    segments.iter().find_map(|segment| {
+        let fid = segment.field_id_by_name(field, sec)?;
+        segment.keyword_normalizer(fid, sec)
+    })
+}
+
+/// Literal `text` read the way the normalizer of `field` indexes values, borrowed when the
+/// field has no normalizer or the text is already normal.
+fn normalized_text<'a>(
+    field: &str,
+    text: &'a str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Cow<'a, str> {
+    match normalizer_of(field, segments, sec) {
+        Some(filters) => quorix_index::apply_normalizer_filters(&filters, Cow::Borrowed(text)),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Points the leaf at the mapped name of its field: a query string names fields as the user
+/// wrote them, so an `alias` resolves to the field it stands for.
+fn resolve_leaf_field(
+    mut query: Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Query {
+    let field = match &mut query {
+        Query::Term(q) => &mut q.field,
+        Query::Terms(q) => &mut q.field,
+        Query::Match(q) => &mut q.field,
+        Query::MatchPhrase(q) => &mut q.field,
+        Query::MatchBoolPrefix(q) => &mut q.field,
+        Query::Range(q) => &mut q.field,
+        _ => return query,
+    };
+    let mapped = segments.iter().find_map(|segment| {
+        let fid = segment.field_id_by_name(field, sec)?;
+        segment.field_info(fid, sec).map(|info| info.name.clone())
+    });
+    if let Some(name) = mapped
+        && name != *field
+    {
+        *field = name;
+    }
+    query
 }
 
 fn is_date_type(field_type: &str) -> bool {
@@ -260,6 +315,7 @@ pub(crate) fn lower_typed_leaf(
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
 ) -> QuorixResult<Query> {
+    let query = resolve_leaf_field(query, segments, sec);
     if let Some(lowered) = lower_range_field_leaf(&query, segments, sec)? {
         return Ok(lowered);
     }
@@ -281,6 +337,11 @@ pub(crate) fn lower_typed_leaf(
                 {
                     return Ok(leaf);
                 }
+            }
+            if let TermValue::String(text) = &q.value
+                && let Cow::Owned(normal) = normalized_text(&q.field, text, segments, sec)
+            {
+                return Ok(term_leaf(&q.field, &normal, q.boost));
             }
         }
         Query::Terms(q) => {
@@ -427,6 +488,14 @@ fn lower_match(
     let Some(field_type) = field_type_of(&q.field, segments, sec) else {
         return original.clone();
     };
+    if is_keyword_like(&field_type) {
+        if let Cow::Owned(normal) = normalized_text(&q.field, &q.query, segments, sec) {
+            let mut out = q.clone();
+            out.query = normal;
+            return Query::Match(out);
+        }
+        return original.clone();
+    }
     let format = mapped_format(&q.field, &field_type, segments, sec);
     exact_leaf(&q.field, &field_type, &q.query, format.as_deref(), q.boost)
         .unwrap_or_else(|| original.clone())
@@ -445,7 +514,8 @@ fn lower_match_phrase(
         return original.clone();
     };
     if is_keyword_like(&field_type) {
-        return term_leaf(&q.field, &q.query, q.boost);
+        let text = normalized_text(&q.field, &q.query, segments, sec);
+        return term_leaf(&q.field, &text, q.boost);
     }
     if matches!(field_type.as_str(), "boolean" | "ip") || is_numeric_type(&field_type) {
         let token = q.query.trim();
@@ -473,6 +543,15 @@ fn lower_bool_prefix(
     let Some(field_type) = field_type_of(&q.field, segments, sec) else {
         return original.clone();
     };
+    if is_keyword_like(&field_type) {
+        // The keyword analyzer makes the whole value one term, and that term is the prefix.
+        let text = normalized_text(&q.field, &q.query, segments, sec);
+        return Query::Prefix(PrefixQuery {
+            field: q.field.clone(),
+            value: text.into_owned(),
+            boost: q.boost,
+        });
+    }
     if matches!(field_type.as_str(), "boolean" | "ip")
         || is_numeric_type(&field_type)
         || is_date_type(&field_type)
@@ -776,5 +855,81 @@ mod tests {
             lowered,
             RangeBound::Excluded(RangeValue::DateMillis(1_699_920_000_000 + 86_399_999))
         );
+    }
+
+    fn field_entry(id: u32, name: &str, field_type: &str) -> quorix_index::FieldInfoEntry {
+        quorix_index::FieldInfoEntry {
+            field_id: id,
+            name: name.to_owned(),
+            field_type: field_type.to_owned(),
+            multi_valued: false,
+            indexed: true,
+            doc_values: true,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: None,
+            similarity: None,
+        }
+    }
+
+    fn reader() -> quorix_index::QsegSegmentReader {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        let mut qseg =
+            quorix_index::QsegWriter::new(quorix_common::SegmentUlid::from_bytes([7; 16]), 1)
+                .expect("writer");
+        qseg.add_field_infos(&quorix_index::FieldInfosProto {
+            schema_version: 1,
+            fields: vec![
+                field_entry(0, "kn", "keyword"),
+                field_entry(1, "n", "integer"),
+            ],
+        })
+        .expect("field infos");
+        let (bytes, _) = qseg.into_bytes().expect("bytes");
+        let reader = Arc::new(quorix_index::QsegReader::open_bytes(bytes).expect("open"));
+        let seg = quorix_index::QsegSegmentReader::from_qseg(reader, None, None).expect("seg");
+        seg.set_field_aliases(&BTreeMap::from([("al".to_owned(), "n".to_owned())]));
+        seg.set_keyword_normalizers(&BTreeMap::from([("kn".to_owned(), "lowercase".to_owned())]));
+        seg
+    }
+
+    #[test]
+    fn normalized_keyword_literals_are_lowered() {
+        let seg = reader();
+        let segments: Vec<&dyn SegmentReader> = vec![&seg];
+        let sec = SecurityContext::unrestricted();
+        let phrase = Query::MatchPhrase(MatchPhraseQuery {
+            field: "kn".to_owned(),
+            query: "FOO".to_owned(),
+            slop: 0,
+            analyzer: None,
+            zero_terms_query: crate::dsl::ZeroTermsQuery::None,
+            boost: 1.0,
+        });
+        let lowered = lower_typed_leaf(phrase, &segments, &sec).unwrap();
+        assert_eq!(lowered, term_leaf("kn", "foo", 1.0));
+        let prefix = Query::MatchBoolPrefix(MatchBoolPrefixQuery::new("kn", "FO"));
+        let lowered = lower_typed_leaf(prefix, &segments, &sec).unwrap();
+        assert!(matches!(lowered, Query::Prefix(p) if p.value == "fo"));
+    }
+
+    #[test]
+    fn aliases_resolve_to_the_mapped_field() {
+        let seg = reader();
+        let segments: Vec<&dyn SegmentReader> = vec![&seg];
+        let sec = SecurityContext::unrestricted();
+        let phrase = Query::MatchPhrase(MatchPhraseQuery {
+            field: "al".to_owned(),
+            query: "5".to_owned(),
+            slop: 0,
+            analyzer: None,
+            zero_terms_query: crate::dsl::ZeroTermsQuery::None,
+            boost: 1.0,
+        });
+        let lowered = lower_typed_leaf(phrase, &segments, &sec).unwrap();
+        assert_eq!(lowered, term_leaf("n", "5", 1.0));
     }
 }

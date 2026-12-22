@@ -1060,7 +1060,12 @@ fn lower_multi_field_queries(
             if q.query_type == MultiMatchType::CrossFields {
                 return Ok(query);
             }
-            Ok(rewrite_multi_match(q, segments, sec)?.unwrap_or(query))
+            match rewrite_multi_match(q, segments, sec)? {
+                Some(rewritten) => {
+                    lower_multi_field_queries(rewritten, shard_stats, segments, sec, analyzers)
+                }
+                None => Ok(query),
+            }
         }
         Query::CommonTerms(ref q) => rewrite_common_terms(q, shard_stats, segments, sec, analyzers),
         Query::QueryString(ref q) => {
