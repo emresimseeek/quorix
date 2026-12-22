@@ -44,6 +44,8 @@ pub struct StoredScriptRecord {
     pub source: String,
     /// Optional context bound at storage time (`PUT /_scripts/{id}/{context}`).
     pub context: Option<ScriptContext>,
+    /// Compiler options (`content_type` of a search template).
+    pub options: BTreeMap<String, String>,
 }
 
 /// Dispatches all `put_script`, `get_script`, `delete_script`, and
@@ -90,7 +92,14 @@ fn script_error_response(err: &ScriptError) -> Resp {
     error_envelope_response(&err.to_envelope())
 }
 
-fn parse_script_request(body: &[u8]) -> QuorixResult<(String, String)> {
+/// A parsed `PUT /_scripts/{id}` body.
+struct ScriptSource {
+    lang: String,
+    source: String,
+    options: BTreeMap<String, String>,
+}
+
+fn parse_script_request(body: &[u8]) -> QuorixResult<ScriptSource> {
     let trimmed = body.trim_ascii();
     if trimmed.is_empty() {
         return Err(QuorixError::Parsing {
@@ -114,8 +123,13 @@ fn parse_script_request(body: &[u8]) -> QuorixResult<(String, String)> {
             reason: "request body is missing required [script]".to_owned(),
         });
     };
+    let plain = |lang: String, source: String| ScriptSource {
+        lang,
+        source,
+        options: BTreeMap::new(),
+    };
     match script_val {
-        IngestValue::Str(source) => Ok(("painless".to_owned(), source.clone())),
+        IngestValue::Str(source) => Ok(plain("painless".to_owned(), source.clone())),
         IngestValue::Object(script_obj) => {
             let lang = match script_obj.get("lang") {
                 None | Some(IngestValue::Null) => "painless".to_owned(),
@@ -129,8 +143,30 @@ fn parse_script_request(body: &[u8]) -> QuorixResult<(String, String)> {
                     });
                 }
             };
+            let mut options = BTreeMap::new();
+            if let Some(IngestValue::Object(given)) = script_obj.get("options") {
+                for (key, value) in given {
+                    if let IngestValue::Str(value) = value {
+                        options.insert(key.clone(), value.clone());
+                    }
+                }
+            }
             let source = match script_obj.get("source") {
                 Some(IngestValue::Str(s)) => s.clone(),
+                // A template given as an object is stored as JSON text.
+                Some(IngestValue::Object(_)) => {
+                    options.insert("content_type".to_owned(), "application/json".to_owned());
+                    let root: serde_json::Value =
+                        serde_json::from_slice(trimmed).map_err(|err| QuorixError::Parsing {
+                            reason: format!("Failed to parse request body: {err}"),
+                            line: None,
+                            col: None,
+                            caused_by: None,
+                        })?;
+                    root.pointer("/script/source")
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_default()
+                }
                 Some(_) => {
                     return Err(QuorixError::Parsing {
                         reason: "[script.source] must be a string".to_owned(),
@@ -145,7 +181,20 @@ fn parse_script_request(body: &[u8]) -> QuorixResult<(String, String)> {
                     });
                 }
             };
-            Ok((lang, source))
+            if options.len() > 1 || options.keys().any(|key| key != "content_type") {
+                let listed: Vec<String> = options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "illegal compiler options [{{{}}}] specified",
+                        listed.join(", ")
+                    ),
+                });
+            }
+            Ok(ScriptSource {
+                lang,
+                source,
+                options,
+            })
         }
         _ => Err(QuorixError::Parsing {
             reason: "[script] must be a string or an object".to_owned(),
@@ -180,9 +229,16 @@ fn op_put_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         None => None,
     };
 
-    let (lang, source) = parse_script_request(ctx.effective_body.as_ref())?;
-    validate_lang(&lang)?;
-    if source.trim().is_empty() {
+    let ScriptSource {
+        lang,
+        source,
+        options,
+    } = parse_script_request(ctx.effective_body.as_ref())?;
+    let is_template = lang.eq_ignore_ascii_case("mustache");
+    if !is_template {
+        validate_lang(&lang)?;
+    }
+    if !is_template && source.trim().is_empty() {
         return Err(QuorixError::IllegalArgument {
             reason: "script source must not be empty".to_owned(),
         });
@@ -190,9 +246,10 @@ fn op_put_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
 
     engine.put_stored_script(StoredScriptRecord {
         id,
-        lang: "painless".to_owned(),
+        lang: if is_template { "mustache" } else { "painless" }.to_owned(),
         source,
         context: explicit_context,
+        options,
     })?;
     Ok(ack_ok())
 }
@@ -210,6 +267,17 @@ fn op_get_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         out.push(b',');
         write_key(&mut out, "source");
         write_json_str(&mut out, &record.source);
+        if !record.options.is_empty() {
+            out.extend_from_slice(b",\"options\":{");
+            for (index, (key, value)) in record.options.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_key(&mut out, key);
+                write_json_str(&mut out, value);
+            }
+            out.push(b'}');
+        }
         out.extend_from_slice(b"}}");
         Ok(json_response(StatusCode::OK, Bytes::from(out)))
     } else {

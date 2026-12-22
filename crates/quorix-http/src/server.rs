@@ -584,7 +584,7 @@ pub fn error_response_with_options(
     error_envelope_response_with_options(&err_to_http_envelope(err), pretty, error_trace)
 }
 
-fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
+pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
     if let QuorixError::CircuitBreaking { reason, .. } = err
         && let Some(detail) = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
     {
@@ -692,7 +692,10 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
         }
     }
     if let QuorixError::Parsing { reason, .. } = err {
-        if reason.as_str() == "request body is required" {
+        if matches!(
+            reason.as_str(),
+            "request body is required" | "request body or source parameter is required"
+        ) {
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }

@@ -66,6 +66,7 @@ fn script(id: &str) -> StoredScriptRecord {
         lang: "painless".to_owned(),
         source: "doc['x'].value * 2".to_owned(),
         context: None,
+        options: std::collections::BTreeMap::new(),
     }
 }
 

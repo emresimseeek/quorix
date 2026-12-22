@@ -49,6 +49,7 @@ pub(crate) fn stored_script_to_json(record: &StoredScriptRecord) -> String {
         "lang": record.lang,
         "source": record.source,
         "context": record.context.map(ScriptContext::as_str),
+        "options": record.options,
     })
     .to_string()
 }
@@ -73,6 +74,16 @@ fn stored_script_from_json(id: &str, raw: &str) -> QuorixResult<StoredScriptReco
         lang: field("lang")?,
         source: field("source")?,
         context,
+        options: v
+            .get("options")
+            .and_then(Value::as_object)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 

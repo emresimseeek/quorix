@@ -387,6 +387,8 @@ fn authorize_path(
                 | "count"
                 | "field_caps"
                 | "search_shards"
+                | "search_template"
+                | "rank_eval"
                 | "cat.count"
                 | "cat.aliases"
                 | "cat.indices"

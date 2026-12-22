@@ -77,19 +77,6 @@ fn parse_body_json(ctx: &HttpRequestContext) -> Value {
     serde_json::from_slice(&ctx.effective_body).unwrap_or_else(|_| json!({}))
 }
 
-fn render_mustache(template: &str, params: &serde_json::Map<String, Value>) -> String {
-    let mut rendered = template.to_owned();
-    for (k, v) in params {
-        let placeholder = format!("{{{{{k}}}}}");
-        let replacement = match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        rendered = rendered.replace(&placeholder, &replacement);
-    }
-    rendered
-}
-
 /// Dispatches remaining `core`, `tasks`, and `asynchronous_search` OpenAPI routes.
 /// Returns `None` if `ctx.matched.route.operation_group` is not owned by this module.
 pub async fn dispatch_core_extra(
@@ -123,12 +110,14 @@ pub async fn dispatch_core_extra(
         "search_shards" => Some(op_search_shards(engine, ctx)),
 
         // Search Templates API (12 ops)
-        "render_search_template" => Some(op_render_search_template(ctx)),
-        "search_template" => Some(op_search_template(engine, ctx)),
-        "msearch_template" => Some(op_msearch_template(engine, ctx)),
+        "render_search_template" => Some(crate::search_template::op_render_search_template(
+            engine, ctx,
+        )),
+        "search_template" => Some(crate::search_template::op_search_template(engine, ctx)),
+        "msearch_template" => Some(crate::search_template::op_msearch_template(engine, ctx)),
 
         // Rank Eval API (4 ops)
-        "rank_eval" => Some(op_rank_eval(ctx)),
+        "rank_eval" => Some(crate::rank_eval::op_rank_eval(engine, ctx)),
 
         // Reindex / Delete-by-Query / Update-by-Query & Rethrottle (6 ops)
         "reindex" => Some(op_by_query(engine, Kind::Reindex, ctx).await),
@@ -433,145 +422,18 @@ fn op_search_shards(
     )
 }
 
-fn op_render_search_template(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let body = parse_body_json(ctx);
-    let params = body
-        .get("params")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let source_str = match body.get("source") {
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-        None => "{}".to_owned(),
-    };
-    let rendered_str = render_mustache(&source_str, &params);
-    let template_output =
-        serde_json::from_str::<Value>(&rendered_str).unwrap_or_else(|_| json!({}));
-    json_ok(
-        StatusCode::OK,
-        json!({ "template_output": template_output }),
-    )
-}
-
-fn op_search_template(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let body = parse_body_json(ctx);
-    let has_inline_source = body.get("source").is_some();
-    if has_inline_source {
-        let params = body
-            .get("params")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let source_str = match body.get("source") {
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => "{}".to_owned(),
-        };
-        let rendered_str = render_mustache(&source_str, &params);
-        let expr = ctx.matched.param("index");
-        let mut out = Vec::with_capacity(512);
-        crate::core_handler::run_search(
-            engine,
-            expr,
-            rendered_str.as_bytes(),
-            &ctx.query.extra,
-            &ctx.security_context,
-            &mut out,
-            Some(200),
-        )?;
-        return Ok(json_response(StatusCode::OK, out));
-    }
-    json_ok(
-        StatusCode::OK,
-        json!({
-            "took": 0,
-            "timed_out": false,
-            "_shards": { "total": 1, "successful": 1, "skipped": 0, "failed": 0 },
-            "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] },
-            "status": 200
+async fn blocking<T, F>(f: F) -> QuorixResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> QuorixResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => Err(QuorixError::Internal {
+            reason: format!("engine task failed: {err}"),
+            caused_by: None,
         }),
-    )
-}
-
-fn op_msearch_template(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let default_expr = ctx.matched.param("index");
-    let items = crate::search_dsl::parse_msearch_items(&ctx.effective_body)?;
-    let started = std::time::Instant::now();
-    let mut out = Vec::with_capacity(items.len().max(1) * 512);
-    out.extend_from_slice(b"{\"took\":0,\"responses\":[");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        let body: Value = serde_json::from_slice(&item.body).unwrap_or(Value::Null);
-        let has_inline_source = body.get("source").is_some();
-        if has_inline_source {
-            let params = body
-                .get("params")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let source_str = match body.get("source") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => "{}".to_owned(),
-            };
-            let rendered_str = render_mustache(&source_str, &params);
-            let mut merged = ctx.query.extra.clone();
-            for (k, v) in &item.params {
-                merged.insert(k.clone(), v.clone());
-            }
-            let expr = item.index.as_deref().or(default_expr);
-            let mut item_out = Vec::with_capacity(512);
-            match crate::core_handler::run_search(
-                engine,
-                expr,
-                rendered_str.as_bytes(),
-                &merged,
-                &ctx.security_context,
-                &mut item_out,
-                Some(200),
-            ) {
-                Ok(()) => out.extend_from_slice(&item_out),
-                Err(err) => crate::search_dsl::write_msearch_error(&mut out, &err),
-            }
-        } else {
-            let empty = json!({
-                "took": 0,
-                "timed_out": false,
-                "_shards": { "total": 1, "successful": 1, "skipped": 0, "failed": 0 },
-                "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] },
-                "status": 200
-            });
-            out.extend_from_slice(empty.to_string().as_bytes());
-        }
     }
-    out.extend_from_slice(b"]}");
-    let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let prefix = format!("{{\"took\":{took},\"responses\":[");
-    let tail = out.split_off(b"{\"took\":0,\"responses\":[".len());
-    let mut final_out = Vec::with_capacity(prefix.len() + tail.len());
-    final_out.extend_from_slice(prefix.as_bytes());
-    final_out.extend_from_slice(&tail);
-    Ok(json_response(StatusCode::OK, final_out))
-}
-
-fn op_rank_eval(_ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    json_ok(
-        StatusCode::OK,
-        json!({
-            "metric_score": 0.0,
-            "details": {},
-            "failures": {}
-        }),
-    )
 }
 
 fn value_to_script_param(value: &Value) -> quorix_query::ScriptParam {
