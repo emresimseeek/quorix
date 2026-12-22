@@ -1,40 +1,38 @@
 //! The primary side of replication.
 //!
-//! Filled by person A. [`Replicator`] is the [`ReplicationHook`] of the engine: it checks that
-//! this node may write (primary in the applied state, tracker active for exactly this term,
-//! contact to a leader within the election timeout, `wait_for_active_shards`), counts the
-//! write in flight, sends the operations to every copy that the tracker names AFTER the local
-//! write, collects the checkpoints, fails copies through the leader, and advances the global
-//! checkpoint. [`WriteForwardService`] answers `write.ops` on the primary.
+//! [`Replicator`] is the [`ReplicationHook`] of the engine: it checks that this node may write
+//! (primary in the applied state, tracker active for exactly this term, contact to a leader
+//! within the election timeout, `wait_for_active_shards`), counts the write in flight, sends the
+//! operations to every copy that the tracker names AFTER the local write, collects the
+//! checkpoints, fails copies through the leader, and advances the global checkpoint.
 //!
-//! Rules that the bodies must keep (from the contract and the engine):
-//! - `replicate` runs on an engine thread, outside all engine locks. It must not be called on
-//!   a tokio worker; it enters the runtime with `runtime.block_on` only from blocking threads.
-//! - An answer of a copy in recovery (`ApplyReply::buffered`) is no acknowledgement of an
-//!   in-sync copy and does not count in `ShardAck::successful`.
-//! - A batch of no-ops for burned sequence numbers can arrive for an index without a
-//!   `begin_write` (it travels with the next call of any request): accept it, using the term
-//!   of the tracker.
-//! - A copy of the in-sync set that fails or times out: commit `CopyFailed` (retry over leader
-//!   changes until the request timeout), `ShardTracker::mark_failed`, then acknowledge. A commit
-//!   that cannot be made, or an answer with `FaultKind::StalePrimaryTerm`, answers the client
-//!   with an error and calls `ShardTracker::suspend`.
-//! - A failure of a copy in recovery cancels its recovery
-//!   (`ShardTracker::cancel_recovering_target`); the write goes on.
-//! - Large batches go in frames of at most [`super::repl_wire::MAX_APPLY_BYTES`].
+//! The error of a write that was refused before it ran is a `NotPrimary` fault or a "lease
+//! expired" answer: the sender may route the request again. Every error after the local write
+//! says that the write was executed, so nobody repeats it.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use quorix_common::{IndexUuid, NodeId, QuorixResult};
+use quorix_common::{
+    ClusterStateDelta, IndexUuid, NodeId, QuorixError, QuorixResult, ReplicationFault,
+};
 use quorix_http::replication::{OpBatch, ReplicationHook, ShardAck, WritePermit};
-use quorix_http::SingleNodeEngine;
+use quorix_http::{CopyFailure, SingleNodeEngine};
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::apply_frames::{ApplyHead, send_frames, split_frames};
+use super::blocking::block_on;
+use super::checkpoint_sync::ShardSync;
+use super::copy_outcomes::{CopyReport, settle};
 use super::core::ClusterCore;
-use super::repl_wire::{WriteOpsReply, WriteOpsRequest, not_implemented};
-use super::tracker::{ShardTracker, Trackers};
+use super::repl_wire::IndexRef;
+use super::tracker::{Phase, ShardTracker, Trackers};
+use super::write_gate::{ActiveShards, active_enough, check_lease};
+
+pub use super::write_forward::WriteForwardService;
 
 /// Limits and timeouts of the primary side.
 #[derive(Debug, Clone)]
@@ -65,6 +63,26 @@ impl ReplicationSettings {
     }
 }
 
+/// The error of a write that ran on this node and could not be confirmed. It must not look
+/// like a refusal before the write, or the sender would run it again.
+#[must_use]
+pub fn unconfirmed(index: &str, why: &str) -> QuorixError {
+    QuorixError::ServiceUnavailable {
+        reason: format!(
+            "the write to [{index}] was executed on this node but could not be confirmed on the other copies ({why}); its outcome is unknown"
+        ),
+    }
+}
+
+/// The refusal of a node that is not the primary: nothing was executed.
+#[must_use]
+pub fn not_primary(index: &str) -> QuorixError {
+    QuorixError::Replication {
+        fault: ReplicationFault::NotPrimary,
+        reason: format!("this node is not the primary of [{index}]"),
+    }
+}
+
 /// The hook of the engine that replicates writes of this node's primaries.
 pub struct Replicator {
     pub core: Arc<ClusterCore>,
@@ -72,6 +90,8 @@ pub struct Replicator {
     pub trackers: Arc<Trackers>,
     pub runtime: Handle,
     pub settings: ReplicationSettings,
+    pub(super) syncs: Mutex<HashMap<IndexUuid, Arc<ShardSync>>>,
+    this: Weak<Replicator>,
 }
 
 impl Replicator {
@@ -84,12 +104,14 @@ impl Replicator {
         runtime: Handle,
         settings: ReplicationSettings,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
             core,
             engine,
             trackers,
             runtime,
             settings,
+            syncs: Mutex::new(HashMap::new()),
+            this: this.clone(),
         })
     }
 
@@ -101,70 +123,254 @@ impl Replicator {
 
     /// Sends `batch` to the copies the tracker names now and returns who confirmed. Reads the
     /// set of copies after the local write, which is the order recovery relies on.
+    ///
+    /// A copy of the in-sync set that does not confirm is failed through the leader first; a
+    /// failure that cannot be committed, or a copy that knows a higher term, ends the write with
+    /// an error and suspends the tracker.
     pub async fn replicate_to_copies(
         &self,
-        _tracker: &Arc<ShardTracker>,
-        _batch: OpBatch,
+        tracker: &Arc<ShardTracker>,
+        batch: OpBatch,
     ) -> QuorixResult<ShardAck> {
-        Err(not_implemented("replicating operations to the copies"))
+        let index = batch.index.clone();
+        if tracker.phase() != Phase::Active {
+            return Err(unconfirmed(&index, "this node is no longer the active primary"));
+        }
+        // Read after the local write: a copy that starts its recovery from now on either is in
+        // this set or finds the operation in the commit it copies.
+        let targets = tracker.targets();
+        let recovering_listed = tracker.recovering_copies().len();
+        let frames = Arc::new(split_frames(&batch.ops, self.settings.max_apply_bytes));
+        let head = Arc::new(ApplyHead {
+            index: IndexRef::new(&batch.uuid, &batch.index),
+            primary_term: targets.term,
+            state_version: targets.state_version,
+            global_checkpoint: targets.global_checkpoint,
+            refresh: batch.refresh,
+            sender: self.core.node_id.to_string(),
+        });
+        let mut set = JoinSet::new();
+        let copies = targets
+            .in_sync
+            .iter()
+            .map(|node| (node, true))
+            .chain(targets.recovering.iter().map(|node| (node, false)));
+        for (node, in_sync) in copies {
+            let network = Arc::clone(&self.core.network);
+            let (node, head, frames) = (node.clone(), Arc::clone(&head), Arc::clone(&frames));
+            let timeout = self.settings.copy_call_timeout;
+            set.spawn_on(
+                async move {
+                    let result = send_frames(&network, &node, &head, &frames, timeout).await;
+                    CopyReport {
+                        node,
+                        in_sync,
+                        result,
+                    }
+                },
+                &self.runtime,
+            );
+        }
+        let mut reports = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(report) => reports.push(report),
+                Err(_) => return Err(unconfirmed(&index, "a replication task failed")),
+            }
+        }
+        let verdict = settle(tracker, reports);
+        if let Some(known) = verdict.higher_term {
+            tracker.suspend();
+            self.core.logger.warn(
+                "replication",
+                "deposed",
+                &[
+                    ("index", &index),
+                    ("term", &targets.term.to_string()),
+                    ("copy_term", &known.to_string()),
+                ],
+            );
+            return Err(unconfirmed(
+                &index,
+                "a copy knows a newer primary term, so this node is no longer the primary",
+            ));
+        }
+        let all_confirmed = verdict.failed.is_empty()
+            && usize::try_from(verdict.confirmed).is_ok_and(|n| n == targets.in_sync.len());
+        let mut failures = Vec::new();
+        let deadline = Instant::now() + self.settings.write_timeout;
+        for (node, error) in verdict.failed {
+            self.core.logger.warn(
+                "replication",
+                "copy_failed",
+                &[
+                    ("index", &index),
+                    ("node", node.as_str()),
+                    ("error", &error.to_string()),
+                ],
+            );
+            if let Err(err) = self
+                .commit_copy_failed(batch.uuid, &node, targets.term, deadline)
+                .await
+            {
+                tracker.suspend();
+                self.core.logger.warn(
+                    "replication",
+                    "copy_failure_not_committed",
+                    &[("index", &index), ("error", &err.to_string())],
+                );
+                return Err(unconfirmed(
+                    &index,
+                    "the failure of a copy could not be recorded, so this node stops acting as the primary",
+                ));
+            }
+            tracker.mark_failed(&node);
+            failures.push(CopyFailure {
+                node: node.to_string(),
+                error,
+                primary: false,
+            });
+        }
+        if all_confirmed {
+            self.sync_for(tracker).note_sent(targets.global_checkpoint);
+        }
+        let in_sync = u32::try_from(targets.in_sync.len()).unwrap_or(u32::MAX);
+        let listed = u32::try_from(recovering_listed).unwrap_or(u32::MAX);
+        Ok(ShardAck {
+            total: 1u32.saturating_add(in_sync).saturating_add(listed),
+            successful: 1u32.saturating_add(verdict.confirmed),
+            failed: failures,
+        })
     }
 
     /// Commits `CopyFailed` for `node` in term `term`, retrying over leader changes until
     /// `deadline`.
     pub async fn commit_copy_failed(
         &self,
-        _uuid: IndexUuid,
-        _node: &NodeId,
-        _term: u64,
-        _deadline: Instant,
+        uuid: IndexUuid,
+        node: &NodeId,
+        term: u64,
+        deadline: Instant,
     ) -> QuorixResult<()> {
-        Err(not_implemented("failing a copy"))
+        self.commit_copy_failed_at(uuid, node, term, deadline)
+            .await
+            .map(|_| ())
     }
 
-    /// Sends the global checkpoint alone to the copies when writes pause. One small task per
-    /// index with an outstanding difference; it ends when the copies have the value.
-    pub fn spawn_checkpoint_sync(self: &Arc<Self>, _tracker: &Arc<ShardTracker>) {}
+    /// [`Self::commit_copy_failed`] that returns the version of the state with the change.
+    pub async fn commit_copy_failed_at(
+        &self,
+        uuid: IndexUuid,
+        node: &NodeId,
+        term: u64,
+        deadline: Instant,
+    ) -> QuorixResult<u64> {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(QuorixError::Timeout {
+                reason: "no time is left to record the failure of a copy".to_owned(),
+            });
+        }
+        let delta = ClusterStateDelta::CopyFailed {
+            index_uuid: uuid,
+            node_id: node.clone(),
+            primary_term: term,
+        };
+        self.core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
+            .await
+            .map(|outcome| outcome.state_version)
+    }
+
+    /// Waits until `wanted` copies are active, at most the write timeout.
+    fn wait_for_active(
+        &self,
+        tracker: &ShardTracker,
+        index: &str,
+        wanted: ActiveShards,
+    ) -> QuorixResult<()> {
+        let uuid = tracker.uuid();
+        let active = |t: &ShardTracker| 1 + t.in_sync_copies().len() as u64;
+        let total = |t: &ShardTracker| {
+            self.core.state().index_by_uuid(&uuid).map_or_else(
+                || active(t) + t.recovering_copies().len() as u64,
+                |meta| (meta.allocation.in_sync.len() + meta.allocation.recovering.len()) as u64,
+            )
+        };
+        let met = tracker.wait_until(self.settings.write_timeout, |t| {
+            active_enough(wanted, active(t), total(t))
+        });
+        if met {
+            return Ok(());
+        }
+        Err(QuorixError::UnavailableShards {
+            index: index.to_owned(),
+            index_uuid: Some(uuid.to_string()),
+            shard: None,
+            reason: format!(
+                "[{index}][0] Not enough active copies to meet shard count of [{}] (have {}, needed {}). Timeout: [{:?}]",
+                match wanted {
+                    ActiveShards::All => "all".to_owned(),
+                    ActiveShards::Count(n) => n.to_string(),
+                },
+                active(tracker),
+                wanted.needed(total(tracker)),
+                self.settings.write_timeout
+            ),
+        })
+    }
+
+    /// After a write: the engine of this node gets the global checkpoint, and the copies are
+    /// told about it when no later write will.
+    fn after_replication(&self, tracker: &Arc<ShardTracker>) {
+        let global = tracker.global_checkpoint();
+        if global >= 0 {
+            // The engine caps it at its own local checkpoint.
+            let _ = self.engine.set_global_checkpoint(&tracker.uuid(), global);
+        }
+        if let Some(this) = self.this.upgrade() {
+            this.spawn_checkpoint_sync(tracker);
+        }
+    }
 }
 
 impl ReplicationHook for Replicator {
     fn begin_write(
         &self,
-        _uuid: &IndexUuid,
-        _index: &str,
-        _wait_for_active_shards: Option<&str>,
+        uuid: &IndexUuid,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
     ) -> QuorixResult<WritePermit> {
-        Err(not_implemented("the permission to write as primary"))
+        let Some(tracker) = self.trackers.get(uuid) else {
+            return Err(not_primary(index));
+        };
+        let wanted = wait_for_active_shards.map(ActiveShards::parse).transpose()?;
+        let guard = tracker
+            .begin_write(self.settings.write_timeout)
+            .map_err(|refusal| refusal.into_error(index))?;
+        // The lease is read after the wait: a promotion can take long.
+        check_lease(&self.core, self.settings.lease)?;
+        if let Some(wanted) = wanted {
+            self.wait_for_active(&tracker, index, wanted)?;
+        }
+        Ok(WritePermit {
+            term: guard.term(),
+            guard: Box::new(guard),
+        })
     }
 
-    fn replicate(&self, _batch: OpBatch) -> QuorixResult<ShardAck> {
-        Err(not_implemented("replication of a write"))
-    }
-}
-
-/// Answers `write.ops`: an engine-level write that another node sends because it is not the
-/// primary (by-query, reindex, a single write of the engine).
-///
-/// Runs the operation with the original preconditions on the engine of this node and answers
-/// with seq_no, term, version and `_shards`. When this node is not the primary the answer is
-/// a `FaultKind::NotPrimary` fault: nothing was executed, the sender routes again.
-pub struct WriteForwardService {
-    pub engine: Arc<SingleNodeEngine>,
-    pub trackers: Arc<Trackers>,
-}
-
-impl WriteForwardService {
-    /// Creates the service.
-    #[must_use]
-    pub fn new(engine: Arc<SingleNodeEngine>, trackers: Arc<Trackers>) -> Arc<Self> {
-        Arc::new(Self { engine, trackers })
-    }
-
-    /// Runs the write.
-    pub async fn write_ops(
-        &self,
-        _request: WriteOpsRequest,
-        _deadline: Instant,
-    ) -> QuorixResult<WriteOpsReply> {
-        Err(not_implemented("a write sent to the primary"))
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck> {
+        // A batch of no-ops for burned sequence numbers can come for an index that this request
+        // did not write to; it needs no permit, only an active tracker.
+        let Some(tracker) = self.trackers.get(&batch.uuid) else {
+            return Err(unconfirmed(&batch.index, "this node has no tracker for the index"));
+        };
+        if let Ok(checkpoints) = self.engine.checkpoints(&batch.uuid) {
+            tracker.record_primary_checkpoint(checkpoints.local);
+        }
+        let result = block_on(&self.runtime, self.replicate_to_copies(&tracker, batch));
+        self.after_replication(&tracker);
+        result
     }
 }

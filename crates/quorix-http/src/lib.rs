@@ -54,6 +54,7 @@ pub mod pprof_handler;
 mod rank_eval;
 pub mod recovery;
 pub mod remote_store_handler;
+pub mod remote_write;
 pub mod replication;
 pub mod router;
 pub mod sax;

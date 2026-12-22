@@ -207,6 +207,19 @@ impl SingleNodeEngine {
                 .as_deref()
                 .or(batch.wait_for_active_shards.as_deref()),
         )?;
+        // A copy that was asked by a newer primary has a higher term: this node is deposed and
+        // nothing was executed yet.
+        if shard.repl.term() > permit.term {
+            return Err(QuorixError::Replication {
+                fault: ReplicationFault::NotPrimary,
+                reason: format!(
+                    "this node is not the primary of [{}]: it serves term [{}] and the shard knows term [{}]",
+                    shard.name,
+                    permit.term,
+                    shard.repl.term()
+                ),
+            });
+        }
         self.raise_shard_term(shard, permit.term)?;
         batch.permits.insert(shard.name.clone(), permit);
         Ok(())

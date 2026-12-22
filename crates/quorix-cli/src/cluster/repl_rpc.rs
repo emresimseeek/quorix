@@ -23,6 +23,7 @@ use super::repl_wire::{
     PREFIX_REPLICA, PREFIX_WRITE, decode_message, encode_message, handler_failure,
 };
 use super::replica::{ReplicaLimits, ReplicaService};
+use super::remote_writes::RemoteWrites;
 use super::replicator::{ReplicationSettings, Replicator, WriteForwardService};
 use super::state_loop::StateListener;
 use super::tracker::Trackers;
@@ -133,6 +134,7 @@ pub struct Replication {
     pub writes: Arc<WriteForwardService>,
     engine: Arc<SingleNodeEngine>,
     core: Arc<ClusterCore>,
+    runtime: Handle,
 }
 
 impl Replication {
@@ -157,7 +159,7 @@ impl Replication {
             Arc::clone(&core),
             Arc::clone(&engine),
             Arc::clone(&replicator),
-            runtime,
+            runtime.clone(),
             settings,
         );
         let replica = ReplicaService::new(
@@ -187,6 +189,7 @@ impl Replication {
             writes,
             engine,
             core,
+            runtime,
         }
     }
 
@@ -207,6 +210,10 @@ impl Replication {
     pub fn start(&self, shutdown: watch::Receiver<bool>) -> QuorixResult<JoinHandle<()>> {
         let hook: Arc<dyn ReplicationHook> = Arc::clone(&self.replicator) as _;
         self.engine.set_replication_hook(hook)?;
+        self.engine.set_remote_writer(RemoteWrites::new(
+            Arc::clone(&self.core),
+            self.runtime.clone(),
+        ))?;
         Ok(Arc::clone(&self.recovery_driver).spawn(shutdown))
     }
 }

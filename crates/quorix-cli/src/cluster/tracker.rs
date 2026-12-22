@@ -428,17 +428,23 @@ impl ShardTracker {
     /// Ends a promotion: the node writes as primary for `term` from now on. The copies are those
     /// of `alloc`; `primary_local` and `global` are the checkpoints after the promotion.
     ///
-    /// Fails with [`TrackerRefusal::Superseded`] when the state asked for another term while the
-    /// promotion ran: the caller promotes again.
+    /// `alloc` must come from the state with version `state_version`. Fails with
+    /// [`TrackerRefusal::Superseded`] when the state asked for another term while the promotion
+    /// ran, or when the tracker has seen a newer state than `alloc` comes from (a copy list
+    /// taken from the older one could miss a change; the caller reads the state again).
     pub fn activate(
         &self,
         term: u64,
         alloc: &IndexAllocation,
+        state_version: u64,
         primary_local: i64,
         global: i64,
     ) -> Result<(), TrackerRefusal> {
         let mut inner = self.lock();
-        if inner.phase != Phase::Promoting || inner.wanted_term != term {
+        if inner.phase != Phase::Promoting
+            || inner.wanted_term != term
+            || inner.state_version > state_version
+        {
             return Err(TrackerRefusal::Superseded);
         }
         inner.phase = Phase::Active;
@@ -777,7 +783,7 @@ mod tests {
             tracker.apply_state(&alloc, 5),
             StateEffect::NeedsPromotion { term: 2 }
         );
-        tracker.activate(2, &alloc, 10, 10).expect("activate");
+        tracker.activate(2, &alloc, 5, 10, 10).expect("activate");
         tracker
     }
 
@@ -808,7 +814,7 @@ mod tests {
         );
         // The same state again does not start another promotion.
         assert_eq!(tracker.apply_state(&alloc, 6), StateEffect::Unchanged);
-        tracker.activate(2, &alloc, 4, 4).expect("activate");
+        tracker.activate(2, &alloc, 6, 4, 4).expect("activate");
         let guard = tracker.begin_write(Duration::ZERO).expect("write");
         assert_eq!(guard.term(), 2);
         assert_eq!(tracker.writes_in_flight(), 1);
@@ -827,13 +833,29 @@ mod tests {
         // The promotion of term 2 is superseded and cannot activate.
         assert_eq!(
             tracker
-                .activate(2, &alloc(2, "a", &["a"], &[]), 0, 0)
+                .activate(2, &alloc(2, "a", &["a"], &[]), 6, 0, 0)
                 .unwrap_err(),
             TrackerRefusal::Superseded
         );
         tracker
-            .activate(3, &alloc(3, "a", &["a"], &[]), 0, 0)
+            .activate(3, &alloc(3, "a", &["a"], &[]), 6, 0, 0)
             .expect("activate");
+    }
+
+    #[test]
+    fn a_promotion_that_read_an_older_state_than_the_tracker_has_seen_cannot_activate() {
+        let tracker = ShardTracker::new(uuid(), "logs", node("a"));
+        let old = alloc(2, "a", &["a", "b"], &[]);
+        tracker.apply_state(&old, 5);
+        // A state that dropped `b` arrives while the promotion still holds the older list.
+        let newer = alloc(2, "a", &["a"], &[]);
+        assert_eq!(tracker.apply_state(&newer, 6), StateEffect::Unchanged);
+        assert_eq!(
+            tracker.activate(2, &old, 5, 0, 0).unwrap_err(),
+            TrackerRefusal::Superseded
+        );
+        tracker.activate(2, &newer, 6, 0, 0).expect("activate");
+        assert!(tracker.in_sync_copies().is_empty());
     }
 
     #[test]
@@ -955,6 +977,37 @@ mod tests {
             TrackerRefusal::NotPrimary
         );
         assert!(tracker.targets().in_sync.is_empty());
+    }
+
+    #[test]
+    fn a_restarted_primary_promotes_again_in_the_term_it_had() {
+        // The tracker lives in memory only: after a restart it starts Idle while the state
+        // still names the node primary for the same term.
+        let tracker = ShardTracker::new(uuid(), "logs", node("a"));
+        assert_eq!(
+            tracker.apply_state(&alloc(4, "a", &["a", "b"], &[]), 30),
+            StateEffect::NeedsPromotion { term: 4 }
+        );
+        assert_eq!(tracker.phase(), Phase::Promoting);
+    }
+
+    #[test]
+    fn a_write_in_flight_when_the_node_is_deposed_ends_normally_and_no_new_one_starts() {
+        let tracker = active(&["a", "b"], &[]);
+        let guard = tracker.begin_write(Duration::ZERO).expect("write");
+        assert_eq!(
+            tracker.apply_state(&alloc(3, "b", &["b", "a"], &[]), 6),
+            StateEffect::Deposed
+        );
+        assert_eq!(tracker.writes_in_flight(), 1);
+        assert_eq!(
+            tracker.begin_write(Duration::ZERO).unwrap_err(),
+            TrackerRefusal::NotPrimary
+        );
+        // The write that runs sees that the tracker is not active any more.
+        assert_ne!(tracker.phase(), Phase::Active);
+        drop(guard);
+        assert_eq!(tracker.writes_in_flight(), 0);
     }
 
     #[test]

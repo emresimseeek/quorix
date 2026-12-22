@@ -2748,6 +2748,8 @@ pub struct SingleNodeEngine {
     /// Sends the operations of this node's primaries to the other copies; unset on a node
     /// that runs alone.
     pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
+    /// Sends a write that this node may not run as non-primary to the primary.
+    pub(crate) remote_writer: std::sync::OnceLock<Arc<dyn crate::remote_write::RemoteWriter>>,
     /// No-ops of failed writes that no replication took along yet.
     pub(crate) pending_noops: AtomicUsize,
     /// Copies that are being recovered: the operations that reached them meanwhile.
@@ -3238,6 +3240,7 @@ impl SingleNodeEngine {
             neural_provider: RwLock::new(None),
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
             replication_hook: std::sync::OnceLock::new(),
+            remote_writer: std::sync::OnceLock::new(),
             recoveries: Mutex::new(HashMap::new()),
             pending_noops: AtomicUsize::new(0),
             remote_clusters: Arc::new(RemoteClusterRegistry::new()),
@@ -6815,6 +6818,28 @@ impl SingleNodeEngine {
         source: &[u8],
         opts: &WriteOptions,
     ) -> QuorixResult<WriteOutcome> {
+        let outcome = self.index_doc_here(index, id, source, opts);
+        self.reroute_refused(
+            outcome,
+            &crate::remote_write::RemoteWrite {
+                index,
+                id,
+                source: Some(source),
+                opts,
+            },
+        )
+    }
+
+    /// [`Self::index_doc`] that never hands the write to another node: a node that is not the
+    /// primary refuses it with a replication fault. Used by the node that received a write
+    /// from another node, so a write cannot travel in a circle.
+    pub fn index_doc_here(
+        &self,
+        index: &str,
+        id: Option<&str>,
+        source: &[u8],
+        opts: &WriteOptions,
+    ) -> QuorixResult<WriteOutcome> {
         let mut batch = WriteBatch::default();
         let result = self.index_doc_into(index, id, source, opts, &mut batch);
         self.finish_single_write(batch, result, opts.refresh.refreshes())
@@ -7538,6 +7563,26 @@ impl SingleNodeEngine {
 
     /// Deletes a document.
     pub fn delete_doc(
+        &self,
+        index: &str,
+        id: &str,
+        opts: &WriteOptions,
+    ) -> QuorixResult<WriteOutcome> {
+        let outcome = self.delete_doc_here(index, id, opts);
+        self.reroute_refused(
+            outcome,
+            &crate::remote_write::RemoteWrite {
+                index,
+                id: Some(id),
+                source: None,
+                opts,
+            },
+        )
+    }
+
+    /// [`Self::delete_doc`] that never hands the write to another node (see
+    /// [`Self::index_doc_here`]).
+    pub fn delete_doc_here(
         &self,
         index: &str,
         id: &str,

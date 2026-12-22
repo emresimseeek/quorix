@@ -9,7 +9,7 @@ mod cursor_ids;
 mod fanout;
 mod http_parts;
 mod json_scan;
-mod placement;
+pub(crate) mod placement;
 mod table;
 
 use std::collections::BTreeMap;
@@ -45,11 +45,12 @@ const WAIT_SLICE: Duration = Duration::from_millis(500);
 /// Shortest time given to one call to another node.
 const MIN_CALL: Duration = Duration::from_secs(10);
 /// Texts of answers that say a request found no leader and ran nowhere.
-const NOT_RUN_MARKERS: [&str; 4] = [
+const NOT_RUN_MARKERS: [&str; 5] = [
     "cluster_manager_not_discovered",
     "lease expired",
     "no leader",
     "not the cluster manager",
+    "is not the primary of",
 ];
 
 /// What the choice of a node came to.
@@ -952,6 +953,14 @@ mod tests {
             r#"{"error":{"type":"cluster_manager_not_discovered_exception"}}"#
         )));
         assert!(is_not_run(&answer(503, "raft lease expired")));
+        assert!(is_not_run(&answer(
+            503,
+            "this node is not the primary of [logs]"
+        )));
+        assert!(!is_not_run(&answer(
+            503,
+            "the write was executed on this node but its outcome is unknown"
+        )));
         assert!(!is_not_run(&answer(503, "overloaded")));
         assert!(!is_not_run(&answer(500, "no leader")));
     }
