@@ -1,5 +1,5 @@
 //! Sharded concurrent `LiveVersionMap` with exact OpenSearch 3.10.1 optimistic concurrency
-//! control (`SYSTEM-LIFECYCLES.md §1`).
+//! control.
 //!
 //! # Bounded window
 //!

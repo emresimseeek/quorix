@@ -1,4 +1,4 @@
-//! URL-safe Base64 20-char `FlakeID` generator and Auto-ID fast-path (`SYSTEM-LIFECYCLES.md §1`).
+//! URL-safe Base64 20-char `FlakeID` generator and Auto-ID fast-path.
 //!
 //! Layout (`120` bits / `15` raw bytes, big-endian, exact 20-char unpadded URL-safe Base64):
 //! - `bytes[0..6]`: 48-bit Unix millisecond timestamp

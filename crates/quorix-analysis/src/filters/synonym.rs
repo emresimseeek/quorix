@@ -1,4 +1,4 @@
-//! FST-backed `synonym` and `synonym_graph` token filters (`FEATURE-PARITY-INVENTORY §4`).
+//! FST-backed `synonym` and `synonym_graph` token filters.
 //!
 //! Supports both Solr rule syntax (`a, b => c` and `a, b, c` with `expand`, `lenient`, `updateable`)
 //! and WordNet synset syntax (`s(100000001,1,'word',n,1,0).`). Multi-word rules are matched greedily

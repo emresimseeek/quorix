@@ -1,4 +1,4 @@
-//! Single-shard search request models (`SYSTEM-LIFECYCLES.md §2`).
+//! Single-shard search request models.
 
 use std::time::Duration;
 

@@ -1,5 +1,8 @@
 //! Durable opaque configuration documents (`PutCustom` / `DeleteCustom`) in the metadata WAL.
 
+// Not under Miri: the log syncs real files.
+#![cfg(not(miri))]
+
 use std::path::PathBuf;
 
 use quorix_common::{ClusterStateDelta, IndexUuid, LocalWalMetadataStore, MetadataStore};

@@ -1,4 +1,4 @@
-//! Unified object store abstraction over [`object_store`] backends (`§5`).
+//! Unified object store abstraction over [`object_store`] backends.
 //!
 //! Provides a `dyn`-compatible [`QuorixObjectStore`] contract, CAS-aware put modes,
 //! structured [`ObjectStoreError`] status mapping, and [`CloudObjectStore`] covering

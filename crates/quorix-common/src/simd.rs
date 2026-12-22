@@ -1,6 +1,6 @@
 //! Runtime CPU SIMD capability detection and `pulp::Arch` dispatch.
 //!
-//! Per `MASTER-PLAN.md §7.1`, `avx512vpopcntdq` is NEVER implied by `avx512f`
+//! `avx512vpopcntdq` is NEVER implied by `avx512f`
 //! (e.g., Skylake-X / Cascade Lake expose AVX-512F without VPOPCNTDQ). Every SIMD extension flag
 //! is probed independently at runtime so vector and execution kernels dispatch accurately.
 //!

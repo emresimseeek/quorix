@@ -1,5 +1,5 @@
 //! Per-thread lock-free DWPT indexing buffer, 80% auto-flush controller, Lucene 10 `SmallFloat`
-//! length norms, `.qseg` v1.2 flush sink, and sharded `LiveVersionMap` (`MEMORY-AND-CONFIG.md §1`, `SYSTEM-LIFECYCLES.md §1`).
+//! length norms, `.qseg` v1.2 flush sink, and sharded `LiveVersionMap`.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 

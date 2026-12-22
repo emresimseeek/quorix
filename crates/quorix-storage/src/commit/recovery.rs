@@ -1,4 +1,4 @@
-//! Crash recovery state machine (`SYSTEM-LIFECYCLES.md §3`).
+//! Crash recovery state machine.
 //!
 //! Cleans orphan `*.tmp` and `wal_alloc_*.tmp` files, picks the highest valid
 //! `commit_<gen:016x>.qmeta` matching `shard_uuid` (falling back past corrupt newer generations,
@@ -552,7 +552,7 @@ pub struct RecoveredShardState {
     pub is_fresh_shard: bool,
 }
 
-/// Executes the shard crash-recovery state machine (`SYSTEM-LIFECYCLES.md §3`).
+/// Executes the shard crash-recovery state machine.
 pub async fn recover_shard<S: StorageIo>(
     io: &S,
     buf_pool: &Arc<AlignedBufPool>,

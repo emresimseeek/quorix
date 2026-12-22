@@ -1,5 +1,5 @@
 //! Reverse-search Percolator backed by an inverted candidate index and ephemeral 1-doc in-memory
-//! `.qseg` segment evaluation (`FEATURE-PARITY-INVENTORY.md §2`).
+//! `.qseg` segment evaluation.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks) and zero DOM JSON
 //! parsing (`sonic_rs::parser::Parser` streaming SAX only).

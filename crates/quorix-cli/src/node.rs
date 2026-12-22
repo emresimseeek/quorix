@@ -483,7 +483,7 @@ impl QuorixNode {
         self.engine.is_none()
     }
 
-    /// Executes the graceful shutdown drain protocol (`SYSTEM-LIFECYCLES.md §5`):
+    /// Executes the graceful shutdown drain protocol:
     /// 1. Stops accepting new HTTP connections and drains in-flight requests up to `drain_timeout`.
     /// 2. Flushes all open DWPT buffers to immutable `.qseg` bundles + `commit_<gen>.qmeta` + `fsync(dir)`.
     /// 3. Cleanly shuts down all per-shard WAL writer tasks.

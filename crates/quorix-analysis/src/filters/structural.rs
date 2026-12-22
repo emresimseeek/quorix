@@ -1,5 +1,4 @@
-//! Structural, n-gram, shingle, keyword, pattern, CJK, and utility token filters
-//! (`FEATURE-PARITY-INVENTORY §4`).
+//! Structural, n-gram, shingle, keyword, pattern, CJK, and utility token filters.
 
 use std::collections::HashSet;
 

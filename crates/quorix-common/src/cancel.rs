@@ -1,4 +1,4 @@
-//! Cooperative cancellation token with optional monotonic deadline (`SYSTEM-LIFECYCLES.md §2`).
+//! Cooperative cancellation token with optional monotonic deadline.
 //!
 //! Designed for zero-allocation polling at every 1024-doc micro-batch boundary so cancelled or
 //! timed-out searches abort within `< 50 us`. When no deadline is configured, [`Self::check`]

@@ -1,6 +1,6 @@
 //! JVM-less memory limit detection, workload budget profiles, and hierarchical circuit breakers.
 //!
-//! Per `MEMORY-AND-CONFIG.md §1–§2`, Quorix partitions its usable memory ceiling (`cgroup v2
+//! Quorix partitions its usable memory ceiling (`cgroup v2
 //! memory.max` or `90%` of physical RAM) deterministically across six pools with zero JVM GC heap
 //! ceiling, and enforces OpenSearch 3.10.1-compatible hierarchical circuit breakers backed by
 //! lock-free `AtomicU64` counters and thread-local credit batching.
@@ -567,7 +567,7 @@ pub struct BreakerLimits {
 }
 
 impl BreakerLimits {
-    /// Computes default breaker ceilings from a [`MemoryBudget`] per `MEMORY-AND-CONFIG.md §2`.
+    /// Computes default breaker ceilings from a [`MemoryBudget`].
     ///
     /// - `parent`: `95%` of `budget.non_mmap_bytes()`
     /// - `request`: `60%` of `budget.query_in_flight_bytes`
@@ -1538,7 +1538,7 @@ MemAvailable:   23456789 kB
 
     #[test]
     fn deterministic_budget_splits_32gb_and_128gb_all_profiles() {
-        // Verify exact reference table values from MEMORY-AND-CONFIG.md §1 for 32 GB & 128 GB.
+        // Reference values for 32 GB & 128 GB.
         for total in [32 * GB_DEC, 128 * GB_DEC] {
             let balanced = MemoryBudget::from_total_bytes(total, MemoryProfile::Balanced);
             assert_eq!(balanced.allocated_sum_bytes(), total);

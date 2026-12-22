@@ -1,5 +1,5 @@
 //! Lucene `query_string` and error-tolerant `simple_query_string` lexers, parsers, and
-//! fail-closed FLS field expansion (`FEATURE-PARITY-INVENTORY §2`).
+//! fail-closed FLS field expansion.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks, zero JSON DOM
 //! allocations). All segment field lookups flow through [`SegmentReader`] with

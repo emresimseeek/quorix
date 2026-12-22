@@ -1,4 +1,4 @@
-//! Concurrent single-shard search coordinator (`SYSTEM-LIFECYCLES.md §2`).
+//! Concurrent single-shard search coordinator.
 
 use std::cell::Cell;
 use std::cmp::Ordering;

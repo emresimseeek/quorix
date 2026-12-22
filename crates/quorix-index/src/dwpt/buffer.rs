@@ -1,5 +1,5 @@
 //! Lock-free per-thread DWPT (`DocumentsWriterPerThread`) in-memory indexing buffer and
-//! compact arena structures (`MEMORY-AND-CONFIG.md §1`).
+//! compact arena structures.
 
 use std::mem::size_of;
 use std::sync::Arc;

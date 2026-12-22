@@ -1,5 +1,4 @@
-//! Crash-safe Protobuf `commit_<gen:016x>.qmeta` atomic commit protocol and shard recovery
-//! (`SYSTEM-LIFECYCLES.md §3`).
+//! Crash-safe Protobuf `commit_<gen:016x>.qmeta` atomic commit protocol and shard recovery.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 

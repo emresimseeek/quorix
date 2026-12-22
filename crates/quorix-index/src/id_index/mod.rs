@@ -1,5 +1,5 @@
 //! Section 10 `ID_PRIMARY_INDEX` SIMD Split-Block Bloom Filter, striped `docIdLock`,
-//! and URL-safe Base64 `FlakeID` auto-ID fast-path (`SYSTEM-LIFECYCLES.md §1`).
+//! and URL-safe Base64 `FlakeID` auto-ID fast-path.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 

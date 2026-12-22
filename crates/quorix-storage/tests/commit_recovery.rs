@@ -1,5 +1,5 @@
 //! Real-I/O integration tests for `commit_<gen:016x>.qmeta` atomic commits and shard crash
-//! recovery (`SYSTEM-LIFECYCLES.md §3`).
+//! recovery.
 
 #![cfg(all(not(miri), any(target_os = "linux", target_os = "macos")))]
 #![deny(unsafe_code)]

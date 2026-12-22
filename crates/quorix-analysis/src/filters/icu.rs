@@ -1,5 +1,5 @@
 //! ICU4X-backed `analysis-icu` parity token filters: `icu_normalizer`, `icu_folding`,
-//! and `icu_transform` (`FEATURE-PARITY-INVENTORY §4`).
+//! and `icu_transform`.
 
 use std::str::FromStr;
 

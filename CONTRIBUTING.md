@@ -49,7 +49,7 @@ cargo xtask check-dag
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace
 cargo deny check
-cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage
+MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage
 cargo xtask ci   # runs check-dag, fmt, clippy, nextest, deny
 ```
 

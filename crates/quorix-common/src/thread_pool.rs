@@ -1,8 +1,7 @@
 //! Named, bounded CPU thread pools isolated from Tokio I/O workers.
 //!
-//! Per `MASTER-PLAN.md §2.2`, `MEMORY-AND-CONFIG.md §4`, and `SYSTEM-LIFECYCLES.md §1`, Quorix
-//! isolates CPU-heavy work into six OpenSearch-compatible pools (`search`, `write`, `merge`, `get`,
-//! `auth`, `wasm`). Each pool uses a bounded `crossbeam_queue::ArrayQueue` with `Mutex`/`Condvar`
+//! Quorix isolates CPU-heavy work into six OpenSearch-compatible pools (`search`, `write`, `merge`,
+//! `get`, `auth`, `wasm`). Each pool uses a bounded `crossbeam_queue::ArrayQueue` with `Mutex`/`Condvar`
 //! idle parking (0% CPU when idle), rejects excess tasks immediately without blocking the caller
 //! with HTTP `429 es_rejected_execution_exception`, and exposes `_cat/thread_pool` telemetry.
 //!

@@ -1,4 +1,4 @@
-//! Cache-line-isolated striped `docIdLock` table (`SYSTEM-LIFECYCLES.md §1`).
+//! Cache-line-isolated striped `docIdLock` table.
 //!
 //! Guards concurrent `create`, `upsert`, `delete`, and `if_seq_no`/`if_primary_term` mutations
 //! targeting the same `_id` without false sharing across neighboring stripes (`Aligned64`).

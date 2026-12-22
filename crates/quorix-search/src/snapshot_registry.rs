@@ -1,5 +1,4 @@
-//! Shared ref-counted snapshot context registry for Point in Time (PIT) and Scroll APIs
-//! (`MEMORY-AND-CONFIG.md §3`).
+//! Shared ref-counted snapshot context registry for Point in Time (PIT) and Scroll APIs.
 //!
 //! Both PIT and Scroll contexts pin [`PinnedSnapshot`] (`Arc<Vec<Arc<dyn SegmentReader>>>`) inside
 //! this registry. Dropping, expiring, or evicting a context immediately releases its `Arc`
@@ -611,7 +610,7 @@ impl SnapshotContextRegistry {
         sweep_inner_locked(&mut inner, now_ms)
     }
 
-    /// Early eviction hook for high disk watermark protection (`MEMORY-AND-CONFIG.md §3`).
+    /// Early eviction hook for high disk watermark protection.
     ///
     /// When `disk_usage_ratio >= high_disk_watermark_ratio` (default `0.90`), sweeps expired
     /// contexts and evicts remaining PIT and Scroll contexts in ascending order of

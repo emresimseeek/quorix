@@ -1,5 +1,5 @@
 //! Async buffered Section 7 `STORED_FIELDS` reader with sorted, deduplicated `read_batch`
-//! execution and fail-closed `SecurityContext` enforcement (`SYSTEM-LIFECYCLES.md §2`).
+//! execution and fail-closed `SecurityContext` enforcement.
 //!
 //! NEVER uses `mmap`. All reads go through [`RandomReadWrite`] and [`AlignedBufPool`].
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).

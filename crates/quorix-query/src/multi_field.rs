@@ -1,5 +1,5 @@
 //! Multi-field full-text queries: `multi_match` (all 6 modes), `combined_fields` (Lucene 10
-//! BM25F), and `common` terms queries (`FEATURE-PARITY-INVENTORY §2`).
+//! BM25F), and `common` terms queries.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 //! All segment accesses flow through [`SegmentReader`] with `&SecurityContext` so tombstones

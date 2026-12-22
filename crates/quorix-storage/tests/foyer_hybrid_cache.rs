@@ -1,5 +1,8 @@
 //! Integration tests for Quorix's `foyer` S3-FIFO hybrid RAM+NVMe cache.
 
+// Not under Miri: the cache uses real files and wall-clock time.
+#![cfg(not(miri))]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

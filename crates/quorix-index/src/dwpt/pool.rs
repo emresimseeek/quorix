@@ -1,5 +1,4 @@
-//! `DwptPool`, per-thread buffer checkout/checkin, 80% auto-flush controller, and NRT `refresh()`
-//! (`MEMORY-AND-CONFIG.md §1`, `SYSTEM-LIFECYCLES.md §1`).
+//! `DwptPool`, per-thread buffer checkout/checkin, 80% auto-flush controller, and NRT `refresh()`.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -22,7 +21,7 @@ use crate::dwpt::version_map::{
 use crate::id_index::{DEFAULT_DOC_LOCK_STRIPES, DocIdLockTable, FlakeId, FlakeIdGenerator};
 use crate::qseg::MAX_QSEG_DOC_COUNT;
 
-/// Default auto-flush threshold ratio (`80%` of `indexing_buffer_bytes` per `MEMORY-AND-CONFIG.md §1`).
+/// Default auto-flush threshold ratio (`80%` of `indexing_buffer_bytes`).
 pub const DEFAULT_FLUSH_THRESHOLD_RATIO: f64 = 0.80;
 
 /// Default upper bound on active per-thread DWPT buffers when not overridden.

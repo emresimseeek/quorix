@@ -94,6 +94,9 @@ jobs:
           tool: cargo-nextest
 
       - name: Run Miri on quorix-common and quorix-storage
+        env:
+          # Some tests read the system clock.
+          MIRIFLAGS: -Zmiri-disable-isolation
         run: cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage
 
   benchmarks:
