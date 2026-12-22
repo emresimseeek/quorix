@@ -358,8 +358,16 @@ fn has_repeat_collision(slot_term_ids: &[u32], current_pos: &[u32]) -> bool {
     false
 }
 
-/// Computes Lucene 10 Phrase BM25 score (`score = weight * freq / (freq + norm)`), where
-/// `weight = (boost as f64 * sum_idf) as f32` and `norm = norm_lut[norm_byte]`.
+/// Weight of a phrase: `boost * (sum_idf as f32)`. `sum_idf` is the `f64` sum of the `f32`-narrowed
+/// idf of every term, which Lucene narrows once more before multiplying with the boost.
+#[must_use]
+#[inline]
+fn phrase_weight(boost: f32, sum_idf: f64) -> f32 {
+    boost * (sum_idf as f32)
+}
+
+/// Computes Lucene 10 Phrase BM25 score (`score = weight - weight / (1 + freq * inv)`), where
+/// `weight = boost * (sum_idf as f32)` and `inv = norm_lut[norm_byte]` is the inverse norm.
 #[must_use]
 #[inline]
 pub fn score_phrase_bm25(
@@ -372,10 +380,10 @@ pub fn score_phrase_bm25(
     if phrase_freq <= 0.0 || boost == 0.0 || sum_idf <= 0.0 {
         return 0.0;
     }
-    let weight = (f64::from(boost) * sum_idf) as f32;
+    let weight = phrase_weight(boost, sum_idf);
     let freq = phrase_freq as f32;
-    let norm = norm_lut.0[norm_byte as usize];
-    weight * freq / (freq + norm)
+    let inv = norm_lut.0[norm_byte as usize];
+    weight - weight / (1.0_f32 + freq * inv)
 }
 
 /// Resolves the analyzer name for a field across segments, falling back to `"standard"`.
@@ -541,16 +549,13 @@ pub(crate) struct ResolvedPhraseEntry<'a> {
     positions_view: Option<ScopedPositions<'a>>,
     sum_idf: f64,
     norm_lut: Bm25NormLut,
-    /// `norm_floor[b]` is the smallest `norm_lut` value over norm bytes `>= b`: the best (highest
-    /// scoring) norm any document whose norm byte is at least `b` can have.
-    norm_floor: [f32; 256],
     norms: Option<&'a [u8]>,
     max_doc: u32,
 }
 
 impl<'a> ResolvedPhraseEntry<'a> {
     /// Sound upper bound on the score any document can get from this phrase: BM25 scores are
-    /// `weight * freq / (freq + norm) <= weight` with `weight = (boost * sum_idf) as f32`. Returns
+    /// `weight - weight / (1 + freq * inv) <= weight` with `weight = boost * (sum_idf as f32)`. Returns
     /// `0` when nothing can match and the boost for an all-matching empty analysis.
     pub(crate) fn score_cap(&self, boost: f32, zero_terms_all: bool) -> Option<f32> {
         if self.no_match {
@@ -562,12 +567,11 @@ impl<'a> ResolvedPhraseEntry<'a> {
         if self.fid.is_none() || self.postings.is_none() {
             return Some(0.0);
         }
-        let weight = (f64::from(boost) * self.sum_idf.max(0.0)) as f32;
+        let weight = phrase_weight(boost, self.sum_idf.max(0.0));
         if !weight.is_finite() {
             return None;
         }
-        // One ulp above the weight absorbs the rounding of `weight * freq / (freq + norm)`.
-        Some(f32::from_bits(weight.to_bits() + 1))
+        Some(weight)
     }
 
     fn empty_placeholder() -> Self {
@@ -588,7 +592,6 @@ impl<'a> ResolvedPhraseEntry<'a> {
             positions_view: None,
             sum_idf: 0.0,
             norm_lut: Bm25NormLut([0.0; 256]),
-            norm_floor: [0.0; 256],
             norms: None,
             max_doc: 0,
         }
@@ -835,22 +838,10 @@ fn prepare_phrase_state<'a>(
         intersect_order,
         positions_view,
         sum_idf,
-        norm_floor: norm_floor_table(&norm_lut),
         norm_lut,
         norms,
         max_doc: segment.effective_live_docs(sec).max_doc(),
     })
-}
-
-/// Builds the suffix-minimum table of `lut` (see [`ResolvedPhraseEntry::norm_floor`]).
-fn norm_floor_table(lut: &Bm25NormLut) -> [f32; 256] {
-    let mut floor = [0.0_f32; 256];
-    let mut best = f32::INFINITY;
-    for b in (0..256).rev() {
-        best = best.min(lut.0[b]);
-        floor[b] = best;
-    }
-    floor
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,7 +882,7 @@ fn compute_phrase_scoring<'a>(
             }
             let eff_doc_count = field_stats.doc_count.max(slot_df).max(1);
             let eff_df = slot_df.min(eff_doc_count);
-            total_idf += compute_idf(eff_doc_count, eff_df);
+            total_idf += f64::from(compute_idf(eff_doc_count, eff_df) as f32);
         } else {
             let mut slot_df = 0_u64;
             for t in &slot.terms {
@@ -916,7 +907,7 @@ fn compute_phrase_scoring<'a>(
             }
             let eff_doc_count = field_stats.doc_count.max(slot_df).max(1);
             let eff_df = slot_df.min(eff_doc_count);
-            total_idf += compute_idf(eff_doc_count, eff_df);
+            total_idf += f64::from(compute_idf(eff_doc_count, eff_df) as f32);
         }
     }
 
@@ -1185,14 +1176,14 @@ fn eval_phrase_window_core<'a>(
         return Ok(());
     };
 
-    // Fast upper-bound rejection: for any phrase doc, BM25 score <= (boost * sum_idf) as f32.
+    // Fast upper-bound rejection: for any phrase doc, BM25 score <= the phrase weight.
     let prune_bound = if needs_score {
         competitive_pruning.and_then(crate::exec::CompetitivePruningState::min_competitive_bound)
     } else {
         None
     };
     if let Some(bound) = prune_bound {
-        let max_weight = (f64::from(boost) * state.sum_idf) as f32;
+        let max_weight = phrase_weight(boost, state.sum_idf);
         if crate::exec::CompetitivePruningState::bound_can_skip(bound, max_weight, base_doc) {
             return Ok(());
         }
@@ -1223,9 +1214,14 @@ fn eval_phrase_window_core<'a>(
             min_norm = min_norm.max(norm);
         }
         if max_tf != u32::MAX {
-            let weight = (f64::from(boost) * state.sum_idf) as f32;
-            let freq = max_tf as f32;
-            let upper = weight * freq / (freq + state.norm_floor[usize::from(min_norm)]);
+            // Exact: the score grows with the frequency and shrinks with the norm byte.
+            let upper = score_phrase_bm25(
+                state.sum_idf,
+                boost,
+                f64::from(max_tf),
+                &state.norm_lut,
+                min_norm,
+            );
             if crate::exec::CompetitivePruningState::bound_can_skip(bound, upper, base_doc) {
                 return Ok(());
             }
@@ -1554,7 +1550,7 @@ fn eval_phrase_window_core<'a>(
                 0_u32
             };
             let mut best_norm_byte = OMITTED_NORM_BYTE;
-            let mut best_norm_val = norm_lut.0[OMITTED_NORM_BYTE as usize];
+            let mut best_inv = norm_lut.0[OMITTED_NORM_BYTE as usize];
             for &(word_idx, bits) in &[(w0, bits0), (w1, bits1)] {
                 let mut w = bits;
                 while w != 0 {
@@ -1571,9 +1567,9 @@ fn eval_phrase_window_core<'a>(
                     let norm_byte = norms
                         .and_then(|n| n.get(doc_id as usize).copied())
                         .unwrap_or(OMITTED_NORM_BYTE);
-                    let norm_val = norm_lut.0[norm_byte as usize];
-                    if norm_val < best_norm_val {
-                        best_norm_val = norm_val;
+                    let inv = norm_lut.0[norm_byte as usize];
+                    if inv > best_inv {
+                        best_inv = inv;
                         best_norm_byte = norm_byte;
                     }
                 }
@@ -1931,23 +1927,6 @@ mod tests {
     use super::*;
     use crate::dsl::Query;
 
-    #[test]
-    fn norm_floor_is_suffix_minimum_of_lut() {
-        let mut lut = Bm25NormLut([0.0; 256]);
-        for (i, v) in lut.0.iter_mut().enumerate() {
-            // Deliberately non-monotonic to prove the floor never assumes ordering.
-            *v = if i == 40 { 0.25 } else { 1.0 + i as f32 };
-        }
-        let floor = norm_floor_table(&lut);
-        assert_eq!(floor[255].to_bits(), 256.0_f32.to_bits());
-        assert_eq!(floor[41].to_bits(), 42.0_f32.to_bits());
-        assert_eq!(floor[40].to_bits(), 0.25_f32.to_bits());
-        assert_eq!(floor[0].to_bits(), 0.25_f32.to_bits());
-        for b in 0..255 {
-            assert!(floor[b] <= floor[b + 1]);
-            assert!(floor[b] <= lut.0[b]);
-        }
-    }
     use crate::batch::{MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
     use crate::exec::{CompetitivePruningState, TopKSearchOptions, execute_top_k_on_segment};
     use crate::top_k::{TotalHitsRelation, TrackTotalHits};

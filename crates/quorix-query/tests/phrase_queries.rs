@@ -458,16 +458,16 @@ fn match_phrase_lucene10_bm25_score_accuracy() {
     let doc_count = 4_u64;
     let avgdl = compute_avgdl(13, doc_count);
     // df("quick") = 3, df("brown") = 3.
-    let sum_idf = compute_idf(doc_count, 3) + compute_idf(doc_count, 3);
-    let weight = (f64::from(boost) * sum_idf) as f32;
+    let idf = compute_idf(doc_count, 3) as f32;
+    let sum_idf = f64::from(idf) + f64::from(idf);
+    let weight = boost * (sum_idf as f32);
+    let avgdl = avgdl as f32;
 
     let expected_score = |phrase_freq: f64, raw_dl: u32| -> f32 {
-        let dl = f64::from(byte4_to_int(int_to_byte4(raw_dl)));
-        let norm = (f64::from(params.k1)
-            * (1.0 - f64::from(params.b) + f64::from(params.b) * dl / avgdl))
-            as f32;
+        let dl = byte4_to_int(int_to_byte4(raw_dl)) as f32;
+        let inv = 1.0_f32 / (params.k1 * ((1.0_f32 - params.b) + params.b * dl / avgdl));
         let f = phrase_freq as f32;
-        weight * f / (f + norm)
+        weight - weight / (1.0_f32 + f * inv)
     };
 
     let h0 = res.hits.iter().find(|h| h.doc_id == 0).expect("doc 0");

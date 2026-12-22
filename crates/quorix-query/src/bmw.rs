@@ -78,7 +78,7 @@ impl<'a> TermBlockMaxIterator<'a> {
         let is_dense = cursor.meta().container_mode == CONTAINER_MODE_DENSE_BITSET;
         let mut global_max = 0.0_f32;
         cursor.for_each_impact_in_range(0, NO_MORE_DOCS, |imp| {
-            global_max = global_max.max(scorer.tight_upper_bound(imp.freq, imp.norm));
+            global_max = global_max.max(scorer.max_score_upper_bound(imp.freq, imp.norm));
         });
         cursor.advance(0);
         Self {
@@ -137,7 +137,7 @@ impl<'a> TermBlockMaxIterator<'a> {
         }
         let mut best: Option<f32> = None;
         let visit = |imp: quorix_index::Impact| {
-            let s = self.scorer.tight_upper_bound(imp.freq, imp.norm);
+            let s = self.scorer.max_score_upper_bound(imp.freq, imp.norm);
             best = Some(best.map_or(s, |b| b.max(s)));
         };
         match self.shallow {
@@ -180,7 +180,7 @@ impl BlockMaxIterator for TermBlockMaxIterator<'_> {
         }
         let mut best: Option<f32> = None;
         for imp in self.cursor.impacts() {
-            let s = self.scorer.tight_upper_bound(imp.freq, imp.norm);
+            let s = self.scorer.max_score_upper_bound(imp.freq, imp.norm);
             best = Some(best.map_or(s, |b| b.max(s)));
         }
         self.shallow = Some(Some((target, up_to)));
@@ -202,22 +202,22 @@ impl BlockMaxIterator for TermBlockMaxIterator<'_> {
     }
 }
 
-/// Computes the exact canonical-order `f32` upper-bound sum for `(clause_idx, bound)` pairs,
-/// matching [`BmwDisjunctionScorer`]'s ascending clause-index accumulation order so exact ties can
-/// be skipped with zero multiplicative slack.
+/// Computes the exact canonical-order upper-bound sum (`f64`, narrowed once to `f32`) for
+/// `(clause_idx, bound)` pairs, matching [`BmwDisjunctionScorer`]'s ascending clause-index
+/// accumulation order so exact ties can be skipped with zero multiplicative slack.
 #[inline]
 fn canonical_sum_f32(pairs: &mut [(usize, f32)], boost: f32) -> f32 {
     if pairs.len() > 1 {
         pairs.sort_unstable_by_key(|&(idx, _)| idx);
     }
-    let mut sum = 0.0_f32;
+    let mut sum = 0.0_f64;
     for &(_, b) in pairs.iter() {
         if !b.is_finite() || b < 0.0 {
             return f32::INFINITY;
         }
-        sum += b;
+        sum += f64::from(b);
     }
-    scale_upper_bound_f32(sum, boost)
+    scale_upper_bound_f32(sum as f32, boost)
 }
 
 /// Pivot-driven Block-Max WAND disjunction (`minimum_should_match >= 1`).
@@ -416,10 +416,11 @@ impl<'a> BmwDisjunctionScorer<'a> {
             self.lead.clear();
             self.lead.extend(self.order[..q].iter().map(|&(_, i)| i));
             self.lead.sort_unstable();
-            let mut score = 0.0_f32;
+            let mut sum = 0.0_f64;
             for &i in &self.lead {
-                score += self.terms[i].score();
+                sum += f64::from(self.terms[i].score());
             }
+            let mut score = sum as f32;
             if (self.boost - 1.0).abs() > f32::EPSILON {
                 score *= self.boost;
             }

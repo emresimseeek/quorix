@@ -11,7 +11,7 @@ use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use quorix_common::{FieldId, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{SegmentReader, byte4_to_int};
 
-use crate::batch::{MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
+use crate::batch::{Bm25NormLut, MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
 use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
 use crate::dsl::{
     BoolQuery, CombinedFieldsQuery, CommonTermsQuery, DisMaxQuery, MatchBoolPrefixQuery,
@@ -861,7 +861,12 @@ pub fn eval_cross_fields_window(
             }
 
             let mut term_max = ScoreBuffer::new();
-            let mut term_other = ScoreBuffer::new();
+            // Lucene sums the non-maximal scores in a `double`.
+            let mut term_other = if use_tb {
+                vec![0.0_f64; MICRO_BATCH_DOCS]
+            } else {
+                Vec::new()
+            };
             let mut term_matched_any = SelectionMask::new_empty();
 
             for (f_idx, f) in group_fields.iter().enumerate() {
@@ -884,10 +889,9 @@ pub fn eval_cross_fields_window(
                 };
                 let fs = &field_stats[f_idx].1;
                 let avgdl = compute_avgdl(fs.sum_total_term_freq, fs.doc_count);
-                let k1 = f64::from(bm25.k1);
-                let b = f64::from(bm25.b);
-                let idf = compute_idf(fs.doc_count.max(1), blended_dfs[f_idx]);
-                let weight = f64::from(f.boost) * idf;
+                let inverse_norms = Bm25NormLut::from_params(bm25, avgdl);
+                let idf = compute_idf(fs.doc_count.max(1), blended_dfs[f_idx]) as f32;
+                let weight = f.boost * idf;
 
                 let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
                 let mut doc = cursor.advance(base_doc);
@@ -896,22 +900,20 @@ pub fn eval_cross_fields_window(
                     let rel = (doc - base_doc) as usize;
                     if active_mask.is_set(rel) {
                         if needs_score {
-                            let tf = f64::from(cursor.freq().max(1));
+                            let tf = cursor.freq().max(1) as f32;
                             let dl = norms
                                 .and_then(|n| n.get(doc as usize).copied())
                                 .unwrap_or(OMITTED_NORM_BYTE);
-                            let dl_f64 = f64::from(byte4_to_int(dl));
-                            let norm = k1 * (1.0 - b + b * (dl_f64 / avgdl));
-                            let s = (weight * tf / (tf + norm)) as f32;
+                            let s = weight - weight / (1.0_f32 + tf * inverse_norms.get(dl));
                             if !term_matched_any.is_set(rel) {
                                 term_max.0[rel] = s;
                             } else if s > term_max.0[rel] {
                                 if use_tb {
-                                    term_other.0[rel] += term_max.0[rel];
+                                    term_other[rel] += f64::from(term_max.0[rel]);
                                 }
                                 term_max.0[rel] = s;
                             } else if use_tb {
-                                term_other.0[rel] += s;
+                                term_other[rel] += f64::from(s);
                             }
                         }
                         term_matched_any.set(rel);
@@ -934,7 +936,8 @@ pub fn eval_cross_fields_window(
                 term_match_counts[idx] = term_match_counts[idx].saturating_add(count_step);
                 if needs_score {
                     let s = if use_tb {
-                        term_max.0[idx] + q.tie_breaker * term_other.0[idx]
+                        (f64::from(term_max.0[idx]) + f64::from(q.tie_breaker) * term_other[idx])
+                            as f32
                     } else {
                         term_max.0[idx]
                     };
@@ -1084,9 +1087,10 @@ pub fn eval_combined_fields_window(
         });
     }
 
-    let k1 = f64::from(bm25.k1);
-    let b = f64::from(bm25.b);
-    let outer_boost = f64::from(q.boost);
+    let k1 = bm25.k1;
+    let b = bm25.b;
+    let one_minus_b = 1.0_f32 - b;
+    let avgdl = pseudo_avgdl as f32;
     let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
     let mut local_scores = ScoreBuffer::new();
     let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
@@ -1105,7 +1109,8 @@ pub fn eval_combined_fields_window(
             }
             continue;
         }
-        let idf = compute_idf(pseudo_doc_count, combined_df.min(pseudo_doc_count));
+        let weight =
+            q.boost * (compute_idf(pseudo_doc_count, combined_df.min(pseudo_doc_count)) as f32);
 
         let mut pseudo_tf = [0.0_f64; MICRO_BATCH_DOCS];
         let mut term_matched = SelectionMask::new_empty();
@@ -1147,9 +1152,10 @@ pub fn eval_combined_fields_window(
             let idx = rel as usize;
             term_match_counts[idx] = term_match_counts[idx].saturating_add(1);
             if needs_score {
-                let tf = pseudo_tf[idx];
-                let norm = k1 * (1.0 - b + b * (pseudo_dl[idx] / pseudo_avgdl));
-                let s = (outer_boost * idf * tf / (tf + norm)) as f32;
+                let freq = pseudo_tf[idx] as f32;
+                let dl = pseudo_dl[idx] as f32;
+                let inverse_norm = 1.0_f32 / (k1 * (one_minus_b + b * dl / avgdl));
+                let s = weight - weight / (1.0_f32 + freq * inverse_norm);
                 local_scores.0[idx] += s;
             }
         });

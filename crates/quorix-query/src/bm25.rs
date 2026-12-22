@@ -2,28 +2,43 @@
 //!
 //! # Exact formula
 //!
-//! Lucene 8+ (`LUCENE-8563`) removed the `(k1 + 1)` numerator constant, so per-document scores are
+//! Scores follow Lucene 10 `BM25Similarity` operation for operation, in 32-bit floats:
 //!
 //! ```text
-//! idf      = ln(1 + (N - df + 0.5) / (df + 0.5))                      (f64)
-//! avgdl    = sum_total_term_freq / N   (1.0 when empty / non-positive) (f64)
-//! weight   = boost * idf                                              (narrowed to f32)
-//! norm_lut = k1 * (1 - b + b * byte4_to_int(byte) / avgdl)            (f64 -> f32, 256 entries)
-//! score    = weight * tf / (tf + norm_lut[norm_byte])                 (f32)
+//! idf      = (f32) ln(1 + (N - df + 0.5) / (df + 0.5))               (ln in f64, narrowed)
+//! avgdl    = (f32) (sum_total_term_freq / N)   (1.0 when empty)       (division in f64)
+//! weight   = boost * idf                                              (f32)
+//! inv[byte] = 1 / (k1 * ((1 - b) + b * byte4_to_int(byte) / avgdl))   (f32, 256 entries)
+//! score    = weight - weight / (1 + freq * inv[norm_byte])            (f32)
 //! ```
 //!
-//! `N` / `df` / `sum_total_term_freq` are **shard** statistics (or cluster statistics for
-//! `dfs_query_then_fetch`) that, exactly like Lucene, still count unmerged deleted documents.
+//! No fused multiply-add is used anywhere, so the scalar path and every SIMD back-end produce
+//! the same bits, and the same bits as Lucene. `N` / `df` / `sum_total_term_freq` are **shard**
+//! statistics (or cluster statistics for `dfs_query_then_fetch`) that, exactly like Lucene,
+//! still count unmerged deleted documents.
+//!
+//! # Monotonicity and bounds
+//!
+//! `freq * inv`, `1 + x`, `weight / y` and `weight - z` are each monotone under round-to-nearest,
+//! so the score is non-decreasing in `freq` and non-increasing in the norm byte (`inv` is
+//! non-increasing in it) in `f32` itself. The best score of a block is therefore the score at its
+//! largest frequency and smallest norm, and no score exceeds `weight` (`weight - z` with
+//! `z >= 0`). The bounds of this module are exact, without any slack.
+//!
+//! # Sums over clauses
+//!
+//! Where Lucene adds the scores of several clauses (disjunction, conjunction, `MaxScore` and
+//! boolean windows) it sums the `f32` scores in a `double` and narrows once. Adding two scores
+//! is the same in `f32` (the `f64` sum of two `f32` values is exact). Only the sums of three or
+//! more scores need an `f64` accumulator; see [`Bm25Scorer::score_window_1024_masked_accum_f64`].
 //!
 //! # Gather-free SIMD inner loop
 //!
-//! `norm_lut[norms[doc]]` lookups are NEVER lowered to `vgatherdps` (3-10x slower under Intel
+//! `inv[norms[doc]]` lookups are NEVER lowered to `vgatherdps` (3-10x slower under Intel
 //! Downfall / GDS mitigation, and absent on ARM64 NEON). Instead each group of 16 documents is
 //! staged with 16-way unrolled scalar loads into 64B-aligned `[f32; 16]` buffers
 //! ([`NormStagingBuf`], [`TfStagingBuf`]) and scored with `pulp::WithSimd` native vector division
-//! (`vdivps` on AVX2/AVX-512, `fdiv v.4s` on NEON). Because multiplication, addition and division
-//! are all correctly rounded IEEE-754 operations (no FMA is used), every SIMD back-end is
-//! **bit-exact** with [`Bm25Scorer::score_single`] and with `Arch::Scalar`.
+//! (`vdivps` on AVX2/AVX-512, `fdiv v.4s` on NEON), one division per document.
 //!
 //! Everything here is 100% safe Rust.
 
@@ -34,9 +49,6 @@ use quorix_index::{FieldBm25Stats, Impact, ImpactFrontier, byte4_to_int, int_to_
 use crate::batch::{
     ActiveDocIds, Bm25NormLut, MICRO_BATCH_DOCS, NORM_LUT_LEN, ScoreBuffer, default_simd_arch,
 };
-
-/// Multiplicative slack making [`Bm25Scorer::max_score_upper_bound`] provably conservative.
-pub const UPPER_BOUND_SLACK: f64 = 1.0 + 1.0 / 2_097_152.0;
 
 /// Number of documents staged per SIMD scoring step (one AVX-512 `f32x16` register).
 pub const STAGING_LANES: usize = 16;
@@ -260,10 +272,6 @@ impl ShardFieldStats {
     }
 }
 
-/// Largest per-document term frequency assumed by [`Bm25Scorer::score_cap`] (4,194,304
-/// occurrences of one term in one field value).
-pub const SCORE_CAP_MAX_TF: u32 = 1 << 22;
-
 /// Per-term BM25 inputs: shard field statistics, term document frequency and query boost.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TermBm25Stats {
@@ -331,25 +339,28 @@ pub fn compute_avgdl(sum_total_term_freq: i64, doc_count: u64) -> f64 {
 }
 
 impl Bm25NormLut {
-    /// Precomputes the 256-entry norm table `k1 * (1 - b + b * byte4_to_int(byte) / avgdl)` in
-    /// `f64` and narrows each entry to `f32` (Lucene `BM25Similarity` `cache[]` parity).
+    /// Precomputes the 256-entry table of inverse norms
+    /// `1 / (k1 * ((1 - b) + b * byte4_to_int(byte) / avgdl))` in `f32` arithmetic with the
+    /// `f32` average length, exactly like the `cache` of Lucene's `BM25Similarity`.
     ///
-    /// The table is monotonically non-decreasing in the norm byte.
+    /// The table is monotonically non-increasing in the norm byte; with `k1 == 0` every entry is
+    /// infinite, which scores every match with the plain weight.
     #[must_use]
     pub fn from_params(params: Bm25Params, avgdl: f64) -> Self {
-        let k1 = f64::from(params.k1);
-        let b = f64::from(params.b);
-        let one_minus_b = 1.0_f64 - b;
+        let k1 = params.k1;
+        let b = params.b;
+        let avgdl = avgdl as f32;
+        let one_minus_b = 1.0_f32 - b;
         let mut lut = [0.0_f32; NORM_LUT_LEN];
         for (byte, slot) in lut.iter_mut().enumerate() {
-            let doc_len = f64::from(byte4_to_int(byte as u8));
-            *slot = (k1 * (one_minus_b + b * doc_len / avgdl)) as f32;
+            let doc_len = byte4_to_int(byte as u8) as f32;
+            *slot = 1.0_f32 / (k1 * (one_minus_b + b * doc_len / avgdl));
         }
         Self(lut)
     }
 }
 
-/// 64B-aligned staging buffer for 16 `norm_lut` values gathered by unrolled scalar loads.
+/// 64B-aligned staging buffer for 16 inverse-norm table values gathered by unrolled scalar loads.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormStagingBuf(pub [f32; STAGING_LANES]);
@@ -396,7 +407,8 @@ impl Default for TfStagingBuf {
     }
 }
 
-/// Exact `f64` Lucene 10 BM25 oracle (full-precision `weight * tf / (tf + norm)`).
+/// Mathematical `f64` BM25 value `weight * tf / (tf + norm)` without any narrowing, for checking
+/// the `f32` scores within a rounding budget.
 #[must_use]
 pub fn score_oracle_f64(params: Bm25Params, stats: TermBm25Stats, tf: u32, norm_byte: u8) -> f64 {
     let idf = stats.field.idf(stats.doc_freq);
@@ -410,8 +422,9 @@ pub fn score_oracle_f64(params: Bm25Params, stats: TermBm25Stats, tf: u32, norm_
     weight * freq / (freq + norm)
 }
 
-/// Exact Lucene 10 `f32` oracle: `f64` `idf` / `avgdl`, `f32` `weight` and norm table entry, then a
-/// single `f32` `weight * freq / (freq + norm)` evaluation.
+/// Lucene 10 `BM25Similarity` score, evaluated straight from the statistics with no table:
+/// `f32` `idf`, `avgdl` and `weight`, `1 / (k1 * ((1 - b) + b * dl / avgdl))` in `f32`, then
+/// `weight - weight / (1 + freq * normInverse)`.
 #[must_use]
 pub fn score_oracle_lucene10_f32(
     params: Bm25Params,
@@ -419,15 +432,13 @@ pub fn score_oracle_lucene10_f32(
     tf: u32,
     norm_byte: u8,
 ) -> f32 {
-    let idf = stats.field.idf(stats.doc_freq);
-    let avgdl = stats.field.avgdl();
-    let weight = (f64::from(stats.boost) * idf) as f32;
-    let norm = (f64::from(params.k1)
-        * (1.0_f64 - f64::from(params.b)
-            + f64::from(params.b) * f64::from(byte4_to_int(norm_byte)) / avgdl))
-        as f32;
+    let idf = stats.field.idf(stats.doc_freq) as f32;
+    let avgdl = stats.field.avgdl() as f32;
+    let weight = stats.boost * idf;
+    let doc_len = byte4_to_int(norm_byte) as f32;
+    let norm_inverse = 1.0_f32 / (params.k1 * ((1.0_f32 - params.b) + params.b * doc_len / avgdl));
     let freq = tf as f32;
-    weight * freq / (freq + norm)
+    weight - weight / (1.0_f32 + freq * norm_inverse)
 }
 
 /// Shard-level SIMD BM25 scorer for one query term (`weight`, `norm_lut`, runtime-dispatched
@@ -463,7 +474,7 @@ impl Bm25Scorer {
         } else {
             let idf = stats.field.idf(stats.doc_freq);
             let boost = stats.boost * similarity.boost_factor();
-            (idf, (f64::from(boost) * idf) as f32)
+            (idf, boost * (idf as f32))
         };
         let avgdl = stats.field.avgdl();
         let norm_lut = Bm25NormLut::from_params(params, avgdl);
@@ -514,52 +525,26 @@ impl Bm25Scorer {
         self.avgdl
     }
 
-    /// `boost * idf` narrowed to `f32`.
+    /// `boost * idf` with `idf` narrowed to `f32` first, as Lucene computes it.
     #[must_use]
     #[inline]
     pub const fn weight(&self) -> f32 {
         self.weight
     }
 
-    /// Upper bound on `score_single(tf, norm)` for every `tf` that can occur and every norm byte,
-    /// usable where only the scorer (not a block's `(freq, norm)` impact) is known.
+    /// Upper bound on `score_single(tf, norm)` for every `tf` and every norm byte, usable where
+    /// only the scorer (not a block's `(freq, norm)` impact) is known: the weight itself.
     ///
-    /// The score is `fl(fl(weight * tf) / fl(tf + norm))` with `norm >= norm_lut[0]`. When the
-    /// denominator rounds strictly above `tf` the quotient is strictly below `weight` and the cap
-    /// is exactly `weight`, which keeps exact score ties skippable. When `norm` is small enough
-    /// relative to `tf` (for example `k1 == 0`) the denominator collapses to `tf` and the two
-    /// roundings can push the score one ULP above `weight`; the cap is then the next `f32` above
-    /// `weight`.
-    ///
-    /// The largest `tf` considered is `min(sum_total_term_freq, `[`SCORE_CAP_MAX_TF`]`)`: the
-    /// exact-`weight` cap assumes no single document field holds a term more than that many
-    /// times (the field-wide total is far looser than any real per-document frequency).
-    /// The norm used is the smallest one a matching document can have, `norm_lut[1]`
-    /// (a document containing the term has length `>= 1`).
+    /// `score = fl(weight - z)` with `z = fl(weight / y) >= 0`, and rounding never takes
+    /// `weight - z` above `weight`, so `score <= weight` for every input. With `k1 == 0` the
+    /// score equals `weight`, so the cap is also attained.
     #[must_use]
     pub fn score_cap(&self) -> f32 {
         let w = self.weight;
         if w.is_nan() || w == f32::INFINITY {
-            return f32::INFINITY;
-        }
-        if w <= 0.0 {
-            return 0.0;
-        }
-        let ttf = self.stats.field.sum_total_term_freq;
-        let max_tf = if ttf <= 0 {
-            SCORE_CAP_MAX_TF
+            f32::INFINITY
         } else {
-            u32::try_from(ttf).unwrap_or(u32::MAX).min(SCORE_CAP_MAX_TF)
-        };
-        let max_tf_f = max_tf as f32;
-        let exponent = i32::try_from((max_tf_f.to_bits() >> 23) & 0xff).unwrap_or(0) - 127;
-        // `tf + norm` rounds strictly above `tf` for every `tf <= max_tf` iff `norm` exceeds half
-        // an ULP of `max_tf` (ties-to-even may round back down on equality).
-        let half_ulp = 2.0_f64.powi(exponent - 24);
-        if f64::from(self.norm_lut.get(OMITTED_NORM_BYTE)) > half_ulp {
-            w
-        } else {
-            f32::from_bits(w.to_bits() + 1)
+            w.max(0.0)
         }
     }
 
@@ -577,12 +562,13 @@ impl Bm25Scorer {
         self.arch
     }
 
-    /// Scores one `(tf, norm_byte)` pair: `weight * tf / (tf + norm_lut[norm_byte])`.
+    /// Scores one `(tf, norm_byte)` pair: `weight - weight / (1 + tf * inv[norm_byte])`, the
+    /// exact `f32` operations of Lucene's `BM25Similarity`.
     #[must_use]
     #[inline]
     pub fn score_single(&self, tf: u32, norm_byte: u8) -> f32 {
         let freq = tf as f32;
-        self.weight * freq / (freq + self.norm_lut.get(norm_byte))
+        self.weight - self.weight / (1.0_f32 + freq * self.norm_lut.get(norm_byte))
     }
 
     /// Scores a Lucene [`Impact`] `(freq, norm)` pair.
@@ -611,52 +597,22 @@ impl Bm25Scorer {
     }
 
     /// Block-Max WAND upper bound for every document with `tf <= max_tf` and
-    /// `norm_byte >= min_norm_byte`: `score_single(tf, norm_byte) <= bound`.
+    /// `norm_byte >= min_norm_byte`: the score of the corner `(max_tf, min_norm_byte)`.
     ///
-    /// Mathematically the BM25 score is increasing in `tf` and decreasing in the norm byte (the
-    /// norm table is monotone). In `f32`, however, `weight * tf / (tf + norm)` accumulates up to
-    /// three correctly rounded operations, so two adjacent `tf` values can differ by one ULP in
-    /// the wrong direction near saturation. The corner `(max_tf, min_norm_byte)` is therefore
-    /// evaluated in `f64` from the same `f32` `weight` / table entry and inflated by
-    /// [`UPPER_BOUND_SLACK`] (`1 + 2^-21`, far above the `~6 * 2^-24` accumulated rounding error
-    /// and far below anything that affects pruning), which keeps the bound strictly
-    /// conservative.
+    /// Exact, not merely conservative: `score_single` is non-decreasing in `tf` and
+    /// non-increasing in the norm byte (see the module documentation), so no covered document
+    /// scores above the corner, and a block whose best score equals the heap threshold can be
+    /// skipped. A non-finite or negative weight has no bound (`INFINITY`).
     #[must_use]
     #[inline]
     pub fn max_score_upper_bound(&self, max_tf: u32, min_norm_byte: u8) -> f32 {
-        let freq = f64::from(max_tf as f32);
-        let norm = f64::from(self.norm_lut.get(min_norm_byte));
-        let exact = f64::from(self.weight) * freq / (freq + norm);
-        let bound = (exact * UPPER_BOUND_SLACK) as f32;
-        bound.max(self.score_single(max_tf, min_norm_byte))
-    }
-
-    /// Tight, provably sound upper bound for every document with `tf <= max_tf` and
-    /// `norm_byte >= min_norm_byte`.
-    ///
-    /// For any fixed `tf >= 1`, `score_single(tf, norm_byte)` is monotone non-increasing in
-    /// `norm_byte` under IEEE-754 round-to-nearest-even `f32` (since `norm_lut` is non-decreasing).
-    /// Evaluating the exact maximum over `1..=max_tf` for small `max_tf` (`<= 8`) removes
-    /// [`UPPER_BOUND_SLACK`] so blocks whose true max score equals the heap threshold can be
-    /// skipped on exact score ties. Larger `max_tf` values fall back to
-    /// [`Self::max_score_upper_bound`].
-    #[must_use]
-    #[inline]
-    pub fn tight_upper_bound(&self, max_tf: u32, min_norm_byte: u8) -> f32 {
         if !self.weight.is_finite() || self.weight < 0.0 {
             return f32::INFINITY;
         }
         if max_tf == 0 {
             return 0.0;
         }
-        if max_tf <= 8 {
-            let mut best = self.score_single(1, min_norm_byte);
-            for tf in 2..=max_tf {
-                best = best.max(self.score_single(tf, min_norm_byte));
-            }
-            return best;
-        }
-        self.max_score_upper_bound(max_tf, min_norm_byte)
+        self.score_single(max_tf, min_norm_byte)
     }
 
     /// Scores a dense 1024-doc window, overwriting `scores[i] = score(tfs[i], norms[i])`.
@@ -737,6 +693,45 @@ impl Bm25Scorer {
         scores: &mut [f32; MICRO_BATCH_DOCS],
     ) {
         self.run_masked::<true>(active_docs, active_len, window_norms, active_tfs, scores);
+    }
+
+    /// Like [`Self::score_window_1024_masked_accum_into`] but adds the `f32` scores into an `f64`
+    /// accumulator, as Lucene sums the scores of three or more clauses before narrowing once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `active_len > 1024`, `active_tfs.len() < active_len`, or a relative ID is
+    /// `>= 1024`.
+    #[inline]
+    pub fn score_window_1024_masked_accum_f64(
+        &self,
+        active_docs: &ActiveDocIds,
+        active_len: usize,
+        window_norms: &[u8; MICRO_BATCH_DOCS],
+        active_tfs: &[u32],
+        acc: &mut [f64; MICRO_BATCH_DOCS],
+    ) {
+        assert!(
+            active_len <= MICRO_BATCH_DOCS,
+            "active_len {active_len} exceeds {MICRO_BATCH_DOCS}"
+        );
+        assert!(
+            active_tfs.len() >= active_len,
+            "active_tfs.len() {} < active_len {active_len}",
+            active_tfs.len()
+        );
+        let rel = &active_docs.0[..active_len];
+        self.arch.dispatch(ScoreKernelF64 {
+            weight: self.weight,
+            lut: &self.norm_lut.0,
+            lanes: MaskedLanes {
+                rel,
+                window_norms,
+                tfs: &active_tfs[..active_len],
+            },
+            rel,
+            out: acc,
+        });
     }
 
     /// Scores the `active_len` listed docs with one constant `tf` (all-`tf == 1` / constant-tf
@@ -1102,7 +1097,10 @@ fn stage_partial<L: Lanes>(
     }
 }
 
-/// `out[k] (+)= weight * tf[k] / (tf[k] + norm[k])` for 16 lanes via native SIMD division.
+/// `out[k] (+)= weight - weight / (1 + tf[k] * inv[k])` for 16 lanes via native SIMD division.
+///
+/// Multiplication, addition, division and subtraction are separate correctly rounded operations
+/// (never fused), so every back-end agrees bit for bit with [`Bm25Scorer::score_single`].
 #[inline(always)]
 fn compute16<S: Simd, const ACCUM: bool>(
     simd: S,
@@ -1116,19 +1114,21 @@ fn compute16<S: Simd, const ACCUM: bool>(
     let (tf_vecs, tf_tail) = S::as_simd_f32s(&tf_stage.0);
     let (norm_vecs, norm_tail) = S::as_simd_f32s(&norm_stage.0);
     let (out_vecs, out_tail) = S::as_mut_simd_f32s(out);
+    let one_v = simd.splat_f32s(1.0);
 
-    for ((&tf_v, &norm_v), out_v) in tf_vecs.iter().zip(norm_vecs).zip(out_vecs.iter_mut()) {
-        let num = simd.mul_f32s(weight_v, tf_v);
-        let den = simd.add_f32s(tf_v, norm_v);
-        let score = simd.div_f32s(num, den);
+    for ((&tf_v, &inv_v), out_v) in tf_vecs.iter().zip(norm_vecs).zip(out_vecs.iter_mut()) {
+        let x = simd.mul_f32s(tf_v, inv_v);
+        let den = simd.add_f32s(one_v, x);
+        let z = simd.div_f32s(weight_v, den);
+        let score = simd.sub_f32s(weight_v, z);
         *out_v = if ACCUM {
             simd.add_f32s(*out_v, score)
         } else {
             score
         };
     }
-    for ((&tf, &norm), out) in tf_tail.iter().zip(norm_tail).zip(out_tail.iter_mut()) {
-        let score = weight * tf / (tf + norm);
+    for ((&tf, &inv), out) in tf_tail.iter().zip(norm_tail).zip(out_tail.iter_mut()) {
+        let score = weight - weight / (1.0_f32 + tf * inv);
         if ACCUM {
             *out += score;
         } else {
@@ -1217,6 +1217,71 @@ impl<L: Lanes, const ACCUM: bool, const SCATTER: bool> WithSimd
     }
 }
 
+/// Scatter kernel that adds the scores into an `f64` accumulator (`acc[rel[i]] += score`).
+struct ScoreKernelF64<'a, L: Lanes> {
+    weight: f32,
+    lut: &'a [f32; NORM_LUT_LEN],
+    lanes: L,
+    rel: &'a [u16],
+    out: &'a mut [f64; MICRO_BATCH_DOCS],
+}
+
+impl<L: Lanes> WithSimd for ScoreKernelF64<'_, L> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let Self {
+            weight,
+            lut,
+            lanes,
+            rel,
+            out,
+        } = self;
+        let weight_v = simd.splat_f32s(weight);
+        let total = lanes.len();
+        let full = total - total % STAGING_LANES;
+        let mut norm_stage = NormStagingBuf::new();
+        let mut tf_stage = TfStagingBuf::new();
+        let mut score_stage = ScoreStagingBuf([0.0_f32; STAGING_LANES]);
+
+        let mut base = 0;
+        while base < full {
+            stage_full(&lanes, base, lut, &mut norm_stage, &mut tf_stage);
+            compute16::<S, false>(
+                simd,
+                weight,
+                weight_v,
+                &tf_stage,
+                &norm_stage,
+                &mut score_stage.0,
+            );
+            add_scatter_f64(&rel[base..base + STAGING_LANES], &score_stage.0, out);
+            base += STAGING_LANES;
+        }
+        if full < total {
+            let valid = total - full;
+            stage_partial(&lanes, full, valid, lut, &mut norm_stage, &mut tf_stage);
+            compute16::<S, false>(
+                simd,
+                weight,
+                weight_v,
+                &tf_stage,
+                &norm_stage,
+                &mut score_stage.0,
+            );
+            add_scatter_f64(&rel[full..], &score_stage.0[..valid], out);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_scatter_f64(rel: &[u16], scores: &[f32], out: &mut [f64; MICRO_BATCH_DOCS]) {
+    for (&slot, &score) in rel.iter().zip(scores) {
+        out[usize::from(slot)] += f64::from(score);
+    }
+}
+
 #[inline(always)]
 fn merge_scatter<const ACCUM: bool>(rel: &[u16], scores: &[f32], out: &mut [f32]) {
     for (&slot, &score) in rel.iter().zip(scores) {
@@ -1250,65 +1315,140 @@ mod tests {
         TermBm25Stats::new(ShardFieldStats::new(doc_count, sum), doc_freq, boost)
     }
 
+    // Golden values computed from the Lucene formula with every operation rounded to 32 bits
+    // (`weight - weight / (1 + freq * normInverse)`).
+    const GOLDEN_A: [(u32, u8, u32); 5] = [
+        (1, 1, 0x4050_565d),
+        (3, 12, 0x4042_72be),
+        (2, 40, 0x3fb9_3052),
+        (7, 5, 0x4082_e0ec),
+        (1, 12, 0x3fe9_567e),
+    ];
+    const GOLDEN_B: [(u32, u8, u32); 5] = [
+        (1, 1, 0x414b_4006),
+        (3, 12, 0x4164_91d3),
+        (2, 40, 0x4131_6806),
+        (7, 5, 0x417d_bf0e),
+        (1, 12, 0x4130_b448),
+    ];
+
     #[test]
-    fn score_cap_bounds_every_score_for_zero_k1() {
-        let mut exceeded_weight = false;
-        for doc_freq in 1_u64..=400 {
+    fn single_scores_match_lucene_bits() {
+        for (st, weight_bits, golden) in [
+            (stats(1_000, 10, 9_000, 1.0), 0x4091_d60e_u32, GOLDEN_A),
+            (
+                stats(1_000_000, 1_234, 50_000_000, 2.5),
+                0x4185_f11a,
+                GOLDEN_B,
+            ),
+        ] {
+            let s = Bm25Scorer::with_arch(Bm25Params::default(), st, Arch::Scalar).unwrap();
+            assert_eq!(s.weight().to_bits(), weight_bits);
+            for (tf, norm, bits) in golden {
+                assert_eq!(
+                    s.score_single(tf, norm).to_bits(),
+                    bits,
+                    "tf={tf} norm={norm}"
+                );
+                assert_eq!(
+                    score_oracle_lucene10_f32(Bm25Params::default(), st, tf, norm).to_bits(),
+                    bits
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_matches_score_single_bit_for_bit() {
+        let st = stats(1_000_000, 1_234, 50_000_000, 2.5);
+        let simd = Bm25Scorer::new(Bm25Params::default(), st).unwrap();
+        let scalar = simd.rebind_arch(Arch::Scalar);
+        let mut docs = ActiveDocIds::new();
+        let mut norms = [0_u8; MICRO_BATCH_DOCS];
+        let n = 301;
+        let mut tfs = Vec::new();
+        for (i, slot) in docs.0.iter_mut().enumerate().take(n) {
+            *slot = (i * 3) as u16;
+            tfs.push(1 + (i as u32 * 7) % 40);
+        }
+        for (i, norm) in norms.iter_mut().enumerate() {
+            *norm = (i * 5 % 256) as u8;
+        }
+        let mut a = [0.0_f32; MICRO_BATCH_DOCS];
+        let mut b = [0.0_f32; MICRO_BATCH_DOCS];
+        let mut wide = [0.0_f64; MICRO_BATCH_DOCS];
+        simd.score_window_1024_masked_accum_into(&docs, n, &norms, &tfs, &mut a);
+        scalar.score_window_1024_masked_accum_into(&docs, n, &norms, &tfs, &mut b);
+        simd.score_window_1024_masked_accum_f64(&docs, n, &norms, &tfs, &mut wide);
+        for (i, &tf) in tfs.iter().enumerate() {
+            let rel = usize::from(docs.0[i]);
+            let want = scalar.score_single(tf, norms[rel]);
+            assert_eq!(a[rel].to_bits(), want.to_bits());
+            assert_eq!(b[rel].to_bits(), want.to_bits());
+            assert_eq!(wide[rel], f64::from(want));
+        }
+    }
+
+    #[test]
+    fn sum_of_three_scores_narrowed_once_matches_lucene() {
+        // Three terms of one field, one document with freq 1 and norm byte 12 each. The `f32`
+        // sum is one ULP above the sum Lucene narrows from `double`.
+        let mut acc = [0.0_f64; MICRO_BATCH_DOCS];
+        let mut docs = ActiveDocIds::new();
+        docs.0[0] = 0;
+        let norms = [12_u8; MICRO_BATCH_DOCS];
+        let mut float_sum = 0.0_f32;
+        for df in [10, 37, 411] {
+            let s = Bm25Scorer::new(Bm25Params::default(), stats(1_000, df, 9_000, 1.0)).unwrap();
+            s.score_window_1024_masked_accum_f64(&docs, 1, &norms, &[1], &mut acc);
+            float_sum += s.score_single(1, 12);
+        }
+        assert_eq!(float_sum.to_bits(), 0x405f_81c8);
+        assert_eq!((acc[0] as f32).to_bits(), 0x405f_81c7);
+    }
+
+    #[test]
+    fn score_cap_is_the_weight_and_bounds_every_score() {
+        for doc_freq in [1_u64, 7, 400, 999_999] {
             let st = stats(
                 1_000_000,
                 doc_freq,
                 5_000_000,
                 1.0 + doc_freq as f32 * 0.0137,
             );
-            for k1 in [0.0_f32, 1.0e-9, 0.01] {
+            for k1 in [0.0_f32, 1.0e-9, 0.01, 1.2, 100.0] {
                 let params = Bm25Params::new(k1, 0.75).unwrap();
                 let s = Bm25Scorer::new(params, st).unwrap();
-                let cap = s.score_cap();
-                assert!(cap >= s.weight());
-                for tf in 1..=300_u32 {
+                assert_eq!(s.score_cap(), s.weight());
+                for tf in [1_u32, 2, 3, 300, 1 << 20, u32::MAX] {
                     for norm in [0_u8, 1, 40, 255] {
-                        let score = s.score_single(tf, norm);
-                        assert!(score <= cap, "k1={k1} tf={tf} score={score} cap={cap}");
-                        exceeded_weight |= score > s.weight();
+                        assert!(s.score_single(tf, norm) <= s.score_cap());
                     }
                 }
             }
         }
-        assert!(
-            exceeded_weight,
-            "search space never hit the one-ULP overshoot"
-        );
+        let k0 = Bm25Scorer::new(
+            Bm25Params::new(0.0, 0.75).unwrap(),
+            stats(1_000, 10, 9_000, 1.0),
+        )
+        .unwrap();
+        assert_eq!(k0.score_single(5, 40), k0.weight());
     }
 
     #[test]
-    fn score_cap_is_exact_weight_for_default_params() {
-        let st = stats(1_000_000, 1_000, 50_000_000, 2.0);
-        let s = Bm25Scorer::new(Bm25Params::default(), st).unwrap();
-        assert_eq!(s.score_cap(), s.weight());
-        let unknown = stats(1_000_000, 1_000, 0, 2.0);
-        let s = Bm25Scorer::new(Bm25Params::default(), unknown).unwrap();
-        assert_eq!(s.score_cap(), s.weight());
-        let k0 = Bm25Scorer::new(Bm25Params::new(0.0, 0.75).unwrap(), st).unwrap();
-        assert!(k0.score_cap() > k0.weight());
-    }
-
-    #[test]
-    fn tight_upper_bound_covers_every_score_for_zero_k1() {
-        for doc_freq in 1_u64..=200 {
-            let st = stats(
-                1_000_000,
-                doc_freq,
-                5_000_000,
-                1.0 + doc_freq as f32 * 0.0137,
-            );
-            let s = Bm25Scorer::new(Bm25Params::new(0.0, 0.75).unwrap(), st).unwrap();
-            for max_tf in [1_u32, 3, 8, 9, 40, 300] {
-                let ub = s.tight_upper_bound(max_tf, 0);
-                for tf in 1..=max_tf {
-                    assert!(
-                        s.score_single(tf, 0) <= ub,
-                        "df={doc_freq} tf={tf} max_tf={max_tf}"
-                    );
+    fn upper_bound_is_the_corner_score_and_covers_the_block() {
+        for k1 in [0.0_f32, 0.3, 1.2] {
+            let st = stats(1_000_000, 1_234, 50_000_000, 2.5);
+            let s = Bm25Scorer::new(Bm25Params::new(k1, 0.75).unwrap(), st).unwrap();
+            for max_tf in [1_u32, 2, 9, 40, 5_000] {
+                for min_norm in [0_u8, 1, 30, 120, 255] {
+                    let ub = s.max_score_upper_bound(max_tf, min_norm);
+                    assert_eq!(ub.to_bits(), s.score_single(max_tf, min_norm).to_bits());
+                    for tf in 1..=max_tf.min(60) {
+                        for norm in [min_norm, min_norm.saturating_add(1), 255] {
+                            assert!(s.score_single(tf, norm.max(min_norm)) <= ub);
+                        }
+                    }
                 }
             }
         }

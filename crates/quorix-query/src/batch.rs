@@ -716,8 +716,9 @@ impl Default for ScoreBuffer {
     }
 }
 
-/// Precomputed 256-entry Lucene 10 `SmallFloat::byte4ToInt` BM25 length-norm lookup table
-/// (`1,024 B`, 64B aligned).
+/// Precomputed 256-entry Lucene 10 BM25 table of inverse norms, indexed by the quantized length
+/// byte (`1 / (k1 * ((1 - b) + b * byte4_to_int(byte) / avgdl))` in `f32`; `1,024 B`, 64B
+/// aligned).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bm25NormLut(pub [f32; NORM_LUT_LEN]);
@@ -763,7 +764,7 @@ impl Bm25NormLut {
         &mut self.0
     }
 
-    /// Looks up the precomputed BM25 norm denominator term for quantized 1-byte `norm`.
+    /// Looks up the precomputed BM25 inverse norm for quantized 1-byte `norm`.
     #[must_use]
     #[inline]
     pub const fn get(&self, norm: u8) -> f32 {

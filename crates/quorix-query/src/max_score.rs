@@ -4,15 +4,16 @@
 //! prefix (whose cumulative bound cannot beat `min_score`) and *essential* clauses. Documents
 //! matching only non-essential clauses cannot be competitive, so only essential clauses drive
 //! candidate generation; non-essential clauses are probed solely at surviving candidates.
-//! Scores are accumulated in canonical clause order so they equal the exhaustive engine's
-//! `f32` sums bit-for-bit.
+//! Scores are accumulated in canonical clause order so they equal the exhaustive engine's sums
+//! bit-for-bit: two clause scores add in `f32`, three or more are summed in `f64` and narrowed
+//! once, as Lucene sums the scores of a disjunction.
 //!
 //! # Clause counts
 //!
 //! A window's score bound is the sum of all clause bounds, which almost always beats the
 //! threshold when the clauses are frequent terms, although hardly any document matches several
 //! of them. From the clause bounds and the threshold the scorer therefore derives the smallest
-//! number of matching clauses a document needs to compete (exact canonical-order `f32` sums, see
+//! number of matching clauses a document needs to compete (exact canonical-order sums narrowed to `f32`, see
 //! `count_mask`). When that number is at least two, the per-clause presence masks of the
 //! window are counted bit-sliced and only documents with enough clauses, one of them essential,
 //! are decoded for scoring. `DisMax` applies the same rule per field.
@@ -187,7 +188,7 @@ fn clause_window_bound(clause: &MaxScoreClause<'_>, base_doc: u32, win_last: u32
     clause
         .cursor
         .for_each_impact_in_range(base_doc, win_last, |imp| {
-            let s = scorer.tight_upper_bound(imp.freq, imp.norm);
+            let s = scorer.max_score_upper_bound(imp.freq, imp.norm);
             best = Some(best.map_or(s, |b| b.max(s)));
         });
     best
@@ -639,6 +640,10 @@ pub struct MaxScoreBulkScorer<'a> {
     /// Matching documents of the last window that were counted but not scored.
     uncounted: u32,
     error: Option<QuorixError>,
+    /// `f64` window accumulator for windows that sum three or more clause scores (Lucene sums
+    /// them in a `double` and narrows once). Present only for scorers with three or more
+    /// clauses and all zero between windows.
+    wide: Option<Box<[f64; MICRO_BATCH_DOCS]>>,
 }
 
 impl std::fmt::Debug for MaxScoreBulkScorer<'_> {
@@ -675,6 +680,7 @@ impl<'a> MaxScoreBulkScorer<'a> {
             exact_count: false,
             uncounted: 0,
             error: None,
+            wide: (n >= 3).then(|| Box::new([0.0_f64; MICRO_BATCH_DOCS])),
         }
     }
 
@@ -839,6 +845,7 @@ impl<'a> MaxScoreBulkScorer<'a> {
         candidates: &SelectionMask,
         out_scores: &mut [f32; MICRO_BATCH_DOCS],
     ) {
+        let wide = self.use_wide_sum();
         for i in 0..self.clauses.len() {
             if !self.present[i] {
                 continue;
@@ -857,13 +864,42 @@ impl<'a> MaxScoreBulkScorer<'a> {
                     &owned
                 }
             };
-            c.scorer.score_window_1024_masked_accum_into(
-                &buf.docs,
-                buf.len,
-                norms,
-                &buf.tfs[..buf.len],
-                out_scores,
-            );
+            match self.wide.as_deref_mut().filter(|_| wide) {
+                Some(acc) => c.scorer.score_window_1024_masked_accum_f64(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    acc,
+                ),
+                None => c.scorer.score_window_1024_masked_accum_into(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    out_scores,
+                ),
+            }
+        }
+        if wide {
+            self.drain_wide(candidates, out_scores);
+        }
+    }
+
+    /// Whether this window sums three or more clause scores, which needs the `f64` accumulator.
+    #[inline]
+    fn use_wide_sum(&self) -> bool {
+        self.wide.is_some() && self.present.iter().filter(|&&p| p).count() >= 3
+    }
+
+    /// Narrows the `f64` sums of the `docs` slots into `out_scores` and zeroes them.
+    fn drain_wide(&mut self, docs: &SelectionMask, out_scores: &mut [f32; MICRO_BATCH_DOCS]) {
+        if let Some(acc) = self.wide.as_deref_mut() {
+            docs.for_each_active(|rel| {
+                let slot = usize::from(rel);
+                out_scores[slot] += acc[slot] as f32;
+                acc[slot] = 0.0;
+            });
         }
     }
 
@@ -889,7 +925,7 @@ impl<'a> MaxScoreBulkScorer<'a> {
             let base = (w * MICRO_BATCH_DOCS) as u32;
             let last = window_last(base, self.max_doc);
             let mut present_count = 0_usize;
-            let mut sum = 0.0_f32;
+            let mut sum = 0.0_f64;
             let mut valid = true;
             for (c, cached) in self.clauses.iter().zip(&clause_tables) {
                 let b = match cached {
@@ -903,13 +939,13 @@ impl<'a> MaxScoreBulkScorer<'a> {
                 if !value.is_finite() || value < 0.0 {
                     valid = false;
                 }
-                sum += value;
+                sum += f64::from(value);
                 table.bounds.push(value);
                 table.present.push(b.is_some());
             }
             let ub = (present_count >= self.msm).then(|| {
                 if valid {
-                    f64::from(scale_upper_bound_f32(sum, self.boost))
+                    f64::from(scale_upper_bound_f32(sum as f32, self.boost))
                 } else {
                     f64::INFINITY
                 }
@@ -968,7 +1004,7 @@ impl<'a> MaxScoreBulkScorer<'a> {
         }
 
         // 2. Smallest clause count a document needs to compete, tie-aware full-window skip and
-        //    non-essential prefix partition, all from exact canonical-order `f32` sums (zero
+        //    non-essential prefix partition, all from exact canonical-order sums narrowed once to `f32` (zero
         //    multiplicative slack). While matches must be counted, every match is still counted
         //    but only documents that can compete are scored.
         let count_matches = self.exact_count;
@@ -979,15 +1015,16 @@ impl<'a> MaxScoreBulkScorer<'a> {
         let mut required = self.msm;
         let mut ne = 0_usize;
         if pruning {
-            let mut full_sum = 0.0_f32;
+            let mut full_sum = 0.0_f64;
             let mut full_valid = true;
             for &b in &self.clause_bounds {
                 if !b.is_finite() || b < 0.0 {
                     full_valid = false;
                     break;
                 }
-                full_sum += b;
+                full_sum += f64::from(b);
             }
+            let full_sum = full_sum as f32;
             let boost = self.boost;
             if n_present <= MAX_SLICED_CLAUSES {
                 let mut present_bounds = [0.0_f32; MAX_SLICED_CLAUSES];
@@ -1020,7 +1057,7 @@ impl<'a> MaxScoreBulkScorer<'a> {
                     let prefix_ub = if k == 0 {
                         scale_upper_bound_f32(ub, self.boost)
                     } else {
-                        let mut sum = 0.0_f32;
+                        let mut sum = 0.0_f64;
                         let mut valid = true;
                         for j in 0..n_clauses {
                             if !self.in_ne[j] {
@@ -1031,10 +1068,10 @@ impl<'a> MaxScoreBulkScorer<'a> {
                                 valid = false;
                                 break;
                             }
-                            sum += b;
+                            sum += f64::from(b);
                         }
                         if valid {
-                            scale_upper_bound_f32(sum, self.boost)
+                            scale_upper_bound_f32(sum as f32, self.boost)
                         } else {
                             f32::INFINITY
                         }
@@ -1148,6 +1185,7 @@ impl BulkAccumScorer for MaxScoreBulkScorer<'_> {
         } else {
             None
         };
+        let wide = self.use_wide_sum();
         for i in 0..n_clauses {
             if !self.present[i] {
                 continue;
@@ -1182,13 +1220,25 @@ impl BulkAccumScorer for MaxScoreBulkScorer<'_> {
                     &owned
                 }
             };
-            c.scorer.score_window_1024_masked_accum_into(
-                &buf.docs,
-                buf.len,
-                norms,
-                &buf.tfs[..buf.len],
-                out_scores,
-            );
+            match self.wide.as_deref_mut().filter(|_| wide) {
+                Some(acc) => c.scorer.score_window_1024_masked_accum_f64(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    acc,
+                ),
+                None => c.scorer.score_window_1024_masked_accum_into(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    out_scores,
+                ),
+            }
+        }
+        if wide {
+            self.drain_wide(&candidates, out_scores);
         }
 
         // Candidates below `msm` keep no score so the caller buffer stays zero outside
@@ -1704,20 +1754,21 @@ fn dismax_subset_upper_bound(bounds: &[(f32, usize)], tie_breaker: f32, boost: f
 }
 
 /// Score bound of a field sub-disjunction from its clause bounds (`0.0` where absent): the
-/// canonical-order `f32` sum scaled by the field boost, `None` when fewer than `msm` clauses
+/// canonical-order sum (`f64`, narrowed once) scaled by the field boost, `None` when fewer than `msm` clauses
 /// have a posting in the window and `INFINITY` when a bound is invalid.
 fn field_bound(clause_bounds: &[f32], present: &[bool], msm: usize, boost: f32) -> Option<f32> {
     let present_count = present.iter().filter(|&&p| p).count();
     if present_count < msm {
         return None;
     }
-    let mut sum = 0.0_f32;
+    let mut sum = 0.0_f64;
     for &b in clause_bounds {
         if !b.is_finite() || b < 0.0 {
             return Some(f32::INFINITY);
         }
-        sum += b;
+        sum += f64::from(b);
     }
+    let sum = sum as f32;
     Some(scale_upper_bound_f32(sum, boost))
 }
 
@@ -1731,6 +1782,9 @@ pub struct DisMaxField<'a> {
     boost: f32,
     matched: SelectionMask,
     scores: ScoreBuffer,
+    /// `f64` sums of the clause scores of a window that matches three or more clauses; all zero
+    /// between windows. Present only for fields of three or more clauses.
+    wide: Option<Box<[f64; MICRO_BATCH_DOCS]>>,
     has_field_match: bool,
 }
 
@@ -1757,7 +1811,25 @@ impl<'a> DisMaxField<'a> {
             boost,
             matched: SelectionMask::new_empty(),
             scores: ScoreBuffer::new(),
+            wide: (n >= 3).then(|| Box::new([0.0_f64; MICRO_BATCH_DOCS])),
             has_field_match: false,
+        }
+    }
+
+    /// Whether this window sums three or more clause scores of the field.
+    #[inline]
+    fn use_wide_sum(&self) -> bool {
+        self.wide.is_some() && self.present.iter().filter(|&&p| p).count() >= 3
+    }
+
+    /// Narrows the `f64` sums of the `docs` slots into `scores` and zeroes them.
+    fn drain_wide(&mut self, docs: &SelectionMask) {
+        if let Some(acc) = self.wide.as_deref_mut() {
+            docs.for_each_active(|rel| {
+                let slot = usize::from(rel);
+                self.scores.0[slot] += acc[slot] as f32;
+                acc[slot] = 0.0;
+            });
         }
     }
 
@@ -1844,6 +1916,7 @@ impl<'a> DisMaxField<'a> {
         if scored.is_empty() {
             return;
         }
+        let wide = self.use_wide_sum();
         for i in 0..self.clauses.len() {
             if !self.present[i] {
                 continue;
@@ -1861,13 +1934,25 @@ impl<'a> DisMaxField<'a> {
                     &owned
                 }
             };
-            self.clauses[i].scorer.score_window_1024_masked_accum(
-                &buf.docs,
-                buf.len,
-                norms,
-                &buf.tfs[..buf.len],
-                &mut self.scores,
-            );
+            match self.wide.as_deref_mut().filter(|_| wide) {
+                Some(acc) => self.clauses[i].scorer.score_window_1024_masked_accum_f64(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    acc,
+                ),
+                None => self.clauses[i].scorer.score_window_1024_masked_accum(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    &mut self.scores,
+                ),
+            }
+        }
+        if wide {
+            self.drain_wide(scored);
         }
         if (self.boost - 1.0).abs() > f32::EPSILON {
             self.scores.scale_masked(&self.matched, self.boost);
@@ -1894,6 +1979,7 @@ impl<'a> DisMaxField<'a> {
         } else {
             None
         };
+        let wide = self.use_wide_sum();
         for i in 0..n {
             if !self.present[i] {
                 continue;
@@ -1929,13 +2015,25 @@ impl<'a> DisMaxField<'a> {
                     &owned
                 }
             };
-            self.clauses[i].scorer.score_window_1024_masked_accum(
-                &buf.docs,
-                buf.len,
-                norms,
-                &buf.tfs[..buf.len],
-                &mut self.scores,
-            );
+            match self.wide.as_deref_mut().filter(|_| wide) {
+                Some(acc) => self.clauses[i].scorer.score_window_1024_masked_accum_f64(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    acc,
+                ),
+                None => self.clauses[i].scorer.score_window_1024_masked_accum(
+                    &buf.docs,
+                    buf.len,
+                    norms,
+                    &buf.tfs[..buf.len],
+                    &mut self.scores,
+                ),
+            }
+        }
+        if wide {
+            self.drain_wide(&candidates);
         }
         if candidates.is_empty() {
             return false;
@@ -1967,7 +2065,7 @@ impl<'a> DisMaxField<'a> {
 /// Windowed MaxScore-style top-K scorer for `DisMax(tie_breaker)` over term disjunctions.
 ///
 /// Per 1024-doc window, computes each field's tight upper bound (canonical-order sum of its term
-/// `tight_upper_bound`s), partitions fields into non-essential and essential sets using the
+/// `max_score_upper_bound`s), partitions fields into non-essential and essential sets using the
 /// DisMax bound `max_f (B_f + tie_breaker * sum_{g != f} B_g) * boost`, and skips the entire
 /// window when no subset can beat `min_score`. Scores are combined in canonical field order to
 /// stay bit-identical to `eval_dis_max_window`.
@@ -1975,7 +2073,8 @@ pub struct MaxScoreDisMaxScorer<'a> {
     fields: Vec<DisMaxField<'a>>,
     bounds: Vec<(f32, usize)>,
     max_buf: ScoreBuffer,
-    other_buf: ScoreBuffer,
+    /// Sum of the non-maximal field scores in `f64`, as Lucene sums them in a `double`.
+    other_buf: Box<[f64; MICRO_BATCH_DOCS]>,
     tie_breaker: f32,
     boost: f32,
     max_doc: u32,
@@ -2026,7 +2125,7 @@ impl<'a> MaxScoreDisMaxScorer<'a> {
             fields,
             bounds: Vec::with_capacity(n),
             max_buf: ScoreBuffer::new(),
-            other_buf: ScoreBuffer::new(),
+            other_buf: Box::new([0.0; MICRO_BATCH_DOCS]),
             tie_breaker,
             boost,
             max_doc,
@@ -2448,10 +2547,10 @@ impl BulkAccumScorer for MaxScoreDisMaxScorer<'_> {
                     if !seen.is_set(idx) {
                         self.max_buf.0[idx] = s;
                     } else if s > self.max_buf.0[idx] {
-                        self.other_buf.0[idx] += self.max_buf.0[idx];
+                        self.other_buf[idx] += f64::from(self.max_buf.0[idx]);
                         self.max_buf.0[idx] = s;
                     } else {
-                        self.other_buf.0[idx] += s;
+                        self.other_buf[idx] += f64::from(s);
                     }
                 });
             } else {
@@ -2471,9 +2570,11 @@ impl BulkAccumScorer for MaxScoreDisMaxScorer<'_> {
         if use_tb {
             seen.for_each_active(|rel| {
                 let idx = rel as usize;
-                out_scores[idx] += (self.max_buf.0[idx] + tb * self.other_buf.0[idx]) * boost;
+                let combined =
+                    (f64::from(self.max_buf.0[idx]) + f64::from(tb) * self.other_buf[idx]) as f32;
+                out_scores[idx] += combined * boost;
                 self.max_buf.0[idx] = 0.0;
-                self.other_buf.0[idx] = 0.0;
+                self.other_buf[idx] = 0.0;
             });
         } else {
             seen.for_each_active(|rel| {

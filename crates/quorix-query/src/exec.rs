@@ -1812,7 +1812,7 @@ impl<'seg> PersistentPostingCursor<'seg> {
         }
         let mut best: Option<f32> = None;
         self.cursor.for_each_impact_in_range(base_doc, last, |imp| {
-            let s = scorer.tight_upper_bound(imp.freq, imp.norm);
+            let s = scorer.max_score_upper_bound(imp.freq, imp.norm);
             best = Some(best.map_or(s, |b| b.max(s)));
         });
         best
@@ -2847,6 +2847,54 @@ fn resolve_plan_node<'seg>(
     Ok(())
 }
 
+/// Per-slot `f64` sums of the clause scores of one window.
+///
+/// Lucene adds the `f32` scores of a conjunction or disjunction in a `double` and narrows once.
+/// Two scores add the same way in `f32`; with three or more clauses each clause scores into
+/// `part` (all zero between clauses), [`Self::fold`] adds it into `sums`, and [`Self::finish`]
+/// narrows the sums of the matching documents.
+struct WideSums {
+    sums: [f64; MICRO_BATCH_DOCS],
+    part: ScoreBuffer,
+}
+
+impl WideSums {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            sums: [0.0; MICRO_BATCH_DOCS],
+            part: ScoreBuffer::new(),
+        })
+    }
+
+    /// Adds the scores a clause wrote for the slots of `mask` into the sums and clears them.
+    #[inline]
+    fn fold(&mut self, mask: &SelectionMask) {
+        mask.for_each_active(|rel| {
+            let slot = usize::from(rel);
+            self.sums[slot] += f64::from(self.part.0[slot]);
+            self.part.0[slot] = 0.0;
+        });
+    }
+
+    /// Adds the narrowed sums of the `keep` slots to `out` and zeroes every sum of `dirty`.
+    #[inline]
+    fn finish(&mut self, dirty: &SelectionMask, keep: &SelectionMask, out: &mut ScoreBuffer) {
+        dirty.for_each_active(|rel| {
+            let slot = usize::from(rel);
+            if keep.is_set(slot) {
+                out.0[slot] += self.sums[slot] as f32;
+            }
+            self.sums[slot] = 0.0;
+        });
+    }
+
+    /// Zeroes the sums of the `dirty` slots without using them.
+    #[inline]
+    fn discard(&mut self, dirty: &SelectionMask) {
+        dirty.for_each_active(|rel| self.sums[usize::from(rel)] = 0.0);
+    }
+}
+
 /// Reusable per-worker scratch buffers that eliminate per-window/per-term stack zeroing.
 struct WindowScratch {
     tfs: [u32; MICRO_BATCH_DOCS],
@@ -2860,6 +2908,8 @@ struct WindowScratch {
     dummy_boxes: Vec<Box<ScoreBuffer>>,
     /// Boxed score buffers that are all zero while they sit in the pool.
     clean_boxes: Vec<Box<ScoreBuffer>>,
+    /// All-zero [`WideSums`] for windows that sum three or more clause scores.
+    wide_pool: Vec<Box<WideSums>>,
     /// Per-segment memo of resolved filter bitsets, looked up without hashing or allocating.
     filter_memo: FilterMemo,
 }
@@ -2984,8 +3034,21 @@ impl WindowScratch {
             dummy_pool: Vec::new(),
             dummy_boxes: Vec::new(),
             clean_boxes: Vec::new(),
+            wide_pool: Vec::new(),
             filter_memo: FilterMemo::default(),
         }
+    }
+
+    /// Takes an all-zero [`WideSums`].
+    #[inline]
+    fn take_wide(&mut self) -> Box<WideSums> {
+        self.wide_pool.pop().unwrap_or_else(WideSums::new_boxed)
+    }
+
+    /// Returns a [`WideSums`] that [`WideSums::finish`] or [`WideSums::discard`] has zeroed.
+    #[inline]
+    fn return_wide(&mut self, wide: Box<WideSums>) {
+        self.wide_pool.push(wide);
     }
 
     /// Takes a score buffer whose content must not be read (no zeroing, no 4 KiB copy).
@@ -4749,7 +4812,8 @@ fn eval_dis_max_window(
         None
     };
     let mut max_scores = needs_score.then(|| ctx.scratch.take_score_buf());
-    let mut other_scores = use_tie_breaker.then(|| ctx.scratch.take_score_buf());
+    // The scores other than the maximum are summed in an `f64`, as Lucene does.
+    let mut other_scores = use_tie_breaker.then(|| ctx.scratch.take_wide());
     let mut clause_scores = needs_score.then(|| ctx.scratch.take_score_buf());
     let mut dummy_scores = (!needs_score).then(|| ctx.scratch.take_dummy_buf());
     let mut matched_any = SelectionMask::new_empty();
@@ -4809,10 +4873,10 @@ fn eval_dis_max_window(
                     if !matched_any.is_set(idx) {
                         max_buf.0[idx] = s;
                     } else if s > max_buf.0[idx] {
-                        other_buf.0[idx] += max_buf.0[idx];
+                        other_buf.sums[idx] += f64::from(max_buf.0[idx]);
                         max_buf.0[idx] = s;
                     } else {
-                        other_buf.0[idx] += s;
+                        other_buf.sums[idx] += f64::from(s);
                     }
                     if masked_only {
                         scores_buf.0[idx] = 0.0;
@@ -4859,11 +4923,13 @@ fn eval_dis_max_window(
                 let tb = q.tie_breaker;
                 out_mask.for_each_active(|rel| {
                     let idx = rel as usize;
-                    out_scores.0[idx] += (max_buf.0[idx] + tb * other_buf.0[idx]) * boost;
+                    let combined =
+                        (f64::from(max_buf.0[idx]) + f64::from(tb) * other_buf.sums[idx]) as f32;
+                    out_scores.0[idx] += combined * boost;
                     max_buf.0[idx] = 0.0;
-                    other_buf.0[idx] = 0.0;
+                    other_buf.sums[idx] = 0.0;
                 });
-                ctx.scratch.return_score_buf(other_buf);
+                ctx.scratch.return_wide(other_buf);
             } else {
                 out_mask.for_each_active(|rel| {
                     let idx = rel as usize;
@@ -4872,11 +4938,11 @@ fn eval_dis_max_window(
                 });
             }
         } else if let Some(other_buf) = other_scores {
-            ctx.scratch.return_score_buf(other_buf);
+            ctx.scratch.return_wide(other_buf);
         }
         ctx.scratch.return_score_buf(max_buf);
     } else if let Some(other_buf) = other_scores {
-        ctx.scratch.return_score_buf(other_buf);
+        ctx.scratch.return_wide(other_buf);
     }
     if let Some(scores_buf) = clause_scores {
         ctx.scratch.return_score_buf(scores_buf);
@@ -7298,12 +7364,18 @@ fn eval_resolved_match_window<'seg>(
             let mut running_mask = *active_mask;
             let mut dirty_mask = SelectionMask::new_empty();
             let mut local_scores = scratch.take_score_buf();
+            let mut wide = (needs_score && !use_const_score && entry.terms.len() >= 3)
+                .then(|| scratch.take_wide());
             for idx in 0..entry.terms.len() {
                 if running_mask.is_empty() {
                     if needs_score && !use_const_score {
                         dirty_mask.for_each_active(|rel| {
                             local_scores.0[rel as usize] = 0.0;
                         });
+                    }
+                    if let Some(mut w) = wide.take() {
+                        w.discard(&dirty_mask);
+                        scratch.return_wide(w);
                     }
                     scratch.return_score_buf(local_scores);
                     return Ok(());
@@ -7313,6 +7385,10 @@ fn eval_resolved_match_window<'seg>(
                         dirty_mask.for_each_active(|rel| {
                             local_scores.0[rel as usize] = 0.0;
                         });
+                    }
+                    if let Some(mut w) = wide.take() {
+                        w.discard(&dirty_mask);
+                        scratch.return_wide(w);
                     }
                     scratch.return_score_buf(local_scores);
                     return Ok(());
@@ -7351,20 +7427,30 @@ fn eval_resolved_match_window<'seg>(
                     if use_const_score { None } else { entry.norms },
                     cursor_slot,
                     &mut term_mask,
-                    &mut local_scores,
+                    wide.as_mut().map_or(&mut local_scores, |w| &mut w.part),
                     stats,
                     scratch,
                 )?;
                 if needs_score && !use_const_score {
                     dirty_mask.or_assign(&term_mask);
+                    if let Some(w) = wide.as_mut() {
+                        w.fold(&term_mask);
+                    }
                 }
                 running_mask.and_assign(&term_mask);
             }
             *out_mask = running_mask;
+            let summed_wide = if let Some(mut w) = wide.take() {
+                w.finish(&dirty_mask, out_mask, out_scores);
+                scratch.return_wide(w);
+                true
+            } else {
+                false
+            };
             if needs_score && !out_mask.is_empty() {
                 if use_const_score {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
-                } else {
+                } else if !summed_wide {
                     out_scores.add_assign_masked(out_mask, &local_scores);
                 }
             }
@@ -7484,6 +7570,10 @@ fn eval_resolved_match_window<'seg>(
                 return Ok(());
             }
             if required == 1 {
+                let mut wide = (needs_score
+                    && !use_const_score
+                    && entry.terms.iter().filter(|t| t.is_some()).count() >= 3)
+                    .then(|| scratch.take_wide());
                 for idx in 0..entry.terms.len() {
                     let Some(resolved_term) = entry.terms[idx] else {
                         continue;
@@ -7522,11 +7612,18 @@ fn eval_resolved_match_window<'seg>(
                         if use_const_score { None } else { entry.norms },
                         cursor_slot,
                         &mut term_mask,
-                        out_scores,
+                        wide.as_mut().map_or(&mut *out_scores, |w| &mut w.part),
                         stats,
                         scratch,
                     )?;
+                    if let Some(w) = wide.as_mut() {
+                        w.fold(&term_mask);
+                    }
                     out_mask.or_assign(&term_mask);
+                }
+                if let Some(mut w) = wide.take() {
+                    w.finish(out_mask, out_mask, out_scores);
+                    scratch.return_wide(w);
                 }
                 if needs_score && use_const_score && !out_mask.is_empty() {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
@@ -7537,6 +7634,10 @@ fn eval_resolved_match_window<'seg>(
             let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
             let mut dirty_mask = SelectionMask::new_empty();
             let mut local_scores = scratch.take_score_buf();
+            let mut wide = (needs_score
+                && !use_const_score
+                && entry.terms.iter().filter(|t| t.is_some()).count() >= 3)
+                .then(|| scratch.take_wide());
             for idx in 0..entry.terms.len() {
                 let Some(resolved_term) = entry.terms[idx] else {
                     continue;
@@ -7575,12 +7676,15 @@ fn eval_resolved_match_window<'seg>(
                     if use_const_score { None } else { entry.norms },
                     cursor_slot,
                     &mut term_mask,
-                    &mut local_scores,
+                    wide.as_mut().map_or(&mut local_scores, |w| &mut w.part),
                     stats,
                     scratch,
                 )?;
                 if needs_score && !use_const_score {
                     dirty_mask.or_assign(&term_mask);
+                    if let Some(w) = wide.as_mut() {
+                        w.fold(&term_mask);
+                    }
                 }
                 term_mask.for_each_active(|rel| {
                     match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
@@ -7592,10 +7696,17 @@ fn eval_resolved_match_window<'seg>(
                     out_mask.set(rel as usize);
                 }
             });
+            let summed_wide = if let Some(mut w) = wide.take() {
+                w.finish(&dirty_mask, out_mask, out_scores);
+                scratch.return_wide(w);
+                true
+            } else {
+                false
+            };
             if needs_score && !out_mask.is_empty() {
                 if use_const_score {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
-                } else {
+                } else if !summed_wide {
                     out_scores.add_assign_masked(out_mask, &local_scores);
                 }
             }
@@ -8114,7 +8225,9 @@ fn single_must_window_bound<'seg>(
             if let Some(dense) = resolved.dense {
                 return Ok(match dense.window_impact_bound(base_doc) {
                     None => WindowScoreBound::NoPostings,
-                    Some((tf, norm)) => WindowScoreBound::Max(scorer.tight_upper_bound(tf, norm)),
+                    Some((tf, norm)) => {
+                        WindowScoreBound::Max(scorer.max_score_upper_bound(tf, norm))
+                    }
                 });
             }
             let cursors = &mut ctx.match_cache.resolved_cursors[slot];
@@ -8145,7 +8258,7 @@ fn single_must_window_bound<'seg>(
             };
             Ok(match dense.window_impact_bound(base_doc) {
                 None => WindowScoreBound::NoPostings,
-                Some((tf, norm)) => WindowScoreBound::Max(scorer.tight_upper_bound(tf, norm)),
+                Some((tf, norm)) => WindowScoreBound::Max(scorer.max_score_upper_bound(tf, norm)),
             })
         }
         _ => Ok(WindowScoreBound::Unknown),
@@ -8238,6 +8351,22 @@ fn verify_range_window<'seg>(
     Ok(())
 }
 
+/// Score state of a `bool` window beyond the shared `local_scores` buffer.
+///
+/// Lucene scores `must` and `should` clauses as two groups: each group sums its clause scores in
+/// a `double` and narrows once, and the two narrowed sums are then added as floats. A group of at
+/// most two clauses sums the same way in `f32`, so only groups of three or more use [`WideSums`],
+/// and `should` scores get their own buffer only when both groups exist.
+struct BoolSums {
+    /// Scores of the `should` clauses when the `must` clauses fill `local_scores`.
+    should: Option<Box<ScoreBuffer>>,
+    must_wide: Option<Box<WideSums>>,
+    should_wide: Option<Box<WideSums>>,
+    /// Slots written by the `must` / `should` clauses.
+    must_written: SelectionMask,
+    should_written: SelectionMask,
+}
+
 fn eval_bool_window<'seg>(
     q: &BoolQuery,
     base_doc: u32,
@@ -8273,6 +8402,14 @@ fn eval_bool_window<'seg>(
         ctx.scratch.take_dummy_box()
     };
     let mut written = SelectionMask::new_empty();
+    let mut sums = BoolSums {
+        should: (scoring && !q.must.is_empty() && !q.should.is_empty())
+            .then(|| ctx.scratch.take_clean_box()),
+        must_wide: (scoring && q.must.len() >= 3).then(|| ctx.scratch.take_wide()),
+        should_wide: (scoring && q.should.len() >= 3).then(|| ctx.scratch.take_wide()),
+        must_written: SelectionMask::new_empty(),
+        should_written: SelectionMask::new_empty(),
+    };
     let res = eval_bool_window_inner(
         q,
         base_doc,
@@ -8284,8 +8421,34 @@ fn eval_bool_window<'seg>(
         &mut dummy,
         &mut local,
         &mut written,
+        &mut sums,
         ctx,
     );
+    // Groups left over by an early return still hold sums that must be zero in the pool.
+    if let Some(mut w) = sums.must_wide.take() {
+        w.discard(&sums.must_written);
+        if res.is_err() {
+            w.part.clear();
+        }
+        ctx.scratch.return_wide(w);
+    }
+    if let Some(mut w) = sums.should_wide.take() {
+        w.discard(&sums.should_written);
+        if res.is_err() {
+            w.part.clear();
+        }
+        ctx.scratch.return_wide(w);
+    }
+    if let Some(buf) = sums.should.take() {
+        let exact = res.is_ok() && q.should.iter().all(query_writes_only_returned_mask);
+        if exact {
+            ctx.scratch.give_clean_box(buf, Some(&sums.should_written));
+        } else {
+            let masked_only = q.should.iter().all(query_only_writes_masked_scores);
+            ctx.scratch
+                .give_clean_box(buf, masked_only.then_some(active_mask));
+        }
+    }
     if scoring {
         let exact = res.is_ok()
             && q.must
@@ -8326,6 +8489,7 @@ fn eval_bool_window_inner<'a, 'seg>(
     dummy: &mut ScoreBuffer,
     local_scores: &mut ScoreBuffer,
     written: &mut SelectionMask,
+    sums: &mut BoolSums,
     ctx: &mut ExecCtx<'a, 'seg>,
 ) -> QuorixResult<()> {
     let outer_pruning = ctx.competitive_pruning;
@@ -8340,6 +8504,7 @@ fn eval_bool_window_inner<'a, 'seg>(
         dummy,
         local_scores,
         written,
+        sums,
         outer_pruning,
         ctx,
     );
@@ -8359,6 +8524,7 @@ fn eval_bool_window_steps<'a, 'seg>(
     dummy: &mut ScoreBuffer,
     local_scores: &mut ScoreBuffer,
     written: &mut SelectionMask,
+    sums: &mut BoolSums,
     outer_pruning: Option<&'a CompetitivePruningState>,
     ctx: &mut ExecCtx<'a, 'seg>,
 ) -> QuorixResult<()> {
@@ -8415,11 +8581,17 @@ fn eval_bool_window_steps<'a, 'seg>(
             &surviving,
             needs_score,
             &mut clause_mask,
-            local_scores,
+            sums.must_wide
+                .as_mut()
+                .map_or(&mut *local_scores, |w| &mut w.part),
             ctx,
         )?;
         if scoring {
             written.or_assign(&clause_mask);
+            sums.must_written.or_assign(&clause_mask);
+            if let Some(w) = sums.must_wide.as_mut() {
+                w.fold(&clause_mask);
+            }
         }
         surviving.and_assign(&clause_mask);
     }
@@ -8471,17 +8643,28 @@ fn eval_bool_window_steps<'a, 'seg>(
         };
         for clause in &q.should {
             let mut clause_mask = SelectionMask::new_empty();
+            let target: &mut ScoreBuffer = if let Some(w) = sums.should_wide.as_mut() {
+                &mut w.part
+            } else if let Some(buf) = sums.should.as_mut() {
+                buf
+            } else {
+                &mut *local_scores
+            };
             eval_query_window(
                 clause,
                 base_doc,
                 &surviving,
                 needs_score,
                 &mut clause_mask,
-                local_scores,
+                target,
                 ctx,
             )?;
             if scoring {
                 written.or_assign(&clause_mask);
+                sums.should_written.or_assign(&clause_mask);
+                if let Some(w) = sums.should_wide.as_mut() {
+                    w.fold(&clause_mask);
+                }
             }
             if let Some(counts) = match_counts.as_mut() {
                 clause_mask.for_each_active(|rel| {
@@ -8502,6 +8685,23 @@ fn eval_bool_window_steps<'a, 'seg>(
     }
 
     *out_mask = surviving;
+    if scoring {
+        if let Some(mut w) = sums.must_wide.take() {
+            w.finish(&sums.must_written, out_mask, local_scores);
+            ctx.scratch.return_wide(w);
+        }
+        if let Some(mut w) = sums.should_wide.take() {
+            let target: &mut ScoreBuffer = match sums.should.as_mut() {
+                Some(buf) => buf,
+                None => &mut *local_scores,
+            };
+            w.finish(&sums.should_written, out_mask, target);
+            ctx.scratch.return_wide(w);
+        }
+        if let Some(buf) = sums.should.as_ref() {
+            local_scores.add_assign_masked(out_mask, buf);
+        }
+    }
     if scoring && !out_mask.is_empty() {
         if (q.boost - 1.0).abs() > f32::EPSILON {
             local_scores.scale_masked(out_mask, q.boost);

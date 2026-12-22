@@ -6,10 +6,10 @@
 //! word operations instead of a per-document counter array.
 //!
 //! [`min_competitive_count`] evaluates the best score a document with exactly `c` matching
-//! clauses can reach. Scores are accumulated in canonical clause order with `f32` additions, and
-//! `f32` addition is monotone in both operands, so for every `c` the largest accumulator over
-//! all subsets of `c` clauses follows from a dynamic program that keeps the largest accumulator
-//! per subset size.
+//! clauses can reach. Scores are summed in canonical clause order in `f64` and narrowed once, as
+//! Lucene sums the scores of a disjunction; `f64` addition and the narrowing are monotone in both
+//! operands, so for every `c` the largest sum over all subsets of `c` clauses follows from a
+//! dynamic program that keeps the largest accumulator per subset size.
 
 use crate::batch::MICRO_BATCH_WORDS;
 
@@ -85,8 +85,8 @@ impl SlicedCounter {
 /// clauses can still compete, or `bounds.len() + 1` when none can.
 ///
 /// `bounds` are the clause score bounds of the clauses present in the window in canonical
-/// clause order. `competitive` receives the largest canonical-order `f32` sum reachable with `c`
-/// clauses and says whether a score bounded by it can still enter the top-k; it must be
+/// clause order. `competitive` receives the largest canonical-order sum (narrowed to `f32`)
+/// reachable with `c` clauses and says whether a score bounded by it can still enter the top-k; it must be
 /// monotone in its argument.
 ///
 /// Without a sound answer (an invalid bound or more than [`MAX_SLICED_CLAUSES`] clauses) the
@@ -102,17 +102,19 @@ pub(crate) fn min_competitive_count(
         return first;
     }
     // `best[c]`: largest accumulator over subsets of `c` of the clauses seen so far.
-    let mut best = [f32::NEG_INFINITY; MAX_SLICED_CLAUSES + 1];
+    let mut best = [f64::NEG_INFINITY; MAX_SLICED_CLAUSES + 1];
     best[0] = 0.0;
     for (j, &b) in bounds.iter().enumerate() {
         for c in (1..=j + 1).rev() {
-            let candidate = best[c - 1] + b;
+            let candidate = best[c - 1] + f64::from(b);
             if candidate > best[c] {
                 best[c] = candidate;
             }
         }
     }
-    (first..=n).find(|&c| competitive(best[c])).unwrap_or(n + 1)
+    (first..=n)
+        .find(|&c| competitive(best[c] as f32))
+        .unwrap_or(n + 1)
 }
 
 #[cfg(test)]
@@ -204,23 +206,23 @@ mod tests {
         }
     }
 
-    /// Largest canonical-order `f32` sum over all subsets of `c` bounds, by enumeration.
+    /// Largest canonical-order `f64` sum (narrowed once) over all subsets of `c` bounds.
     fn brute_best(bounds: &[f32], c: usize) -> f32 {
         let n = bounds.len();
-        let mut best = f32::NEG_INFINITY;
+        let mut best = f64::NEG_INFINITY;
         for subset in 0_u32..(1 << n) {
             if subset.count_ones() as usize != c {
                 continue;
             }
-            let mut acc = 0.0_f32;
+            let mut acc = 0.0_f64;
             for (i, &b) in bounds.iter().enumerate() {
                 if subset >> i & 1 == 1 {
-                    acc += b;
+                    acc += f64::from(b);
                 }
             }
             best = best.max(acc);
         }
-        best
+        best as f32
     }
 
     #[test]

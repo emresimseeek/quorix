@@ -4,8 +4,9 @@
 //! two scalar baselines:
 //!
 //! 1. **Lucene per-doc scalar baseline** — for every document decodes the norm byte
-//!    (`byte4_to_int`), evaluates `k1 * (1 - b + b * dl / avgdl)` in `f64`, narrows to `f32`, and
-//!    divides. Nothing is cached across documents, like a naive port of the Lucene formula.
+//!    (`byte4_to_int`), evaluates `1 / (k1 * ((1 - b) + b * dl / avgdl))` in `f32`, and scores
+//!    `weight - weight / (1 + freq * inverse)`. Nothing is cached across documents, like a naive
+//!    port of the Lucene formula.
 //! 2. **Anti-autovectorized scalar `norm_lut` loop** — one precomputed-table lookup plus a scalar
 //!    division per document, with `black_box` forcing each score to be materialized so LLVM cannot
 //!    auto-vectorize the loop.
@@ -79,18 +80,18 @@ struct Window {
 /// Naive per-document Lucene formula: decode norm byte, compute the norm term in `f64`, divide.
 #[inline(never)]
 fn lucene_scalar_per_doc(
-    k1: f64,
-    b: f64,
-    avgdl: f64,
+    k1: f32,
+    b: f32,
+    avgdl: f32,
     weight: f32,
     window: &Window,
     out: &mut [f32; MICRO_BATCH_DOCS],
 ) {
     for i in 0..MICRO_BATCH_DOCS {
-        let doc_len = f64::from(byte4_to_int(black_box(window.norms[i])));
-        let norm = (k1 * (1.0 - b + b * doc_len / avgdl)) as f32;
+        let doc_len = byte4_to_int(black_box(window.norms[i])) as f32;
+        let inverse = 1.0_f32 / (k1 * ((1.0_f32 - b) + b * doc_len / avgdl));
         let freq = window.tfs[i] as f32;
-        out[i] = black_box(weight * freq / (freq + norm));
+        out[i] = black_box(weight - weight / (1.0_f32 + freq * inverse));
     }
 }
 
@@ -103,9 +104,9 @@ fn scalar_lut_no_autovec(
     out: &mut [f32; MICRO_BATCH_DOCS],
 ) {
     for i in 0..MICRO_BATCH_DOCS {
-        let norm = lut[usize::from(window.norms[i])];
+        let inverse = lut[usize::from(window.norms[i])];
         let freq = window.tfs[i] as f32;
-        out[i] = black_box(weight * freq / (freq + norm));
+        out[i] = black_box(weight - weight / (1.0_f32 + freq * inverse));
     }
 }
 
@@ -152,9 +153,9 @@ fn main() -> ExitCode {
     let field = ShardFieldStats::new(5_000_000, 48_000_000);
     let stats = TermBm25Stats::new(field, 12_345, 1.0);
     let scorer = Bm25Scorer::new(params, stats).expect("valid BM25 scorer");
-    let k1 = f64::from(params.k1);
-    let b = f64::from(params.b);
-    let avgdl = scorer.avgdl();
+    let k1 = params.k1;
+    let b = params.b;
+    let avgdl = scorer.avgdl() as f32;
     let weight = scorer.weight();
     let lut = scorer.norm_lut().0;
 

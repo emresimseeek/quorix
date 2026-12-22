@@ -23,12 +23,13 @@
 //! the exact Lucene 10 BM25 form (`(k1 + 1)` numerator omitted):
 //!
 //! ```text
-//! weight = (boost as f64 * sum_idf) as f32          // sum over unique (field, term) leaves
-//! score  = weight * freq / (freq + norm_lut[norm_byte])
-//! idf    = ln(1 + (N - df + 0.5) / (df + 0.5))      // f64, N/df shard-level when planned
+//! weight = boost * (sum_idf as f32)                 // sum over unique (field, term) leaves
+//! score  = weight - weight / (1 + freq * inv[norm_byte])
+//! idf    = (f32) ln(1 + (N - df + 0.5) / (df + 0.5)) // N/df shard-level when planned
 //! ```
 //!
-//! `norm_lut` is the 256-entry `k1 * (1 - b + b * dl / avgdl)` table (`avgdl` in `f64`) of the
+//! `sum_idf` adds the `f32` idf values in `f64`. `inv` is the 256-entry
+//! `1 / (k1 * ((1 - b) + b * dl / avgdl))` table in `f32` (see `bm25`) of the
 //! scoring field (the field of the first leaf). Only the **root** boost multiplies the weight
 //! (Lucene builds a single `SpanWeight` at the root; nested boosts are ignored for scoring).
 //!
@@ -996,7 +997,7 @@ fn sum_idf_and_field_stats(
                 scoring_stats = Some(fs);
             }
             let eff_n = fs.doc_count.max(df).max(1);
-            sum += compute_idf(eff_n, df.min(eff_n));
+            sum += f64::from(compute_idf(eff_n, df.min(eff_n)) as f32);
         }
         if li == 0 && scoring_stats.is_none() {
             scoring_stats = Some(seg_fs());

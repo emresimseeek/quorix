@@ -16,14 +16,16 @@
 //! [`TopKCollector::window_min_competitive_score`], which compares the full
 //! `(score, segment_index, doc_id)` key against the heap bottom and is valid for any order.
 //!
-//! # `f32` sum soundness
+//! # Sum soundness
 //!
-//! Exact scores are `f32` sums of per-clause `f32` scores (optionally times a `bool` boost).
-//! Per-clause bounds come from [`crate::Bm25Scorer::max_score_upper_bound`] (already inflated by
-//! `UPPER_BOUND_SLACK`). Clause bounds are accumulated in `f64` and the sum is inflated by
-//! [`SUM_BOUND_SLACK`] (`1 + 2^-20`, far above the `n * 2^-24` rounding error of an `f32`
-//! sum with `n <= 2^4` terms; larger sums use [`sum_bound_slack`]) before being compared, so floating-point non-associativity can
-//! never falsely prune a winning document.
+//! Exact scores are sums of per-clause `f32` scores (optionally times a `bool` boost): two scores
+//! add in `f32`, three or more are summed in `f64` and narrowed once, as Lucene does. Per-clause
+//! bounds come from [`crate::Bm25Scorer::max_score_upper_bound`], which is exact. The pruned
+//! executors sum bounds in the same order and the same way, so their bounds are exact too; the
+//! `f64` bound sums of the remaining shapes are inflated by [`SUM_BOUND_SLACK`] (`1 + 2^-20`, far
+//! above the `n * 2^-24` rounding error of an `f32` sum with `n <= 2^4` terms; larger sums use
+//! [`sum_bound_slack`]) before being compared, so floating-point non-associativity can never
+//! falsely prune a winning document.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;

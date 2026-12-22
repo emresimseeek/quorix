@@ -3,8 +3,8 @@
 //!
 //! The scorer is compared against two oracles:
 //! - [`score_oracle_f64`]: full-precision `f64` evaluation of the Lucene formula.
-//! - [`score_oracle_lucene10_f32`]: the exact `f32` Lucene 10 evaluation order (`f64` `idf` /
-//!   `avgdl`, `f32` `weight` and norm table entry, one `f32` `weight * tf / (tf + norm)`).
+//! - [`score_oracle_lucene10_f32`]: the exact `f32` Lucene 10 evaluation order (`f32` `idf`,
+//!   `avgdl`, `weight` and inverse norm, then `weight - weight / (1 + freq * normInverse)`).
 //!
 //! Under Miri, `f64::ln` is deliberately perturbed by a few ULPs per call, so bit-exact
 //! comparisons between independently computed `idf` values relax to a small ULP budget there.
@@ -267,23 +267,13 @@ fn high_boost_exact_f32_and_tight_error_on_extreme_scores() {
                     want,
                     &format!("extreme boost={boost} tf={tf} norm={norm}"),
                 );
+                // `weight - weight / (1 + x)` loses precision for scores far below the weight, so
+                // the error is bounded relative to the weight: a few roundings of 2^-24 each.
                 let want64 = score_oracle_f64(params, extreme, tf, norm);
-                let rel = (f64::from(got) - want64).abs() / want64;
+                let err = (f64::from(got) - want64).abs();
                 assert!(
-                    rel < 1e-6,
-                    "rel {rel:e} at boost={boost} tf={tf} norm={norm}"
-                );
-                let ulps = ulp_distance(got, want64 as f32);
-                // Saturated (~weight) extreme scores stay within 2 ULP of the f64 oracle; the
-                // unsaturated range may accumulate up to 4 ULP from f32 weight/norm narrowing.
-                let budget = if f64::from(got) >= 0.5 * f64::from(sx.weight()) {
-                    2
-                } else {
-                    4
-                };
-                assert!(
-                    ulps <= budget,
-                    "{ulps} ULP at boost={boost} tf={tf} norm={norm}"
+                    err <= 5.0e-7 * f64::from(sx.weight()),
+                    "err {err:e} at boost={boost} tf={tf} norm={norm}"
                 );
                 max_score = max_score.max(got);
             }
@@ -436,13 +426,13 @@ fn discount_overlaps_norm_parity() {
 fn custom_k1_b_edge_cases_and_rejection() {
     let stats = term(50_000, 400, 600_000, 1.0);
 
-    // k1 = 0: norm table is all zeros -> score collapses to ~weight for any tf >= 1.
+    // k1 = 0: every inverse norm is infinite -> the score is exactly the weight for any tf >= 1.
     let k0 = scorer(Bm25Params::new(0.0, 0.75).unwrap(), stats);
-    assert!(k0.norm_lut().as_slice().iter().all(|&v| v == 0.0));
+    assert!(k0.norm_lut().as_slice().iter().all(|&v| v == f32::INFINITY));
     for tf in [1_u32, 2, 3, 17, 1_000] {
         for norm in [0_u8, 1, 100, 255] {
             let got = k0.score_single(tf, norm);
-            assert!(ulp_distance(got, k0.weight()) <= 1, "tf={tf} norm={norm}");
+            assert_eq!(got.to_bits(), k0.weight().to_bits(), "tf={tf} norm={norm}");
             let want = score_oracle_lucene10_f32(k0.params(), stats, tf, norm);
             assert_same_f32(got, want, "k1=0");
         }
@@ -452,7 +442,7 @@ fn custom_k1_b_edge_cases_and_rejection() {
     let b0 = scorer(Bm25Params::new(1.2, 0.0).unwrap(), stats);
     let first = b0.norm_lut().0[0];
     assert!(b0.norm_lut().as_slice().iter().all(|&v| v == first));
-    assert_eq!(first, 1.2_f32);
+    assert_eq!(first, 1.0_f32 / 1.2_f32);
     assert_eq!(
         b0.score_single(3, 0).to_bits(),
         b0.score_single(3, 255).to_bits()
@@ -460,7 +450,7 @@ fn custom_k1_b_edge_cases_and_rejection() {
 
     // b = 1: full length normalization.
     let b1 = scorer(Bm25Params::new(1.2, 1.0).unwrap(), stats);
-    assert_eq!(b1.norm_lut().0[0], 0.0);
+    assert_eq!(b1.norm_lut().0[0], f32::INFINITY);
     for norm in 1..=u8::MAX {
         assert!(b1.norm_lut().0[usize::from(norm)] > 0.0);
     }
@@ -489,13 +479,12 @@ fn custom_k1_b_edge_cases_and_rejection() {
         }
     }
 
-    // Table entries match the f64 formula narrowed to f32.
-    let avgdl = compute_avgdl(600_000, 50_000);
-    let lut = Bm25NormLut::from_params(Bm25Params::default(), avgdl);
+    // Table entries are Lucene's `1 / (k1 * ((1 - b) + b * dl / avgdl))` in `f32` arithmetic.
+    let avgdl = compute_avgdl(600_000, 50_000) as f32;
+    let lut = Bm25NormLut::from_params(Bm25Params::default(), f64::from(avgdl));
     for byte in 0..=u8::MAX {
-        let want = (1.2_f32 as f64
-            * (1.0 - 0.75_f32 as f64 + 0.75_f32 as f64 * f64::from(byte4_to_int(byte)) / avgdl))
-            as f32;
+        let dl = byte4_to_int(byte) as f32;
+        let want = 1.0_f32 / (1.2_f32 * ((1.0_f32 - 0.75_f32) + 0.75_f32 * dl / avgdl));
         assert_eq!(lut.get(byte).to_bits(), want.to_bits());
     }
 
@@ -539,9 +528,9 @@ fn impact_scores_and_upper_bounds_are_monotone() {
         ] {
             let s = scorer(params, stats);
 
-            // Non-increasing in norm byte (longer docs score lower) and the LUT is monotone.
+            // Non-increasing in norm byte (longer docs score lower); the inverse norms shrink.
             for pair in s.norm_lut().as_slice().windows(2) {
-                assert!(pair[0] <= pair[1]);
+                assert!(pair[0] >= pair[1]);
             }
             for tf in [1_u32, 2, 9, 100] {
                 for norm in 1..=u8::MAX {
@@ -549,26 +538,22 @@ fn impact_scores_and_upper_bounds_are_monotone() {
                 }
             }
 
-            // tf direction: near-monotone in f32 (at most a few ULP of rounding jitter) and the
-            // upper bound at tf dominates every score at tf' <= tf, exhaustively for each norm.
+            // tf direction: the score is monotone in `f32` itself, so the upper bound at `tf`
+            // is exactly the score at `tf` and dominates every score at tf' <= tf.
             for norm in 0..=u8::MAX {
-                let mut running_max = 0.0_f32;
+                let mut previous = 0.0_f32;
                 for tf in 1..=tf_max {
                     let cur = s.score_single(tf, norm);
                     assert!(
-                        ulp_distance(cur.max(running_max), running_max) <= 2 || cur >= running_max,
-                        "{params:?} norm={norm} tf={tf}: {cur} far below {running_max}"
+                        cur >= previous,
+                        "{params:?} norm={norm} tf={tf}: {cur} < {previous}"
                     );
-                    running_max = running_max.max(cur);
+                    previous = cur;
                     let ub = s.max_score_upper_bound(tf, norm);
-                    assert!(
-                        ub >= running_max,
-                        "{params:?} norm={norm} tf={tf}: ub {ub} < running max {running_max}"
-                    );
-                    assert!(ub >= cur);
-                    assert!(
-                        f64::from(ub) <= f64::from(cur) * 1.000_01 + 1e-30,
-                        "bound too loose: ub {ub} vs score {cur}"
+                    assert_eq!(
+                        ub.to_bits(),
+                        cur.to_bits(),
+                        "{params:?} norm={norm} tf={tf}"
                     );
                 }
             }
@@ -588,8 +573,7 @@ fn impact_scores_and_upper_bounds_are_monotone() {
                 let min_norm = rng.below(256) as u8;
                 let ub = s.max_score_upper_bound(max_tf, min_norm);
                 let exact = s.score_impact(Impact::new(max_tf, min_norm));
-                assert!(ub >= exact);
-                assert!(f64::from(ub) <= f64::from(exact) * 1.000_01);
+                assert_eq!(ub.to_bits(), exact.to_bits());
                 for _ in 0..16 {
                     let tf = 1 + rng.below(u64::from(max_tf)) as u32;
                     let norm = min_norm + rng.below(256 - u64::from(min_norm)) as u8;
@@ -616,10 +600,7 @@ fn impact_scores_and_upper_bounds_are_monotone() {
                 .map(|&(tf, norm)| s.score_single(tf, norm))
                 .fold(0.0_f32, f32::max);
             assert!(fmax >= direct, "frontier max {fmax} < direct max {direct}");
-            assert!(
-                f64::from(fmax) <= f64::from(direct) * 1.000_01,
-                "frontier bound too loose"
-            );
+            assert_eq!(fmax.to_bits(), direct.to_bits(), "frontier bound is exact");
             assert_eq!(
                 s.max_score_from_impacts(frontier.as_slice()).to_bits(),
                 fmax.to_bits()
