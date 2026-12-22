@@ -762,6 +762,17 @@ impl ThreadPoolRegistry {
 mod tests {
     use super::*;
 
+    /// Statistics after `completed` tasks: a worker counts a task after it hands out the result.
+    fn settled(pool: &BoundedCpuPool, completed: u64) -> PoolStats {
+        loop {
+            let stats = pool.stats();
+            if stats.active == 0 && stats.completed >= completed {
+                return stats;
+            }
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn pool_kind_and_config_validation() {
         let expected = [
@@ -845,10 +856,7 @@ mod tests {
         assert_eq!(worker_name, "quorix-search-0");
         assert_eq!(value, 42);
 
-        while pool.stats().active > 0 || pool.stats().completed < 1 {
-            thread::yield_now();
-        }
-        let stats = pool.stats();
+        let stats = settled(&pool, 1);
         assert_eq!(stats.name, "search");
         assert_eq!(stats.threads, 1);
         assert_eq!(stats.active, 0);
@@ -936,7 +944,7 @@ mod tests {
             .collect();
         assert_eq!(queued_results, vec![100, 101]);
 
-        let final_stats = pool.stats();
+        let final_stats = settled(&pool, 4);
         assert_eq!(final_stats.active, 0);
         assert_eq!(final_stats.queue, 0);
         assert_eq!(final_stats.rejected, 2);
@@ -1004,6 +1012,9 @@ mod tests {
         blocker.wait().expect("search blocker finished");
         assert_eq!(queued.wait().expect("queued finished"), 7);
 
+        settled(registry.pool(PoolKind::Search), 2);
+        settled(registry.pool(PoolKind::Write), 1);
+        settled(registry.pool(PoolKind::Get), 1);
         let stats = registry.stats();
         assert_eq!(stats.len(), 6);
         assert_eq!(stats[0].name, "search");
@@ -1080,7 +1091,7 @@ mod tests {
         assert_eq!(took, Ok(88));
         assert!(take_handle.try_take().is_none());
 
-        let stats = pool.stats();
+        let stats = settled(&pool, 4);
         assert_eq!(stats.active, 0);
         assert_eq!(stats.queue, 0);
         assert_eq!(stats.completed, 4);
