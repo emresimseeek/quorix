@@ -1108,7 +1108,7 @@ fn validate_query_against_meta(
                     && !quorix_index::mapping::schema::field_positive_score_impact(mapping)
                 {
                     return Err(QuorixError::QueryShard {
-                        reason: "Cannot use the [log] function with a field that has a negative score impact as it would trigger negative scores".to_owned(),
+                        reason: "failed to create query: Cannot use the [log] function with a field that has a negative score impact as it would trigger negative scores".to_owned(),
                         cause: None,
                     });
                 }

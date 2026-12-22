@@ -20,9 +20,9 @@ use quorix_index::{
 };
 use quorix_query::{
     BoundaryScanner, HighlightContext, HighlightFieldConfig, HighlightOrder, HighlightRequest,
-    HighlightResult, HighlightType, Query, compute_boundaries, highlight_document, highlight_field,
-    parse_highlight_request, parse_query_dsl, truncate_utf16_safe, utf16_len,
-    utf16_span_to_byte_range,
+    HighlightResult, HighlightType, Query, compute_boundaries, highlight_document,
+    highlight_document_values, highlight_field, parse_highlight_request, parse_query_dsl,
+    truncate_utf16_safe, utf16_len, utf16_span_to_byte_range,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -542,5 +542,26 @@ fn fail_closed_fls_and_masking_suppress_highlights() {
         )
         .unwrap()
         .is_empty()
+    );
+}
+
+#[test]
+fn every_value_of_a_multi_valued_field_is_highlighted() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let query = parse_query_dsl(r#"{"match":{"body":"fox"}}"#).unwrap();
+    let request = parse_highlight_request(r#"{"fields":{"body":{}}}"#).unwrap();
+    let values = vec!["one quick fox", "no match here", "another fox"];
+    let res = highlight_document_values(
+        |f| (f == "body").then(|| values.clone()),
+        &query,
+        &request,
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        res.get("body").unwrap(),
+        &["one quick <em>fox</em>", "another <em>fox</em>"]
     );
 }
