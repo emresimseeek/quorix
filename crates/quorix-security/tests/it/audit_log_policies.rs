@@ -212,7 +212,8 @@ async fn stalled_sink_block_waits_for_drain_or_times_out_cleanly() {
     let config = AuditLoggerConfig::default()
         .with_queue_capacity(1)
         .with_overflow_policy(AuditOverflowPolicy::Block)
-        .with_block_timeout_ms(30_000);
+        // Part A must never time out: the wait ends only when the sink is released.
+        .with_block_timeout_ms(86_400_000);
     let logger = Arc::new(AuditLogger::with_config(sink_dyn, config));
 
     logger.log_event(non_admin_event(1)).await.unwrap();

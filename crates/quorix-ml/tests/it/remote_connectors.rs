@@ -683,7 +683,8 @@ async fn retry_on_503_429_and_circuit_breaker_trips() {
         base_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(20),
         circuit_breaker_failure_threshold: 2,
-        circuit_breaker_reset_timeout: Duration::from_secs(60),
+        // Never elapses during the test, so the breaker stays open.
+        circuit_breaker_reset_timeout: Duration::from_secs(365 * 24 * 3600),
         ssrf_policy,
         ..RemoteClientConfig::default()
     });

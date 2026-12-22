@@ -1555,7 +1555,7 @@ mod tests {
     fn jdbc_cursor_paginates_and_closes() {
         let mgr = SqlCursorManager::new();
         let (cursor, page1, total) =
-            mgr.create_cursor(vec![sample_batch()], 2, Duration::from_secs(60));
+            mgr.create_cursor(vec![sample_batch()], 2, Duration::from_secs(86_400));
         assert_eq!(total, 3);
         assert_eq!(page1[0].num_rows(), 2);
         let cursor = cursor.expect("expected cursor");

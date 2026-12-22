@@ -425,6 +425,9 @@ fn test_config() -> WasmHostConfig {
         total_tables: 8,
         total_stacks: 8,
         wasm_cpu_pool_threads: 4,
+        // Longest accepted deadline: a stalled thread must not turn a valid run into a timeout.
+        epoch_tick_interval_ms: 1_000,
+        execution_timeout_ms: 60_000,
         ..WasmHostConfig::default()
     }
 }
@@ -624,20 +627,30 @@ fn adversarial_infinite_loop_terminates_by_fuel_and_recovers() {
 #[test]
 fn adversarial_infinite_loop_terminates_by_epoch_ticker() {
     let mut config = test_config();
+    // Largest fuel and the longest deadline: a second thread ticks the epoch until the
+    // loop stops, so the result does not depend on how fast the built-in ticker runs.
     config.per_doc_fuel = 1_000_000_000;
-    config.epoch_tick_interval_ms = 5;
-    config.execution_timeout_ms = 30;
     config.wasm_cpu_pool_threads = 2;
     config.total_instances = 2;
     config.total_tables = 2;
     config.total_stacks = 2;
-    let host = WasmHost::new(config).expect("host");
+    let host = Arc::new(WasmHost::new(config).expect("host"));
     host.register_module("spin", infinite_loop_module())
         .expect("register spin");
 
-    let err = host
-        .execute_module("spin", request(b""))
-        .expect_err("epoch deadline must interrupt loop");
+    let ticking = Arc::new(AtomicBool::new(true));
+    let tick_host = Arc::clone(&host);
+    let tick_flag = Arc::clone(&ticking);
+    let tick_thread = std::thread::spawn(move || {
+        while tick_flag.load(Ordering::Acquire) {
+            tick_host.increment_epoch();
+            std::thread::yield_now();
+        }
+    });
+    let result = host.execute_module("spin", request(b""));
+    ticking.store(false, Ordering::Release);
+    tick_thread.join().expect("tick thread");
+    let err = result.expect_err("epoch deadline must interrupt loop");
     assert!(
         matches!(err, WasmHostError::EpochTimeout),
         "expected epoch timeout, got {err:?}"

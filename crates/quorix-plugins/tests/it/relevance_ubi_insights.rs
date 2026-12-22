@@ -557,10 +557,7 @@ fn ubi_request_and_response_tagging() {
 #[test]
 fn top_queries_tracker_ranks_and_bounds_window() {
     let tracker = TopQueriesTracker::new(2, 60_000);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now = 1_700_000_000_000u64;
 
     for (lat, cpu, mem) in [(100, 500, 1024), (500, 200, 4096), (300, 900, 2048)] {
         tracker.record(QueryObservation {
