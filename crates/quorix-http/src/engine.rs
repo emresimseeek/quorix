@@ -4117,6 +4117,9 @@ impl SingleNodeEngine {
         {
             return Ok(shard);
         }
+        if self.exists_index(name) {
+            return self.shard(name);
+        }
         self.check_auto_create(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);
         if let Some(tpl) = &resolved
@@ -9342,9 +9345,9 @@ impl SingleNodeEngine {
 
     /// Type of `field` in one index, looking through field aliases.
     fn resolved_field_type(&self, index: &str, field: &str) -> Option<FieldType> {
-        let mapping = self.shard(index).ok()?.mapping_snapshot.load();
-        let target = resolve_field_alias(&mapping, field).ok()?;
-        Some(mapping.get_field_path(target)?.field_type)
+        let meta = self.index_metadata_from_state(index).ok()?;
+        let target = resolve_field_alias(&meta.mapping, field).ok()?;
+        Some(meta.mapping.get_field_path(target)?.field_type)
     }
 
     /// Rejects a `collapse` field whose type OpenSearch cannot collapse on: only keywords and
@@ -9578,11 +9581,8 @@ impl SingleNodeEngine {
     pub(crate) fn index_limit(&self, targets: &[String], name: &str, default: usize) -> usize {
         targets
             .iter()
-            .filter_map(|index| self.shard(index).ok())
-            .map(|shard| {
-                let state = Self::lock(&shard);
-                crate::index_settings::limit(&state.metadata.settings.extra, name, default)
-            })
+            .filter_map(|index| self.index_metadata_from_state(index).ok())
+            .map(|meta| crate::index_settings::limit(&meta.settings.extra, name, default))
             .min()
             .unwrap_or(default)
     }
@@ -9591,9 +9591,8 @@ impl SingleNodeEngine {
     pub(crate) fn index_default_fields(&self, targets: &[String]) -> Option<Vec<String>> {
         let mut found: Option<Vec<String>> = None;
         for index in targets {
-            let shard = self.shard(index).ok()?;
-            let state = Self::lock(&shard);
-            let fields = crate::index_settings::default_fields(&state.metadata.settings.extra)?;
+            let meta = self.index_metadata_from_state(index).ok()?;
+            let fields = crate::index_settings::default_fields(&meta.settings.extra)?;
             if found.as_ref().is_some_and(|f| *f != fields) {
                 return None;
             }

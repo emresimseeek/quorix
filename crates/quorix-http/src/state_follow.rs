@@ -9,7 +9,7 @@
 //! Lock order: the follower holds its own mutex and then takes shard locks, `indices` and the
 //! settings locks. Code that holds a shard lock must never call the follower.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use quorix_common::{ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult};
@@ -79,6 +79,8 @@ struct Applied {
     indices: Option<Arc<ClusterState>>,
     /// State whose custom documents were last followed.
     custom: Option<Arc<ClusterState>>,
+    /// Metadata each local copy was last checked against, so an unchanged index costs no lock.
+    synced: HashMap<IndexUuid, Arc<IndexMetadata>>,
 }
 
 impl FollowState {
@@ -209,7 +211,7 @@ impl SingleNodeEngine {
         let mut first_error = None;
         if !indices_same {
             let me = self.cluster().local_node_id();
-            match self.follow_indices(&state, &me) {
+            match self.follow_indices(&state, &me, &mut applied.synced) {
                 Ok(()) => applied.indices = Some(Arc::clone(&state)),
                 Err(err) => first_error = Some(err),
             }
@@ -314,7 +316,12 @@ impl SingleNodeEngine {
                 .any(|node| state.node(node).is_some_and(|n| n.present))
     }
 
-    fn follow_indices(&self, state: &Arc<ClusterState>, me: &NodeId) -> QuorixResult<()> {
+    fn follow_indices(
+        &self,
+        state: &Arc<ClusterState>,
+        me: &NodeId,
+        synced: &mut HashMap<IndexUuid, Arc<IndexMetadata>>,
+    ) -> QuorixResult<()> {
         let local: Vec<Arc<IndexShard>> = self
             .indices
             .read()
@@ -327,14 +334,23 @@ impl SingleNodeEngine {
             match state.index_by_uuid(&shard.uuid) {
                 Some(meta) if !Self::copy_moved_away(state, meta, me) => {
                     present.insert(shard.uuid);
+                    if synced
+                        .get(&shard.uuid)
+                        .is_some_and(|done| Arc::ptr_eq(done, meta))
+                    {
+                        continue;
+                    }
                     let mut guard = Self::lock(&shard);
                     if !Arc::ptr_eq(&guard.metadata, meta) {
                         self.sync_metadata(&shard, &mut guard)?;
                     }
+                    drop(guard);
+                    synced.insert(shard.uuid, Arc::clone(meta));
                 }
                 _ => self.drop_local_copy(&shard)?,
             }
         }
+        synced.retain(|uuid, _| present.contains(uuid));
         let mut missing: Vec<&Arc<IndexMetadata>> = state
             .indices
             .values()
@@ -407,7 +423,7 @@ impl SingleNodeEngine {
         }
         keep(self.follow_knn_models(of(KIND_KNN_MODEL)));
         keep(self.follow_ml_state(of(KIND_ML_STATE)));
-        keep(self.follow_security(of(KIND_SECURITY)));
+        keep(self.follow_security(of(KIND_SECURITY), state.security_epoch));
         keep(self.follow_plugins(of(KIND_PLUGIN_STATE)));
         keep(self.follow_snapshot_repositories(of(KIND_SNAPSHOT_REPOSITORY)));
         first_error.map_or(Ok(()), Err)
@@ -502,9 +518,9 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    fn follow_security(&self, security: &Changes<'_>) -> QuorixResult<()> {
+    fn follow_security(&self, security: &Changes<'_>, state_epoch: u64) -> QuorixResult<()> {
         let mut resources = BTreeMap::new();
-        let mut epoch = 0u64;
+        let mut epoch = state_epoch;
         for (id, raw) in &security.upserts {
             if self
                 .follow

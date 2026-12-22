@@ -105,6 +105,10 @@ fn a_node_without_a_copy_serves_metadata_and_refuses_documents() {
         other.shard("missing"),
         Err(QuorixError::IndexNotFound { .. })
     ));
+    assert!(matches!(
+        other.index_doc("logs", None, br#"{"a":1}"#, &WriteOptions::default()),
+        Err(QuorixError::NoLocalCopy { .. })
+    ));
     let copies = other.copies_of("logs").expect("copies");
     assert_eq!(copies.wanted_total, 2);
     assert_eq!(copies.in_sync.len(), 1);

@@ -915,23 +915,18 @@ impl SingleNodeEngine {
         use quorix_common::FieldType;
         targets
             .iter()
-            .filter_map(|index| self.shard(index).ok())
-            .any(|shard| {
-                let state = Self::lock(&shard);
-                state
-                    .metadata
-                    .mapping
-                    .get_field_path(field)
-                    .is_some_and(|mapping| {
-                        matches!(
-                            mapping.field_type,
-                            FieldType::Text
-                                | FieldType::Keyword
-                                | FieldType::MatchOnlyText
-                                | FieldType::Wildcard
-                                | FieldType::SearchAsYouType
-                        )
-                    })
+            .filter_map(|index| self.index_metadata_from_state(index).ok())
+            .any(|meta| {
+                meta.mapping.get_field_path(field).is_some_and(|mapping| {
+                    matches!(
+                        mapping.field_type,
+                        FieldType::Text
+                            | FieldType::Keyword
+                            | FieldType::MatchOnlyText
+                            | FieldType::Wildcard
+                            | FieldType::SearchAsYouType
+                    )
+                })
             })
     }
 
