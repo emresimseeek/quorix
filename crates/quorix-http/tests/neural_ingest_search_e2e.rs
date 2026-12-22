@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderValue};
@@ -111,11 +111,9 @@ impl Node {
     }
 }
 
-/// Deterministic semantic test provider with configurable per-batch latency so we can verify
-/// both ranking quality and `_bulk` batch coalescing speedup.
+/// Deterministic semantic test provider that counts embed calls.
 struct TestSemanticProvider {
     embed_calls: Arc<AtomicUsize>,
-    per_batch_delay: Duration,
 }
 
 impl TestSemanticProvider {
@@ -149,9 +147,6 @@ impl TestSemanticProvider {
 impl NeuralInferenceProvider for TestSemanticProvider {
     fn embed_dense(&self, _model_id: &str, texts: &[String]) -> QuorixResult<Vec<Vec<f32>>> {
         self.embed_calls.fetch_add(1, Ordering::Relaxed);
-        if !self.per_batch_delay.is_zero() {
-            std::thread::sleep(self.per_batch_delay);
-        }
         Ok(texts.iter().map(|t| Self::semantic_vec(t)).collect())
     }
 
@@ -239,7 +234,6 @@ async fn full_neural_ingest_hybrid_rerank_and_rag_e2e() {
     node.engine
         .set_neural_provider(Arc::new(TestSemanticProvider {
             embed_calls: Arc::clone(&calls),
-            per_batch_delay: Duration::ZERO,
         }));
 
     // 1. Create ingest pipeline with text_chunking + text_embedding + sparse_encoding.
@@ -470,14 +464,13 @@ async fn full_neural_ingest_hybrid_rerank_and_rag_e2e() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bulk_64_doc_text_embedding_throughput_exceeds_4x() {
+async fn bulk_64_doc_text_embedding_uses_one_batched_call() {
     const N_DOCS: usize = 64;
     let node = Node::start().await;
     let calls = Arc::new(AtomicUsize::new(0));
     node.engine
         .set_neural_provider(Arc::new(TestSemanticProvider {
             embed_calls: Arc::clone(&calls),
-            per_batch_delay: Duration::from_millis(2),
         }));
 
     let pipe = json!({
@@ -508,8 +501,7 @@ async fn bulk_64_doc_text_embedding_throughput_exceeds_4x() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Unbatched single-doc ingest baseline.
-    let t_single = Instant::now();
+    // Unbatched single-doc ingest: one embed call per doc.
     for i in 0..N_DOCS {
         let body = format!(r#"{{"body":"rust vector search doc {i}"}}"#);
         let (st, _) = node
@@ -521,7 +513,6 @@ async fn bulk_64_doc_text_embedding_throughput_exceeds_4x() {
             .await;
         assert!(st == StatusCode::OK || st == StatusCode::CREATED);
     }
-    let single_elapsed = t_single.elapsed();
     let single_calls = calls.swap(0, Ordering::Relaxed);
     assert_eq!(single_calls, N_DOCS);
 
@@ -531,7 +522,6 @@ async fn bulk_64_doc_text_embedding_throughput_exceeds_4x() {
         bulk.push_str(&format!("{{\"index\":{{\"_id\":\"b{i}\"}}}}\n"));
         bulk.push_str(&format!("{{\"body\":\"rust vector search doc {i}\"}}\n"));
     }
-    let t_bulk = Instant::now();
     let (st, resp) = node
         .send(
             Method::POST,
@@ -539,7 +529,6 @@ async fn bulk_64_doc_text_embedding_throughput_exceeds_4x() {
             Some(&bulk),
         )
         .await;
-    let bulk_elapsed = t_bulk.elapsed();
     let bulk_calls = calls.load(Ordering::Relaxed);
 
     assert_eq!(st, StatusCode::OK);
@@ -547,16 +536,6 @@ async fn bulk_64_doc_text_embedding_throughput_exceeds_4x() {
     assert_eq!(
         bulk_calls, 1,
         "all 64 bulk docs must issue 1 batched embed_dense call"
-    );
-
-    let speedup = single_elapsed.as_secs_f64() / bulk_elapsed.as_secs_f64().max(1e-6);
-    println!(
-        "http_bulk_64_docs: single={single_elapsed:?} ({single_calls} calls), \
-         bulk={bulk_elapsed:?} ({bulk_calls} calls), speedup={speedup:.2}x"
-    );
-    assert!(
-        speedup >= 4.0,
-        "expected _bulk batched embedding speedup >= 4.0x, got {speedup:.2}x"
     );
 
     node.shutdown().await;

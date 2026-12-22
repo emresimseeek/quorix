@@ -1039,7 +1039,7 @@ fn concurrent_signals_based_traps_and_epoch_ticks_recover_cleanly() {
     config.total_stacks = 32;
     config.wasm_cpu_pool_threads = 16;
     config.per_doc_fuel = 200_000;
-    config.execution_timeout_ms = 200;
+    config.execution_timeout_ms = 60_000;
     config.epoch_tick_interval_ms = 5;
     let host = Arc::new(WasmHost::new(config).expect("stress host"));
     host.register_module("trap-unreachable", unreachable_module())

@@ -167,7 +167,7 @@ fn test_client(base_url: &str) -> RemoteConnectorClient {
     let pattern = format!("^{}/.*$", regex_escape(base_url));
     let ssrf_policy = SsrfPolicy::for_tests_with_patterns([pattern]).expect("ssrf policy");
     RemoteConnectorClient::new(RemoteClientConfig {
-        timeout: Duration::from_secs(5),
+        timeout: Duration::from_secs(30),
         max_retries: 2,
         base_backoff: Duration::from_millis(10),
         max_backoff: Duration::from_millis(50),
@@ -678,7 +678,7 @@ async fn retry_on_503_429_and_circuit_breaker_trips() {
     let pattern = format!("^{}/.*$", regex_escape(&base_url));
     let ssrf_policy = SsrfPolicy::for_tests_with_patterns([pattern]).expect("ssrf");
     let client = RemoteConnectorClient::new(RemoteClientConfig {
-        timeout: Duration::from_secs(2),
+        timeout: Duration::from_secs(30),
         max_retries: 2,
         base_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(20),

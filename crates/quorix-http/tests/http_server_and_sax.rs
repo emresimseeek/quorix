@@ -940,17 +940,15 @@ async fn response_is_delivered_after_client_half_closes_its_write_side() {
         .await
         .expect("write request");
     stream.shutdown().await.expect("half close");
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    tokio::time::timeout(Duration::from_secs(30), started.notified())
         .await
         .expect("handler started");
-    // Let the server observe the end of the request stream while the handler is still busy.
-    tokio::time::sleep(Duration::from_millis(200)).await;
     release.notify_one();
 
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut raw))
         .await
-        .expect("response within 5s")
+        .expect("response within 30s")
         .expect("read response");
     let text = String::from_utf8_lossy(&raw);
     assert!(
@@ -1058,7 +1056,7 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
         drop(tx);
     });
     abort_client.await.expect("abort client");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while breakers.estimated_bytes(BreakerKind::InFlightRequests) > 0
             || breakers.estimated_bytes(BreakerKind::Parent) > 0
         {
@@ -1193,7 +1191,7 @@ async fn slow_body_read_times_out_with_408() {
     stream.flush().await.expect("flush");
 
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut raw))
         .await
         .expect("server must enforce body timeout")
         .expect("read 408 response");

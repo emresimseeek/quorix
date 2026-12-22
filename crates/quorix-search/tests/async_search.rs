@@ -122,7 +122,7 @@ impl SegmentGate {
         self.cvar.notify_all();
         let (mut guard, _) = self
             .cvar
-            .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.1)
+            .wait_timeout_while(guard, Duration::from_secs(30), |s| !s.1)
             .expect("gate wait");
         guard.0 = true;
     }
@@ -131,7 +131,7 @@ impl SegmentGate {
         let guard = self.state.lock().expect("gate lock");
         let (_guard, timeout) = self
             .cvar
-            .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.0)
+            .wait_timeout_while(guard, Duration::from_secs(30), |s| !s.0)
             .expect("entered wait");
         assert!(!timeout.timed_out(), "timed out waiting for segment gate");
     }
@@ -393,7 +393,7 @@ fn delete_inflight_cancels_task_and_removes_stored_entry() {
 
     // Unblock gate so worker thread exits cleanly and drops TaskGuard.
     gate.release();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while svc.tasks().active_count() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -7,7 +7,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
@@ -589,9 +589,6 @@ fn smile_fuzz_smoke_10k() {
 #[test]
 #[ignore = "Run explicitly in --release mode for full 1M Smile fuzz verification"]
 fn smile_fuzz_one_million() {
-    let started = Instant::now();
     let executed = fuzz_smile_decoder(0x51A1_E000_0010_0000, 1_000_000);
-    let elapsed = started.elapsed();
     assert_eq!(executed, 1_000_000);
-    eprintln!("smile_fuzz_one_million: {executed} inputs, 0 panics, elapsed={elapsed:?}");
 }

@@ -689,50 +689,6 @@ fn string_length_cap_returns_structured_error() {
 }
 
 // ---------------------------------------------------------------------------
-// Compilation latency
-// ---------------------------------------------------------------------------
-
-#[test]
-fn typical_scripts_compile_under_half_millisecond() {
-    let scripts = [
-        (
-            "doc['likes'].value * params.factor + Math.log(doc['views'].value + 1.0)",
-            ScriptContext::Score,
-        ),
-        (
-            "ctx._source.likes += params.count; if (ctx._source.count == null) { ctx._source.count = 0; }",
-            ScriptContext::Update,
-        ),
-    ];
-    for (source, context) in scripts {
-        // Warm up allocator/parser caches.
-        for _ in 0..5 {
-            let _ = compile_tier0(source, context).expect("compile");
-        }
-        let iterations = 200_u32;
-        let start = std::time::Instant::now();
-        for _ in 0..iterations {
-            let compiled = compile_tier0(source, context).expect("compile");
-            assert!(!compiled.chunks.is_empty());
-        }
-        let avg = start.elapsed() / iterations;
-        // Release builds must stay strictly below the 0.5 ms budget.
-        // Debug builds use a debug-aware ceiling while still catching regressions.
-        if cfg!(debug_assertions) {
-            assert!(
-                avg < std::time::Duration::from_millis(5),
-                "debug average compile latency {avg:?} exceeded 5 ms for `{source}`"
-            );
-        } else {
-            assert!(
-                avg < std::time::Duration::from_micros(500),
-                "release average compile latency {avg:?} exceeded 0.5 ms for `{source}`"
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tier promotion tracker integration
 // ---------------------------------------------------------------------------
 

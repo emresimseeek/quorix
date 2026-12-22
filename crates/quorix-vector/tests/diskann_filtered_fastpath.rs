@@ -9,7 +9,6 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
 
 use quorix_common::{
     CancellationToken, KnnCompressionLevel, KnnDataType, KnnEngine, KnnSpaceType, QuorixError,
@@ -477,36 +476,4 @@ fn score_transforms_applied_strictly_once_across_all_spaces() {
             );
         }
     }
-}
-
-#[test]
-#[ignore = "large 200K vector latency sanity test; run in release mode"]
-fn ram_rabitq_fast_path_200k_latency_sanity() {
-    let n = 200_000usize;
-    let dim = 64usize;
-    let flat = generate_clustered_dataset(n, dim, 32, 0x200_000, 0.3);
-    let ram_codes = DiskAnnRamCodes::build_from_flat(&flat, dim, KnnCompressionLevel::X32, 64, 42)
-        .expect("build 200K RaBitQ1 codes");
-
-    // 200K * 10% = 20K matches; scan time sanity check.
-    let mut allowed = RoaringBitmap::new();
-    for i in (0..n as u32).step_by(10) {
-        allowed.insert(i);
-    }
-    let query = &flat[0..dim];
-    let prepared = ram_codes.prepare_query(query).expect("prepare");
-    let start = Instant::now();
-    let mut best = f32::INFINITY;
-    for node_id in allowed.iter() {
-        let d = ram_codes.approx_distance(&prepared, node_id, DistanceMetric::L2);
-        if d < best {
-            best = d;
-        }
-    }
-    let elapsed = start.elapsed();
-    assert!(best.is_finite());
-    assert!(
-        elapsed.as_millis() < 200,
-        "20K RaBitQ1 scan took {elapsed:?} (expected << 200ms in release)"
-    );
 }

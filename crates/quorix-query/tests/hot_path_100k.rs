@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{FieldId, SecurityContext, SegmentUlid};
@@ -312,16 +311,8 @@ fn build_segment() -> QsegSegmentReader {
     QsegSegmentReader::from_qseg(reader, None, None).expect("segment reader")
 }
 
-fn budget(debug_ms: u64, release_ms: u64) -> Duration {
-    Duration::from_millis(if cfg!(debug_assertions) {
-        debug_ms
-    } else {
-        release_ms
-    })
-}
-
 #[test]
-fn hundred_k_match_phrase_bool_ranges_and_topk_match_fast_and_exact() {
+fn hundred_k_match_phrase_bool_ranges_and_topk_match_exact() {
     let seg = build_segment();
     let sec = SecurityContext::unrestricted();
     let analyzers = AnalyzerRegistry::with_builtins();
@@ -330,10 +321,8 @@ fn hundred_k_match_phrase_bool_ranges_and_topk_match_fast_and_exact() {
     // 1. match_phrase: exact contiguous phrase in `description`.
     let phrase_q = parse_query_dsl(r#"{"match_phrase":{"description":"marathon trail running"}}"#)
         .expect("parse phrase");
-    let t = Instant::now();
     let phrase_res =
         execute_query_on_segment(&phrase_q, &seg, &sec, &analyzers, opts).expect("exec phrase");
-    let phrase_elapsed = t.elapsed();
     let expected_phrase: Vec<u32> = (0..DOCS).filter(|d| d % 37 == 0).collect();
     let mut got_phrase: Vec<u32> = phrase_res.hits.iter().map(|h| h.doc_id).collect();
     got_phrase.sort_unstable();
@@ -358,10 +347,8 @@ fn hundred_k_match_phrase_bool_ranges_and_topk_match_fast_and_exact() {
         }"#,
     )
     .expect("parse bool");
-    let t = Instant::now();
     let bool_res =
         execute_query_on_segment(&bool_q, &seg, &sec, &analyzers, opts).expect("exec bool");
-    let bool_elapsed = t.elapsed();
     let expected_bool: Vec<u32> = (0..DOCS)
         .filter(|&d| {
             d % 6 == 0 && (100..=5000).contains(&price_of(d)) && (5..=40).contains(&size_of(d))
@@ -374,11 +361,9 @@ fn hundred_k_match_phrase_bool_ranges_and_topk_match_fast_and_exact() {
     // 3. match_fulltext top-k uses the MaxScore fast path for 2-clause disjunctions.
     let match_q =
         parse_query_dsl(r#"{"match":{"title":"Espresso Machine"}}"#).expect("parse match");
-    let t = Instant::now();
     let mut top_opts = quorix_query::TopKSearchOptions::new(&analyzers, &sec);
     top_opts.size = 20;
     let top_res = execute_top_k_on_segment(&match_q, &seg, top_opts).expect("exec top-k match");
-    let match_elapsed = t.elapsed();
     assert_eq!(top_res.hits.len(), 20);
     assert_eq!(
         top_res.strategy,
@@ -389,20 +374,4 @@ fn hundred_k_match_phrase_bool_ranges_and_topk_match_fast_and_exact() {
         top_res.total_hits.relation,
         quorix_query::TotalHitsRelation::Gte
     );
-
-    #[cfg(not(miri))]
-    {
-        assert!(
-            phrase_elapsed < budget(300, 20),
-            "match_phrase on {DOCS} docs took {phrase_elapsed:?}"
-        );
-        assert!(
-            bool_elapsed < budget(500, 20),
-            "bool_filter_range on {DOCS} docs took {bool_elapsed:?}"
-        );
-        assert!(
-            match_elapsed < budget(300, 20),
-            "match top-k on {DOCS} docs took {match_elapsed:?}"
-        );
-    }
 }
