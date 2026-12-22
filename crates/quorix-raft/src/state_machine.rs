@@ -4,9 +4,9 @@
 //! persisted atomically to `snapshot.bin` via `snapshot.bin.tmp` -> `fsync(file)` ->
 //! `atomic_rename` -> `fsync_dir(dir)`.
 //!
-//! Every committed [`quorix_common::ClusterStateDelta`] is applied deterministically to a coarse
-//! CoW [`CowClusterState`], atomically published into [`ArcSwap<ClusterState>`], and broadcast to
-//! `security_epoch` waiters via `tokio::sync::watch`.
+//! Every committed [`quorix_common::ClusterStateDelta`] is applied deterministically with
+//! [`ClusterState::apply_delta_pure`], atomically published into [`ArcSwap<ClusterState>`], and
+//! announced to `security_epoch` and `state_version` waiters via `tokio::sync::watch`.
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
@@ -22,18 +22,14 @@ use futures_core::Stream;
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{EntryPayload, OptionalSend};
-use quorix_common::{ClusterState, ClusterStateDelta, IndexUuid, NodeId};
+use quorix_common::{ClusterState, ClusterStateDelta, IndexUuid, QuorixError};
 use quorix_storage::StorageIo;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 
 use crate::codec::{decode_envelope, read_optional_file, write_atomic_file};
-use crate::cow_state::{
-    CLUSTER_STATE_DELTA_OP, CowClusterState, RaftDeltaReply, SET_CLUSTER_VERSION_OP,
-    SerializableClusterState,
-};
 use crate::mapping_barrier::MappingVersionBarrier;
-use crate::mapping_delta::apply_mapping_groups_to_cow;
+use crate::mapping_delta::apply_mapping_groups;
 use crate::secrets::EncryptedSecretEnvelope;
 use crate::secrets_store::{
     apply_delete_secret, apply_put_secret, apply_rotate_secret_dek, extract_secrets_from_data,
@@ -41,6 +37,9 @@ use crate::secrets_store::{
 use crate::snapshot_stream::{
     SnapshotChunkReceiver, SnapshotChunkSender, SnapshotStreamConfig, SnapshotStreamStats,
     is_chunked_snapshot,
+};
+use crate::state_codec::{
+    CLUSTER_STATE_DELTA_OP, RaftDeltaReply, SET_CLUSTER_VERSION_OP, SerializableClusterState,
 };
 use crate::types::{QuorixRaftTypeConfig, RaftCommand, RaftCommandResponse};
 
@@ -119,7 +118,7 @@ struct StateMachineInner {
     secrets: BTreeMap<String, EncryptedSecretEnvelope>,
     version: u64,
     snapshot_idx: u64,
-    cow_state: CowClusterState,
+    state: ClusterState,
     last_snapshot_stats: Option<SnapshotStreamStats>,
 }
 
@@ -132,10 +131,10 @@ pub struct QuorixRaftStateMachine<S: StorageIo> {
     published_state: Arc<ArcSwap<ClusterState>>,
     published_secrets: Arc<ArcSwap<BTreeMap<String, EncryptedSecretEnvelope>>>,
     security_epoch_tx: watch::Sender<u64>,
+    state_version_tx: watch::Sender<u64>,
     mapping_barrier: MappingVersionBarrier,
     last_leader_contact_ms: Arc<AtomicU64>,
     last_snapshot_stats: Arc<Mutex<Option<SnapshotStreamStats>>>,
-    local_node_id: Option<NodeId>,
 }
 
 impl<S: StorageIo> Clone for QuorixRaftStateMachine<S> {
@@ -147,10 +146,10 @@ impl<S: StorageIo> Clone for QuorixRaftStateMachine<S> {
             published_state: Arc::clone(&self.published_state),
             published_secrets: Arc::clone(&self.published_secrets),
             security_epoch_tx: self.security_epoch_tx.clone(),
+            state_version_tx: self.state_version_tx.clone(),
             mapping_barrier: self.mapping_barrier.clone(),
             last_leader_contact_ms: Arc::clone(&self.last_leader_contact_ms),
             last_snapshot_stats: Arc::clone(&self.last_snapshot_stats),
-            local_node_id: self.local_node_id.clone(),
         }
     }
 }
@@ -161,17 +160,10 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
     ///
     /// Rejects corrupted snapshots with [`io::ErrorKind::InvalidData`].
     pub async fn open(storage: Arc<S>, dir: PathBuf) -> io::Result<Self> {
-        Self::open_with_cluster(
-            storage,
-            dir,
-            IndexUuid::from_bytes([0u8; 16]),
-            "quorix",
-            None,
-        )
-        .await
+        Self::open_with_cluster(storage, dir, IndexUuid::from_bytes([0u8; 16]), "quorix").await
     }
 
-    /// Opens or recovers the state machine with explicit cluster identity and optional local node ID.
+    /// Opens or recovers the state machine with an explicit cluster identity.
     ///
     /// When `dir/snapshot.bin` contains a serialized [`SerializableClusterState`], it supersedes
     /// the initial empty state and is immediately published into [`ArcSwap<ClusterState>`].
@@ -180,7 +172,6 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         dir: PathBuf,
         cluster_uuid: IndexUuid,
         cluster_name: impl Into<String>,
-        local_node_id: Option<NodeId>,
     ) -> io::Result<Self> {
         let mut inner = StateMachineInner {
             last_applied_log: None,
@@ -189,7 +180,7 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
             secrets: BTreeMap::new(),
             version: 0,
             snapshot_idx: 0,
-            cow_state: CowClusterState::empty(cluster_uuid, cluster_name),
+            state: ClusterState::empty(cluster_uuid, cluster_name),
             last_snapshot_stats: None,
         };
         if let Some(bytes) = read_optional_file(storage.as_ref(), &dir, SNAPSHOT_FILENAME).await? {
@@ -202,18 +193,20 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
             inner.snapshot_idx = 1;
             inner.last_snapshot_stats = stats;
             if let Some(cluster_state) = payload.cluster_state {
-                inner.cow_state = cluster_state.into_cow();
+                inner.state = cluster_state.into_state();
             }
         }
 
-        let initial_cluster = Arc::new(inner.cow_state.to_cluster_state());
+        let initial_cluster = Arc::new(inner.state.clone());
         let initial_secrets = Arc::new(inner.secrets.clone());
         let initial_epoch = initial_cluster.security_epoch;
+        let initial_version = initial_cluster.state_version;
         let initial_stats = inner.last_snapshot_stats;
         let mapping_barrier = MappingVersionBarrier::from_cluster_state(&initial_cluster);
         let published_state = Arc::new(ArcSwap::from(initial_cluster));
         let published_secrets = Arc::new(ArcSwap::from(initial_secrets));
         let (security_epoch_tx, _rx) = watch::channel(initial_epoch);
+        let (state_version_tx, _rx) = watch::channel(initial_version);
         let last_leader_contact_ms = Arc::new(AtomicU64::new(now_unix_ms()));
         let last_snapshot_stats = Arc::new(Mutex::new(initial_stats));
 
@@ -224,10 +217,10 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
             published_state,
             published_secrets,
             security_epoch_tx,
+            state_version_tx,
             mapping_barrier,
             last_leader_contact_ms,
             last_snapshot_stats,
-            local_node_id,
         })
     }
 
@@ -253,6 +246,12 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
     #[must_use]
     pub fn subscribe_security_epoch(&self) -> watch::Receiver<u64> {
         self.security_epoch_tx.subscribe()
+    }
+
+    /// Subscribes to the `state_version` of the published state.
+    #[must_use]
+    pub fn subscribe_state_version(&self) -> watch::Receiver<u64> {
+        self.state_version_tx.subscribe()
     }
 
     /// Returns a cloned handle to the per-index Plane 2 `mapping_version` barrier.
@@ -290,11 +289,6 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         *self.last_snapshot_stats.lock().await
     }
 
-    /// Returns a cheap pointer-cloned snapshot of the internal [`CowClusterState`].
-    pub async fn cow_state(&self) -> CowClusterState {
-        self.inner.lock().await.cow_state.clone()
-    }
-
     /// Reads the current value associated with `key`, if present.
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.inner.lock().await.data.get(key).cloned()
@@ -310,14 +304,16 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         self.inner.lock().await.version
     }
 
-    fn publish_state(&self, cow: &CowClusterState, prev_epoch: u64) {
-        let next = Arc::new(cow.to_cluster_state());
+    fn publish_state(&self, state: &ClusterState, prev_epoch: u64) {
+        let next = Arc::new(state.clone());
         let next_epoch = next.security_epoch;
+        let next_version = next.state_version;
         self.mapping_barrier.sync_from_state(&next);
         self.published_state.store(next);
         if next_epoch > prev_epoch {
             self.security_epoch_tx.send_replace(next_epoch);
         }
+        self.state_version_tx.send_replace(next_version);
     }
 }
 
@@ -408,52 +404,21 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
                         RaftCommand::RawMetadata { op, payload }
                             if op == CLUSTER_STATE_DELTA_OP =>
                         {
-                            let reply = apply_cluster_state_delta(
-                                &mut guard.cow_state,
-                                &payload,
-                                self.local_node_id.as_ref(),
-                                self,
-                            )?;
-                            let encoded = serde_json::to_vec(&reply).map_err(|err| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("failed to encode RaftDeltaReply: {err}"),
-                                )
-                            })?;
+                            let reply = self.apply_cluster_state_delta(&mut guard.state, &payload);
                             RaftCommandResponse {
                                 version: guard.version,
                                 applied_key: Some(op),
-                                value: Some(encoded),
+                                value: Some(encode_reply(&reply)?),
                             }
                         }
                         RaftCommand::RawMetadata { op, payload }
                             if op == SET_CLUSTER_VERSION_OP =>
                         {
-                            let new_version: u32 =
-                                serde_json::from_slice(&payload).map_err(|err| {
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!("invalid cluster_version payload: {err}"),
-                                    )
-                                })?;
-                            let prev_epoch = guard.cow_state.security_epoch;
-                            let next = guard
-                                .cow_state
-                                .set_cluster_version(new_version)
-                                .map_err(|err| io::Error::other(err.to_string()))?;
-                            guard.cow_state = next;
-                            self.publish_state(&guard.cow_state, prev_epoch);
-                            let encoded = serde_json::to_vec(&guard.cow_state.state_version)
-                                .map_err(|err| {
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!("failed to encode state_version: {err}"),
-                                    )
-                                })?;
+                            let reply = self.apply_cluster_version(&mut guard.state, &payload);
                             RaftCommandResponse {
                                 version: guard.version,
                                 applied_key: Some(op),
-                                value: Some(encoded),
+                                value: Some(encode_reply(&reply)?),
                             }
                         }
                         RaftCommand::RawMetadata { op, payload } => {
@@ -466,12 +431,13 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
                         }
                         RaftCommand::PutMappingGroups(delta) => {
                             let index_name = delta.index_name.clone();
-                            let prev_epoch = guard.cow_state.security_epoch;
+                            let prev_epoch = guard.state.security_epoch;
                             let reply: Result<crate::mapping_delta::PutMappingBatchResult, String> =
-                                match apply_mapping_groups_to_cow(&mut guard.cow_state, &delta) {
-                                    Ok((batch_result, mutated)) => {
-                                        if mutated {
-                                            self.publish_state(&guard.cow_state, prev_epoch);
+                                match apply_mapping_groups(&guard.state, &delta) {
+                                    Ok((batch_result, next)) => {
+                                        if let Some(next) = next {
+                                            guard.state = next;
+                                            self.publish_state(&guard.state, prev_epoch);
                                         }
                                         Ok(batch_result)
                                     }
@@ -590,7 +556,7 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
             last_membership: guard.last_membership.clone(),
             data: guard.data.clone(),
             version: guard.version,
-            cluster_state: Some(SerializableClusterState::from_cow(&guard.cow_state)),
+            cluster_state: Some(SerializableClusterState::from_state(&guard.state)),
         };
         QuorixRaftSnapshotBuilder {
             storage: Arc::clone(&self.storage),
@@ -626,7 +592,7 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
         .await?;
 
         let mut guard = self.inner.lock().await;
-        let prev_epoch = guard.cow_state.security_epoch;
+        let prev_epoch = guard.state.security_epoch;
         let extracted_secrets = extract_secrets_from_data(&payload.data)?;
         guard.last_applied_log = payload.last_applied_log;
         guard.last_membership = payload.last_membership;
@@ -638,8 +604,8 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
         guard.snapshot_idx = guard.snapshot_idx.saturating_add(1);
         guard.last_snapshot_stats = stats;
         if let Some(cluster_state) = payload.cluster_state {
-            guard.cow_state = cluster_state.into_cow();
-            self.publish_state(&guard.cow_state, prev_epoch);
+            guard.state = cluster_state.into_state();
+            self.publish_state(&guard.state, prev_epoch);
         }
         drop(guard);
         *self.last_snapshot_stats.lock().await = stats;
@@ -661,27 +627,70 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
     }
 }
 
-fn apply_cluster_state_delta<S: StorageIo>(
-    cow_state: &mut CowClusterState,
-    payload: &[u8],
-    local_node_id: Option<&NodeId>,
-    sm: &QuorixRaftStateMachine<S>,
-) -> io::Result<RaftDeltaReply> {
-    let delta: ClusterStateDelta = serde_json::from_slice(payload).map_err(|err| {
+fn encode_reply(reply: &RaftDeltaReply) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(reply).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid ClusterStateDelta JSON payload: {err}"),
+            format!("failed to encode RaftDeltaReply: {err}"),
         )
-    })?;
-    let prev_epoch = cow_state.security_epoch;
-    match cow_state.apply_delta(delta, local_node_id) {
-        Ok(transition) => {
-            if transition.mutated {
-                *cow_state = transition.next_state;
-                sm.publish_state(cow_state, prev_epoch);
+    })
+}
+
+impl<S: StorageIo> QuorixRaftStateMachine<S> {
+    /// Applies one replicated delta. A payload that does not decode, or a delta that is
+    /// rejected, becomes the same error reply on every replica and never stops the state machine.
+    fn apply_cluster_state_delta(
+        &self,
+        state: &mut ClusterState,
+        payload: &[u8],
+    ) -> RaftDeltaReply {
+        let delta: ClusterStateDelta = match serde_json::from_slice(payload) {
+            Ok(delta) => delta,
+            Err(err) => {
+                return RaftDeltaReply::from_error(&QuorixError::IllegalArgument {
+                    reason: format!("invalid ClusterStateDelta payload: {err}"),
+                });
             }
-            Ok(RaftDeltaReply::Ok(transition.outcome))
+        };
+        let prev_epoch = state.security_epoch;
+        match state.apply_delta_pure(delta) {
+            Ok(transition) => {
+                if transition.mutated {
+                    *state = transition.next_state;
+                    self.publish_state(state, prev_epoch);
+                }
+                RaftDeltaReply::Ok(transition.outcome)
+            }
+            Err(err) => RaftDeltaReply::from_error(&err),
         }
-        Err(err) => Ok(RaftDeltaReply::from_error(&err)),
+    }
+
+    fn apply_cluster_version(&self, state: &mut ClusterState, payload: &[u8]) -> RaftDeltaReply {
+        let version: u32 = match serde_json::from_slice(payload) {
+            Ok(version) => version,
+            Err(err) => {
+                return RaftDeltaReply::from_error(&QuorixError::IllegalArgument {
+                    reason: format!("invalid cluster_version payload: {err}"),
+                });
+            }
+        };
+        let next_version = match state.state_version.checked_add(1) {
+            Some(next) => next,
+            None => {
+                return RaftDeltaReply::from_error(&QuorixError::IllegalArgument {
+                    reason: "ClusterState state_version overflow".to_owned(),
+                });
+            }
+        };
+        let prev_epoch = state.security_epoch;
+        state.cluster_version = version;
+        state.state_version = next_version;
+        self.publish_state(state, prev_epoch);
+        RaftDeltaReply::Ok(quorix_common::ApplyOutcome {
+            state_version: next_version,
+            mapping_version: None,
+            security_epoch: state.security_epoch,
+            rejected_groups: Vec::new(),
+        })
     }
 }

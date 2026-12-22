@@ -202,3 +202,143 @@ pub(crate) async fn write_atomic_file<S: StorageIo>(
     storage.fsync_dir(dir).await.map_err(to_io_error)?;
     Ok(final_path)
 }
+
+/// Serde adapter that stores byte payloads as one base64 string in JSON instead of an array of
+/// numbers (about a third of the size). Reading accepts both forms, so logs written before this
+/// adapter still decode.
+pub(crate) mod compact_bytes {
+    use std::fmt;
+
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub(crate) fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            out.push(char::from(ALPHABET[(n >> 18) as usize & 63]));
+            out.push(char::from(ALPHABET[(n >> 12) as usize & 63]));
+            out.push(if chunk.len() > 1 {
+                char::from(ALPHABET[(n >> 6) as usize & 63])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(ALPHABET[n as usize & 63])
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    pub(crate) fn decode(text: &str) -> Result<Vec<u8>, String> {
+        let bytes = text.as_bytes();
+        if !bytes.len().is_multiple_of(4) {
+            return Err("base64 length is not a multiple of 4".to_owned());
+        }
+        let value = |c: u8| -> Result<u32, String> {
+            match c {
+                b'A'..=b'Z' => Ok(u32::from(c - b'A')),
+                b'a'..=b'z' => Ok(u32::from(c - b'a') + 26),
+                b'0'..=b'9' => Ok(u32::from(c - b'0') + 52),
+                b'+' => Ok(62),
+                b'/' => Ok(63),
+                _ => Err(format!("invalid base64 character {c:#04x}")),
+            }
+        };
+        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+        let groups = bytes.len() / 4;
+        for (i, quad) in bytes.chunks(4).enumerate() {
+            let pad = quad.iter().rev().take_while(|c| **c == b'=').count();
+            if pad > 2 || (pad > 0 && i + 1 != groups) {
+                return Err("misplaced base64 padding".to_owned());
+            }
+            let mut n = 0u32;
+            for (k, c) in quad.iter().enumerate() {
+                n <<= 6;
+                if k < 4 - pad {
+                    n |= value(*c)?;
+                }
+            }
+            out.push((n >> 16) as u8);
+            if pad < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(n as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string or an array of bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                decode(v).map_err(E::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_bytes;
+
+    #[test]
+    fn base64_round_trips_every_tail_length_and_reads_old_arrays() {
+        for len in 0..40usize {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let text = compact_bytes::encode(&data);
+            assert_eq!(compact_bytes::decode(&text).expect("decode"), data);
+        }
+        assert!(compact_bytes::decode("abc").is_err());
+        assert!(compact_bytes::decode("a=bc").is_err());
+
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Holder {
+            #[serde(with = "compact_bytes")]
+            bytes: Vec<u8>,
+        }
+        let old: Holder = serde_json::from_str(r#"{"bytes":[1,2,3]}"#).expect("array form");
+        assert_eq!(old.bytes, vec![1, 2, 3]);
+        let new = serde_json::to_string(&Holder {
+            bytes: vec![1, 2, 3],
+        })
+        .expect("encode");
+        assert_eq!(new, r#"{"bytes":"AQID"}"#);
+        let back: Holder = serde_json::from_str(&new).expect("string form");
+        assert_eq!(back.bytes, vec![1, 2, 3]);
+    }
+}

@@ -320,6 +320,7 @@ pub struct WrappedDek {
     /// Unique 96-bit wrapping nonce.
     pub nonce: [u8; NONCE_LEN],
     /// Encrypted DEK bytes followed by the 16-byte AEAD authentication tag.
+    #[serde(with = "crate::codec::compact_bytes")]
     pub ciphertext_with_tag: Vec<u8>,
 }
 
@@ -337,6 +338,7 @@ pub struct EncryptedSecretEnvelope {
     /// Unique 96-bit payload encryption nonce.
     pub nonce: [u8; NONCE_LEN],
     /// Encrypted secret payload bytes followed by the 16-byte AEAD authentication tag.
+    #[serde(with = "crate::codec::compact_bytes")]
     pub ciphertext_with_tag: Vec<u8>,
     /// Per-secret 256-bit DEK wrapped under `kek_id`.
     pub wrapped_dek: WrappedDek,

@@ -11,12 +11,11 @@ use openraft::Config;
 use openraft::type_config::async_runtime::WatchReceiver;
 use quorix_common::{
     AliasAction, AliasDefinition, ClusterState, ClusterStateDelta, ComponentTemplate,
-    DataStreamMetadata, DocMappingGroup, FieldMapping, FieldType, IndexMapping, IndexMetadata,
-    IndexSettings, IndexSettingsUpdate, IndexTemplate, IndexUuid, IngestPipelineMetadata,
-    LegacyIndexTemplate, MetadataStore, PutMappingDelta, ShardId, ShardRouting, ShardState,
-    TemplateBody,
+    DataStreamMetadata, DocMappingGroup, FieldMapping, FieldType, IndexMapping, IndexSettings,
+    IndexSettingsUpdate, IndexTemplate, IndexUuid, IngestPipelineMetadata, LegacyIndexTemplate,
+    MetadataStore, PutMappingDelta, TemplateBody,
 };
-use quorix_raft::{CowClusterState, LocalClusterRouter, OpenRaftMetadataStore, QuorixRaftNode};
+use quorix_raft::{LocalClusterRouter, OpenRaftMetadataStore, QuorixRaftNode};
 use quorix_storage::SimStorageIo;
 
 fn test_raft_config(cluster_name: &str) -> Arc<Config> {
@@ -543,95 +542,4 @@ async fn snapshot_and_reopen_preserves_cluster_state() {
     assert!(after.index_by_name("metrics-snap").is_some());
 
     let _ = reopened.raft().shutdown().await;
-}
-
-#[test]
-fn cow_clone_10k_indices_performance() {
-    let mut base = CowClusterState::empty(uuid_from_u64(1), "quorix-cow-bench");
-    let total_indices = 10_000usize;
-
-    for i in 0..total_indices {
-        let uuid = uuid_from_u64(i as u64 + 1);
-        let name = format!("index-{i:05}");
-        let meta = Arc::new(IndexMetadata {
-            uuid,
-            name,
-            settings: IndexSettings::default(),
-            mapping: IndexMapping::default(),
-            shards: Arc::from([ShardRouting {
-                index_uuid: uuid,
-                shard_id: ShardId::new(0),
-                primary: true,
-                node_id: None,
-                state: ShardState::Unassigned,
-                primary_term: quorix_common::PrimaryTerm::UNASSIGNED,
-            }]),
-        });
-        base.insert_index_cow(meta);
-    }
-    assert_eq!(base.index_count(), total_indices);
-
-    // Pre-build the replacement metadata so we measure the CoW clone + map update itself.
-    let target_uuid = uuid_from_u64(4242);
-    let updated_meta = Arc::new(IndexMetadata {
-        uuid: target_uuid,
-        name: "index-04241".to_owned(),
-        settings: IndexSettings {
-            number_of_replicas: 2,
-            ..Default::default()
-        },
-        mapping: IndexMapping::default(),
-        shards: Arc::from([ShardRouting {
-            index_uuid: target_uuid,
-            shard_id: ShardId::new(0),
-            primary: true,
-            node_id: None,
-            state: ShardState::Unassigned,
-            primary_term: quorix_common::PrimaryTerm::UNASSIGNED,
-        }]),
-    });
-
-    // Keep `base` shared so `insert_index_cow` is forced to clone the 10K-entry hashbrown map.
-    let mut best_us = u128::MAX;
-    let mut updated = base.clone();
-    for _ in 0..5 {
-        let start = Instant::now();
-        let mut candidate = base.clone();
-        candidate.insert_index_cow(Arc::clone(&updated_meta));
-        let elapsed_us = start.elapsed().as_micros();
-        best_us = best_us.min(elapsed_us);
-        updated = candidate;
-    }
-    println!("10,000-index CoW clone + 1-index update best elapsed: {best_us} us");
-
-    assert_eq!(base.index_count(), total_indices);
-    assert_eq!(updated.index_count(), total_indices);
-    assert_eq!(
-        base.indices
-            .get(&target_uuid)
-            .expect("base idx")
-            .settings
-            .number_of_replicas,
-        1
-    );
-    assert_eq!(
-        updated
-            .indices
-            .get(&target_uuid)
-            .expect("updated idx")
-            .settings
-            .number_of_replicas,
-        2
-    );
-
-    #[cfg(not(debug_assertions))]
-    assert!(
-        best_us < 100,
-        "10K-index CoW update exceeded 100 us release budget: {best_us} us"
-    );
-    #[cfg(debug_assertions)]
-    assert!(
-        best_us < 20_000,
-        "10K-index CoW update exceeded debug sanity bound: {best_us} us"
-    );
 }

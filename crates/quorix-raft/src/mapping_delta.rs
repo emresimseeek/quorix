@@ -1,5 +1,5 @@
 //! Canonical, doc-group-atomic `PutMappingDelta` types, Protobuf wire encoding, and partial-apply
-//! execution against [`CowClusterState`].
+//! execution against [`ClusterState`].
 //!
 //! Every [`CanonicalPutMappingDelta`] sorts fields alphabetically by `field_name` within each
 //! [`DocMappingGroup`], sorts attributes via [`BTreeMap`], deduplicates identical field
@@ -13,11 +13,10 @@ use std::sync::Arc;
 
 use prost::Message;
 use quorix_common::{
-    FieldMapping, FieldType, IndexMapping, IndexMetadata, QuorixError, QuorixResult,
+    ClusterState, FieldMapping, FieldType, IndexMapping, IndexMetadata, QuorixError, QuorixResult,
+    stage_mapping_group,
 };
 use serde::{Deserialize, Serialize};
-
-use crate::cow_state::{CowClusterState, stage_mapping_group};
 
 /// Key-value attribute entry inside [`FieldMappingEntryProto`].
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -119,7 +118,7 @@ impl FieldMappingEntry {
         parse_field_type_str(&self.field_type)
     }
 
-    /// Converts this wire entry into a [`FieldMapping`] validated by [`CowClusterState`].
+    /// Converts this wire entry into a [`FieldMapping`] validated by the shared mapping merge.
     pub fn to_field_mapping(&self) -> QuorixResult<FieldMapping> {
         let field_type = self.parse_field_type()?;
         let mut mapping = FieldMapping::new(self.field_name.clone(), field_type);
@@ -443,23 +442,23 @@ pub struct PutMappingBatchResult {
 }
 
 /// Applies a [`CanonicalPutMappingDelta`] with per-group atomic partial-apply semantics onto a
-/// [`CowClusterState`].
+/// [`ClusterState`].
 ///
-/// Returns `(result, mutated)`. Each valid mutating group atomically commits all of its fields
+/// Returns the result and the next state when anything changed. Each valid mutating group atomically commits all of its fields
 /// and increments `mapping_version` by 1. Any group containing a field error, conflict, or
 /// `total_fields.limit` overflow is rejected in full with zero phantom fields leaked while
 /// sibling groups continue to apply cleanly.
-pub(crate) fn apply_mapping_groups_to_cow(
-    cow_state: &mut CowClusterState,
+pub(crate) fn apply_mapping_groups(
+    state: &ClusterState,
     delta: &CanonicalPutMappingDelta,
-) -> QuorixResult<(PutMappingBatchResult, bool)> {
-    let Some(index_uuid) = cow_state.indices_by_name.get(&delta.index_name).copied() else {
+) -> QuorixResult<(PutMappingBatchResult, Option<ClusterState>)> {
+    let Some(index_uuid) = state.indices_by_name.get(&delta.index_name).copied() else {
         return Err(QuorixError::IndexNotFound {
             index: delta.index_name.clone(),
             index_uuid: None,
         });
     };
-    let Some(existing_meta) = cow_state.indices.get(&index_uuid).cloned() else {
+    let Some(existing_meta) = state.indices.get(&index_uuid).cloned() else {
         return Err(QuorixError::IndexNotFound {
             index: delta.index_name.clone(),
             index_uuid: Some(index_uuid.to_string()),
@@ -529,7 +528,7 @@ pub(crate) fn apply_mapping_groups_to_cow(
         }
     }
 
-    if any_mutated {
+    let next_state = if any_mutated {
         let updated_meta = Arc::new(IndexMetadata {
             uuid: existing_meta.uuid,
             name: existing_meta.name.clone(),
@@ -544,23 +543,28 @@ pub(crate) fn apply_mapping_groups_to_cow(
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),
+            allocation: existing_meta.allocation.clone(),
         });
         let next_state_version =
-            cow_state
+            state
                 .state_version
                 .checked_add(1)
                 .ok_or_else(|| QuorixError::IllegalArgument {
                     reason: "cluster state_version overflow".to_owned(),
                 })?;
-        Arc::make_mut(&mut cow_state.indices).insert(index_uuid, updated_meta);
-        cow_state.state_version = next_state_version;
-    }
+        let mut next = state.clone();
+        Arc::make_mut(&mut next.indices).insert(index_uuid, updated_meta);
+        next.state_version = next_state_version;
+        Some(next)
+    } else {
+        None
+    };
 
     Ok((
         PutMappingBatchResult {
             new_mapping_version: next_mapping_version,
             outcomes,
         },
-        any_mutated,
+        next_state,
     ))
 }

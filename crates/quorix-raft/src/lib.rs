@@ -2,18 +2,20 @@
 
 pub mod bootstrap;
 mod codec;
-pub mod cow_state;
 pub mod liveness;
 pub mod log_storage;
 pub mod mapping_barrier;
 pub mod mapping_delta;
 pub mod membership;
 pub mod metadata_store;
+pub mod network;
 pub mod phi_accrual;
 pub mod secrets;
 pub mod secrets_store;
 pub mod snapshot_stream;
+pub mod state_codec;
 pub mod state_machine;
+pub mod timing;
 pub mod types;
 
 pub use bootstrap::{
@@ -21,10 +23,6 @@ pub use bootstrap::{
     has_durable_raft_state,
 };
 
-pub use cow_state::{
-    CLUSTER_STATE_DELTA_OP, CowClusterState, CowStateTransition, RaftDeltaReply,
-    SET_CLUSTER_VERSION_OP, SerializableClusterState,
-};
 pub use liveness::{
     ClusterLivenessTracker, DEFAULT_DELAYED_TIMEOUT_MS, DEFAULT_SUSPECT_PHI_FACTOR, LivenessConfig,
     MonotonicLivenessTracker, NodeFailureAction, NodeLivenessState, NodeRoleSet,
@@ -46,8 +44,11 @@ pub use membership::{
     MembershipJoinOutcome, MembershipPolicy, StepDownOutcome,
 };
 pub use metadata_store::{
-    LocalClusterNetwork, LocalClusterNetworkFactory, LocalClusterRouter, OpenRaftMetadataStore,
-    QuorixRaftHandle,
+    DeltaForwarder, LocalClusterRouter, OpenRaftMetadataStore, QuorixRaftHandle,
+};
+pub use network::{
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, MAX_RPC_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_CHUNK_BYTES,
+    RaftRpcKind, RaftRpcServer, RaftTransport, TransportNetworkFactory,
 };
 pub use phi_accrual::{
     DEFAULT_ACCEPTABLE_HEARTBEAT_PAUSE_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_MAX_SAMPLE_SIZE,
@@ -69,7 +70,11 @@ pub use snapshot_stream::{
     SnapshotChunkReceiver, SnapshotChunkSender, SnapshotHeaderChunk, SnapshotIndexChunk,
     SnapshotStreamConfig, SnapshotStreamStats, SnapshotTrailerChunk, is_chunked_snapshot,
 };
+pub use state_codec::{
+    CLUSTER_STATE_DELTA_OP, RaftDeltaReply, SET_CLUSTER_VERSION_OP, SerializableClusterState,
+};
 pub use state_machine::{QuorixRaftSnapshotBuilder, QuorixRaftStateMachine, SNAPSHOT_FILENAME};
+pub use timing::RaftTimingConfig;
 pub use types::{
     QuorixRaftNode, QuorixRaftTypeConfig, RaftCommand, RaftCommandProto, RaftCommandResponse,
 };

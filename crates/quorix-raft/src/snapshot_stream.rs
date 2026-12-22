@@ -26,7 +26,7 @@ use quorix_common::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::cow_state::SerializableClusterState;
+use crate::state_codec::SerializableClusterState;
 use crate::types::QuorixRaftTypeConfig;
 
 type QLogId = LogIdOf<QuorixRaftTypeConfig>;
@@ -157,6 +157,12 @@ pub struct SnapshotHeaderChunk {
     /// JSON-encoded opaque durable configuration documents map (absent in older snapshots).
     #[prost(bytes = "vec", tag = "20")]
     pub custom: Vec<u8>,
+    /// JSON-encoded cluster nodes (absent in older snapshots).
+    #[prost(bytes = "vec", tag = "21")]
+    pub nodes: Vec<u8>,
+    /// JSON-encoded data node order (absent in older snapshots).
+    #[prost(bytes = "vec", tag = "22")]
+    pub data_order: Vec<u8>,
 }
 
 /// Bounded batch of serialized [`IndexMetadata`] records in a streaming snapshot.
@@ -443,6 +449,15 @@ impl SnapshotChunkSender {
             )
         };
 
+        let (nodes, data_order) = if let Some(cs) = cluster_state {
+            (
+                encode_json("nodes", &cs.nodes)?,
+                encode_json("data_order", &cs.data_order)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let total_indices = pending_indices.len() as u64;
         let header = SnapshotHeaderChunk {
             snapshot_id,
@@ -466,6 +481,8 @@ impl SnapshotChunkSender {
             data_streams,
             ingest_pipelines,
             custom,
+            nodes,
+            data_order,
         };
 
         Ok(Self {
@@ -821,6 +838,17 @@ impl SnapshotChunkReceiver {
                 decode_json("custom", &header.custom)?
             };
 
+            let nodes = if header.nodes.is_empty() {
+                Vec::new()
+            } else {
+                decode_json("nodes", &header.nodes)?
+            };
+            let data_order = if header.data_order.is_empty() {
+                Vec::new()
+            } else {
+                decode_json("data_order", &header.data_order)?
+            };
+
             Some(SerializableClusterState {
                 cluster_uuid: IndexUuid::from_bytes(uuid_bytes),
                 cluster_name: header.cluster_name,
@@ -835,6 +863,8 @@ impl SnapshotChunkReceiver {
                 data_streams,
                 ingest_pipelines,
                 custom,
+                nodes,
+                data_order,
             })
         } else {
             None

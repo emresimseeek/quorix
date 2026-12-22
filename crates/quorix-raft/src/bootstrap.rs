@@ -154,8 +154,8 @@ pub async fn ensure_fresh_for_bootstrap<S: StorageIo>(storage: &S, dir: &Path) -
     Ok(())
 }
 
-/// Validates `config`, refuses accidental double-bootstrap when durable state already exists, and
-/// deterministically initializes the cluster on the designated bootstrap seed node.
+/// Validates `config`, skips bootstrap with [`BootstrapAction::RecoveredExistingState`] when durable
+/// state already exists, and deterministically initializes the cluster on the designated bootstrap seed node.
 ///
 /// Non-seed nodes return [`BootstrapAction::AwaitSeedOrJoinAsLearner`] and must join through
 /// `OpenRaftMetadataStore::join_cluster_manager`.
@@ -168,7 +168,19 @@ pub async fn bootstrap_cluster_node<S: StorageIo>(
     initial_members: BTreeMap<u64, QuorixRaftNode>,
 ) -> QuorixResult<BootstrapAction> {
     config.validate()?;
-    ensure_fresh_for_bootstrap(storage, dir).await?;
+    let existing =
+        has_durable_raft_state(storage, dir)
+            .await
+            .map_err(|err| QuorixError::Internal {
+                reason: format!(
+                    "failed to inspect durable Raft state in {}: {err}",
+                    dir.display()
+                ),
+                caused_by: None,
+            })?;
+    if existing {
+        return Ok(BootstrapAction::RecoveredExistingState);
+    }
 
     if initial_members.len() != config.initial_cluster_manager_nodes.len() {
         return Err(QuorixError::IllegalArgument {

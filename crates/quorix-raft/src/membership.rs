@@ -145,11 +145,11 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         self.raft()
             .add_learner(node_id, node_info, true)
             .await
-            .map_err(|err| QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "failed to add learner {node_id} on node {}: {err}",
-                    self.node_id()
-                ),
+            .map_err(|err| {
+                self.membership_error(
+                    err,
+                    format!("failed to add learner {node_id} on node {}", self.node_id()),
+                )
             })?;
 
         // Step 2: Wait until replication progress catches up within max_catchup_lag_entries.
@@ -195,10 +195,11 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         self.raft()
             .change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([node_id])), true)
             .await
-            .map_err(|err| QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "failed to promote caught-up learner {node_id} to voter via Joint Consensus: {err}"
-                ),
+            .map_err(|err| {
+                self.membership_error(
+                    err,
+                    format!("failed to promote caught-up learner {node_id} to voter"),
+                )
             })?;
 
         let final_voters: BTreeSet<u64> = self
@@ -217,6 +218,40 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             catchup_duration,
             final_voters,
         })
+    }
+
+    /// Adds `node_id` as a non-voting learner (a node that is not a cluster manager still needs
+    /// the log to follow the cluster state). Safe to repeat.
+    pub async fn add_learner_only(
+        &self,
+        node_id: u64,
+        node_info: QuorixRaftNode,
+    ) -> QuorixResult<()> {
+        self.raft()
+            .add_learner(node_id, node_info, true)
+            .await
+            .map(|_| ())
+            .map_err(|err| self.membership_error(err, format!("failed to add learner {node_id}")))
+    }
+
+    /// Removes a voter or learner from the Raft group. Removing an unknown node is a no-op,
+    /// removing the last voter is refused.
+    pub async fn remove_member(&self, node_id: u64) -> QuorixResult<()> {
+        let metrics = self.raft().metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership();
+        if membership.voter_ids().any(|id| id == node_id) {
+            return self.demote_or_remove_voter(node_id).await.map(|_| ());
+        }
+        if !membership.nodes().any(|(id, _)| *id == node_id) {
+            return Ok(());
+        }
+        self.raft()
+            .change_membership(ChangeMembers::RemoveNodes(BTreeSet::from([node_id])), false)
+            .await
+            .map(|_| ())
+            .map_err(|err| {
+                self.membership_error(err, format!("failed to remove learner {node_id}"))
+            })
     }
 
     /// Rejects direct Voter promotion if `node_id` is not already a Learner or if its replication
@@ -264,8 +299,8 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         self.raft()
             .change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([node_id])), true)
             .await
-            .map_err(|err| QuorixError::ServiceUnavailable {
-                reason: format!("failed to promote learner {node_id} to voter: {err}"),
+            .map_err(|err| {
+                self.membership_error(err, format!("failed to promote learner {node_id} to voter"))
             })?;
 
         Ok(self
@@ -308,8 +343,8 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
                 false,
             )
             .await
-            .map_err(|err| QuorixError::ServiceUnavailable {
-                reason: format!("failed to remove voter {node_id} via Joint Consensus: {err}"),
+            .map_err(|err| {
+                self.membership_error(err, format!("failed to remove voter {node_id}"))
             })?;
 
         Ok(self

@@ -66,6 +66,7 @@ pub enum RaftCommand {
         /// Metadata key.
         key: String,
         /// Value payload bytes.
+        #[serde(with = "crate::codec::compact_bytes")]
         value: Vec<u8>,
     },
     /// Deletes a metadata key if present.
@@ -78,6 +79,7 @@ pub enum RaftCommand {
         /// Logical operation identifier.
         op: String,
         /// Opaque command payload bytes.
+        #[serde(with = "crate::codec::compact_bytes")]
         payload: Vec<u8>,
     },
     /// Canonical doc-group-atomic mapping delta replicated over Raft.

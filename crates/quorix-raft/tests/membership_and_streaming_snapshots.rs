@@ -77,6 +77,7 @@ fn make_compact_index(i: u64) -> IndexMetadata {
         settings: IndexSettings::default(),
         mapping: IndexMapping::default(),
         shards: Arc::from([shard]),
+        allocation: Default::default(),
     }
 }
 
@@ -112,6 +113,8 @@ fn make_cluster_state(
         data_streams: BTreeMap::new(),
         ingest_pipelines: BTreeMap::new(),
         custom: BTreeMap::new(),
+        nodes: Vec::new(),
+        data_order: Vec::new(),
     }
 }
 
@@ -600,7 +603,20 @@ async fn bootstrap_discovery_initializes_once_and_refuses_double_bootstrap() {
         .await
         .expect("write after bootstrap");
 
-    // Re-running bootstrap on a node with durable Raft state MUST be refused.
+    // Re-running bootstrap on a node with durable Raft state is a restart, not a second init.
+    let again = bootstrap_cluster_node(
+        &nodes[0].0,
+        nodes[0].1.as_ref(),
+        &nodes[0].2,
+        &bootstrap_cfg,
+        "cm-1",
+        initial_members.clone(),
+    )
+    .await
+    .expect("bootstrap rerun");
+    assert_eq!(again, BootstrapAction::RecoveredExistingState);
+
+    // The explicit freshness check still refuses.
     let double_err = ensure_fresh_for_bootstrap(nodes[0].1.as_ref(), &nodes[0].2)
         .await
         .expect_err("must refuse double-bootstrap when durable state exists");

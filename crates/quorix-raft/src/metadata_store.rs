@@ -1,30 +1,22 @@
 //! Drop-in [`quorix_common::MetadataStore`] implementation backed by OpenRaft 0.10.2 and
 //! lock-free [`ArcSwap<ClusterState>`].
 //!
-//! Includes [`LocalClusterNetworkFactory`], an in-process [`RaftNetworkFactory`] used by
-//! multi-node integration tests without requiring real sockets.
+//! Includes [`LocalClusterRouter`], an in-process [`RaftTransport`] used by multi-node tests: it
+//! carries the same encoded messages as a real network, without sockets.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::future::Future;
 use std::io::{self, Cursor};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use openraft::error::{
-    ClientWriteError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
-};
-use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
-use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
-    TransferLeaderResponse, VoteRequest, VoteResponse,
-};
-use openraft::type_config::alias::{SnapshotOf, VoteOf};
+use openraft::error::{ClientWriteError, RaftError};
+use openraft::network::RaftNetworkFactory;
 use openraft::type_config::async_runtime::WatchReceiver;
-use openraft::{Config, OptionalSend, Raft};
+use openraft::{Config, Raft};
 use quorix_common::{
     ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta, IndexUuid, MetadataStore,
     QuorixError, QuorixResult,
@@ -32,14 +24,15 @@ use quorix_common::{
 use quorix_storage::StorageIo;
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::cow_state::{CLUSTER_STATE_DELTA_OP, RaftDeltaReply, SET_CLUSTER_VERSION_OP};
 use crate::liveness::NodeRoleSet;
 use crate::log_storage::QuorixRaftLogStorage;
 use crate::mapping_barrier::MappingVersionBarrier;
 use crate::mapping_delta::{CanonicalPutMappingDelta, PutMappingBatchResult};
+use crate::network::{RaftRpcKind, RaftRpcServer, RaftTransport, TransportNetworkFactory};
 use crate::secrets::{EncryptedSecretEnvelope, KeyEncryptionProvider, ZeroizingSecret};
 use crate::secrets_store::{SecretRotateDekCommand, SecretStoreReply, filter_secrets_for_role};
 use crate::snapshot_stream::SnapshotStreamStats;
+use crate::state_codec::{CLUSTER_STATE_DELTA_OP, RaftDeltaReply, SET_CLUSTER_VERSION_OP};
 use crate::state_machine::{QuorixRaftStateMachine, now_unix_ms};
 use crate::types::{QuorixRaftNode, QuorixRaftTypeConfig, RaftCommand};
 
@@ -55,6 +48,7 @@ pub struct OpenRaftMetadataStore<S: StorageIo> {
     state: Arc<ArcSwap<ClusterState>>,
     secrets: Arc<ArcSwap<BTreeMap<String, EncryptedSecretEnvelope>>>,
     security_epoch_rx: watch::Receiver<u64>,
+    state_version_rx: watch::Receiver<u64>,
     mapping_barrier: MappingVersionBarrier,
     last_leader_contact_ms: Arc<AtomicU64>,
     last_snapshot_stats: Arc<Mutex<Option<SnapshotStreamStats>>>,
@@ -92,6 +86,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             state: state_machine.state_handle(),
             secrets: state_machine.secrets_handle(),
             security_epoch_rx: state_machine.subscribe_security_epoch(),
+            state_version_rx: state_machine.subscribe_state_version(),
             mapping_barrier: state_machine.mapping_barrier(),
             last_leader_contact_ms: state_machine.leader_contact_handle(),
             last_snapshot_stats: state_machine.snapshot_stats_handle(),
@@ -116,19 +111,13 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             openraft::network::NetSnapshot<QuorixRaftTypeConfig, SnapshotData = Cursor<Vec<u8>>>,
     {
         let log_store = QuorixRaftLogStorage::open(Arc::clone(&storage), dir.clone()).await?;
-        // Replicated Raft state machines must apply deltas deterministically across all nodes,
-        // so `local_node_id` is `None` (shard placement belongs in explicit `ShardRouting` entries).
-        let sm = QuorixRaftStateMachine::open_with_cluster(
-            storage,
-            dir,
-            cluster_uuid,
-            cluster_name,
-            None,
-        )
-        .await?;
+        let sm =
+            QuorixRaftStateMachine::open_with_cluster(storage, dir, cluster_uuid, cluster_name)
+                .await?;
         let state = sm.state_handle();
         let secrets = sm.secrets_handle();
         let security_epoch_rx = sm.subscribe_security_epoch();
+        let state_version_rx = sm.subscribe_state_version();
         let mapping_barrier = sm.mapping_barrier();
         let last_leader_contact_ms = sm.leader_contact_handle();
         let last_snapshot_stats = sm.snapshot_stats_handle();
@@ -142,6 +131,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             state,
             secrets,
             security_epoch_rx,
+            state_version_rx,
             mapping_barrier,
             last_leader_contact_ms,
             last_snapshot_stats,
@@ -235,14 +225,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
                 payload,
             };
             let resp = self.write_command(cmd).await?;
-            let bytes = resp.data.value.ok_or_else(|| QuorixError::Internal {
-                reason: "missing state_version response for set_cluster_version".to_owned(),
-                caused_by: None,
-            })?;
-            serde_json::from_slice(&bytes).map_err(|err| QuorixError::Internal {
-                reason: format!("invalid state_version response payload: {err}"),
-                caused_by: None,
-            })
+            decode_delta_reply(resp.data.value).map(|outcome| outcome.state_version)
         })
     }
 
@@ -396,17 +379,14 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
                 self.touch_leader_contact();
                 Ok(resp)
             }
+            // Rejected before anything was appended: safe to send to the leader.
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
-                let leader_info = match (&fwd.leader_id, &fwd.leader_node) {
-                    (Some(id), Some(node)) => {
-                        format!("leader_id={id}, control_addr={}", node.control_addr)
-                    }
-                    (Some(id), None) => format!("leader_id={id}"),
-                    (None, _) => "leader unknown".to_owned(),
-                };
+                Err(self.not_leader(fwd.leader_id, fwd.leader_node.as_ref()))
+            }
+            Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))) => {
                 Err(QuorixError::ServiceUnavailable {
                     reason: format!(
-                        "node {} is not Raft leader; forward write to leader ({leader_info})",
+                        "node {} lost leadership while the write was pending; its commit status is unknown",
                         self.node_id
                     ),
                 })
@@ -419,6 +399,197 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             }),
         }
     }
+
+    /// Maps a failed membership change to a typed error.
+    pub(crate) fn membership_error(
+        &self,
+        err: RaftError<QuorixRaftTypeConfig, ClientWriteError<QuorixRaftTypeConfig>>,
+        context: String,
+    ) -> QuorixError {
+        match err {
+            RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
+                self.not_leader(fwd.leader_id, fwd.leader_node.as_ref())
+            }
+            other => QuorixError::ServiceUnavailable {
+                reason: format!("{context}: {other}"),
+            },
+        }
+    }
+
+    fn not_leader(&self, leader_id: Option<u64>, leader: Option<&QuorixRaftNode>) -> QuorixError {
+        let reason = match leader_id {
+            Some(id) if id != self.node_id => {
+                format!(
+                    "node {} is not the Raft leader, the leader is node {id}",
+                    self.node_id
+                )
+            }
+            _ => format!(
+                "node {} is not the Raft leader and none is known",
+                self.node_id
+            ),
+        };
+        QuorixError::NotLeader {
+            leader_raft_id: leader_id,
+            leader_control_addr: leader.map(|n| n.control_addr.clone()),
+            reason,
+        }
+    }
+
+    /// Subscribes to the `state_version` of the applied state.
+    #[must_use]
+    pub fn subscribe_state_version(&self) -> watch::Receiver<u64> {
+        self.state_version_rx.clone()
+    }
+
+    /// Applies `delta` through the leader: locally when this node leads, otherwise through
+    /// `forwarder`, retrying with a short back-off while no leader is known, until `timeout`.
+    ///
+    /// Only a rejection before anything was appended ([`QuorixError::NotLeader`]) is retried
+    /// for every delta. When the outcome of an attempt is unknown (leadership lost with the
+    /// write pending, an unreachable or silent leader), the delta is sent again only if
+    /// [`ClusterStateDelta::is_repeat_safe`]; otherwise the error is returned and the caller
+    /// has to look at the state.
+    pub async fn apply_delta_at_leader(
+        &self,
+        delta: ClusterStateDelta,
+        forwarder: &dyn DeltaForwarder,
+        timeout: Duration,
+    ) -> QuorixResult<ApplyOutcome> {
+        let deadline = Instant::now() + timeout;
+        let mut pause = Duration::from_millis(20);
+        let mut last: Option<QuorixError> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(match last {
+                    Some(QuorixError::NotLeader { reason, .. })
+                    | Some(QuorixError::ClusterManagerNotDiscovered { reason }) => {
+                        QuorixError::ClusterManagerNotDiscovered { reason }
+                    }
+                    Some(err) => err,
+                    None => QuorixError::ClusterManagerNotDiscovered {
+                        reason: format!("no cluster manager answered within {timeout:?}"),
+                    },
+                });
+            }
+            let attempt = match tokio::time::timeout(
+                remaining,
+                self.apply_once(&delta, forwarder, deadline),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(QuorixError::Timeout {
+                    reason: format!(
+                        "applying the cluster state change timed out after {timeout:?}; its outcome is unknown"
+                    ),
+                }),
+            };
+            match attempt {
+                Ok(outcome) => return Ok(outcome),
+                Err(
+                    err @ (QuorixError::NotLeader { .. }
+                    | QuorixError::ClusterManagerNotDiscovered { .. }),
+                ) => {
+                    last = Some(err);
+                }
+                Err(
+                    err @ (QuorixError::ServiceUnavailable { .. }
+                    | QuorixError::Timeout { .. }
+                    | QuorixError::Io { .. }),
+                ) if delta.is_repeat_safe() => {
+                    last = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+            let nap = pause.min(deadline.saturating_duration_since(Instant::now()));
+            tokio::time::sleep(nap).await;
+            pause = (pause * 2).min(Duration::from_millis(400));
+        }
+    }
+
+    async fn apply_once(
+        &self,
+        delta: &ClusterStateDelta,
+        forwarder: &dyn DeltaForwarder,
+        deadline: Instant,
+    ) -> QuorixResult<ApplyOutcome> {
+        match self.apply_delta(delta.clone()).await {
+            Err(QuorixError::NotLeader {
+                leader_raft_id: Some(leader),
+                leader_control_addr,
+                ..
+            }) if leader != self.node_id => {
+                forwarder
+                    .forward(
+                        leader,
+                        leader_control_addr.as_deref(),
+                        delta.clone(),
+                        deadline,
+                    )
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// Handles a request of another node to join the Raft group (run on the leader).
+    ///
+    /// The node is added as a learner; `as_voter` also promotes it after it caught up. A call
+    /// on a node that does not lead fails with [`QuorixError::NotLeader`]. Safe to repeat.
+    pub async fn handle_join_request(
+        &self,
+        node: QuorixRaftNode,
+        as_voter: bool,
+        catchup_timeout: Duration,
+    ) -> QuorixResult<()> {
+        self.require_leader()?;
+        let raft_id = node.node_id;
+        if as_voter {
+            self.join_cluster_manager(raft_id, node, catchup_timeout)
+                .await
+                .map(|_| ())
+        } else {
+            self.add_learner_only(raft_id, node).await
+        }
+    }
+
+    /// Handles a request to remove a node from the Raft group (run on the leader). Safe to repeat.
+    pub async fn handle_remove_request(&self, raft_id: u64) -> QuorixResult<()> {
+        self.require_leader()?;
+        self.remove_member(raft_id).await
+    }
+
+    fn require_leader(&self) -> QuorixResult<()> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader == Some(self.node_id) {
+            return Ok(());
+        }
+        let leader = metrics.current_leader.and_then(|id| {
+            metrics
+                .membership_config
+                .membership()
+                .get_node(&id)
+                .cloned()
+        });
+        Err(self.not_leader(metrics.current_leader, leader.as_ref()))
+    }
+}
+
+/// Sends a delta to the node that leads the Raft group (supplied by the caller, for example
+/// over the node-to-node transport).
+pub trait DeltaForwarder: Send + Sync {
+    /// Applies `delta` on the leader and returns its outcome. Returns
+    /// [`QuorixError::NotLeader`] when the target no longer leads and
+    /// [`QuorixError::ServiceUnavailable`] when it cannot be reached.
+    fn forward<'a>(
+        &'a self,
+        leader_raft_id: u64,
+        leader_control_addr: Option<&'a str>,
+        delta: ClusterStateDelta,
+        deadline: Instant,
+    ) -> BoxFuture<'a, QuorixResult<ApplyOutcome>>;
 }
 
 impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
@@ -484,18 +655,26 @@ impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
                 payload,
             };
             let resp = self.write_command(cmd).await?;
-            let reply_bytes = resp.data.value.ok_or_else(|| QuorixError::Internal {
-                reason: "missing RaftDeltaReply payload in client_write response".to_owned(),
-                caused_by: None,
-            })?;
-            let reply: RaftDeltaReply =
-                serde_json::from_slice(&reply_bytes).map_err(|err| QuorixError::Internal {
-                    reason: format!("invalid RaftDeltaReply payload: {err}"),
-                    caused_by: None,
-                })?;
-            reply.into_result()
+            decode_delta_reply(resp.data.value)
         })
     }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.state_version_rx.clone()
+    }
+}
+
+fn decode_delta_reply(value: Option<Vec<u8>>) -> QuorixResult<ApplyOutcome> {
+    let bytes = value.ok_or_else(|| QuorixError::Internal {
+        reason: "missing RaftDeltaReply payload in client_write response".to_owned(),
+        caused_by: None,
+    })?;
+    let reply: RaftDeltaReply =
+        serde_json::from_slice(&bytes).map_err(|err| QuorixError::Internal {
+            reason: format!("invalid RaftDeltaReply payload: {err}"),
+            caused_by: None,
+        })?;
+    reply.into_result()
 }
 
 fn epoch_timeout_error(target_epoch: u64, current_epoch: u64, timeout: Duration) -> QuorixError {
@@ -506,23 +685,11 @@ fn epoch_timeout_error(target_epoch: u64, current_epoch: u64, timeout: Duration)
     }
 }
 
-struct LocalPeer<S: StorageIo> {
-    raft: QuorixRaftHandle<S>,
-    leader_contact_ms: Arc<AtomicU64>,
-}
-
-impl<S: StorageIo> Clone for LocalPeer<S> {
-    fn clone(&self) -> Self {
-        Self {
-            raft: self.raft.clone(),
-            leader_contact_ms: Arc::clone(&self.leader_contact_ms),
-        }
-    }
-}
-
-/// Shared in-process RPC router connecting multiple [`OpenRaftMetadataStore`] nodes for tests.
+/// Shared in-process router connecting multiple [`OpenRaftMetadataStore`] nodes for tests.
+///
+/// It is a [`RaftTransport`]: messages are encoded and decoded exactly as on a real network.
 pub struct LocalClusterRouter<S: StorageIo> {
-    peers: Arc<RwLock<BTreeMap<u64, LocalPeer<S>>>>,
+    peers: Arc<RwLock<BTreeMap<u64, Arc<RaftRpcServer<S>>>>>,
 }
 
 impl<S: StorageIo> Clone for LocalClusterRouter<S> {
@@ -557,10 +724,7 @@ impl<S: StorageIo> LocalClusterRouter<S> {
     ) {
         self.peers.write().await.insert(
             node_id,
-            LocalPeer {
-                raft,
-                leader_contact_ms,
-            },
+            Arc::new(RaftRpcServer::new(raft, leader_contact_ms)),
         );
     }
 
@@ -569,141 +733,42 @@ impl<S: StorageIo> LocalClusterRouter<S> {
         self.peers.write().await.remove(&node_id);
     }
 
-    /// Creates a [`LocalClusterNetworkFactory`] bound to this router.
+    /// Creates a network factory that sends through this router.
     #[must_use]
-    pub fn factory(&self) -> LocalClusterNetworkFactory<S> {
-        LocalClusterNetworkFactory {
-            router: self.clone(),
-        }
-    }
-
-    async fn peer(&self, target: u64) -> Option<LocalPeer<S>> {
-        self.peers.read().await.get(&target).cloned()
+    pub fn factory(&self) -> TransportNetworkFactory {
+        TransportNetworkFactory::new(Arc::new(self.clone()))
     }
 }
 
-/// In-process [`RaftNetworkFactory`] routing Raft RPCs through a [`LocalClusterRouter`].
-pub struct LocalClusterNetworkFactory<S: StorageIo> {
-    router: LocalClusterRouter<S>,
-}
-
-impl<S: StorageIo> Clone for LocalClusterNetworkFactory<S> {
-    fn clone(&self) -> Self {
-        Self {
-            router: self.router.clone(),
-        }
-    }
-}
-
-impl<S: StorageIo> RaftNetworkFactory<QuorixRaftTypeConfig> for LocalClusterNetworkFactory<S> {
-    type Network = LocalClusterNetwork<S>;
-
-    async fn new_client(&mut self, target: u64, _node: &QuorixRaftNode) -> Self::Network {
-        LocalClusterNetwork {
-            router: self.router.clone(),
-            target,
-        }
-    }
-}
-
-/// Single-target in-process [`RaftNetworkV2`] client.
-pub struct LocalClusterNetwork<S: StorageIo> {
-    router: LocalClusterRouter<S>,
-    target: u64,
-}
-
-impl<S: StorageIo> RaftNetworkV2<QuorixRaftTypeConfig> for LocalClusterNetwork<S> {
-    type SnapshotData = Cursor<Vec<u8>>;
-
-    async fn append_entries(
-        &mut self,
-        rpc: AppendEntriesRequest<QuorixRaftTypeConfig>,
-        _option: RPCOption,
-    ) -> Result<AppendResult<QuorixRaftTypeConfig>, RPCError<QuorixRaftTypeConfig>> {
-        let peer = self.router.peer(self.target).await.ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("peer {} not registered in LocalClusterRouter", self.target),
-            )))
-        })?;
-        peer.leader_contact_ms
-            .store(now_unix_ms(), Ordering::Release);
-        peer.raft
-            .append_entries(rpc)
-            .await
-            .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-    }
-
-    async fn vote(
-        &mut self,
-        rpc: VoteRequest<QuorixRaftTypeConfig>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<QuorixRaftTypeConfig>, RPCError<QuorixRaftTypeConfig>> {
-        let peer = self.router.peer(self.target).await.ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("peer {} not registered in LocalClusterRouter", self.target),
-            )))
-        })?;
-        peer.raft
-            .vote(rpc)
-            .await
-            .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-    }
-
-    async fn pre_vote(
-        &mut self,
-        rpc: VoteRequest<QuorixRaftTypeConfig>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<QuorixRaftTypeConfig>, RPCError<QuorixRaftTypeConfig>> {
-        let peer = self.router.peer(self.target).await.ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("peer {} not registered in LocalClusterRouter", self.target),
-            )))
-        })?;
-        peer.raft
-            .pre_vote(rpc)
-            .await
-            .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-    }
-
-    async fn transfer_leader(
-        &mut self,
-        req: TransferLeaderRequest<QuorixRaftTypeConfig>,
-        _option: RPCOption,
-    ) -> Result<TransferLeaderResponse<QuorixRaftTypeConfig>, RPCError<QuorixRaftTypeConfig>> {
-        let peer = self.router.peer(self.target).await.ok_or_else(|| {
-            RPCError::Unreachable(Unreachable::new(&io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("peer {} not registered in LocalClusterRouter", self.target),
-            )))
-        })?;
-        peer.raft
-            .handle_transfer_leader(req)
-            .await
-            .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-    }
-
-    async fn full_snapshot(
-        &mut self,
-        vote: VoteOf<QuorixRaftTypeConfig>,
-        snapshot: SnapshotOf<QuorixRaftTypeConfig, Self::SnapshotData>,
-        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
-        _option: RPCOption,
-    ) -> Result<SnapshotResponse<QuorixRaftTypeConfig>, StreamingError<QuorixRaftTypeConfig>> {
-        let peer = self.router.peer(self.target).await.ok_or_else(|| {
-            StreamingError::Unreachable(Unreachable::new(&io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("peer {} not registered in LocalClusterRouter", self.target),
-            )))
-        })?;
-        peer.leader_contact_ms
-            .store(now_unix_ms(), Ordering::Release);
-        peer.raft
-            .install_full_snapshot(vote, snapshot)
-            .await
-            .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))
+impl<S: StorageIo> RaftTransport for LocalClusterRouter<S> {
+    fn send<'a>(
+        &'a self,
+        target: &'a QuorixRaftNode,
+        kind: RaftRpcKind,
+        body: Vec<u8>,
+        deadline: Instant,
+    ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(async move {
+            let peer = self
+                .peers
+                .read()
+                .await
+                .get(&target.node_id)
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        format!(
+                            "peer {} not registered in LocalClusterRouter",
+                            target.node_id
+                        ),
+                    )
+                })?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(remaining, peer.handle(kind, &body))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "raft message timed out"))?
+        })
     }
 }
 
