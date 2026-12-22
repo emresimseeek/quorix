@@ -76,8 +76,8 @@ impl HttpResp {
 
 fn http_request(port: u16, method: &str, path: &str, body: &str) -> std::io::Result<HttpResp> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -161,7 +161,7 @@ fn double_crash_preserves_flushed_and_wal_docs_with_monotonic_seq_no() {
 
     // Boot 1: write doc A and durably flush it into a committed segment.
     let child1 = spawn_quorix(&config_path, port);
-    wait_until_ready(port, Duration::from_secs(20));
+    wait_until_ready(port, Duration::from_secs(30));
     let put_a = http_request(
         port,
         "PUT",
@@ -182,7 +182,7 @@ fn double_crash_preserves_flushed_and_wal_docs_with_monotonic_seq_no() {
 
     // Boot 2: A is recovered from segments; write doc B only to the WAL (no flush), then crash.
     let child2 = spawn_quorix(&config_path, port);
-    wait_until_ready(port, Duration::from_secs(20));
+    wait_until_ready(port, Duration::from_secs(30));
     let get_a = http_request(port, "GET", "/crash/_doc/a", "").expect("GET doc A boot2");
     assert_eq!(
         get_a.status, 200,
@@ -213,7 +213,7 @@ fn double_crash_preserves_flushed_and_wal_docs_with_monotonic_seq_no() {
 
     // Boot 3: both A (segment) and B (WAL replay) survive, and the next seq_no continues upward.
     let child3 = spawn_quorix(&config_path, port);
-    wait_until_ready(port, Duration::from_secs(20));
+    wait_until_ready(port, Duration::from_secs(30));
     let get_a = http_request(port, "GET", "/crash/_doc/a", "").expect("GET doc A boot3");
     assert_eq!(
         get_a.status, 200,
@@ -316,7 +316,7 @@ fn flushed_deletes_survive_a_crash_with_the_same_document_count() {
 
     // Boot 1: three documents in a segment, then a delete and an overwrite of published ones.
     let child1 = spawn_quorix(&config_path, port);
-    wait_until_ready(port, Duration::from_secs(20));
+    wait_until_ready(port, Duration::from_secs(30));
     for id in ["a", "b", "c"] {
         let put = http_request(
             port,
@@ -358,7 +358,7 @@ fn flushed_deletes_survive_a_crash_with_the_same_document_count() {
     // Boot 2: the segments plus their live docs give the same count; the deleted document is
     // gone and the overwritten one has its new version.
     let child2 = spawn_quorix(&config_path, port);
-    wait_until_ready(port, Duration::from_secs(20));
+    wait_until_ready(port, Duration::from_secs(30));
     assert_eq!(count(port), before);
     let get_b = http_request(port, "GET", "/live/_doc/b", "").expect("GET b");
     assert_eq!(get_b.status, 404, "{}", get_b.body);

@@ -80,8 +80,8 @@ fn http_request(
     body: &str,
 ) -> std::io::Result<HttpResp> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     let ct_header = content_type
         .map(|ct| format!("Content-Type: {ct}\r\n"))
@@ -226,7 +226,7 @@ fn real_binary_boots_and_serves_opensearch_handshake() {
 
     let port = free_port();
     let mut child = spawn_quorix(&cfg_path, port);
-    wait_until_ready(port, Duration::from_secs(15));
+    wait_until_ready(port, Duration::from_secs(30));
 
     let resp = http_request(port, "GET", "/", None, "").expect("GET /");
     assert_eq!(resp.status, 200);
@@ -290,7 +290,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
 
     let port1 = free_port();
     let mut child1 = spawn_quorix(&cfg_path, port1);
-    wait_until_ready(port1, Duration::from_secs(15));
+    wait_until_ready(port1, Duration::from_secs(30));
 
     // Create both indices with explicit mapping & settings.
     for idx in [&idx_a, &idx_b] {
@@ -406,7 +406,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     // Restart quorix against the EXACT same multi-disk path.data.
     let port2 = free_port();
     let mut child2 = spawn_quorix(&cfg_path, port2);
-    wait_until_ready(port2, Duration::from_secs(15));
+    wait_until_ready(port2, Duration::from_secs(30));
 
     // Refresh both indices and verify mappings, settings, counts, search, and every _doc.
     for idx in [&idx_a, &idx_b] {

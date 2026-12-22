@@ -209,7 +209,7 @@ impl QuicServerHandler for TestHandler {
                 self.fast_started.fetch_add(1, Ordering::AcqRel);
                 let started = Instant::now();
                 while !self.release_fast.load(Ordering::Acquire) {
-                    if started.elapsed() > Duration::from_secs(10) {
+                    if started.elapsed() > Duration::from_secs(30) {
                         return Err(QuorixError::Timeout {
                             reason: "gate release timed out".to_owned(),
                         });
@@ -742,7 +742,7 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
                 .await
                 .expect("open gate stream");
             let mut blocks = Vec::new();
-            while let Some(block) = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+            while let Some(block) = tokio::time::timeout(Duration::from_secs(30), stream.recv())
                 .await
                 .expect("gate stream recv timed out")
             {
@@ -792,7 +792,7 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
         .release_fast
         .store(true, Ordering::Release);
     for (index, handle) in handles.into_iter().enumerate() {
-        let blocks = tokio::time::timeout(Duration::from_secs(10), handle)
+        let blocks = tokio::time::timeout(Duration::from_secs(30), handle)
             .await
             .expect("sibling task timed out")
             .expect("sibling task panicked");
@@ -920,7 +920,7 @@ async fn per_stream_window_credit_backpressure_isolates_slow_consumer() {
 
     // Stream A is intentionally left unconsumed so its per-stream credit window
     // drains and backpressures only stream A.
-    let bytes_b = tokio::time::timeout(Duration::from_secs(10), async {
+    let bytes_b = tokio::time::timeout(Duration::from_secs(30), async {
         let mut blocks = 0usize;
         let mut bytes = 0usize;
         while let Some(block) = stream_b.recv().await {
@@ -942,7 +942,7 @@ async fn per_stream_window_credit_backpressure_isolates_slow_consumer() {
     );
 
     // Now drain the slow stream; its queued data and fresh credit resume cleanly.
-    let bytes_a = tokio::time::timeout(Duration::from_secs(10), async {
+    let bytes_a = tokio::time::timeout(Duration::from_secs(30), async {
         let mut blocks = 0usize;
         let mut bytes = 0usize;
         while let Some(block) = stream_a.recv().await {

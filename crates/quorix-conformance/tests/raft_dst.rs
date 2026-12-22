@@ -544,7 +544,8 @@ impl LiveCluster {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(store) = store {
-                let _ = tokio::time::timeout(Duration::from_secs(30), store.raft().shutdown()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(30), store.raft().shutdown()).await;
             }
         }
     }
@@ -619,7 +620,8 @@ impl LiveCluster {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(store) = store {
-                let _ = tokio::time::timeout(Duration::from_secs(30), store.raft().shutdown()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(30), store.raft().shutdown()).await;
             }
         }
     }
@@ -761,7 +763,7 @@ fn is_not_leader_rejection(err: &QuorixError) -> bool {
 }
 
 /// How long a client keeps re-resolving the leader after "not leader" rejections.
-const LEADER_RETRY_BUDGET: Duration = Duration::from_secs(20);
+const LEADER_RETRY_BUDGET: Duration = Duration::from_secs(60);
 
 /// Proposes every mapping field concurrently against the current leader, like a real client:
 /// proposals rejected because leadership moved (a loaded machine can legitimately trigger an

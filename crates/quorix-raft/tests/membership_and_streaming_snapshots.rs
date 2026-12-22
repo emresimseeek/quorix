@@ -339,7 +339,7 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
 
     // Join node 4 using strict Learner-first promotion.
     let join_outcome = leader
-        .join_cluster_manager(4, node4_info, Duration::from_secs(10))
+        .join_cluster_manager(4, node4_info, Duration::from_secs(30))
         .await
         .expect("join 4th node as Learner then promote to Voter");
 

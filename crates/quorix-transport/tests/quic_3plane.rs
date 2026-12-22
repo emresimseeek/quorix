@@ -863,7 +863,11 @@ async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
         .plane_stats(Plane::Search)
         .active_connections
         != 0
-        || nodes[0].transport.plane_stats(Plane::Bulk).active_connections != 0)
+        || nodes[0]
+            .transport
+            .plane_stats(Plane::Bulk)
+            .active_connections
+            != 0)
         && reap_wait.elapsed() < Duration::from_secs(30)
     {
         tokio::time::sleep(Duration::from_millis(10)).await;

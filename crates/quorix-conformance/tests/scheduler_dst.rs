@@ -6,7 +6,6 @@
 //! fencing, and a real 5-node `turmoil` UDP wire simulation under partition/drop/heal with
 //! rolling restart (`Draining -> Owned`) and zombie fencing.
 
-
 use quorix_conformance::{
     FencingMode, SchedulerDstConfig, SchedulerDstFaultKind, run_scheduler_dst_seed,
     run_scheduler_dst_seeds, run_scheduler_turmoil_wire,

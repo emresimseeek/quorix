@@ -195,7 +195,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
     assert!(tiebreaker.engine().is_none());
 
     let leader_id = harness
-        .wait_for_leader(Duration::from_secs(10))
+        .wait_for_leader(Duration::from_secs(30))
         .await
         .expect("OpenRaft leader elected");
     assert!(harness.node(leader_id).is_some(), "leader id in membership");

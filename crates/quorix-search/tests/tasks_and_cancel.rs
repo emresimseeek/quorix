@@ -512,7 +512,7 @@ fn live_concurrent_search_tracked_cancels_and_releases_memory() {
     let coord_worker = coordinator.clone();
 
     let worker = thread::spawn(move || {
-        let res = coord_worker.search_tracked(
+        coord_worker.search_tracked(
             &[seg_worker],
             &req,
             &analyzers,
@@ -521,8 +521,7 @@ fn live_concurrent_search_tracked_cancels_and_releases_memory() {
             "script scan over 8M docs",
             None,
             Some(reservation),
-        );
-        res
+        )
     });
 
     // Wait until the worker registers its active search task.
