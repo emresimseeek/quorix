@@ -213,19 +213,13 @@ impl QuorixNode {
                 rec.live_docs,
                 |path| persistence.open_qseg_mmap(path),
             )?;
-            let next_seq_no =
-                u64::try_from(rec.committed_max_seq_no.saturating_add(1).max(0)).unwrap_or(0);
-            engine.advance_index_seq_no(&rec.name, next_seq_no)?;
-            for (seq_no, primary_term, op_is_delete, doc_id, source) in rec.wal_records {
-                engine.replay_wal_record(
-                    &rec.name,
-                    seq_no,
-                    primary_term,
-                    op_is_delete,
-                    &doc_id,
-                    &source,
-                )?;
-            }
+            engine.finish_recovery(
+                &rec.name,
+                rec.committed_max_seq_no,
+                rec.primary_term,
+                rec.global_checkpoint,
+                rec.wal_records,
+            )?;
             recovered_indices += 1;
         }
         logger.info(

@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use quorix_common::{IndexUuid, PrimaryTerm, QuorixError, QuorixResult, SegmentUlid, SeqNo};
-use quorix_http::{NO_SEQ_NO_COVERAGE, NodePersistence, SegmentFileStore, WalBatchEntry};
+use quorix_http::{
+    Bytes, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, ReplicatedOp, SegmentFileStore,
+    WalBatchEntry, WalOp, WalOpKind,
+};
 use quorix_index::{
     LiveDocs, MAX_DEL_FILE_BYTES, QsegWriteSummary, QsegWriter, del_filename, parse_del_filename,
 };
@@ -47,8 +50,13 @@ pub struct RecoveredIndexData {
     pub live_docs: BTreeMap<SegmentUlid, LiveDocs>,
     /// Highest `max_seq_no` committed in the latest `commit_<gen>.qmeta` (`-1` when none).
     pub committed_max_seq_no: i64,
-    /// Unflushed trailing WAL records `(seq_no, primary_term, op_is_delete, doc_id, source)`.
-    pub wal_records: Vec<(u64, u64, bool, String, Vec<u8>)>,
+    /// Primary term of the latest commit (`1` when there is none).
+    pub primary_term: u64,
+    /// Global checkpoint of the latest commit of a replicated index.
+    pub global_checkpoint: Option<i64>,
+    /// WAL records in log order: the ones above the commit, which are replayed, and, for a
+    /// replicated index, the ones above its global checkpoint, which are kept for the copies.
+    pub wal_records: Vec<ReplicatedOp>,
 }
 
 struct WalGroupCommit {
@@ -148,6 +156,11 @@ struct ShardDiskHandle {
     /// Newest durable `.del` file of each segment, written by [`NodePersistence::persist_live_docs`]
     /// or referenced by the recovered manifest. Every commit references them.
     del_refs: HashMap<SegmentUlid, DelRef>,
+    /// Primary term of the index; every commit records it.
+    primary_term: u64,
+    /// Global checkpoint of a replicated index. Commits record it and keep the WAL files that
+    /// hold operations above it.
+    global_checkpoint: Option<i64>,
 }
 
 /// A durable live-docs file of one segment.
@@ -176,16 +189,61 @@ impl ShardDiskHandle {
     }
 }
 
-/// One WAL record handed to the engine for replay: sequence number, primary term, delete flag,
-/// document id and canonical source.
-type ReplayRecord = (u64, u64, bool, String, Vec<u8>);
+/// Versions of WAL records that carry the real document version have this bit set. Older
+/// releases wrote the placeholder `1` without it; such a record gets its version recomputed.
+const WAL_VERSION_KNOWN: u64 = 1 << 63;
+
+/// The WAL record of an operation.
+fn wal_record(op: &WalOp<'_>, source: WalSource) -> QuorixResult<WalRecord> {
+    let version = op.version.min(i64::MAX as u64) | WAL_VERSION_KNOWN;
+    Ok(WalRecord {
+        op_type: match op.kind {
+            WalOpKind::Index => WalOpType::Index,
+            WalOpKind::Delete => WalOpType::Delete,
+            WalOpKind::NoOp => WalOpType::NoOp,
+        },
+        seq_no: SeqNo::new(op.seq_no)?,
+        primary_term: PrimaryTerm::new(op.primary_term.max(1)),
+        version,
+        routing: op.routing.map(str::to_owned),
+        id: op.id.to_owned(),
+        source_codec: 0,
+        source,
+    })
+}
+
+/// The operation a WAL record stands for; `None` for a record that is no operation.
+fn replicated_op(rec: &WalRecord) -> Option<ReplicatedOp> {
+    let seq_no = u64::try_from(rec.seq_no.as_i64()).ok()?;
+    let version = if rec.version & WAL_VERSION_KNOWN != 0 {
+        rec.version & !WAL_VERSION_KNOWN
+    } else {
+        0
+    };
+    let kind = match rec.op_type {
+        WalOpType::Index | WalOpType::Create => OpKind::Index {
+            source: Bytes::copy_from_slice(&rec.source),
+            routing: rec.routing.clone(),
+        },
+        WalOpType::Delete => OpKind::Delete,
+        WalOpType::NoOp => OpKind::NoOp,
+        WalOpType::Mapping => return None,
+    };
+    Some(ReplicatedOp {
+        seq_no,
+        primary_term: rec.primary_term.as_u64(),
+        version,
+        id: rec.id.clone(),
+        kind,
+    })
+}
 
 /// Orders the records of a recovery by sequence number. Bulk batches are appended to the WAL
 /// after their documents were indexed, so the WAL order is not the sequence order; replay in WAL
 /// order would let a refresh during the replay claim sequence numbers whose records are not
 /// replayed yet. The sort is stable, so records of equal sequence number keep their WAL order.
-fn sort_wal_records_by_seq(records: &mut [ReplayRecord]) {
-    records.sort_by_key(|record| record.0);
+fn sort_wal_records_by_seq(records: &mut [ReplicatedOp]) {
+    records.sort_by_key(|record| record.seq_no);
 }
 
 /// Oldest WAL generation that has to be kept for a commit that covers every sequence number up to
@@ -418,23 +476,31 @@ impl DiskNodePersistence {
                     (None, 1, -1, 1)
                 };
 
+            let primary_term = state
+                .commit_meta
+                .as_ref()
+                .map_or(1, |meta| meta.primary_term.as_u64().max(1));
+            let global_checkpoint = state
+                .commit_meta
+                .as_ref()
+                .and_then(|meta| meta.global_checkpoint)
+                .map(SeqNo::as_i64);
+            // The records above the commit are replayed; those above the global checkpoint of
+            // a replicated index are also kept for the other copies.
+            let keep_above =
+                global_checkpoint.map_or(committed_max_seq, |global| global.min(committed_max_seq));
             let mut wal_records = Vec::new();
             for entry in &state.wal_replay.entries {
                 for rec in &entry.records {
-                    let seq_i64 = rec.seq_no.as_i64();
-                    if seq_i64 <= committed_max_seq {
+                    if rec.seq_no.as_i64() <= keep_above {
                         continue;
                     }
-                    let op_is_delete = matches!(rec.op_type, WalOpType::Delete);
-                    wal_records.push((
-                        u64::try_from(seq_i64.max(0)).unwrap_or(0),
-                        rec.primary_term.as_u64(),
-                        op_is_delete,
-                        rec.id.clone(),
-                        rec.source.to_vec(),
-                    ));
+                    if let Some(op) = replicated_op(rec) {
+                        wal_records.push(op);
+                    }
                 }
             }
+            // Equal sequence numbers keep their log order, so the last record of a number wins.
             sort_wal_records_by_seq(&mut wal_records);
 
             let wal_pool = Arc::new(WalSegmentPool::new(
@@ -493,6 +559,8 @@ impl DiskNodePersistence {
                 shard_dir: shard_dir.clone(),
                 live_docs,
                 committed_max_seq_no: committed_max_seq,
+                primary_term,
+                global_checkpoint,
                 segments: Vec::new(),
                 segment_paths,
                 wal_records,
@@ -509,6 +577,8 @@ impl DiskNodePersistence {
                 covered_min_wal_gen,
                 wal_gen_max_seq,
                 del_refs,
+                primary_term,
+                global_checkpoint,
             };
             Ok::<_, QuorixError>((data, handle))
         })?;
@@ -604,6 +674,8 @@ impl DiskNodePersistence {
                 covered_min_wal_gen: 1,
                 wal_gen_max_seq: BTreeMap::new(),
                 del_refs: HashMap::new(),
+                primary_term: 1,
+                global_checkpoint: None,
             })
         })?;
 
@@ -644,6 +716,8 @@ impl DiskNodePersistence {
             commit_max_seq_no,
             min_wal_gen,
             del_refs,
+            commit_term,
+            global_checkpoint,
         ) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get_mut(&uuid) else {
@@ -664,7 +738,11 @@ impl DiskNodePersistence {
                     let claimed = i64::try_from(max_seq_no)
                         .unwrap_or(i64::MAX)
                         .max(h.covered_max_seq_no);
-                    let floor = wal_floor_gen(&h.wal_gen_max_seq, claimed, h.active_wal_gen);
+                    // Operations above the global checkpoint stay in the log for the copies.
+                    let kept = h
+                        .global_checkpoint
+                        .map_or(claimed, |global| claimed.min(global));
+                    let floor = wal_floor_gen(&h.wal_gen_max_seq, kept, h.active_wal_gen);
                     (claimed, floor.max(h.covered_min_wal_gen))
                 }
                 None => (h.covered_max_seq_no, h.covered_min_wal_gen),
@@ -678,6 +756,8 @@ impl DiskNodePersistence {
                 commit_max_seq_no,
                 min_wal_gen,
                 h.del_refs.clone(),
+                h.primary_term.max(primary_term).max(1),
+                h.global_checkpoint,
             )
         };
         let commit_max_seq_no_meta = SeqNo::from_raw(commit_max_seq_no)?;
@@ -709,15 +789,18 @@ impl DiskNodePersistence {
         let commit_dir = shard_dir.clone();
         let wal_keep = Arc::clone(&wal_handle);
         self.block_on(async move {
-            let commit_meta = CommitMeta::new(
+            let mut commit_meta = CommitMeta::new(
                 commit_gen,
                 shard_uuid,
-                PrimaryTerm::new(primary_term.max(1)),
+                PrimaryTerm::new(commit_term),
                 commit_max_seq_no_meta,
                 commit_max_seq_no_meta,
                 min_wal_gen,
                 seg_refs,
             );
+            if let Some(global) = global_checkpoint.and_then(|g| SeqNo::from_raw(g).ok()) {
+                commit_meta = commit_meta.with_global_checkpoint(global);
+            }
             let commit_mgr = ShardCommitManager::new(
                 Arc::clone(&io),
                 Arc::clone(&buf_pool),
@@ -877,16 +960,7 @@ impl NodePersistence for DiskNodePersistence {
         Ok(())
     }
 
-    fn on_wal_record(
-        &self,
-        index: &str,
-        uuid: IndexUuid,
-        seq_no: u64,
-        primary_term: u64,
-        op_is_delete: bool,
-        doc_id: &str,
-        canonical_source: &[u8],
-    ) -> QuorixResult<()> {
+    fn on_wal_record(&self, index: &str, uuid: IndexUuid, op: &WalOp<'_>) -> QuorixResult<()> {
         if !self.ensure_shard(index, uuid)? {
             return Ok(());
         }
@@ -901,36 +975,18 @@ impl NodePersistence for DiskNodePersistence {
             h.wal.clone()
         };
 
-        let record = WalRecord {
-            op_type: if op_is_delete {
-                WalOpType::Delete
-            } else {
-                WalOpType::Index
-            },
-            seq_no: SeqNo::new(seq_no)?,
-            primary_term: PrimaryTerm::new(primary_term.max(1)),
-            version: 1,
-            routing: None,
-            id: doc_id.to_owned(),
-            source_codec: 0,
-            source: canonical_source.to_vec().into(),
-        };
-
-        let max_seq_no = i64::try_from(seq_no).unwrap_or(i64::MAX);
+        let record = wal_record(op, op.source.to_vec().into())?;
+        let max_seq_no = i64::try_from(op.seq_no).unwrap_or(i64::MAX);
         {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(h) = shards.get_mut(&uuid) {
                 h.reserve_wal_append(max_seq_no);
             }
         }
-        let receipt = self.block_on(wal_handle.append(primary_term.max(1), record))?;
+        let receipt = self.block_on(wal_handle.append(op.primary_term.max(1), record))?;
         let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(h) = shards.get_mut(&uuid) {
-            h.note_wal_append(
-                receipt.start_wal_gen,
-                receipt.end_wal_gen,
-                i64::try_from(seq_no).unwrap_or(i64::MAX),
-            );
+            h.note_wal_append(receipt.start_wal_gen, receipt.end_wal_gen, max_seq_no);
         }
         Ok(())
     }
@@ -962,21 +1018,11 @@ impl NodePersistence for DiskNodePersistence {
         let effective_term = primary_term.max(1);
         let mut wal_records = Vec::with_capacity(records.len());
         for entry in records {
-            wal_records.push(WalRecord {
-                op_type: if entry.op_is_delete {
-                    WalOpType::Delete
-                } else {
-                    WalOpType::Index
-                },
-                seq_no: SeqNo::new(entry.seq_no)?,
-                primary_term: PrimaryTerm::new(entry.primary_term.max(effective_term)),
-                version: 1,
-                routing: None,
-                id: entry.doc_id,
-                source_codec: 0,
-                // Shares the request buffer slice instead of copying it into the WAL record.
-                source: WalSource::from_shared(entry.canonical_source),
-            });
+            let mut op = entry.as_op();
+            op.primary_term = op.primary_term.max(effective_term);
+            // Shares the request buffer slice instead of copying it into the WAL record.
+            let source = WalSource::from_shared(entry.canonical_source.clone());
+            wal_records.push(wal_record(&op, source)?);
         }
 
         const WAL_COALESCE_MIN_RECORDS: usize = 512;
@@ -1134,6 +1180,24 @@ impl NodePersistence for DiskNodePersistence {
                 primary_term,
                 records,
             });
+        Ok(())
+    }
+
+    fn on_checkpoints(
+        &self,
+        _index: &str,
+        uuid: IndexUuid,
+        primary_term: u64,
+        global_checkpoint: Option<i64>,
+    ) -> QuorixResult<()> {
+        let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = shards.get_mut(&uuid) {
+            h.primary_term = h.primary_term.max(primary_term);
+            h.global_checkpoint = match (h.global_checkpoint, global_checkpoint) {
+                (Some(old), Some(new)) => Some(old.max(new)),
+                (old, new) => new.or(old),
+            };
+        }
         Ok(())
     }
 
@@ -1582,6 +1646,28 @@ impl SegmentFileStore for ShardSegmentFiles {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wal_record_keeps_version_and_marks_old_records_unknown() {
+        let op = WalOp {
+            seq_no: 4,
+            primary_term: 3,
+            version: 1_007,
+            kind: WalOpKind::Index,
+            routing: Some("r"),
+            id: "a",
+            source: b"{}",
+        };
+        let mut rec = wal_record(&op, WalSource::from(Vec::from(&b"{}"[..]))).expect("record");
+        let back = replicated_op(&rec).expect("op");
+        assert_eq!(
+            (back.seq_no, back.primary_term, back.version),
+            (4, 3, 1_007)
+        );
+        // A record from before versions were stored carries the placeholder `1` without the tag.
+        rec.version = 1;
+        assert_eq!(replicated_op(&rec).expect("op").version, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wal_batch_and_segment_flush_recycle_obsolete_wal_segments() {
         let dir = std::env::temp_dir().join(format!(
@@ -1620,7 +1706,9 @@ mod tests {
                     WalBatchEntry {
                         seq_no: s,
                         primary_term: 1,
-                        op_is_delete: false,
+                        version: 1,
+                        kind: WalOpKind::Index,
+                        routing: None,
                         doc_id: format!("d-{s}"),
                         canonical_source: payload.clone().into(),
                     }
@@ -1692,7 +1780,9 @@ mod tests {
                 vec![WalBatchEntry {
                     seq_no: seq,
                     primary_term: 1,
-                    op_is_delete: false,
+                    version: 1,
+                    kind: WalOpKind::Index,
+                    routing: None,
                     doc_id: format!("d-{seq}"),
                     canonical_source: br#"{"ok":true}"#.to_vec().into(),
                 }],
@@ -1749,7 +1839,9 @@ mod tests {
         let entry = |seq_no: u64| WalBatchEntry {
             seq_no,
             primary_term: 1,
-            op_is_delete: false,
+            version: 1,
+            kind: WalOpKind::Index,
+            routing: None,
             doc_id: format!("d-{seq_no}"),
             canonical_source: br#"{"a":1}"#.to_vec().into(),
         };
@@ -1868,7 +1960,9 @@ mod tests {
                     WalBatchEntry {
                         seq_no: s,
                         primary_term: 1,
-                        op_is_delete: false,
+                        version: 1,
+                        kind: WalOpKind::Index,
+                        routing: None,
                         doc_id: format!("d-{s}"),
                         canonical_source: payload.clone().into(),
                     }
@@ -2140,7 +2234,19 @@ mod tests {
                 .is_none()
         );
         persistence
-            .on_wal_record("logs", uuid, 0, 1, false, "d-0", b"{}")
+            .on_wal_record(
+                "logs",
+                uuid,
+                &WalOp {
+                    seq_no: 0,
+                    primary_term: 1,
+                    version: 1,
+                    kind: WalOpKind::Index,
+                    routing: None,
+                    id: "d-0",
+                    source: b"{}",
+                },
+            )
             .expect("wal record of a deleted index is dropped");
         assert!(!shard_dir.exists(), "the deleted shard must not come back");
         assert!(
@@ -2269,8 +2375,15 @@ mod tests {
 
     #[test]
     fn replay_records_are_ordered_by_sequence_number() {
-        let rec =
-            |seq: u64, id: &str| -> ReplayRecord { (seq, 1, false, id.to_owned(), Vec::new()) };
+        let rec = |seq: u64, id: &str| -> ReplicatedOp {
+            ReplicatedOp {
+                seq_no: seq,
+                primary_term: 1,
+                version: 1,
+                id: id.to_owned(),
+                kind: OpKind::Delete,
+            }
+        };
         // A single write at seq 20 reached the WAL before the bulk batch holding 10..13.
         let mut records = vec![
             rec(20, "a"),
@@ -2280,7 +2393,7 @@ mod tests {
             rec(11, "e"),
         ];
         sort_wal_records_by_seq(&mut records);
-        let order: Vec<(u64, &str)> = records.iter().map(|r| (r.0, r.3.as_str())).collect();
+        let order: Vec<(u64, &str)> = records.iter().map(|r| (r.seq_no, r.id.as_str())).collect();
         assert_eq!(
             order,
             vec![(10, "b"), (11, "e"), (12, "c"), (12, "d"), (20, "a")],
