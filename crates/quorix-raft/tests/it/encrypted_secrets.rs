@@ -1,127 +1,31 @@
 //! Integration tests: AEAD envelope-encrypted cluster secrets store with
 //! zero-plaintext Raft persistence, zero-downtime KEK rotation, and strict role-scoped delivery.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use openraft::Config;
-use openraft::type_config::async_runtime::WatchReceiver;
-use quorix_common::{IndexUuid, QuorixError};
+use quorix_common::QuorixError;
 use quorix_raft::{
-    AeadAlgorithm, EncryptedSecretEnvelope, KeyEncryptionProvider, LocalClusterRouter,
-    LocalNodeKeystore, MockKmsProvider, NodeRoleSet, OpenRaftMetadataStore, QuorixRaftNode,
-    SecretRoleScope,
+    AeadAlgorithm, EncryptedSecretEnvelope, KeyEncryptionProvider, LocalNodeKeystore,
+    MockKmsProvider, NodeRoleSet, OpenRaftMetadataStore, SecretRoleScope,
 };
 use quorix_storage::SimStorageIo;
 
-fn test_raft_config(cluster_name: &str) -> Arc<Config> {
-    Arc::new(
-        Config {
-            cluster_name: cluster_name.to_owned(),
-            heartbeat_interval: 50,
-            // No test here waits for an election, so a busy machine must not start one: the node that
-            // initializes the cluster is elected at once and stays the leader.
-            election_timeout_min: 30_000,
-            election_timeout_max: 60_000,
-            ..Default::default()
-        }
-        .validate()
-        .expect("valid raft config"),
-    )
-}
+use crate::support::{
+    ClusterNode, Store, boot_three_node_cluster, uuid_from_u64, wait_caught_up, wait_for,
+};
 
-fn uuid_from_u64(v: u64) -> IndexUuid {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&v.to_le_bytes());
-    IndexUuid::from_bytes(bytes)
-}
-
-type ClusterNode = (
-    Arc<OpenRaftMetadataStore<SimStorageIo>>,
-    Arc<SimStorageIo>,
-    PathBuf,
-);
-
-async fn boot_three_node_cluster(
-    cluster_uuid: IndexUuid,
-    cluster_name: &str,
-) -> (LocalClusterRouter<SimStorageIo>, Vec<ClusterNode>, usize) {
-    let router = LocalClusterRouter::new();
-    let config = test_raft_config(cluster_name);
-    let mut nodes = Vec::new();
-    let mut membership = BTreeMap::new();
-
-    for id in 1u64..=3 {
-        let storage = Arc::new(SimStorageIo::new());
-        let dir = PathBuf::from(format!("/raft-secrets-node-{id}"));
-        storage.create_dir_all(&dir).expect("create_dir_all");
-
-        let store = Arc::new(
-            OpenRaftMetadataStore::open(
-                Arc::clone(&storage),
-                dir.clone(),
-                id,
-                cluster_uuid,
-                cluster_name,
-                Arc::clone(&config),
-                router.factory(),
-            )
-            .await
-            .expect("open OpenRaftMetadataStore"),
-        );
-        router
-            .register(id, store.raft().clone(), store.leader_contact_handle())
-            .await;
-        membership.insert(
-            id,
-            QuorixRaftNode::new(
-                id,
-                format!("127.0.0.1:{}", 9300 + id),
-                format!("127.0.0.1:{}", 9400 + id),
-            ),
-        );
-        nodes.push((store, storage, dir));
+/// Waits until every node applied what the leader has, then checks the secrets of each.
+async fn assert_secret_count(
+    nodes: &[ClusterNode],
+    leader: &Store,
+    expected_len: usize,
+    roles: NodeRoleSet,
+) {
+    wait_caught_up(nodes, leader).await;
+    for (store, _, _) in nodes {
+        assert_eq!(store.list_secrets_for_role(roles).len(), expected_len);
     }
-
-    nodes[0]
-        .0
-        .raft()
-        .initialize(membership)
-        .await
-        .expect("initialize 3-node cluster");
-
-    let leader_idx = wait_for_leader(&nodes).await;
-    (router, nodes, leader_idx)
-}
-
-async fn wait_for_leader(nodes: &[ClusterNode]) -> usize {
-    for _ in 0..1200 {
-        for (idx, (store, _, _)) in nodes.iter().enumerate() {
-            // A new leader accepts writes only after a quorum has acknowledged it, which the
-            // first applied entry proves.
-            let metrics = store.raft().metrics().borrow_watched().clone();
-            if metrics.current_leader == Some(store.node_id()) && metrics.last_applied.is_some() {
-                return idx;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("3-node cluster failed to elect a leader");
-}
-
-async fn wait_for_secret_count(nodes: &[ClusterNode], expected_len: usize, roles: NodeRoleSet) {
-    for _ in 0..1200 {
-        let all_match = nodes
-            .iter()
-            .all(|(store, _, _)| store.list_secrets_for_role(roles).len() == expected_len);
-        if all_match {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for all nodes to replicate {expected_len} secrets");
 }
 
 async fn wait_for_new_snapshot(
@@ -132,15 +36,19 @@ async fn wait_for_new_snapshot(
 ) {
     let snap_path = dir.join(quorix_raft::SNAPSHOT_FILENAME);
     let prev_bytes = storage.snapshot_files().get(&snap_path).cloned();
-    for _ in 0..1200 {
+    wait_for("a new snapshot", || async {
         let cur_stats = store.last_snapshot_stats().await;
         let cur_bytes = storage.snapshot_files().get(&snap_path).cloned();
         if cur_bytes.is_some() && (cur_bytes != prev_bytes || cur_stats != prev_stats) {
-            return;
+            Ok(())
+        } else {
+            Err(format!(
+                "snapshot file {} not rewritten",
+                snap_path.display()
+            ))
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for snapshot at {}", snap_path.display());
+    })
+    .await;
 }
 
 fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
@@ -291,8 +199,9 @@ async fn three_node_raft_zero_plaintext_on_disk_rotation_and_role_scoping() {
     leader.put_secret_envelope(llm_env).await.expect("put llm");
 
     // Wait for replication of all 3 secrets across every node.
-    wait_for_secret_count(
+    assert_secret_count(
         &nodes,
+        leader,
         3,
         NodeRoleSet {
             is_cluster_manager_voter: true,
@@ -381,19 +290,8 @@ async fn three_node_raft_zero_plaintext_on_disk_rotation_and_role_scoping() {
         "KEK rotation must preserve payload nonce"
     );
 
-    // Wait for followers to observe kek-v2 and decrypt cleanly.
-    for _ in 0..1200 {
-        let all_v2 = nodes.iter().all(|(store, _, _)| {
-            store
-                .get_secret_envelope_for_role("ml.llm.api_key", NodeRoleSet::ml_only())
-                .map(|e| e.kek_id == "kek-v2")
-                .unwrap_or(false)
-        });
-        if all_v2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // Followers observe kek-v2 and decrypt cleanly.
+    wait_caught_up(&nodes, leader).await;
 
     for (store, _, _) in &nodes {
         let env = store
@@ -438,8 +336,9 @@ async fn three_node_raft_zero_plaintext_on_disk_rotation_and_role_scoping() {
         .await
         .expect("delete oidc");
     assert!(removed);
-    wait_for_secret_count(
+    assert_secret_count(
         &nodes,
+        leader,
         2,
         NodeRoleSet {
             is_cluster_manager_voter: true,
