@@ -1702,11 +1702,6 @@ fn index_text_value(
 
     while let Some(tok) = pipeline.next_token() {
         value_has_token = true;
-        // Lucene 10 discountOverlaps: only pos_inc > 0 counts toward length norms, unless the
-        // field similarity turns it off.
-        if tok.pos_inc > 0 || !field.text_opts.discount_overlaps {
-            field.last_doc_effective_len = field.last_doc_effective_len.saturating_add(1);
-        }
 
         let pos = if !field.last_doc_has_pos {
             field.last_doc_has_pos = true;
@@ -1734,6 +1729,13 @@ fn index_text_value(
             .term_dict
             .add_occurrence(tok.text, doc_id, pos_offset)?;
         bytes_delta += added;
+        // Lucene 10 discountOverlaps: only pos_inc > 0 counts toward length norms, unless the
+        // field similarity turns it off. A field without frequencies counts each term once.
+        if (tok.pos_inc > 0 || !field.text_opts.discount_overlaps)
+            && (field.text_opts.freqs || is_new_doc_for_term)
+        {
+            field.last_doc_effective_len = field.last_doc_effective_len.saturating_add(1);
+        }
         field.bm25_sum_total_term_freq = field.bm25_sum_total_term_freq.saturating_add(1);
         if is_new_doc_for_term {
             field.bm25_sum_doc_freq = field.bm25_sum_doc_freq.saturating_add(1);
