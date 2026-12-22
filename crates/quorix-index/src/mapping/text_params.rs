@@ -53,7 +53,7 @@ pub(super) enum RawParam {
 
 impl RawParam {
     /// Text of the value the way a Java `toString()` shows it.
-    fn java_string(&self) -> String {
+    pub(super) fn java_string(&self) -> String {
         match self {
             Self::Null(()) => "null".to_owned(),
             Self::Bool(b) => b.to_string(),

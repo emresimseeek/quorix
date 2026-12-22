@@ -2981,6 +2981,7 @@ fn field_shell_from_existing(existing: &FieldMapping) -> FieldMapping {
         null_value: None,
         copy_to: Vec::new(),
         knn: existing.knn,
+        join: None,
         sub_fields: BTreeMap::new(),
     }
 }

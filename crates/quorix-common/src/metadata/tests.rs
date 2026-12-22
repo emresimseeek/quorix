@@ -101,6 +101,7 @@ fn canonical_put_mapping_delta_is_byte_deterministic() {
         null_value: None,
         copy_to: Vec::new(),
         knn: None,
+        join: None,
         sub_fields: scrambled_sub_fields,
     };
 
