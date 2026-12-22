@@ -1,0 +1,292 @@
+//! Work that only the leader does: failure detection, release of absent nodes, and the
+//! removal of released nodes from the Raft group.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use quorix_common::{ClusterNode, ClusterStateDelta, NodeId, QuorixError};
+use quorix_transport::CallClass;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+
+use super::calls::{CallSpec, call_collect};
+use super::core::ClusterCore;
+use super::membership::commit_delta;
+use super::wire::{MAX_CONTROL_ANSWER, METHOD_PING, PingReply, decode};
+
+/// How often leadership is looked at.
+const LEADERSHIP_POLL: Duration = Duration::from_millis(200);
+
+/// Starts the supervisor; it runs the leader tasks while this node leads and stops them when
+/// it does not.
+pub fn spawn(core: Arc<ClusterCore>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut running: Option<JoinHandle<()>> = None;
+        loop {
+            let leading = core.is_leader() && !core.is_shutting_down();
+            if leading && running.as_ref().is_none_or(JoinHandle::is_finished) {
+                core.logger.info("cluster", "leader_tasks_started", &[]);
+                running = Some(tokio::spawn(follower_checks(Arc::clone(&core))));
+            } else if !leading && let Some(task) = running.take() {
+                task.abort();
+                core.logger.info("cluster", "leader_tasks_stopped", &[]);
+            }
+            tokio::select! {
+                () = tokio::time::sleep(LEADERSHIP_POLL) => {}
+                _ = shutdown.changed() => break,
+            }
+            if *shutdown.borrow() {
+                break;
+            }
+        }
+        if let Some(task) = running {
+            task.abort();
+        }
+    })
+}
+
+/// What the leader knows about the health of one node.
+#[derive(Debug, Default)]
+struct Health {
+    failures: u32,
+    absent_since: Option<Instant>,
+    release_blocked: bool,
+}
+
+/// Result of one ping.
+enum PingResult {
+    Alive(Box<ClusterNode>),
+    Failed { unreachable: bool, reason: String },
+}
+
+async fn ping(core: &ClusterCore, node: &ClusterNode) -> PingResult {
+    let timeout = core.settings.follower_check.timeout;
+    let answer = call_collect(
+        &core.network,
+        &node.id,
+        CallSpec {
+            class: CallClass::Control,
+            method: METHOD_PING,
+            header: Vec::new(),
+            body: Vec::new(),
+            timeout,
+        },
+        MAX_CONTROL_ANSWER,
+    )
+    .await;
+    match answer.and_then(|bytes| decode::<PingReply>(&bytes)) {
+        Ok(reply) if reply.node.id == node.id => PingResult::Alive(Box::new(reply.node)),
+        Ok(reply) => PingResult::Failed {
+            unreachable: true,
+            reason: format!("address answers as node [{}]", reply.node.id),
+        },
+        Err(err) => PingResult::Failed {
+            unreachable: err.is_unreachable(),
+            reason: err.to_string(),
+        },
+    }
+}
+
+async fn follower_checks(core: Arc<ClusterCore>) {
+    let config = core.settings.follower_check;
+    let mut health: HashMap<NodeId, Health> = HashMap::new();
+    let mut ticker = tokio::time::interval(config.interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        if !core.is_leader() {
+            return;
+        }
+        let state = core.state();
+        let others: Vec<Arc<ClusterNode>> = state
+            .nodes
+            .values()
+            .filter(|node| node.id != core.node_id)
+            .cloned()
+            .collect();
+        let listed: HashSet<&NodeId> = others.iter().map(|node| &node.id).collect();
+        health.retain(|id, _| listed.contains(id));
+
+        // Pings run side by side; a slow node must not delay the others.
+        let mut pings = JoinSet::new();
+        for node in &others {
+            let core = Arc::clone(&core);
+            let node = Arc::clone(node);
+            pings.spawn(async move {
+                let result = ping(&core, &node).await;
+                (node, result)
+            });
+        }
+        while let Some(joined) = pings.join_next().await {
+            let Ok((node, result)) = joined else { continue };
+            let entry = health.entry(node.id.clone()).or_default();
+            handle_result(&core, &node, result, entry).await;
+            if !core.is_leader() {
+                return;
+            }
+        }
+    }
+}
+
+async fn handle_result(
+    core: &Arc<ClusterCore>,
+    node: &Arc<ClusterNode>,
+    result: PingResult,
+    health: &mut Health,
+) {
+    let retry_count = core.settings.follower_check.retry_count;
+    match result {
+        PingResult::Alive(described) => {
+            health.failures = 0;
+            health.absent_since = None;
+            health.release_blocked = false;
+            if !node.present {
+                core.logger.info(
+                    "cluster",
+                    "node_answers_again",
+                    &[("node", node.name.as_str())],
+                );
+                let delta = ClusterStateDelta::NodeJoined { node: *described };
+                if let Err(err) = commit_delta(core, delta).await {
+                    log_failure(core, "node_rejoin_failed", node, &err);
+                }
+            }
+        }
+        PingResult::Failed {
+            unreachable,
+            reason,
+        } => {
+            if node.present {
+                // A refused connection says the same as the last of several timeouts.
+                health.failures = if unreachable {
+                    retry_count
+                } else {
+                    health.failures.saturating_add(1)
+                };
+                if health.failures >= retry_count {
+                    core.logger.warn(
+                        "cluster",
+                        "node_left",
+                        &[("node", node.name.as_str()), ("reason", &reason)],
+                    );
+                    match commit_delta(
+                        core,
+                        ClusterStateDelta::NodeLeft {
+                            node_id: node.id.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => health.absent_since = Some(Instant::now()),
+                        Err(err) => log_failure(core, "node_left_failed", node, &err),
+                    }
+                }
+            } else {
+                let since = *health.absent_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= core.settings.node_left_delay && !health.release_blocked {
+                    release(core, node, health).await;
+                }
+            }
+        }
+    }
+}
+
+fn log_failure(core: &ClusterCore, event: &str, node: &ClusterNode, err: &QuorixError) {
+    core.logger.warn(
+        "cluster",
+        event,
+        &[("node", node.name.as_str()), ("error", &err.to_string())],
+    );
+}
+
+/// Forgets an absent node so that its copies are placed elsewhere, then removes it from the
+/// Raft group when the group keeps a majority of reachable voters.
+async fn release(core: &Arc<ClusterCore>, node: &Arc<ClusterNode>, health: &mut Health) {
+    let delta = ClusterStateDelta::NodeReleased {
+        node_id: node.id.clone(),
+    };
+    match commit_delta(core, delta).await {
+        Ok(_) => {
+            core.logger
+                .info("cluster", "node_released", &[("node", node.name.as_str())]);
+            remove_from_raft(core, node).await;
+            core.peers.forget(&node.id);
+        }
+        Err(err @ QuorixError::IllegalArgument { .. }) => {
+            // The node holds the only in-sync copy of an index; it stays until it returns.
+            health.release_blocked = true;
+            log_failure(core, "node_release_blocked", node, &err);
+        }
+        Err(err) => log_failure(core, "node_release_failed", node, &err),
+    }
+}
+
+/// `true` when removing `removed` leaves a majority of the remaining voters reachable.
+#[must_use]
+pub fn removal_keeps_majority(
+    voters: &std::collections::BTreeSet<u64>,
+    removed: u64,
+    reachable: &HashSet<u64>,
+) -> bool {
+    if !voters.contains(&removed) {
+        return true;
+    }
+    let remaining: Vec<&u64> = voters.iter().filter(|id| **id != removed).collect();
+    if remaining.is_empty() {
+        return false;
+    }
+    let up = remaining
+        .iter()
+        .filter(|id| reachable.contains(*id))
+        .count();
+    up > remaining.len() / 2
+}
+
+async fn remove_from_raft(core: &Arc<ClusterCore>, node: &ClusterNode) {
+    let _guard = core.membership_lock.lock().await;
+    let voters = core.voters();
+    let state = core.state();
+    let mut reachable: HashSet<u64> = state
+        .nodes
+        .values()
+        .filter(|n| n.present)
+        .map(|n| n.raft_id)
+        .collect();
+    reachable.insert(core.raft_id);
+    if !removal_keeps_majority(&voters, node.raft_id, &reachable) {
+        core.logger.warn(
+            "cluster",
+            "raft_removal_skipped",
+            &[
+                ("node", node.name.as_str()),
+                ("reason", "too few reachable voters would remain"),
+            ],
+        );
+        return;
+    }
+    if let Err(err) = core.raft.handle_remove_request(node.raft_id).await {
+        log_failure(core, "raft_removal_failed", node, &err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn removal_needs_a_reachable_majority_of_the_remaining_voters() {
+        let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let up = |ids: &[u64]| ids.iter().copied().collect::<HashSet<u64>>();
+        // 3 voters, one absent: both others are up, removal is fine.
+        assert!(removal_keeps_majority(&voters, 3, &up(&[1, 2])));
+        // The other voter is down as well: the remaining two would not have a majority.
+        assert!(!removal_keeps_majority(&voters, 3, &up(&[1])));
+        // A learner (not a voter) can always go.
+        assert!(removal_keeps_majority(&voters, 9, &up(&[1])));
+        // The last voter never goes.
+        let single: BTreeSet<u64> = [1].into_iter().collect();
+        assert!(!removal_keeps_majority(&single, 1, &up(&[1])));
+    }
+}

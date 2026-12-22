@@ -1,0 +1,287 @@
+//! Receives the calls of other nodes.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use quorix_common::{BoxFuture, ClusterStateDelta, QuorixError, QuorixResult};
+use quorix_http::cluster_service::NodeHttpRequest;
+use quorix_raft::{MAX_RPC_BYTES, RaftDeltaReply, RaftRpcKind};
+use quorix_transport::{
+    BulkWalBatch, NodeCallContext, NodeCallError, QuicServerHandler, SearchHitBlock,
+    SegmentChunkBlock, SegmentFetchRequest, TransportFrame, TransportSearchRequest,
+};
+
+use super::core::ClusterCore;
+use super::membership::{commit_delta, handle_join, handle_leave, not_leader};
+use super::wire::{
+    DiscoverReply, DiscoverRequest, HttpAnswerHead, HttpCallHead, JoinRequest, LeaderRef,
+    LeaveRequest, METHOD_DELTA, METHOD_DISCOVER, METHOD_HTTP, METHOD_JOIN, METHOD_LEAVE,
+    METHOD_PING, METHOD_RAFT, PingReply, decode, encode, encode_http_answer, respond_bytes,
+};
+
+/// Largest request of a small control call.
+const MAX_CONTROL_REQUEST: usize = 4 * 1024 * 1024;
+
+/// Transport handler of a node. The core is attached once Raft is open.
+#[derive(Default)]
+pub struct NodeHandler {
+    core: OnceLock<Arc<ClusterCore>>,
+}
+
+impl NodeHandler {
+    /// Creates a handler that refuses calls until a core is attached.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Attaches the core; later calls are ignored.
+    pub fn attach(&self, core: Arc<ClusterCore>) {
+        let _ = self.core.set(core);
+    }
+}
+
+fn unsupported() -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: "this transport request is not used between Quorix nodes".to_owned(),
+    }
+}
+
+impl QuicServerHandler for NodeHandler {
+    fn handle_control(
+        &self,
+        _peer: SocketAddr,
+        _frame: TransportFrame,
+    ) -> BoxFuture<'_, QuorixResult<TransportFrame>> {
+        Box::pin(std::future::ready(Err(unsupported())))
+    }
+
+    fn handle_bulk_wal(
+        &self,
+        _peer: SocketAddr,
+        _mapping_version: u64,
+        _batch: BulkWalBatch,
+    ) -> BoxFuture<'_, QuorixResult<TransportFrame>> {
+        Box::pin(std::future::ready(Err(unsupported())))
+    }
+
+    fn handle_search_stream(
+        &self,
+        _peer: SocketAddr,
+        _req: TransportSearchRequest,
+    ) -> BoxFuture<'_, QuorixResult<Vec<SearchHitBlock>>> {
+        Box::pin(std::future::ready(Err(unsupported())))
+    }
+
+    fn handle_segment_fetch(
+        &self,
+        _peer: SocketAddr,
+        _req: SegmentFetchRequest,
+        _mapping_version: u64,
+    ) -> BoxFuture<'_, QuorixResult<Vec<SegmentChunkBlock>>> {
+        Box::pin(std::future::ready(Err(unsupported())))
+    }
+
+    fn handle_node_call(&self, call: NodeCallContext) -> BoxFuture<'_, Result<(), NodeCallError>> {
+        Box::pin(async move {
+            let Some(core) = self.core.get() else {
+                return Err(NodeCallError::new(
+                    503,
+                    "node_not_connected_exception",
+                    "the node is still starting",
+                    false,
+                ));
+            };
+            dispatch(core, call).await
+        })
+    }
+}
+
+async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
+    // With mutual TLS every peer proved its certificate; without it the transport is open by
+    // design and the node id is only a claim.
+    if core.settings.mutual_tls && !call.peer.authenticated {
+        return Err(NodeCallError::new(
+            403,
+            "security_exception",
+            "node calls need an authenticated peer",
+            false,
+        ));
+    }
+    match call.method.as_str() {
+        METHOD_RAFT => raft_message(core, call).await,
+        METHOD_DISCOVER => discover(core, call).await,
+        METHOD_JOIN => {
+            let NodeCallContext {
+                body,
+                respond,
+                peer,
+                ..
+            } = call;
+            let request: JoinRequest = decode(&body.collect(MAX_CONTROL_REQUEST).await?)?;
+            let reply = handle_join(core, request, &peer).await?;
+            reply_json(&respond, &reply).await
+        }
+        METHOD_LEAVE => {
+            let NodeCallContext { body, peer, .. } = call;
+            let request: LeaveRequest = decode(&body.collect(MAX_CONTROL_REQUEST).await?)?;
+            handle_leave(core, request, &peer).await
+        }
+        METHOD_PING => {
+            let reply = PingReply {
+                node: core.describe(),
+                cluster_uuid: core.cluster_uuid_text(),
+            };
+            reply_json(&call.respond, &reply).await
+        }
+        METHOD_DELTA => apply_delta(core, call).await,
+        METHOD_HTTP => run_http(core, call).await,
+        other => match core.methods.find(other) {
+            Some(handler) => handler.handle(call).await,
+            None => Err(NodeCallError::unsupported_method(other)),
+        },
+    }
+}
+
+async fn reply_json<T: serde::Serialize>(
+    respond: &quorix_transport::ResponseSender,
+    value: &T,
+) -> Result<(), NodeCallError> {
+    let bytes = encode(value).map_err(|err| NodeCallError::from_quorix(&err, false))?;
+    respond_bytes(respond, &bytes).await
+}
+
+async fn raft_message(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
+    let NodeCallContext {
+        header,
+        body,
+        respond,
+        ..
+    } = call;
+    let kind = header
+        .first()
+        .copied()
+        .and_then(RaftRpcKind::from_code)
+        .ok_or_else(|| {
+            NodeCallError::new(
+                400,
+                "illegal_argument_exception",
+                "unknown raft message kind",
+                false,
+            )
+        })?;
+    let body = body.collect(MAX_RPC_BYTES).await?;
+    match core.rpc.handle(kind, &body).await {
+        Ok(answer) => respond_bytes(&respond, &answer).await,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Err(NodeCallError::new(
+            400,
+            "illegal_argument_exception",
+            format!("unreadable raft message: {err}"),
+            false,
+        )),
+        Err(err) => Err(NodeCallError::new(
+            503,
+            "service_unavailable_exception",
+            format!("raft could not handle the message: {err}"),
+            false,
+        )),
+    }
+}
+
+async fn discover(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
+    let NodeCallContext {
+        body,
+        respond,
+        peer,
+        ..
+    } = call;
+    let bytes = body.collect(MAX_CONTROL_REQUEST).await?;
+    if !bytes.is_empty()
+        && let Ok(request) = decode::<DiscoverRequest>(&bytes)
+        && request.node.id == peer.node_id
+        && request.node.raft_id == quorix_common::ClusterNode::raft_id_for(&request.node.id)
+        && !request.node.control_addr.is_empty()
+        && !request.node.data_addr.is_empty()
+    {
+        core.peers.register(&request.node).await;
+        core.note_seeker(request.node);
+    }
+    let reply = DiscoverReply {
+        node: core.describe(),
+        cluster_uuid: core.cluster_uuid_text(),
+        has_cluster: core.has_cluster(),
+        leader: core.leader_node().map(|node| LeaderRef { node }),
+    };
+    reply_json(&respond, &reply).await
+}
+
+fn is_transient(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::NotLeader { .. }
+            | QuorixError::ClusterManagerNotDiscovered { .. }
+            | QuorixError::ServiceUnavailable { .. }
+            | QuorixError::Timeout { .. }
+            | QuorixError::Io { .. }
+    )
+}
+
+async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
+    let NodeCallContext { body, respond, .. } = call;
+    if !core.is_leader() {
+        return Err(not_leader(core));
+    }
+    let delta: ClusterStateDelta = decode(&body.collect(MAX_CONTROL_REQUEST).await?)?;
+    let reply = match commit_delta(core, delta).await {
+        Ok(outcome) => RaftDeltaReply::Ok(outcome),
+        Err(err) if is_transient(&err) => {
+            let executed = matches!(err, QuorixError::Timeout { .. });
+            return Err(NodeCallError::from_quorix(&err, executed));
+        }
+        Err(err) => RaftDeltaReply::from_error(&err),
+    };
+    reply_json(&respond, &reply).await
+}
+
+async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
+    let NodeCallContext {
+        header,
+        body,
+        respond,
+        deadline,
+        ..
+    } = call;
+    let head: HttpCallHead = decode(&header)?;
+    let Some(local) = core.local_http.get() else {
+        return Err(NodeCallError::new(
+            503,
+            "node_not_connected_exception",
+            "the HTTP server of the node is not ready",
+            false,
+        ));
+    };
+    let limit = usize::try_from(core.settings.max_request_body).unwrap_or(usize::MAX);
+    let body = body.collect(limit).await?;
+    let timeout = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(Duration::from_millis(1));
+    let request = NodeHttpRequest {
+        method: head.method,
+        path: head.path,
+        headers: head.headers,
+        body: body.into(),
+        timeout,
+    };
+    let answer = local
+        .run(&request)
+        .await
+        .map_err(|err| NodeCallError::from_quorix(&err, true))?;
+    let head = HttpAnswerHead {
+        status: answer.status,
+        headers: answer.headers,
+    };
+    let bytes = encode_http_answer(&head, &answer.body)
+        .map_err(|err| NodeCallError::from_quorix(&err, true))?;
+    respond_bytes(&respond, &bytes).await
+}
