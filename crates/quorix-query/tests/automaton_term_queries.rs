@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use quorix_analysis::AnalyzerRegistry;
@@ -59,7 +60,9 @@ fn build_test_segment_with_dls(
     dls: Option<Arc<FixedBitset>>,
 ) -> QsegSegmentReader {
     let doc_count = docs.len() as u32;
-    let ulid = ulid_from_seed(41_001);
+    // Term statistics are cached by segment, so every segment needs an id of its own.
+    static NEXT_SEGMENT: AtomicU64 = AtomicU64::new(41_001);
+    let ulid = ulid_from_seed(NEXT_SEGMENT.fetch_add(1, Ordering::Relaxed));
     let mut qseg = QsegWriter::new(ulid, doc_count).expect("QsegWriter::new");
 
     let field_infos = FieldInfosProto {

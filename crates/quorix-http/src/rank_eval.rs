@@ -1259,7 +1259,7 @@ mod tests {
             k: 10,
         };
         let quality = evaluate(&normalized, &found, &rated);
-        assert!((quality.score - 0.9724).abs() < 1e-3);
+        assert!((quality.score - 13.848_263_629_272_98 / 14.595_390_756_454_922).abs() < 1e-9);
         assert!(quality.details["dcg"].get("ideal_dcg").is_some());
     }
 

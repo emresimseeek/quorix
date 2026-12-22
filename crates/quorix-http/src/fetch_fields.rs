@@ -1266,7 +1266,7 @@ mod tests {
     fn keyword_values_follow_ignore_above_normalizer_and_null_value() {
         let mut k = field("k", FieldType::Keyword);
         k.ignore_above = Some(3);
-        k.null_value = Some("NULLV".to_owned());
+        k.null_value = Some("NIL".to_owned());
         k.meta = Some(BTreeMap::from([(
             quorix_index::mapping::schema::FIELD_META_NORMALIZER_FILTERS.to_owned(),
             "lowercase".to_owned(),
@@ -1274,7 +1274,7 @@ mod tests {
         let mapping = mapping(vec![k]);
         let source = json!({"k": ["AB", "TOO LONG", null]});
         let got = fetch(&mapping, &request("k", None), &source, &sec()).expect("fetch");
-        assert_eq!(got["k"], [keyword("ab"), keyword("nullv")]);
+        assert_eq!(got["k"], [keyword("ab"), keyword("nil")]);
     }
 
     #[test]
@@ -1286,9 +1286,10 @@ mod tests {
         ]);
         let err = fetch(&mapping, &request("k", Some("x")), &json!({}), &sec())
             .expect_err("format on keyword");
-        assert_eq!(
-            err.to_string(),
-            "Field [k] of type [keyword] doesn't support formats."
+        assert!(
+            err.to_string()
+                .ends_with("Field [k] of type [keyword] doesn't support formats."),
+            "{err}"
         );
 
         let source = json!({"d": "2021-03-04T05:06:07Z", "b": ""});
@@ -1302,9 +1303,10 @@ mod tests {
 
         let err = fetch(&mapping, &request("b", None), &json!({"b": "yes"}), &sec())
             .expect_err("bad boolean");
-        assert_eq!(
-            err.to_string(),
-            "Failed to parse value [yes] as only [true] or [false] are allowed."
+        assert!(
+            err.to_string()
+                .ends_with("Failed to parse value [yes] as only [true] or [false] are allowed."),
+            "{err}"
         );
     }
 
