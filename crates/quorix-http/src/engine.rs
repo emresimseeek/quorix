@@ -1390,6 +1390,12 @@ pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
     )
 }
 
+fn no_embedding_provider() -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: "[neural] query requires a configured EmbeddingProvider hook".to_owned(),
+    }
+}
+
 /// The error of a query phase in which `failures` of the `total` shards failed: all shards
 /// failed, or partial results are not allowed.
 pub(crate) fn failed_phase(total: usize, failures: Vec<ShardSearchFailure>) -> QuorixError {
@@ -3287,6 +3293,18 @@ impl SingleNodeEngine {
         (initial, final_eff)
     }
 
+    /// Fails when `query` needs embeddings and the node has no provider for them. A search checks
+    /// this before its shards run, because OpenSearch reports it as an error of the request.
+    pub(crate) fn require_embedding_provider(&self, query: &Query) -> QuorixResult<()> {
+        if quorix_query::neural::contains_neural(query)
+            && self.embedding_provider().is_none()
+            && self.neural_provider().is_none()
+        {
+            return Err(no_embedding_provider());
+        }
+        Ok(())
+    }
+
     fn rewrite_neural_for_search(&self, query: &Query, record_stats: bool) -> QuorixResult<Query> {
         if record_stats {
             self.neural_stats.record_query_presence(query);
@@ -3300,10 +3318,7 @@ impl SingleNodeEngine {
                 let adapter = quorix_search::NeuralEmbeddingAdapter(neural);
                 quorix_query::rewrite_neural_queries(&current, &adapter)?
             } else {
-                return Err(QuorixError::IllegalArgument {
-                    reason: "[neural] query requires a configured EmbeddingProvider hook"
-                        .to_owned(),
-                });
+                return Err(no_embedding_provider());
             };
             if record_stats {
                 self.neural_stats.record_rewrite(stats);
@@ -9736,6 +9751,7 @@ impl SingleNodeEngine {
             count: 0,
             timed_out: false,
         };
+        self.require_embedding_provider(&request.query)?;
         let mut failures = Vec::new();
         let allow_expensive = self.allow_expensive_queries();
         for (position, shard) in scope.snapshot.shards.iter().enumerate() {

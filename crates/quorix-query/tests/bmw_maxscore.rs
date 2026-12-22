@@ -1646,3 +1646,40 @@ fn frequent_term_dismax_matches_exhaustive_for_every_total_mode() {
         }
     }
 }
+
+#[test]
+fn must_and_should_groups_keep_their_hits_when_windows_are_skipped() {
+    let e = env();
+    let seg = build(&frequent_terms_spec(320, BIG_DOCS, &["t01"], true));
+    let segs: [&dyn SegmentReader; 1] = [&seg];
+    for json in [
+        r#"{"bool":{"must":[{"term":{"title":"t00"}}],"should":[{"term":{"title":"t01"}},{"term":{"title":"t02"}}]}}"#,
+        r#"{"bool":{"must":[{"term":{"title":"t00"}},{"term":{"title":"t01"}}],"should":[{"term":{"title":"t02"}},{"match":{"title":"t00 t01 t02"}}],"boost":1.7}}"#,
+        r#"{"bool":{"must":[{"match":{"title":"t00 t01 t02"}},{"term":{"title":"t01"}},{"term":{"title":"t00"}}],"should":[{"term":{"title":"t00"}},{"term":{"title":"t01"}},{"term":{"title":"t02"}}]}}"#,
+    ] {
+        let q = parse_query_dsl(json).unwrap();
+        for size in [1_usize, 10, 100] {
+            let all = run(
+                &q,
+                &segs,
+                None,
+                0,
+                size,
+                TrackTotalHits::Accurate,
+                &e.an,
+                &e.sec,
+            );
+            let skipping = run(
+                &q,
+                &segs,
+                None,
+                0,
+                size,
+                TrackTotalHits::Count(SMALL_COUNT),
+                &e.an,
+                &e.sec,
+            );
+            assert_eq!(key(&skipping), key(&all), "{json} size={size}");
+        }
+    }
+}

@@ -252,9 +252,14 @@ async fn bool_max_clause_count_is_enforced_and_dynamically_updatable() {
         .await;
     assert_eq!(settings.status, StatusCode::OK);
     let json = settings.json();
+    // The defaults list only the settings that are not set.
+    assert_eq!(
+        json["persistent"]["indices.query.bool.max_clause_count"],
+        json!("4096")
+    );
     assert_eq!(
         json["defaults"]["indices.query.bool.max_clause_count"],
-        json!("1024")
+        json!(null)
     );
 
     n.shutdown().await;

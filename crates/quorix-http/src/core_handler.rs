@@ -1709,6 +1709,10 @@ impl SearchRun<'_> {
             allow_partial,
         } = *self;
         let started_with = scope.indices.len();
+        engine.require_embedding_provider(&request.query)?;
+        for clause in &request.rescore {
+            engine.require_embedding_provider(&clause.query)?;
+        }
         let crate::engine::PartialRun {
             value: mut result,
             scope: kept_scope,

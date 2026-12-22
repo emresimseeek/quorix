@@ -474,7 +474,7 @@ async fn expensive_queries_are_refused_when_not_allowed() {
             .await;
         assert_eq!(
             reply.status,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             "{query}: {}",
             reply.text()
         );
@@ -493,16 +493,41 @@ async fn expensive_queries_are_refused_when_not_allowed() {
             json!(reason),
             "{query}"
         );
+        let failed = &json["error"]["failed_shards"][0]["reason"];
+        assert_eq!(failed["type"], json!("query_shard_exception"), "{query}");
+        assert_eq!(
+            failed["reason"],
+            json!(format!("failed to create query: {reason}"))
+        );
+        assert_eq!(failed["caused_by"]["type"], json!("exception"), "{query}");
+        assert_eq!(
+            json["error"]["caused_by"],
+            json!({"type": "exception", "reason": reason}),
+            "{query}"
+        );
     }
 
     // `_count` refuses them too.
     let counted = n
         .post("/exp/_count", r#"{"query":{"wildcard":{"k":"a*"}}}"#)
         .await;
-    assert_eq!(counted.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(counted.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         counted.json()["error"]["root_cause"][0]["reason"],
         json!(refused("wildcard"))
+    );
+
+    // The filter of an aggregation fails as it is.
+    let filtered = n
+        .post(
+            "/exp/_search",
+            r#"{"size":0,"aggs":{"f":{"filter":{"wildcard":{"k":"a*"}}}}}"#,
+        )
+        .await;
+    assert_eq!(filtered.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        filtered.json()["error"]["failed_shards"][0]["reason"],
+        json!({"type": "exception", "reason": refused("wildcard")})
     );
 
     // Queries that are not expensive keep working.
