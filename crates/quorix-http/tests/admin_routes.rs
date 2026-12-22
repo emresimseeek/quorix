@@ -491,6 +491,16 @@ async fn cat_endpoints_support_json_text_verbose_and_column_projection() {
 }
 
 #[tokio::test]
+async fn health_of_a_missing_index_is_red_and_times_out() {
+    let node = start_node().await;
+    let health = node.get("/_cluster/health/no_such_index?timeout=0s").await;
+    assert_eq!(health.status, StatusCode::REQUEST_TIMEOUT);
+    let body = health.json();
+    assert_eq!(body["status"], json!("red"));
+    assert_eq!(body["timed_out"], json!(true));
+}
+
+#[tokio::test]
 async fn cluster_health_settings_and_stats_match_opensearch_schema() {
     let node = start_node().await;
     assert_eq!(node.put("/orders", "{}").await.status, StatusCode::OK);

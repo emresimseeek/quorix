@@ -1461,20 +1461,23 @@ impl<F> AdminHttpHandler<F> {
                 ),
             });
         }
-        let wait = crate::cluster_health::HealthWait::parse(&ctx.query.extra)?;
-        let names = match expr {
-            None => None,
-            Some(expr) => {
-                let engine = Arc::clone(&self.engine);
-                Some(blocking(move || engine.resolve_indices(Some(&expr), false, true)).await?)
-            }
-        };
+        let wait = crate::cluster_health::HealthWait::parse(&ctx.query.extra, expr.is_some())?;
         let store = Arc::clone(self.engine.metadata_store());
         let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
         let engine = Arc::clone(&self.engine);
+        // Names that do not exist yet are waited for; the answer is red until they do.
         let probe = || {
+            let (names, missing) = match expr.as_deref() {
+                None => (None, false),
+                Some(expr) => match engine.resolve_indices(Some(expr), false, true) {
+                    Ok(names) => (Some(names), false),
+                    Err(_) => (Some(Vec::new()), true),
+                },
+            };
             let health = crate::cluster_view::ClusterView::of(&engine).health(names.as_deref());
-            if wait.is_met(&health) {
+            if missing {
+                Err(health.for_missing_index())
+            } else if wait.is_met(&health) {
                 Ok(health)
             } else {
                 Err(health)

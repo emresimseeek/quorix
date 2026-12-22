@@ -173,6 +173,14 @@ impl ClusterView {
     }
 }
 
+impl Health {
+    /// The answer for indices that do not exist: red, with nothing counted.
+    pub(crate) fn for_missing_index(mut self) -> Self {
+        self.status = Status::Red;
+        self
+    }
+}
+
 /// How many active copies a wait asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveShards {
@@ -249,8 +257,12 @@ pub(crate) struct HealthWait {
 }
 
 impl HealthWait {
-    /// Reads the `wait_for_*` and `timeout` parameters.
-    pub(crate) fn parse(params: &BTreeMap<String, String>) -> QuorixResult<Self> {
+    /// Reads the `wait_for_*` and `timeout` parameters. A request that names indices waits for
+    /// them to exist, as OpenSearch does.
+    pub(crate) fn parse(
+        params: &BTreeMap<String, String>,
+        index_named: bool,
+    ) -> QuorixResult<Self> {
         let mut wait = Self::default();
         if let Some(raw) = params.get("wait_for_status") {
             wait.status = Some(match raw.to_ascii_uppercase().as_str() {
@@ -295,7 +307,8 @@ impl HealthWait {
             || wait.nodes.is_some()
             || wait.active_shards.is_some()
             || wait.no_relocating
-            || wait.no_initializing;
+            || wait.no_initializing
+            || index_named;
         if waits {
             wait.timeout = Some(match params.get("timeout") {
                 None => DEFAULT_WAIT,
@@ -535,15 +548,33 @@ mod tests {
             );
         }
         let state = create(&state, "logs", 1);
-        let view = view_of(state, "n1");
+        let view = view_of(Arc::clone(&state), "n1");
         let health = view.health(None);
-        assert_eq!(health.status, Status::Green);
         assert_eq!(health.number_of_nodes, 3);
         assert_eq!(health.number_of_data_nodes, 3);
-        // two shards, each with a primary and one replica
+        // two shards, each with a primary and one replica that is still recovering
         assert_eq!(health.counts.active_primary, 2);
+        assert_eq!(health.counts.active, 2);
         assert_eq!(health.counts.initializing, 2);
+        assert_eq!(health.status, Status::Yellow);
+
+        let uuid = state.indices_by_name.get("logs").copied().unwrap();
+        let recovering = state.index_by_uuid(&uuid).unwrap().allocation.recovering[0].clone();
+        let term = state.index_by_uuid(&uuid).unwrap().allocation.primary_term;
+        let state = Arc::new(
+            state
+                .apply_delta_pure(quorix_common::ClusterStateDelta::CopyStarted {
+                    index_uuid: uuid,
+                    node_id: recovering,
+                    primary_term: term,
+                })
+                .unwrap()
+                .next_state,
+        );
+        let health = view_of(state, "n1").health(None);
         assert_eq!(health.status, Status::Green);
+        assert_eq!(health.counts.active, 4);
+        assert_eq!(health.counts.initializing, 0);
     }
 
     #[test]
@@ -563,10 +594,10 @@ mod tests {
             ClusterView::from_parts(state, Arc::clone(&local), Some(local.id.clone())).health(None);
         assert_eq!(health.status, Status::Red);
         assert_eq!(health.counts.unassigned, 2);
-        let wait = HealthWait::parse(&params(&[("wait_for_status", "yellow")])).unwrap();
+        let wait = HealthWait::parse(&params(&[("wait_for_status", "yellow")]), false).unwrap();
         assert!(!wait.is_met(&health));
-        assert!(HealthWait::parse(&params(&[("wait_for_status", "blue")])).is_err());
-        assert!(HealthWait::parse(&params(&[("wait_for_nodes", "x")])).is_err());
+        assert!(HealthWait::parse(&params(&[("wait_for_status", "blue")]), false).is_err());
+        assert!(HealthWait::parse(&params(&[("wait_for_nodes", "x")]), false).is_err());
     }
 
     #[test]
@@ -574,8 +605,11 @@ mod tests {
         let state = join(&empty(), node("n1", "n1", &data_roles(), 1));
         let state = create(&state, "logs", 1);
         let health = view_of(state, "n1").health(None);
-        let met =
-            |pairs: &[(&str, &str)]| HealthWait::parse(&params(pairs)).unwrap().is_met(&health);
+        let met = |pairs: &[(&str, &str)]| {
+            HealthWait::parse(&params(pairs), false)
+                .unwrap()
+                .is_met(&health)
+        };
         assert!(met(&[("wait_for_nodes", "1")]));
         assert!(met(&[("wait_for_nodes", ">=1")]));
         assert!(met(&[("wait_for_nodes", "ge(1)")]));
@@ -589,10 +623,16 @@ mod tests {
         assert!(met(&[("wait_for_status", "yellow")]));
         assert!(!met(&[("wait_for_status", "green")]));
         assert!(
-            HealthWait::parse(&BTreeMap::new())
+            HealthWait::parse(&BTreeMap::new(), false)
                 .unwrap()
                 .timeout
                 .is_none()
+        );
+        assert!(
+            HealthWait::parse(&BTreeMap::new(), true)
+                .unwrap()
+                .timeout
+                .is_some()
         );
     }
 
