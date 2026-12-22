@@ -45,18 +45,96 @@ pub(crate) fn visit_mut(
                 visit_mut(q, f)?;
             }
         }
-        Query::FunctionScore(fs) => visit_mut(&mut fs.query, f)?,
+        Query::FunctionScore(fs) => {
+            visit_mut(&mut fs.query, f)?;
+            for function in &mut fs.functions {
+                if let Some(filter) = function.filter.as_mut() {
+                    visit_mut(filter, f)?;
+                }
+            }
+        }
         Query::Nested(n) => visit_mut(&mut n.query, f)?,
         Query::HasChild(n) => visit_mut(&mut n.query, f)?,
         Query::HasParent(n) => visit_mut(&mut n.query, f)?,
         Query::ScriptScore(s) => visit_mut(&mut s.query, f)?,
         Query::Pinned(p) => visit_mut(&mut p.organic, f)?,
+        Query::Knn(k) => {
+            if let Some(filter) = k.filter.as_mut() {
+                visit_mut(filter, f)?;
+            }
+        }
+        Query::Neural(n) => {
+            if let Some(filter) = n.filter.as_mut() {
+                visit_mut(filter, f)?;
+            }
+        }
         Query::Hybrid(h) => {
             for q in &mut h.queries {
                 visit_mut(q, f)?;
             }
             if let Some(filter) = h.filter.as_mut() {
                 visit_mut(filter, f)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Read-only twin of [`visit_mut`]: no copy of the request tree is needed for the checks.
+fn visit(query: &Query, f: &mut dyn FnMut(&Query) -> QuorixResult<()>) -> QuorixResult<()> {
+    f(query)?;
+    match query {
+        Query::Bool(b) => {
+            for q in b
+                .must
+                .iter()
+                .chain(b.filter.iter())
+                .chain(b.should.iter())
+                .chain(b.must_not.iter())
+            {
+                visit(q, f)?;
+            }
+        }
+        Query::ConstantScore(c) => visit(&c.filter, f)?,
+        Query::Boosting(b) => {
+            visit(&b.positive, f)?;
+            visit(&b.negative, f)?;
+        }
+        Query::DisMax(d) => {
+            for q in &d.queries {
+                visit(q, f)?;
+            }
+        }
+        Query::FunctionScore(fs) => {
+            visit(&fs.query, f)?;
+            for function in &fs.functions {
+                if let Some(filter) = function.filter.as_ref() {
+                    visit(filter, f)?;
+                }
+            }
+        }
+        Query::Nested(n) => visit(&n.query, f)?,
+        Query::HasChild(n) => visit(&n.query, f)?,
+        Query::HasParent(n) => visit(&n.query, f)?,
+        Query::ScriptScore(s) => visit(&s.query, f)?,
+        Query::Pinned(p) => visit(&p.organic, f)?,
+        Query::Knn(k) => {
+            if let Some(filter) = k.filter.as_deref() {
+                visit(filter, f)?;
+            }
+        }
+        Query::Neural(n) => {
+            if let Some(filter) = n.filter.as_deref() {
+                visit(filter, f)?;
+            }
+        }
+        Query::Hybrid(h) => {
+            for q in &h.queries {
+                visit(q, f)?;
+            }
+            if let Some(filter) = h.filter.as_deref() {
+                visit(filter, f)?;
             }
         }
         _ => {}
@@ -121,9 +199,7 @@ fn query_string_regex_lengths(text: &str) -> Vec<usize> {
 
 /// Rejects queries that go over the terms count, the regex length or the inner result window.
 pub(crate) fn check_query(query: &Query, limits: &Limits) -> QuorixResult<()> {
-    // The walker needs a mutable tree; the checks never change it.
-    let mut copy = query.clone();
-    visit_mut(&mut copy, &mut |q| {
+    visit(query, &mut |q| {
         match q {
             Query::Terms(t) if t.values.len() > limits.terms_count => {
                 return Err(illegal(format!(
@@ -211,15 +287,33 @@ pub(crate) fn check_aggs(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
                 "Top hits",
                 "top hits aggregator",
             )?,
-            AggKind::AdjacencyMatrix(a) if a.filters.len() > limits.adjacency_filters => {
-                return Err(illegal(format!(
-                    "Number of filters is too large, must be less than or equal to: [{}] but \
-                     was [{}].This limit can be set by changing the \
-                     [index.max_adjacency_matrix_filters] index level setting.",
-                    limits.adjacency_filters,
-                    a.filters.len()
-                )));
+            AggKind::AdjacencyMatrix(a) => {
+                if a.filters.len() > limits.adjacency_filters {
+                    return Err(illegal(format!(
+                        "Number of filters is too large, must be less than or equal to: [{}] \
+                         but was [{}].This limit can be set by changing the \
+                         [index.max_adjacency_matrix_filters] index level setting.",
+                        limits.adjacency_filters,
+                        a.filters.len()
+                    )));
+                }
+                for filter in a.filters.values() {
+                    check_query(filter, limits)?;
+                }
             }
+            AggKind::Filter(f) => check_query(&f.filter, limits)?,
+            AggKind::Filters(f) => match &f.filters {
+                quorix_agg::FiltersInput::Keyed(map) => {
+                    for filter in map.values() {
+                        check_query(filter, limits)?;
+                    }
+                }
+                quorix_agg::FiltersInput::Anonymous(list) => {
+                    for filter in list {
+                        check_query(filter, limits)?;
+                    }
+                }
+            },
             AggKind::Terms(t) => {
                 check_pattern(t.include.as_ref(), limits)?;
                 check_pattern(t.exclude.as_ref(), limits)?;
@@ -291,5 +385,22 @@ mod tests {
              maximum of [2]. This maximum can be set by changing the [index.max_terms_count] \
              index level setting."
         ));
+    }
+
+    #[test]
+    fn filters_inside_function_score_are_checked() {
+        let terms = Query::Terms(quorix_query::TermsQuery {
+            field: "f".to_owned(),
+            values: vec![quorix_query::TermValue::String("a".to_owned()); 3],
+            boost: 1.0,
+        });
+        let query = Query::FunctionScore(quorix_query::FunctionScoreQuery {
+            functions: vec![quorix_query::ScoreFunction {
+                filter: Some(terms),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(check_query(&query, &limits()).is_err());
     }
 }

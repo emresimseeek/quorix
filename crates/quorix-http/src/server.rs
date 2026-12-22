@@ -647,7 +647,10 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
     if let QuorixError::IllegalArgument { reason } = err {
-        if reason.starts_with("unknown setting [") {
+        if reason.starts_with("unknown setting [")
+            || reason.starts_with("final index setting [")
+            || reason.starts_with("can not update private setting [")
+        {
             retype_envelope(&mut envelope, "settings_exception");
         } else if reason.starts_with("Text fields are not optimised")
             || reason.starts_with("No mapping found for [")

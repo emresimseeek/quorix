@@ -4382,11 +4382,7 @@ impl SingleNodeEngine {
                 })
                 .collect();
             if !static_keys.is_empty() {
-                let rendered = static_keys
-                    .iter()
-                    .map(|key| format!("[{key}]"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let rendered = static_keys.join(", ");
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "Can't update non dynamic settings [{rendered}] for open indices [[{}/{}]]",
@@ -10388,16 +10384,7 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
     for raw in keys {
         let short = raw.strip_prefix("index.").unwrap_or(&raw);
         if !is_known_create_setting(short) {
-            let display = if raw.starts_with("index.") {
-                raw
-            } else {
-                format!("index.{raw}")
-            };
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "unknown setting [{display}] please check that any required plugins are installed, or check the breaking changes documentation for removed settings"
-                ),
-            });
+            return Err(crate::index_settings::unknown_setting(&raw));
         }
     }
     Ok(())

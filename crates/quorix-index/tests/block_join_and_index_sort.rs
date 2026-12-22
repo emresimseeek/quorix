@@ -604,3 +604,64 @@ fn early_termination_and_fail_closed_security_context() {
             .is_none()
     );
 }
+
+#[test]
+fn sort_keys_are_read_from_doc_values_and_a_sorted_merge_orders_an_unsorted_segment() {
+    let spec = IndexSortSpec::new(vec![IndexSortField::asc("@timestamp")]).expect("spec");
+    let seg_ulid = ulid(0x51);
+    let stamps = [300i64, 100, 200];
+    let seg = build_block_join_segment(
+        seg_ulid,
+        &[
+            BlockJoinBlock::new(0, 0).expect("b0"),
+            BlockJoinBlock::new(1, 1).expect("b1"),
+            BlockJoinBlock::new(2, 2).expect("b2"),
+        ],
+        &stamps,
+        None,
+        None,
+    );
+    let plan = quorix_index::IndexSortPlan {
+        spec: spec.clone(),
+        modes: vec![quorix_index::IndexSortMode::Min],
+    };
+    let keys = quorix_index::sort_keys_from_qseg(&seg, &plan).expect("keys");
+    assert_eq!(
+        keys,
+        stamps
+            .iter()
+            .map(|t| vec![SortKeyValue::I64(*t)])
+            .collect::<Vec<_>>()
+    );
+
+    let CompactionResult::Merged { writer, .. } = compact_segments_sorted(
+        &[MergeSegmentInput::new(
+            Arc::clone(&seg),
+            LiveDocs::new_all_live(seg_ulid, 3).expect("live"),
+        )
+        .expect("input")],
+        ulid(0x5F),
+        &spec,
+        &[keys],
+        &CompactionOptions::default(),
+    )
+    .expect("sorted merge") else {
+        panic!("expected merged");
+    };
+    let merged = open_qseg_from_writer(&writer);
+    let decoded = quorix_index::decode_doc_values_bytes(
+        merged.section_bytes(SectionKind::DocValues).expect("dv"),
+    )
+    .expect("decode");
+    let dv = DocValuesSectionReader::open(&decoded).expect("dv reader");
+    let col = dv.open_numeric_column(FieldId::new(1)).expect("column");
+    let merged_stamps: Vec<i64> = (0..3)
+        .map(|d| {
+            col.iter_doc_values_i64(d)
+                .expect("iter")
+                .next()
+                .expect("value")
+        })
+        .collect();
+    assert_eq!(merged_stamps, vec![100, 200, 300]);
+}

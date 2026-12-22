@@ -922,10 +922,20 @@ fn compute_highlights(
                 continue;
             };
             let per_field = cfg.max_analyzer_offset.or(expanded.max_analyzer_offset);
-            let length = text.encode_utf16().count();
+            // UTF-16 units never outnumber bytes, so short texts skip the count.
+            let length = if text.len() > limit {
+                text.encode_utf16().count()
+            } else {
+                0
+            };
             let setting_hint = "This maximum can be set by changing the \
                  [index.highlight.max_analyzed_offset] index level setting.";
-            if let Some(max) = per_field {
+            let kind = expanded.resolve_for_field(field).highlight_type;
+            let analyzes = matches!(
+                kind,
+                quorix_query::HighlightType::Plain | quorix_query::HighlightType::Unified
+            );
+            if let Some(max) = per_field.filter(|_| analyzes) {
                 if max > limit {
                     return Err(QuorixError::IllegalArgument {
                         reason: format!(
@@ -938,7 +948,6 @@ fn compute_highlights(
                 cut.insert(field.clone(), quorix_query::truncate_utf16_safe(text, max));
                 continue;
             }
-            let kind = expanded.resolve_for_field(field).highlight_type;
             let analyzed = match kind {
                 quorix_query::HighlightType::Plain => Some(
                     "For large texts, indexing with offsets or term vectors, and highlighting \
