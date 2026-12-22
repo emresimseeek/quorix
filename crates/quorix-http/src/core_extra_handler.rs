@@ -447,6 +447,20 @@ where
     blocking(move || op(&engine, &input)).await
 }
 
+async fn blocking<T, F>(f: F) -> QuorixResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> QuorixResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => Err(QuorixError::Internal {
+            reason: format!("engine task failed: {err}"),
+            caused_by: None,
+        }),
+    }
+}
+
 fn value_to_script_param(value: &Value) -> quorix_query::ScriptParam {
     match value {
         Value::Null => quorix_query::ScriptParam::Null,
