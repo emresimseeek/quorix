@@ -1331,22 +1331,68 @@ fn run_bulk_worker(
     out
 }
 
-/// Truncates rendered `hit.sort` values to the user-requested sort arity, dropping the internal
-/// `_shard_doc` tie-breaker appended for deterministic PIT / Scroll pagination.
-fn trim_scroll_sort(response: &mut SearchResponse, render_len: usize) {
-    for hit in &mut response.hits {
-        if hit.sort.len() > render_len {
-            hit.sort.truncate(render_len);
-        }
+/// Segments of all targets of one search. They are collected once, so that every step of the
+/// search (hits, aggregations, highlighting, later scroll pages) reads the same documents.
+struct TargetSnapshot {
+    segments: Vec<Arc<dyn SegmentReader>>,
+    /// Position of the owning target for every segment.
+    owners: Vec<usize>,
+    /// Shards of the targets, in target order.
+    shards: Vec<Arc<IndexShard>>,
+    /// Deletion generation of every segment.
+    del_gens: Vec<u64>,
+    /// Identity of every segment.
+    ulids: Vec<SegmentUlid>,
+}
+
+/// Resolved targets of a search together with their pinned segments.
+#[derive(Clone)]
+pub struct SearchScope {
+    resolved: ResolvedTarget,
+    snapshot: Arc<TargetSnapshot>,
+}
+
+impl std::ops::Deref for SearchScope {
+    type Target = ResolvedTarget;
+
+    fn deref(&self) -> &ResolvedTarget {
+        &self.resolved
     }
 }
 
-/// Segment snapshot list, owning target index ordinal per segment, and the target shards.
-type CollectedSegments = (
-    Vec<Arc<dyn SegmentReader>>,
-    Vec<usize>,
-    Vec<Arc<IndexShard>>,
-);
+impl SearchScope {
+    /// Segments of the target at `position`.
+    fn segment_range(&self, position: usize) -> std::ops::Range<usize> {
+        let owners = &self.snapshot.owners;
+        owners.partition_point(|&o| o < position)..owners.partition_point(|&o| o <= position)
+    }
+
+    /// Name of the index that owns the segment.
+    fn index_of_segment(&self, segment: usize) -> &str {
+        self.snapshot
+            .owners
+            .get(segment)
+            .and_then(|&owner| self.resolved.indices.get(owner))
+            .map_or("", String::as_str)
+    }
+
+    /// Segments with the document positions of the hits that belong to them, one entry per target
+    /// that has hits: target position, and per hit its position in `hits`, segment and document.
+    fn hits_by_target(
+        &self,
+        hits: &[quorix_search::SearchHitDocument],
+    ) -> BTreeMap<usize, Vec<(usize, usize, u32)>> {
+        let mut out: BTreeMap<usize, Vec<(usize, usize, u32)>> = BTreeMap::new();
+        for (pos, hit) in hits.iter().enumerate() {
+            if let Some(&owner) = self.snapshot.owners.get(hit.segment_index) {
+                out.entry(owner)
+                    .or_default()
+                    .push((pos, hit.segment_index, hit.doc_id));
+            }
+        }
+        out
+    }
+}
 
 fn current_unix_millis_i64() -> i64 {
     #[cfg(not(miri))]
@@ -2315,8 +2361,6 @@ pub struct SingleNodeEngine {
     pub(crate) search_pipelines:
         RwLock<BTreeMap<String, Arc<quorix_search::SearchPipelineDefinition>>>,
     pub(crate) search_contexts: Arc<SnapshotContextRegistry>,
-    /// Rendered `hit.sort` length per open scroll id (strips internal `_shard_doc` tie-breakers).
-    scroll_render_sort_lens: RwLock<hashbrown::HashMap<String, usize>>,
     pub(crate) script_cache: Arc<quorix_search::quorix_painless::ScriptCache>,
     pub(crate) stored_scripts: RwLock<BTreeMap<String, crate::scripts_handler::StoredScriptRecord>>,
     pub(crate) neural_stats: Arc<crate::neural_handler::NeuralStats>,
@@ -2794,7 +2838,6 @@ impl SingleNodeEngine {
             search_contexts: Arc::new(SnapshotContextRegistry::new(
                 SnapshotRegistryConfig::default(),
             )),
-            scroll_render_sort_lens: RwLock::new(hashbrown::HashMap::new()),
             script_cache: Arc::new(quorix_search::quorix_painless::ScriptCache::new()),
             stored_scripts: RwLock::new(BTreeMap::new()),
             neural_stats: Arc::new(crate::neural_handler::NeuralStats::default()),
@@ -7560,41 +7603,73 @@ impl SingleNodeEngine {
         }
     }
 
-    fn collect_segments(&self, targets: &[String]) -> QuorixResult<CollectedSegments> {
-        let (segments, owners, shards, _) = self.collect_segments_with_del_gens(targets)?;
-        Ok((segments, owners, shards))
+    /// Pins the current segments of `resolved` for one search.
+    pub fn open_search_scope(&self, resolved: ResolvedTarget) -> QuorixResult<SearchScope> {
+        let mut snapshot = TargetSnapshot {
+            segments: Vec::new(),
+            owners: Vec::new(),
+            shards: Vec::with_capacity(resolved.indices.len()),
+            del_gens: Vec::new(),
+            ulids: Vec::new(),
+        };
+        for (idx, name) in resolved.indices.iter().enumerate() {
+            let shard = self.shard(name)?;
+            self.prepare_shard_for_search(&shard)?;
+            for reader in shard.readers.snapshot().iter() {
+                snapshot.del_gens.push(reader.del_gen());
+                snapshot.ulids.push(reader.segment_ulid());
+                snapshot
+                    .segments
+                    .push(Arc::clone(reader) as Arc<dyn SegmentReader>);
+                snapshot.owners.push(idx);
+            }
+            snapshot.shards.push(shard);
+        }
+        Ok(SearchScope {
+            resolved,
+            snapshot: Arc::new(snapshot),
+        })
     }
 
+    fn open_targets(&self, targets: &[String]) -> QuorixResult<SearchScope> {
+        self.open_search_scope(ResolvedTarget {
+            indices: targets.to_vec(),
+            index_filters: BTreeMap::new(),
+        })
+    }
+
+    /// Identity of the pinned segments of every index, part of the request cache key; `None` when
+    /// the request cache of one of the indices is disabled.
     #[allow(clippy::type_complexity)]
     pub(crate) fn request_cache_snapshot(
         &self,
-        targets: &[String],
-    ) -> QuorixResult<Option<Vec<(IndexUuid, Vec<(SegmentUlid, u64)>)>>> {
-        let mut shard_generations = Vec::with_capacity(targets.len());
-        for name in targets {
-            let shard = self.shard(name)?;
-            self.prepare_shard_for_search(&shard)?;
+        scope: &SearchScope,
+    ) -> Option<Vec<(IndexUuid, Vec<(SegmentUlid, u64)>)>> {
+        let snapshot = scope.snapshot.as_ref();
+        let mut shard_generations = Vec::with_capacity(snapshot.shards.len());
+        for (position, shard) in snapshot.shards.iter().enumerate() {
             {
-                let state = Self::lock(&shard);
+                let state = Self::lock(shard);
                 let extra = &state.metadata.settings.extra;
                 let disabled = extra
                     .get("index.requests.cache.enable")
                     .or_else(|| extra.get("requests.cache.enable"))
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
                 if disabled {
-                    return Ok(None);
+                    return None;
                 }
             }
-            let readers = shard.readers.snapshot();
-            let mut segs = Vec::with_capacity(readers.len());
-            for reader in readers.iter() {
-                segs.push((reader.segment_ulid(), reader.del_gen()));
-            }
+            let range = scope.segment_range(position);
+            let mut segs: Vec<(SegmentUlid, u64)> = snapshot.ulids[range.clone()]
+                .iter()
+                .copied()
+                .zip(snapshot.del_gens[range].iter().copied())
+                .collect();
             segs.sort_unstable();
             shard_generations.push((shard.uuid, segs));
         }
         shard_generations.sort_by_key(|(uuid, _)| *uuid);
-        Ok(Some(shard_generations))
+        Some(shard_generations)
     }
 
     pub(crate) fn get_request_cache(&self, key: &RequestCacheKey) -> Option<Bytes> {
@@ -7616,34 +7691,6 @@ impl SingleNodeEngine {
             .write()
             .unwrap_or_else(|p| p.into_inner());
         cache.clear();
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn collect_segments_with_del_gens(
-        &self,
-        targets: &[String],
-    ) -> QuorixResult<(
-        Vec<Arc<dyn SegmentReader>>,
-        Vec<usize>,
-        Vec<Arc<IndexShard>>,
-        Vec<u64>,
-    )> {
-        let mut segments: Vec<Arc<dyn SegmentReader>> = Vec::new();
-        let mut owners: Vec<usize> = Vec::new();
-        let mut del_gens: Vec<u64> = Vec::new();
-        let mut shards = Vec::with_capacity(targets.len());
-        for (idx, name) in targets.iter().enumerate() {
-            let shard = self.shard(name)?;
-            self.prepare_shard_for_search(&shard)?;
-            let readers = shard.readers.snapshot();
-            for reader in readers.iter() {
-                del_gens.push(reader.del_gen());
-                segments.push(Arc::clone(reader) as Arc<dyn SegmentReader>);
-                owners.push(idx);
-            }
-            shards.push(shard);
-        }
-        Ok((segments, owners, shards, del_gens))
     }
 
     #[allow(clippy::type_complexity)]
@@ -7789,102 +7836,156 @@ impl SingleNodeEngine {
         request: &SearchRequest,
         sec: &SecurityContext,
     ) -> QuorixResult<EngineSearchResult> {
-        let (segments, owners, shards) = self.collect_segments(targets)?;
-        for shard in &shards {
+        self.search_scope(&self.open_targets(targets)?, request, sec, false)
+    }
+
+    /// Adapts `request` to the index at `position`: alias filters, derived fields, field aliases and
+    /// the query rules of its mapping. The second value lists renamed `fields` entries as
+    /// (requested name, name in the mapping).
+    fn request_for_target(
+        &self,
+        scope: &SearchScope,
+        position: usize,
+        request: &SearchRequest,
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+    ) -> QuorixResult<(SearchRequest, Vec<(String, String)>)> {
+        let mut req = request.clone();
+        let mut renames = Vec::new();
+        let (Some(name), Some(shard)) = (
+            scope.indices.get(position),
+            scope.snapshot.shards.get(position),
+        ) else {
+            return Ok((req, renames));
+        };
+        req.index_name.clone_from(name);
+        let filters = scope.filters_for(name);
+        if !filters.is_empty() {
+            req.query = wrap_query_with_alias_filters(&request.query, filters)?;
+        }
+        let mapping = shard.mapping_snapshot.load();
+        // Mapped `derived` fields; fields of the request win.
+        for (k, v) in extract_mapped_derived_fields(&mapping) {
+            req.derived.entry(k).or_insert(v);
+        }
+        // A `derived` query is answered before `rewrite_query_for_index`, which wraps queries in a
+        // `bool` root filter for indices with nested mappings.
+        if !req.derived.is_empty()
+            && let Some(field_name) =
+                quorix_search::derived::derived_query_field(&req.query, &req.derived)
+                    .map(str::to_owned)
+            && let Some(spec) = req.derived.get(&field_name).cloned()
+        {
+            let matching_ids = evaluate_derived_query_ids(
+                &scope.snapshot.segments[scope.segment_range(position)],
+                Some(&mapping),
+                &field_name,
+                &spec,
+                &req.query,
+                sec,
+                analyzers,
+            )?;
+            req.query = Query::Ids(quorix_query::IdsQuery {
+                values: matching_ids,
+                boost: 1.0,
+            });
+        }
+        req.query = rewrite_query_for_index(&req.query, &mapping)?;
+        for clause in &mut req.rescore {
+            clause.query = rewrite_query_for_index(&clause.query, &mapping)?;
+        }
+        if let Some((_, boost)) = request.index_boosts.iter().find(|(index, _)| index == name)
+            && !matches!(req.query, Query::Hybrid(_))
+        {
+            req.query = Query::Bool(BoolQuery {
+                must: vec![req.query],
+                filter: Vec::new(),
+                should: Vec::new(),
+                must_not: Vec::new(),
+                minimum_should_match: None,
+                boost: *boost,
+            });
+        }
+        for spec in &mut req.sort {
+            if let quorix_search::SortField::Field(name) = &mut spec.field {
+                let target = resolve_field_alias(&mapping, name)?;
+                if target != name.as_str() {
+                    *name = target.to_owned();
+                }
+            }
+        }
+        annotate_scaled_float_sorts(&mut req.sort, &mapping);
+        for field_pat in &mut req.fields {
+            if !field_pat.contains('*')
+                && let Ok(target) = resolve_field_alias(&mapping, field_pat)
+                && target != field_pat.as_str()
+            {
+                renames.push((field_pat.clone(), target.to_owned()));
+                *field_pat = target.to_owned();
+            }
+        }
+        Ok((req, renames))
+    }
+
+    /// Executes a search over the pinned segments of `scope`. Every index runs the query adapted to
+    /// its own mapping. `force_shard_doc` adds the `_shard_doc` tie-breaker that point in time and
+    /// scroll searches need to continue after the last hit.
+    pub fn search_scope(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        sec: &SecurityContext,
+        force_shard_doc: bool,
+    ) -> QuorixResult<EngineSearchResult> {
+        for shard in &scope.snapshot.shards {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
         }
-        let mut field_alias_renames: Vec<(String, String)> = Vec::new();
-        let original_explicit_fields: HashSet<String> = request
-            .fields
-            .iter()
-            .filter(|f| !f.contains('*'))
-            .cloned()
-            .collect();
-        let mut rewritten_request = if shards.len() == 1 {
-            let mapping = shards[0].mapping_snapshot.load();
-            let mut req = request.clone();
-            // Merge mapped `derived` fields (request-level `derived` takes precedence).
-            let mapped_derived = extract_mapped_derived_fields(&mapping);
-            for (k, v) in mapped_derived {
-                req.derived.entry(k).or_insert(v);
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let mut groups = Vec::with_capacity(scope.indices.len().max(1));
+        let mut renames = Vec::with_capacity(scope.indices.len().max(1));
+        for position in 0..scope.indices.len().max(1) {
+            let (mut req, fields) =
+                self.request_for_target(scope, position, request, &analyzers, sec)?;
+            req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+            for clause in &mut req.rescore {
+                clause.query = self.rewrite_neural_for_search(&clause.query, false)?;
             }
-            // Evaluate top-level `derived` query BEFORE `rewrite_query_for_index` wraps
-            // queries in a `bool` root-filter for indices with nested mappings.
-            if !req.derived.is_empty()
-                && let Some(field_name) =
-                    quorix_search::derived::derived_query_field(&req.query, &req.derived)
-                        .map(str::to_owned)
-                && let Some(spec) = req.derived.get(&field_name).cloned()
-            {
-                let analyzers = self.analyzers_for_targets(targets);
-                let matching_ids = evaluate_derived_query_ids(
-                    &segments,
-                    Some(&mapping),
-                    &field_name,
-                    &spec,
-                    &req.query,
-                    sec,
-                    &analyzers,
-                )?;
-                req.query = Query::Ids(quorix_query::IdsQuery {
-                    values: matching_ids,
-                    boost: 1.0,
-                });
-            }
-            req.query = rewrite_query_for_index(&req.query, &mapping)?;
-            for spec in &mut req.sort {
-                if let quorix_search::SortField::Field(name) = &mut spec.field {
-                    let target = resolve_field_alias(&mapping, name)?;
-                    if target != name.as_str() {
-                        *name = target.to_owned();
-                    }
-                }
-            }
-            annotate_scaled_float_sorts(&mut req.sort, &mapping);
-            for field_pat in &mut req.fields {
-                if !field_pat.contains('*')
-                    && let Ok(target) = resolve_field_alias(&mapping, field_pat)
-                    && target != field_pat.as_str()
-                {
-                    field_alias_renames.push((field_pat.clone(), target.to_owned()));
-                    *field_pat = target.to_owned();
-                }
-            }
-            req
-        } else {
-            request.clone()
-        };
-        rewritten_request.query = self.rewrite_neural_for_search(&rewritten_request.query, true)?;
-        let analyzers = self.analyzers_for_targets(targets);
-        let mut response = self.coordinator.search(
-            &segments,
-            &rewritten_request,
+            groups.push(quorix_search::SearchGroup {
+                segments: scope.segment_range(position),
+                request: req,
+            });
+            renames.push(fields);
+        }
+        let mut response = self.coordinator.search_groups(
+            &scope.snapshot.segments,
+            &groups,
             &analyzers,
             sec,
             CancellationToken::new(),
+            force_shard_doc,
         )?;
         let mut hit_indices = Vec::with_capacity(response.hits.len());
         for hit in &mut response.hits {
-            if !field_alias_renames.is_empty() {
-                for (alias_name, target_name) in &field_alias_renames {
-                    if original_explicit_fields.contains(target_name) {
-                        if let Some(vals) = hit.fields.get(target_name).cloned() {
-                            hit.fields.insert(alias_name.clone(), vals);
-                        }
-                    } else if let Some(vals) = hit.fields.remove(target_name) {
+            let owner = scope.snapshot.owners.get(hit.segment_index).copied();
+            for (alias_name, target_name) in
+                owner.and_then(|o| renames.get(o)).into_iter().flatten()
+            {
+                if request.fields.contains(target_name) {
+                    if let Some(vals) = hit.fields.get(target_name).cloned() {
                         hit.fields.insert(alias_name.clone(), vals);
                     }
+                } else if let Some(vals) = hit.fields.remove(target_name) {
+                    hit.fields.insert(alias_name.clone(), vals);
                 }
             }
-            let owner = owners.get(hit.segment_index).copied().unwrap_or(0);
-            let name = targets.get(owner).cloned().unwrap_or_default();
-            hit.index.clone_from(&name);
-            hit_indices.push(name);
+            let name = scope.index_of_segment(hit.segment_index);
+            name.clone_into(&mut hit.index);
+            hit_indices.push(name.to_owned());
         }
         Ok(EngineSearchResult {
             response,
             hit_indices,
-            shards_total: u32::try_from(targets.len()).unwrap_or(u32::MAX),
+            shards_total: u32::try_from(scope.indices.len()).unwrap_or(u32::MAX),
             aggregations_json: None,
             pipeline_telemetry: None,
             hit_extras: Vec::new(),
@@ -7894,159 +7995,28 @@ impl SingleNodeEngine {
         })
     }
 
-    /// Executes a search across `resolved` targets, injecting per-index alias filters as
-    /// `bool.filter` clauses so neither search hits nor aggregations leak filtered documents.
-    pub fn search_with_filters(
-        &self,
-        resolved: &ResolvedTarget,
-        request: &SearchRequest,
-    ) -> QuorixResult<EngineSearchResult> {
-        let unrestricted = SecurityContext::unrestricted();
-        self.search_with_filters_with_security(resolved, request, &unrestricted)
-    }
-
-    /// Security-context-aware variant of [`Self::search_with_filters`].
-    pub fn search_with_filters_with_security(
-        &self,
-        resolved: &ResolvedTarget,
-        request: &SearchRequest,
-        sec: &SecurityContext,
-    ) -> QuorixResult<EngineSearchResult> {
-        if !resolved.has_any_filter() || resolved.indices.is_empty() {
-            return self.search_with_security(&resolved.indices, request, sec);
-        }
-
-        // Check if every resolved index shares the exact same filter list.
-        let first_filters = resolved.filters_for(&resolved.indices[0]);
-        let uniform = resolved
-            .indices
-            .iter()
-            .all(|idx| resolved.filters_for(idx) == first_filters);
-        if uniform {
-            let mut filtered_req = request.clone();
-            if !first_filters.is_empty() {
-                filtered_req.query = wrap_query_with_alias_filters(&request.query, first_filters)?;
-            }
-            return self.search_with_security(&resolved.indices, &filtered_req, sec);
-        }
-
-        // Distinct per-index filters: evaluate each index with its own filter and merge.
-        let mut combined_hits = Vec::new();
-        let mut combined_hit_indices = Vec::new();
-        let mut total_value: u64 = 0;
-        let mut total_relation = TotalHitsRelation::Eq;
-        let mut max_score: Option<f32> = None;
-        let mut took_ms: u64 = 0;
-
-        let target_limit = request.from.saturating_add(request.size);
-        for idx_name in &resolved.indices {
-            let mut per_idx_req = request.clone();
-            per_idx_req.index_name.clone_from(idx_name);
-            per_idx_req.from = 0;
-            per_idx_req.size = target_limit;
-            let filters = resolved.filters_for(idx_name);
-            if !filters.is_empty() {
-                per_idx_req.query = wrap_query_with_alias_filters(&request.query, filters)?;
-            }
-            let partial =
-                self.search_with_security(std::slice::from_ref(idx_name), &per_idx_req, sec)?;
-            took_ms = took_ms.max(partial.response.took_ms);
-            total_value = total_value.saturating_add(partial.response.total_hits.value);
-            if partial.response.total_hits.relation == TotalHitsRelation::Gte {
-                total_relation = TotalHitsRelation::Gte;
-            }
-            if let Some(ms) = partial.response.max_score {
-                max_score = Some(max_score.map_or(ms, |cur| cur.max(ms)));
-            }
-            for (hit, hit_idx) in partial.response.hits.into_iter().zip(partial.hit_indices) {
-                combined_hits.push(hit);
-                combined_hit_indices.push(hit_idx);
-            }
-        }
-
-        // Sort merged hits by `_score` descending (deterministic tie-break by index + id).
-        let mut zipped: Vec<_> = combined_hits
-            .into_iter()
-            .zip(combined_hit_indices)
-            .collect();
-        let sort_specs = &request.sort;
-        zipped.sort_by(|(a, _), (b, _)| {
-            // Explicit sort keys (including `_id`) come first; every hit already carries them.
-            for (idx, spec) in sort_specs.iter().enumerate() {
-                if let (Some(x), Some(y)) = (a.sort.get(idx), b.sort.get(idx)) {
-                    let ord = quorix_search::compare_sort_value(x, y, spec);
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                }
-            }
-            let sa = a.score.unwrap_or(f32::NEG_INFINITY);
-            let sb = b.score.unwrap_or(f32::NEG_INFINITY);
-            sb.total_cmp(&sa)
-                .then_with(|| a.index.cmp(&b.index))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let page: Vec<_> = zipped
-            .into_iter()
-            .skip(request.from)
-            .take(request.size)
-            .collect();
-        let (hits, hit_indices): (Vec<_>, Vec<_>) = page.into_iter().unzip();
-
-        Ok(EngineSearchResult {
-            response: SearchResponse {
-                took_ms,
-                timed_out: false,
-                total_hits: TotalHits {
-                    value: total_value,
-                    relation: total_relation,
-                },
-                max_score,
-                hits,
-                rag_answer: None,
-            },
-            hit_indices,
-            shards_total: u32::try_from(resolved.indices.len()).unwrap_or(u32::MAX),
-            aggregations_json: None,
-            pipeline_telemetry: None,
-            hit_extras: Vec::new(),
-            terminated_early: false,
-            omit_hit_id: false,
-            suggest_json: None,
-        })
-    }
-
-    /// Executes a search across `resolved` targets with optional aggregations and `post_filter`.
-    ///
-    /// Per OpenSearch semantics, `post_filter` filters returned hits only — aggregations run over
-    /// the documents matched by `request.query` (plus any alias filters).
-    pub fn search_with_filters_and_aggs(
-        &self,
-        resolved: &ResolvedTarget,
-        request: &SearchRequest,
-        aggs: Option<&quorix_agg::AggTree>,
-        post_filter: Option<&Query>,
-    ) -> QuorixResult<EngineSearchResult> {
-        let unrestricted = SecurityContext::unrestricted();
-        self.search_with_filters_and_aggs_with_security(
-            resolved,
-            request,
-            aggs,
-            post_filter,
-            &unrestricted,
-        )
-    }
-
-    /// Security-context-aware variant of [`Self::search_with_filters_and_aggs`] enforcing
+    /// Executes a search over `scope` with optional aggregations and `post_filter`, enforcing
     /// `search.max_buckets` and request/aggregation circuit breaker accounting.
-    pub fn search_with_filters_and_aggs_with_security(
+    ///
+    /// `post_filter` filters returned hits only: aggregations run over the documents matched by
+    /// `request.query` (plus any alias filters).
+    pub fn search_scope_with_aggs(
         &self,
-        resolved: &ResolvedTarget,
+        scope: &SearchScope,
         request: &SearchRequest,
         aggs: Option<&quorix_agg::AggTree>,
         post_filter: Option<&Query>,
         sec: &SecurityContext,
+        force_shard_doc: bool,
     ) -> QuorixResult<EngineSearchResult> {
+        let resolved = &scope.resolved;
+        let TargetSnapshot {
+            segments,
+            owners,
+            shards,
+            del_gens,
+            ..
+        } = scope.snapshot.as_ref();
         let max_buckets = self.max_buckets();
         if let Some(tree) = aggs
             && !tree.is_empty()
@@ -8065,8 +8035,6 @@ impl SingleNodeEngine {
             && post_filter.is_none()
         {
             let started = Instant::now();
-            let (segments, owners, shards, seg_del_gens) =
-                self.collect_segments_with_del_gens(&resolved.indices)?;
             let breakers = self.breaker_registry();
             let scaled_tree = match shards.first() {
                 Some(shard) => Some(rewrite_agg_tree_scaled(
@@ -8100,20 +8068,22 @@ impl SingleNodeEngine {
 
             let mut total_matched = 0u64;
             let agg_results = if all_match_all && !resolved.has_any_filter() {
-                for shard in &shards {
-                    total_matched = total_matched.saturating_add(Self::searchable_docs(shard).0);
+                for segment in segments {
+                    total_matched = total_matched.saturating_add(u64::from(
+                        quorix_common::BitsetView::count_ones(&segment.effective_live_docs(sec)),
+                    ));
                 }
                 {
-                    let results = quorix_agg::execute_aggs(tree, &segments, sec, Some(&breakers))?;
+                    let results = quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?;
                     enforce_returned_bucket_limit(&results, max_buckets)?;
                     results
                 }
             } else {
                 let analyzers = self.analyzers_for_targets(&resolved.indices);
                 let (per_seg_docs, per_seg_scores) = self.evaluate_filter_docs_per_segment(
-                    &segments,
-                    &seg_del_gens,
-                    &owners,
+                    segments,
+                    del_gens,
+                    owners,
                     &per_target_queries,
                     &analyzers,
                     sec,
@@ -8127,7 +8097,7 @@ impl SingleNodeEngine {
 
                 let results = quorix_agg::execute_aggs_with_matches_and_scores(
                     tree,
-                    &segments,
+                    segments,
                     sec,
                     Some(&breakers),
                     &match_source,
@@ -8192,13 +8162,11 @@ impl SingleNodeEngine {
                 boost: 1.0,
             });
         }
-        let mut result = self.search_with_filters_with_security(resolved, &hit_request, sec)?;
+        let mut result = self.search_scope(scope, &hit_request, sec, force_shard_doc)?;
 
         if let Some(tree) = aggs
             && !tree.is_empty()
         {
-            let (segments, owners, shards, seg_del_gens) =
-                self.collect_segments_with_del_gens(&resolved.indices)?;
             let breakers = self.breaker_registry();
             let scaled_tree = match shards.first() {
                 Some(shard) => Some(rewrite_agg_tree_scaled(
@@ -8246,7 +8214,7 @@ impl SingleNodeEngine {
                     let analyzers = self.analyzers_for_targets(&resolved.indices);
                     let mapping_guard = shards.get(idx_pos).map(|s| s.mapping_snapshot.load());
                     let matching_ids = evaluate_derived_query_ids(
-                        &segments,
+                        &segments[scope.segment_range(idx_pos)],
                         mapping_guard.as_deref().map(Arc::as_ref),
                         &field_name,
                         &spec,
@@ -8273,16 +8241,16 @@ impl SingleNodeEngine {
             let mut derived_per_seg_docs: Option<Vec<Vec<u32>>> = None;
             let agg_results = if all_match_all && !resolved.has_any_filter() && !has_derived_agg {
                 {
-                    let results = quorix_agg::execute_aggs(tree, &segments, sec, Some(&breakers))?;
+                    let results = quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?;
                     enforce_returned_bucket_limit(&results, max_buckets)?;
                     results
                 }
             } else {
                 let analyzers = self.analyzers_for_targets(&resolved.indices);
                 let (per_seg_docs, per_seg_scores) = self.evaluate_filter_docs_per_segment(
-                    &segments,
-                    &seg_del_gens,
-                    &owners,
+                    segments,
+                    del_gens,
+                    owners,
                     &per_target_queries,
                     &analyzers,
                     sec,
@@ -8304,7 +8272,7 @@ impl SingleNodeEngine {
 
                 let results = quorix_agg::execute_aggs_with_matches_and_scores(
                     tree,
-                    &segments,
+                    segments,
                     sec,
                     Some(&breakers),
                     &match_source,
@@ -8411,65 +8379,60 @@ impl SingleNodeEngine {
     /// `_ignored` doc values. Fast-exits in O(1) per index when `_ignored` is absent.
     pub fn populate_ignored_metadata(
         &self,
+        scope: &SearchScope,
         result: &mut EngineSearchResult,
         sec: &SecurityContext,
     ) {
-        if result.response.hits.is_empty() {
-            return;
-        }
-        let mut by_index: HashMap<String, Vec<(usize, String)>> = HashMap::new();
-        for (idx, hit) in result.response.hits.iter().enumerate() {
-            let hit_index = result
-                .hit_indices
-                .get(idx)
-                .map_or(hit.index.as_str(), String::as_str);
-            by_index
-                .entry(hit_index.to_owned())
-                .or_default()
-                .push((idx, hit.id.clone()));
-        }
-        for (idx_name, entries) in by_index {
-            let Ok(shard) = self.shard(&idx_name) else {
+        for (pos, hit) in result.response.hits.iter().enumerate() {
+            let Some(segment) = scope.snapshot.segments.get(hit.segment_index) else {
                 continue;
             };
-            let state = Self::lock(&shard);
-            for (hit_pos, doc_id_str) in entries {
-                for seg in state.segments.iter().rev() {
-                    let Some(fid) = seg.reader.field_id_by_name("_ignored", sec) else {
-                        continue;
-                    };
-                    let Some(id_entry) = seg.reader.id_primary_index(sec).lookup(&doc_id_str)
-                    else {
-                        continue;
-                    };
-                    if let Some(dv) = seg.reader.doc_values(fid, sec)
-                        && let Ok(raw_terms) = dv.doc_terms(id_entry.doc_id)
-                        && !raw_terms.is_empty()
-                    {
-                        let ignored: Vec<serde_json::Value> = raw_terms
-                            .into_iter()
-                            .filter_map(|b| String::from_utf8(b).ok())
-                            .map(serde_json::Value::String)
-                            .collect();
-                        if !ignored.is_empty() {
-                            if result.hit_extras.len() <= hit_pos {
-                                result.hit_extras.resize_with(hit_pos + 1, || None);
-                            }
-                            let map =
-                                result.hit_extras[hit_pos].get_or_insert_with(serde_json::Map::new);
-                            map.insert("_ignored".to_owned(), serde_json::Value::Array(ignored));
-                        }
-                    }
-                    break;
-                }
+            let Some(fid) = segment.field_id_by_name("_ignored", sec) else {
+                continue;
+            };
+            let Some(Ok(terms)) = segment
+                .doc_values(fid, sec)
+                .map(|dv| dv.doc_terms(hit.doc_id))
+            else {
+                continue;
+            };
+            let ignored: Vec<serde_json::Value> = terms
+                .into_iter()
+                .filter_map(|b| String::from_utf8(b).ok())
+                .map(serde_json::Value::String)
+                .collect();
+            if ignored.is_empty() {
+                continue;
             }
+            if result.hit_extras.len() <= pos {
+                result.hit_extras.resize_with(pos + 1, || None);
+            }
+            result.hit_extras[pos]
+                .get_or_insert_with(serde_json::Map::new)
+                .insert("_ignored".to_owned(), serde_json::Value::Array(ignored));
         }
+    }
+
+    /// Version, sequence number and primary term of a hit, read from the searched segment.
+    #[must_use]
+    pub fn hit_version(
+        &self,
+        scope: &SearchScope,
+        hit: &quorix_search::SearchHitDocument,
+        sec: &SecurityContext,
+    ) -> Option<quorix_index::IdEntry> {
+        scope
+            .snapshot
+            .segments
+            .get(hit.segment_index)?
+            .id_primary_index(sec)
+            .lookup(&hit.id)
     }
 
     /// Populates `hit_extras[idx]["inner_hits"]` for `nested` queries that specify `inner_hits`.
     pub fn populate_inner_hits(
         &self,
-        resolved: &ResolvedTarget,
+        scope: &SearchScope,
         query: &Query,
         result: &mut EngineSearchResult,
         sec: &SecurityContext,
@@ -8477,66 +8440,37 @@ impl SingleNodeEngine {
         if !quorix_query::joining::query_has_inner_hits(query) || result.response.hits.is_empty() {
             return Ok(());
         }
-        let analyzers = self.analyzers_for_targets(&resolved.indices);
+        let analyzers = self.analyzers_for_targets(&scope.indices);
         let options = quorix_query::QueryExecOptions::default();
 
-        let mut by_index: HashMap<String, Vec<(usize, quorix_query::SearchHit)>> = HashMap::new();
-        for (idx, hit) in result.response.hits.iter().enumerate() {
-            let hit_index = result
-                .hit_indices
-                .get(idx)
-                .map_or(hit.index.as_str(), String::as_str);
-            by_index.entry(hit_index.to_owned()).or_default().push((
-                idx,
-                quorix_query::SearchHit {
-                    segment_index: 0,
-                    segment_ulid: quorix_common::SegmentUlid::from_bytes([0u8; 16]),
-                    doc_id: 0,
-                    score: hit.score.unwrap_or(1.0),
-                },
-            ));
-        }
-
-        for (idx_name, mut group) in by_index {
-            let Ok(shard) = self.shard(&idx_name) else {
+        for (target, group) in scope.hits_by_target(&result.response.hits) {
+            let (Some(idx_name), Some(shard)) =
+                (scope.indices.get(target), scope.snapshot.shards.get(target))
+            else {
                 continue;
             };
             let mapping = shard.mapping_snapshot.load();
             let mut rewritten_q = rewrite_query_for_index(query, &mapping)?;
             strip_nested_inner_hits_source_prefix(&mut rewritten_q);
-            let segs: Vec<Arc<dyn SegmentReader>> = {
-                let state = Self::lock(&shard);
-                state
-                    .segments
-                    .iter()
-                    .map(|s| Arc::clone(&s.reader) as Arc<dyn SegmentReader>)
-                    .collect()
-            };
-            let seg_refs: Vec<&dyn SegmentReader> = segs.iter().map(|s| s.as_ref()).collect();
+            let range = scope.segment_range(target);
+            let seg_refs: Vec<&dyn SegmentReader> = scope.snapshot.segments[range.clone()]
+                .iter()
+                .map(|s| s.as_ref())
+                .collect();
 
             let mut resolved_hits = Vec::with_capacity(group.len());
             let mut hit_positions = Vec::with_capacity(group.len());
             let mut parent_ids = Vec::with_capacity(group.len());
-            for (hit_pos, mut sh) in group.drain(..) {
-                let doc_id_str = &result.response.hits[hit_pos].id;
-                let mut found = false;
-                for (si, seg) in seg_refs.iter().enumerate().rev() {
-                    if let Some(id_entry) = seg.id_primary_index(sec).lookup(doc_id_str) {
-                        sh.segment_index = si;
-                        sh.segment_ulid = seg.segment_ulid();
-                        sh.doc_id = id_entry.doc_id;
-                        found = true;
-                        break;
-                    }
-                }
-                if found {
-                    resolved_hits.push(sh);
-                    hit_positions.push(hit_pos);
-                    parent_ids.push(doc_id_str.clone());
-                }
-            }
-            if resolved_hits.is_empty() {
-                continue;
+            for (hit_pos, segment, doc_id) in group {
+                let hit = &result.response.hits[hit_pos];
+                resolved_hits.push(quorix_query::SearchHit {
+                    segment_index: segment - range.start,
+                    segment_ulid: scope.snapshot.segments[segment].segment_ulid(),
+                    doc_id,
+                    score: hit.score.unwrap_or(1.0),
+                });
+                hit_positions.push(hit_pos);
+                parent_ids.push(hit.id.clone());
             }
             let inner_maps = quorix_query::joining::execute_inner_hits_for_hits(
                 &rewritten_q,
@@ -8611,13 +8545,19 @@ impl SingleNodeEngine {
     /// (used to match OpenSearch `terminate_after` semantics when sorting is requested).
     pub fn first_n_matching_ids(
         &self,
-        resolved: &ResolvedTarget,
+        scope: &SearchScope,
         query: &Query,
         limit: usize,
         sec: &SecurityContext,
     ) -> QuorixResult<Vec<String>> {
-        let (segments, owners, shards, seg_del_gens) =
-            self.collect_segments_with_del_gens(&resolved.indices)?;
+        let resolved = &scope.resolved;
+        let TargetSnapshot {
+            segments,
+            owners,
+            shards,
+            del_gens,
+            ..
+        } = scope.snapshot.as_ref();
         let mut per_target_queries = Vec::with_capacity(resolved.indices.len());
         for (idx_pos, idx_name) in resolved.indices.iter().enumerate() {
             let filters = resolved.filters_for(idx_name);
@@ -8635,9 +8575,9 @@ impl SingleNodeEngine {
         }
         let analyzers = self.analyzers_for_targets(&resolved.indices);
         let (per_seg_docs, _) = self.evaluate_filter_docs_per_segment(
-            &segments,
-            &seg_del_gens,
-            &owners,
+            segments,
+            del_gens,
+            owners,
             &per_target_queries,
             &analyzers,
             sec,
@@ -8672,61 +8612,40 @@ impl SingleNodeEngine {
     /// Populates `hit_extras[idx]["matched_queries"]` for named sub-queries (`_name`).
     pub fn populate_matched_queries(
         &self,
-        resolved: &ResolvedTarget,
+        scope: &SearchScope,
         named_queries: &[(String, Query)],
         result: &mut EngineSearchResult,
         sec: &SecurityContext,
-    ) {
+    ) -> QuorixResult<()> {
         if named_queries.is_empty() || result.response.hits.is_empty() {
-            return;
+            return Ok(());
         }
-        let target_set: HashSet<(String, String)> = result
-            .response
-            .hits
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let idx = result
-                    .hit_indices
-                    .get(i)
-                    .map_or(h.index.as_str(), String::as_str)
-                    .to_owned();
-                (idx, h.id.clone())
-            })
-            .collect();
+        let analyzers = self.analyzers_for_targets(&scope.indices);
         let mut matched_per_hit: Vec<Vec<String>> = vec![Vec::new(); result.response.hits.len()];
-        for (name, sub_q) in named_queries {
-            let mut sub_req = SearchRequest::new(
-                resolved.indices.first().cloned().unwrap_or_default(),
-                sub_q.clone(),
-            );
-            sub_req.from = 0;
-            sub_req.size = result.response.hits.len().max(10_000);
-            sub_req.source_filter = quorix_search::SourceFilter::None;
-            sub_req.track_scores = false;
-            if let Ok(sub_res) = self.search_with_filters_with_security(resolved, &sub_req, sec) {
-                let matched_ids: HashSet<(String, String)> = sub_res
-                    .response
-                    .hits
-                    .iter()
-                    .enumerate()
-                    .map(|(i, h)| {
-                        let idx = sub_res
-                            .hit_indices
-                            .get(i)
-                            .map_or(h.index.as_str(), String::as_str)
-                            .to_owned();
-                        (idx, h.id.clone())
-                    })
-                    .filter(|k| target_set.contains(k))
-                    .collect();
-                for (idx, hit) in result.response.hits.iter().enumerate() {
-                    let hit_index = result
-                        .hit_indices
-                        .get(idx)
-                        .map_or(hit.index.as_str(), String::as_str);
-                    if matched_ids.contains(&(hit_index.to_owned(), hit.id.clone())) {
-                        matched_per_hit[idx].push(name.clone());
+        for (target, group) in scope.hits_by_target(&result.response.hits) {
+            let Some(shard) = scope.snapshot.shards.get(target) else {
+                continue;
+            };
+            let mapping = shard.mapping_snapshot.load();
+            let range = scope.segment_range(target);
+            let docs: Vec<(usize, u32)> = group
+                .iter()
+                .map(|&(_, segment, doc_id)| (segment - range.start, doc_id))
+                .collect();
+            for (name, query) in named_queries {
+                let query = rewrite_query_for_index(query, &mapping)?;
+                let query = self.rewrite_neural_for_search(&query, false)?;
+                let scores = self.coordinator.score_docs(
+                    &scope.snapshot.segments[range.clone()],
+                    &query,
+                    &docs,
+                    &analyzers,
+                    sec,
+                    CancellationToken::new(),
+                )?;
+                for (&(pos, _, _), score) in group.iter().zip(scores) {
+                    if score.is_some() {
+                        matched_per_hit[pos].push(name.clone());
                     }
                 }
             }
@@ -8746,6 +8665,7 @@ impl SingleNodeEngine {
                 ),
             );
         }
+        Ok(())
     }
 
     /// Returns the shared search snapshot context registry (PIT + Scroll).
@@ -8754,100 +8674,45 @@ impl SingleNodeEngine {
         &self.search_contexts
     }
 
-    /// Executes a search against a pinned PIT snapshot referenced by `request.pit`.
-    pub fn search_with_pit_request(
+    /// Targets and pinned segments of an open point in time; refreshes its keep-alive.
+    pub fn open_pit_scope(
         &self,
-        request: &SearchRequest,
+        pit: &quorix_search::PitReference,
         sec: &SecurityContext,
-    ) -> QuorixResult<EngineSearchResult> {
-        let mut req = request.clone();
-        let analyzers = if let Some(pit_ref) = req.pit.as_ref() {
-            if let Ok((_snapshot, indices, _creation_time)) = self
-                .search_contexts
-                .checkout_pit_and_refresh(&pit_ref.id, pit_ref.keep_alive.as_deref(), sec)
-            {
-                if indices.len() == 1 {
-                    let shard = self
-                        .indices
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&indices[0])
-                        .cloned();
-                    if let Some(shard) = shard {
-                        let mapping = shard.mapping_snapshot.load();
-                        req.query = rewrite_query_for_index(&req.query, &mapping)?;
-                        annotate_scaled_float_sorts(&mut req.sort, &mapping);
-                    }
-                }
-                self.analyzers_for_targets(&indices)
-            } else {
-                Arc::clone(&self.analyzers)
-            }
-        } else {
-            Arc::clone(&self.analyzers)
-        };
-        let response = self.coordinator.search_with_pit(
-            &self.search_contexts,
-            &req,
-            &analyzers,
-            sec,
-            CancellationToken::new(),
-        )?;
-        let mut hit_indices = Vec::with_capacity(response.hits.len());
-        let mut unique_indices = std::collections::HashSet::new();
-        for hit in &response.hits {
-            unique_indices.insert(hit.index.as_str());
-            hit_indices.push(hit.index.clone());
-        }
-        let shards_total = u32::try_from(unique_indices.len().max(1)).unwrap_or(u32::MAX);
-        Ok(EngineSearchResult {
-            response,
-            hit_indices,
-            shards_total,
-            aggregations_json: None,
-            pipeline_telemetry: None,
-            hit_extras: Vec::new(),
-            terminated_early: false,
-            omit_hit_id: false,
-            suggest_json: None,
-        })
+    ) -> QuorixResult<Arc<SearchScope>> {
+        self.search_contexts
+            .checkout_pit_and_refresh(&pit.id, pit.keep_alive.as_deref(), sec)?;
+        self.search_contexts
+            .pit_attachment(&pit.id)
+            .and_then(|a| a.downcast::<SearchScope>().ok())
+            .ok_or_else(|| QuorixError::ResourceNotFound {
+                resource_type: "pit".to_owned(),
+                resource_id: pit.id.clone(),
+                reason: format!("No search context found for id [{}]", pit.id),
+            })
     }
 
-    /// Runs the `suggest` section of a search over the live segments of `targets` and renders it
-    /// as the JSON object of the response `suggest` member (`typed_keys` prefixes every name with
-    /// its suggester type).
+    /// Runs the `suggest` section of a search over the segments of `scope` and renders it as the
+    /// JSON object of the response `suggest` member (`typed_keys` prefixes every name with its
+    /// suggester type).
     pub fn suggest_json(
         &self,
-        targets: &[String],
+        scope: &SearchScope,
         request: &quorix_search::SuggestRequest,
         typed_keys: bool,
         sec: &SecurityContext,
     ) -> QuorixResult<String> {
-        let (segments, owners, _shards) = self.collect_segments(targets)?;
-        let labels: Vec<String> = owners
-            .iter()
-            .map(|owner| targets.get(*owner).cloned().unwrap_or_default())
+        let labels: Vec<String> = (0..scope.snapshot.segments.len())
+            .map(|segment| scope.index_of_segment(segment).to_owned())
             .collect();
-        self.suggest_over_segments(targets, &segments, &labels, request, typed_keys, sec)
-    }
-
-    /// Like [`Self::suggest_json`] for the pinned segments of a point in time.
-    pub fn suggest_json_for_pit(
-        &self,
-        pit_id: &str,
-        request: &quorix_search::SuggestRequest,
-        typed_keys: bool,
-        sec: &SecurityContext,
-    ) -> QuorixResult<String> {
-        let (snapshot, indices, _) = self
-            .search_contexts
-            .checkout_pit_and_refresh(pit_id, None, sec)?;
-        let labels = if indices.len() == 1 {
-            vec![indices[0].clone(); snapshot.len()]
-        } else {
-            Vec::new()
-        };
-        self.suggest_over_segments(&indices, &snapshot, &labels, request, typed_keys, sec)
+        self.suggest_over_segments(
+            &scope.indices,
+            &scope.snapshot.segments,
+            &labels,
+            request,
+            typed_keys,
+            sec,
+        )
     }
 
     fn suggest_over_segments(
@@ -8962,71 +8827,20 @@ impl SingleNodeEngine {
         out.push(b'}');
     }
 
-    /// Opens a scroll snapshot over `targets` and returns its first page plus `_scroll_id`.
-    pub fn create_scroll_search(
+    /// Keeps the segments of `scope` open for the following pages of a scroll search.
+    pub(crate) fn register_scroll(
         &self,
-        targets: &[String],
-        request: &SearchRequest,
+        scope: &SearchScope,
         keep_alive: &str,
+        cursor: quorix_search::ScrollCursorState,
         sec: &SecurityContext,
-    ) -> QuorixResult<(String, SearchResponse, u32)> {
-        let (segments, _owners, shards) = self.collect_segments(targets)?;
-        let rewritten_request = if shards.len() == 1 {
-            let mapping = shards[0].mapping_snapshot.load();
-            let mut req = request.clone();
-            req.query = rewrite_query_for_index(&req.query, &mapping)?;
-            annotate_scaled_float_sorts(&mut req.sort, &mapping);
-            req
-        } else {
-            request.clone()
-        };
-        let analyzers = self.analyzers_for_targets(targets);
-        let render_sort_len = rewritten_request.sort.len();
-        let out = self.coordinator.create_scroll(
-            &self.search_contexts,
-            &rewritten_request,
-            segments,
-            keep_alive,
+    ) -> QuorixResult<String> {
+        self.search_contexts.register_scroll(
+            Arc::new(scope.snapshot.segments.clone()),
+            quorix_search::parse_keep_alive(keep_alive)?,
+            cursor,
             sec,
-            &analyzers,
-            CancellationToken::new(),
-        )?;
-        let shards = u32::try_from(targets.len()).unwrap_or(u32::MAX);
-        self.scroll_render_sort_lens
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(out.scroll_id.clone(), render_sort_len);
-        let mut response = out.response;
-        trim_scroll_sort(&mut response, render_sort_len);
-        Ok((out.scroll_id, response, shards))
-    }
-
-    /// Advances an open scroll snapshot by `scroll_id`.
-    pub fn next_scroll_search(
-        &self,
-        scroll_id: &str,
-        keep_alive: Option<&str>,
-        sec: &SecurityContext,
-    ) -> QuorixResult<(String, SearchResponse)> {
-        let render_sort_len = self
-            .scroll_render_sort_lens
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(scroll_id)
-            .copied();
-        let out = self.coordinator.next_scroll(
-            &self.search_contexts,
-            scroll_id,
-            keep_alive,
-            sec,
-            &self.analyzers,
-            CancellationToken::new(),
-        )?;
-        let mut response = out.response;
-        if let Some(len) = render_sort_len {
-            trim_scroll_sort(&mut response, len);
-        }
-        Ok((out.scroll_id, response))
+        )
     }
 
     /// Clears one or more scroll contexts.
@@ -9035,42 +8849,32 @@ impl SingleNodeEngine {
         scroll_ids: &[String],
         sec: &SecurityContext,
     ) -> QuorixResult<quorix_search::ClearScrollResponse> {
-        let out = quorix_search::clear_scroll(&self.search_contexts, scroll_ids, sec)?;
-        let mut lens = self
-            .scroll_render_sort_lens
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        for id in scroll_ids {
-            lens.remove(id);
-        }
-        Ok(out)
+        quorix_search::clear_scroll(&self.search_contexts, scroll_ids, sec)
     }
 
     /// Clears every scroll context (`/_search/scroll/_all`).
     pub fn clear_all_scroll_ids(&self) -> quorix_search::ClearScrollResponse {
-        let out = quorix_search::clear_all_scrolls(&self.search_contexts);
-        self.scroll_render_sort_lens
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-        out
+        quorix_search::clear_all_scrolls(&self.search_contexts)
     }
 
-    /// Creates a PIT snapshot pinning the refreshed segments of `targets`.
+    /// Creates a point in time that pins the refreshed segments of `resolved`.
     pub fn create_pit_snapshot(
         &self,
-        targets: &[String],
+        resolved: ResolvedTarget,
         keep_alive: &str,
         sec: &SecurityContext,
     ) -> QuorixResult<CreatePitResponse> {
-        let (segments, _owners, _shards) = self.collect_segments(targets)?;
-        quorix_search::create_pit(
+        let scope = self.open_search_scope(resolved)?;
+        let created = quorix_search::create_pit(
             &self.search_contexts,
-            targets.to_vec(),
-            segments,
+            scope.indices.clone(),
+            scope.snapshot.segments.clone(),
             keep_alive,
             sec,
-        )
+        )?;
+        self.search_contexts
+            .attach_to_pit(&created.pit_id, Arc::new(scope));
+        Ok(created)
     }
 
     /// Deletes the specified PIT contexts.
@@ -9332,47 +9136,6 @@ impl SingleNodeEngine {
         None
     }
 
-    /// Executes `_count` across `resolved` targets, enforcing per-index alias filters.
-    pub fn count_with_filters(
-        &self,
-        resolved: &ResolvedTarget,
-        request: &CountRequest,
-    ) -> QuorixResult<EngineCountResult> {
-        let unrestricted = SecurityContext::unrestricted();
-        self.count_with_filters_with_security(resolved, request, &unrestricted)
-    }
-
-    /// Security-context-aware variant of [`Self::count_with_filters`].
-    pub fn count_with_filters_with_security(
-        &self,
-        resolved: &ResolvedTarget,
-        request: &CountRequest,
-        sec: &SecurityContext,
-    ) -> QuorixResult<EngineCountResult> {
-        if !resolved.has_any_filter() || resolved.indices.is_empty() {
-            return self.count_with_security(&resolved.indices, request, sec);
-        }
-        let mut total_count: u64 = 0;
-        for idx_name in &resolved.indices {
-            let mut per_idx_req = request.clone();
-            let filters = resolved.filters_for(idx_name);
-            if !filters.is_empty() {
-                per_idx_req.query = wrap_query_with_alias_filters(&request.query, filters)?;
-            }
-            let partial =
-                self.count_with_security(std::slice::from_ref(idx_name), &per_idx_req, sec)?;
-            total_count = total_count.saturating_add(partial.response.count);
-        }
-        Ok(EngineCountResult {
-            response: CountResponse {
-                count: total_count,
-                timed_out: false,
-            },
-            shards_total: u32::try_from(resolved.indices.len()).unwrap_or(u32::MAX),
-            terminated_early: false,
-        })
-    }
-
     /// Executes `_count` across `targets`.
     pub fn count(
         &self,
@@ -9390,30 +9153,46 @@ impl SingleNodeEngine {
         request: &CountRequest,
         sec: &SecurityContext,
     ) -> QuorixResult<EngineCountResult> {
-        let (segments, _owners, shards) = self.collect_segments(targets)?;
-        for shard in &shards {
-            shard.search_total.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut rewritten_request = if shards.len() == 1 {
-            let mapping = shards[0].mapping_snapshot.load();
-            let mut req = request.clone();
-            req.query = rewrite_query_for_index(&req.query, &mapping)?;
-            req
-        } else {
-            request.clone()
+        self.count_scope(&self.open_targets(targets)?, request, sec)
+    }
+
+    /// Executes `_count` over `scope`; every index counts with the query adapted to its mapping.
+    pub fn count_scope(
+        &self,
+        scope: &SearchScope,
+        request: &CountRequest,
+        sec: &SecurityContext,
+    ) -> QuorixResult<EngineCountResult> {
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let mut response = CountResponse {
+            count: 0,
+            timed_out: false,
         };
-        rewritten_request.query = self.rewrite_neural_for_search(&rewritten_request.query, true)?;
-        let analyzers = self.analyzers_for_targets(targets);
-        let response = self.coordinator.count(
-            &segments,
-            &rewritten_request,
-            &analyzers,
-            sec,
-            CancellationToken::new(),
-        )?;
+        for (position, shard) in scope.snapshot.shards.iter().enumerate() {
+            shard.search_total.fetch_add(1, Ordering::Relaxed);
+            let mapping = shard.mapping_snapshot.load();
+            let mut req = request.clone();
+            if let Some(name) = scope.indices.get(position) {
+                let filters = scope.filters_for(name);
+                if !filters.is_empty() {
+                    req.query = wrap_query_with_alias_filters(&req.query, filters)?;
+                }
+            }
+            req.query = rewrite_query_for_index(&req.query, &mapping)?;
+            req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+            let part = self.coordinator.count(
+                &scope.snapshot.segments[scope.segment_range(position)],
+                &req,
+                &analyzers,
+                sec,
+                CancellationToken::new(),
+            )?;
+            response.count = response.count.saturating_add(part.count);
+            response.timed_out |= part.timed_out;
+        }
         Ok(EngineCountResult {
             response,
-            shards_total: u32::try_from(targets.len()).unwrap_or(u32::MAX),
+            shards_total: u32::try_from(scope.indices.len()).unwrap_or(u32::MAX),
             terminated_early: false,
         })
     }

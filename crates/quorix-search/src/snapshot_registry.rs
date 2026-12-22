@@ -209,6 +209,8 @@ pub struct ScrollCursorState {
     pub exhausted: bool,
     /// Total hits computed on the initial batch and echoed on subsequent scroll pages.
     pub total_hits: Option<TotalHits>,
+    /// Caller data needed to build the following pages.
+    pub attachment: Option<SnapshotAttachment>,
 }
 
 /// Snapshot metadata returned when reading an active Scroll context.
@@ -220,7 +222,11 @@ pub struct ScrollCheckout {
     pub cursor: ScrollCursorState,
 }
 
+/// Caller data kept with a pinned snapshot and dropped with it.
+pub type SnapshotAttachment = Arc<dyn std::any::Any + Send + Sync>;
+
 struct PitEntry {
+    attachment: Option<SnapshotAttachment>,
     indices: Vec<String>,
     segments: PinnedSnapshot,
     owner: ContextOwner,
@@ -346,6 +352,7 @@ impl SnapshotContextRegistry {
         inner.pits.insert(
             pit_id.clone(),
             PitEntry {
+                attachment: None,
                 indices,
                 segments,
                 owner: ContextOwner::from_security(sec),
@@ -409,6 +416,22 @@ impl SnapshotContextRegistry {
             entry.indices.clone(),
             entry.creation_time_ms,
         ))
+    }
+
+    /// Stores caller data with an open PIT context.
+    pub fn attach_to_pit(&self, pit_id: &str, attachment: SnapshotAttachment) {
+        if let Ok(mut inner) = self.lock_inner()
+            && let Some(entry) = inner.pits.get_mut(pit_id)
+        {
+            entry.attachment = Some(attachment);
+        }
+    }
+
+    /// Caller data stored with [`Self::attach_to_pit`]. Check the PIT out first: this does not
+    /// verify its owner.
+    #[must_use]
+    pub fn pit_attachment(&self, pit_id: &str) -> Option<SnapshotAttachment> {
+        self.lock_inner().ok()?.pits.get(pit_id)?.attachment.clone()
     }
 
     /// Removes a single PIT context if owned by `sec`. Returns `Ok(true)` if removed, `Ok(false)`

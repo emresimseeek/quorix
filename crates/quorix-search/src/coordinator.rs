@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -41,6 +42,52 @@ enum IdVerdict {
     BeforeCursor,
     NotCompetitive,
     Resolve(String),
+}
+
+/// One index of a search: the segments it owns and the request adapted to its mapping.
+#[derive(Debug, Clone)]
+pub struct SearchGroup {
+    /// Range of the index inside the segment list of the search.
+    pub segments: Range<usize>,
+    /// Request to run over these segments.
+    pub request: SearchRequest,
+}
+
+/// Best candidates of one index, before the hits are read.
+struct QueryPhase {
+    winners: Vec<SortCandidate>,
+    total_hits: TotalHits,
+    max_score: Option<f32>,
+    explain_plan: Option<Arc<PreparedShardPlan>>,
+}
+
+/// Best score first; equal scores keep the segment and document order.
+fn compare_by_score(a: &SortCandidate, b: &SortCandidate) -> Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.segment_index.cmp(&b.segment_index))
+        .then_with(|| a.doc_id.cmp(&b.doc_id))
+}
+
+/// Adds up the totals of several indices under one `track_total_hits` limit.
+fn sum_total_hits(totals: impl Iterator<Item = TotalHits>, track: TrackTotalHits) -> TotalHits {
+    let mut out = TotalHits {
+        value: 0,
+        relation: TotalHitsRelation::Eq,
+    };
+    for total in totals {
+        out.value = out.value.saturating_add(total.value);
+        if total.relation == TotalHitsRelation::Gte {
+            out.relation = TotalHitsRelation::Gte;
+        }
+    }
+    if let TrackTotalHits::Count(cap) = track
+        && out.value > cap
+    {
+        out.value = cap;
+        out.relation = TotalHitsRelation::Gte;
+    }
+    out
 }
 
 /// Heap wrapper placing the *worst* candidate at the root of a `BinaryHeap` (bounded Top-K).
@@ -394,6 +441,24 @@ impl LocalSearchCoordinator {
         self.search(segments, request, analyzers, sec, cancel)
     }
 
+    /// Executes one search over several indices. Every index runs its own request with its own term
+    /// statistics, the best candidates are merged, and only the final page is read.
+    pub fn search_groups(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        groups: &[SearchGroup],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+        force_shard_doc: bool,
+    ) -> QuorixResult<SearchResponse> {
+        let shards: Vec<(Range<usize>, &SearchRequest)> = groups
+            .iter()
+            .map(|g| (g.segments.clone(), &g.request))
+            .collect();
+        self.search_shards(segments, &shards, analyzers, sec, cancel, force_shard_doc)
+    }
+
     /// Executes a search request, optionally forcing the `_shard_doc` tie-breaker sort key
     /// required for deterministic PIT and Scroll `search_after` pagination.
     pub(crate) fn search_with_tiebreaker(
@@ -405,7 +470,32 @@ impl LocalSearchCoordinator {
         cancel: CancellationToken,
         force_shard_doc: bool,
     ) -> QuorixResult<SearchResponse> {
+        self.search_shards(
+            segments,
+            &[(0..segments.len(), request)],
+            analyzers,
+            sec,
+            cancel,
+            force_shard_doc,
+        )
+    }
+
+    fn search_shards(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        shards: &[(Range<usize>, &SearchRequest)],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+        force_shard_doc: bool,
+    ) -> QuorixResult<SearchResponse> {
         let start = Instant::now();
+        let Some(&(_, request)) = shards.first() else {
+            return Err(QuorixError::Internal {
+                reason: "a search needs at least one index".to_owned(),
+                caused_by: None,
+            });
+        };
         let eff_cancel = effective_cancel(cancel, request.timeout);
         eff_cancel.check()?;
 
@@ -422,20 +512,152 @@ impl LocalSearchCoordinator {
             });
         }
 
+        if force_shard_doc {
+            validate_search_after(
+                &effective_sort_specs_with_shard_doc(&request.sort),
+                request.search_after.as_deref(),
+            )?;
+        } else {
+            validate_search_after(&request.sort, request.search_after.as_deref())?;
+        }
+
+        // First document number of every segment, unique across all indices.
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
+        let mut offsets = Vec::with_capacity(segments.len());
+        let mut total_docs = 0_u32;
+        for seg in segments {
+            offsets.push(total_docs);
+            total_docs = total_docs.saturating_add(seg.doc_count_internal(&priv_token));
+        }
+
+        let phase = if unwrap_hybrid_query(&request.query).is_some() {
+            self.hybrid_query_phase(segments, shards, analyzers, sec, &eff_cancel)?
+        } else {
+            let run = |idx: usize| {
+                let (range, request) = &shards[idx];
+                self.query_phase(
+                    &segments[range.clone()],
+                    &offsets[range.clone()],
+                    request,
+                    k,
+                    analyzers,
+                    sec,
+                    &eff_cancel,
+                    force_shard_doc,
+                )
+            };
+            let phases: Vec<QuorixResult<QueryPhase>> = if u64::from(total_docs)
+                >= PARALLEL_MIN_SEGMENT_DOCS
+                && parallel_worker_count(shards.len()) > 1
+            {
+                parallel_map_indices(shards.len(), run)
+            } else {
+                (0..shards.len()).map(run).collect()
+            };
+            let mut merged = Vec::with_capacity(shards.len());
+            for ((range, _), phase) in shards.iter().zip(phases) {
+                let mut phase = phase?;
+                for winner in &mut phase.winners {
+                    winner.segment_index += range.start;
+                }
+                merged.push(phase);
+            }
+            merge_query_phases(merged, request, force_shard_doc)
+        };
+
+        eff_cancel.check()?;
+        let page: Vec<SortCandidate> = phase
+            .winners
+            .into_iter()
+            .skip(request.from)
+            .take(request.size)
+            .collect();
+        let hits = if let [(_, request)] = shards {
+            fetch_hits(
+                segments,
+                request,
+                page,
+                phase.explain_plans.first().and_then(Option::as_deref),
+                force_shard_doc,
+                analyzers,
+                sec,
+            )?
+        } else {
+            // Every hit is read with the request of its own index.
+            let mut by_shard: Vec<(Vec<usize>, Vec<SortCandidate>)> =
+                shards.iter().map(|_| (Vec::new(), Vec::new())).collect();
+            let mut slots: Vec<Option<SearchHitDocument>> = page.iter().map(|_| None).collect();
+            for (pos, winner) in page.into_iter().enumerate() {
+                let shard = shards.partition_point(|(r, _)| r.end <= winner.segment_index);
+                if let Some((positions, winners)) = by_shard.get_mut(shard) {
+                    positions.push(pos);
+                    winners.push(winner);
+                }
+            }
+            for (idx, (positions, winners)) in by_shard.into_iter().enumerate() {
+                if winners.is_empty() {
+                    continue;
+                }
+                let hits = fetch_hits(
+                    segments,
+                    shards[idx].1,
+                    winners,
+                    phase.explain_plans.get(idx).and_then(Option::as_deref),
+                    force_shard_doc,
+                    analyzers,
+                    sec,
+                )?;
+                for (pos, hit) in positions.into_iter().zip(hits) {
+                    slots[pos] = Some(hit);
+                }
+            }
+            slots.into_iter().flatten().collect()
+        };
+
+        let max_score = if request.sort.is_empty()
+            || request.track_scores
+            || (request.sort[0].field == SortField::Score
+                && request.sort[0].order == SortOrder::Desc)
+        {
+            phase.max_score
+        } else {
+            None
+        };
+
+        Ok(SearchResponse {
+            took_ms: start.elapsed().as_millis() as u64,
+            timed_out: false,
+            total_hits: phase.total_hits,
+            max_score,
+            hits,
+            rag_answer: None,
+        })
+    }
+
+    /// Finds the best `k` candidates of one index. `offsets` holds the first document number of
+    /// each segment for the `_doc` sort.
+    #[allow(clippy::too_many_arguments)]
+    fn query_phase(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        offsets: &[u32],
+        request: &SearchRequest,
+        k: usize,
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        eff_cancel: &CancellationToken,
+        force_shard_doc: bool,
+    ) -> QuorixResult<QueryPhase> {
+        let k = request
+            .rescore
+            .iter()
+            .fold(k, |acc, clause| acc.max(clause.window_size));
         let effective_sort = if force_shard_doc {
             effective_sort_specs_with_shard_doc(&request.sort)
         } else {
             effective_sort_specs(&request.sort)
         };
-
-        if force_shard_doc {
-            validate_search_after(&effective_sort, request.search_after.as_deref())?;
-        } else {
-            validate_search_after(&request.sort, request.search_after.as_deref())?;
-        }
-
-        let return_scores =
-            request.sort.is_empty() || sort_needs_score(&request.sort) || request.track_scores;
 
         let fast_path = !force_shard_doc
             && is_fast_score_only_sort(&request.sort)
@@ -444,22 +666,6 @@ impl LocalSearchCoordinator {
             && !request.explain;
 
         let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
-
-        // Native OpenSearch 3.10 `hybrid` query execution.
-        if let Some((hybrid, wrapper_filters)) = unwrap_hybrid_query(&request.query) {
-            return self.search_hybrid(
-                segments,
-                &seg_refs,
-                request,
-                hybrid,
-                &wrapper_filters,
-                analyzers,
-                sec,
-                &eff_cancel,
-                start,
-                return_scores,
-            );
-        }
 
         // Two-phase `derived` field query rewrite: evaluate the derived Painless script
         // per segment and rewrite to `ids` so sort, pagination, scoring (1.0), and field
@@ -493,14 +699,14 @@ impl LocalSearchCoordinator {
         let active_query = rewritten_query.as_ref().unwrap_or(&request.query);
 
         // Fast Score-Only Path: delegate directly to Block-Max WAND / MaxScoreBulkScorer.
-        let (winners, total_hits, raw_max_score, explain_plan) = if fast_path {
+        let mut phase = if fast_path {
             let mut opts = TopKSearchOptions::new(analyzers, sec);
-            opts.from = request.from;
-            opts.size = request.size;
+            opts.from = 0;
+            opts.size = k;
             opts.track_total_hits = request.track_total_hits;
             opts.bm25 = request.bm25;
             opts.enable_cbo = request.enable_cbo;
-            opts.cancel = Some(&eff_cancel);
+            opts.cancel = Some(eff_cancel);
 
             let res = execute_top_k_on_shard(active_query, &seg_refs, opts)?;
             let winners: Vec<SortCandidate> = res
@@ -517,7 +723,12 @@ impl LocalSearchCoordinator {
                     },
                 })
                 .collect();
-            (winners, res.total_hits, res.max_score, None)
+            QueryPhase {
+                winners,
+                total_hits: res.total_hits,
+                max_score: res.max_score,
+                explain_plan: None,
+            }
         } else {
             // Concurrent Multi-Segment Path: prepare once, fan out per segment on PoolKind::Search.
             let plan = Arc::new(PreparedShardPlan::prepare(
@@ -542,16 +753,12 @@ impl LocalSearchCoordinator {
             });
             let min_score = request.min_score;
 
-            // Compute monotonic shard-global doc offsets for `_doc` sort.
             let priv_token =
                 InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
-            let mut offsets = Vec::with_capacity(segments.len());
-            let mut acc = 0_u32;
-            for seg in segments {
-                offsets.push(acc);
-                acc = acc.saturating_add(seg.doc_count_internal(&priv_token));
-            }
-            let total_docs = u64::from(acc);
+            let total_docs: u64 = segments
+                .iter()
+                .map(|seg| u64::from(seg.doc_count_internal(&priv_token)))
+                .sum();
 
             let track_total_hits = request.track_total_hits;
             let shared_threshold = (sort_specs.len() == 1
@@ -587,7 +794,7 @@ impl LocalSearchCoordinator {
                         segments.len() == 1,
                         sec,
                         analyzers,
-                        &eff_cancel,
+                        eff_cancel,
                     )?);
                 }
                 out
@@ -611,7 +818,7 @@ impl LocalSearchCoordinator {
                         false,
                         sec,
                         analyzers,
-                        &eff_cancel,
+                        eff_cancel,
                     )
                 });
                 let mut collected = Vec::with_capacity(segments.len());
@@ -713,12 +920,6 @@ impl LocalSearchCoordinator {
             let mut sorted: Vec<SortCandidate> = global_heap.into_iter().map(|w| w.cand).collect();
             sorted.sort_by(|a, b| compare_candidates(a, b, &sort_specs));
 
-            let winners: Vec<SortCandidate> = sorted
-                .into_iter()
-                .skip(request.from)
-                .take(request.size)
-                .collect();
-
             let total_matched = if let quorix_query::Query::Knn(knn) = &request.query
                 && let Some(knn_k) = knn.k
             {
@@ -746,160 +947,118 @@ impl LocalSearchCoordinator {
                 }
             };
 
-            let explain_plan = request.explain.then_some(plan);
-            (winners, total_hits, global_max_score, explain_plan)
+            QueryPhase {
+                winners: sorted,
+                total_hits,
+                max_score: global_max_score,
+                explain_plan: request.explain.then_some(plan),
+            }
         };
-
-        // Fetch phase (winners only!).
-        eff_cancel.check()?;
-        let omit_source = request.should_omit_source();
-        let projector = SourceProjector::compile(&request.source_filter, sec)?;
-
-        // Group winning doc_ids by segment for single batched `fetch_stored_sources` per segment.
-        let need_raw_source = !request.fields.is_empty()
-            || (!request.script_fields.is_empty()
-                && request
-                    .script_fields
-                    .values()
-                    .any(|s| s.source.contains("_source")));
-        let mut fetched_sources: Vec<Option<Bytes>> = vec![None; winners.len()];
-        let mut raw_sources_buf: Vec<Option<Bytes>> = vec![None; winners.len()];
-        let hl_projector = if request.keep_full_source {
-            Some(SourceProjector::compile(&crate::SourceFilter::All, sec)?)
-        } else {
-            None
-        };
-        let mut full_sources: Vec<Option<Bytes>> = vec![None; winners.len()];
-        if (!omit_source || need_raw_source || hl_projector.is_some()) && !winners.is_empty() {
-            let mut by_seg: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
-            for (pos, w) in winners.iter().enumerate() {
-                by_seg
-                    .entry(w.segment_index)
-                    .or_default()
-                    .push((pos, w.doc_id));
-            }
-            let fetch_sec = if sec.has_fls() || sec.has_masking() {
-                fetch_sec_for_projection(sec)
-            } else {
-                sec.clone()
-            };
-
-            for (seg_idx, entries) in by_seg {
-                let doc_ids: Vec<u32> = entries.iter().map(|&(_, d)| d).collect();
-                let raw_sources =
-                    block_on_fetch(segments[seg_idx].fetch_stored_sources(&doc_ids, &fetch_sec))?;
-                for ((winner_pos, _), maybe_raw) in entries.into_iter().zip(raw_sources) {
-                    if let Some(raw) = maybe_raw {
-                        if need_raw_source {
-                            raw_sources_buf[winner_pos] = Some(raw.clone());
-                        }
-                        if !omit_source {
-                            fetched_sources[winner_pos] = projector.project(&raw)?;
-                        }
-                        if let Some(hp) = &hl_projector {
-                            full_sources[winner_pos] = hp.project(&raw)?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Resolve `_id`, `docvalue_fields`, and optional `explain` for each winning hit.
-        let mut hits = Vec::with_capacity(winners.len());
-        let mut id_cache: BTreeMap<(usize, u32), String> = BTreeMap::new();
-        for (pos, w) in winners.into_iter().enumerate() {
-            let seg = segments[w.segment_index].as_ref();
-            let id = if let Some(cached) = id_cache.get(&(w.segment_index, w.doc_id)) {
-                cached.clone()
-            } else {
-                let resolved = resolve_doc_id(seg, w.doc_id, sec);
-                id_cache.insert((w.segment_index, w.doc_id), resolved.clone());
-                resolved
-            };
-
-            let mut fields = BTreeMap::new();
-            if !request.docvalue_fields.is_empty() {
-                extract_docvalue_fields(seg, w.doc_id, &request.docvalue_fields, sec, &mut fields)?;
-            }
-            if !request.script_fields.is_empty() {
-                extract_script_fields(
-                    seg,
-                    w.doc_id,
-                    w.score,
-                    &request.script_fields,
-                    raw_sources_buf[pos].as_deref(),
-                    sec,
-                    &mut fields,
-                )?;
-            }
-            if !request.derived.is_empty() && !request.fields.is_empty() {
-                crate::derived::extract_derived_fields(
-                    seg,
-                    w.doc_id,
-                    &request.derived,
-                    &request.fields,
-                    sec,
-                    &mut fields,
-                )?;
-            }
-            if !request.fields.is_empty() {
-                extract_requested_fields(
-                    seg,
-                    w.doc_id,
-                    &request.fields,
-                    raw_sources_buf[pos].as_deref(),
-                    sec,
-                    &mut fields,
-                )?;
-            }
-
-            let explanation = explain_plan
-                .as_ref()
-                .map(|p| explain_hit(p, seg, w.doc_id, w.score, sec, analyzers));
-
-            hits.push(SearchHitDocument {
-                index: request.index_name.clone(),
-                id,
-                score: return_scores.then_some(w.score),
-                segment_index: w.segment_index,
-                doc_id: w.doc_id,
-                source: fetched_sources[pos].take(),
-                full_source: full_sources[pos].take(),
-                sort: if request.sort.is_empty() && !force_shard_doc {
-                    Vec::new()
-                } else {
-                    let mut keys = w.sort_keys;
-                    if !request.sort.is_empty() {
-                        apply_missing_sort_sentinels(seg, &request.sort, sec, &mut keys);
-                    }
-                    keys
-                },
-                fields,
-                explanation,
-            });
-        }
-
-        let max_score = if request.sort.is_empty()
-            || request.track_scores
-            || (request.sort[0].field == SortField::Score
-                && request.sort[0].order == SortOrder::Desc)
-        {
-            raw_max_score
-        } else {
-            None
-        };
-
-        Ok(SearchResponse {
-            took_ms: start.elapsed().as_millis() as u64,
-            timed_out: false,
-            total_hits,
-            max_score,
-            hits,
-            rag_answer: None,
-        })
+        self.apply_rescore(&mut phase, segments, request, analyzers, sec, eff_cancel)?;
+        Ok(phase)
     }
 
-    /// Executes a scoreless `POST /_count` across all segments concurrently on `PoolKind::Search`.
+    /// Rescores the best candidates of one index with every `rescore` clause in turn.
+    fn apply_rescore(
+        &self,
+        phase: &mut QueryPhase,
+        segments: &[Arc<dyn SegmentReader>],
+        request: &SearchRequest,
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: &CancellationToken,
+    ) -> QuorixResult<()> {
+        if request.rescore.is_empty() || phase.winners.is_empty() {
+            return Ok(());
+        }
+        for clause in &request.rescore {
+            let window = clause.window_size.min(phase.winners.len());
+            let (head, tail) = phase.winners.split_at_mut(window);
+            let docs: Vec<(usize, u32)> =
+                head.iter().map(|w| (w.segment_index, w.doc_id)).collect();
+            let scores = self.score_docs(
+                segments,
+                &clause.query,
+                &docs,
+                analyzers,
+                sec,
+                cancel.clone(),
+            )?;
+            for (winner, second) in head.iter_mut().zip(scores) {
+                winner.score = clause.combine(winner.score, second);
+            }
+            for winner in tail {
+                winner.score *= clause.query_weight;
+            }
+            phase.winners.sort_by(compare_by_score);
+        }
+        for winner in &mut phase.winners {
+            if let Some(key) = winner.sort_keys.first_mut() {
+                *key = SortValue::Score(winner.score);
+            }
+        }
+        phase.max_score = phase.winners.first().map(|w| w.score);
+        Ok(())
+    }
+
+    /// Scores `docs` (segment position and document number) with `query`; `None` marks documents
+    /// the query does not match.
+    pub fn score_docs(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        query: &Query,
+        docs: &[(usize, u32)],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+    ) -> QuorixResult<Vec<Option<f32>>> {
+        let mut out = vec![None; docs.len()];
+        if docs.is_empty() {
+            return Ok(out);
+        }
+        let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
+        let plan = PreparedShardPlan::prepare(
+            query,
+            &seg_refs,
+            sec,
+            analyzers,
+            QueryExecOptions::default(),
+        )?;
+        let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
+            windows
+                .entry((seg_idx, doc_id as usize / MICRO_BATCH_DOCS))
+                .or_default()
+                .push(pos);
+        }
+        for ((seg_idx, window), positions) in windows {
+            let Some(segment) = segments.get(seg_idx) else {
+                continue;
+            };
+            plan.eval_segment_window_range_public(
+                segment.as_ref(),
+                seg_idx,
+                window,
+                window + 1,
+                sec,
+                analyzers,
+                &cancel,
+                true,
+                |_base_doc, mask, scores| {
+                    for &pos in &positions {
+                        let rel = docs[pos].1 as usize % MICRO_BATCH_DOCS;
+                        if mask.is_set(rel) {
+                            out[pos] = Some(scores.0[rel]);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Executes a concurrent multi-segment `_count` query without materializing hits.
     pub fn count(
         &self,
         segments: &[Arc<dyn SegmentReader>],
@@ -1015,20 +1174,30 @@ impl LocalSearchCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_hybrid(
+    fn hybrid_query_phase(
         &self,
         segments: &[Arc<dyn SegmentReader>],
-        seg_refs: &[&dyn SegmentReader],
-        request: &SearchRequest,
-        hybrid: &HybridQuery,
-        wrapper_filters: &[Query],
+        shards: &[(Range<usize>, &SearchRequest)],
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
         eff_cancel: &CancellationToken,
-        start: Instant,
-        return_scores: bool,
-    ) -> QuorixResult<SearchResponse> {
-        hybrid.validate()?;
+    ) -> QuorixResult<MergedPhase> {
+        let mut parts = Vec::with_capacity(shards.len());
+        for (range, request) in shards {
+            if let Some((hybrid, wrapper_filters)) = unwrap_hybrid_query(&request.query) {
+                hybrid.validate()?;
+                // Combine `hybrid.filter` with the outer filters (alias filter, `post_filter`).
+                let shared_filter = combine_filters(hybrid.filter.as_deref(), &wrapper_filters);
+                parts.push((range.clone(), hybrid, shared_filter));
+            }
+        }
+        let (Some(&(_, request)), Some((_, hybrid, _))) = (shards.first(), parts.first()) else {
+            return Err(QuorixError::Internal {
+                reason: "a hybrid search needs a hybrid query for every index".to_owned(),
+                caused_by: None,
+            });
+        };
+        let hybrid = *hybrid;
         let fusion_cfg = request.hybrid_fusion.clone().unwrap_or_default();
         let base_window = request.from.saturating_add(request.size);
         let mut fetch_depth = hybrid
@@ -1042,33 +1211,37 @@ impl LocalSearchCoordinator {
             fetch_depth = fetch_depth.max(ws);
         }
 
-        // Combine `hybrid.filter` with any outer wrapper filters (e.g., alias / post_filter).
-        let shared_filter = combine_filters(hybrid.filter.as_deref(), wrapper_filters);
-
-        // Execute every sub-query independently with `shared_filter` pushed down into both
-        // lexical and k-NN sub-queries, enforcing fail-closed `SecurityContext` DLS on each.
+        // Every sub-query runs on its own, with the shared filter pushed down into lexical and k-NN
+        // sub-queries. The hits of all indices are ranked together before the fusion.
         let mut subquery_hits: Vec<Vec<HybridDocHit>> = Vec::with_capacity(hybrid.queries.len());
-        for sub_q in &hybrid.queries {
-            eff_cancel.check()?;
-            let pushed = push_down_hybrid_filter(sub_q, shared_filter.as_ref());
-            let mut opts = TopKSearchOptions::new(analyzers, sec);
-            opts.from = 0;
-            opts.size = fetch_depth;
-            opts.track_total_hits = TrackTotalHits::Count(fetch_depth as u64);
-            opts.bm25 = request.bm25;
-            opts.enable_cbo = request.enable_cbo;
-            opts.cancel = Some(eff_cancel);
-
-            let res = execute_top_k_on_shard(&pushed, seg_refs, opts)?;
-            let hits: Vec<HybridDocHit> = res
-                .hits
-                .into_iter()
-                .map(|h| HybridDocHit {
-                    segment_index: h.segment_index,
+        for position in 0..hybrid.queries.len() {
+            let mut hits: Vec<HybridDocHit> = Vec::new();
+            for (range, hybrid, shared_filter) in &parts {
+                eff_cancel.check()?;
+                let Some(sub_query) = hybrid.queries.get(position) else {
+                    continue;
+                };
+                let seg_refs: Vec<&dyn SegmentReader> =
+                    segments[range.clone()].iter().map(Arc::as_ref).collect();
+                let pushed = push_down_hybrid_filter(sub_query, shared_filter.as_ref());
+                let mut opts = TopKSearchOptions::new(analyzers, sec);
+                opts.from = 0;
+                opts.size = fetch_depth;
+                opts.track_total_hits = TrackTotalHits::Count(fetch_depth as u64);
+                opts.bm25 = request.bm25;
+                opts.enable_cbo = request.enable_cbo;
+                opts.cancel = Some(eff_cancel);
+                let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
+                hits.extend(res.hits.into_iter().map(|h| HybridDocHit {
+                    segment_index: h.segment_index + range.start,
                     doc_id: h.doc_id,
                     score: f64::from(h.score),
-                })
-                .collect();
+                }));
+            }
+            if parts.len() > 1 {
+                hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+                hits.truncate(fetch_depth);
+            }
             subquery_hits.push(hits);
         }
 
@@ -1100,162 +1273,242 @@ impl LocalSearchCoordinator {
             }
         };
 
-        let page: Vec<HybridDocHit> = fused
-            .into_iter()
-            .skip(request.from)
-            .take(request.size)
-            .collect();
-
-        let explain_plan = if request.explain && !page.is_empty() {
-            Some(PreparedShardPlan::prepare(
-                &request.query,
-                seg_refs,
-                sec,
-                analyzers,
-                QueryExecOptions {
-                    bm25: request.bm25,
-                    enable_cbo: request.enable_cbo,
-                },
-            )?)
-        } else {
-            None
-        };
-
-        eff_cancel.check()?;
-        let omit_source = request.should_omit_source();
-        let projector = SourceProjector::compile(&request.source_filter, sec)?;
-        let need_raw_source = !request.fields.is_empty()
-            || (!request.script_fields.is_empty()
-                && request
-                    .script_fields
-                    .values()
-                    .any(|s| s.source.contains("_source")));
-        let mut fetched_sources: Vec<Option<Bytes>> = vec![None; page.len()];
-        let mut raw_sources_buf: Vec<Option<Bytes>> = vec![None; page.len()];
-        let hl_projector = if request.keep_full_source {
-            Some(SourceProjector::compile(&crate::SourceFilter::All, sec)?)
-        } else {
-            None
-        };
-        let mut full_sources: Vec<Option<Bytes>> = vec![None; page.len()];
-        if (!omit_source || need_raw_source || hl_projector.is_some()) && !page.is_empty() {
-            let mut by_seg: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
-            for (pos, h) in page.iter().enumerate() {
-                by_seg
-                    .entry(h.segment_index)
-                    .or_default()
-                    .push((pos, h.doc_id));
-            }
-            let fetch_sec = if sec.has_fls() || sec.has_masking() {
-                fetch_sec_for_projection(sec)
+        let mut explain_plans = Vec::with_capacity(shards.len());
+        for (range, request) in shards {
+            explain_plans.push(if request.explain && !fused.is_empty() {
+                let seg_refs: Vec<&dyn SegmentReader> =
+                    segments[range.clone()].iter().map(Arc::as_ref).collect();
+                Some(Arc::new(PreparedShardPlan::prepare(
+                    &request.query,
+                    &seg_refs,
+                    sec,
+                    analyzers,
+                    QueryExecOptions {
+                        bm25: request.bm25,
+                        enable_cbo: request.enable_cbo,
+                    },
+                )?))
             } else {
-                sec.clone()
-            };
-            for (seg_idx, entries) in by_seg {
-                let doc_ids: Vec<u32> = entries.iter().map(|&(_, d)| d).collect();
-                let raw_sources =
-                    block_on_fetch(segments[seg_idx].fetch_stored_sources(&doc_ids, &fetch_sec))?;
-                for ((winner_pos, _), maybe_raw) in entries.into_iter().zip(raw_sources) {
-                    if let Some(raw) = maybe_raw {
-                        if need_raw_source {
-                            raw_sources_buf[winner_pos] = Some(raw.clone());
-                        }
-                        if !omit_source {
-                            fetched_sources[winner_pos] = projector.project(&raw)?;
-                        }
-                        if let Some(hp) = &hl_projector {
-                            full_sources[winner_pos] = hp.project(&raw)?;
-                        }
+                None
+            });
+        }
+        let has_sort = !request.sort.is_empty();
+        let winners = fused
+            .into_iter()
+            .map(|h| {
+                let score = h.score as f32;
+                SortCandidate {
+                    segment_index: h.segment_index,
+                    doc_id: h.doc_id,
+                    score,
+                    sort_keys: if has_sort {
+                        vec![SortValue::Score(score)]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            })
+            .collect();
+        Ok(MergedPhase {
+            winners,
+            total_hits,
+            max_score: raw_max_score,
+            explain_plans,
+        })
+    }
+}
+
+/// Reads the hits of the final page: `_source`, `_id`, requested fields and explanations.
+fn fetch_hits(
+    segments: &[Arc<dyn SegmentReader>],
+    request: &SearchRequest,
+    winners: Vec<SortCandidate>,
+    explain_plan: Option<&PreparedShardPlan>,
+    force_shard_doc: bool,
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<SearchHitDocument>> {
+    let return_scores =
+        request.sort.is_empty() || sort_needs_score(&request.sort) || request.track_scores;
+    let omit_source = request.should_omit_source();
+    let projector = SourceProjector::compile(&request.source_filter, sec)?;
+
+    // Group winning doc_ids by segment for single batched `fetch_stored_sources` per segment.
+    let need_raw_source = !request.fields.is_empty()
+        || (!request.script_fields.is_empty()
+            && request
+                .script_fields
+                .values()
+                .any(|s| s.source.contains("_source")));
+    let mut fetched_sources: Vec<Option<Bytes>> = vec![None; winners.len()];
+    let mut raw_sources_buf: Vec<Option<Bytes>> = vec![None; winners.len()];
+    let hl_projector = if request.keep_full_source {
+        Some(SourceProjector::compile(&crate::SourceFilter::All, sec)?)
+    } else {
+        None
+    };
+    let mut full_sources: Vec<Option<Bytes>> = vec![None; winners.len()];
+    if (!omit_source || need_raw_source || hl_projector.is_some()) && !winners.is_empty() {
+        let mut by_seg: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
+        for (pos, w) in winners.iter().enumerate() {
+            by_seg
+                .entry(w.segment_index)
+                .or_default()
+                .push((pos, w.doc_id));
+        }
+        let fetch_sec = if sec.has_fls() || sec.has_masking() {
+            fetch_sec_for_projection(sec)
+        } else {
+            sec.clone()
+        };
+
+        for (seg_idx, entries) in by_seg {
+            let doc_ids: Vec<u32> = entries.iter().map(|&(_, d)| d).collect();
+            let raw_sources =
+                block_on_fetch(segments[seg_idx].fetch_stored_sources(&doc_ids, &fetch_sec))?;
+            for ((winner_pos, _), maybe_raw) in entries.into_iter().zip(raw_sources) {
+                if let Some(raw) = maybe_raw {
+                    if need_raw_source {
+                        raw_sources_buf[winner_pos] = Some(raw.clone());
+                    }
+                    if !omit_source {
+                        fetched_sources[winner_pos] = projector.project(&raw)?;
+                    }
+                    if let Some(hp) = &hl_projector {
+                        full_sources[winner_pos] = hp.project(&raw)?;
                     }
                 }
             }
         }
+    }
 
-        let mut hits = Vec::with_capacity(page.len());
-        let mut id_cache: BTreeMap<(usize, u32), String> = BTreeMap::new();
-        for (pos, h) in page.into_iter().enumerate() {
-            let seg = segments[h.segment_index].as_ref();
-            let id = if let Some(cached) = id_cache.get(&(h.segment_index, h.doc_id)) {
-                cached.clone()
-            } else {
-                let resolved = resolve_doc_id(seg, h.doc_id, sec);
-                id_cache.insert((h.segment_index, h.doc_id), resolved.clone());
-                resolved
-            };
-            let mut fields = BTreeMap::new();
-            if !request.docvalue_fields.is_empty() {
-                extract_docvalue_fields(seg, h.doc_id, &request.docvalue_fields, sec, &mut fields)?;
-            }
-            let score_f32 = h.score as f32;
-            if !request.script_fields.is_empty() {
-                extract_script_fields(
-                    seg,
-                    h.doc_id,
-                    score_f32,
-                    &request.script_fields,
-                    raw_sources_buf[pos].as_deref(),
-                    sec,
-                    &mut fields,
-                )?;
-            }
-            if !request.derived.is_empty() && !request.fields.is_empty() {
-                crate::derived::extract_derived_fields(
-                    seg,
-                    h.doc_id,
-                    &request.derived,
-                    &request.fields,
-                    sec,
-                    &mut fields,
-                )?;
-            }
-            if !request.fields.is_empty() {
-                extract_requested_fields(
-                    seg,
-                    h.doc_id,
-                    &request.fields,
-                    raw_sources_buf[pos].as_deref(),
-                    sec,
-                    &mut fields,
-                )?;
-            }
-            let explanation = explain_plan
-                .as_ref()
-                .map(|p| explain_hit(p, seg, h.doc_id, score_f32, sec, analyzers));
+    // Resolve `_id`, `docvalue_fields`, and optional `explain` for each winning hit.
+    let mut hits = Vec::with_capacity(winners.len());
+    let mut id_cache: BTreeMap<(usize, u32), String> = BTreeMap::new();
+    for (pos, w) in winners.into_iter().enumerate() {
+        let seg = segments[w.segment_index].as_ref();
+        let id = if let Some(cached) = id_cache.get(&(w.segment_index, w.doc_id)) {
+            cached.clone()
+        } else {
+            let resolved = resolve_doc_id(seg, w.doc_id, sec);
+            id_cache.insert((w.segment_index, w.doc_id), resolved.clone());
+            resolved
+        };
 
-            hits.push(SearchHitDocument {
-                index: request.index_name.clone(),
-                id,
-                score: return_scores.then_some(score_f32),
-                segment_index: h.segment_index,
-                doc_id: h.doc_id,
-                source: fetched_sources[pos].take(),
-                full_source: full_sources[pos].take(),
-                sort: if request.sort.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![SortValue::Score(score_f32)]
-                },
-                fields,
-                explanation,
-            });
+        let mut fields = BTreeMap::new();
+        if !request.docvalue_fields.is_empty() {
+            extract_docvalue_fields(seg, w.doc_id, &request.docvalue_fields, sec, &mut fields)?;
+        }
+        if !request.script_fields.is_empty() {
+            extract_script_fields(
+                seg,
+                w.doc_id,
+                w.score,
+                &request.script_fields,
+                raw_sources_buf[pos].as_deref(),
+                sec,
+                &mut fields,
+            )?;
+        }
+        if !request.derived.is_empty() && !request.fields.is_empty() {
+            crate::derived::extract_derived_fields(
+                seg,
+                w.doc_id,
+                &request.derived,
+                &request.fields,
+                sec,
+                &mut fields,
+            )?;
+        }
+        if !request.fields.is_empty() {
+            extract_requested_fields(
+                seg,
+                w.doc_id,
+                &request.fields,
+                raw_sources_buf[pos].as_deref(),
+                sec,
+                &mut fields,
+            )?;
         }
 
-        Ok(SearchResponse {
-            took_ms: start.elapsed().as_millis() as u64,
-            timed_out: false,
-            total_hits,
-            max_score: if request.sort.is_empty()
-                || request.track_scores
-                || (request.sort[0].field == SortField::Score
-                    && request.sort[0].order == SortOrder::Desc)
-            {
-                raw_max_score
+        let explanation =
+            explain_plan.map(|p| explain_hit(p, seg, w.doc_id, w.score, sec, analyzers));
+
+        hits.push(SearchHitDocument {
+            index: request.index_name.clone(),
+            id,
+            score: return_scores.then_some(w.score),
+            segment_index: w.segment_index,
+            doc_id: w.doc_id,
+            source: fetched_sources[pos].take(),
+            full_source: full_sources[pos].take(),
+            sort: if request.sort.is_empty() && !force_shard_doc {
+                Vec::new()
             } else {
-                None
+                let mut keys = w.sort_keys;
+                if !request.sort.is_empty() {
+                    apply_missing_sort_sentinels(seg, &request.sort, sec, &mut keys);
+                }
+                keys
             },
-            hits,
-            rag_answer: None,
-        })
+            fields,
+            explanation,
+        });
+    }
+    Ok(hits)
+}
+
+/// Merged candidates of all indices with the explain plan of each.
+struct MergedPhase {
+    winners: Vec<SortCandidate>,
+    total_hits: TotalHits,
+    max_score: Option<f32>,
+    explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
+}
+
+fn merge_query_phases(
+    mut phases: Vec<QueryPhase>,
+    request: &SearchRequest,
+    force_shard_doc: bool,
+) -> MergedPhase {
+    let explain_plans = phases
+        .iter_mut()
+        .map(|phase| phase.explain_plan.take())
+        .collect();
+    if phases.len() == 1
+        && let Some(phase) = phases.pop()
+    {
+        return MergedPhase {
+            winners: phase.winners,
+            total_hits: phase.total_hits,
+            max_score: phase.max_score,
+            explain_plans,
+        };
+    }
+    let total_hits = sum_total_hits(
+        phases.iter().map(|p| p.total_hits),
+        request.track_total_hits,
+    );
+    let max_score = phases
+        .iter()
+        .filter_map(|p| p.max_score)
+        .reduce(|a, b| if b > a { b } else { a });
+    let mut winners: Vec<SortCandidate> = phases.into_iter().flat_map(|p| p.winners).collect();
+    if request.rescore.is_empty() && !(request.sort.is_empty() && !force_shard_doc) {
+        let sort_specs = if force_shard_doc {
+            effective_sort_specs_with_shard_doc(&request.sort)
+        } else {
+            effective_sort_specs(&request.sort)
+        };
+        winners.sort_by(|a, b| compare_candidates(a, b, &sort_specs));
+    } else {
+        winners.sort_by(compare_by_score);
+    }
+    MergedPhase {
+        winners,
+        total_hits,
+        max_score,
+        explain_plans,
     }
 }
 

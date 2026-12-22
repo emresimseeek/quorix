@@ -428,6 +428,60 @@ pub struct SearchRequest {
     /// Fetches the full security-projected `_source` into [`crate::SearchHitDocument::full_source`]
     /// even when `_source` is omitted or filtered in the response (set for highlight requests).
     pub keep_full_source: bool,
+    /// `rescore` clauses applied in order to the best hits of every index.
+    pub rescore: Vec<RescoreClause>,
+    /// Score multipliers of single indices, by index name.
+    pub index_boosts: Vec<(String, f32)>,
+}
+
+/// How a `rescore` clause combines the first and the second score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RescoreMode {
+    /// Sum of both scores.
+    #[default]
+    Total,
+    /// Product of both scores.
+    Multiply,
+    /// Average of both scores.
+    Avg,
+    /// Larger score.
+    Max,
+    /// Smaller score.
+    Min,
+}
+
+/// One `rescore` clause.
+#[derive(Debug, Clone)]
+pub struct RescoreClause {
+    /// Number of best hits per index that are scored again.
+    pub window_size: usize,
+    /// Query that gives the second score.
+    pub query: Query,
+    /// Weight of the first score.
+    pub query_weight: f32,
+    /// Weight of the second score.
+    pub rescore_query_weight: f32,
+    /// Combination of both scores.
+    pub score_mode: RescoreMode,
+}
+
+impl RescoreClause {
+    /// Final score of a hit; `second` is `None` when the rescore query does not match it.
+    #[must_use]
+    pub fn combine(&self, first: f32, second: Option<f32>) -> f32 {
+        let first = first * self.query_weight;
+        let Some(second) = second else {
+            return first;
+        };
+        let second = second * self.rescore_query_weight;
+        match self.score_mode {
+            RescoreMode::Total => first + second,
+            RescoreMode::Multiply => first * second,
+            RescoreMode::Avg => (first + second) / 2.0,
+            RescoreMode::Max => first.max(second),
+            RescoreMode::Min => first.min(second),
+        }
+    }
 }
 
 impl SearchRequest {
@@ -458,6 +512,8 @@ impl SearchRequest {
             hybrid_fusion: None,
             index_name: index_name.into(),
             keep_full_source: false,
+            rescore: Vec::new(),
+            index_boosts: Vec::new(),
         }
     }
 

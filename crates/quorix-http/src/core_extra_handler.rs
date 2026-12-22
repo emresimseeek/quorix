@@ -333,57 +333,6 @@ fn op_async_search_stats() -> QuorixResult<Resp> {
     )
 }
 
-fn search_response_to_json(response: &quorix_search::SearchResponse) -> Value {
-    let hits: Vec<Value> = response
-        .hits
-        .iter()
-        .map(|hit| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("_index".to_owned(), json!(hit.index));
-            obj.insert("_id".to_owned(), json!(hit.id));
-            obj.insert(
-                "_score".to_owned(),
-                match hit.score {
-                    Some(s) => json!(s),
-                    None => Value::Null,
-                },
-            );
-            if let Some(source) = &hit.source {
-                let parsed = serde_json::from_slice::<Value>(source)
-                    .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-                obj.insert("_source".to_owned(), parsed);
-            }
-            if !hit.sort.is_empty() {
-                obj.insert(
-                    "sort".to_owned(),
-                    serde_json::to_value(&hit.sort).unwrap_or_else(|_| json!([])),
-                );
-            }
-            if !hit.fields.is_empty() {
-                obj.insert(
-                    "fields".to_owned(),
-                    serde_json::to_value(&hit.fields).unwrap_or_else(|_| json!({})),
-                );
-            }
-            Value::Object(obj)
-        })
-        .collect();
-    let total_relation = match response.total_hits.relation {
-        quorix_query::TotalHitsRelation::Eq => "eq",
-        quorix_query::TotalHitsRelation::Gte => "gte",
-    };
-    json!({
-        "took": response.took_ms,
-        "timed_out": response.timed_out,
-        "_shards": { "total": 1, "successful": 1, "skipped": 0, "failed": 0 },
-        "hits": {
-            "total": { "value": response.total_hits.value, "relation": total_relation },
-            "max_score": response.max_score,
-            "hits": hits,
-        }
-    })
-}
-
 /// Returns `true` when `id` matches the compact 25-byte URL-safe base64 envelope emitted by
 /// Quorix scroll contexts (as opposed to an unparseable foreign/typo identifier).
 fn looks_like_quorix_scroll_id(id: &str) -> bool {
@@ -416,28 +365,19 @@ fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quorix
         .map(str::to_owned)
         .or_else(|| ctx.query.extra.get("scroll").cloned());
     let sec = ctx.security_context.clone();
-    let (scroll_id, response) =
-        match engine.next_scroll_search(&scroll_id, keep_alive.as_deref(), &sec) {
-            Ok(out) => out,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    QuorixError::ResourceNotFound { resource_type, .. }
-                        if resource_type.as_str() == "scroll"
-                ) && !looks_like_quorix_scroll_id(&scroll_id)
-                {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: "Cannot parse scroll id".to_owned(),
-                    });
-                }
-                return Err(err);
-            }
-        };
-    let mut payload = search_response_to_json(&response);
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("_scroll_id".to_owned(), json!(scroll_id));
+    let mut out = Vec::with_capacity(4096);
+    match crate::core_handler::run_scroll(engine, &scroll_id, keep_alive.as_deref(), &sec, &mut out)
+    {
+        Ok(()) => Ok(json_response(StatusCode::OK, out)),
+        Err(QuorixError::ResourceNotFound { resource_type, .. })
+            if resource_type == "scroll" && !looks_like_quorix_scroll_id(&scroll_id) =>
+        {
+            Err(QuorixError::IllegalArgument {
+                reason: "Cannot parse scroll id".to_owned(),
+            })
+        }
+        Err(err) => Err(err),
     }
-    json_ok(StatusCode::OK, payload)
 }
 
 fn op_clear_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -501,8 +441,8 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         });
     }
     let sec = ctx.security_context.clone();
-    let out = engine.create_pit_snapshot(&resolved.indices, &keep_alive, &sec)?;
     let total = resolved.indices.len() as u64;
+    let out = engine.create_pit_snapshot(resolved, &keep_alive, &sec)?;
     json_ok(
         StatusCode::OK,
         json!({

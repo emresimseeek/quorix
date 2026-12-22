@@ -118,6 +118,7 @@ impl LocalSearchCoordinator {
             last_sort_values,
             exhausted,
             total_hits: Some(first_response.total_hits),
+            attachment: None,
         };
 
         let scroll_id = registry.register_scroll(pinned, keep_alive_ms, cursor, sec)?;

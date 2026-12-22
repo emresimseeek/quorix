@@ -23,8 +23,8 @@ use quorix_query::{Query, RangeBound, RangeValue, TermValue};
 use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
 
 use crate::engine::{
-    DocSnapshot, RefreshPolicy, SingleNodeEngine, UpdateRequest, WriteOptions, WriteOutcome,
-    WriteResult,
+    DocSnapshot, RefreshPolicy, SearchScope, SingleNodeEngine, UpdateRequest, WriteOptions,
+    WriteOutcome, WriteResult,
 };
 use crate::handshake::NodeHandshakeInfo;
 use crate::json_out::{
@@ -36,7 +36,7 @@ use crate::sax::{
     parse_document_dedup,
 };
 use crate::search_dsl::{
-    apply_typed_keys_to_aggregations, inject_top_hits_index_in_aggregations,
+    ParsedSearch, apply_typed_keys_to_aggregations, inject_top_hits_index_in_aggregations,
     parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
     rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response,
     write_msearch_error, write_search_response,
@@ -619,8 +619,8 @@ impl<F> CoreHttpHandler<F> {
             let resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
             let parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
-            let mut result =
-                engine.count_with_filters_with_security(&resolved, &parsed.request, &sec)?;
+            let scope = engine.open_search_scope(resolved)?;
+            let mut result = engine.count_scope(&scope, &parsed.request, &sec)?;
             if let Some(limit) = parsed.terminate_after
                 && limit > 0
                 && result.response.count > limit
@@ -1328,71 +1328,6 @@ fn apply_collapse(
     }
 }
 
-fn apply_rescore(
-    engine: &SingleNodeEngine,
-    resolved: &quorix_index::ResolvedTarget,
-    request: &SearchRequest,
-    rescore: &crate::search_dsl::RescoreSpec,
-    sec: &SecurityContext,
-    result: &mut crate::engine::EngineSearchResult,
-) -> QuorixResult<()> {
-    if result.response.hits.is_empty() {
-        return Ok(());
-    }
-    let mut rescore_req = request.clone();
-    rescore_req.query = rescore.rescore_query.clone();
-    rescore_req.from = 0;
-    rescore_req.size = 10_000;
-    rescore_req.sort.clear();
-    rescore_req.search_after = None;
-    rescore_req.pit = None;
-    rescore_req.explain = false;
-    let secondary = engine.search_with_security(&resolved.indices, &rescore_req, sec)?;
-    let mut scores: std::collections::HashMap<(String, String), f32> =
-        std::collections::HashMap::new();
-    for hit in &secondary.response.hits {
-        scores.insert(
-            (hit.index.clone(), hit.id.clone()),
-            hit.score.unwrap_or(0.0),
-        );
-    }
-    let window = rescore.window_size.min(result.response.hits.len());
-    for hit in &mut result.response.hits[..window] {
-        let base = hit.score.unwrap_or(0.0);
-        let rs = scores
-            .get(&(hit.index.clone(), hit.id.clone()))
-            .copied()
-            .unwrap_or(0.0);
-        let weighted_base = rescore.query_weight * base;
-        let weighted_rescore = rescore.rescore_query_weight * rs;
-        let combined = match rescore.score_mode.as_str() {
-            "max" => weighted_base.max(weighted_rescore),
-            "min" => weighted_base.min(weighted_rescore),
-            "multiply" => weighted_base * weighted_rescore,
-            "avg" => (weighted_base + weighted_rescore) / 2.0,
-            _ => weighted_base + weighted_rescore,
-        };
-        hit.score = Some(combined);
-    }
-    for hit in &mut result.response.hits[window..] {
-        if let Some(base) = hit.score {
-            hit.score = Some(rescore.query_weight * base);
-        }
-    }
-    result.response.hits[..window]
-        .sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
-    if let Some(max) = result
-        .response
-        .hits
-        .iter()
-        .filter_map(|h| h.score)
-        .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |a| a.max(s))))
-    {
-        result.response.max_score = Some(max);
-    }
-    Ok(())
-}
-
 fn normalize_sort_values_and_order(
     engine: &SingleNodeEngine,
     resolved: &quorix_index::ResolvedTarget,
@@ -1737,6 +1672,431 @@ fn suggest_only_result(took: Duration, shards_total: usize) -> crate::engine::En
     }
 }
 
+/// Collects the problems of a request the way OpenSearch reports them, all in one message.
+#[derive(Default)]
+struct ValidationErrors(Vec<&'static str>);
+
+impl ValidationErrors {
+    fn add_if(&mut self, wrong: bool, message: &'static str) {
+        if wrong {
+            self.0.push(message);
+        }
+    }
+
+    fn into_result(self) -> QuorixResult<()> {
+        use std::fmt::Write as _;
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut reason = "Validation Failed: ".to_owned();
+        for (i, message) in self.0.iter().enumerate() {
+            let _ = write!(reason, "{}: {message};", i + 1);
+        }
+        Err(QuorixError::ActionRequestValidation { reason })
+    }
+}
+
+fn search_exception(reason: &str) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: reason.to_owned(),
+    }
+}
+
+/// Rejects option combinations that point in time and scroll searches do not allow.
+fn validate_search_options(
+    parsed: &ParsedSearch,
+    expr: Option<&str>,
+    params: &BTreeMap<String, String>,
+) -> QuorixResult<()> {
+    let request = &parsed.request;
+    let scroll = params.contains_key("scroll");
+    let pit = request.pit.is_some();
+    let has_rescore = !request.rescore.is_empty();
+    if pit {
+        let mut errors = ValidationErrors::default();
+        errors.add_if(
+            expr.is_some_and(|e| !e.is_empty()),
+            "[indices] cannot be used with point in time",
+        );
+        errors.add_if(
+            params.contains_key("routing"),
+            "[routing] cannot be used with point in time",
+        );
+        errors.add_if(
+            params.contains_key("preference"),
+            "[preference] cannot be used with point in time",
+        );
+        errors.into_result()?;
+    }
+    let mut errors = ValidationErrors::default();
+    if scroll {
+        errors.add_if(
+            parsed.limited_total,
+            "disabling [track_total_hits] is not allowed in a scroll context",
+        );
+        errors.add_if(
+            request.from > 0,
+            "using [from] is not allowed in a scroll context",
+        );
+        errors.add_if(
+            request.size == 0,
+            "[size] cannot be [0] in a scroll context",
+        );
+        errors.add_if(
+            has_rescore,
+            "using [rescore] is not allowed in a scroll context",
+        );
+        errors.add_if(
+            param_bool(params, "request_cache", false)?,
+            "[request_cache] cannot be used in a scroll context",
+        );
+        errors.add_if(
+            pit,
+            "using [point in time] is not allowed in a scroll context",
+        );
+    }
+    let shard_doc_sorts = request
+        .sort
+        .iter()
+        .filter(|s| s.field == quorix_search::SortField::ShardDoc)
+        .count();
+    errors.add_if(
+        shard_doc_sorts > 0 && scroll,
+        "_shard_doc cannot be used with scroll. Use PIT + search_after instead.",
+    );
+    errors.add_if(
+        shard_doc_sorts > 0 && !pit,
+        "_shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.",
+    );
+    errors.add_if(
+        shard_doc_sorts > 1,
+        "duplicate _shard_doc sort detected. Specify it at most once.",
+    );
+    errors.into_result()?;
+
+    if scroll && request.search_after.is_some() {
+        return Err(search_exception(
+            "`search_after` cannot be used in a scroll context.",
+        ));
+    }
+    if parsed.collapse.is_some() {
+        if scroll {
+            return Err(search_exception(
+                "cannot use `collapse` in a scroll context",
+            ));
+        }
+        if has_rescore {
+            return Err(search_exception(
+                "cannot use `collapse` in conjunction with `rescore`",
+            ));
+        }
+    }
+    if has_rescore {
+        if !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
+            });
+        }
+        if let Some(clause) = request
+            .rescore
+            .iter()
+            .find(|c| c.window_size > request.max_result_window)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Rescore window [{}] is too large. It must be less than [{}]. This prevents \
+                     allocating massive heaps for storing the results to be rescored. This limit \
+                     can be set by changing the [index.max_rescore_window] index level setting.",
+                    clause.window_size, request.max_result_window
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks the fields used by a request against the mappings of its indices.
+fn validate_search_fields(
+    engine: &SingleNodeEngine,
+    indices: &[String],
+    parsed: &ParsedSearch,
+    request: &SearchRequest,
+) -> QuorixResult<()> {
+    if let Some(aggs) = parsed.aggs.as_ref() {
+        engine.validate_agg_fielddata(indices, aggs)?;
+    }
+    validate_query_field_types(engine, indices, &request.query)?;
+    engine.validate_sort_specs(indices, &request.sort, &parsed.unmapped_sort_fields)?;
+    if let Some(collapse) = &parsed.collapse {
+        engine.validate_collapse_field(indices, &collapse.field)?;
+        engine.validate_sort_specs(
+            indices,
+            &[quorix_search::SortSpec::field(collapse.field.clone())],
+            &std::collections::BTreeSet::new(),
+        )?;
+    }
+    engine.validate_docvalue_fields(indices, &request.docvalue_fields)?;
+    if request.derived.is_empty() {
+        engine.validate_script_fields(indices, &request.script_fields)?;
+    }
+    Ok(())
+}
+
+/// Search pipeline of a request (`?search_pipeline=` before `index.search.default_pipeline`);
+/// `_none` switches the default of the index off.
+fn active_search_pipeline(
+    engine: &SingleNodeEngine,
+    requested: Option<&str>,
+    indices: &[String],
+) -> QuorixResult<Option<Arc<quorix_search::SearchPipelineDefinition>>> {
+    let id = match requested {
+        Some(id) => Some(id.to_owned()),
+        None => engine.resolve_default_search_pipeline(indices),
+    };
+    match id {
+        Some(id) if id != "_none" => {
+            engine
+                .get_search_pipeline(&id)
+                .map(Some)
+                .ok_or_else(|| QuorixError::ResourceNotFound {
+                    resource_type: "search_pipeline".to_owned(),
+                    reason: format!("search pipeline [{id}] is missing"),
+                    resource_id: id,
+                })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// One search over a fixed set of segments. Plain, point in time and scroll searches all run
+/// through it, so every option works the same in each of them.
+struct SearchRun<'a> {
+    engine: &'a SingleNodeEngine,
+    scope: &'a SearchScope,
+    parsed: &'a ParsedSearch,
+    /// Queries of the request that carry a `_name`.
+    named_queries: &'a [(String, Query)],
+    sec: &'a SecurityContext,
+}
+
+/// Page of a search and the sort values that a scroll continues after.
+struct SearchPage {
+    result: crate::engine::EngineSearchResult,
+    last_sort_values: Option<Vec<quorix_search::SortValue>>,
+}
+
+impl SearchRun<'_> {
+    /// Runs `request` and adds everything the response shows for its hits. `after_query` sees the
+    /// result before highlighting and the other per-hit sections are added.
+    fn execute(
+        &self,
+        request: &SearchRequest,
+        aggs: Option<&quorix_agg::AggTree>,
+        scroll: bool,
+        after_query: impl FnOnce(&mut crate::engine::EngineSearchResult) -> QuorixResult<()>,
+    ) -> QuorixResult<SearchPage> {
+        let Self {
+            engine,
+            scope,
+            parsed,
+            named_queries,
+            sec,
+        } = *self;
+        let widened;
+        let query_request = if parsed.collapse.is_some() {
+            // Groups are built from the best hits before the requested page is cut out.
+            widened = SearchRequest {
+                from: 0,
+                size: request.max_result_window,
+                ..request.clone()
+            };
+            &widened
+        } else {
+            request
+        };
+        let mut result = engine.search_scope_with_aggs(
+            scope,
+            query_request,
+            aggs,
+            parsed.post_filter.as_ref(),
+            sec,
+            scroll,
+        )?;
+        let last_sort_values = result.response.hits.last().map(|h| h.sort.clone());
+        for hit in &mut result.response.hits {
+            hit.sort.truncate(request.sort.len());
+        }
+        if let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0) {
+            self.terminate_after(request, limit, &mut result)?;
+        }
+        after_query(&mut result)?;
+
+        normalize_sort_values_and_order(engine, scope, &request.sort, &mut result);
+        if let Some(collapse) = &parsed.collapse {
+            apply_collapse(&mut result, collapse, request.from, request.size, sec);
+        }
+        if quorix_query::joining::query_has_inner_hits(&request.query) {
+            engine.populate_inner_hits(scope, &request.query, &mut result, sec)?;
+        }
+        engine.populate_ignored_metadata(scope, &mut result, sec);
+        engine.populate_matched_queries(scope, named_queries, &mut result, sec)?;
+        let hit_count = result.response.hits.len();
+        if result.hit_extras.len() < hit_count {
+            result.hit_extras.resize_with(hit_count, || None);
+        }
+        if let Some(highlight) = &parsed.highlight {
+            let highlights = compute_highlights(
+                engine,
+                highlight,
+                &request.query,
+                &result.response.hits,
+                sec,
+            )?;
+            for (slot, extra) in result.hit_extras.iter_mut().zip(highlights) {
+                if let Some(extra) = extra {
+                    slot.get_or_insert_with(serde_json::Map::new).extend(extra);
+                }
+            }
+        }
+        if parsed.version || parsed.seq_no_primary_term {
+            for (hit, slot) in result.response.hits.iter().zip(&mut result.hit_extras) {
+                let entry = engine.hit_version(scope, hit, sec);
+                let map = slot.get_or_insert_with(serde_json::Map::new);
+                if parsed.version {
+                    map.insert(
+                        "_version".to_owned(),
+                        serde_json::json!(entry.as_ref().map_or(1, |e| e.version)),
+                    );
+                }
+                if parsed.seq_no_primary_term {
+                    map.insert(
+                        "_seq_no".to_owned(),
+                        serde_json::json!(entry.as_ref().map_or(0, |e| e.seq_no.as_i64())),
+                    );
+                    map.insert(
+                        "_primary_term".to_owned(),
+                        serde_json::json!(entry.as_ref().map_or(1, |e| e.primary_term.as_u64())),
+                    );
+                }
+            }
+        }
+        if !parsed.field_formats.is_empty() {
+            apply_field_formats(&mut result.response.hits, &parsed.field_formats);
+        }
+        result.omit_hit_id = request
+            .stored_fields
+            .as_deref()
+            .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_");
+        Ok(SearchPage {
+            result,
+            last_sort_values,
+        })
+    }
+
+    /// Limits a result to the first `limit` matching documents.
+    fn terminate_after(
+        &self,
+        request: &SearchRequest,
+        limit: u64,
+        result: &mut crate::engine::EngineSearchResult,
+    ) -> QuorixResult<()> {
+        let exceeded_total = result.response.total_hits.value > limit;
+        if !exceeded_total && result.response.hits.len() as u64 <= limit {
+            return Ok(());
+        }
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        if !request.sort.is_empty() {
+            let first_ids =
+                self.engine
+                    .first_n_matching_ids(self.scope, &request.query, cap, self.sec)?;
+            if !first_ids.is_empty() {
+                let limited = SearchRequest {
+                    query: Query::Ids(quorix_query::IdsQuery {
+                        values: first_ids,
+                        boost: 1.0,
+                    }),
+                    from: 0,
+                    size: cap,
+                    ..request.clone()
+                };
+                let mut limited = self
+                    .engine
+                    .search_scope(self.scope, &limited, self.sec, false)?;
+                limited.response.total_hits.value = limit;
+                limited.aggregations_json = result.aggregations_json.take();
+                *result = limited;
+            }
+        } else {
+            if exceeded_total {
+                result.response.total_hits.value = limit;
+            }
+            result.response.hits.truncate(cap);
+            result.hit_indices.truncate(cap);
+        }
+        result.terminated_early = true;
+        Ok(())
+    }
+}
+
+/// What a scroll keeps between two pages besides its cursor.
+struct ScrollState {
+    scope: Arc<SearchScope>,
+    parsed: ParsedSearch,
+    named_queries: Vec<(String, Query)>,
+    /// Best score of the whole result, repeated on every page.
+    max_score: Option<f32>,
+}
+
+/// Returns the next page of a scroll search.
+pub(crate) fn run_scroll(
+    engine: &SingleNodeEngine,
+    scroll_id: &str,
+    keep_alive: Option<&str>,
+    sec: &SecurityContext,
+    out: &mut Vec<u8>,
+) -> QuorixResult<()> {
+    let started = Instant::now();
+    let contexts = engine.search_contexts();
+    let cursor = contexts
+        .checkout_scroll_and_refresh(scroll_id, keep_alive, sec)?
+        .cursor;
+    let state = cursor
+        .attachment
+        .and_then(|a| a.downcast::<ScrollState>().ok())
+        .ok_or_else(|| QuorixError::ResourceNotFound {
+            resource_type: "scroll".to_owned(),
+            resource_id: scroll_id.to_owned(),
+            reason: format!("No search context found for id [{scroll_id}]"),
+        })?;
+    let mut result = if cursor.exhausted {
+        suggest_only_result(started.elapsed(), state.scope.indices.len())
+    } else {
+        let mut request = cursor.request;
+        request.search_after = cursor.last_sort_values.clone();
+        let run = SearchRun {
+            engine,
+            scope: &state.scope,
+            parsed: &state.parsed,
+            named_queries: &state.named_queries,
+            sec,
+        };
+        let page = run.execute(&request, None, true, |_| Ok(()))?;
+        let exhausted = page.result.response.hits.len() < request.size;
+        contexts.update_scroll_cursor(
+            scroll_id,
+            page.last_sort_values.or(cursor.last_sort_values),
+            exhausted,
+        );
+        page.result
+    };
+    if let Some(total) = cursor.total_hits {
+        result.response.total_hits = total;
+    }
+    result.response.max_score = state.max_score;
+    write_search_response(out, &result, false, None, Some(scroll_id));
+    Ok(())
+}
+
 pub(crate) fn run_search(
     engine: &SingleNodeEngine,
     expr: Option<&str>,
@@ -1757,7 +2117,10 @@ pub(crate) fn run_search(
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
-    let mut request: SearchRequest = parsed.request;
+    validate_search_options(&parsed, expr, params)?;
+    let typed_keys = typed_keys_requested(params);
+    let scroll = params.get("scroll");
+    let mut request: SearchRequest = parsed.request.clone();
     request.keep_full_source = parsed.highlight.is_some();
     if let Some(collapse) = &parsed.collapse
         && !request
@@ -1771,79 +2134,44 @@ pub(crate) fn run_search(
                 collapse.field.clone(),
             ));
     }
-
-    // PIT search bypasses live-index target resolution; the PIT snapshot pins its own segments.
-    if request.pit.is_some() {
-        let pit_started = Instant::now();
-        let mut result = if parsed.suggest_only {
-            suggest_only_result(pit_started.elapsed(), 1)
-        } else {
-            engine.search_with_pit_request(&request, sec)?
-        };
-        if let (Some(suggest), Some(pit)) = (&parsed.suggest, &request.pit) {
-            result.suggest_json = Some(engine.suggest_json_for_pit(
-                &pit.id,
-                suggest,
-                typed_keys_requested(params),
-                sec,
-            )?);
+    if scroll.is_some() {
+        request.track_total_hits = quorix_query::TrackTotalHits::Accurate;
+    }
+    for (name, boost) in &parsed.indices_boost {
+        // The first entry that names an index wins.
+        for index in engine
+            .resolve_search_targets(Some(name), ignore, allow)?
+            .indices
+        {
+            request.index_boosts.push((index, *boost));
         }
-        if let Some(rescore) = &parsed.rescore {
-            // Rescore on PIT is uncommon; execute against live targets when available.
-            let _ = rescore;
-        }
-        if let Some(highlight) = &parsed.highlight {
-            result.hit_extras = compute_highlights(
-                engine,
-                highlight,
-                &request.query,
-                &result.response.hits,
-                sec,
-            )?;
-        }
-        write_search_response(out, &result, parsed.omit_total, status, None);
-        return Ok(());
     }
 
-    let (local_expr, remote_cluster) = resolve_search_expression(engine, expr)?;
-    let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
-    request.index_name = resolved.indices.first().cloned().unwrap_or_default();
-
-    if let Some(aggs) = parsed.aggs.as_ref() {
-        engine.validate_agg_fielddata(&resolved.indices, aggs)?;
-    }
-    validate_query_field_types(engine, &resolved.indices, &request.query)?;
-    engine.validate_sort_specs(
-        &resolved.indices,
-        &request.sort,
-        &parsed.unmapped_sort_fields,
-    )?;
-    if let Some(collapse) = &parsed.collapse {
-        engine.validate_collapse_field(&resolved.indices, &collapse.field)?;
-        engine.validate_sort_specs(
-            &resolved.indices,
-            &[quorix_search::SortSpec::field(collapse.field.clone())],
-            &std::collections::BTreeSet::new(),
-        )?;
-    }
-    engine.validate_docvalue_fields(&resolved.indices, &request.docvalue_fields)?;
-    if request.derived.is_empty() {
-        engine.validate_script_fields(&resolved.indices, &request.script_fields)?;
-    }
+    // A point in time brings its own indices and segments.
+    let mut remote_cluster = None;
+    let scope = match &request.pit {
+        Some(pit) => {
+            let scope = engine.open_pit_scope(pit, sec)?;
+            validate_search_fields(engine, &scope.indices, &parsed, &request)?;
+            scope
+        }
+        None => {
+            let (local_expr, remote) = resolve_search_expression(engine, expr)?;
+            remote_cluster = remote;
+            let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
+            validate_search_fields(engine, &resolved.indices, &parsed, &request)?;
+            Arc::new(engine.open_search_scope(resolved)?)
+        }
+    };
+    request.index_name = scope.indices.first().cloned().unwrap_or_default();
 
     // Suggest-only request: the suggesters run, no query phase does.
     if parsed.suggest_only
         && let Some(suggest) = &parsed.suggest
-        && !params.contains_key("scroll")
     {
         let started = Instant::now();
-        let suggest_json = engine.suggest_json(
-            &resolved.indices,
-            suggest,
-            typed_keys_requested(params),
-            sec,
-        )?;
-        let mut result = suggest_only_result(started.elapsed(), resolved.indices.len());
+        let suggest_json = engine.suggest_json(&scope, suggest, typed_keys, sec)?;
+        let mut result = suggest_only_result(started.elapsed(), scope.indices.len());
         result.suggest_json = Some(suggest_json);
         write_search_response(out, &result, parsed.omit_total, status, None);
         if let Some(remote) = remote_cluster {
@@ -1852,64 +2180,8 @@ pub(crate) fn run_search(
         return Ok(());
     }
 
-    // Scroll request: pin the snapshot and return the first batch plus `_scroll_id`.
-    if let Some(keep_alive) = params.get("scroll") {
-        let (scroll_id, response, shards_total) =
-            engine.create_scroll_search(&resolved.indices, &request, keep_alive, sec)?;
-        let hit_indices: Vec<String> = response.hits.iter().map(|h| h.index.clone()).collect();
-        let result = crate::engine::EngineSearchResult {
-            response,
-            hit_indices,
-            shards_total,
-            aggregations_json: None,
-            pipeline_telemetry: None,
-            hit_extras: Vec::new(),
-            terminated_early: false,
-            omit_hit_id: false,
-            suggest_json: match &parsed.suggest {
-                Some(suggest) => Some(engine.suggest_json(
-                    &resolved.indices,
-                    suggest,
-                    typed_keys_requested(params),
-                    sec,
-                )?),
-                None => None,
-            },
-        };
-        write_search_response(out, &result, parsed.omit_total, status, Some(&scroll_id));
-        return Ok(());
-    }
-
-    // Resolve effective search pipeline (`?search_pipeline=` > `index.search.default_pipeline`).
-    // Explicit `_none` disables the index default pipeline.
-    let active_pipeline = match parsed.search_pipeline.as_deref() {
-        Some("_none") => None,
-        Some(id) => {
-            let p =
-                engine
-                    .get_search_pipeline(id)
-                    .ok_or_else(|| QuorixError::ResourceNotFound {
-                        resource_type: "search_pipeline".to_owned(),
-                        resource_id: id.to_owned(),
-                        reason: format!("search pipeline [{id}] is missing"),
-                    })?;
-            Some(p)
-        }
-        None => match engine.resolve_default_search_pipeline(&resolved.indices) {
-            Some(id) if id != "_none" => {
-                let p = engine.get_search_pipeline(&id).ok_or_else(|| {
-                    QuorixError::ResourceNotFound {
-                        resource_type: "search_pipeline".to_owned(),
-                        resource_id: id.clone(),
-                        reason: format!("search pipeline [{id}] is missing"),
-                    }
-                })?;
-                Some(p)
-            }
-            _ => None,
-        },
-    };
-
+    let active_pipeline =
+        active_search_pipeline(engine, parsed.search_pipeline.as_deref(), &scope.indices)?;
     let want_telemetry = parsed.verbose_pipeline || parsed.profile;
     let mut telemetry = active_pipeline
         .as_ref()
@@ -1931,16 +2203,6 @@ pub(crate) fn run_search(
         }
     }
 
-    let original_from = request.from;
-    let original_size = request.size;
-    let collapse_active = parsed.collapse.is_some();
-    if collapse_active {
-        request.from = 0;
-        request.size = request.max_result_window;
-    }
-    let highlight_query = request.query.clone();
-    let response_sort = request.sort.clone();
-
     let request_cache_param_allows = params
         .get("request_cache")
         .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
@@ -1951,7 +2213,7 @@ pub(crate) fn run_search(
         && is_agg_or_count_only
         && request_cache_param_allows
         && !request.explain
-        && params.get("scroll").is_none()
+        && scroll.is_none()
         && request.pit.is_none()
         && !parsed.profile
         && !parsed.verbose_pipeline
@@ -1964,7 +2226,7 @@ pub(crate) fn run_search(
         && sec.masking.is_empty();
     let request_cache_key = if request_cache_eligible {
         engine
-            .request_cache_snapshot(&resolved.indices)?
+            .request_cache_snapshot(&scope)
             .map(|shard_generations| {
                 use std::fmt::Write as _;
                 let mut query_params = String::new();
@@ -1994,23 +2256,25 @@ pub(crate) fn run_search(
     }
 
     let search_started = Instant::now();
-    let mut result = engine.search_with_filters_and_aggs_with_security(
-        &resolved,
-        &request,
-        parsed.aggs.as_ref(),
-        parsed.post_filter.as_ref(),
+    let named_queries = if effective_body.windows(7).any(|w| w == b"\"_name\"") {
+        extract_named_queries(effective_body)
+    } else {
+        Vec::new()
+    };
+    let run = SearchRun {
+        engine,
+        scope: &scope,
+        parsed: &parsed,
+        named_queries: &named_queries,
         sec,
-    )?;
-    if let Some(suggest) = &parsed.suggest {
-        result.suggest_json = Some(engine.suggest_json(
-            &resolved.indices,
-            suggest,
-            typed_keys_requested(params),
-            sec,
-        )?);
-    }
-
-    if let Some(ref pipeline) = active_pipeline {
+    };
+    let SearchPage {
+        mut result,
+        last_sort_values,
+    } = run.execute(&request, parsed.aggs.as_ref(), scroll.is_some(), |result| {
+        let Some(pipeline) = &active_pipeline else {
+            return Ok(());
+        };
         let neural = engine.effective_neural_provider();
         pipeline.execute_response_processors_with_neural(
             &mut result.response,
@@ -2025,164 +2289,50 @@ pub(crate) fn run_search(
             .iter()
             .map(|h| h.index.clone())
             .collect();
-        result.pipeline_telemetry = telemetry;
+        result.pipeline_telemetry = telemetry.take();
+        Ok(())
+    })?;
+    if let Some(suggest) = &parsed.suggest {
+        result.suggest_json = Some(engine.suggest_json(&scope, suggest, typed_keys, sec)?);
     }
-
-    normalize_sort_values_and_order(engine, &resolved, &response_sort, &mut result);
-    if let Some(rescore) = &parsed.rescore {
-        apply_rescore(engine, &resolved, &request, rescore, sec, &mut result)?;
-    }
-    if let Some(collapse) = &parsed.collapse {
-        apply_collapse(&mut result, collapse, original_from, original_size, sec);
-    }
-    if quorix_query::joining::query_has_inner_hits(&request.query) {
-        engine.populate_inner_hits(&resolved, &request.query, &mut result, sec)?;
-    }
-    engine.populate_ignored_metadata(&mut result, sec);
-    if body.windows(7).any(|w| w == b"\"_name\"") {
-        let named = extract_named_queries(body);
-        if !named.is_empty() {
-            engine.populate_matched_queries(&resolved, &named, &mut result, sec);
-        }
-    }
-    if let Some(highlight) = &parsed.highlight {
-        let highlights = compute_highlights(
-            engine,
-            highlight,
-            &highlight_query,
-            &result.response.hits,
-            sec,
-        )?;
-        if result.hit_extras.len() < highlights.len() {
-            result.hit_extras.resize_with(highlights.len(), || None);
-        }
-        for (idx, hl) in highlights.into_iter().enumerate() {
-            if let Some(extra) = hl {
-                match result.hit_extras.get_mut(idx).and_then(Option::as_mut) {
-                    Some(existing) => existing.extend(extra),
-                    None => result.hit_extras[idx] = Some(extra),
-                }
-            }
-        }
-    }
-
-    if !parsed.indices_boost.is_empty() {
-        let mut new_max: Option<f32> = None;
-        for (idx, hit) in result.response.hits.iter_mut().enumerate() {
-            let hit_index = result
-                .hit_indices
-                .get(idx)
-                .map_or(hit.index.as_str(), String::as_str);
-            if let Some((_, boost)) = parsed
-                .indices_boost
-                .iter()
-                .find(|(name, _)| name == hit_index)
-                && let Some(score) = hit.score.as_mut()
-            {
-                *score *= *boost;
-                new_max = Some(new_max.map_or(*score, |m| m.max(*score)));
-            } else if let Some(score) = hit.score {
-                new_max = Some(new_max.map_or(score, |m| m.max(score)));
-            }
-        }
-        if result.response.max_score.is_some() {
-            result.response.max_score = new_max;
-        }
-    }
-
-    if parsed.version || parsed.seq_no_primary_term {
-        let hit_len = result.response.hits.len();
-        if result.hit_extras.len() < hit_len {
-            result.hit_extras.resize_with(hit_len, || None);
-        }
-        for (idx, hit) in result.response.hits.iter().enumerate() {
-            let hit_index = result
-                .hit_indices
-                .get(idx)
-                .map_or(hit.index.as_str(), String::as_str);
-            let snap = engine
-                .get_doc_with_security(hit_index, &hit.id, false, false, sec)
-                .ok()
-                .flatten();
-            let version = snap.as_ref().map_or(1u64, |d| d.version);
-            let seq_no = snap.as_ref().map_or(0i64, |d| d.seq_no);
-            let primary_term = snap.as_ref().map_or(1u64, |d| d.primary_term);
-            let map = result.hit_extras[idx].get_or_insert_with(serde_json::Map::new);
-            if parsed.version {
-                map.insert("_version".to_owned(), serde_json::json!(version));
-            }
-            if parsed.seq_no_primary_term {
-                map.insert("_seq_no".to_owned(), serde_json::json!(seq_no));
-                map.insert("_primary_term".to_owned(), serde_json::json!(primary_term));
-            }
-        }
-    }
-
     if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
         *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;
-    }
-
-    if params
-        .get("typed_keys")
-        .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
-        && let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref())
-    {
-        *json = apply_typed_keys_to_aggregations(json, tree)?;
-    }
-
-    if !parsed.field_formats.is_empty() {
-        apply_field_formats(&mut result.response.hits, &parsed.field_formats);
-    }
-    if let Some(limit) = parsed.terminate_after
-        && limit > 0
-    {
-        let exceeded_total = result.response.total_hits.value > limit;
-        let exceeded_hits = (result.response.hits.len() as u64) > limit;
-        if exceeded_total || exceeded_hits {
-            result.terminated_early = true;
-            let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-            if !request.sort.is_empty()
-                && let Ok(first_ids) =
-                    engine.first_n_matching_ids(&resolved, &request.query, cap, sec)
-                && !first_ids.is_empty()
-            {
-                let mut re_req = request.clone();
-                re_req.query = Query::Ids(quorix_query::IdsQuery {
-                    values: first_ids,
-                    boost: 1.0,
-                });
-                re_req.from = 0;
-                re_req.size = cap;
-                if let Ok(mut re_res) =
-                    engine.search_with_filters_with_security(&resolved, &re_req, sec)
-                {
-                    re_res.terminated_early = true;
-                    re_res.response.total_hits.value = limit;
-                    re_res.aggregations_json = result.aggregations_json.take();
-                    re_res.pipeline_telemetry = result.pipeline_telemetry.take();
-                    result = re_res;
-                    normalize_sort_values_and_order(engine, &resolved, &response_sort, &mut result);
-                }
-            } else {
-                if exceeded_total {
-                    result.response.total_hits.value = limit;
-                }
-                result.response.hits.truncate(cap);
-                result.hit_indices.truncate(cap);
-                result.hit_extras.truncate(cap);
-            }
+        if typed_keys {
+            *json = apply_typed_keys_to_aggregations(json, tree)?;
         }
     }
-    if request
-        .stored_fields
-        .as_deref()
-        .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_")
-    {
-        result.omit_hit_id = true;
-    }
+
+    let scroll_id = match scroll {
+        Some(keep_alive) => {
+            let cursor = quorix_search::ScrollCursorState {
+                last_sort_values,
+                exhausted: result.response.hits.len() < request.size,
+                total_hits: Some(result.response.total_hits),
+                attachment: Some(Arc::new(ScrollState {
+                    scope: Arc::clone(&scope),
+                    parsed: ParsedSearch {
+                        aggs: None,
+                        suggest: None,
+                        ..parsed.clone()
+                    },
+                    named_queries,
+                    max_score: result.response.max_score,
+                })),
+                request: request.clone(),
+            };
+            Some(engine.register_scroll(&scope, keep_alive, cursor, sec)?)
+        }
+        None => None,
+    };
 
     let response_start = out.len();
-    write_search_response(out, &result, parsed.omit_total, status, None);
+    write_search_response(
+        out,
+        &result,
+        parsed.omit_total,
+        status,
+        scroll_id.as_deref(),
+    );
     if let Some(key) = request_cache_key {
         engine.put_request_cache(
             key,
@@ -2206,10 +2356,10 @@ pub(crate) fn run_search(
             .top_queries_tracker()
             .record(quorix_plugins::QueryObservation {
                 timestamp_ms,
-                indices: resolved.indices.clone(),
+                indices: scope.indices.clone(),
                 search_type: "query_then_fetch".to_owned(),
                 node_id: "quorix-node-1".to_owned(),
-                total_shards: resolved.indices.len().max(1) as u64,
+                total_shards: scope.indices.len().max(1) as u64,
                 source,
                 measurements: quorix_plugins::QueryMeasurements {
                     latency_ns: elapsed_ns.max(1),

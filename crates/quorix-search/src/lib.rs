@@ -47,7 +47,7 @@ pub use by_query::{
     UNLIMITED_RPS, UpdateByQueryRequest, doc_in_slice, normalize_rps, plan_slices,
     resolve_slice_count,
 };
-pub use coordinator::LocalSearchCoordinator;
+pub use coordinator::{LocalSearchCoordinator, SearchGroup};
 pub use derived::{
     DerivedQueryResult, DerivedStatsAgg, agg_derived_histogram, agg_derived_stats,
     agg_derived_terms, eval_derived_for_doc, execute_derived_query_on_segment,
@@ -72,8 +72,8 @@ pub use pit::{
 };
 pub use request::{
     CountRequest, DEFAULT_MAX_RESULT_WINDOW, DEFAULT_SEARCH_SIZE, DocValueFieldSpec,
-    NestedSortSpec, PitReference, ScriptSortSpec, ScriptSortType, SearchRequest, SortField,
-    SortMissing, SortMode, SortOrder, SortSpec, SourceFilter,
+    NestedSortSpec, PitReference, RescoreClause, RescoreMode, ScriptSortSpec, ScriptSortType,
+    SearchRequest, SortField, SortMissing, SortMode, SortOrder, SortSpec, SourceFilter,
 };
 pub use response::{
     CountResponse, FieldValue, ScoreExplanation, SearchHitDocument, SearchResponse, SortValue,
@@ -85,8 +85,8 @@ pub use scroll::{
 pub use snapshot_registry::{
     ClockFn, ContextOwner, DEFAULT_MAX_OPEN_SCROLL_CONTEXTS, DEFAULT_MAX_PIT_CONTEXTS,
     HIGH_DISK_WATERMARK_RATIO, PinnedSnapshot, PitSnapshotMeta, ScrollCheckout, ScrollCursorState,
-    SnapshotContextRegistry, SnapshotRegistryConfig, SweepResult, TtlSweeperHandle,
-    WatermarkEvictionResult, parse_keep_alive, system_now_ms,
+    SnapshotAttachment, SnapshotContextRegistry, SnapshotRegistryConfig, SweepResult,
+    TtlSweeperHandle, WatermarkEvictionResult, parse_keep_alive, system_now_ms,
 };
 pub use sort::{
     SortCandidate, compare_candidates, compare_sort_value, effective_sort_specs,

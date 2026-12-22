@@ -16,8 +16,8 @@ use quorix_query::{
 };
 use quorix_search::request::GeoDistanceSortSpec;
 use quorix_search::{
-    CountRequest, DocValueFieldSpec, PitReference, SearchRequest, SortField, SortMissing, SortMode,
-    SortOrder, SortSpec, SortValue, SourceFilter,
+    CountRequest, DocValueFieldSpec, PitReference, RescoreClause, RescoreMode, SearchRequest,
+    SortField, SortMissing, SortMode, SortOrder, SortSpec, SortValue, SourceFilter,
 };
 
 use crate::engine::{DEFAULT_BOOL_MAX_CLAUSE_COUNT, EngineCountResult, EngineSearchResult};
@@ -33,6 +33,8 @@ pub struct ParsedSearch {
     pub request: SearchRequest,
     /// `track_total_hits: false` — omit `hits.total` from the response.
     pub omit_total: bool,
+    /// The request limits or disables total hit counting.
+    pub limited_total: bool,
     /// Optional parsed aggregation tree (`aggs` / `aggregations`).
     pub aggs: Option<AggTree>,
     /// Optional `post_filter` applied to hits without filtering aggregations.
@@ -47,8 +49,6 @@ pub struct ParsedSearch {
     pub highlight: Option<quorix_query::HighlightRequest>,
     /// Parsed top-level `collapse` configuration.
     pub collapse: Option<CollapseSpec>,
-    /// Parsed top-level `rescore` configuration.
-    pub rescore: Option<RescoreSpec>,
     /// Sort fields carrying an explicit `unmapped_type` override.
     pub unmapped_sort_fields: std::collections::BTreeSet<String>,
     /// Whether `version: true` was requested.
@@ -90,21 +90,6 @@ pub struct InnerHitsSpec {
     pub sort: Vec<SortSpec>,
     /// Optional `_source` filter.
     pub source_filter: Option<SourceFilter>,
-}
-
-/// Top-level `rescore` clause.
-#[derive(Debug, Clone)]
-pub struct RescoreSpec {
-    /// Number of top hits rescored (default 10).
-    pub window_size: usize,
-    /// Rescore query.
-    pub rescore_query: Query,
-    /// Weight applied to the original query score (default 1.0).
-    pub query_weight: f32,
-    /// Weight applied to the rescore query score (default 1.0).
-    pub rescore_query_weight: f32,
-    /// Score combination mode (`total`, `max`, `min`, `multiply`, `avg`).
-    pub score_mode: String,
 }
 
 /// Result of parsing a `_count` request.
@@ -571,60 +556,91 @@ fn parse_collapse_value(
     Ok(spec)
 }
 
-fn parse_rescore_value(value: &ArenaValue<'_>) -> QuorixResult<RescoreSpec> {
-    let obj = match value {
-        ArenaValue::Object(obj) => obj,
-        ArenaValue::Array(items) => {
-            let last = items
-                .iter()
-                .last()
-                .ok_or_else(|| parse_err("[rescore] array must not be empty"))?;
-            let ArenaValue::Object(obj) = last else {
-                return Err(parse_err("[rescore] entries must be objects"));
-            };
-            obj
-        }
-        _ => return Err(parse_err("[rescore] must be an object or array")),
+/// Parses `rescore`: one clause or an array of clauses that run one after the other.
+fn parse_rescore_value(value: &ArenaValue<'_>) -> QuorixResult<Vec<RescoreClause>> {
+    match value {
+        ArenaValue::Array(items) => items.iter().map(parse_rescore_clause).collect(),
+        other => Ok(vec![parse_rescore_clause(other)?]),
+    }
+}
+
+fn parse_rescore_clause(value: &ArenaValue<'_>) -> QuorixResult<RescoreClause> {
+    let ArenaValue::Object(obj) = value else {
+        return Err(parse_err("[rescore] must be an object or array"));
     };
-    let window_size = obj
-        .get("window_size")
-        .and_then(ArenaValue::as_number)
-        .and_then(|n| n.as_u64())
-        .unwrap_or(10) as usize;
-    let query_val = obj
-        .get("query")
-        .ok_or_else(|| parse_err("[rescore] requires [query]"))?;
-    let ArenaValue::Object(query_obj) = query_val else {
+    let mut window_size = 10_usize;
+    let mut query: Option<&ArenaValue<'_>> = None;
+    for entry in obj.iter() {
+        match (entry.key, &entry.value) {
+            ("window_size", value) => {
+                window_size = scalar_number(value)
+                    .and_then(|n| usize::try_from(n as i64).ok())
+                    .ok_or_else(|| parse_err("[window_size] must be a non-negative integer"))?;
+            }
+            ("query", value) => query = Some(value),
+            (other, ArenaValue::Object(_)) => {
+                return Err(parse_err(format!("unknown field [{other}]")));
+            }
+            (other, _) => {
+                return Err(parse_err(format!("rescore doesn't support [{other}]")));
+            }
+        }
+    }
+    let Some(query) = query else {
+        return Err(parse_err("missing rescore type"));
+    };
+    let ArenaValue::Object(query_obj) = query else {
         return Err(parse_err("[rescore.query] must be an object"));
     };
-    let rescore_q = query_obj
-        .get("rescore_query")
-        .ok_or_else(|| parse_err("[rescore.query] requires [rescore_query]"))?;
-    let mut qbytes = Vec::new();
-    crate::json_out::write_arena_value(&mut qbytes, rescore_q);
-    let rescore_query = parse_query_bytes_compat(&qbytes)?;
-    let query_weight = query_obj
-        .get("query_weight")
-        .and_then(ArenaValue::as_number)
-        .and_then(|n| n.as_f64())
-        .unwrap_or(1.0) as f32;
-    let rescore_query_weight = query_obj
-        .get("rescore_query_weight")
-        .and_then(ArenaValue::as_number)
-        .and_then(|n| n.as_f64())
-        .unwrap_or(1.0) as f32;
-    let score_mode = query_obj
-        .get("score_mode")
-        .and_then(ArenaValue::as_str)
-        .unwrap_or("total")
-        .to_owned();
-    Ok(RescoreSpec {
+    let mut rescore_query = None;
+    let mut query_weight = 1.0_f32;
+    let mut rescore_query_weight = 1.0_f32;
+    let mut score_mode = RescoreMode::Total;
+    for entry in query_obj.iter() {
+        let weight = || {
+            scalar_number(&entry.value)
+                .map(|n| n as f32)
+                .ok_or_else(|| parse_err(format!("[query] failed to parse field [{}]", entry.key)))
+        };
+        match entry.key {
+            "rescore_query" => {
+                let mut bytes = Vec::new();
+                write_arena_value(&mut bytes, &entry.value);
+                rescore_query = Some(parse_query_bytes_compat(&bytes)?);
+            }
+            "query_weight" => query_weight = weight()?,
+            "rescore_query_weight" => rescore_query_weight = weight()?,
+            "score_mode" => {
+                let name = entry.value.as_str().unwrap_or_default();
+                score_mode = match name.to_ascii_lowercase().as_str() {
+                    "total" => RescoreMode::Total,
+                    "multiply" => RescoreMode::Multiply,
+                    "avg" => RescoreMode::Avg,
+                    "max" => RescoreMode::Max,
+                    "min" => RescoreMode::Min,
+                    _ => return Err(illegal(format!("illegal score_mode [{name}]"))),
+                };
+            }
+            other => return Err(parse_err(format!("[query] unknown field [{other}]"))),
+        }
+    }
+    Ok(RescoreClause {
         window_size,
-        rescore_query,
+        query: rescore_query
+            .ok_or_else(|| parse_err("[rescore.query] requires [rescore_query]"))?,
         query_weight,
         rescore_query_weight,
         score_mode,
     })
+}
+
+/// Number of a JSON number or numeric string.
+fn scalar_number(value: &ArenaValue<'_>) -> Option<f64> {
+    match value {
+        ArenaValue::Number(n) => n.as_f64(),
+        ArenaValue::Str(s) => s.parse().ok(),
+        _ => None,
+    }
 }
 
 fn parse_url_sort(raw: &str) -> QuorixResult<Vec<SortSpec>> {
@@ -1021,7 +1037,6 @@ pub fn parse_search_request_with_limit(
     let mut profile = false;
     let mut highlight: Option<quorix_query::HighlightRequest> = None;
     let mut collapse: Option<CollapseSpec> = None;
-    let mut rescore: Option<RescoreSpec> = None;
     let mut unmapped_sort_fields: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut source_explicit = false;
@@ -1031,9 +1046,11 @@ pub fn parse_search_request_with_limit(
     let mut field_formats: Vec<(String, String)> = Vec::new();
     let mut terminate_after: Option<u64> = None;
     let mut suggest: Option<quorix_search::SuggestRequest> = None;
+    let mut total_in_body = false;
     if !trimmed.is_empty() {
         let doc = parse_document_dedup(trimmed, &mut pool)?;
         source_explicit = doc.root.get("_source").is_some();
+        total_in_body = doc.root.get("track_total_hits").is_some();
         apply_body(
             &doc.root,
             &mut request,
@@ -1089,7 +1106,7 @@ pub fn parse_search_request_with_limit(
             collapse = Some(parse_collapse_value(value, &mut unmapped_sort_fields)?);
         }
         if let Some(value) = doc.root.get("rescore") {
-            rescore = Some(parse_rescore_value(value)?);
+            request.rescore = parse_rescore_value(value)?;
         }
         if let Some(value) = doc.root.get("suggest") {
             suggest = Some(parse_suggest_value(value)?);
@@ -1150,9 +1167,12 @@ pub fn parse_search_request_with_limit(
     if let Some(v) = params.get("terminate_after") {
         terminate_after = Some(parse_usize_param("terminate_after", v)? as u64);
     }
+    let limited_total = (total_in_body || params.contains_key("track_total_hits"))
+        && request.track_total_hits != TrackTotalHits::Accurate;
     Ok(ParsedSearch {
         request,
         omit_total,
+        limited_total,
         aggs,
         post_filter,
         search_pipeline,
@@ -1160,7 +1180,6 @@ pub fn parse_search_request_with_limit(
         profile,
         highlight,
         collapse,
-        rescore,
         unmapped_sort_fields,
         version,
         seq_no_primary_term,
