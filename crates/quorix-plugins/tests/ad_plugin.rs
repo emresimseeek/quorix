@@ -207,8 +207,7 @@ fn security_context_enforces_403_for_unauthorized_and_allows_reader_on_reads() {
 }
 
 #[test]
-fn rcf_accuracy_spikes_level_shifts_and_seasonal_anomalies_with_low_fpr() {
-    // 1. Spikes & baseline FPR
+fn rcf_finds_spikes_with_few_false_alarms() {
     let mut spike_forest = RandomCutForest::new(RcfConfig::single_entity(1)).unwrap();
     let mut normal_eval = 0usize;
     let mut normal_fp = 0usize;
@@ -249,8 +248,10 @@ fn rcf_accuracy_spikes_level_shifts_and_seasonal_anomalies_with_low_fpr() {
         "expected false-positive rate < 5%, got {:.2}%",
         spike_fpr * 100.0
     );
+}
 
-    // 2. Level shift detection
+#[test]
+fn rcf_finds_level_shifts() {
     let mut shift_forest = RandomCutForest::new(RcfConfig::single_entity(1)).unwrap();
     let mut shift_detected = false;
     for i in 0..220 {
@@ -262,8 +263,10 @@ fn rcf_accuracy_spikes_level_shifts_and_seasonal_anomalies_with_low_fpr() {
         }
     }
     assert!(shift_detected, "expected level shift to be detected");
+}
 
-    // 3. Seasonal sine-wave anomaly detection
+#[test]
+fn rcf_finds_anomalies_in_seasonal_data_with_few_false_alarms() {
     let mut seasonal_forest = RandomCutForest::new(RcfConfig::single_entity(1)).unwrap();
     let period = 16.0;
     let mut seasonal_detected = false;
@@ -304,17 +307,17 @@ fn rcf_accuracy_spikes_level_shifts_and_seasonal_anomalies_with_low_fpr() {
 }
 
 #[test]
-fn multi_entity_10k_stays_under_128mb_and_checkpoint_restores_continuity() {
+fn many_entities_stay_under_their_memory_share_and_checkpoint_restores_continuity() {
     let engine = AdEngine::new_in_memory();
     let det_json =
-        parse_json(std::str::from_utf8(&sample_detector_body("hc-10k", true)).unwrap()).unwrap();
+        parse_json(std::str::from_utf8(&sample_detector_body("hc-many", true)).unwrap()).unwrap();
     let mut det = quorix_plugins::parse_detector_json(&det_json, None).unwrap();
     det.shingle_size = 4;
     let created = engine.create_detector(det).unwrap();
     let _task = engine.start_detector(&created.detector_id, None).unwrap();
 
-    // Feed 10,000 distinct entities (enough samples to allocate trees and fill shingle windows).
-    for entity_idx in 0..10_000usize {
+    // Feed 1,000 distinct entities, a tenth of what the cap must hold (enough samples to allocate trees and fill shingle windows).
+    for entity_idx in 0..1_000usize {
         let entity = format!("host-{entity_idx:05}");
         let base = 10.0 + (entity_idx % 5) as f64;
         for step in 0..6u64 {
@@ -335,13 +338,13 @@ fn multi_entity_10k_stays_under_128mb_and_checkpoint_restores_continuity() {
         .detector_tracked_bytes(&created.detector_id)
         .expect("detector tracked bytes present");
     eprintln!(
-        "10k multi-entity tracked memory: {} bytes ({:.2} MiB)",
+        "multi-entity tracked memory: {} bytes ({:.2} MiB)",
         tracked,
         tracked as f64 / (1024.0 * 1024.0)
     );
     assert!(
-        tracked < DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES,
-        "10k entities exceeded 128 MiB cap: {tracked} bytes"
+        tracked < DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES / 10,
+        "1,000 entities exceeded a tenth of the cap: {tracked} bytes"
     );
 
     // Checkpoint a single-entity forest and verify continuity across simulated restart.

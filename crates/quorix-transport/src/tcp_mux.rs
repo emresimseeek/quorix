@@ -355,6 +355,36 @@ struct StreamInner {
     local_started: bool,
 }
 
+impl StreamInner {
+    /// Copies received bytes into `buf`; `Some(Ok(0))` is the end of the stream, `None` means that
+    /// nothing has arrived yet.
+    ///
+    /// A peer that answers early cancels the stream right after its answer, so what it sent
+    /// before the cancellation is still delivered. After a cancellation on this side nothing is.
+    fn poll_read(&mut self, buf: &mut [u8]) -> Option<QuorixResult<usize>> {
+        if let Some(code) = self.cancelled
+            && (self.local_cancel_sent || (self.inbound.is_empty() && !self.inbound_finished))
+        {
+            return Some(Err(cancel_error(code)));
+        }
+        if !self.inbound.is_empty() {
+            let n = buf.len().min(self.inbound.len());
+            let (front, back) = self.inbound.as_slices();
+            let first = n.min(front.len());
+            buf[..first].copy_from_slice(&front[..first]);
+            buf[first..n].copy_from_slice(&back[..n - first]);
+            self.inbound.drain(..n);
+            return Some(Ok(n));
+        }
+        if self.inbound_finished {
+            return Some(Ok(0));
+        }
+        self.closed
+            .as_ref()
+            .map(|reason| Err(io_error(format!("TCP+TLS stream closed: {reason}"))))
+    }
+}
+
 struct StreamState {
     inner: Mutex<StreamInner>,
     notify: Notify,
@@ -699,31 +729,12 @@ impl MuxStream {
             let notified = self.state.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let mut inner = self.state.lock();
-                if let Some(code) = inner.cancelled {
-                    return Err(cancel_error(code));
-                }
-                if !inner.inbound.is_empty() {
-                    let n = buf.len().min(inner.inbound.len());
-                    let (front, back) = inner.inbound.as_slices();
-                    if n <= front.len() {
-                        buf[..n].copy_from_slice(&front[..n]);
-                    } else {
-                        let first = front.len();
-                        buf[..first].copy_from_slice(front);
-                        buf[first..n].copy_from_slice(&back[..n - first]);
-                    }
-                    inner.inbound.drain(..n);
-                    drop(inner);
-                    break (n, u32::try_from(n).unwrap_or(u32::MAX));
-                }
-                if inner.inbound_finished {
+            if let Some(outcome) = self.state.lock().poll_read(buf) {
+                let n = outcome?;
+                if n == 0 {
                     return Ok(0);
                 }
-                if let Some(reason) = &inner.closed {
-                    return Err(io_error(format!("TCP+TLS stream closed: {reason}")));
-                }
+                break (n, u32::try_from(n).unwrap_or(u32::MAX));
             }
             notified.await;
         };
@@ -1573,6 +1584,30 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(decode_mux_frame(&trailing).is_err());
+    }
+
+    #[test]
+    fn what_the_peer_sent_before_it_cancelled_is_still_read() {
+        let state = StreamState::new(1024);
+        let mut inner = state.lock();
+        let mut buf = [0u8; 2];
+        assert!(inner.poll_read(&mut buf).is_none());
+
+        inner.inbound.extend([1, 2, 3]);
+        inner.cancelled = Some(MUX_ERR_CANCELLED);
+        assert_eq!(inner.poll_read(&mut buf).expect("data").expect("ok"), 2);
+        assert_eq!(buf, [1, 2]);
+        assert_eq!(inner.poll_read(&mut buf).expect("data").expect("ok"), 1);
+        assert!(inner.poll_read(&mut buf).expect("cancelled").is_err());
+
+        // The end of the answer counts too.
+        inner.inbound_finished = true;
+        assert_eq!(inner.poll_read(&mut buf).expect("end").expect("ok"), 0);
+
+        // A cancellation on this side drops everything.
+        inner.inbound.push_back(4);
+        inner.local_cancel_sent = true;
+        assert!(inner.poll_read(&mut buf).expect("cancelled").is_err());
     }
 
     #[test]

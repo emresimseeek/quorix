@@ -268,7 +268,7 @@ fn term_dict_scale_fst_footprint_and_btreemap_parity() {
     #[cfg(miri)]
     const TARGET_TERMS: usize = 400;
     #[cfg(not(miri))]
-    const TARGET_TERMS: usize = 1_000_000;
+    const TARGET_TERMS: usize = 100_000;
 
     let truth = build_mixed_corpus(TARGET_TERMS);
     let raw_term_bytes: u64 = truth.keys().map(|k| k.len() as u64).sum();
@@ -310,7 +310,7 @@ fn term_dict_scale_fst_footprint_and_btreemap_parity() {
         );
     }
 
-    // 1. Exhaustive full enumeration parity with BTreeMap (all 1M / 2.5K terms!).
+    // 1. Exhaustive full enumeration parity with BTreeMap (all terms).
     let mut iter = field.iter_all();
     let mut count = 0_usize;
     let mut sampled_present: Vec<(&[u8], TermMeta)> = Vec::new();

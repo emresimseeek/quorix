@@ -23,8 +23,10 @@ fn test_raft_config(cluster_name: &str) -> Arc<Config> {
         Config {
             cluster_name: cluster_name.to_owned(),
             heartbeat_interval: 50,
-            election_timeout_min: 150,
-            election_timeout_max: 300,
+            // No test here waits for an election, so a busy machine must not start one: the node that
+            // initializes the cluster is elected at once and stays the leader.
+            election_timeout_min: 30_000,
+            election_timeout_max: 60_000,
             ..Default::default()
         }
         .validate()

@@ -42,8 +42,10 @@ fn test_raft_config(cluster_name: &str) -> Arc<Config> {
         Config {
             cluster_name: cluster_name.to_owned(),
             heartbeat_interval: 40,
-            election_timeout_min: 120,
-            election_timeout_max: 240,
+            // No test here waits for an election, so a busy machine must not start one: the node that
+            // initializes the cluster is elected at once and stays the leader.
+            election_timeout_min: 30_000,
+            election_timeout_max: 60_000,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(200),
             max_in_snapshot_log_to_keep: 0,
             purge_batch_size: 1,
@@ -199,7 +201,7 @@ async fn boot_three_node_cluster(
         .await
         .expect("initialize 3-node cluster");
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(60)).await;
     (router, nodes, leader_idx)
 }
 
@@ -300,7 +302,16 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
         nodes.push(node);
     }
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
+    // The nodes start from a snapshot, so nobody initializes the cluster and gets elected. Node 1
+    // wrote the log of term 1 but has no stored vote, it could not lead that term again.
+    nodes[1]
+        .0
+        .raft()
+        .trigger()
+        .elect(false)
+        .await
+        .expect("start an election");
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(60)).await;
     let leader = Arc::clone(&nodes[leader_idx].0);
     assert_eq!(leader.current_state().index_count(), 5_000);
 
@@ -357,7 +368,7 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
     assert_eq!(after_metrics.current_term, initial_term);
 
     // Wait briefly for node 4 state machine publication and verify exact 5,000-index parity.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while node4.0.current_state().index_count() != 5_000 {
         assert!(
             Instant::now() < deadline,
@@ -483,7 +494,7 @@ async fn graceful_leader_step_down_hands_off_cleanly() {
         .expect("create initial index");
 
     let outcome = old_leader
-        .graceful_step_down(Duration::from_millis(500))
+        .graceful_step_down(Duration::from_secs(30))
         .await
         .expect("graceful_step_down should succeed");
 
@@ -596,7 +607,7 @@ async fn bootstrap_discovery_initializes_once_and_refuses_double_bootstrap() {
         }
     );
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(60)).await;
     nodes[leader_idx]
         .0
         .apply_delta(make_create_index_delta(42))

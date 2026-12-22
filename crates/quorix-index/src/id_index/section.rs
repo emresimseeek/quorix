@@ -2214,9 +2214,15 @@ mod tests {
         let reader = IdPrimaryIndexReader::open(bytes).expect("open");
         assert_eq!(reader.entry_count() as usize, n);
         reader.verify_integrity().expect("integrity");
-        for i in 0..n {
+        let expected_of = |i: usize| entry(i as u32, (i as u64 % 5) + 1, i as u64 + 1, 1);
+        // Every random access unpacks a whole block: probe both sides of the block edges and a
+        // spread of ids, the walk below compares the rest.
+        let block = reader.header().v2_block_entries();
+        for i in
+            (0..n).filter(|i| i % block == 0 || (i + 1) % block == 0 || i % 61 == 0 || i + 1 == n)
+        {
             let id = id_of(i);
-            let expected = entry(i as u32, (i as u64 % 5) + 1, i as u64 + 1, 1);
+            let expected = expected_of(i);
             assert_eq!(reader.try_lookup(&id).expect("lookup"), Some(expected));
             assert_eq!(
                 reader.get_by_index(i).expect("by index"),
@@ -2225,6 +2231,9 @@ mod tests {
         }
         let iterated = reader.iter().collect::<Result<Vec<_>, _>>().expect("iter");
         assert_eq!(iterated.len(), n);
+        for (i, (id, found)) in iterated.iter().enumerate() {
+            assert_eq!((id.to_string(), *found), (id_of(i), expected_of(i)));
+        }
         let offsets = reader.build_doc_id_offset_table(n as u32).expect("offsets");
         assert_eq!(offsets.len(), n);
     }

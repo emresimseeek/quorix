@@ -43,11 +43,12 @@ fn raft_node(node: &ClusterNode) -> QuorixRaftNode {
     )
 }
 
-fn fast_timing() -> RaftTimingConfig {
+fn test_timing() -> RaftTimingConfig {
     RaftTimingConfig {
         heartbeat_ms: 50,
-        election_timeout_min_ms: 150,
-        election_timeout_max_ms: 300,
+        // Elections are started by the tests, never by a busy machine.
+        election_timeout_min_ms: 30_000,
+        election_timeout_max_ms: 60_000,
     }
 }
 
@@ -61,7 +62,7 @@ async fn open_sim(
     let storage = Arc::new(SimStorageIo::new());
     let dir = PathBuf::from(format!("/raft-{}", node.raft_id));
     storage.create_dir_all(&dir).expect("create_dir_all");
-    let config = fast_timing().to_config("join-test").expect("config");
+    let config = test_timing().to_config("join-test").expect("config");
     let store = Arc::new(
         OpenRaftMetadataStore::open(
             storage,
@@ -258,7 +259,7 @@ async fn restart_on_native_storage_keeps_state_and_skips_bootstrap() {
     let cluster_uuid = IndexUuid::from_bytes([5; 16]);
     let node = cluster_node("solo");
     let router: LocalClusterRouter<NativeStorageIo> = LocalClusterRouter::new();
-    let config = fast_timing().to_config("restart-test").expect("config");
+    let config = test_timing().to_config("restart-test").expect("config");
     let bootstrap =
         ClusterBootstrapConfig::new(vec!["solo:9300".to_owned()], vec!["solo".to_owned()]);
     let members = BTreeMap::from([(node.raft_id, raft_node(&node))]);
@@ -313,6 +314,12 @@ async fn restart_on_native_storage_keeps_state_and_skips_bootstrap() {
     .await
     .expect("bootstrap after restart");
     assert_eq!(action, BootstrapAction::RecoveredExistingState);
+    reopened
+        .raft()
+        .trigger()
+        .elect(false)
+        .await
+        .expect("start an election");
     reopened
         .raft()
         .wait(Some(WAIT))

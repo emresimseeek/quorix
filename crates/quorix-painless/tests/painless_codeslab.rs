@@ -381,9 +381,9 @@ fn sealed_slab_compaction_relinks_survivors_and_unmaps_old_slab() {
 
 #[test]
 fn sealed_slab_ceiling_is_never_exceeded_under_churn() {
-    let max_bytes = 128 * 1024;
+    let max_bytes = 64 * 1024;
     let config = CodeSlabConfig::new()
-        .with_slab_bytes(64 * 1024)
+        .with_slab_bytes(32 * 1024)
         .with_max_bytes(max_bytes)
         .with_compaction_threshold(0.5);
     let manager = quorix_painless::CodeSlabManager::with_config(config);

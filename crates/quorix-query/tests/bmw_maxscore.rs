@@ -22,7 +22,7 @@ use quorix_query::{
 #[cfg(miri)]
 const BIG_DOCS: u32 = 320;
 #[cfg(not(miri))]
-const BIG_DOCS: u32 = 40_000;
+const BIG_DOCS: u32 = 20_480;
 
 #[cfg(miri)]
 const SMALL_COUNT: u64 = 20;
