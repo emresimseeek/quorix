@@ -554,58 +554,7 @@ impl<F> CoreHttpHandler<F> {
                 if let Some(guard) = guard {
                     guard.cancel();
                 }
-                if let QuorixError::CircuitBreaking { ref reason, .. } = err
-                    && let Some(detail) =
-                        reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
-                {
-                    let mut error = OpenSearchErrorBody::from_root_cause(
-                        RootCause::new("too_many_buckets_exception", detail),
-                        None,
-                    );
-                    error.error_type = "search_phase_execution_exception".to_owned();
-                    let envelope = OpenSearchErrorEnvelope {
-                        error,
-                        status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                    };
-                    return Ok(error_envelope_response(&envelope));
-                }
-                if let QuorixError::IllegalArgument { ref reason } = err
-                    && (reason.starts_with("painless compile error")
-                        || reason.starts_with("painless runtime error")
-                        || reason.starts_with("Can't load fielddata on [")
-                        || reason.contains("fast vector highlighter")
-                        || reason.starts_with("[nested] failed to find nested object under path [")
-                        || reason.starts_with("failed to find nested object under path [")
-                        || reason.starts_with("search_after has ")
-                        || reason.starts_with("Invalid interval specified,"))
-                {
-                    let mut envelope = err.to_envelope();
-                    envelope.error.error_type = "search_phase_execution_exception".to_owned();
-                    return Ok(error_envelope_response(&envelope));
-                }
-                if let QuorixError::Parsing { ref reason, .. } = err
-                    && reason.contains("in query_string")
-                {
-                    let mut envelope = err.to_envelope();
-                    envelope.error.error_type = "search_phase_execution_exception".to_owned();
-                    return Ok(error_envelope_response(&envelope));
-                }
-                if let QuorixError::Parsing { ref reason, .. } = err
-                    && reason.contains("JSON document root must be an object")
-                {
-                    let mut envelope = err.to_envelope();
-                    let stripped = envelope
-                        .error
-                        .reason
-                        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
-                        .unwrap_or(&envelope.error.reason)
-                        .to_owned();
-                    envelope.error.error_type = "json_parse_exception".to_owned();
-                    envelope.error.reason = stripped.clone();
-                    for rc in &mut envelope.error.root_cause {
-                        rc.error_type = "json_parse_exception".to_owned();
-                        rc.reason = stripped.clone();
-                    }
+                if let Some(envelope) = search_failure_envelope(&err) {
                     return Ok(error_envelope_response(&envelope));
                 }
                 Err(err)
@@ -2060,6 +2009,63 @@ pub(crate) fn run_scroll(
     result.suggest_json.clone_from(&state.suggest_json);
     write_search_response(out, &result, false, None, Some(scroll_id));
     Ok(())
+}
+
+/// The error answer of a search failure whose type or status OpenSearch changes, if any.
+pub(crate) fn search_failure_envelope(err: &QuorixError) -> Option<OpenSearchErrorEnvelope> {
+    if let QuorixError::CircuitBreaking { reason, .. } = err
+        && let Some(detail) = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
+    {
+        let mut error = OpenSearchErrorBody::from_root_cause(
+            RootCause::new("too_many_buckets_exception", detail),
+            None,
+        );
+        error.error_type = "search_phase_execution_exception".to_owned();
+        return Some(OpenSearchErrorEnvelope {
+            error,
+            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        });
+    }
+    if let QuorixError::IllegalArgument { reason } = err
+        && (reason.starts_with("painless compile error")
+            || reason.starts_with("painless runtime error")
+            || reason.starts_with("Can't load fielddata on [")
+            || reason.contains("fast vector highlighter")
+            || reason.starts_with("[nested] failed to find nested object under path [")
+            || reason.starts_with("failed to find nested object under path [")
+            || reason.starts_with("search_after has ")
+            || reason.starts_with("Invalid interval specified,"))
+    {
+        let mut envelope = err.to_envelope();
+        envelope.error.error_type = "search_phase_execution_exception".to_owned();
+        return Some(envelope);
+    }
+    if let QuorixError::Parsing { reason, .. } = err
+        && reason.contains("in query_string")
+    {
+        let mut envelope = err.to_envelope();
+        envelope.error.error_type = "search_phase_execution_exception".to_owned();
+        return Some(envelope);
+    }
+    if let QuorixError::Parsing { reason, .. } = err
+        && reason.contains("JSON document root must be an object")
+    {
+        let mut envelope = err.to_envelope();
+        let stripped = envelope
+            .error
+            .reason
+            .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+            .unwrap_or(&envelope.error.reason)
+            .to_owned();
+        envelope.error.error_type = "json_parse_exception".to_owned();
+        envelope.error.reason = stripped.clone();
+        for rc in &mut envelope.error.root_cause {
+            rc.error_type = "json_parse_exception".to_owned();
+            rc.reason = stripped.clone();
+        }
+        return Some(envelope);
+    }
+    None
 }
 
 /// Parses and validates a search request without running it. Returns whether it only asks for

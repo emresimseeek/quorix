@@ -414,6 +414,10 @@ fn authorize_path(
                 value: allowed,
             });
         }
+        // The indices of an asynchronous search come from the query string.
+        None if group == "asynchronous_search.search" => {
+            ctx.query.extra.insert("index".to_owned(), allowed);
+        }
         None => return Err(denied),
     }
     Ok(())

@@ -137,10 +137,13 @@ fn parse_time_value(raw: &str, setting: &str) -> QuorixResult<TimeValue> {
     )))
 }
 
+/// `keep_on_completion` is read as a boxed `Boolean`, so an empty or blank value means the
+/// default (`false`) and not `true` as for plain flags.
 fn parse_bool(name: &str, raw: Option<&str>) -> QuorixResult<bool> {
     match raw {
         None | Some("false") => Ok(false),
-        Some("" | "true") => Ok(true),
+        Some("true") => Ok(true),
+        Some(blank) if blank.trim().is_empty() => Ok(false),
         Some(other) => Err(illegal(format!(
             "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [{name}]"
         ))),
@@ -291,7 +294,9 @@ impl Outcome {
 
 /// The error of `OpenSearchException#generateThrowableXContent`: the failure without `root_cause`.
 fn error_json(err: &QuorixError) -> Vec<u8> {
-    let mut body = serde_json::to_value(err.to_envelope().error).unwrap_or(Value::Null);
+    let envelope =
+        crate::core_handler::search_failure_envelope(err).unwrap_or_else(|| err.to_envelope());
+    let mut body = serde_json::to_value(envelope.error).unwrap_or(Value::Null);
     if let Some(members) = body.as_object_mut() {
         members.remove("root_cause");
     }
@@ -696,7 +701,7 @@ pub(crate) async fn submit(
     let scroll = params.contains_key("scroll");
     let body = ctx.effective_body.clone();
 
-    let suggest_only = {
+    let prechecked = {
         let engine = Arc::clone(engine);
         let (expr, body, params) = (expr.clone(), body.clone(), params.clone());
         tokio::task::spawn_blocking(move || {
@@ -706,7 +711,16 @@ pub(crate) async fn submit(
         .map_err(|err| QuorixError::Internal {
             reason: format!("engine task failed: {err}"),
             caused_by: None,
-        })??
+        })?
+    };
+    let suggest_only = match prechecked {
+        Ok(suggest_only) => suggest_only,
+        Err(err) => {
+            return match crate::core_handler::search_failure_envelope(&err) {
+                Some(envelope) => Ok(crate::server::error_envelope_response(&envelope)),
+                None => Err(err),
+            };
+        }
     };
 
     let wait = match &wait_raw {
@@ -945,6 +959,26 @@ mod tests {
         assert_eq!(TimeValue::from_millis(90 * 60_000).display(), "1.5h");
         assert_eq!(TimeValue::from_millis(500).display(), "500ms");
         assert_eq!(TimeValue::from_millis(-1).display(), "-1");
+    }
+
+    #[test]
+    fn keep_on_completion_reads_blank_as_the_default() {
+        assert!(!parse_bool("keep_on_completion", None).unwrap());
+        assert!(!parse_bool("keep_on_completion", Some("")).unwrap());
+        assert!(!parse_bool("keep_on_completion", Some("  ")).unwrap());
+        assert!(parse_bool("keep_on_completion", Some("true")).unwrap());
+        assert!(parse_bool("keep_on_completion", Some("yes")).is_err());
+    }
+
+    #[test]
+    fn stored_error_has_no_root_cause() {
+        let err = QuorixError::IndexNotFound {
+            index: "nope".to_owned(),
+            index_uuid: None,
+        };
+        let error: Value = serde_json::from_slice(&error_json(&err)).unwrap();
+        assert_eq!(error["type"], json!("index_not_found_exception"));
+        assert!(error.get("root_cause").is_none());
     }
 
     #[test]
