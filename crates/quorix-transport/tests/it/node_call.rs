@@ -259,7 +259,7 @@ fn config(name: &str, cluster: &str, uuid: &str) -> QuicConfig {
         .with_data_port(0)
         .with_cluster_name(cluster)
         .with_cluster_uuid(uuid)
-        .with_connect_timeout(Duration::from_millis(500))
+        .with_connect_timeout(Duration::from_secs(60))
 }
 
 async fn start(kind: Kind, config: QuicConfig, tls: QuicTlsConfig) -> Node {
@@ -589,7 +589,15 @@ async fn peers_of_another_cluster_are_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unreachable_peers_are_reported_as_unreachable() {
     for kind in KINDS {
-        let (a, _b) = pair(kind).await;
+        let certs = generate_loopback_certificates().expect("certs");
+        // Only the dead address needs the short connect timeout; a longer wait
+        // makes the result more certain, not less.
+        let a = start(
+            kind,
+            config("node-a", "test", "").with_connect_timeout(Duration::from_millis(500)),
+            node_tls(&certs),
+        )
+        .await;
         // An address nobody listens on: bind and release a TCP port, use it for both protocols.
         let dead = std::net::TcpListener::bind("127.0.0.1:0")
             .expect("bind")

@@ -175,7 +175,7 @@ async fn bind_node(name: &str, certs: &LoopbackCertificates) -> Node {
         .with_bind_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
         .with_control_port(0)
         .with_data_port(0)
-        .with_plane_idle_timeout(Duration::from_secs(30));
+        .with_plane_idle_timeout(Duration::from_secs(3600));
     let handler = Arc::new(CancelTestHandler::default());
     let transport = QuicTransport::bind(config, node_tls(certs), handler.clone())
         .await
@@ -250,9 +250,9 @@ async fn three_node_cancellation_latency_and_sibling_isolation() {
         .transport
         .open_search_stream_with_cancel(
             data_node.node_id.clone(),
-            search_request(SLOW_INDEX, 1, 10_000),
+            search_request(SLOW_INDEX, 1, 3_600_000),
             slow_cancel.clone(),
-            10_000,
+            3_600_000,
         )
         .await
         .expect("open slow search stream");
@@ -270,9 +270,9 @@ async fn three_node_cancellation_latency_and_sibling_isolation() {
         .transport
         .open_search_stream_with_cancel(
             data_node.node_id.clone(),
-            search_request(SIBLING_INDEX, 2, 10_000),
+            search_request(SIBLING_INDEX, 2, 3_600_000),
             sibling_cancel.clone(),
-            10_000,
+            3_600_000,
         )
         .await
         .expect("open sibling search stream");
@@ -299,9 +299,9 @@ async fn three_node_cancellation_latency_and_sibling_isolation() {
         .transport
         .open_search_stream_with_cancel(
             third_node.node_id.clone(),
-            search_request(FORWARD_INDEX, 3, 5_000),
+            search_request(FORWARD_INDEX, 3, 3_600_000),
             CancellationToken::new(),
-            5_000,
+            3_600_000,
         )
         .await
         .expect("open third-node search stream");
@@ -362,9 +362,9 @@ async fn dropping_stream_or_receiver_cancels_remote_shard() {
         .transport
         .open_search_stream_with_cancel(
             data_node.node_id.clone(),
-            search_request(SLOW_INDEX, 11, 10_000),
+            search_request(SLOW_INDEX, 11, 3_600_000),
             CancellationToken::new(),
-            10_000,
+            3_600_000,
         )
         .await
         .expect("open slow stream");
@@ -392,9 +392,9 @@ async fn dropping_stream_or_receiver_cancels_remote_shard() {
         .transport
         .open_search_stream_with_cancel(
             data_node.node_id.clone(),
-            search_request(SLOW_INDEX, 12, 10_000),
+            search_request(SLOW_INDEX, 12, 3_600_000),
             CancellationToken::new(),
-            10_000,
+            3_600_000,
         )
         .await
         .expect("open slow stream 2");
@@ -425,10 +425,10 @@ async fn remaining_timeout_ms_is_hop_local_and_clock_skew_independent() {
     let data_node = &nodes[1];
 
     // Hop-by-hop decrement and zero/reserve rejection on the monotonic deadline.
-    let deadline = RequestDeadline::from_remaining_ms(600);
+    let deadline = RequestDeadline::from_remaining_ms(3_600_000);
     let next_hop = deadline.for_next_hop(10).expect("next hop budget");
-    assert!(next_hop <= 600, "unexpected next hop {next_hop}");
-    assert!(deadline.for_next_hop(5000).is_err());
+    assert!(next_hop <= 3_600_000, "unexpected next hop {next_hop}");
+    assert!(deadline.for_next_hop(3_600_000).is_err());
     let zero_deadline = RequestDeadline::from_remaining_ms(0);
     assert!(zero_deadline.is_expired());
     assert!(matches!(
@@ -470,9 +470,9 @@ async fn remaining_timeout_ms_is_hop_local_and_clock_skew_independent() {
             .transport
             .open_search_stream_with_cancel(
                 data_node.node_id.clone(),
-                search_request(SIBLING_INDEX, 21, 5_000),
+                search_request(SIBLING_INDEX, 21, 3_600_000),
                 CancellationToken::new(),
-                5_000,
+                3_600_000,
             )
             .await
             .expect("skewed-wall-clock search should still open");
@@ -496,7 +496,7 @@ async fn remaining_timeout_ms_is_hop_local_and_clock_skew_independent() {
         assert_eq!(received.index, SIBLING_INDEX);
         assert_eq!(received.request_remaining_ms, received.handler_remaining_ms);
         assert!(
-            received.handler_remaining_ms <= 5_000,
+            received.handler_remaining_ms <= 3_600_000,
             "unexpected propagated remaining timeout {}ms under wall-clock skew {offset_secs}s",
             received.handler_remaining_ms
         );

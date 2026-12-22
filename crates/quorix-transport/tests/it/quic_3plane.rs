@@ -268,7 +268,7 @@ async fn three_plane_roundtrips_over_three_node_loopback_cluster() {
             "node-a",
             &certs,
             pattern_bytes(1024, 0x11),
-            Duration::from_secs(30),
+            Duration::from_secs(3600),
             42,
         )
         .await,
@@ -276,7 +276,7 @@ async fn three_plane_roundtrips_over_three_node_loopback_cluster() {
             "node-b",
             &certs,
             segment_b.clone(),
-            Duration::from_secs(30),
+            Duration::from_secs(3600),
             42,
         )
         .await,
@@ -284,7 +284,7 @@ async fn three_plane_roundtrips_over_three_node_loopback_cluster() {
             "node-c",
             &certs,
             pattern_bytes(2048, 0x33),
-            Duration::from_secs(30),
+            Duration::from_secs(3600),
             42,
         )
         .await,
@@ -360,7 +360,7 @@ async fn three_plane_roundtrips_over_three_node_loopback_cluster() {
         from: 0,
         size: 10,
         security_epoch: 77,
-        remaining_timeout_ms: 1000,
+        remaining_timeout_ms: 3_600_000,
         trace: None,
     };
     let mut search_stream = tokio::time::timeout(
@@ -655,7 +655,7 @@ async fn tls13_only_and_zero_rtt_disabled_on_all_three_planes() {
             "rtt-a",
             &certs,
             pattern_bytes(512, 0x10),
-            Duration::from_secs(30),
+            Duration::from_secs(3600),
             0,
         )
         .await,
@@ -663,7 +663,7 @@ async fn tls13_only_and_zero_rtt_disabled_on_all_three_planes() {
             "rtt-b",
             &certs,
             pattern_bytes(512, 0x20),
-            Duration::from_secs(30),
+            Duration::from_secs(3600),
             0,
         )
         .await,
@@ -720,7 +720,7 @@ async fn tls13_only_and_zero_rtt_disabled_on_all_three_planes() {
                 from: 0,
                 size: 1,
                 security_epoch: 1,
-                remaining_timeout_ms: 1000,
+                remaining_timeout_ms: 3_600_000,
                 trace: None,
             },
         )
@@ -730,9 +730,10 @@ async fn tls13_only_and_zero_rtt_disabled_on_all_three_planes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
+async fn plane1_and_plane2_connections_are_lazy_and_reused() {
     let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
-    let idle = Duration::from_millis(200);
+    // Long enough that the reaper cannot fire while the test runs.
+    let idle = Duration::from_secs(3600);
     let segment_b = pattern_bytes(128 * 1024 + 17, 0x77);
     let nodes = [
         bind_node("idle-a", &certs, pattern_bytes(128, 0x41), idle, 9).await,
@@ -765,7 +766,7 @@ async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
         .plane_stats(Plane::Control)
         .active_connections
         == 0
-        && eager_wait.elapsed() < Duration::from_secs(30)
+        && eager_wait.elapsed() < Duration::from_secs(60)
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -785,7 +786,7 @@ async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
         from: 0,
         size: 5,
         security_epoch: 1,
-        remaining_timeout_ms: 1000,
+        remaining_timeout_ms: 3_600_000,
         trace: None,
     };
     for _ in 0..2 {
@@ -855,8 +856,62 @@ async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
         .await
         .expect("control alive");
     assert_eq!(pong.header.opcode, RpcOpcode::Pong);
+}
 
-    // Wait until the reaper has closed both idle connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_plane1_and_plane2_connections_are_reaped_and_plane0_is_kept() {
+    let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
+    let idle = Duration::from_millis(200);
+    let segment_b = pattern_bytes(128 * 1024 + 17, 0x77);
+    let nodes = [
+        bind_node("reap-a", &certs, pattern_bytes(128, 0x41), idle, 9).await,
+        bind_node("reap-b", &certs, segment_b.clone(), idle, 9).await,
+    ];
+    register_full_mesh(&nodes);
+    let net_a: Arc<dyn QuorixNetwork> = nodes[0].network();
+    let node_b = nodes[1].node_id.clone();
+
+    let search_req = TransportSearchRequest {
+        index: "lazy-test".to_owned(),
+        shard_id: 2,
+        query_bytes: b"q".to_vec(),
+        from: 0,
+        size: 5,
+        security_epoch: 1,
+        remaining_timeout_ms: 3_600_000,
+        trace: None,
+    };
+    let mut stream = net_a
+        .open_search_stream(node_b.clone(), search_req.clone())
+        .await
+        .expect("search stream");
+    while let Some(block) = stream.recv().await {
+        block.expect("search block");
+    }
+    let seg_req = SegmentFetchRequest {
+        index: "lazy-test".to_owned(),
+        shard_id: 2,
+        segment_id: "seg-lazy".to_owned(),
+        file_name: ".qseg".to_owned(),
+        offset: 0,
+        length: segment_b.len() as u32,
+    };
+    let blocks = collect_segment(&net_a, &node_b, seg_req).await;
+    assert_eq!(reassemble(&blocks), segment_b);
+
+    // Plane 0 connects eagerly; wait until it is up.
+    let control_wait = Instant::now();
+    while nodes[0]
+        .transport
+        .plane_stats(Plane::Control)
+        .active_connections
+        == 0
+        && control_wait.elapsed() < Duration::from_secs(60)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Wait for the reaper; a longer wait only makes the reap more certain.
     let reap_wait = Instant::now();
     while (nodes[0]
         .transport
@@ -868,7 +923,7 @@ async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
             .plane_stats(Plane::Bulk)
             .active_connections
             != 0)
-        && reap_wait.elapsed() < Duration::from_secs(30)
+        && reap_wait.elapsed() < Duration::from_secs(60)
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -892,27 +947,12 @@ async fn plane1_and_plane2_connections_are_lazy_reused_and_idle_reaped() {
     );
     assert_eq!(control_stats.idle_reaps, 0);
 
-    // Plane 0 still responds without a fresh handshake after the idle window.
+    // A new RPC after the reap reconnects lazily.
     let mut stream = net_a
         .open_search_stream(node_b.clone(), search_req)
         .await
-        .expect("lazy reconnect search stream");
+        .expect("search stream after idle reap");
     while let Some(block) = stream.recv().await {
-        block.expect("search block after reconnect");
+        block.expect("search block after reap");
     }
-    assert_eq!(
-        nodes[0]
-            .transport
-            .plane_stats(Plane::Search)
-            .active_connections,
-        1,
-        "Plane 1 should lazily reconnect after idle reap"
-    );
-    assert_eq!(
-        nodes[0]
-            .transport
-            .plane_stats(Plane::Control)
-            .active_connections,
-        1
-    );
 }

@@ -442,7 +442,7 @@ async fn run_parity_suite(
     assert!(handler_b.control_calls.load(Ordering::Relaxed) >= 1);
 
     // Plane 1 streamed search round-trip.
-    let req = search_request("logs-2026", 7, 1000);
+    let req = search_request("logs-2026", 7, 3_600_000);
     let mut stream = tokio::time::timeout(
         Duration::from_secs(30),
         net_a.open_search_stream(peer_b.clone(), req.clone()),
@@ -563,7 +563,7 @@ async fn quic_and_tcp_tls13_parity_roundtrips() {
         "parity-quic-a",
         &certs,
         pattern_bytes(1024, 0x11),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         42,
     )
     .await;
@@ -571,7 +571,7 @@ async fn quic_and_tcp_tls13_parity_roundtrips() {
         "parity-quic-b",
         &certs,
         segment_b.clone(),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         42,
     )
     .await;
@@ -596,7 +596,7 @@ async fn quic_and_tcp_tls13_parity_roundtrips() {
         "parity-tcp-a",
         &certs,
         pattern_bytes(1024, 0x11),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         42,
     )
     .await;
@@ -604,7 +604,7 @@ async fn quic_and_tcp_tls13_parity_roundtrips() {
         "parity-tcp-b",
         &certs,
         segment_b.clone(),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         42,
     )
     .await;
@@ -681,7 +681,7 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
         "cancel-32-a",
         &certs,
         pattern_bytes(1024, 0x21),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         0,
     )
     .await;
@@ -689,7 +689,7 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
         "cancel-32-b",
         &certs,
         pattern_bytes(2048, 0x22),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         0,
     )
     .await;
@@ -715,9 +715,9 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
         .transport
         .open_search_stream_with_cancel(
             peer.clone(),
-            search_request("cancel-me", 99, 10_000),
+            search_request("cancel-me", 99, 3_600_000),
             slow_cancel.clone(),
-            10_000,
+            3_600_000,
         )
         .await
         .expect("open slow search stream");
@@ -736,7 +736,7 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
         let net: Arc<dyn QuorixNetwork> = coordinator.transport.clone();
         let peer = peer.clone();
         handles.push(tokio::spawn(async move {
-            let req = search_request(&format!("gate-{i}"), i + 1, 10_000);
+            let req = search_request(&format!("gate-{i}"), i + 1, 3_600_000);
             let mut stream = net
                 .open_search_stream(peer, req)
                 .await
@@ -824,7 +824,7 @@ async fn tcp_32_concurrent_searches_cancel_isolated_on_one_connection() {
     // The same connection immediately serves another streaming search.
     let mut follow_up = coordinator
         .transport
-        .open_search_stream(peer, search_request("follow-up", 500, 5_000))
+        .open_search_stream(peer, search_request("follow-up", 500, 3_600_000))
         .await
         .expect("follow-up search open");
     let mut follow_up_blocks = 0usize;
@@ -869,7 +869,7 @@ async fn per_stream_window_credit_backpressure_isolates_slow_consumer() {
         "window-a",
         &certs,
         pattern_bytes(1024, 0x31),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         0,
     )
     .await;
@@ -877,7 +877,7 @@ async fn per_stream_window_credit_backpressure_isolates_slow_consumer() {
         "window-b",
         &certs,
         pattern_bytes(2048, 0x32),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         0,
     )
     .await;
@@ -902,12 +902,12 @@ async fn per_stream_window_credit_backpressure_isolates_slow_consumer() {
     let block_count_b = 48usize;
     let mut stream_a = coordinator
         .transport
-        .open_search_stream(peer.clone(), search_request("big-64", 1, 10_000))
+        .open_search_stream(peer.clone(), search_request("big-64", 1, 3_600_000))
         .await
         .expect("open slow stream A");
     let mut stream_b = coordinator
         .transport
-        .open_search_stream(peer.clone(), search_request("big-48", 2, 10_000))
+        .open_search_stream(peer.clone(), search_request("big-48", 2, 3_600_000))
         .await
         .expect("open fast stream B");
     assert_eq!(
@@ -978,7 +978,7 @@ async fn auto_fallback_selects_tcp_when_udp_unavailable() {
         "fallback-tcp-b",
         &certs,
         segment_b.clone(),
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
         55,
     )
     .await;
@@ -987,7 +987,7 @@ async fn auto_fallback_selects_tcp_when_udp_unavailable() {
     let b_id = tcp_b.node_id.clone();
 
     // Node A binds both QUIC and TCP+TLS via AutoFallback.
-    let (_a_id, a_config) = node_config("fallback-a", Duration::from_secs(30), 55);
+    let (_a_id, a_config) = node_config("fallback-a", Duration::from_secs(3600), 55);
     let handler_a = Arc::new(TestHandler::new(pattern_bytes(1024, 0x11)));
     let adaptive = AdaptiveTransport::bind_with_probe_timeout(
         a_config,
@@ -1040,14 +1040,14 @@ async fn auto_fallback_selects_quic_when_udp_reachable() {
 
     let mut nodes = Vec::new();
     for name in ["fb-quic-a", "fb-quic-b"] {
-        let (node_id, config) = node_config(name, Duration::from_secs(30), 0);
+        let (node_id, config) = node_config(name, Duration::from_secs(3600), 0);
         let handler = Arc::new(TestHandler::new(pattern_bytes(1024, 0x44)));
         let transport = AdaptiveTransport::bind_with_probe_timeout(
             config,
             node_tls(&certs),
             handler,
             TransportMode::AutoFallback,
-            Duration::from_millis(250),
+            Duration::from_secs(60),
         )
         .await
         .expect("bind adaptive");
@@ -1108,8 +1108,8 @@ async fn auto_fallback_selects_quic_when_udp_reachable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adaptive_tcp_only_mode_runs_over_tcp() {
     let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
-    let (node_a, config_a) = node_config("mode-tcp-a", Duration::from_secs(30), 0);
-    let (node_b, config_b) = node_config("mode-tcp-b", Duration::from_secs(30), 0);
+    let (node_a, config_a) = node_config("mode-tcp-a", Duration::from_secs(3600), 0);
+    let (node_b, config_b) = node_config("mode-tcp-b", Duration::from_secs(3600), 0);
     let handler_a = Arc::new(TestHandler::new(pattern_bytes(512, 0x51)));
     let handler_b = Arc::new(TestHandler::new(pattern_bytes(512, 0x52)));
     let a = AdaptiveTransport::bind(

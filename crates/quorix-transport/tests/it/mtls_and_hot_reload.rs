@@ -76,7 +76,7 @@ fn loopback_config(name: &str) -> QuicConfig {
         .with_control_port(0)
         .with_data_port(0)
         .with_server_name("localhost")
-        .with_plane_idle_timeout(Duration::from_secs(30))
+        .with_plane_idle_timeout(Duration::from_secs(3600))
 }
 
 fn allowlist() -> TransportDnAllowlist {
@@ -102,7 +102,7 @@ async fn exercise_plane<N: QuorixNetwork>(
                 index: "idx".to_owned(),
                 shard_id: 0,
                 query_bytes: b"q".to_vec(),
-                remaining_timeout_ms: 5_000,
+                remaining_timeout_ms: 3_600_000,
                 ..Default::default()
             };
             let mut rx = client

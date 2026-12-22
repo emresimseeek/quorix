@@ -95,8 +95,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn next_hop_reserve_rejects_insufficient_budget() {
+    #[tokio::test(start_paused = true)]
+    async fn next_hop_reserve_rejects_insufficient_budget() {
         let deadline = RequestDeadline::from_remaining_ms(1000);
         assert!(deadline.for_next_hop(0).is_ok());
         assert!(matches!(
