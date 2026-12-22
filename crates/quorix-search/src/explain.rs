@@ -2,9 +2,10 @@
 
 use quorix_common::SecurityContext;
 use quorix_index::{SegmentReader, byte4_to_int};
+use quorix_painless::stdlib_math::java_float_to_string;
 use quorix_query::{
-    AnalyzerRegistry, Bm25Params, OMITTED_NORM_BYTE, PreparedShardPlan, Query, ShardFieldStats,
-    compute_avgdl, compute_idf,
+    AnalyzerRegistry, Bm25Scorer, OMITTED_NORM_BYTE, PreparedShardPlan, Query, ShardFieldStats,
+    TermBm25Stats,
 };
 
 use crate::response::ScoreExplanation;
@@ -125,7 +126,8 @@ fn explain_query(
                 })
                 .unwrap_or("standard");
             let mut details = Vec::new();
-            let mut sum = 0.0_f32;
+            // Lucene sums the scores of the clauses in a `double` and narrows once.
+            let mut sum = 0.0_f64;
             let tokens: Vec<String> = if analyzer_name == "keyword" {
                 vec![q.query.clone()]
             } else if analyzer_name == "whitespace" {
@@ -141,7 +143,7 @@ fn explain_query(
             for tok in tokens {
                 if let Some(exp) = explain_term(&q.field, &tok, q.boost, plan, segment, doc_id, sec)
                 {
-                    sum += exp.value;
+                    sum += f64::from(exp.value);
                     details.push(exp);
                 }
             }
@@ -151,24 +153,28 @@ fn explain_query(
                     description: format!("match({}:{} boost={})", q.field, q.query, q.boost),
                     details,
                 }
+            } else if details.len() == 1 {
+                // A match with one term is that term's query.
+                details.remove(0)
             } else {
                 ScoreExplanation {
-                    value: sum,
-                    description: format!("sum of matching terms for ({}:{})", q.field, q.query),
+                    value: sum as f32,
+                    description: "sum of:".to_owned(),
                     details,
                 }
             }
         }
         Query::Bool(b) => {
             let mut details = Vec::new();
-            let mut sum = 0.0_f32;
+            let mut sum = 0.0_f64;
             for clause in b.must.iter().chain(b.should.iter()) {
                 let child = explain_query(clause, plan, segment, doc_id, 0.0, sec, analyzers);
                 if child.value > 0.0 {
-                    sum += child.value;
+                    sum += f64::from(child.value);
                     details.push(child);
                 }
             }
+            let sum = sum as f32;
             for _filter in &b.filter {
                 details.push(ScoreExplanation {
                     value: 0.0,
@@ -185,7 +191,7 @@ fn explain_query(
             };
             ScoreExplanation {
                 value,
-                description: format!("bool sum (boost={})", b.boost),
+                description: "sum of:".to_owned(),
                 details,
             }
         }
@@ -758,77 +764,71 @@ fn explain_term(
         .norms(fid, sec)
         .and_then(|n| n.get(doc_id as usize).copied())
         .unwrap_or(OMITTED_NORM_BYTE);
-    let dl = byte4_to_int(norm_byte);
-    let bm25: Bm25Params = plan.bm25();
-    let avgdl = compute_avgdl(field_stats.sum_total_term_freq, field_stats.doc_count);
-    let idf = compute_idf(field_stats.doc_count, doc_freq);
-    let freq_f64 = f64::from(freq);
-    let norm = f64::from(bm25.k1)
-        * (1.0 - f64::from(bm25.b) + f64::from(bm25.b) * (f64::from(dl) / avgdl));
-    let tf_norm = (freq_f64 / (freq_f64 + norm)) as f32;
-    let boost_f32 = boost;
-    let idf_f32 = idf as f32;
-    let value = boost_f32 * idf_f32 * tf_norm;
+    let scorer = Bm25Scorer::new(
+        plan.bm25(),
+        TermBm25Stats::new(field_stats, doc_freq.min(field_stats.doc_count), boost),
+    )
+    .ok()?;
+    let params = scorer.params();
+    let doc_len = byte4_to_int(norm_byte) as f32;
+    let avgdl = scorer.avgdl() as f32;
+    let idf = scorer.idf() as f32;
+    let norm_inverse = scorer.norm_lut().get(norm_byte);
+    let freq_f32 = freq as f32;
+    // The same operations as `Bm25Scorer::score_single`, split the way Lucene explains them.
+    let score = scorer.score_single(freq, norm_byte);
+    let tf = 1.0_f32 - 1.0_f32 / (1.0_f32 + freq_f32 * norm_inverse);
+    let leaf = |value: f32, description: &str| ScoreExplanation {
+        value,
+        description: description.to_owned(),
+        details: Vec::new(),
+    };
+
+    let mut parts = Vec::with_capacity(3);
+    if boost != 1.0 {
+        parts.push(leaf(boost, "boost"));
+    }
+    parts.push(ScoreExplanation {
+        value: idf,
+        description: "idf, computed as log(1 + (N - n + 0.5) / (n + 0.5)) from:".to_owned(),
+        details: vec![
+            leaf(doc_freq as f32, "n, number of documents containing term"),
+            leaf(
+                field_stats.doc_count as f32,
+                "N, total number of documents with field",
+            ),
+        ],
+    });
+    parts.push(ScoreExplanation {
+        value: tf,
+        description: "tf, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl)) from:"
+            .to_owned(),
+        details: vec![
+            leaf(freq_f32, "freq, occurrences of term within document"),
+            leaf(params.k1, "k1, term saturation parameter"),
+            leaf(params.b, "b, length normalization parameter"),
+            leaf(
+                doc_len,
+                if norm_byte > 39 {
+                    "dl, length of field (approximate)"
+                } else {
+                    "dl, length of field"
+                },
+            ),
+            leaf(avgdl, "avgdl, average length of field"),
+        ],
+    });
 
     Some(ScoreExplanation {
-        value,
-        description: format!("weight({field}:{term} in {doc_id}) [BM25Similarity]"),
-        details: vec![
-            ScoreExplanation {
-                value: boost_f32,
-                description: "boost".to_owned(),
-                details: Vec::new(),
-            },
-            ScoreExplanation {
-                value: idf_f32,
-                description:
-                    "idf, computed as log(1 + (docCount - docFreq + 0.5) / (docFreq + 0.5))"
-                        .to_owned(),
-                details: vec![
-                    ScoreExplanation {
-                        value: doc_freq as f32,
-                        description: "docFreq (number of documents containing term)".to_owned(),
-                        details: Vec::new(),
-                    },
-                    ScoreExplanation {
-                        value: field_stats.doc_count as f32,
-                        description: "docCount (number of documents with field)".to_owned(),
-                        details: Vec::new(),
-                    },
-                ],
-            },
-            ScoreExplanation {
-                value: tf_norm,
-                description: "tfNorm, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl))"
-                    .to_owned(),
-                details: vec![
-                    ScoreExplanation {
-                        value: freq as f32,
-                        description: "freq (occurrences of term within document)".to_owned(),
-                        details: Vec::new(),
-                    },
-                    ScoreExplanation {
-                        value: bm25.k1,
-                        description: "k1 (term saturation parameter)".to_owned(),
-                        details: Vec::new(),
-                    },
-                    ScoreExplanation {
-                        value: bm25.b,
-                        description: "b (length normalization parameter)".to_owned(),
-                        details: Vec::new(),
-                    },
-                    ScoreExplanation {
-                        value: dl as f32,
-                        description: "dl (decoded field length norm)".to_owned(),
-                        details: Vec::new(),
-                    },
-                    ScoreExplanation {
-                        value: avgdl as f32,
-                        description: "avgdl (average field length across shard)".to_owned(),
-                        details: Vec::new(),
-                    },
-                ],
-            },
-        ],
+        value: score,
+        description: format!("weight({field}:{term} in {doc_id}) [PerFieldSimilarity], result of:"),
+        details: vec![ScoreExplanation {
+            value: score,
+            description: format!(
+                "score(freq={}), computed as boost * idf * tf from:",
+                java_float_to_string(freq_f32)
+            ),
+            details: parts,
+        }],
     })
 }
