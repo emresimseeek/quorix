@@ -36,6 +36,7 @@ jobs:
   check:
     name: Build, Lint, Test & License Check
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
@@ -55,7 +56,7 @@ jobs:
       - name: Install cargo-nextest and cargo-deny
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-nextest,cargo-deny
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -63,19 +64,20 @@ jobs:
       - name: Verify 19-crate acyclic DAG
         run: cargo xtask check-dag
 
+      - name: Check crate licenses and advisories
+        run: cargo deny check
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace unit tests
         run: cargo nextest run --workspace
 
-      - name: Check crate licenses and advisories
-        run: cargo deny check
-
   miri:
     name: Miri UB Check (quorix-common & quorix-storage)
     # A cache dependency reads the CPU id at start-up on x86_64, which Miri cannot run.
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,7 +94,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
 
       - name: Run Miri on quorix-common and quorix-storage
         env:

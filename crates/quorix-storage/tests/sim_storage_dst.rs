@@ -21,7 +21,7 @@ use quorix_storage::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
-const SEED_COUNT: u64 = if cfg!(miri) { 8 } else { 1000 };
+const SEED_COUNT: u64 = if cfg!(miri) { 3 } else { 1000 };
 
 fn run_current_thread<F: std::future::Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -1207,7 +1207,7 @@ fn negative_self_test_fsync_dir_omission_detected_on_power_loss() {
     run_current_thread(async {
         let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
 
-        for seed in 0..16u64 {
+        for seed in 0..if cfg!(miri) { 3 } else { 16u64 } {
             let io = SimStorageIo::new();
             io.create_dir_all(&wal_dir).expect("mkdir");
             let mgr = ShardCommitManager::new(
@@ -1330,6 +1330,10 @@ fn negative_self_test_fsync_dir_omission_detected_on_power_loss() {
             let bytes = io.snapshot_files().remove(&p).expect("file entry survived");
             if bytes != vec![0x7E; SIM_PAGE_SIZE] {
                 saw_data_loss = true;
+            }
+            // The interpreter is slow: one example is enough there.
+            if cfg!(miri) && saw_data_loss {
+                break;
             }
         }
         assert!(
@@ -1650,6 +1654,15 @@ fn sim_storage_io_determinism_torn_512b_sectors_and_block_reordering() {
                 report.torn_pages + report.dropped_dirty_pages + report.persisted_dirty_pages,
                 4
             );
+            // The interpreter is slow: one example of each outcome is enough there.
+            if cfg!(miri)
+                && saw_full_drop
+                && saw_full_persist
+                && saw_torn_512b
+                && saw_reordered_blocks
+            {
+                break;
+            }
         }
 
         assert!(saw_full_drop, "expected dropped dirty 4KB block");
