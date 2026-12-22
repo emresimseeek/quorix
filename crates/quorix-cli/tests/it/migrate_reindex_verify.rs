@@ -1,7 +1,6 @@
 //! End-to-end tests for `quorix migrate reindex` + extended `migrate verify`
 //! and `opensearch.yml` migration diagnostics.
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,26 +38,20 @@ impl Drop for TempDir {
     }
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr").port()
-}
-
 async fn start_node(label: &str) -> (QuorixNode, TempDir, String, MigrateHttpClient) {
     let tmp = TempDir::new(label);
-    let port = free_port();
     let cfg = NodeConfig {
         cluster_name: format!("{label}-cluster"),
         node_name: format!("{label}-1"),
         network_host: "127.0.0.1".to_owned(),
-        http_port: port,
+        http_port: 0,
         path_data: vec![tmp.path.clone()],
         ..NodeConfig::default()
     };
     let node = QuorixNode::start(cfg)
         .await
         .expect("start ephemeral QuorixNode");
-    let url = format!("http://127.0.0.1:{port}");
+    let url = format!("http://{}", node.local_addr());
     let client = MigrateHttpClient::new(HttpClientConfig::new(&url)).expect("http client");
     (node, tmp, url, client)
 }

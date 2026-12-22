@@ -595,7 +595,7 @@ async fn open_scroll_contexts_follow_the_setting() {
     let body = r#"{"query":{"match_all":{}}}"#;
 
     set(&n, r#"{"transient":{"search.max_open_scroll_context":0}}"#).await;
-    let none = n.post("/sc/_search?scroll=1m", body).await;
+    let none = n.post("/sc/_search?scroll=12h", body).await;
     assert_eq!(
         none.status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -612,10 +612,10 @@ async fn open_scroll_contexts_follow_the_setting() {
 
     set(&n, r#"{"transient":{"search.max_open_scroll_context":1}}"#).await;
     assert_eq!(
-        n.post("/sc/_search?scroll=1m", body).await.status,
+        n.post("/sc/_search?scroll=12h", body).await.status,
         StatusCode::OK
     );
-    let second = n.post("/sc/_search?scroll=1m", body).await;
+    let second = n.post("/sc/_search?scroll=12h", body).await;
     assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(error_of(&second).1.contains("to: [1]."));
     n.shutdown().await;

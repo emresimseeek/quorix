@@ -235,9 +235,9 @@ async fn point_in_time_search_supports_all_options() {
     let node = node().await;
     two_indices(&node).await;
     let (_, pit) = node
-        .call("POST", "/a1,b1/_search/point_in_time?keep_alive=1m", "")
+        .call("POST", "/a1,b1/_search/point_in_time?keep_alive=12h", "")
         .await;
-    let pit = json!({"id": pit["pit_id"], "keep_alive": "1m"});
+    let pit = json!({"id": pit["pit_id"], "keep_alive": "12h"});
     // Later changes stay invisible.
     node.call("DELETE", "/a1/_doc/0?refresh=true", "").await;
     let body = json!({
@@ -281,7 +281,7 @@ async fn scroll_pages_keep_the_options_of_the_first_page() {
         "highlight": {"fields": {"t": {}}}, "version": true
     });
     let (status, mut page) = node
-        .call("POST", "/a1,b1/_search?scroll=1m", &body.to_string())
+        .call("POST", "/a1,b1/_search?scroll=12h", &body.to_string())
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["aggregations"]["m"]["value"], 8.0);
@@ -294,7 +294,7 @@ async fn scroll_pages_keep_the_options_of_the_first_page() {
             assert_eq!(hit["sort"].as_array().map(Vec::len), Some(1));
         }
         seen.extend(ids(&page).into_iter().map(str::to_owned));
-        let next = json!({"scroll": "1m", "scroll_id": page["_scroll_id"]}).to_string();
+        let next = json!({"scroll": "12h", "scroll_id": page["_scroll_id"]}).to_string();
         page = node.call("POST", "/_search/scroll", &next).await.1;
         assert!(page.get("aggregations").is_none(), "{page}");
     }
@@ -309,7 +309,7 @@ async fn scroll_pages_keep_the_options_of_the_first_page() {
         ),
     ] {
         let (found, answer) = node
-            .call("POST", "/a1/_search?scroll=1m", &body.to_string())
+            .call("POST", "/a1/_search?scroll=12h", &body.to_string())
             .await;
         assert_eq!(found, status, "{body}: {answer}");
     }
@@ -348,7 +348,7 @@ async fn slices_split_a_scroll_without_overlap() {
         ),
     ] {
         let (status, found) = node
-            .call("POST", "/s1/_search?scroll=1m", &sliced(slice.clone()))
+            .call("POST", "/s1/_search?scroll=12h", &sliced(slice.clone()))
             .await;
         assert_eq!(status, StatusCode::OK, "{found}");
         assert_eq!(ids(&found), expected, "{slice}");
@@ -368,7 +368,7 @@ async fn slices_split_a_scroll_without_overlap() {
         ),
     ] {
         let path = if scroll {
-            "/s1/_search?scroll=1m"
+            "/s1/_search?scroll=12h"
         } else {
             "/s1/_search"
         };

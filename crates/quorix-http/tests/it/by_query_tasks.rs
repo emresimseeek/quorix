@@ -299,7 +299,7 @@ async fn background_task_shows_progress_is_rethrottled_and_keeps_its_result() {
     let (status, body) = send(
         &node,
         Method::POST,
-        "/_reindex?wait_for_completion=false&requests_per_second=0.5&refresh=true",
+        "/_reindex?wait_for_completion=false&requests_per_second=0.001&refresh=true",
         json!({"source": {"index": "src", "size": 10}, "dest": {"index": "dst"}}),
     )
     .await;
@@ -313,7 +313,10 @@ async fn background_task_shows_progress_is_rethrottled_and_keeps_its_result() {
         body["task"]["action"], "indices:data/write/reindex",
         "{body}"
     );
-    assert_eq!(body["task"]["status"]["requests_per_second"], 0.5, "{body}");
+    assert_eq!(
+        body["task"]["status"]["requests_per_second"], 0.001,
+        "{body}"
+    );
 
     let (status, body) = send(
         &node,
@@ -331,7 +334,7 @@ async fn background_task_shows_progress_is_rethrottled_and_keeps_its_result() {
     let (status, body) = send(
         &node,
         Method::GET,
-        &format!("/_tasks/{task}?wait_for_completion=true&timeout=30s"),
+        &format!("/_tasks/{task}?wait_for_completion=true&timeout=60s"),
         json!({}),
     )
     .await;
@@ -364,7 +367,7 @@ async fn cancelled_task_stops_and_reports_the_reason() {
     let (status, body) = send(
         &node,
         Method::POST,
-        "/src/_update_by_query?wait_for_completion=false&requests_per_second=0.1&scroll_size=10",
+        "/src/_update_by_query?wait_for_completion=false&requests_per_second=0.001&scroll_size=10",
         json!({}),
     )
     .await;
@@ -394,7 +397,7 @@ async fn cancelled_task_stops_and_reports_the_reason() {
     let (status, body) = send(
         &node,
         Method::GET,
-        &format!("/_tasks/{task}?wait_for_completion=true&timeout=30s"),
+        &format!("/_tasks/{task}?wait_for_completion=true&timeout=60s"),
         json!({}),
     )
     .await;

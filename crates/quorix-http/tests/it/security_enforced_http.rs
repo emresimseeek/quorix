@@ -624,11 +624,11 @@ async fn document_field_and_masking_rules_apply_to_every_read() {
 
     // The next pages of a scroll follow the rules as well.
     let (status, answer) = server
-        .call(user, "POST", "/staff/_search?scroll=1m", r#"{"size":1}"#)
+        .call(user, "POST", "/staff/_search?scroll=12h", r#"{"size":1}"#)
         .await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["hits"]["total"]["value"], 1);
-    let next = json!({"scroll": "1m", "scroll_id": answer["_scroll_id"]}).to_string();
+    let next = json!({"scroll": "12h", "scroll_id": answer["_scroll_id"]}).to_string();
     let (status, answer) = server.call(user, "POST", "/_search/scroll", &next).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["hits"]["hits"], json!([]), "{answer}");

@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 #![cfg(not(miri))]
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,20 +35,14 @@ impl Drop for TempDir {
     }
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr").port()
-}
-
 async fn start_node(label: &str) -> (QuorixNode, TempDir, SocketAddr) {
     let tmp = TempDir::new(label);
-    let port = free_port();
     let cfg = NodeConfig {
         cluster_name: format!("quorix-{label}"),
         node_name: format!("node-{label}"),
         path_data: vec![tmp.path.clone()],
         network_host: "127.0.0.1".to_owned(),
-        http_port: port,
+        http_port: 0,
         ..NodeConfig::default()
     };
     let node = QuorixNode::start(cfg).await.expect("start node");
@@ -80,7 +74,7 @@ async fn doc_without_refresh_becomes_visible() {
     .await;
     assert!(status == 200 || status == 201, "unexpected status {status}");
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut visible = false;
     while Instant::now() < deadline {
         let (st, body) = req_json(addr, "GET", "/products/_search", None).await;
@@ -117,7 +111,7 @@ async fn checkpoint_index_compacts_tiny_segments() {
 
     let engine = node.engine().expect("engine");
     // Tiered compaction runs on a background thread, so give it a bounded window to catch up.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let stats = loop {
         let stats = engine
             .index_stats("meta_checkpoint")

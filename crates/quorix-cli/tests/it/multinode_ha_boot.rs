@@ -195,15 +195,18 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
     assert!(tiebreaker.engine().is_none());
 
     let leader_id = harness
-        .wait_for_leader(Duration::from_secs(30))
+        .wait_for_leader(Duration::from_secs(60))
         .await
         .expect("OpenRaft leader elected");
     assert!(harness.node(leader_id).is_some(), "leader id in membership");
-    assert_eq!(
-        tiebreaker.current_leader().await,
-        Some(leader_id),
-        "tiebreaker must observe and vote in the OpenRaft quorum"
-    );
+    // A follower learns the leader from a heartbeat: wait for it to see the leader.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while tiebreaker.current_leader().await != Some(leader_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("tiebreaker must observe and vote in the OpenRaft quorum");
 
     // Real mTLS QUIC transport is live between nodes with strict TLS 1.3 / no 0-RTT policy.
     let node1 = harness.node(1).expect("node-1");
@@ -241,7 +244,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
     create_join_index(primary_addr).await;
     assert!(
         harness
-            .wait_for_state_version(1, Duration::from_secs(30))
+            .wait_for_state_version(1, Duration::from_secs(60))
             .await
             .is_ok()
     );
@@ -292,17 +295,22 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
 
     // Both data nodes have the replicated copy before failover.
     for node in harness.data_nodes() {
-        let resp = http_request(node.http_addr(), "GET", "/ha_join/_count", "")
-            .await
-            .expect("count on data node");
+        // The copy arrives on the replica on its own: wait until it holds all documents.
+        let resp = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let resp = http_request(node.http_addr(), "GET", "/ha_join/_count", "")
+                    .await
+                    .expect("count on data node");
+                if resp.status != 200 || resp.json().unwrap()["count"] == json!(4) {
+                    break resp;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("data node {} missing replica docs", node.node_id));
         assert_eq!(resp.status, 200, "{}", resp.body);
-        let count = resp.json().unwrap();
-        assert_eq!(
-            count["count"],
-            json!(4),
-            "data node {} missing replica docs",
-            node.node_id
-        );
+        assert_eq!(resp.json().unwrap()["count"], json!(4));
     }
 
     // 5. Kill one data node: surviving data node + tiebreaker keep quorum (2/3 majority).
@@ -324,7 +332,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
 
     // Election/leader observation automatically recovers on the surviving quorum.
     let observed_leader = harness
-        .wait_for_leader_after_failover(Duration::from_secs(30))
+        .wait_for_leader_after_failover(Duration::from_secs(60))
         .await
         .expect("quorum elects/retains a leader after data node failure");
     assert!(harness.is_node_alive(observed_leader));

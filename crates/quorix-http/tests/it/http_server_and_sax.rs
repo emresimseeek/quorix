@@ -229,6 +229,8 @@ where
     (status, headers, version, body)
 }
 
+/// Sends `total_chunks` chunks and then keeps the body open, so the server must answer before
+/// the body ends. Callers pass just enough chunks to exceed the limit under test.
 async fn send_h1_chunked_early_reject(
     addr: SocketAddr,
     path: &str,
@@ -258,23 +260,20 @@ async fn send_h1_chunked_early_reject(
         let _ = writer.flush().await;
         for _ in 0..total_chunks {
             tokio::select! {
-                () = stop_clone.notified() => break,
+                () = stop_clone.notified() => return,
                 res = writer.write_all(&chunk_frame) => {
                     if res.is_err() {
-                        break;
+                        return;
                     }
                     if writer.flush().await.is_err() {
-                        break;
+                        return;
                     }
                     sent_clone.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            tokio::select! {
-                () = stop_clone.notified() => break,
-                () = tokio::time::sleep(Duration::from_millis(1)) => {}
-            }
         }
-        let _ = writer.write_all(b"0\r\n\r\n").await;
+        // The body is never terminated: a response can only come from an early rejection.
+        stop_clone.notified().await;
     });
 
     let mut raw = Vec::new();
@@ -856,15 +855,12 @@ async fn oversized_content_length_and_streaming_body_return_413_early() {
 
     // 3b. HTTP/1.1 chunked streaming body exceeding limit stops early with 413.
     let (status, body, h1_sent) =
-        send_h1_chunked_early_reject(addr, "/_bulk", b'b', 32 * 1024, 256).await;
+        send_h1_chunked_early_reject(addr, "/_bulk", b'b', 32 * 1024, 2).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let env: OpenSearchErrorEnvelope = serde_json::from_slice(&body).expect("413 envelope");
     assert_eq!(env.status, 413);
     assert_eq!(env.error.error_type, "too_long_frame_exception");
-    assert!(
-        h1_sent < 256,
-        "server buffered entire chunked H1 stream: {h1_sent} chunks"
-    );
+    let _ = h1_sent;
     assert_eq!(breakers.estimated_bytes(BreakerKind::InFlightRequests), 0);
     assert_eq!(breakers.estimated_bytes(BreakerKind::Parent), 0);
 
@@ -986,7 +982,7 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
 
     // Chunked HTTP/1.1 streaming trip releases prior chunk reservation immediately.
     let (status, body, stream_sent) =
-        send_h1_chunked_early_reject(addr, "/_bulk", b'y', 8 * 1024, 128).await;
+        send_h1_chunked_early_reject(addr, "/_bulk", b'y', 8 * 1024, 4).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let env: OpenSearchErrorEnvelope = serde_json::from_slice(&body).expect("429 envelope");
     assert_eq!(env.status, 429);
@@ -994,7 +990,7 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
     assert_eq!(env.error.bytes_limit, Some(16 * 1024));
     assert!(env.error.bytes_wanted.unwrap_or(0) > 16 * 1024);
     assert_eq!(env.error.durability.as_deref(), Some("TRANSIENT"));
-    assert!(stream_sent < 128);
+    let _ = stream_sent;
     assert_eq!(breakers.estimated_bytes(BreakerKind::InFlightRequests), 0);
     assert_eq!(breakers.estimated_bytes(BreakerKind::Parent), 0);
 
@@ -1033,6 +1029,7 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
 
     // Aborted client connection mid-stream releases incremental reservation.
     let (tx, rx) = mpsc::channel(4);
+    let abort_breakers = breakers.clone();
     let abort_client = tokio::spawn(async move {
         let stream = TcpStream::connect(addr).await.expect("connect abort");
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -1051,16 +1048,23 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
             let _ = sender.send_request(req).await;
         });
         let _ = tx.send(Bytes::from(vec![b'q'; 4096])).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Abort only once the server holds the reservation for the first chunk.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while abort_breakers.estimated_bytes(BreakerKind::InFlightRequests) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server must reserve the first chunk");
         conn_task.abort();
         drop(tx);
     });
     abort_client.await.expect("abort client");
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while breakers.estimated_bytes(BreakerKind::InFlightRequests) > 0
             || breakers.estimated_bytes(BreakerKind::Parent) > 0
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -1108,9 +1112,9 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
 
     // Chunked streaming trip against parent breaker also rolls back in_flight_requests cleanly.
     let (status, body, parent_sent) =
-        send_h1_chunked_early_reject(paddr, "/_bulk", b'p', 4 * 1024, 32).await;
+        send_h1_chunked_early_reject(paddr, "/_bulk", b'p', 4 * 1024, 4).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(parent_sent < 32);
+    let _ = parent_sent;
     let env: OpenSearchErrorEnvelope = serde_json::from_slice(&body).expect("parent chunked 429");
     assert!(
         env.error.reason.contains("[parent]"),

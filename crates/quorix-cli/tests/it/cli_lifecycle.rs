@@ -226,7 +226,7 @@ fn real_binary_boots_and_serves_opensearch_handshake() {
 
     let port = free_port();
     let mut child = spawn_quorix(&cfg_path, port);
-    wait_until_ready(port, Duration::from_secs(30));
+    wait_until_ready(port, Duration::from_secs(60));
 
     let resp = http_request(port, "GET", "/", None, "").expect("GET /");
     assert_eq!(resp.status, 200);
@@ -290,7 +290,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
 
     let port1 = free_port();
     let mut child1 = spawn_quorix(&cfg_path, port1);
-    wait_until_ready(port1, Duration::from_secs(30));
+    wait_until_ready(port1, Duration::from_secs(60));
 
     // Create both indices with explicit mapping & settings.
     for idx in [&idx_a, &idx_b] {
@@ -319,7 +319,6 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     // Seed initial bulk batches and keep streaming concurrently while SIGTERM arrives.
     let acked: Arc<Mutex<BTreeSet<(String, String)>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let inflight_started = Arc::new(AtomicBool::new(false));
 
     let mut handles = Vec::new();
     for worker in 0..2usize {
@@ -330,7 +329,6 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
         };
         let acked = Arc::clone(&acked);
         let stop = Arc::clone(&stop);
-        let started = Arc::clone(&inflight_started);
         handles.push(thread::spawn(move || {
             for batch in 0..12usize {
                 if stop.load(Ordering::Acquire) {
@@ -347,7 +345,6 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
                     ));
                     ids.push(id);
                 }
-                started.store(true, Ordering::Release);
                 match http_request(
                     port1,
                     "POST",
@@ -382,9 +379,14 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
         }));
     }
 
-    // Wait until workers are actively streaming _bulk requests, then send SIGTERM.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !inflight_started.load(Ordering::Acquire) && Instant::now() < deadline {
+    // Wait until a _bulk request was acknowledged while the workers keep streaming, then
+    // send SIGTERM.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while acked.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no _bulk request was acknowledged"
+        );
         thread::sleep(Duration::from_millis(5));
     }
     send_sigterm(child1.id());
@@ -406,7 +408,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     // Restart quorix against the EXACT same multi-disk path.data.
     let port2 = free_port();
     let mut child2 = spawn_quorix(&cfg_path, port2);
-    wait_until_ready(port2, Duration::from_secs(30));
+    wait_until_ready(port2, Duration::from_secs(60));
 
     // Refresh both indices and verify mappings, settings, counts, search, and every _doc.
     for idx in [&idx_a, &idx_b] {

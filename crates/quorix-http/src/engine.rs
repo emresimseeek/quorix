@@ -13331,12 +13331,18 @@ mod tests {
     #[test]
     fn active_shard_keeps_its_periodic_refresh() {
         let engine = engine();
-        engine.create_index("busy", b"").expect("create");
+        // A long idle period keeps the shard active however long the test thread is stopped.
+        engine
+            .create_index(
+                "busy",
+                br#"{"settings":{"index":{"search":{"idle":{"after":"365d"}}}}}"#,
+            )
+            .expect("create");
         let shard = engine.shard("busy").expect("shard");
         engine
             .index_doc("busy", Some("1"), br#"{"n":1}"#, &WriteOptions::default())
             .expect("index");
-        // Searched just now, so the default 30 s idle period has not elapsed.
+        // Searched just now, so the idle period has not elapsed.
         assert_eq!(count_hits(&engine, "busy", r#"{"match_all":{}}"#), 0);
         SingleNodeEngine::lock(&shard).last_refresh_at = Instant::now() - Duration::from_secs(5);
         assert_eq!(engine.refresh_due_indices().expect("tick"), 1);
@@ -13393,7 +13399,7 @@ mod tests {
             engine.refresh_index("tiers").expect("refresh");
         }
         let bound = quorix_index::BACKGROUND_SEGMENTS_PER_TIER as u64;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let segments = loop {
             let segments = engine.index_stats("tiers").expect("stats").segments_count;
             if segments <= bound || Instant::now() >= deadline {

@@ -296,7 +296,7 @@ async fn scroll_over_float_sort_visits_every_document_once() {
         let (st, first, raw) = n
             .call_raw(
                 "POST",
-                "/scr/_search?scroll=1m",
+                "/scr/_search?scroll=12h",
                 &format!(r#"{{"size":7,"sort":{sort}}}"#),
             )
             .await;
@@ -308,7 +308,7 @@ async fn scroll_over_float_sort_visits_every_document_once() {
                 .call_raw(
                     "POST",
                     "/_search/scroll",
-                    &json!({"scroll":"1m","scroll_id":scroll_id}).to_string(),
+                    &json!({"scroll":"12h","scroll_id":scroll_id}).to_string(),
                 )
                 .await;
             assert_eq!(st, StatusCode::OK, "{raw}");

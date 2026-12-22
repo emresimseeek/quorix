@@ -1,6 +1,5 @@
 //! Integration tests for `quorix migrate preflight | clone-meta | verify`.
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,11 +37,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr").port()
 }
 
 type MockHandler =
@@ -450,19 +444,18 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
 
     // Boot a live ephemeral QuorixNode as the Green cluster.
     let tmp = TempDir::new("clone-meta");
-    let green_port = free_port();
     let cfg = NodeConfig {
         cluster_name: "green-quorix".to_owned(),
         node_name: "green-1".to_owned(),
         network_host: "127.0.0.1".to_owned(),
-        http_port: green_port,
+        http_port: 0,
         path_data: vec![tmp.path.clone()],
         ..NodeConfig::default()
     };
     let node = QuorixNode::start(cfg)
         .await
         .expect("start green QuorixNode");
-    let green_url = format!("http://127.0.0.1:{green_port}");
+    let green_url = format!("http://{}", node.local_addr());
     let green_client =
         MigrateHttpClient::new(HttpClientConfig::new(&green_url)).expect("green client");
 

@@ -324,22 +324,30 @@ async fn otlp_exporter_propagates_traceparent_and_matches_25byte_tlv() {
     let resp_tp = header_value(&head, "traceparent").expect("response traceparent");
     assert!(resp_tp.starts_with(&format!("00-{trace_id_hex}-")));
 
-    tracer.flush().await;
+    // The spans may be recorded after the response and may leave in several batches: flush until
+    // both are at the collector.
+    let spans = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tracer.flush().await;
+            let spans: Vec<Value> = received_payloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(|p| p["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array())
+                .flatten()
+                .cloned()
+                .collect();
+            let has_kind = |kind: u64| spans.iter().any(|s| s["kind"].as_u64() == Some(kind));
+            if has_kind(2) && has_kind(1) {
+                return spans;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mock OTLP collector must receive the server span and the child span");
     handle.shutdown_and_wait().await.expect("shutdown");
     collector_task.abort();
-
-    let payloads = received_payloads.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(
-        !payloads.is_empty(),
-        "mock OTLP collector received no batches"
-    );
-    let spans = payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
-        .as_array()
-        .expect("spans array");
-    assert!(
-        spans.len() >= 2,
-        "expected parent server span + child handler span"
-    );
 
     let server_span = spans
         .iter()

@@ -155,7 +155,10 @@ async fn kept_search_runs_and_can_be_read_and_deleted() {
     let n = seeded().await;
     let query = r#"{"query":{"match":{"title":"alpha"}}}"#;
     let sub = n
-        .post(&format!("{BASE}?index=docs&keep_on_completion=true"), query)
+        .post(
+            &format!("{BASE}?index=docs&keep_on_completion=true&wait_for_completion_timeout=59s"),
+            query,
+        )
         .await;
     assert_eq!(sub.status, StatusCode::OK, "{}", sub.text());
     let body = sub.json();
@@ -200,7 +203,7 @@ async fn search_that_is_not_kept_is_closed_and_failures_are_reported() {
     let n = seeded().await;
     let done = n
         .post(
-            &format!("{BASE}?index=docs"),
+            &format!("{BASE}?index=docs&wait_for_completion_timeout=59s"),
             r#"{"query":{"match_all":{}}}"#,
         )
         .await
@@ -213,7 +216,12 @@ async fn search_that_is_not_kept_is_closed_and_failures_are_reported() {
         StatusCode::NOT_FOUND
     );
 
-    let missing = n.post(&format!("{BASE}?index=nope"), "{}").await;
+    let missing = n
+        .post(
+            &format!("{BASE}?index=nope&wait_for_completion_timeout=59s"),
+            "{}",
+        )
+        .await;
     assert_eq!(missing.status, StatusCode::OK, "{}", missing.text());
     let missing = missing.json();
     assert_eq!(missing["state"], json!("CLOSED"));

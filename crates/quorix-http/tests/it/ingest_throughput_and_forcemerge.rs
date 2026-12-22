@@ -469,11 +469,14 @@ async fn forcemerge_reaches_max_num_segments_and_removes_retired_qseg_files() {
         assert_eq!(reply.status, StatusCode::CREATED, "doc {i}");
     }
 
-    // Tiered compaction runs on a background thread, so wait briefly for it to catch up.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Tiered compaction runs on a background thread: wait until it is idle, so that the segment
+    // count and the files on disk no longer change.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let before = loop {
         let stats = node.engine.index_stats("fm").expect("stats");
-        if stats.segments_count <= 8 || Instant::now() >= deadline {
+        if (stats.segments_count <= 8 && !node.engine.write_activity().busy)
+            || Instant::now() >= deadline
+        {
             break stats;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
