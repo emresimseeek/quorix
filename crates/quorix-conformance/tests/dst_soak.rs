@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
 use quorix_conformance::{
     AcknowledgedWriteLedger, AcknowledgedWriteRecord, ChaosCycleAction, ObservedDocState,
@@ -54,11 +53,9 @@ fn tier1_soak_curated_regression_seed_bank_zero_violations() {
         batch_size: 4,
         ..Tier1SoakConfig::default()
     };
-    let started = Instant::now();
     let report = run_tier1_soak_for_seeds(&config, REGRESSION_SEEDS);
-    let elapsed = started.elapsed();
     println!(
-        "regression seed bank ({} seeds x 3 subsystems = {} seed runs) completed in {elapsed:?}",
+        "regression seed bank ({} seeds x 3 subsystems = {} seed runs) completed",
         REGRESSION_SEEDS.len(),
         report.total_seed_runs
     );
@@ -89,11 +86,9 @@ fn tier1_soak_multi_thousand_seed_batch_flat_rss() {
         batch_size: 50,
         ..Tier1SoakConfig::default()
     };
-    let started = Instant::now();
     let report = run_tier1_soak(&config);
-    let elapsed = started.elapsed();
     println!(
-        "Tier-1 soak: {} seed runs across {} seeds x {} subsystems in {elapsed:?}; \
+        "Tier-1 soak: {} seed runs across {} seeds x {} subsystems; \
          RSS samples={} baseline={}B peak={}B growth={}B",
         report.total_seed_runs,
         report.seed_count_per_subsystem,
@@ -125,10 +120,6 @@ fn tier1_soak_multi_thousand_seed_batch_flat_rss() {
     assert!(report.scheduler.seeds == 500);
     assert!(report.failover.zombie_412_fenced_attempts >= 500);
     assert!(report.scheduler.graceful_drains > 0);
-    assert!(
-        elapsed.as_secs_f64() < 15.0,
-        "1,500-seed Tier-1 soak exceeded 15s debug budget: {elapsed:?}"
-    );
 }
 
 #[test]

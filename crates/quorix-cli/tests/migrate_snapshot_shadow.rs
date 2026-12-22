@@ -590,11 +590,11 @@ async fn snapshot_import_then_verify_matches_reference_cluster() {
     );
 
     reference_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown reference node");
     target_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown target node");
 }
@@ -658,7 +658,7 @@ async fn snapshot_import_reads_sim_object_store() {
     assert_eq!(count["count"], 12);
 
     target_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown sim target node");
 }
@@ -854,11 +854,11 @@ async fn shadow_diff_reports_parity_and_detects_mutated_target() {
     assert_eq!(invalid_out.status.code(), Some(2));
 
     source_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown shadow source node");
     target_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown shadow target node");
 }
@@ -931,11 +931,11 @@ async fn shadow_diff_replays_ten_thousand_queries_with_latency_and_kendall_repor
     assert!(limited.sampled_queries <= 25);
 
     source_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown bulk source node");
     target_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown bulk target node");
 }

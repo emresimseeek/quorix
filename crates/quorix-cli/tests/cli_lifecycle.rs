@@ -383,11 +383,10 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     }
 
     // Wait until workers are actively streaming _bulk requests, then send SIGTERM.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !inflight_started.load(Ordering::Acquire) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
-    thread::sleep(Duration::from_millis(80));
     send_sigterm(child1.id());
     stop.store(true, Ordering::Release);
 

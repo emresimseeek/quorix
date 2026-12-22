@@ -93,7 +93,7 @@ async fn boot_three_node_cluster(
         .await
         .expect("initialize 3-node cluster");
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
+    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(30)).await;
     (router, nodes, leader_idx)
 }
 
@@ -236,7 +236,7 @@ async fn bulk_atomic_partial_apply_leaks_zero_phantom_fields_across_three_nodes(
     // Initial version (1) + seed (1) + 10 committed groups = 12.
     assert_eq!(batch_result.new_mapping_version, 12);
 
-    wait_for_index_mapping_version(&nodes, index_name, 12, Duration::from_secs(5)).await;
+    wait_for_index_mapping_version(&nodes, index_name, 12, Duration::from_secs(30)).await;
 
     let mut expected_fields: Vec<String> = (0..5)
         .map(|i| format!("valid_field_{i}"))
@@ -355,7 +355,7 @@ async fn total_fields_limit_rejects_overflowing_group_atomically() {
     ));
     assert_eq!(result.new_mapping_version, 3);
 
-    wait_for_index_mapping_version(&nodes, index_name, 3, Duration::from_secs(5)).await;
+    wait_for_index_mapping_version(&nodes, index_name, 3, Duration::from_secs(30)).await;
 
     for (store, _, _) in &nodes {
         let state = store.current_state();
@@ -478,7 +478,7 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
 
     // Ensure follower has seen initial index (mapping_version = 1).
     follower
-        .wait_for_mapping_version(index_name, 1, Duration::from_secs(5))
+        .wait_for_mapping_version(index_name, 1, Duration::from_secs(30))
         .await
         .expect("follower sees v1");
 
@@ -495,10 +495,9 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
 
     let applier = Plane2ReplicaWalApplier::new(Arc::clone(&follower));
     let mut apply_task =
-        tokio::spawn(async move { applier.apply_frame(&frame, Duration::from_secs(5)).await });
+        tokio::spawn(async move { applier.apply_frame(&frame, Duration::from_secs(30)).await });
 
     // Confirm the replica pauses cleanly instead of failing immediately with schema errors.
-    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         !apply_task.is_finished(),
         "Plane 2 WAL frame must wait until Raft replicates mapping_version = 2"
@@ -524,7 +523,7 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
     assert_eq!(res.new_mapping_version, 2);
 
     // Replica must unblock and validate the frame with zero schema errors.
-    let receipt = tokio::time::timeout(Duration::from_secs(5), &mut apply_task)
+    let receipt = tokio::time::timeout(Duration::from_secs(30), &mut apply_task)
         .await
         .expect("task completes promptly")
         .expect("task join ok")

@@ -550,7 +550,7 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
     );
     assert!(ops.iter().any(|o| o["kind"] == "alias"));
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown green node");
 }

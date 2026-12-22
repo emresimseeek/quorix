@@ -153,7 +153,7 @@ async fn in_memory_cohere_768d_hnsw_benchmark_gate() {
     assert!(report.build_time_ms >= 0.0);
     assert!(report.latency.p99_us >= report.latency.p50_us);
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -277,7 +277,7 @@ async fn filtered_knn_selectivity_1_10_50_percent() {
         }
     }
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -367,7 +367,7 @@ async fn knn_cache_circuit_breaker_and_zero_leak_stability() {
     let cleared = send_json_ok(&client, "POST", "/_plugins/_knn/clear_cache/cb_idx", None).await;
     assert_eq!(cleared["_shards"]["failed"], 0);
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -484,7 +484,7 @@ async fn hybrid_fusion_search_pipelines_and_neural_stats_e2e() {
     assert_eq!(node_stats["normalization_processor_executions"], 2);
     assert_eq!(node_stats["score_ranker_processor_executions"], 1);
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -538,7 +538,7 @@ async fn search_pipeline_crud_and_neural_validation_smoke() {
     assert!(fetched["smoke_rrf"].is_object());
     send_json_ok(&client, "DELETE", "/_search/pipeline/smoke_rrf", None).await;
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -558,7 +558,7 @@ async fn cohere_1m_in_memory_benchmark() {
     if let Err(errs) = gate.evaluate(&report) {
         panic!("Cohere-1M gate failed: {errs:?}");
     }
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -677,7 +677,7 @@ async fn differential_hybrid_and_knn_against_opensearch_3_10_1() {
 
     let runner = DifferentialRunner::new(&os_url, &qx_url);
     let report = runner.run(&scenario).await;
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 
     assert!(
         report.is_green(),

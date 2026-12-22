@@ -74,8 +74,8 @@ async fn self_differential_two_quorix_nodes() {
     let runner = DifferentialRunner::new(&url_a, &url_b);
     let report = runner.run(&scenario).await;
 
-    let _ = node_a.shutdown_gracefully(Duration::from_secs(5)).await;
-    let _ = node_b.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node_a.shutdown_gracefully(Duration::from_secs(30)).await;
+    let _ = node_b.shutdown_gracefully(Duration::from_secs(30)).await;
 
     assert!(
         report.is_green(),
@@ -192,7 +192,7 @@ async fn live_docker_opensearch_3_10_1_differential_golden_suite() {
     let runner = DifferentialRunner::new(&os_url, &qx_url);
     let report = runner.run(&scenario).await;
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 
     assert!(
         report.is_green(),
@@ -218,8 +218,8 @@ async fn self_differential_extended_two_quorix_nodes() {
     let runner = DifferentialRunner::new(&url_a, &url_b);
     let report = runner.run(&scenario).await;
 
-    let _ = node_a.shutdown_gracefully(Duration::from_secs(5)).await;
-    let _ = node_b.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node_a.shutdown_gracefully(Duration::from_secs(30)).await;
+    let _ = node_b.shutdown_gracefully(Duration::from_secs(30)).await;
 
     assert!(
         report.is_green(),
@@ -242,7 +242,7 @@ async fn live_docker_opensearch_3_10_1_extended_differential_golden_suite() {
     let runner = DifferentialRunner::new(&os_url, &qx_url);
     let report = runner.run(&scenario).await;
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 
     assert!(
         report.is_green(),

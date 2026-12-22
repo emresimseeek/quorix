@@ -801,7 +801,7 @@ async fn official_sql_5_story_suite_over_live_node() {
     sql_story_04_explain_stats_and_settings(&client).await;
     sql_story_05_fulltext_predicates_and_error_envelopes(&client).await;
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown SQL conformance node");
 }
@@ -1198,7 +1198,7 @@ async fn official_ppl_3_story_suite_over_live_node() {
     ppl_story_02_stats_eval_rename_dedup_fillnull_top_rare(&client).await;
     ppl_story_03_extract_eventstats_streamstats_api_and_datasources(&client).await;
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown PPL conformance node");
 }
@@ -1860,7 +1860,7 @@ async fn adversarial_dls_fls_sql_and_ppl_security_zero_leaks() {
     assert!(err.contains("HTTP 400"), "{err}");
     assert!(err.contains("Field [salary] not found."), "{err}");
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown security conformance node");
 }

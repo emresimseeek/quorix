@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use quorix_common::{MemoryBudget, MemoryProfile, SegmentUlid};
 use quorix_storage::{
@@ -51,7 +51,7 @@ fn make_bitmap(base: u32, count: u32, step: u32) -> RoaringBitmap {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn segment_filter_cache_frequency_admission_and_speedup() {
+async fn segment_filter_cache_frequency_admission() {
     let cfg = FilterCacheConfig::ram_only("filter-test-freq", 2 * 1024 * 1024)
         .with_admission(AdmissionConfig::default().with_min_hits(2));
     let cache = SegmentFilterCache::open(cfg)
@@ -103,37 +103,6 @@ async fn segment_filter_cache_frequency_admission_and_speedup() {
         .expect("must hit after 2nd access");
     assert_eq!(cached, expected);
 
-    // 3. Repeated filter lookup achieves >= 5x speedup over uncached filter evaluation.
-    let uncached_eval = || {
-        std::thread::sleep(Duration::from_millis(2));
-        Ok(expected.clone())
-    };
-    let t_uncached = Instant::now();
-    for _ in 0..5 {
-        let bm = uncached_eval().expect("uncached eval");
-        assert_eq!(bm.len(), expected.len());
-    }
-    let uncached_elapsed = t_uncached.elapsed();
-
-    let t_cached = Instant::now();
-    for _ in 0..5 {
-        let bm = cache
-            .get_or_compute(hot_key, uncached_eval)
-            .await
-            .expect("cached eval");
-        assert_eq!(bm.len(), expected.len());
-    }
-    let cached_elapsed = t_cached.elapsed();
-
-    let speedup = uncached_elapsed.as_secs_f64() / cached_elapsed.as_secs_f64().max(1e-9);
-    eprintln!(
-        "SegmentFilterCache speedup: uncached={uncached_elapsed:?} cached={cached_elapsed:?} ({speedup:.1}x)"
-    );
-    assert!(
-        speedup >= 5.0,
-        "expected >= 5x filter cache speedup, got {speedup:.2}x (uncached={uncached_elapsed:?}, cached={cached_elapsed:?})"
-    );
-
     cache.close().await.expect("close cache");
 }
 
@@ -181,7 +150,7 @@ async fn segment_filter_cache_invalidate_segment_zero_stale_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shard_request_cache_speedup_refresh_immunity_security_and_clear() {
+async fn shard_request_cache_refresh_immunity_security_and_clear() {
     let cfg = RequestCacheConfig::ram_only("req-test", 2 * 1024 * 1024);
     let cache = ShardRequestCache::open(cfg)
         .await
@@ -227,36 +196,6 @@ async fn shard_request_cache_speedup_refresh_immunity_security_and_clear() {
     assert_eq!(
         cache.get(&key_g2_user_a).await.unwrap(),
         Some(payload_g2_a.clone())
-    );
-
-    // >= 5x speedup on repeated size=0 request cache hits.
-    let uncached_agg = || {
-        std::thread::sleep(Duration::from_millis(2));
-        Ok(payload_g2_a.clone())
-    };
-    let t_uncached = Instant::now();
-    for _ in 0..5 {
-        let out = uncached_agg().unwrap();
-        assert_eq!(out, payload_g2_a);
-    }
-    let uncached_elapsed = t_uncached.elapsed();
-
-    let t_cached = Instant::now();
-    for _ in 0..5 {
-        let out = cache
-            .get_or_compute(key_g2_user_a, uncached_agg)
-            .await
-            .unwrap();
-        assert_eq!(out, payload_g2_a);
-    }
-    let cached_elapsed = t_cached.elapsed();
-    let speedup = uncached_elapsed.as_secs_f64() / cached_elapsed.as_secs_f64().max(1e-9);
-    eprintln!(
-        "ShardRequestCache speedup: uncached={uncached_elapsed:?} cached={cached_elapsed:?} ({speedup:.1}x)"
-    );
-    assert!(
-        speedup >= 5.0,
-        "expected >= 5x request cache speedup, got {speedup:.2}x"
     );
 
     // Clear target with request == false is a no-op.

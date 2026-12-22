@@ -127,7 +127,7 @@ async fn peer_capabilities<T: QuorixNetwork>(
     peer: &NodeId,
 ) -> quorix_common::QuorixResult<quorix_transport::PeerCapabilities> {
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         transport.as_ref().peer_capabilities(peer.clone()),
     )
     .await

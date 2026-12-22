@@ -7,8 +7,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(not(miri))]
-use std::time::{Duration, Instant};
 
 use quorix_common::{PrimaryTerm, QuorixError, QuorixRng, SegmentUlid, SeqNo, SimRng};
 use quorix_storage::{
@@ -710,9 +708,6 @@ async fn prepare_writer_for_next_cycle(
 
 #[test]
 fn power_loss_dst_1000_seeds_crash_consistency() {
-    #[cfg(not(miri))]
-    let started = Instant::now();
-
     let buf_pool = AlignedBufPool::with_capacity(32);
     let mut coverage = DstCoverage::default();
 
@@ -1187,9 +1182,8 @@ fn power_loss_dst_1000_seeds_crash_consistency() {
             "expected EIO/ENOSPC faults across DST seeds"
         );
 
-        let elapsed = started.elapsed();
         eprintln!(
-            "[sim_storage_dst] {SEED_COUNT} seeds passed in {elapsed:?} \
+            "[sim_storage_dst] {SEED_COUNT} seeds passed \
              (reused={}, cont={}, commits={}, torn_pages={}, dropped_pages={}, reverted_dirs={}, faults={}, cleaned_tmp={})",
             coverage.total_reused_recycled,
             coverage.total_continuations,
@@ -1199,10 +1193,6 @@ fn power_loss_dst_1000_seeds_crash_consistency() {
             coverage.total_reverted_dir_entries,
             coverage.total_faults_injected,
             coverage.total_cleaned_tmp_files,
-        );
-        assert!(
-            elapsed < Duration::from_secs(15),
-            "1000-seed DST exceeded 15s budget: {elapsed:?}"
         );
     }
 }

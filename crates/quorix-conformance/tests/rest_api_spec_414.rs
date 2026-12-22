@@ -96,7 +96,7 @@ async fn rest_api_spec_414_all_categories_pass_100_percent() {
 
     let report = run_bundled_rest_api_spec_414(&base_url).await;
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("graceful shutdown");
 
@@ -379,7 +379,7 @@ async fn rest_api_spec_414_mustache_templates_and_core_edge_cases() {
             .is_some_and(|v| v.get("error").is_some())
     );
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("graceful shutdown");
 }

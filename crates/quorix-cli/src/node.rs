@@ -866,7 +866,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        node.shutdown_gracefully(Duration::from_secs(5))
+        node.shutdown_gracefully(Duration::from_secs(30))
             .await
             .expect("shutdown node");
         let _ = std::fs::remove_dir_all(&base);

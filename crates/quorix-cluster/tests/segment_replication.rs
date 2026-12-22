@@ -452,7 +452,7 @@ async fn mapping_version_barrier_holds_commit_until_schema_catches_up() {
         network,
         barrier.clone(),
         ReplicaPullConfig {
-            mapping_barrier_timeout: Duration::from_secs(5),
+            mapping_barrier_timeout: Duration::from_secs(30),
             ..ReplicaPullConfig::default()
         },
     ));
@@ -461,8 +461,14 @@ async fn mapping_version_barrier_holds_commit_until_schema_catches_up() {
     let cp_task = cp.clone();
     let handle = tokio::spawn(async move { replica_task.pull_and_apply(&cp_task).await });
 
-    // Confirm replica is suspended at WAITING_FOR_MAPPING and has not committed yet.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait until the replica is suspended at WAITING_FOR_MAPPING; it has not committed yet.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while replica.stats().snapshot().stage != ReplicationStage::WaitingForMapping {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replica reached WAITING_FOR_MAPPING");
     assert_eq!(
         replica.stats().snapshot().stage,
         ReplicationStage::WaitingForMapping

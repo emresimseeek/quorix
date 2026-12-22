@@ -63,7 +63,7 @@ async fn runs_core_and_extended_yaml_suites_above_85_percent() {
         .await
         .expect("run YAML suites");
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("graceful shutdown");
 

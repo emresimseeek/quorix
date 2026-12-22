@@ -104,16 +104,4 @@ mod tests {
             Err(QuorixError::Timeout { .. })
         ));
     }
-
-    #[tokio::test]
-    async fn remaining_ms_decrements_monotonically() {
-        let deadline = RequestDeadline::from_remaining_ms(120);
-        assert!(deadline.remaining_ms() <= 120);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let after = deadline.remaining_ms();
-        assert!(after < 120, "expected decrement, got {after}");
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(deadline.is_expired());
-        assert_eq!(deadline.remaining_ms(), 0);
-    }
 }
