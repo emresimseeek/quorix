@@ -9174,8 +9174,9 @@ impl SingleNodeEngine {
         scope: &SearchScope,
         request: &quorix_search::SuggestRequest,
         typed_keys: bool,
+        source: &quorix_search::SourceFilter,
         sec: &SecurityContext,
-    ) -> QuorixResult<String> {
+    ) -> QuorixResult<(String, Vec<ShardSearchFailure>)> {
         let labels: Vec<String> = (0..scope.snapshot.segments.len())
             .map(|segment| scope.index_of_segment(segment).to_owned())
             .collect();
@@ -9185,6 +9186,7 @@ impl SingleNodeEngine {
             &labels,
             request,
             typed_keys,
+            source,
             sec,
             &|field| {
                 let mut rules = scope.snapshot.rules.iter();
@@ -9201,9 +9203,10 @@ impl SingleNodeEngine {
         labels: &[String],
         request: &quorix_search::SuggestRequest,
         typed_keys: bool,
+        source: &quorix_search::SourceFilter,
         sec: &SecurityContext,
         is_masked: &dyn Fn(&str) -> bool,
-    ) -> QuorixResult<String> {
+    ) -> QuorixResult<(String, Vec<ShardSearchFailure>)> {
         let analyzers = self.analyzers_for_targets(targets);
         let response = quorix_search::execute_search_suggest(
             request,
@@ -9212,8 +9215,10 @@ impl SingleNodeEngine {
             &analyzers,
             sec,
             &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
-            &|field| self.completion_contexts_for_targets(targets, field),
-        )?;
+            &|index, field| self.completion_field_of_index(index, field),
+            &|field| self.search_analyzer_for_targets(targets, field),
+        )
+        .map_err(|e| self.suggest_shard_failure(targets, e))?;
         let mut out = Vec::with_capacity(256);
         out.push(b'{');
         // `suggest` is a BTreeMap, so names come out sorted exactly like OpenSearch orders them.
@@ -9248,17 +9253,23 @@ impl SingleNodeEngine {
                     if k > 0 {
                         out.push(b',');
                     }
-                    self.write_suggest_option(&mut out, kind, option, sec);
+                    self.write_suggest_option(&mut out, kind, option, source, sec);
                 }
                 out.extend_from_slice(b"]}");
             }
             out.push(b']');
         }
         out.push(b'}');
-        String::from_utf8(out).map_err(|e| QuorixError::Internal {
+        let json = String::from_utf8(out).map_err(|e| QuorixError::Internal {
             reason: format!("suggest response is not valid UTF-8: {e}"),
             caused_by: None,
-        })
+        })?;
+        let failures = response
+            .shard_failures
+            .into_iter()
+            .map(|(index, cause)| self.shard_failure(&index, cause))
+            .collect();
+        Ok((json, failures))
     }
 
     /// Writes one suggestion option in the member order OpenSearch uses for its suggester kind.
@@ -9267,6 +9278,7 @@ impl SingleNodeEngine {
         out: &mut Vec<u8>,
         kind: &str,
         option: &quorix_search::SuggestOption,
+        source: &quorix_search::SourceFilter,
         sec: &SecurityContext,
     ) {
         use crate::json_out::{write_bool, write_f32, write_json_str, write_u64};
@@ -9283,11 +9295,25 @@ impl SingleNodeEngine {
             }
             out.extend_from_slice(b",\"_score\":");
             write_f32(out, option.score);
-            if let (Some(index), Some(id)) = (&option.index, &option.id)
+            if !matches!(source, quorix_search::SourceFilter::None)
+                && let (Some(index), Some(id)) = (&option.index, &option.id)
                 && let Ok(Some(doc)) = self.get_doc_with_security(index, id, false, false, sec)
             {
-                out.extend_from_slice(b",\"_source\":");
-                out.extend_from_slice(&doc.source);
+                let projected = match source {
+                    quorix_search::SourceFilter::Filtered { .. } => {
+                        quorix_search::SourceProjector::compile(
+                            source,
+                            &SecurityContext::unrestricted(),
+                        )
+                        .ok()
+                        .and_then(|p| p.project(&doc.source).ok().flatten())
+                    }
+                    _ => Some(doc.source.clone()),
+                };
+                if let Some(bytes) = projected {
+                    out.extend_from_slice(b",\"_source\":");
+                    out.extend_from_slice(&bytes);
+                }
             }
             if let Some(contexts) = &option.contexts {
                 out.extend_from_slice(b",\"contexts\":{");
@@ -9565,6 +9591,13 @@ impl SingleNodeEngine {
                         Some(FieldType::FlatObject) => {
                             return Err(flat_object_root_doc_values_error(name));
                         }
+                        Some(FieldType::Completion) => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: format!(
+                                    "Fielddata is not supported on field [{name}] of type [completion]"
+                                ),
+                            });
+                        }
                         Some(kind) => {
                             let numeric = matches!(
                                 kind,
@@ -9757,6 +9790,13 @@ impl SingleNodeEngine {
                     if fm.field_type == FieldType::FlatObject {
                         return Err(flat_object_root_doc_values_error(&field));
                     }
+                    if fm.field_type == FieldType::Completion {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Fielddata is not supported on field [{field}] of type [completion]"
+                            ),
+                        });
+                    }
                     break;
                 }
             }
@@ -9815,12 +9855,8 @@ impl SingleNodeEngine {
         None
     }
 
-    /// Context definitions of the completion field `field` in the first target that maps it.
-    fn completion_contexts_for_targets(
-        &self,
-        targets: &[String],
-        field: &str,
-    ) -> Vec<quorix_index::CompletionContextDef> {
+    /// Name of the analyzer a search over `field` uses in the first target index that maps it.
+    fn search_analyzer_for_targets(&self, targets: &[String], field: &str) -> Option<String> {
         let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
         for name in targets {
             let Some(shard) = indices.get(name) else {
@@ -9828,10 +9864,78 @@ impl SingleNodeEngine {
             };
             let state = Self::lock(shard);
             if let Some(fm) = state.metadata.mapping.get_field_path(field) {
-                return quorix_index::completion_contexts(fm);
+                return Some(match quorix_index::field_search_analyzer(fm) {
+                    Some(search) => search.to_owned(),
+                    None => match (&fm.analyzer, fm.field_type) {
+                        (Some(analyzer), _) => analyzer.clone(),
+                        (None, FieldType::Keyword) => "keyword".to_owned(),
+                        (None, _) => "standard".to_owned(),
+                    },
+                });
             }
         }
-        Vec::new()
+        None
+    }
+
+    /// Completes the shard failure of a suggester with the uuid and the node of its index.
+    fn suggest_shard_failure(&self, targets: &[String], err: QuorixError) -> QuorixError {
+        let (phase, failure) = match err {
+            QuorixError::ShardFailed { phase, failure } => (phase, failure),
+            QuorixError::SearchPhase {
+                phase,
+                reason,
+                failures,
+            } => {
+                let failures = failures
+                    .into_iter()
+                    .map(|f| self.shard_failure(&f.index, *f.cause))
+                    .collect();
+                return QuorixError::SearchPhase {
+                    phase,
+                    reason,
+                    failures,
+                };
+            }
+            other => return other,
+        };
+        let index = if failure.index.is_empty() {
+            targets.first().cloned().unwrap_or_default()
+        } else {
+            failure.index.clone()
+        };
+        QuorixError::ShardFailed {
+            phase,
+            failure: Box::new(self.shard_failure(&index, *failure.cause)),
+        }
+    }
+
+    /// What `field` is in `index`, with the mapping facts a completion lookup needs.
+    fn completion_field_of_index(
+        &self,
+        index: &str,
+        field: &str,
+    ) -> quorix_search::CompletionFieldLookup {
+        use quorix_search::{CompletionFieldInfo, CompletionFieldLookup};
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        let Some(shard) = indices.get(index) else {
+            return CompletionFieldLookup::Unmapped;
+        };
+        let state = Self::lock(shard);
+        let Some(fm) = state.metadata.mapping.get_field_path(field) else {
+            return CompletionFieldLookup::Unmapped;
+        };
+        if fm.field_type != FieldType::Completion {
+            return CompletionFieldLookup::NotCompletion;
+        }
+        let analyzer = fm.analyzer.clone().unwrap_or_else(|| "simple".to_owned());
+        CompletionFieldLookup::Completion(CompletionFieldInfo {
+            contexts: quorix_index::completion_contexts(fm),
+            search_analyzer: quorix_index::field_search_analyzer(fm)
+                .map_or_else(|| analyzer.clone(), str::to_owned),
+            analyzer,
+            preserve_separators: quorix_index::completion_preserve_separators(fm),
+            preserve_position_increments: quorix_index::completion_preserve_position_increments(fm),
+        })
     }
 
     /// Executes `_count` across `targets`.

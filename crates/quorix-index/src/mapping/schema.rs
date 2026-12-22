@@ -233,8 +233,8 @@ fn render_completion_contexts(field: &FieldMapping) -> Vec<RenderedContextDef> {
         .map(|def| RenderedContextDef {
             name: def.name,
             kind: match def.kind {
-                CompletionContextKind::Category => "category",
-                CompletionContextKind::Geo => "geo",
+                CompletionContextKind::Category => "CATEGORY",
+                CompletionContextKind::Geo => "GEO",
             },
             precision: (def.kind == CompletionContextKind::Geo).then_some(def.precision),
             path: def.path,
@@ -251,26 +251,30 @@ fn build_completion_contexts(
     if raw.is_empty() {
         return Err(mapper_err(
             index_name,
-            "expected at least one context mapping",
+            "Failed to parse mapping [_doc]: expected at least one context mapping",
         ));
     }
     let mut out: Vec<CompletionContextDef> = Vec::with_capacity(raw.len());
     for def in raw {
-        let name = def
-            .name
-            .clone()
-            .ok_or_else(|| mapper_err(index_name, "missing [name] in context mapping"))?;
-        let kind_text = def
-            .kind
-            .as_deref()
-            .ok_or_else(|| mapper_err(index_name, "missing [type] in context mapping"))?;
+        let name = def.name.clone().ok_or_else(|| {
+            mapper_err(
+                index_name,
+                "Failed to parse mapping [_doc]: missing [name] in context mapping",
+            )
+        })?;
+        let kind_text = def.kind.as_deref().ok_or_else(|| {
+            mapper_err(
+                index_name,
+                "Failed to parse mapping [_doc]: missing [type] in context mapping",
+            )
+        })?;
         let kind = match kind_text.to_ascii_lowercase().as_str() {
             "category" => CompletionContextKind::Category,
             "geo" => CompletionContextKind::Geo,
             _ => {
                 return Err(mapper_err(
                     index_name,
-                    format!("unknown context type[{kind_text}]"),
+                    format!("Failed to parse mapping [_doc]: No context type for [{kind_text}]"),
                 ));
             }
         };
@@ -1831,15 +1835,19 @@ fn build_field_mapping(
         ] {
             if let Some(value) = value {
                 if key == FIELD_META_COMPLETION_CONTEXTS
-                    && let Some(old) = field.meta.as_ref().and_then(|m| m.get(key))
-                    && *old != value
+                    && existing.is_some()
+                    && field.meta.as_ref().and_then(|m| m.get(key)) != Some(&value)
                 {
-                    return Err(mapper_err(
-                        index_name,
-                        format!(
-                            "Cannot update parameter [contexts] from [{old}] to [{value}] on field [{full_path}]"
+                    let old = field
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get(key))
+                        .map_or("null", String::as_str);
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Mapper for [{full_path}] conflicts with existing mapper:\n\tCannot update parameter [contexts] from [{old}] to [{value}]"
                         ),
-                    ));
+                    });
                 }
                 set_meta_value(&mut field, key, Some(&value));
             }

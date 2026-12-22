@@ -101,11 +101,13 @@ pub use sort::{
 };
 pub use source_filter::{DEFAULT_MASKING_SALT, SourceProjector, project_source, set_masking_salt};
 pub use suggest::{
-    CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFuzzy, CompletionIndex,
+    CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFieldInfo,
+    CompletionFieldLookup, CompletionFuzzy, CompletionIndex, CompletionLookupParams,
     CompletionRegistry, CompletionSuggestSpec, ContextFilterValue, ContextQueryItem,
     ContextQueryValue, DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM, DEFAULT_PHRASE_SIZE,
-    DEFAULT_TERM_SIZE, GeoContextFilter, GeoPoint, PhraseSuggestSpec, SuggestClause,
-    SuggestHighlight, SuggestMode, SuggestOption, SuggestRequest, SuggestResponse,
+    DEFAULT_TERM_SIZE, DirectGeneratorSpec, FUZZINESS_AUTO, GeoContextFilter, GeoPoint, LookupHit,
+    PhraseSuggestSpec, RawContext, SmoothingModel, SpellDistance, SpellMode, SpellSort,
+    SuggestClause, SuggestHighlight, SuggestMode, SuggestOption, SuggestRequest, SuggestResponse,
     SuggestResultEntry, SuggestSort, TermSuggestSpec, execute_phrase_suggest,
     execute_search_suggest, execute_suggest, execute_term_suggest, suggester_kind,
 };

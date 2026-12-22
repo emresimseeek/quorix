@@ -585,6 +585,31 @@ pub fn error_response_with_options(
 }
 
 pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
+    let mut envelope = err_to_http_envelope_inner(err);
+    for rc in &mut envelope.error.root_cause {
+        retype_parser_cause(&mut rc.error_type, &mut rc.reason);
+    }
+    if let Some(shards) = envelope.error.failed_shards.as_mut() {
+        for shard in shards {
+            retype_parser_cause(&mut shard.reason.error_type, &mut shard.reason.reason);
+        }
+    }
+    envelope
+}
+
+/// Gives a failure that a request parser raised inside a shard the exception type of that parser.
+fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
+    if let Some(stripped) = reason.strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX) {
+        "x_content_parse_exception".clone_into(error_type);
+        *reason = stripped.to_owned();
+    } else if reason == "geo context must be an object or string"
+        || reason.starts_with("unsupported symbol [")
+    {
+        "parse_exception".clone_into(error_type);
+    }
+}
+
+fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
     if let QuorixError::CircuitBreaking { reason, .. } = err
         && let Some(detail) = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
     {
@@ -670,6 +695,10 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             return envelope;
         }
         if reason.starts_with("failed to parse [percentage] significance heuristic.") {
+            retype_envelope(&mut envelope, "parse_exception");
+            return envelope;
+        }
+        if reason == "the required field option [field] is missing" {
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }

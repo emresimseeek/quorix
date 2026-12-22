@@ -2363,8 +2363,10 @@ pub(crate) fn run_search(
         && let Some(suggest) = &parsed.suggest
     {
         let started = Instant::now();
-        let suggest_json = engine.suggest_json(&scope, suggest, typed_keys, sec)?;
+        let (suggest_json, suggest_failures) =
+            engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
         let mut result = suggest_only_result(started.elapsed(), total_indices);
+        failures.extend(suggest_failures);
         result.failures = failures;
         result.suggest_json = Some(suggest_json);
         write_search_response(out, &result, parsed.omit_total, status, None);
@@ -2505,7 +2507,10 @@ pub(crate) fn run_search(
     result.failures = failures;
     result.shards_total = u32::try_from(total_indices).unwrap_or(u32::MAX);
     if let Some(suggest) = &parsed.suggest {
-        result.suggest_json = Some(engine.suggest_json(&scope, suggest, typed_keys, sec)?);
+        let (suggest_json, suggest_failures) =
+            engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
+        result.suggest_json = Some(suggest_json);
+        result.failures.extend(suggest_failures);
     }
     if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
         *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;

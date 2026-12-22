@@ -1056,9 +1056,31 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                 write_arena_value(&mut bytes, &entry.value);
                 let mut json: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
-                normalize_phrase_collate(&mut json)?;
-                let clause: quorix_search::SuggestClause = serde_json::from_value(json)
+                let mut completion = None;
+                let phrase = match json.as_object_mut() {
+                    Some(map) => {
+                        for (key, value) in map.iter() {
+                            let scalar = !value.is_object() && !value.is_null();
+                            if scalar && !matches!(key.as_str(), "text" | "prefix" | "regex") {
+                                return Err(parse_err(format!(
+                                    "suggestion does not support [{key}]"
+                                )));
+                            }
+                        }
+                        completion = map
+                            .remove("completion")
+                            .map(|v| crate::suggest_parse::parse_completion_suggester(&v))
+                            .transpose()?;
+                        map.remove("phrase")
+                            .map(|v| crate::suggest_parse::parse_phrase_suggester(&v))
+                            .transpose()?
+                    }
+                    None => None,
+                };
+                let mut clause: quorix_search::SuggestClause = serde_json::from_value(json)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
+                clause.phrase = phrase;
+                clause.completion = completion;
                 if quorix_search::suggester_kind(&clause).is_none() {
                     return Err(illegal(format!(
                         "suggester [{name}] must specify one of [completion], [term], or [phrase]"
@@ -1072,78 +1094,6 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
         }
     }
     Ok(request)
-}
-
-/// Rewrites a phrase `collate` clause given as a query template (`query.source` with `params`)
-/// into the engine's field based form. Only a `match` or `match_phrase` over one field is
-/// understood; the field and the `{{suggestion}}` placeholder may come from `params`.
-fn normalize_phrase_collate(clause: &mut serde_json::Value) -> QuorixResult<()> {
-    let Some(collate) = clause
-        .get_mut("phrase")
-        .and_then(|p| p.get_mut("collate"))
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    let Some(query) = collate.remove("query") else {
-        return Ok(());
-    };
-    let params = collate.remove("params");
-    let mut source = match query.get("source").cloned().unwrap_or(query) {
-        serde_json::Value::String(raw) => serde_json::from_str(&raw)
-            .map_err(|e| parse_err(format!("[collate] query source is malformed: {e}")))?,
-        other => other,
-    };
-    if let Some(serde_json::Value::Object(params)) = params {
-        substitute_template_keys(&mut source, &params);
-    }
-    let unsupported = || {
-        illegal("[collate] only a [match] or [match_phrase] query over a single field is supported")
-    };
-    let obj = source.as_object().ok_or_else(unsupported)?;
-    let [(kind, body)] = obj.iter().collect::<Vec<_>>()[..] else {
-        return Err(unsupported());
-    };
-    if kind != "match" && kind != "match_phrase" {
-        return Err(unsupported());
-    }
-    let field = body
-        .as_object()
-        .and_then(|o| (o.len() == 1).then(|| o.keys().next()).flatten())
-        .ok_or_else(unsupported)?;
-    collate.insert("field".to_owned(), serde_json::Value::String(field.clone()));
-    collate.insert(
-        "require_phrase".to_owned(),
-        serde_json::Value::Bool(kind == "match_phrase"),
-    );
-    Ok(())
-}
-
-/// Replaces `{{name}}` placeholders in object keys with the matching string parameter.
-fn substitute_template_keys(
-    value: &mut serde_json::Value,
-    params: &serde_json::Map<String, serde_json::Value>,
-) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let taken = std::mem::take(map);
-            for (mut key, mut inner) in taken {
-                if let Some(name) = key.strip_prefix("{{").and_then(|k| k.strip_suffix("}}"))
-                    && let Some(serde_json::Value::String(replacement)) = params.get(name)
-                {
-                    key.clone_from(replacement);
-                }
-                substitute_template_keys(&mut inner, params);
-                map.insert(key, inner);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                substitute_template_keys(item, params);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Adds the term suggester implied by the `suggest_field` + `suggest_text` (or `q`) URL
@@ -2846,8 +2796,12 @@ mod tests {
             .as_ref()
             .and_then(|p| p.collate.as_ref())
             .expect("collate");
-        assert_eq!(collate.field.as_deref(), Some("t"));
-        assert!(collate.prune && !collate.require_phrase);
+        assert!(collate.prune);
+        assert_eq!(
+            collate.params.get("field_name").map(String::as_str),
+            Some("t")
+        );
+        assert!(collate.query.contains("{{suggestion}}"));
     }
 
     #[test]
