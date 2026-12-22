@@ -2073,8 +2073,7 @@ mod engine_tests {
             Box::new(()),
         )
         .await
-        .err()
-        .expect("deadline");
+        .expect_err("deadline");
         assert_eq!(err.status, 408, "{err}");
         assert!(err.may_have_executed);
         assert_eq!(Instant::now(), deadline, "neither earlier nor later");
