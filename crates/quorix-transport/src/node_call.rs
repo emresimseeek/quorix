@@ -1951,6 +1951,11 @@ mod engine_tests {
                             }
                         }
                     },
+                    "wait" => {
+                        call.cancel.cancelled().await;
+                        self.seen.notify_one();
+                        Err(NodeCallError::cancelled("cancelled"))
+                    }
                     other => Err(NodeCallError::unsupported_method(other)),
                 }
             })
@@ -2030,6 +2035,50 @@ mod engine_tests {
         drop(response);
         handler.seen.notified().await;
         assert!(handler.sent.load(Ordering::SeqCst) < 1000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_ends_the_call_and_cancels_the_handler() {
+        let handler = TestHandler::new();
+        let server = server_for(Arc::clone(&handler), "node-b");
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        tokio::spawn(async move {
+            let mut read = CallRead::Mem(server_read);
+            let head = read
+                .read_frame(MAX_CALL_FRAME_PAYLOAD)
+                .await
+                .expect("head")
+                .expect("some head");
+            serve_node_call(
+                server,
+                Plane::Bulk,
+                head,
+                read,
+                CallWrite::Mem(server_write),
+                peer_addr(),
+            )
+            .await;
+        });
+        let target = NodeId::new("node-b").expect("node id");
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let err = run_client_call(
+            CallRead::Mem(client_read),
+            CallWrite::Mem(client_write),
+            &identity("node-a"),
+            &target,
+            call("wait"),
+            deadline,
+            Box::new(()),
+        )
+        .await
+        .err()
+        .expect("deadline");
+        assert_eq!(err.status, 408, "{err}");
+        assert!(err.may_have_executed);
+        assert_eq!(Instant::now(), deadline, "neither earlier nor later");
+        handler.seen.notified().await;
     }
 
     #[tokio::test]

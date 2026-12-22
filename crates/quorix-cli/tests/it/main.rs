@@ -8,3 +8,4 @@ mod migrate_snapshot_shadow;
 mod multinode_ha_boot;
 mod periodic_refresh;
 mod security_and_tls_cli;
+mod server_process;

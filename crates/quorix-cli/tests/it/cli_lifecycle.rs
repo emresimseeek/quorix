@@ -10,18 +10,17 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::server_process;
 use quorix_cli::{CliArgs, NodeConfig, stripe_shard_dir};
 use serde_json::Value;
-
-const BIN: &str = env!("CARGO_BIN_EXE_quorix");
 
 struct TempDir {
     path: PathBuf,
@@ -49,11 +48,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr").port()
 }
 
 struct HttpResp {
@@ -128,33 +122,6 @@ fn http_request(
     })
 }
 
-fn spawn_quorix(config_path: &Path, port: u16) -> Child {
-    Command::new(BIN)
-        .args([
-            "--config",
-            config_path.to_str().expect("utf-8 config path"),
-            "-E",
-            &format!("http.port={port}"),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn quorix binary")
-}
-
-fn wait_until_ready(port: u16, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(resp) = http_request(port, "GET", "/", None, "")
-            && resp.status == 200
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    panic!("quorix did not become ready on port {port} within {timeout:?}");
-}
-
 #[cfg(unix)]
 fn send_sigterm(pid: u32) {
     let status = Command::new("kill")
@@ -224,9 +191,7 @@ fn real_binary_boots_and_serves_opensearch_handshake() {
     )
     .expect("write config");
 
-    let port = free_port();
-    let mut child = spawn_quorix(&cfg_path, port);
-    wait_until_ready(port, Duration::from_secs(60));
+    let (mut child, port) = server_process::start(&cfg_path);
 
     let resp = http_request(port, "GET", "/", None, "").expect("GET /");
     assert_eq!(resp.status, 200);
@@ -288,9 +253,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     let idx_a = idx_d0.expect("index on disk0");
     let idx_b = idx_d1.expect("index on disk1");
 
-    let port1 = free_port();
-    let mut child1 = spawn_quorix(&cfg_path, port1);
-    wait_until_ready(port1, Duration::from_secs(60));
+    let (mut child1, port1) = server_process::start(&cfg_path);
 
     // Create both indices with explicit mapping & settings.
     for idx in [&idx_a, &idx_b] {
@@ -406,9 +369,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     );
 
     // Restart quorix against the EXACT same multi-disk path.data.
-    let port2 = free_port();
-    let mut child2 = spawn_quorix(&cfg_path, port2);
-    wait_until_ready(port2, Duration::from_secs(60));
+    let (mut child2, port2) = server_process::start(&cfg_path);
 
     // Refresh both indices and verify mappings, settings, counts, search, and every _doc.
     for idx in [&idx_a, &idx_b] {
