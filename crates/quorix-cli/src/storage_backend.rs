@@ -928,6 +928,10 @@ impl DiskNodePersistence {
 }
 
 impl NodePersistence for DiskNodePersistence {
+    fn has_local_data(&self, index: &str, uuid: IndexUuid) -> bool {
+        self.shard_dir_for(index, uuid).is_dir()
+    }
+
     fn on_index_created(&self, index: &str, uuid: IndexUuid) -> QuorixResult<()> {
         self.ensure_shard(index, uuid).map(|_| ())
     }

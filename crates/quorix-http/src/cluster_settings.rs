@@ -614,66 +614,127 @@ impl SingleNodeEngine {
         transient: &[(String, Option<String>)],
         durable: bool,
     ) -> QuorixResult<SettingsUpdate> {
+        if !durable {
+            return self.load_persistent_settings(persistent);
+        }
+        // One writer at a time; readers and the state follower never take this lock, so it may be
+        // held while the change travels through the cluster.
+        let _serial = self
+            .follow
+            .settings_writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let state = self.store.current_state();
+        let (base_persistent, base_transient) = crate::state_follow::settings_in_state(&state)?;
+        let mut transient_changes = BTreeMap::new();
+        let mut persistent_changes = BTreeMap::new();
+        let next = ClusterSettings {
+            transient: merge(
+                "transient",
+                &base_transient,
+                transient,
+                &mut transient_changes,
+            )?,
+            persistent: merge(
+                "persistent",
+                &base_persistent,
+                persistent,
+                &mut persistent_changes,
+            )?,
+        };
+        check_shard_limits(&next.persistent)?;
+        check_shard_limits(&next.transient)?;
+        use crate::durable_state::{
+            CLUSTER_SETTINGS_PERSISTENT_ID, CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS,
+            cluster_settings_to_json,
+        };
+        if next.persistent != base_persistent {
+            self.persist_custom(
+                KIND_CLUSTER_SETTINGS,
+                CLUSTER_SETTINGS_PERSISTENT_ID,
+                cluster_settings_to_json(&next.persistent),
+            )?;
+        }
+        if next.transient != base_transient {
+            if next.transient.is_empty() {
+                self.remove_custom(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_TRANSIENT_ID)?;
+            } else {
+                self.persist_custom(
+                    KIND_CLUSTER_SETTINGS,
+                    CLUSTER_SETTINGS_TRANSIENT_ID,
+                    cluster_settings_to_json(&next.transient),
+                )?;
+            }
+        }
+        Ok(SettingsUpdate {
+            settings: next,
+            persistent: persistent_changes,
+            transient: transient_changes,
+        })
+    }
+
+    /// Takes the persistent settings of the stored state at start: entries that are unknown or
+    /// invalid are kept under the `archived.` prefix.
+    fn load_persistent_settings(
+        &self,
+        persistent: &[(String, Option<String>)],
+    ) -> QuorixResult<SettingsUpdate> {
         let mut guard = self
             .cluster_settings
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let mut transient_changes = BTreeMap::new();
-        let mut persistent_changes = BTreeMap::new();
-        let mut next = ClusterSettings::default();
-        if durable {
-            next.transient = merge(
-                "transient",
-                &guard.transient,
-                transient,
-                &mut transient_changes,
-            )?;
-            next.persistent = merge(
-                "persistent",
-                &guard.persistent,
-                persistent,
-                &mut persistent_changes,
-            )?;
-        } else {
-            next.persistent = guard.persistent.clone();
-            for (key, raw) in persistent {
-                let Some(raw) = raw else { continue };
-                if key.starts_with(ARCHIVED_PREFIX) {
-                    next.persistent.insert(key.clone(), given(raw).canonical());
-                    continue;
+        let mut next = ClusterSettings {
+            persistent: guard.persistent.clone(),
+            transient: guard.transient.clone(),
+        };
+        for (key, raw) in persistent {
+            let Some(raw) = raw else { continue };
+            if key.starts_with(ARCHIVED_PREFIX) {
+                next.persistent.insert(key.clone(), given(raw).canonical());
+                continue;
+            }
+            match lookup(key).map(|known| validated(key, known, raw)) {
+                Some(Ok(value)) => {
+                    next.persistent.insert(key.clone(), value);
                 }
-                match lookup(key).map(|known| validated(key, known, raw)) {
-                    Some(Ok(value)) => {
-                        next.persistent.insert(key.clone(), value);
-                    }
-                    _ => {
-                        next.persistent
-                            .insert(format!("{ARCHIVED_PREFIX}{key}"), given(raw).canonical());
-                    }
+                _ => {
+                    next.persistent
+                        .insert(format!("{ARCHIVED_PREFIX}{key}"), given(raw).canonical());
                 }
             }
-        }
-        if durable {
-            check_shard_limits(&next.persistent)?;
-            check_shard_limits(&next.transient)?;
-        }
-        if durable && next.persistent != guard.persistent {
-            // Transient settings are intentionally not durable; only the persistent map is.
-            self.persist_custom(
-                crate::durable_state::KIND_CLUSTER_SETTINGS,
-                crate::durable_state::CLUSTER_SETTINGS_PERSISTENT_ID,
-                crate::durable_state::cluster_settings_to_json(&next.persistent),
-            )?;
         }
         let before = std::mem::replace(&mut *guard, next);
         let snapshot = guard.clone();
         drop(guard);
-        self.apply_runtime_settings(&before, &snapshot, !durable);
+        self.apply_runtime_settings(&before, &snapshot, true);
         Ok(SettingsUpdate {
             settings: snapshot,
-            persistent: persistent_changes,
-            transient: transient_changes,
+            persistent: BTreeMap::new(),
+            transient: BTreeMap::new(),
         })
+    }
+
+    /// Makes the settings of the cluster state the settings of this node.
+    pub(crate) fn install_cluster_settings(
+        &self,
+        persistent: BTreeMap<String, String>,
+        transient: BTreeMap<String, String>,
+    ) {
+        let mut guard = self
+            .cluster_settings
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let next = ClusterSettings {
+            persistent,
+            transient,
+        };
+        if *guard == next {
+            return;
+        }
+        let before = std::mem::replace(&mut *guard, next);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.apply_runtime_settings(&before, &snapshot, false);
     }
 
     /// Hands the settings that live in other components over to them. Only the settings whose
@@ -854,23 +915,18 @@ impl SingleNodeEngine {
         use quorix_common::FieldType;
         targets
             .iter()
-            .filter_map(|index| self.shard(index).ok())
-            .any(|shard| {
-                let state = Self::lock(&shard);
-                state
-                    .metadata
-                    .mapping
-                    .get_field_path(field)
-                    .is_some_and(|mapping| {
-                        matches!(
-                            mapping.field_type,
-                            FieldType::Text
-                                | FieldType::Keyword
-                                | FieldType::MatchOnlyText
-                                | FieldType::Wildcard
-                                | FieldType::SearchAsYouType
-                        )
-                    })
+            .filter_map(|index| self.index_metadata_from_state(index).ok())
+            .any(|meta| {
+                meta.mapping.get_field_path(field).is_some_and(|mapping| {
+                    matches!(
+                        mapping.field_type,
+                        FieldType::Text
+                            | FieldType::Keyword
+                            | FieldType::MatchOnlyText
+                            | FieldType::Wildcard
+                            | FieldType::SearchAsYouType
+                    )
+                })
             })
     }
 

@@ -61,6 +61,7 @@ pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;
 pub mod sql_ppl_handler;
+mod state_follow;
 mod tasks_api;
 pub mod templates_handler;
 pub mod tls_handler;
@@ -159,6 +160,7 @@ pub use server::{
     request_timeout_response,
 };
 pub use sql_ppl_handler::{SQL_PPL_QUERY_ROUTE_COUNT, match_sql_ppl_extra_route};
+pub use state_follow::CopyInfo;
 pub use tls_handler::{
     SecuritySslState, TransportCertInfoCallback, TransportReloadCallback,
     handle_security_ssl_route, match_security_ssl_extra_route,

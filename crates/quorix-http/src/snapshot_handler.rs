@@ -117,7 +117,7 @@ pub async fn dispatch_snapshot(
             {
                 Ok(_) => {
                     let body = String::from_utf8_lossy(&ctx.effective_body).into_owned();
-                    match engine.persist_custom(
+                    match engine.persist_own_custom(
                         crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
                         repo_name,
                         body,
@@ -153,9 +153,10 @@ pub async fn dispatch_snapshot(
             };
             match snap_engine.repositories().delete(repo_name) {
                 Ok(prev) => {
-                    if let Err(err) = engine
-                        .remove_custom(crate::durable_state::KIND_SNAPSHOT_REPOSITORY, repo_name)
-                    {
+                    if let Err(err) = engine.remove_own_custom(
+                        crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                        repo_name,
+                    ) {
                         snap_engine.repositories().register_with_store(
                             &prev.name,
                             prev.repo_type,
