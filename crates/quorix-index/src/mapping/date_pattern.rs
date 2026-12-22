@@ -3,6 +3,9 @@
 
 use core::fmt::Write as _;
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
 use super::date::{
     days_from_civil, days_in_month, is_leap_year, parse_date_literal_bounds, parse_timezone,
 };
@@ -82,6 +85,35 @@ pub fn format_epoch_millis_at_offset(ms: i64, offset_seconds: i32, format: &str)
 /// [`format_epoch_millis_at_offset`] for epoch nanoseconds.
 #[must_use]
 pub fn format_epoch_nanos_at_offset(ns: i128, offset_seconds: i32, format: &str) -> Option<String> {
+    format_with_zone(ns, PrintZone::fixed(offset_seconds), format)
+}
+
+/// Prints epoch milliseconds in the time zone `tz`, whose offset follows daylight saving time and
+/// whose name `VV` prints, with the first alternative of `format`. Returns `None` like
+/// [`format_epoch_millis_at_offset`].
+#[must_use]
+pub fn format_epoch_millis_in_zone(ms: i64, tz: &TimeZone, format: &str) -> Option<String> {
+    format_epoch_nanos_in_zone(i128::from(ms) * NS_PER_MS, tz, format)
+}
+
+/// [`format_epoch_millis_in_zone`] for epoch nanoseconds.
+#[must_use]
+pub fn format_epoch_nanos_in_zone(ns: i128, tz: &TimeZone, format: &str) -> Option<String> {
+    let zone = match Timestamp::from_nanosecond(ns) {
+        Ok(instant) => {
+            let info = tz.to_offset_info(instant);
+            PrintZone {
+                offset_seconds: info.offset().seconds(),
+                id: tz.iana_name().map(str::to_owned),
+                dst: info.dst().is_dst(),
+            }
+        }
+        Err(_) => PrintZone::fixed(0),
+    };
+    format_with_zone(ns, zone, format)
+}
+
+fn format_with_zone(ns: i128, zone: PrintZone, format: &str) -> Option<String> {
     let format = format.split("||").next().unwrap_or(format).trim();
     let is_name = format.contains('_')
         && format
@@ -92,10 +124,10 @@ pub fn format_epoch_nanos_at_offset(ns: i128, offset_seconds: i32, format: &str)
         None => (false, format),
     };
     // `basic_date` always prints the UTC day.
-    let offset_seconds = if format == "basic_date" {
-        0
+    let zone = if format == "basic_date" {
+        PrintZone::fixed(0)
     } else {
-        offset_seconds
+        zone
     };
     let pattern = match format {
         ""
@@ -111,7 +143,26 @@ pub fn format_epoch_nanos_at_offset(ns: i128, offset_seconds: i32, format: &str)
             None => format.to_owned(),
         },
     };
-    Some(Printer::new(ns, offset_seconds).print(&pattern))
+    Some(Printer::new(ns, zone).print(&pattern))
+}
+
+/// The zone an instant is printed in.
+struct PrintZone {
+    offset_seconds: i32,
+    /// Region identifier or `UTC`; `None` for a plain offset.
+    id: Option<String>,
+    /// Whether daylight saving time is in effect.
+    dst: bool,
+}
+
+impl PrintZone {
+    fn fixed(offset_seconds: i32) -> Self {
+        Self {
+            offset_seconds,
+            id: None,
+            dst: false,
+        }
+    }
 }
 
 /// Epoch number in the unit that has `digits` decimal digits below it in nanoseconds, with the rest
@@ -134,10 +185,12 @@ struct Printer {
     day: u32,
     ns_of_day: i64,
     offset_seconds: i32,
+    zone: PrintZone,
 }
 
 impl Printer {
-    fn new(ns: i128, offset_seconds: i32) -> Self {
+    fn new(ns: i128, zone: PrintZone) -> Self {
+        let offset_seconds = zone.offset_seconds;
         const NS_PER_DAY: i128 = 86_400 * NS_PER_SECOND;
         let local = ns + i128::from(offset_seconds) * NS_PER_SECOND;
         let days = i64::try_from(local.div_euclid(NS_PER_DAY)).unwrap_or_default();
@@ -149,6 +202,7 @@ impl Printer {
             day,
             ns_of_day: i64::try_from(local.rem_euclid(NS_PER_DAY)).unwrap_or_default(),
             offset_seconds,
+            zone,
         }
     }
 
@@ -273,6 +327,31 @@ impl Printer {
 
     fn print_offset(&self, letter: char, count: usize, out: &mut String) {
         let utc = self.offset_seconds == 0;
+        match (letter, count, self.zone.id.as_deref()) {
+            ('V', _, Some(id)) => {
+                out.push_str(id);
+                return;
+            }
+            ('z', _, Some(id @ ("UTC" | "GMT" | "UT"))) if count != 4 => {
+                out.push_str(id);
+                return;
+            }
+            ('z', 4, Some("UTC" | "GMT" | "UT")) => {
+                out.push_str("GMT");
+                return;
+            }
+            ('z', 4, Some(id)) if self.zone.id_has_city(id) => {
+                let city = id.rsplit('/').next().unwrap_or(id).replace('_', " ");
+                let _ = write!(out, "{city} (+{})", u8::from(self.zone.dst));
+                return;
+            }
+            // Zones with a region identifier print the localized offset.
+            ('z', _, Some(_)) => {
+                self.print_offset('O', 4, out);
+                return;
+            }
+            _ => {}
+        }
         match (letter, count) {
             ('X' | 'z' | 'V', _) | ('Z', 5) if utc => {
                 out.push('Z');
@@ -296,6 +375,13 @@ impl Printer {
             ('O', 1) => write!(out, "{sign}{hours}:{minutes:02}"),
             _ => write!(out, "{sign}{hours:02}:{minutes:02}"),
         };
+    }
+}
+
+impl PrintZone {
+    /// Whether the generic name of `id` is its city, as in `America/New_York`.
+    fn id_has_city(&self, id: &str) -> bool {
+        id.contains('/') && !id.starts_with("Etc/")
     }
 }
 
@@ -426,8 +512,12 @@ enum Part {
 enum Zone {
     /// `Z`, `+hh`, `+hhmm` or `+hh:mm`.
     Any,
-    /// Like `Any`, and also `UTC` or `GMT`.
+    /// Zone identifier: `Z`, `+hh:mm`, `UTC`, `GMT` or `UT` with an optional `+hh:mm`, or a region
+    /// such as `America/New_York`.
     Id,
+    /// Localized offset: `GMT`, or `GMT+h`, `GMT+hh`, `GMT+h:mm` and `GMT+hh:mm` when `full` is not
+    /// set; `GMT` or `GMT+hh:mm` when it is.
+    Localized { full: bool },
     /// `+hh` or `+hhmm`.
     Short { z: bool },
     /// `+hhmm`.
@@ -514,7 +604,9 @@ fn compile_part(letter: char, count: usize, style: Style) -> Option<Item> {
         ('S', 1..=9) => Part::Fraction,
         ('a', 1) => Part::HalfDay,
         ('X', _) if style.named => Part::Zone(Zone::Any),
-        ('z' | 'V' | 'O', _) | ('Z', 4) => Part::Zone(Zone::Id),
+        ('z' | 'V', _) => Part::Zone(Zone::Id),
+        ('O', 1) => Part::Zone(Zone::Localized { full: false }),
+        ('O', _) | ('Z', 4) => Part::Zone(Zone::Localized { full: true }),
         ('X' | 'x', 1) => Part::Zone(Zone::Short { z: letter == 'X' }),
         ('X' | 'x', 2 | 4) => Part::Zone(Zone::Basic { z: letter == 'X' }),
         ('X' | 'x', _) => Part::Zone(Zone::Extended { z: letter == 'X' }),
@@ -553,6 +645,8 @@ struct Fields {
     second: Option<u32>,
     nanos: Option<u32>,
     offset_ms: i64,
+    /// Region of the text; its offset depends on the local date and time.
+    region: Option<TimeZone>,
 }
 
 fn read_items(items: &[Item], input: &[u8], mut pos: usize, fields: &mut Fields) -> Option<usize> {
@@ -589,21 +683,100 @@ fn read_name(names: &[&str], input: &[u8], pos: usize) -> Option<(u32, usize)> {
     })
 }
 
-/// Offset in milliseconds the input continues with, and the position after it.
-fn read_zone(zone: Zone, input: &[u8], pos: usize) -> Option<(i64, usize)> {
+/// A zone read from the input: its offset when it is fixed, or the region whose offset depends on
+/// the local date and time.
+enum ReadZone {
+    Offset(i64),
+    Region(TimeZone),
+}
+
+/// Zone the input continues with, and the position after it.
+fn read_zone(zone: Zone, input: &[u8], pos: usize) -> Option<(ReadZone, usize)> {
     let rest = input.get(pos..)?;
-    if zone == Zone::Id && (rest.starts_with(b"UTC") || rest.starts_with(b"GMT")) {
-        return Some((0, pos + 3));
+    match zone {
+        Zone::Id => read_zone_id(input, pos),
+        Zone::Localized { full } => {
+            let after = rest.strip_prefix(b"GMT")?;
+            let start = pos + 3;
+            if after.first().is_none_or(|b| !matches!(b, b'+' | b'-')) {
+                return Some((ReadZone::Offset(0), start));
+            }
+            let sign = if after[0] == b'-' { -1 } else { 1 };
+            let digits = |at: usize| -> Option<(i64, usize)> {
+                let two = input.get(at..at + 2).filter(|d| d.iter().all(u8::is_ascii_digit));
+                if let Some(two) = two {
+                    return Some((i64::from(two[0] - b'0') * 10 + i64::from(two[1] - b'0'), at + 2));
+                }
+                if full {
+                    return None;
+                }
+                let one = input.get(at).filter(|d| d.is_ascii_digit())?;
+                Some((i64::from(one - b'0'), at + 1))
+            };
+            let (hours, mut end) = digits(start + 1)?;
+            let mut minutes = 0;
+            if input.get(end) == Some(&b':') {
+                let m = input.get(end + 1..end + 3).filter(|d| d.iter().all(u8::is_ascii_digit))?;
+                minutes = i64::from(m[0] - b'0') * 10 + i64::from(m[1] - b'0');
+                end += 3;
+            } else if full {
+                return None;
+            }
+            if hours > 18 || minutes > 59 || (hours == 18 && minutes != 0) {
+                return None;
+            }
+            Some((
+                ReadZone::Offset(sign * (hours * 3_600_000 + minutes * 60_000)),
+                end,
+            ))
+        }
+        _ => {
+            let (offset_ms, end) = parse_timezone(input, pos)?;
+            let accepted = match (zone, end - pos) {
+                (Zone::Any | Zone::Id | Zone::Localized { .. }, _) => true,
+                (Zone::Short { z } | Zone::Basic { z } | Zone::Extended { z }, 1) => z,
+                (Zone::Short { .. }, len) => matches!(len, 3 | 5),
+                (Zone::Basic { .. }, len) => len == 5,
+                (Zone::Extended { .. }, len) => len == 6,
+            };
+            accepted.then_some((ReadZone::Offset(offset_ms), end))
+        }
     }
-    let (offset_ms, end) = parse_timezone(input, pos)?;
-    let accepted = match (zone, end - pos) {
-        (Zone::Any | Zone::Id, _) => true,
-        (Zone::Short { z } | Zone::Basic { z } | Zone::Extended { z }, 1) => z,
-        (Zone::Short { .. }, len) => matches!(len, 3 | 5),
-        (Zone::Basic { .. }, len) => len == 5,
-        (Zone::Extended { .. }, len) => len == 6,
+}
+
+/// `Z`, `+hh:mm`, `UTC`, `GMT` or `UT` with an optional `+hh:mm`, or a region identifier.
+fn read_zone_id(input: &[u8], pos: usize) -> Option<(ReadZone, usize)> {
+    let rest = input.get(pos..)?;
+    let colon_offset = |at: usize| {
+        parse_timezone(input, at).filter(|&(_, end)| end - at == 6 && input[at + 3] == b':')
     };
-    accepted.then_some((offset_ms, end))
+    if rest.first() == Some(&b'Z') {
+        return Some((ReadZone::Offset(0), pos + 1));
+    }
+    if let Some((offset_ms, end)) = colon_offset(pos) {
+        return Some((ReadZone::Offset(offset_ms), end));
+    }
+    for prefix in [&b"UTC"[..], b"GMT", b"UT"] {
+        if rest.starts_with(prefix) {
+            let after = pos + prefix.len();
+            return Some(match colon_offset(after) {
+                Some((offset_ms, end)) if matches!(input[after], b'+' | b'-') => {
+                    (ReadZone::Offset(offset_ms), end)
+                }
+                _ => (ReadZone::Offset(0), after),
+            });
+        }
+    }
+    // A region identifier is the longest known one of the identifier characters that follow.
+    let run = rest
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+        .count();
+    (1..=run).rev().find_map(|len| {
+        let name = core::str::from_utf8(&rest[..len]).ok()?;
+        let tz = TimeZone::get(name).ok()?;
+        (tz.iana_name() == Some(name)).then_some((ReadZone::Region(tz), pos + len))
+    })
 }
 
 fn read_part(
@@ -629,8 +802,14 @@ fn read_part(
             return (fields.afternoon || marker == b"AM").then_some(pos + 2);
         }
         Part::Zone(zone) => {
-            let (offset_ms, end) = read_zone(zone, input, pos)?;
-            fields.offset_ms = offset_ms;
+            let (read, end) = read_zone(zone, input, pos)?;
+            match read {
+                ReadZone::Offset(offset_ms) => {
+                    fields.offset_ms = offset_ms;
+                    fields.region = None;
+                }
+                ReadZone::Region(tz) => fields.region = Some(tz),
+            }
             return Some(end);
         }
         _ => {}
@@ -705,11 +884,25 @@ impl Fields {
             let seconds = i128::from(hour.unwrap_or(hour_default)) * 3_600
                 + i128::from(self.minute.unwrap_or(minute_default)) * 60
                 + i128::from(self.second.unwrap_or(minute_default));
-            day_ns + seconds * NS_PER_SECOND + i128::from(self.nanos.unwrap_or(nanos_default))
-                - i128::from(self.offset_ms) * NS_PER_MS
+            let local = day_ns + seconds * NS_PER_SECOND + i128::from(self.nanos.unwrap_or(nanos_default));
+            let offset_ms = match &self.region {
+                Some(tz) => region_offset_ms(tz, local)?,
+                None => self.offset_ms,
+            };
+            Some(local - i128::from(offset_ms) * NS_PER_MS)
         };
-        Some((point(0, 0, 0), point(23, 59, 999_999_999)))
+        Some((point(0, 0, 0)?, point(23, 59, 999_999_999)?))
     }
+}
+
+/// Offset of `tz` at the local date and time of `local_ns` (nanoseconds since the epoch day 0 as
+/// if the zone were UTC). A time that does not exist takes the offset before the gap, and a time
+/// that exists twice the earlier one, like the Java date reader.
+fn region_offset_ms(tz: &TimeZone, local_ns: i128) -> Option<i64> {
+    let local_seconds = i64::try_from(local_ns.div_euclid(NS_PER_SECOND)).ok()?;
+    let civil = TimeZone::UTC.to_datetime(Timestamp::from_second(local_seconds).ok()?);
+    let instant = tz.to_ambiguous_timestamp(civil).compatible().ok()?;
+    Some((local_seconds - instant.as_second()) * 1_000)
 }
 
 #[cfg(test)]
@@ -946,5 +1139,130 @@ mod tests {
         ] {
             assert_eq!(millis(input, format), None, "{format} {input}");
         }
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::*;
+
+    fn millis(input: &str, format: &str) -> Option<i64> {
+        let (lo, hi) = parse_date_format_bounds(input, format)?;
+        assert_eq!(lo, hi, "{input} with {format}");
+        i64::try_from(lo / NS_PER_MS).ok()
+    }
+
+    #[test]
+    fn region_zones_are_read_with_daylight_saving_time() {
+        let z = "yyyy-MM-dd HH:mm z";
+        for (input, expected) in [
+            ("2021-02-03 10:11 America/New_York", 1_612_365_060_000),
+            ("2021-07-03 10:11 America/New_York", 1_625_321_460_000),
+            ("2021-02-03 10:11 Europe/Istanbul", 1_612_336_260_000),
+            ("2021-02-03 10:11 Asia/Kolkata", 1_612_327_260_000),
+            ("2021-07-03 10:11 America/Argentina/Buenos_Aires", 1_625_317_860_000),
+            // The hour that does not exist moves on, the one that exists twice is the earlier.
+            ("2021-03-14 02:30 America/New_York", 1_615_707_000_000),
+            ("2021-11-07 01:30 America/New_York", 1_636_263_000_000),
+            ("2021-02-03 10:11 UTC", 1_612_347_060_000),
+            ("2021-02-03 10:11 GMT", 1_612_347_060_000),
+            ("2021-02-03 10:11 Z", 1_612_347_060_000),
+            ("2021-02-03 10:11 +03:00", 1_612_336_260_000),
+            ("2021-02-03 10:11 GMT+03:00", 1_612_336_260_000),
+            ("2021-07-03 10:11 UTC+03:00", 1_625_296_260_000),
+            ("2021-07-03 10:11 GMT-05:30", 1_625_326_860_000),
+        ] {
+            assert_eq!(millis(input, z), Some(expected), "{input}");
+        }
+        for input in [
+            "2021-02-03 10:11 GMT+3",
+            "2021-02-03 10:11 +0300",
+            "2021-02-03 10:11 +03",
+            "2021-02-03 10:11 utc",
+            "2021-02-03 10:11 America/new_york",
+            "2021-02-03 10:11 Europe/Nowhere",
+            "2021-02-03 10:11 America/New_York ",
+        ] {
+            assert_eq!(millis(input, z), None, "{input}");
+        }
+        assert_eq!(
+            millis("2021-07-03 10:11 America/New_York", "yyyy-MM-dd HH:mm VV"),
+            Some(1_625_321_460_000)
+        );
+        assert_eq!(millis("2021-07-03 10:11 +0300", "yyyy-MM-dd HH:mm VV"), None);
+    }
+
+    #[test]
+    fn localized_offsets_are_read() {
+        let short = "yyyy-MM-dd HH:mm O";
+        for (input, expected) in [
+            ("2021-02-03 10:11 GMT+3", 1_612_336_260_000),
+            ("2021-02-03 10:11 GMT+03:00", 1_612_336_260_000),
+            ("2021-02-03 10:11 GMT+03:30", 1_612_334_460_000),
+            ("2021-02-03 10:11 GMT+3:30", 1_612_334_460_000),
+            ("2021-02-03 10:11 GMT+03", 1_612_336_260_000),
+            ("2021-02-03 10:11 GMT-5", 1_612_365_060_000),
+            ("2021-02-03 10:11 GMT", 1_612_347_060_000),
+        ] {
+            assert_eq!(millis(input, short), Some(expected), "{input}");
+        }
+        for input in [
+            "2021-02-03 10:11 UTC+3",
+            "2021-02-03 10:11 +03:00",
+            "2021-02-03 10:11 GMT+19",
+            "2021-02-03 10:11 gmt+3",
+            "2021-02-03 10:11 GMT+0300",
+        ] {
+            assert_eq!(millis(input, short), None, "{input}");
+        }
+        for format in ["yyyy-MM-dd HH:mm OOOO", "yyyy-MM-dd HH:mm ZZZZ"] {
+            assert_eq!(
+                millis("2021-02-03 10:11 GMT+03:00", format),
+                Some(1_612_336_260_000)
+            );
+            assert_eq!(millis("2021-02-03 10:11 GMT", format), Some(1_612_347_060_000));
+            assert_eq!(millis("2021-02-03 10:11 GMT+3", format), None);
+            assert_eq!(millis("2021-02-03 10:11 GMT-5", format), None);
+        }
+    }
+
+    #[test]
+    fn region_zones_print_their_name_and_offset() {
+        let winter = 1_612_347_072_123;
+        let summer = 1_625_307_072_123;
+        let new_york = TimeZone::get("America/New_York").unwrap();
+        let lord_howe = TimeZone::get("Australia/Lord_Howe").unwrap();
+        let istanbul = TimeZone::get("Europe/Istanbul").unwrap();
+        let fixed = TimeZone::fixed(jiff::tz::offset(3));
+        for (tz, ms, pattern, expected) in [
+            (&new_york, winter, "VV", "America/New_York"),
+            (&new_york, summer, "VV", "America/New_York"),
+            (&new_york, winter, "z", "GMT-05:00"),
+            (&new_york, summer, "z", "GMT-04:00"),
+            (&new_york, winter, "zzzz", "New York (+0)"),
+            (&new_york, summer, "zzzz", "New York (+1)"),
+            (&new_york, winter, "O", "GMT-5"),
+            (&new_york, summer, "OOOO", "GMT-04:00"),
+            (&new_york, summer, "XXX", "-04:00"),
+            (&new_york, summer, "Z", "-0400"),
+            (&lord_howe, winter, "z", "GMT+11:00"),
+            (&lord_howe, summer, "z", "GMT+10:30"),
+            (&istanbul, winter, "VV zzzz", "Europe/Istanbul Istanbul (+0)"),
+            (&TimeZone::UTC, winter, "VV", "UTC"),
+            (&TimeZone::UTC, winter, "z", "UTC"),
+            (&TimeZone::UTC, winter, "zzzz", "GMT"),
+            (&TimeZone::UTC, winter, "O", "GMT"),
+            (&fixed, winter, "VV", "+03:00"),
+            (&fixed, winter, "z", "+03:00"),
+            (&fixed, winter, "O", "GMT+3"),
+        ] {
+            let format = format!("yyyy-MM-dd HH:mm {pattern}");
+            let printed = format_epoch_millis_in_zone(ms, tz, &format).unwrap();
+            assert!(printed.ends_with(expected), "{pattern}: {printed}");
+        }
+        assert_eq!(
+            format_epoch_millis_in_zone(summer, &new_york, "yyyy-MM-dd HH:mm VV").as_deref(),
+            Some("2021-07-03 06:11 America/New_York")
+        );
     }
 }

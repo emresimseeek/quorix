@@ -260,6 +260,14 @@ impl TypeChecker {
                 name,
             ));
         }
+        // The variables the context provides cannot be redefined; user functions do not see them.
+        let in_function = self
+            .return_targets
+            .iter()
+            .any(|target| matches!(target, ReturnTarget::Function { .. }));
+        if !in_function && global_type(name, self.context).is_some() {
+            return Err(self.error(span, format!("variable [{name}] is already defined"), name));
+        }
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_owned(), LocalBinding { meta });
         }

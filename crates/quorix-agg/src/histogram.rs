@@ -304,11 +304,7 @@ pub fn format_epoch_millis(ms: i64, tz: &TimeZone) -> String {
 #[must_use]
 pub fn format_epoch_millis_with_format(ms: i64, tz: &TimeZone, format: Option<&str>) -> String {
     format
-        .and_then(|format| {
-            let offset = Timestamp::from_millisecond(ms)
-                .map_or(0, |ts| ts.to_zoned_datetime(tz.clone()).offset().seconds());
-            quorix_index::format_epoch_millis_at_offset(ms, offset, format)
-        })
+        .and_then(|format| quorix_index::format_epoch_millis_in_zone(ms, tz, format))
         .unwrap_or_else(|| format_epoch_millis(ms, tz))
 }
 
