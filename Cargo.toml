@@ -109,6 +109,61 @@ criterion = "0.8.2"
 [profile.dev]
 debug = "line-tables-only"
 
+# Hashing, compression and parsing dominate the tests when they are not optimized.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.bcrypt]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
+
+[profile.dev.package.crc-fast]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.fst]
+opt-level = 3
+
+[profile.dev.package.lz4-sys]
+opt-level = 3
+
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.pulp]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.roaring]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sonic-rs]
+opt-level = 3
+
+[profile.dev.package.twox-hash]
+opt-level = 3
+
+[profile.dev.package.xxhash-rust]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 debug = "line-tables-only"
