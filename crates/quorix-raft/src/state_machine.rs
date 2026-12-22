@@ -308,8 +308,9 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         let next = Arc::new(state.clone());
         let next_epoch = next.security_epoch;
         let next_version = next.state_version;
+        // Everybody who is woken up below must already see the new state.
+        self.published_state.store(Arc::clone(&next));
         self.mapping_barrier.sync_from_state(&next);
-        self.published_state.store(next);
         if next_epoch > prev_epoch {
             self.security_epoch_tx.send_replace(next_epoch);
         }
