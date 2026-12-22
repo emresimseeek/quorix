@@ -9042,6 +9042,13 @@ impl SingleNodeEngine {
                             mapped = Some(field.field_type);
                             break;
                         }
+                        // A path below a `flat_object` is a keyword leaf of it.
+                        if quorix_index::is_flat_object_ancestor(&state.metadata.mapping, name)
+                            .is_some()
+                        {
+                            mapped = Some(FieldType::Keyword);
+                            break;
+                        }
                     }
                     match mapped {
                         None => {
@@ -9117,7 +9124,7 @@ impl SingleNodeEngine {
             if field.starts_with('_') || field.contains('*') {
                 continue;
             }
-            let reason = match self.field_type_for_targets(targets, &field) {
+            let reason = match self.field_or_flat_leaf_type_for_targets(targets, &field) {
                 None => format!("painless runtime error: No field found for [{field}] in mapping"),
                 Some(FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType) => {
                     format!("painless runtime error: Fielddata is disabled on [{field}]")
@@ -9162,6 +9169,25 @@ impl SingleNodeEngine {
             }
         }
         Ok(())
+    }
+
+    /// Like [`Self::field_type_for_targets`], and a path below a `flat_object` reads as the
+    /// `keyword` leaf it is.
+    pub fn field_or_flat_leaf_type_for_targets(
+        &self,
+        targets: &[String],
+        field: &str,
+    ) -> Option<FieldType> {
+        if let Some(found) = self.field_type_for_targets(targets, field) {
+            return Some(found);
+        }
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        targets.iter().find_map(|name| {
+            let shard = indices.get(name)?;
+            let state = Self::lock(shard);
+            quorix_index::is_flat_object_ancestor(&state.metadata.mapping, field)
+                .map(|_| FieldType::Keyword)
+        })
     }
 
     /// Looks up the mapping type of `field` in the first target index that maps it.

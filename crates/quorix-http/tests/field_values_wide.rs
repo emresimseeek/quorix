@@ -444,3 +444,40 @@ async fn query_strings_apply_normalizers_and_aliases() {
     assert_eq!(r["hits"]["hits"][0]["_score"], 1.0, "{r}");
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn flat_object_leaf_sorts_and_reads_in_scripts() {
+    let n = node().await;
+    seeded(&n).await;
+    let (st, r) = search(
+        &n,
+        r#"{"query":{"match_all":{}},"sort":[{"fo.lvl.z":"asc"},{"s":"asc"}]}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let order: Vec<&str> = r["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|h| h["_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(order, ["0", "2", "1", "3"], "{r}");
+    let (st, r) = search(
+        &n,
+        r#"{"query":{"ids":{"values":["0","3"]}},"script_fields":{"f":{"script":{"source":"doc['fo.lvl.z'].size() == 0 ? 'none' : doc['fo.lvl.z'].value"}}}}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    for hit in r["hits"]["hits"].as_array().expect("hits") {
+        let want = if hit["_id"] == "0" { "u" } else { "none" };
+        assert_eq!(hit["fields"]["f"][0], want, "{r}");
+    }
+    let (_, m) = n.call("GET", "/tmp_fix_wide/_mapping", "").await;
+    assert!(
+        m["tmp_fix_wide"]["mappings"]["properties"]["fo"]
+            .get("properties")
+            .is_none(),
+        "{m}"
+    );
+    n.shutdown().await;
+}
