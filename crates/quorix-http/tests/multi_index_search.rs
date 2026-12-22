@@ -377,3 +377,108 @@ async fn slices_split_a_scroll_without_overlap() {
     }
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn aggregations_use_the_scores_of_the_whole_shard() {
+    let n = node().await;
+    let mapping = r#"{"mappings":{"properties":{"t":{"type":"text"},"k":{"type":"keyword"},
+        "n":{"type":"integer"}}}}"#;
+    let (st, v) = n.call("PUT", "/scored", mapping).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Every refresh writes another segment, so the word statistics differ between them.
+    let docs = [
+        ("a", "x x x"),
+        ("a", "x x"),
+        ("b", "x"),
+        ("b", "x x x x"),
+        ("c", "x y"),
+        ("c", "x y z z"),
+        ("d", "y"),
+    ];
+    for (i, (key, text)) in docs.iter().enumerate() {
+        let body = format!(r#"{{"n":{i},"k":"{key}","t":"{text}"}}"#);
+        let path = format!("/scored/_doc/{i}?refresh=true");
+        let (st, v) = n.call("PUT", &path, &body).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let body = r#"{"size":"10","query":{"match":{"t":"x"}},"aggs":{
+        "best":{"top_hits":{"size":10}},
+        "sample":{"sampler":{"shard_size":2},"aggs":{"n":{"terms":{"field":"n"}}}},
+        "mixed":{"diversified_sampler":{"field":"k","shard_size":3},
+            "aggs":{"n":{"terms":{"field":"n"}}}}}}"#;
+    let (st, v) = n.call("POST", "/scored/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v)[..3], ["3", "0", "1"], "{v}");
+    let scores = |hits: &Value| -> Vec<(Value, Value)> {
+        hits.as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| (h["_id"].clone(), h["_score"].clone()))
+            .collect()
+    };
+    let aggs = &v["aggregations"];
+    assert_eq!(
+        scores(&aggs["best"]["hits"]["hits"]),
+        scores(&v["hits"]["hits"])
+    );
+    let numbers = |agg: &Value| -> Vec<u64> {
+        let mut out: Vec<u64> = agg["n"]["buckets"]
+            .as_array()
+            .expect("buckets")
+            .iter()
+            .map(|b| b["key"].as_u64().expect("key"))
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    assert_eq!(numbers(&aggs["sample"]), [0, 3], "{aggs}");
+    assert_eq!(numbers(&aggs["mixed"]), [0, 3, 4], "{aggs}");
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn integer_options_are_read_like_java_numbers() {
+    let n = node().await;
+    two_indices(&n).await;
+    for (value, hits) in [("\"1\"", 1), ("1.9", 1), ("\" 1.5 \"", 1), ("0.5", 0)] {
+        let body = format!(r#"{{"size":{value}}}"#);
+        let (st, v) = n.call("POST", "/_search", &body).await;
+        assert_eq!(st, StatusCode::OK, "{value}: {v}");
+        assert_eq!(ids(&v).len(), hits, "{value}");
+    }
+    for (value, kind, reason) in [
+        ("\"\"", "number_format_exception", "empty String"),
+        (
+            "\"x\"",
+            "number_format_exception",
+            "For input string: \"x\"",
+        ),
+        (
+            "-1",
+            "illegal_argument_exception",
+            "[size] parameter cannot be negative, found [-1]",
+        ),
+        (
+            "\"3000000000\"",
+            "illegal_argument_exception",
+            "Value [3000000000] is out of range for an integer",
+        ),
+        (
+            "3000000000",
+            "input_coercion_exception",
+            "Numeric value (3000000000) out of range of `int` (-2147483648 - 2147483647)",
+        ),
+        (
+            "null",
+            "parsing_exception",
+            "Unknown key for a VALUE_NULL in [size].",
+        ),
+    ] {
+        let body = format!(r#"{{"size":{value}}}"#);
+        let (st, v) = n.call("POST", "/_search", &body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{value}: {v}");
+        assert_eq!(v["error"]["type"], kind, "{value}");
+        assert_eq!(v["error"]["reason"], reason, "{value}");
+    }
+    n.shutdown().await;
+}

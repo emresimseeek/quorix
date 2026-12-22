@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{
     ColumnKind, MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE, MIN_LONGITUDE, ScopedDocValues,
     SegmentReader, decode_geo_point,
@@ -23,9 +23,9 @@ use crate::ast::{
     AggResult, AggTree, GeoDistanceBucket, GeoDistanceResult, GeoDistanceSpec, GeoGridBounds,
     GeoGridBucket, GeoGridResult, GeohashGridSpec, GeohexGridSpec, GeotileGridSpec,
 };
-use crate::executor::execute_aggs_with_masks;
+use crate::executor::execute_sub_aggs;
 use crate::parallel::MonotonicDocCursor;
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 const GEOHASH_BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
@@ -232,7 +232,7 @@ pub fn execute_geo_distance_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<GeoDistanceResult>
@@ -311,7 +311,7 @@ where
                 docs.sort_unstable();
                 docs.dedup();
             }
-            run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+            run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
         } else {
             BTreeMap::new()
         };
@@ -346,7 +346,7 @@ fn execute_geo_grid_common<F, E>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<GeoGridResult>
@@ -456,7 +456,7 @@ where
                 docs.sort_unstable();
                 docs.dedup();
             }
-            run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+            run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
         } else {
             BTreeMap::new()
         };
@@ -476,7 +476,7 @@ pub fn execute_geohash_grid_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<GeoGridResult>
@@ -493,7 +493,7 @@ where
         sub_aggs,
         segments,
         sec,
-        breaker,
+        ctx,
         tracker,
         fill_mask,
     )
@@ -505,7 +505,7 @@ pub fn execute_geotile_grid_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<GeoGridResult>
@@ -522,7 +522,7 @@ where
         sub_aggs,
         segments,
         sec,
-        breaker,
+        ctx,
         tracker,
         fill_mask,
     )
@@ -534,7 +534,7 @@ pub fn execute_geohex_grid_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<GeoGridResult>
@@ -551,7 +551,7 @@ where
         sub_aggs,
         segments,
         sec,
-        breaker,
+        ctx,
         tracker,
         fill_mask,
     )
@@ -562,14 +562,14 @@ pub(crate) fn run_doc_list_sub_aggs(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     per_seg_docs: &[Vec<u32>],
 ) -> QuorixResult<BTreeMap<String, AggResult>> {
     let mut cursors: Vec<MonotonicDocCursor<'_>> = per_seg_docs
         .iter()
         .map(|docs| MonotonicDocCursor::new(docs))
         .collect();
-    execute_aggs_with_masks(sub_aggs, segments, sec, breaker, |seg_idx, base_doc, m| {
+    execute_sub_aggs(sub_aggs, segments, sec, ctx, |seg_idx, base_doc, m| {
         if let Some(cursor) = cursors.get_mut(seg_idx) {
             cursor.fill_window(base_doc, m);
         }

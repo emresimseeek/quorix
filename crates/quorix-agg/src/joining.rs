@@ -7,9 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use quorix_common::{
-    CircuitBreakerRegistry, EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext,
-};
+use quorix_common::{EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask};
 
@@ -17,7 +15,7 @@ use crate::ast::{
     AggTree, ChildrenAggSpec, NestedAggSpec, ParentAggSpec, ReverseNestedSpec, SingleBucketResult,
 };
 use crate::geo_buckets::run_doc_list_sub_aggs;
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 const JOIN_RELATION_SEPARATOR: char = '#';
 
@@ -255,7 +253,7 @@ pub fn execute_nested_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SingleBucketResult>
@@ -293,7 +291,7 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };
@@ -309,7 +307,7 @@ pub fn execute_reverse_nested_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SingleBucketResult>
@@ -349,7 +347,7 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };
@@ -365,7 +363,7 @@ pub fn execute_children_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SingleBucketResult>
@@ -445,7 +443,7 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };
@@ -461,7 +459,7 @@ pub fn execute_parent_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SingleBucketResult>
@@ -536,7 +534,7 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };

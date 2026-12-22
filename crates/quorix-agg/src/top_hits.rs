@@ -20,7 +20,7 @@ use crate::ast::{
     TopHitsTotal, TopMetricEntry, TopMetricsResult, TopMetricsSpec, TopSortMissing, TopSortOrder,
     TopSortSpec, TopValue,
 };
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Comparable sort key extracted from a document's Doc Values or metadata.
 #[derive(Debug, Clone)]
@@ -129,6 +129,7 @@ fn compare_sort_key(a: &SortKey, b: &SortKey, spec: &TopSortSpec) -> Ordering {
 struct RankedCandidate {
     seg_idx: usize,
     doc_id: u32,
+    score: f32,
     sort_keys: Vec<SortKey>,
     sorts: Arc<[TopSortSpec]>,
 }
@@ -178,19 +179,24 @@ impl Ord for RankedCandidate {
     }
 }
 
+/// The `f64` that prints like `score` does as an `f32`.
+fn shortest_f64(score: f32) -> f64 {
+    score.to_string().parse().unwrap_or(f64::from(score))
+}
+
 /// Reads the single sort key for `doc_id` from a Doc Values column or special metadata field.
 fn read_sort_key(
     spec: &TopSortSpec,
     dv_opt: Option<&ScopedDocValues<'_>>,
     doc_id: u32,
+    score: f32,
     scratch: &mut Vec<u8>,
 ) -> QuorixResult<SortKey> {
     if spec.field == "_doc" {
         return Ok(SortKey::U64(u64::from(doc_id)));
     }
     if spec.field == "_score" {
-        // Unscored aggregation path emits null / neutral 0.0 score ordering.
-        return Ok(SortKey::Missing);
+        return Ok(SortKey::F64(shortest_f64(score)));
     }
     let Some(dv) = dv_opt else {
         return Ok(SortKey::Missing);
@@ -489,14 +495,34 @@ pub struct TopHitsCollector {
     sorts: Arc<[TopSortSpec]>,
     cap: usize,
     total_hits: u64,
+    /// Whether the scores of the documents matter for the order or the output.
+    uses_scores: bool,
+    max_score: f32,
     heap: BinaryHeap<RankedCandidate>,
     reserved_bytes: u64,
+}
+
+/// Whether the hits of a `top_hits` are ordered by their score alone, which is also the meaning
+/// of an explicit descending `_score`.
+fn ranks_by_score(sort: &[TopSortSpec]) -> bool {
+    match sort {
+        [] => true,
+        [only] => only.field == "_score" && only.order == TopSortOrder::Desc,
+        _ => false,
+    }
 }
 
 impl TopHitsCollector {
     /// Creates a new `top_hits` collector, reserving bounded queue memory up front.
     pub fn new(spec: TopHitsSpec, tracker: &mut AggMemoryTracker<'_>) -> QuorixResult<Self> {
         let cap = spec.from.saturating_add(spec.size);
+        if cap == 0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "numHits must be > 0; please use TotalHitCountCollectorManager if you \
+                         just need the total hit count"
+                    .to_owned(),
+            });
+        }
         let sorts_vec = if spec.sort.is_empty() {
             vec![TopSortSpec::new("_score", TopSortOrder::Desc)]
         } else {
@@ -507,11 +533,14 @@ impl TopHitsCollector {
             + sorts.len() * core::mem::size_of::<SortKey>()) as u64;
         let base_reserve = (cap as u64).saturating_mul(entry_est);
         tracker.reserve(base_reserve)?;
+        let uses_scores = spec.track_scores || sorts.iter().any(|s| s.field == "_score");
         Ok(Self {
             spec,
             sorts,
             cap,
             total_hits: 0,
+            uses_scores,
+            max_score: f32::NEG_INFINITY,
             heap: BinaryHeap::with_capacity(cap.min(1024)),
             reserved_bytes: base_reserve,
         })
@@ -523,6 +552,7 @@ impl TopHitsCollector {
         seg_idx: usize,
         segment: &dyn SegmentReader,
         sec: &SecurityContext,
+        ctx: AggContext<'_>,
         tracker: &mut AggMemoryTracker<'_>,
         fill_mask: &mut F,
     ) -> QuorixResult<()>
@@ -571,6 +601,12 @@ impl TopHitsCollector {
                         let doc_id = base_doc + offset;
                         if live.is_live(doc_id) {
                             self.total_hits = self.total_hits.saturating_add(1);
+                            let score = if self.uses_scores {
+                                ctx.score(seg_idx, doc_id)
+                            } else {
+                                0.0
+                            };
+                            self.max_score = self.max_score.max(score);
                             if self.cap > 0 {
                                 let mut sort_keys = Vec::with_capacity(self.sorts.len());
                                 for (s_spec, dv_opt) in self.sorts.iter().zip(&sort_dvs) {
@@ -578,12 +614,14 @@ impl TopHitsCollector {
                                         s_spec,
                                         dv_opt.as_ref(),
                                         doc_id,
+                                        score,
                                         &mut scratch,
                                     )?);
                                 }
                                 let cand = RankedCandidate {
                                     seg_idx,
                                     doc_id,
+                                    score,
                                     sort_keys,
                                     sorts: Arc::clone(&self.sorts),
                                 };
@@ -628,15 +666,18 @@ impl TopHitsCollector {
         self.heap.iter().map(RankedCandidate::estimated_bytes).sum()
     }
 
-    fn select_winners(self) -> (u64, TopHitsSpec, bool, Vec<RankedCandidate>) {
-        let has_explicit_sort = !self.spec.sort.is_empty();
+    fn select_winners(self) -> (HitTotals, TopHitsSpec, Vec<RankedCandidate>) {
+        let totals = HitTotals {
+            count: self.total_hits,
+            max_score: self.max_score,
+        };
         let sorted = self.heap.into_sorted_vec();
         let winners: Vec<RankedCandidate> = sorted
             .into_iter()
             .skip(self.spec.from)
             .take(self.spec.size)
             .collect();
-        (self.total_hits, self.spec, has_explicit_sort, winners)
+        (totals, self.spec, winners)
     }
 
     /// Finalizes `top_hits` synchronously, fetching `_source` **only** for winning `from..from+size`
@@ -647,22 +688,14 @@ impl TopHitsCollector {
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> QuorixResult<TopHitsResult> {
-        let (total_hits, spec, has_explicit_sort, winners) = self.select_winners();
+        let (totals, spec, winners) = self.select_winners();
         let fetched_sources =
             if matches!(spec.source, TopHitsSourceSpec::None) || winners.is_empty() {
                 vec![None; winners.len()]
             } else {
                 fetch_winning_sources_sync(&winners, segments, sec)?
             };
-        build_top_hits_result(
-            total_hits,
-            &spec,
-            has_explicit_sort,
-            winners,
-            fetched_sources,
-            segments,
-            sec,
-        )
+        build_top_hits_result(totals, &spec, winners, fetched_sources, segments, sec)
     }
 
     /// Finalizes `top_hits` asynchronously, `.await`ing `SegmentReader::fetch_stored_sources`
@@ -672,22 +705,14 @@ impl TopHitsCollector {
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> QuorixResult<TopHitsResult> {
-        let (total_hits, spec, has_explicit_sort, winners) = self.select_winners();
+        let (totals, spec, winners) = self.select_winners();
         let fetched_sources =
             if matches!(spec.source, TopHitsSourceSpec::None) || winners.is_empty() {
                 vec![None; winners.len()]
             } else {
                 fetch_winning_sources_async(&winners, segments, sec).await?
             };
-        build_top_hits_result(
-            total_hits,
-            &spec,
-            has_explicit_sort,
-            winners,
-            fetched_sources,
-            segments,
-            sec,
-        )
+        build_top_hits_result(totals, &spec, winners, fetched_sources, segments, sec)
     }
 }
 
@@ -788,15 +813,23 @@ async fn fetch_winning_sources_async(
     Ok(out)
 }
 
+/// Number and best score of all documents a `top_hits` has seen.
+#[derive(Clone, Copy)]
+struct HitTotals {
+    count: u64,
+    max_score: f32,
+}
+
 fn build_top_hits_result(
-    total_hits: u64,
+    totals: HitTotals,
     spec: &TopHitsSpec,
-    has_explicit_sort: bool,
     winners: Vec<RankedCandidate>,
     fetched_sources: Vec<Option<Vec<u8>>>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
 ) -> QuorixResult<TopHitsResult> {
+    let ranked_by_score = ranks_by_score(&spec.sort);
+    let show_scores = ranked_by_score || spec.track_scores;
     let mut hits = Vec::with_capacity(winners.len());
     let mut scratch = Vec::with_capacity(32);
 
@@ -831,18 +864,18 @@ fn build_top_hits_result(
             }
         }
 
-        let sort = if has_explicit_sort {
+        let sort = if ranked_by_score {
+            Vec::new()
+        } else {
             cand.sort_keys
                 .into_iter()
                 .map(SortKey::into_top_value)
                 .collect()
-        } else {
-            Vec::new()
         };
 
         hits.push(TopHitEntry {
             id,
-            score: None,
+            score: show_scores.then(|| shortest_f64(cand.score)),
             version: spec.version.then_some(1),
             seq_no: spec.seq_no_primary_term.then_some(u64::from(cand.doc_id)),
             primary_term: spec.seq_no_primary_term.then_some(1),
@@ -855,10 +888,10 @@ fn build_top_hits_result(
     Ok(TopHitsResult {
         hits: TopHitsHitsBlock {
             total: TopHitsTotal {
-                value: total_hits,
+                value: totals.count,
                 relation: "eq".to_owned(),
             },
-            max_score: None,
+            max_score: (show_scores && totals.count > 0).then(|| shortest_f64(totals.max_score)),
             hits,
         },
     })
@@ -904,6 +937,7 @@ impl TopMetricsCollector {
         seg_idx: usize,
         segment: &dyn SegmentReader,
         sec: &SecurityContext,
+        ctx: AggContext<'_>,
         tracker: &mut AggMemoryTracker<'_>,
         fill_mask: &mut F,
     ) -> QuorixResult<()>
@@ -932,6 +966,7 @@ impl TopMetricsCollector {
             })
             .collect();
 
+        let by_score = self.sorts.iter().any(|s| s.field == "_score");
         let mut mask = SelectionMask::new_empty();
         let mut scratch = Vec::with_capacity(32);
         let mut base_doc = 0_u32;
@@ -954,18 +989,25 @@ impl TopMetricsCollector {
                         }
                         let doc_id = base_doc + offset;
                         if live.is_live(doc_id) {
+                            let score = if by_score {
+                                ctx.score(seg_idx, doc_id)
+                            } else {
+                                0.0
+                            };
                             let mut sort_keys = Vec::with_capacity(self.sorts.len());
                             for (s_spec, dv_opt) in self.sorts.iter().zip(&sort_dvs) {
                                 sort_keys.push(read_sort_key(
                                     s_spec,
                                     dv_opt.as_ref(),
                                     doc_id,
+                                    score,
                                     &mut scratch,
                                 )?);
                             }
                             let cand = RankedCandidate {
                                 seg_idx,
                                 doc_id,
+                                score,
                                 sort_keys,
                                 sorts: Arc::clone(&self.sorts),
                             };

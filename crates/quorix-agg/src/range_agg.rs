@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, IpRange, SegmentReader, encode_ip_key};
 use quorix_query::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, SelectionMask};
 
@@ -25,7 +25,7 @@ use crate::histogram::{
     for_each_segment_i64, format_epoch_millis_with_format, parse_date_bound_ms_with_format,
     resolve_time_zone, run_sub_aggs_for_bucket,
 };
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 fn parse_err(reason: impl Into<String>) -> QuorixError {
     QuorixError::Parsing {
@@ -53,7 +53,7 @@ pub fn execute_range_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<RangeResult> {
@@ -122,7 +122,7 @@ pub fn execute_range_agg(
             .clone()
             .unwrap_or_else(|| default_numeric_range_key(entry.from, entry.to));
         let sub_res = if has_sub_aggs && counts[i] > 0 {
-            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, breaker)?
+            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
         } else {
             BTreeMap::new()
         };
@@ -170,7 +170,7 @@ pub fn execute_date_range_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     now_ms: i64,
@@ -251,7 +251,7 @@ pub fn execute_date_range_agg(
     let mut out = Vec::with_capacity(n);
     for (i, r) in compiled.into_iter().enumerate() {
         let sub_res = if has_sub_aggs && counts[i] > 0 {
-            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, breaker)?
+            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
         } else {
             BTreeMap::new()
         };
@@ -350,7 +350,7 @@ pub fn execute_ip_range_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<IpRangeResult> {
@@ -541,7 +541,7 @@ pub fn execute_ip_range_agg(
     let mut out = Vec::with_capacity(n);
     for (i, r) in compiled.into_iter().enumerate() {
         let sub_res = if has_sub_aggs && counts[i] > 0 {
-            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, breaker)?
+            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
         } else {
             BTreeMap::new()
         };

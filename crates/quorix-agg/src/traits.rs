@@ -9,6 +9,49 @@ use quorix_query::SelectionMask;
 
 use crate::ast::MetricResult;
 
+/// Score of a matching document, by segment and document number.
+pub type ScoreSource<'a> = &'a (dyn Fn(usize, u32) -> f32 + Sync);
+
+/// What all levels of one aggregation run share: the circuit breaker and the scores of the
+/// documents.
+#[derive(Clone, Copy, Default)]
+pub struct AggContext<'a> {
+    breaker: Option<&'a CircuitBreakerRegistry>,
+    scores: Option<ScoreSource<'a>>,
+}
+
+impl<'a> AggContext<'a> {
+    /// A run in which every document has the score `1.0`.
+    #[must_use]
+    pub const fn new(breaker: Option<&'a CircuitBreakerRegistry>) -> Self {
+        Self {
+            breaker,
+            scores: None,
+        }
+    }
+
+    /// Reads the scores from `scores`.
+    #[must_use]
+    pub const fn with_scores(self, scores: ScoreSource<'a>) -> Self {
+        Self {
+            scores: Some(scores),
+            ..self
+        }
+    }
+
+    /// Circuit breaker that memory is reserved against.
+    #[must_use]
+    pub const fn breaker(&self) -> Option<&'a CircuitBreakerRegistry> {
+        self.breaker
+    }
+
+    /// Score of a document.
+    #[must_use]
+    pub fn score(&self, segment: usize, doc_id: u32) -> f32 {
+        self.scores.map_or(1.0, |scores| scores(segment, doc_id))
+    }
+}
+
 /// Stateful metric accumulator supporting parallel multi-segment merging (`ShardReduce`).
 pub trait MetricAccumulator: Send + Sync {
     /// Finalized output produced by [`Self::finalize`].

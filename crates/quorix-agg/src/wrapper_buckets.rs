@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{
     AnalyzerRegistry, MICRO_BATCH_DOCS, Query, QueryExecOptions, SelectionMask,
@@ -23,7 +23,7 @@ use crate::ast::{
     FiltersSpec, MissingSpec, SamplerSpec, SingleBucketResult,
 };
 use crate::geo_buckets::run_doc_list_sub_aggs;
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Collects the effective `(doc_id)` mask intersected with `fill_mask` for a single segment.
 fn effective_mask_1024(
@@ -120,7 +120,7 @@ pub fn execute_filter_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SingleBucketResult>
 where
@@ -130,7 +130,7 @@ where
     let (per_seg, doc_count) =
         eval_query_per_segment(&spec.filter, segments, sec, &analyzers, fill_mask)?;
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };
@@ -147,7 +147,7 @@ pub fn execute_filters_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<FiltersResult>
@@ -220,7 +220,7 @@ where
             other_docs[seg_idx].sort_unstable();
         }
         let sub_res = if !sub_aggs.is_empty() && other_count > 0 {
-            run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &other_docs)?
+            run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &other_docs)?
         } else {
             BTreeMap::new()
         };
@@ -239,7 +239,7 @@ where
                 keys.into_iter().zip(per_filter_docs).zip(per_filter_counts)
             {
                 let sub_res = if !sub_aggs.is_empty() && count > 0 {
-                    run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &docs)?
+                    run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &docs)?
                 } else {
                     BTreeMap::new()
                 };
@@ -267,7 +267,7 @@ where
                 Vec::with_capacity(per_filter_docs.len() + usize::from(spec.other_bucket));
             for (docs, count) in per_filter_docs.into_iter().zip(per_filter_counts) {
                 let sub_res = if !sub_aggs.is_empty() && count > 0 {
-                    run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &docs)?
+                    run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &docs)?
                 } else {
                     BTreeMap::new()
                 };
@@ -291,7 +291,7 @@ pub fn execute_missing_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SingleBucketResult>
 where
@@ -402,7 +402,7 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };
@@ -421,7 +421,7 @@ pub fn execute_global_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
 ) -> QuorixResult<SingleBucketResult> {
     let mut doc_count = 0_u64;
     for segment in segments {
@@ -437,7 +437,7 @@ pub fn execute_global_agg(
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        crate::executor::execute_aggs_with_masks(sub_aggs, segments, sec, breaker, |s, b, m| {
+        crate::executor::execute_sub_aggs(sub_aggs, segments, sec, ctx, |s, b, m| {
             if let Some(seg) = segments.get(s)
                 && let Some(bj) = seg.block_join(sec)
                 && let Some(pb) = bj.parent_bitset(0)
@@ -498,16 +498,15 @@ impl Ord for SampledDoc {
 }
 
 /// Visits every matching document of all segments with its score.
-fn for_each_scored_doc<F, S>(
+fn for_each_scored_doc<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     fill_mask: &mut F,
-    score_for_doc: &mut S,
     mut visit: impl FnMut(SampledDoc) -> QuorixResult<()>,
 ) -> QuorixResult<()>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
-    S: FnMut(usize, u32) -> f32,
 {
     let mut mask = SelectionMask::new_empty();
     for (seg_idx, segment) in segments.iter().enumerate() {
@@ -529,7 +528,7 @@ where
                     word &= word - 1;
                     let doc_id = base_doc + (w_idx * 64 + bit) as u32;
                     visit(SampledDoc {
-                        score: score_for_doc(seg_idx, doc_id),
+                        score: ctx.score(seg_idx, doc_id),
                         segment: seg_idx,
                         doc_id,
                     })?;
@@ -546,7 +545,7 @@ fn sample_result(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
 ) -> QuorixResult<SingleBucketResult> {
     let mut per_seg = vec![Vec::new(); segments.len()];
     let mut doc_count = 0_u64;
@@ -558,7 +557,7 @@ fn sample_result(
         docs.sort_unstable();
     }
     let sub_aggs = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
     };
@@ -570,26 +569,24 @@ fn sample_result(
 
 /// Executes a `sampler` bucket aggregation over the `shard_size` best documents of the shard.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_sampler_agg<F, S>(
+pub fn execute_sampler_agg<F>(
     spec: &SamplerSpec,
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
-    score_for_doc: &mut S,
 ) -> QuorixResult<SingleBucketResult>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
-    S: FnMut(usize, u32) -> f32,
 {
     let shard_size = spec.shard_size.unwrap_or(DEFAULT_SAMPLER_SHARD_SIZE);
     tracker.reserve((shard_size as u64).saturating_mul(size_of::<SampledDoc>() as u64))?;
 
     // The worst document of the sample is on top.
     let mut heap: BinaryHeap<SampledDoc> = BinaryHeap::new();
-    for_each_scored_doc(segments, sec, fill_mask, score_for_doc, |doc| {
+    for_each_scored_doc(segments, sec, ctx, fill_mask, |doc| {
         if heap.len() < shard_size {
             heap.push(doc);
         } else if let Some(mut worst) = heap.peek_mut()
@@ -599,7 +596,7 @@ where
         }
         Ok(())
     })?;
-    sample_result(heap.into_iter(), sub_aggs, segments, sec, breaker)
+    sample_result(heap.into_iter(), sub_aggs, segments, sec, ctx)
 }
 
 /// Value that limits how often similar documents are sampled. Documents without a value share
@@ -692,19 +689,17 @@ impl DiverseSample {
 /// Executes a `diversified_sampler` bucket aggregation over the `shard_size` best documents of
 /// the shard, with at most `max_docs_per_value` documents for each value of `spec.field`.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_diversified_sampler_agg<F, S>(
+pub fn execute_diversified_sampler_agg<F>(
     spec: &DiversifiedSamplerSpec,
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
-    score_for_doc: &mut S,
 ) -> QuorixResult<SingleBucketResult>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
-    S: FnMut(usize, u32) -> f32,
 {
     let shard_size = spec.shard_size.unwrap_or(DEFAULT_SAMPLER_SHARD_SIZE);
     let columns: Vec<Option<ScopedDocValues<'_>>> = segments
@@ -726,7 +721,7 @@ where
 
     // A field that no segment has cannot tell documents apart; the sample stays empty.
     if sample.max_per_key > 0 && columns.iter().any(Option::is_some) {
-        for_each_scored_doc(segments, sec, fill_mask, score_for_doc, |doc| {
+        for_each_scored_doc(segments, sec, ctx, fill_mask, |doc| {
             if !sample.rejects(&doc) {
                 let key = sample_key(columns[doc.segment].as_ref(), doc.doc_id)?;
                 sample.insert(doc, key);
@@ -734,7 +729,7 @@ where
             Ok(())
         })?;
     }
-    sample_result(sample.best.into_keys(), sub_aggs, segments, sec, breaker)
+    sample_result(sample.best.into_keys(), sub_aggs, segments, sec, ctx)
 }
 
 #[cfg(test)]

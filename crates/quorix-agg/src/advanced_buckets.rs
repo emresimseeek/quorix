@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use hashbrown::{HashMap, HashSet};
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, SegmentReader};
 use quorix_query::{
     AnalyzerRegistry, MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, Query, QueryExecOptions, SelectionMask,
@@ -35,13 +35,13 @@ use crate::ast::{
     SignificantTermsResult, SignificantTermsSpec, SignificantTextSpec, TermsBucket, TermsMissing,
     TermsOrderCriterion, TermsOrderDir, TermsOrderKey,
 };
-use crate::executor::execute_aggs_with_masks;
+use crate::executor::execute_sub_aggs;
 use crate::parallel::MonotonicDocCursor;
 use crate::terms::{
     CompiledFilterPair, compare_bucket_keys, compare_opt_f64, effective_mask_1024,
     resolve_sub_agg_metric,
 };
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Canonical hashable/eq wrapper around [`BucketKey`] (`-0.0` and `+0.0` stay distinct).
 #[derive(Debug, Clone)]
@@ -240,7 +240,7 @@ fn evaluate_sub_aggs_for_buckets(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
 ) -> QuorixResult<Vec<BTreeMap<String, AggResult>>> {
     if bucket_seg_docs.is_empty() || sub_aggs.is_empty() {
         return Ok(vec![BTreeMap::new(); bucket_seg_docs.len()]);
@@ -251,12 +251,11 @@ fn evaluate_sub_aggs_for_buckets(
             .iter()
             .map(|docs| MonotonicDocCursor::new(docs))
             .collect();
-        let sub_res =
-            execute_aggs_with_masks(sub_aggs, segments, sec, breaker, |s_idx, base_doc, m| {
-                if let Some(cursor) = cursors.get_mut(s_idx) {
-                    cursor.fill_window(base_doc, m);
-                }
-            })?;
+        let sub_res = execute_sub_aggs(sub_aggs, segments, sec, ctx, |s_idx, base_doc, m| {
+            if let Some(cursor) = cursors.get_mut(s_idx) {
+                cursor.fill_window(base_doc, m);
+            }
+        })?;
         results.push(sub_res);
     }
     Ok(results)
@@ -617,7 +616,7 @@ pub fn execute_multi_terms_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<MultiTermsResult>
@@ -883,7 +882,7 @@ where
         }
 
         let sub_results =
-            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, breaker)?;
+            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, ctx)?;
         for (bucket, sub) in buckets.iter_mut().zip(sub_results) {
             bucket.sub_aggs = sub;
         }
@@ -1031,7 +1030,7 @@ pub fn execute_rare_terms_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<RareTermsResult>
@@ -1205,7 +1204,7 @@ where
         }
 
         let sub_results =
-            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, breaker)?;
+            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, ctx)?;
         for (bucket, sub) in buckets.iter_mut().zip(sub_results) {
             bucket.sub_aggs = sub;
         }
@@ -1224,7 +1223,7 @@ pub fn execute_significant_terms_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SignificantTermsResult>
@@ -1364,7 +1363,7 @@ where
         }
 
         let sub_results =
-            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, breaker)?;
+            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, ctx)?;
         for (bucket, sub) in buckets.iter_mut().zip(sub_results) {
             bucket.sub_aggs = sub;
         }
@@ -1636,7 +1635,7 @@ fn finalize_significant_text(
     bg_sources: Vec<Vec<Option<Vec<u8>>>>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<SignificantTermsResult> {
@@ -1760,7 +1759,7 @@ fn finalize_significant_text(
             }
         }
         let sub_results =
-            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, breaker)?;
+            evaluate_sub_aggs_for_buckets(&bucket_seg_docs, sub_aggs, segments, sec, ctx)?;
         for (bucket, sub) in buckets.iter_mut().zip(sub_results) {
             bucket.sub_aggs = sub;
         }
@@ -1780,7 +1779,7 @@ pub fn execute_significant_text_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SignificantTermsResult>
@@ -1806,7 +1805,7 @@ where
     }
 
     finalize_significant_text(
-        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, breaker, tracker, &analyzers,
+        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, ctx, tracker, &analyzers,
     )
 }
 
@@ -1817,7 +1816,7 @@ pub async fn execute_significant_text_agg_async<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<SignificantTermsResult>
@@ -1839,7 +1838,7 @@ where
     }
 
     finalize_significant_text(
-        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, breaker, tracker, &analyzers,
+        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, ctx, tracker, &analyzers,
     )
 }
 
@@ -1853,7 +1852,7 @@ pub fn execute_adjacency_matrix_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<AdjacencyMatrixResult>
@@ -1998,7 +1997,7 @@ where
 
     if !sub_aggs.is_empty() && !buckets.is_empty() {
         let sub_results =
-            evaluate_sub_aggs_for_buckets(&seg_doc_lists, sub_aggs, segments, sec, breaker)?;
+            evaluate_sub_aggs_for_buckets(&seg_doc_lists, sub_aggs, segments, sec, ctx)?;
         for (bucket, sub) in buckets.iter_mut().zip(sub_results) {
             bucket.sub_aggs = sub;
         }

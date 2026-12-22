@@ -2265,7 +2265,51 @@ type FilterBitset = Arc<quorix_common::FixedBitset>;
 
 /// One segment's filter evaluation: match bitset, per-doc scores (only when scores were
 /// requested) and the number of matches when the executor already counted them.
-type SegmentFilterEval = (FilterBitset, hashbrown::HashMap<u32, f32>, Option<usize>);
+type SegmentFilterEval = (FilterBitset, Option<usize>);
+
+/// Runs the query of every index over all segments of that index, so that the scores use the
+/// statistics of the whole shard. Returns the matches and the scores of each segment.
+#[allow(clippy::type_complexity)]
+fn scored_matches_per_segment(
+    segments: &[Arc<dyn SegmentReader>],
+    owners: &[usize],
+    per_target_queries: &[Query],
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<(
+    Vec<quorix_agg::SegmentMatches>,
+    Vec<hashbrown::HashMap<u32, f32>>,
+)> {
+    let mut hits: Vec<Vec<quorix_query::SearchHit>> = vec![Vec::new(); segments.len()];
+    for (target, query) in per_target_queries.iter().enumerate() {
+        let ordinals: Vec<usize> = (0..segments.len())
+            .filter(|&i| owners.get(i).copied().unwrap_or(0) == target)
+            .collect();
+        let shard: Vec<&dyn SegmentReader> =
+            ordinals.iter().map(|&i| segments[i].as_ref()).collect();
+        let result = quorix_query::execute_query_on_shard(
+            query,
+            &shard,
+            sec,
+            analyzers,
+            quorix_query::QueryExecOptions::default(),
+        )?;
+        for hit in result.hits {
+            hits[ordinals[hit.segment_index]].push(hit);
+        }
+    }
+    Ok(hits
+        .into_iter()
+        .zip(segments)
+        .map(|(hits, segment)| {
+            let max_doc = segment.effective_live_docs(sec).max_doc();
+            (
+                quorix_agg::SegmentMatches::bitset(Arc::new(bitset_from_hits(max_doc, &hits))),
+                hits.iter().map(|h| (h.doc_id, h.score)).collect(),
+            )
+        })
+        .unzip())
+}
 
 /// A cached per-segment filter result: dense bitset, or sorted ids when matches are sparse.
 #[derive(Clone)]
@@ -7914,7 +7958,16 @@ impl SingleNodeEngine {
         Vec<quorix_agg::SegmentMatches>,
         Vec<hashbrown::HashMap<u32, f32>>,
     )> {
-        let can_cache = !needs_scores && !sec.has_dls() && !sec.has_fls() && !sec.has_masking();
+        if needs_scores {
+            return scored_matches_per_segment(
+                segments,
+                owners,
+                per_target_queries,
+                analyzers,
+                sec,
+            );
+        }
+        let can_cache = !sec.has_dls() && !sec.has_fls() && !sec.has_masking();
         let query_keys: Vec<Option<String>> = if can_cache {
             per_target_queries
                 .iter()
@@ -7948,22 +8001,10 @@ impl SingleNodeEngine {
             let seg = &segments[seg_idx];
             let owner = owners.get(seg_idx).copied().unwrap_or(0);
             let q = &per_target_queries[owner];
-            if !needs_scores {
-                // Only the match set is needed: no per-hit state, no scores.
-                let (bits, exec_stats) =
-                    quorix_query::execute_query_to_bitset(q, seg.as_ref(), sec, analyzers, opts)?;
-                return Ok((
-                    bits,
-                    hashbrown::HashMap::new(),
-                    usize::try_from(exec_stats.docs_matched).ok(),
-                ));
-            }
-            let exec_res =
-                quorix_query::execute_query_on_segment(q, seg.as_ref(), sec, analyzers, opts)?;
-            let max_doc = seg.effective_live_docs(sec).max_doc();
-            let bits = bitset_from_hits(max_doc, &exec_res.hits);
-            let scores = exec_res.hits.iter().map(|h| (h.doc_id, h.score)).collect();
-            Ok((Arc::new(bits), scores, None))
+            // Only the match set is needed: no per-hit state, no scores.
+            let (bits, exec_stats) =
+                quorix_query::execute_query_to_bitset(q, seg.as_ref(), sec, analyzers, opts)?;
+            Ok((bits, usize::try_from(exec_stats.docs_matched).ok()))
         };
         let computed: Vec<(usize, QuorixResult<SegmentFilterEval>)> = if uncached.len() > 1 {
             let results =
@@ -7976,16 +8017,9 @@ impl SingleNodeEngine {
                 .collect()
         };
 
-        let mut per_seg_scores: Vec<hashbrown::HashMap<u32, f32>> = if needs_scores {
-            (0..segments.len())
-                .map(|_| hashbrown::HashMap::new())
-                .collect()
-        } else {
-            Vec::new()
-        };
         let mut new_cache_entries: Vec<(FilterCacheKey, CachedFilter)> = Vec::new();
         for (seg_idx, res) in computed {
-            let (docs, scores, match_count) = res?;
+            let (docs, match_count) = res?;
             let mut matches = None;
             if can_cache {
                 let owner = owners.get(seg_idx).copied().unwrap_or(0);
@@ -8007,9 +8041,6 @@ impl SingleNodeEngine {
             }
             per_seg_docs[seg_idx] =
                 Some(matches.unwrap_or_else(|| quorix_agg::SegmentMatches::bitset(docs)));
-            if needs_scores {
-                per_seg_scores[seg_idx] = scores;
-            }
         }
         if !new_cache_entries.is_empty() {
             let mut cache = self.filter_cache.write().unwrap_or_else(|p| p.into_inner());
@@ -8022,7 +8053,7 @@ impl SingleNodeEngine {
             .into_iter()
             .map(|opt| opt.unwrap_or_else(quorix_agg::SegmentMatches::none))
             .collect();
-        Ok((docs_out, per_seg_scores))
+        Ok((docs_out, Vec::new()))
     }
 
     /// Executes a search across `targets` using the refreshed segment snapshots.
@@ -8245,7 +8276,8 @@ impl SingleNodeEngine {
                     q = rewrite_query_for_index(&q, &mapping)?;
                 }
                 q = self.rewrite_neural_for_search(&q, false)?;
-                if !matches!(q, Query::MatchAll(_)) {
+                if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
+                {
                     all_match_all = false;
                 }
                 per_target_queries.push(q);
@@ -8417,7 +8449,8 @@ impl SingleNodeEngine {
                     q = rewrite_query_for_index(&q, &mapping)?;
                 }
                 q = self.rewrite_neural_for_search(&q, false)?;
-                if !matches!(q, Query::MatchAll(_)) {
+                if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
+                {
                     all_match_all = false;
                 }
                 per_target_queries.push(q);

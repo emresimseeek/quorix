@@ -47,7 +47,7 @@ use crate::pipeline::{resolve_and_execute_pipelines, strip_pipeline_sub_aggs};
 use crate::range_agg::{execute_date_range_agg, execute_ip_range_agg, execute_range_agg};
 use crate::terms::execute_terms_agg_matched;
 use crate::top_hits::{TopHitsCollector, TopMetricsCollector};
-use crate::traits::{AggMemoryTracker, MetricAccumulator, SegmentAggregator};
+use crate::traits::{AggContext, AggMemoryTracker, MetricAccumulator, SegmentAggregator};
 use crate::wrapper_buckets::{
     execute_diversified_sampler_agg, execute_filter_agg, execute_filters_agg, execute_global_agg,
     execute_missing_agg, execute_sampler_agg,
@@ -303,9 +303,10 @@ pub fn execute_aggs_with_masks_and_scores<F, S>(
 ) -> QuorixResult<BTreeMap<String, AggResult>>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
-    S: FnMut(usize, u32) -> f32,
+    S: Fn(usize, u32) -> f32 + Sync,
 {
-    execute_aggs_inner(tree, segments, sec, breaker, None, fill_mask, score_for_doc)
+    let ctx = AggContext::new(breaker).with_scores(&score_for_doc);
+    execute_aggs_inner(tree, segments, sec, ctx, None, fill_mask)
 }
 
 /// Executes all aggregations in `tree` over `segments`, reading matches from a shareable
@@ -331,35 +332,45 @@ pub fn execute_aggs_with_matches_and_scores<S>(
     score_for_doc: S,
 ) -> QuorixResult<BTreeMap<String, AggResult>>
 where
-    S: FnMut(usize, u32) -> f32,
+    S: Fn(usize, u32) -> f32 + Sync,
 {
     execute_aggs_inner(
         tree,
         segments,
         sec,
-        breaker,
+        AggContext::new(breaker).with_scores(&score_for_doc),
         Some(matches),
         matches.fill_fn(),
-        score_for_doc,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_aggs_inner<F, S>(
+/// Executes the sub-aggregations of a bucket over the documents that `fill_mask` selects.
+pub(crate) fn execute_sub_aggs<F>(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
-    matches: Option<&MatchSource>,
-    mut fill_mask: F,
-    mut score_for_doc: S,
+    ctx: AggContext<'_>,
+    fill_mask: F,
 ) -> QuorixResult<BTreeMap<String, AggResult>>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
-    S: FnMut(usize, u32) -> f32,
+{
+    execute_aggs_inner(tree, segments, sec, ctx, None, fill_mask)
+}
+
+fn execute_aggs_inner<F>(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    matches: Option<&MatchSource>,
+    mut fill_mask: F,
+) -> QuorixResult<BTreeMap<String, AggResult>>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
 {
     let _load_scope = crate::parallel::LoadScope::enter();
-    let mut tracker = AggMemoryTracker::new(breaker);
+    let mut tracker = AggMemoryTracker::new(ctx.breaker());
     let mut global_accs: Vec<(String, AnyMetricAccumulator)> = Vec::new();
     let mut metric_specs: Vec<&MetricAggSpec> = Vec::new();
     let mut sketch_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
@@ -534,7 +545,7 @@ where
                 let mut cursor = seg_matches.cursor();
                 let seg_max_doc = segment.effective_live_docs(sec).max_doc();
                 let mut window_mask = SelectionMask::new_empty();
-                let mut local_tracker = AggMemoryTracker::new(breaker);
+                let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
                 let mut seg_accs: Vec<AnyMetricAccumulator> =
                     Vec::with_capacity(metric_specs_ref.len());
                 for metric_spec in metric_specs_ref {
@@ -901,6 +912,7 @@ where
                         seg_idx,
                         segment.as_ref(),
                         sec,
+                        ctx,
                         &mut tracker,
                         &mut fill_mask,
                     )?;
@@ -918,6 +930,7 @@ where
                         seg_idx,
                         segment.as_ref(),
                         sec,
+                        ctx,
                         &mut tracker,
                         &mut fill_mask,
                     )?;
@@ -1044,7 +1057,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                     matches,
@@ -1058,7 +1071,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1071,7 +1084,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1084,7 +1097,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1097,7 +1110,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1110,7 +1123,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1136,7 +1149,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1149,7 +1162,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                     now_ms,
@@ -1164,7 +1177,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                     now_ms,
@@ -1178,7 +1191,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1191,7 +1204,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                     now_ms,
@@ -1205,7 +1218,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1218,7 +1231,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1227,7 +1240,7 @@ where
             AggKind::Filter(ref filter_spec) => {
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
                 let result =
-                    execute_filter_agg(filter_spec, &sub, segments, sec, breaker, &mut fill_mask)?;
+                    execute_filter_agg(filter_spec, &sub, segments, sec, ctx, &mut fill_mask)?;
                 out.insert(name.clone(), AggResult::Filter(Box::new(result)));
             }
             AggKind::Filters(ref filters_spec) => {
@@ -1237,7 +1250,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1245,19 +1258,13 @@ where
             }
             AggKind::Missing(ref missing_spec) => {
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
-                let result = execute_missing_agg(
-                    missing_spec,
-                    &sub,
-                    segments,
-                    sec,
-                    breaker,
-                    &mut fill_mask,
-                )?;
+                let result =
+                    execute_missing_agg(missing_spec, &sub, segments, sec, ctx, &mut fill_mask)?;
                 out.insert(name.clone(), AggResult::Missing(Box::new(result)));
             }
             AggKind::Global(_) => {
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
-                let result = execute_global_agg(&sub, segments, sec, breaker)?;
+                let result = execute_global_agg(&sub, segments, sec, ctx)?;
                 out.insert(name.clone(), AggResult::Global(Box::new(result)));
             }
             AggKind::Sampler(ref sampler_spec) => {
@@ -1267,10 +1274,9 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
-                    &mut score_for_doc,
                 )?;
                 out.insert(name.clone(), AggResult::Sampler(Box::new(result)));
             }
@@ -1281,10 +1287,9 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
-                    &mut score_for_doc,
                 )?;
                 out.insert(
                     name.clone(),
@@ -1298,7 +1303,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1311,7 +1316,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1324,7 +1329,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1337,7 +1342,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1350,7 +1355,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1363,7 +1368,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1376,7 +1381,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1389,7 +1394,7 @@ where
                     &sub,
                     segments,
                     sec,
-                    breaker,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1465,6 +1470,7 @@ where
     };
 
     if !top_hits_specs.is_empty() || !sig_text_specs.is_empty() {
+        let ctx = AggContext::new(breaker);
         let mut tracker = AggMemoryTracker::new(breaker);
         for (name, spec) in top_hits_specs {
             let mut collector = TopHitsCollector::new(spec, &mut tracker)?;
@@ -1473,6 +1479,7 @@ where
                     seg_idx,
                     segment.as_ref(),
                     sec,
+                    ctx,
                     &mut tracker,
                     &mut fill_mask,
                 )?;
@@ -1489,7 +1496,7 @@ where
                 &sub,
                 segments,
                 sec,
-                breaker,
+                ctx,
                 &mut tracker,
                 &mut fill_mask,
             )

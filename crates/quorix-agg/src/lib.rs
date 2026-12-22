@@ -130,7 +130,9 @@ pub use terms::{
     streaming_kway_merge_streams,
 };
 pub use top_hits::{TopHitsCollector, TopMetricsCollector, filter_source_json};
-pub use traits::{AggMemoryTracker, MetricAccumulator, SegmentAggregator, ShardReduce};
+pub use traits::{
+    AggContext, AggMemoryTracker, MetricAccumulator, ScoreSource, SegmentAggregator, ShardReduce,
+};
 pub use wrapper_buckets::{
     execute_diversified_sampler_agg, execute_filter_agg, execute_filters_agg, execute_global_agg,
     execute_missing_agg, execute_sampler_agg,

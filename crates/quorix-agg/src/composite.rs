@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask};
 
@@ -19,7 +19,7 @@ use crate::ast::{
 };
 use crate::geo_buckets::{encode_geotile, for_each_geo_point_doc_batch, run_doc_list_sub_aggs};
 use crate::histogram::{floor_calendar_ms, parse_offset_ms, resolve_time_zone};
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Canonical hashable/comparable wrapper for [`CompositeKeyValue`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -437,7 +437,7 @@ pub fn execute_composite_agg<F>(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<CompositeResult>
@@ -632,7 +632,7 @@ where
                 docs.sort_unstable();
                 docs.dedup();
             }
-            run_doc_list_sub_aggs(sub_aggs, segments, sec, breaker, &per_seg)?
+            run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
         } else {
             BTreeMap::new()
         };

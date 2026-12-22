@@ -13,7 +13,7 @@
 //! - **Fail-closed security:** All document reads flow through `SegmentReader::doc_values(fid, sec)`
 //!   and `effective_live_docs(sec)`.
 //! - **Nested sub-aggs:** For every emitted bucket, matching document IDs are passed to
-//!   `execute_aggs_with_masks`, supporting arbitrary nesting of metrics, `terms`, sketches,
+//!   `execute_sub_aggs`, supporting arbitrary nesting of metrics, `terms`, sketches,
 //!   histograms, and ranges.
 
 use std::cmp::Ordering;
@@ -24,7 +24,7 @@ use hashbrown::HashMap;
 use jiff::civil::{Date, Time, Weekday};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, ZonedDateTime};
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, SelectionMask, parallel_map_indices};
 
@@ -34,13 +34,13 @@ use crate::ast::{
     DateHistogramSpec, FixedInterval, HistogramBucket, HistogramResult, HistogramSpec,
     TermsOrderCriterion, TermsOrderDir, TermsOrderKey, format_percentile_key,
 };
-use crate::executor::execute_aggs_with_masks;
+use crate::executor::execute_sub_aggs;
 use crate::match_source::{MatchSource, SegmentMatches, matches_or_none};
 use crate::parallel::{
     MonotonicDocCursor, intra_segment_worker_count, parallel_window_chunks, should_parallelize,
     should_parallelize_intra_segment,
 };
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Precomputed exact unsigned divider for tight dense bucketing loops.
 #[derive(Debug, Clone, Copy)]
@@ -1131,7 +1131,7 @@ pub(crate) fn run_sub_aggs_for_bucket(
     segments: &[Arc<dyn SegmentReader>],
     seg_docs: &[Vec<u32>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
 ) -> QuorixResult<BTreeMap<String, AggResult>> {
     if sub_aggs.is_empty() {
         return Ok(BTreeMap::new());
@@ -1140,17 +1140,11 @@ pub(crate) fn run_sub_aggs_for_bucket(
         .iter()
         .map(|docs| MonotonicDocCursor::new(docs))
         .collect();
-    execute_aggs_with_masks(
-        sub_aggs,
-        segments,
-        sec,
-        breaker,
-        |seg_idx, base_doc, mask| {
-            if let Some(cursor) = cursors.get_mut(seg_idx) {
-                cursor.fill_window(base_doc, mask);
-            }
-        },
-    )
+    execute_sub_aggs(sub_aggs, segments, sec, ctx, |seg_idx, base_doc, mask| {
+        if let Some(cursor) = cursors.get_mut(seg_idx) {
+            cursor.fill_window(base_doc, mask);
+        }
+    })
 }
 
 /// Checks if a field exists and is readable under FLS (returns `Ok(())` if missing/unmapped).
@@ -1216,7 +1210,7 @@ pub fn execute_histogram_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<HistogramResult> {
@@ -1393,7 +1387,7 @@ pub fn execute_histogram_agg(
         let key = numeric_bucket_key(b, interval, offset);
         let sub_res = if has_sub_aggs {
             if let Some(seg_docs) = bucket_docs.get(&b) {
-                run_sub_aggs_for_bucket(sub_aggs, segments, seg_docs, sec, breaker)?
+                run_sub_aggs_for_bucket(sub_aggs, segments, seg_docs, sec, ctx)?
             } else {
                 BTreeMap::new()
             }
@@ -1432,13 +1426,13 @@ pub fn execute_date_histogram_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     now_ms: i64,
 ) -> QuorixResult<DateHistogramResult> {
     execute_date_histogram_agg_matched(
-        spec, sub_aggs, segments, sec, breaker, tracker, fill_mask, now_ms, None,
+        spec, sub_aggs, segments, sec, ctx, tracker, fill_mask, now_ms, None,
     )
 }
 
@@ -1450,7 +1444,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     now_ms: i64,
@@ -1921,7 +1915,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
         let key_as_string = format_epoch_millis_with_format(key_ms, &tz, first_date_format(fmt));
         let sub_res = if has_sub_aggs {
             if let Some(seg_docs) = bucket_docs.get(&key_ms) {
-                run_sub_aggs_for_bucket(sub_aggs, segments, seg_docs, sec, breaker)?
+                run_sub_aggs_for_bucket(sub_aggs, segments, seg_docs, sec, ctx)?
             } else {
                 BTreeMap::new()
             }
@@ -2520,7 +2514,7 @@ pub fn execute_auto_date_histogram_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     now_ms: i64,
@@ -2603,7 +2597,7 @@ pub fn execute_auto_date_histogram_agg(
     let _ = fixed_ms;
 
     let dh_res = execute_date_histogram_agg(
-        &dh_spec, sub_aggs, segments, sec, breaker, tracker, fill_mask, now_ms,
+        &dh_spec, sub_aggs, segments, sec, ctx, tracker, fill_mask, now_ms,
     )?;
     let buckets = match dh_res {
         DateHistogramResult::Unkeyed { buckets } => buckets,

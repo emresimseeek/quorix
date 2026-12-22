@@ -25,8 +25,7 @@ use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
 use quorix_common::{
-    CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext, bit_mixer_mix64,
-    double_to_sortable_long,
+    QuorixError, QuorixResult, SecurityContext, bit_mixer_mix64, double_to_sortable_long,
 };
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, SelectionMask, parallel_map_indices};
@@ -37,10 +36,10 @@ use crate::ast::{
     TermsAggSpec, TermsBucket, TermsCollectMode, TermsFilter, TermsMissing, TermsOrderCriterion,
     TermsOrderDir, TermsOrderKey, TermsResult,
 };
-use crate::executor::execute_aggs_with_masks;
+use crate::executor::execute_sub_aggs;
 use crate::match_source::{MatchSource, matches_or_none};
 use crate::parallel::{MonotonicDocCursor, should_parallelize};
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Streaming iterator yielding lexicographically sorted `(term_bytes, doc_count)` pairs for one
 /// segment.
@@ -913,7 +912,7 @@ fn evaluate_sub_aggs_for_keyword_buckets(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     missing_idx: Option<usize>,
@@ -1071,12 +1070,11 @@ fn evaluate_sub_aggs_for_keyword_buckets(
             .iter()
             .map(|docs| MonotonicDocCursor::new(docs))
             .collect();
-        let sub_results =
-            execute_aggs_with_masks(sub_aggs, segments, sec, breaker, |s_idx, base_doc, m| {
-                if let Some(cursor) = cursors.get_mut(s_idx) {
-                    cursor.fill_window(base_doc, m);
-                }
-            })?;
+        let sub_results = execute_sub_aggs(sub_aggs, segments, sec, ctx, |s_idx, base_doc, m| {
+            if let Some(cursor) = cursors.get_mut(s_idx) {
+                cursor.fill_window(base_doc, m);
+            }
+        })?;
         bucket.sub_aggs = sub_results;
     }
 
@@ -1090,7 +1088,7 @@ fn evaluate_sub_aggs_for_doc_lists(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
 ) -> QuorixResult<()> {
     if buckets.is_empty() || sub_aggs.is_empty() {
         return Ok(());
@@ -1101,12 +1099,11 @@ fn evaluate_sub_aggs_for_doc_lists(
             .iter()
             .map(|docs| MonotonicDocCursor::new(docs))
             .collect();
-        let sub_results =
-            execute_aggs_with_masks(sub_aggs, segments, sec, breaker, |s_idx, base_doc, m| {
-                if let Some(cursor) = cursors.get_mut(s_idx) {
-                    cursor.fill_window(base_doc, m);
-                }
-            })?;
+        let sub_results = execute_sub_aggs(sub_aggs, segments, sec, ctx, |s_idx, base_doc, m| {
+            if let Some(cursor) = cursors.get_mut(s_idx) {
+                cursor.fill_window(base_doc, m);
+            }
+        })?;
         bucket.sub_aggs = sub_results;
     }
     Ok(())
@@ -1302,13 +1299,11 @@ pub fn execute_terms_agg(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<TermsResult> {
-    execute_terms_agg_matched(
-        spec, sub_aggs, segments, sec, breaker, tracker, fill_mask, None,
-    )
+    execute_terms_agg_matched(spec, sub_aggs, segments, sec, ctx, tracker, fill_mask, None)
 }
 
 /// [`execute_terms_agg`] that additionally reads matches straight from `matches` (when given) in
@@ -1319,7 +1314,7 @@ pub(crate) fn execute_terms_agg_matched(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     matches: Option<&MatchSource>,
@@ -1386,7 +1381,7 @@ pub(crate) fn execute_terms_agg_matched(
                     };
                     if !sub_aggs.is_empty() {
                         bucket.sub_aggs =
-                            execute_aggs_with_masks(sub_aggs, segments, sec, breaker, fill_mask)?;
+                            execute_sub_aggs(sub_aggs, segments, sec, ctx, fill_mask)?;
                     }
                     buckets.push(bucket);
                 }
@@ -1405,7 +1400,7 @@ pub(crate) fn execute_terms_agg_matched(
             sub_aggs,
             segments,
             sec,
-            breaker,
+            ctx,
             tracker,
             fill_mask,
             matches,
@@ -1420,7 +1415,7 @@ pub(crate) fn execute_terms_agg_matched(
             col_kind,
             segments,
             sec,
-            breaker,
+            ctx,
             tracker,
             fill_mask,
             min_doc_count,
@@ -1435,7 +1430,7 @@ fn execute_keyword_terms(
     sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     matches: Option<&MatchSource>,
@@ -1472,7 +1467,7 @@ fn execute_keyword_terms(
             let dv_opt = segment
                 .field_id_by_name(&spec.field, sec)
                 .and_then(|fid| segment.agg_doc_values(fid, sec));
-            let mut local_tracker = AggMemoryTracker::new(breaker);
+            let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
             let Some(dv) = dv_opt else {
                 let mut missing = 0_u64;
                 if track_missing {
@@ -1657,7 +1652,7 @@ fn execute_keyword_terms(
             sub_aggs,
             segments,
             sec,
-            breaker,
+            ctx,
             tracker,
             fill_mask,
             missing_idx,
@@ -1728,7 +1723,7 @@ fn execute_numeric_terms(
     col_kind: ColumnKind,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    breaker: Option<&CircuitBreakerRegistry>,
+    ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     min_doc_count: u64,
@@ -2003,7 +1998,7 @@ fn execute_numeric_terms(
             lists.push(doc_lists.remove(&k).unwrap_or_default());
             buckets.push(b);
         }
-        evaluate_sub_aggs_for_doc_lists(&mut buckets, &lists, sub_aggs, segments, sec, breaker)?;
+        evaluate_sub_aggs_for_doc_lists(&mut buckets, &lists, sub_aggs, segments, sec, ctx)?;
         sort_terms_buckets(&mut buckets, &spec.order);
         if buckets.len() > spec.size {
             let dropped = buckets.split_off(spec.size);
@@ -2039,7 +2034,7 @@ fn execute_numeric_terms(
     }
 
     if collect_docs {
-        evaluate_sub_aggs_for_doc_lists(&mut buckets, &lists, sub_aggs, segments, sec, breaker)?;
+        evaluate_sub_aggs_for_doc_lists(&mut buckets, &lists, sub_aggs, segments, sec, ctx)?;
     }
 
     Ok(TermsResult {
