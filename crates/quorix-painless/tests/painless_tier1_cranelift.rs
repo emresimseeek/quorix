@@ -158,6 +158,8 @@ fn parity_scripts() -> Vec<&'static str> {
         "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } return fib(10);",
         "String twice(String s) { return s + s; } return twice('ab');",
         "def choose(boolean b, int a, long c) { if (b) return a; return c; } return choose(false, 1, 5000000000L);",
+        "def join(def a, def b) { return a + b; } return join(join('a', 'b'), join('c', join('d', 'e')));",
+        "def join(def a, def b) { return a + b; } def x = join(1, 2); def y = join(x, 3); return x * y;",
         // Dynamic def boxing, strings, collections, stdlib.
         "def x = 1 + 2; def y = x + 10; return y;",
         "def x = 2; x += 3; x++; return x;",
@@ -288,6 +290,11 @@ fn parity_scripts() -> Vec<&'static str> {
         "Map m = ['a': 1, 'b': 2]; return m.keySet().size() * 10 + (m.containsValue(2) ? 1 : 0);",
         "List l = [1, 2, 3]; l.remove(1); l.add(1, 8); return l.get(1);",
         "try { int z = 0; return 1 / z; } catch (Exception e) { return 7; }",
+        "int div(int z) { return 1 / z; } try { return div(0); } catch (Exception e) { return 7; }",
+        "int div(int z) { return 1 / z; } int n = 0; for (int i = 0; i < 2000; i++) { try { div(0); } catch (Exception e) { n++; } } return n;",
+        "int div(int z) { return 1 / z; } int safe(int z) { try { return div(z); } catch (Exception e) { return -1; } } return safe(0) + safe(1);",
+        "void fail() { throw new IllegalArgumentException('bad'); } try { fail(); } catch (IllegalArgumentException e) { return e.getMessage(); } return 'none';",
+        "String div(int z) { return 'v' + 1 / z; } try { return div(0); } catch (Exception e) { return 'caught'; }",
         // Exceptions / try-catch-finally.
         "try { throw new IllegalArgumentException('bad'); } catch (IllegalArgumentException e) { return e.getMessage(); }",
         "int x = 0; try { x = 1; } catch (Exception e) { x = 2; } finally { x += 10; } return x;",

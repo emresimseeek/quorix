@@ -429,6 +429,13 @@ fn build_main_signature(target: &TargetFrontendConfig) -> Signature {
     sig
 }
 
+/// x86_64 returns at most two integers in registers, and one of them is the status code. A `def`
+/// result needs two more, so the callee leaves it in the return slots of the script context and
+/// the caller loads it right after the call.
+fn returns_through_ctx(repr: TyRepr) -> bool {
+    matches!(repr, TyRepr::Def)
+}
+
 fn build_user_signature(
     target: &TargetFrontendConfig,
     param_types: &[PainlessType],
@@ -440,7 +447,10 @@ fn build_user_signature(
         abi_params_for_repr(TyRepr::of(ty), &mut sig.params);
     }
     sig.returns.push(AbiParam::new(types::I32));
-    abi_params_for_repr(TyRepr::of(return_type), &mut sig.returns);
+    let return_repr = TyRepr::of(return_type);
+    if !returns_through_ctx(return_repr) {
+        abi_params_for_repr(return_repr, &mut sig.returns);
+    }
     sig
 }
 
@@ -725,13 +735,23 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
         }
     }
 
+    fn store_ctx_return(&mut self, tag: Value, payload: Value) {
+        for (value, offset) in [(tag, OFF_CTX_RET_TAG), (payload, OFF_CTX_RET_PAYLOAD)] {
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), value, self.ctx_ptr, offset);
+        }
+    }
+
     fn finish(mut self) -> CompileResult<()> {
         let propagate = self.propagate_block;
         if let Some(block) = propagate {
             self.builder.switch_to_block(block);
             let status = self.builder.block_params(block)[0];
             let mut returns = vec![status];
-            returns.extend(self.zero_abi_values(self.return_repr));
+            if !returns_through_ctx(self.return_repr) {
+                returns.extend(self.zero_abi_values(self.return_repr));
+            }
             self.builder.ins().return_(&returns);
         }
         let error = self.error_block;
@@ -744,25 +764,16 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
                 &[self.ctx_ptr, code],
             );
             let mut returns = vec![status];
-            returns.extend(self.zero_abi_values(self.return_repr));
+            if !returns_through_ctx(self.return_repr) {
+                returns.extend(self.zero_abi_values(self.return_repr));
+            }
             self.builder.ins().return_(&returns);
         }
         if self.return_used {
             self.builder.switch_to_block(self.return_block);
             if self.is_main {
                 let params = self.builder.block_params(self.return_block).to_vec();
-                self.builder.ins().store(
-                    MemFlagsData::trusted(),
-                    params[0],
-                    self.ctx_ptr,
-                    OFF_CTX_RET_TAG,
-                );
-                self.builder.ins().store(
-                    MemFlagsData::trusted(),
-                    params[1],
-                    self.ctx_ptr,
-                    OFF_CTX_RET_PAYLOAD,
-                );
+                self.store_ctx_return(params[0], params[1]);
                 let ok = self.builder.ins().iconst(types::I32, 0);
                 self.builder.ins().return_(&[ok]);
             } else {
@@ -788,7 +799,11 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
                 );
                 let ok = self.builder.ins().iconst(types::I32, 0);
                 let mut returns = vec![ok];
-                returns.extend(params);
+                if returns_through_ctx(self.return_repr) {
+                    self.store_ctx_return(params[0], params[1]);
+                } else {
+                    returns.extend(params);
+                }
                 self.builder.ins().return_(&returns);
             }
         }
@@ -3516,16 +3531,26 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
             self.user_func_refs.insert(info.index, func_ref);
             func_ref
         };
+        // A callee that fails does not leave its call level, so a caught error has to restore it.
+        let depth = (!self.handlers.is_empty()).then(|| {
+            self.builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                OFF_CTX_CALL_DEPTH,
+            )
+        });
         let call = self.builder.ins().call(func_ref, &args);
         let results = self.builder.inst_results(call).to_vec();
-        let status = results[0];
-        let is_err = self.builder.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
-        let propagate = self.ensure_propagate_block();
-        let cont = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_err, propagate, &[status.into()], cont, &[]);
-        self.builder.switch_to_block(cont);
+        if let Some(depth) = depth {
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                depth,
+                self.ctx_ptr,
+                OFF_CTX_CALL_DEPTH,
+            );
+        }
+        self.branch_on_status(results[0]);
         let ret_repr = TyRepr::of(&info.return_type);
         let next = 1usize;
         Ok(match ret_repr {
@@ -3538,10 +3563,10 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
             TyRepr::F32 => TypedValue::F32(results[next]),
             TyRepr::F64 => TypedValue::F64(results[next]),
             TyRepr::Bool => TypedValue::Bool(results[next]),
-            TyRepr::Def => TypedValue::Def {
-                tag: results[next],
-                payload: results[next + 1],
-            },
+            TyRepr::Def => {
+                let (tag, payload) = self.load_ret_def();
+                TypedValue::Def { tag, payload }
+            }
         })
     }
 
