@@ -1,0 +1,464 @@
+//! Finding the other nodes, founding a cluster, joining one, and keeping this node's entry in
+//! the cluster state current.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use quorix_common::{ClusterNode, ClusterStateDelta, NodeId};
+use quorix_raft::QuorixRaftNode;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::calls::call_json;
+use super::core::ClusterCore;
+use super::membership::commit_delta;
+use super::takeover;
+use super::wire::{
+    DiscoverReply, DiscoverRequest, JoinReply, JoinRequest, METHOD_DISCOVER, METHOD_JOIN,
+};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(45);
+const FIRST_BACKOFF: Duration = Duration::from_millis(300);
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const KEEPER_INTERVAL: Duration = Duration::from_secs(1);
+const LEADER_WAIT: Duration = Duration::from_secs(30);
+const ADOPTION_RETRY: Duration = Duration::from_secs(30);
+
+/// A node found at a seed address.
+#[derive(Debug)]
+struct Found {
+    reply: DiscoverReply,
+}
+
+/// What one round of probing saw.
+#[derive(Debug, Default)]
+struct Probe {
+    found: Vec<Found>,
+}
+
+/// Name of the node that founds the cluster: the smallest of the initial managers.
+#[must_use]
+pub fn founder_name(initial: &[String]) -> Option<&str> {
+    initial.iter().map(String::as_str).min()
+}
+
+/// Names of the initial managers that are not among `known` yet.
+#[must_use]
+pub fn missing_initial<'a>(initial: &'a [String], known: &BTreeSet<&str>) -> Vec<&'a str> {
+    initial
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !known.contains(name))
+        .collect()
+}
+
+/// Starts discovery; the task ends with shutdown. It first brings the node into a cluster, then
+/// keeps its entry in the state current.
+pub fn spawn(core: Arc<ClusterCore>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut shutdown = shutdown;
+        if !core.has_cluster() && !find_or_found(&core, &mut shutdown).await {
+            return;
+        }
+        keep_membership(&core, &mut shutdown).await;
+    })
+}
+
+async fn pause(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(duration) => !*shutdown.borrow(),
+        _ = shutdown.changed() => false,
+    }
+}
+
+/// Returns `false` when shutdown came first.
+async fn find_or_found(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver<bool>) -> bool {
+    let mut backoff = FIRST_BACKOFF;
+    let mut round: u64 = 0;
+    while !core.has_cluster() {
+        if *shutdown.borrow() {
+            return false;
+        }
+        round += 1;
+        let probe = probe_seeds(core).await;
+        match decide(core, &probe, round).await {
+            Step::Done => return true,
+            Step::Retry => {}
+        }
+        if !pause(backoff, shutdown).await {
+            return false;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+    true
+}
+
+enum Step {
+    Done,
+    Retry,
+}
+
+async fn decide(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
+    let clusters: BTreeSet<&str> = probe
+        .found
+        .iter()
+        .filter(|f| f.reply.has_cluster)
+        .map(|f| f.reply.cluster_uuid.as_str())
+        .collect();
+    if clusters.len() > 1 {
+        core.logger.error(
+            "discovery",
+            "two_clusters_found",
+            &[(
+                "cluster_uuids",
+                &clusters.iter().copied().collect::<Vec<_>>().join(","),
+            )],
+        );
+        return Step::Retry;
+    }
+    if !clusters.is_empty() {
+        let leader = probe.found.iter().find_map(|f| f.reply.leader.as_ref());
+        let Some(leader) = leader else {
+            log_waiting(core, round, "a cluster exists but has no leader yet");
+            return Step::Retry;
+        };
+        return if join(core, &leader.node).await {
+            Step::Done
+        } else {
+            Step::Retry
+        };
+    }
+    founding(core, probe, round).await
+}
+
+fn log_waiting(core: &ClusterCore, round: u64, why: &str) {
+    // The first lines are cheap news; later rounds repeat only now and then.
+    if round <= 3 || round.is_multiple_of(10) {
+        core.logger.info(
+            "discovery",
+            "waiting",
+            &[("round", &round.to_string()), ("why", why)],
+        );
+    }
+}
+
+async fn founding(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
+    let settings = &core.settings;
+    let initial = &settings.initial_cluster_manager_nodes;
+    if initial.is_empty() {
+        log_waiting(
+            core,
+            round,
+            "no cluster found and no initial cluster manager nodes are set",
+        );
+        return Step::Retry;
+    }
+    if founder_name(initial) != Some(settings.node_name.as_str()) {
+        log_waiting(core, round, "waiting for the founding node");
+        return Step::Retry;
+    }
+    let mut members: BTreeMap<u64, QuorixRaftNode> = BTreeMap::new();
+    let mut known: BTreeSet<&str> = BTreeSet::new();
+    let me = core.describe();
+    if initial.contains(&me.name) {
+        known.insert(me.name.as_str());
+        members.insert(
+            me.raft_id,
+            QuorixRaftNode::new(me.raft_id, me.data_addr.clone(), me.control_addr.clone()),
+        );
+    }
+    let seekers = core.seekers();
+    let described = probe.found.iter().map(|f| &f.reply.node).chain(
+        seekers
+            .iter()
+            .filter(|s| !probe.found.iter().any(|f| f.reply.node.id == s.id)),
+    );
+    for node in described {
+        if initial.contains(&node.name) {
+            known.insert(node.name.as_str());
+            members.insert(
+                node.raft_id,
+                QuorixRaftNode::new(
+                    node.raft_id,
+                    node.data_addr.clone(),
+                    node.control_addr.clone(),
+                ),
+            );
+        }
+    }
+    let missing = missing_initial(initial, &known);
+    if !missing.is_empty() {
+        log_waiting(
+            core,
+            round,
+            &format!(
+                "initial cluster manager nodes not found yet: {}",
+                missing.join(",")
+            ),
+        );
+        return Step::Retry;
+    }
+    if let Err(err) = core.raft.raft().initialize(members).await {
+        // Another start of the same founder may have won; a cluster that exists is fine.
+        if !core.has_cluster() {
+            core.logger.warn(
+                "discovery",
+                "initialize_failed",
+                &[("error", &err.to_string())],
+            );
+            return Step::Retry;
+        }
+    }
+    core.logger.info(
+        "discovery",
+        "cluster_founded",
+        &[("node", &settings.node_name)],
+    );
+    if !wait_for_leadership(core).await {
+        core.logger
+            .warn("discovery", "no_leader_after_founding", &[]);
+        return Step::Retry;
+    }
+    if let Err(err) = commit_delta(
+        core,
+        ClusterStateDelta::NodeJoined {
+            node: core.describe(),
+        },
+    )
+    .await
+    {
+        core.logger.warn(
+            "discovery",
+            "self_join_failed",
+            &[("error", &err.to_string())],
+        );
+    }
+    match takeover::run(core).await {
+        Ok(0) => {}
+        Ok(count) => core.logger.info(
+            "discovery",
+            "standalone_state_adopted",
+            &[("changes", &count.to_string())],
+        ),
+        Err(err) => core.logger.error(
+            "discovery",
+            "takeover_failed",
+            &[("error", &err.to_string())],
+        ),
+    }
+    Step::Done
+}
+
+async fn wait_for_leadership(core: &ClusterCore) -> bool {
+    let deadline = tokio::time::Instant::now() + LEADER_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if core.is_leader() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+async fn join(core: &Arc<ClusterCore>, leader: &ClusterNode) -> bool {
+    core.peers.register(leader).await;
+    let request = JoinRequest {
+        node: core.describe(),
+    };
+    let answer: Result<JoinReply, _> = call_json(
+        &core.network,
+        &leader.id,
+        METHOD_JOIN,
+        &request,
+        JOIN_TIMEOUT,
+    )
+    .await;
+    match answer {
+        Ok(_) => {
+            core.logger
+                .info("discovery", "joined", &[("leader", leader.name.as_str())]);
+            true
+        }
+        Err(err) => {
+            core.logger.warn(
+                "discovery",
+                "join_failed",
+                &[
+                    ("leader", leader.name.as_str()),
+                    ("error", &err.to_string()),
+                ],
+            );
+            false
+        }
+    }
+}
+
+async fn probe_seeds(core: &Arc<ClusterCore>) -> Probe {
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for seed in &core.settings.seed_hosts {
+        for addr in seed.resolve().await {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for addr in addrs {
+        let core = Arc::clone(core);
+        tasks.spawn(async move { probe_one(&core, addr).await });
+    }
+    let mut probe = Probe::default();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(Some(found)) = joined
+            && !probe
+                .found
+                .iter()
+                .any(|f| f.reply.node.id == found.reply.node.id)
+        {
+            probe.found.push(found);
+        }
+    }
+    probe
+}
+
+async fn probe_one(core: &Arc<ClusterCore>, addr: SocketAddr) -> Option<Found> {
+    // A call needs the id of its target; a seed address does not tell it, so a placeholder
+    // peer asks for the real id first.
+    let placeholder = NodeId::new(format!("seed-{addr}")).ok()?;
+    core.transport
+        .register_peer(placeholder.clone(), addr, addr);
+    let caps = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        core.network.peer_capabilities(placeholder.clone()),
+    )
+    .await;
+    core.transport.remove_peer(&placeholder);
+    let caps = caps.ok()?.ok()?;
+    if caps.node_id == core.node_id {
+        return None;
+    }
+    if caps.cluster_name != core.settings.cluster_name {
+        core.logger.warn(
+            "discovery",
+            "other_cluster_name",
+            &[
+                ("address", &addr.to_string()),
+                ("cluster_name", &caps.cluster_name),
+            ],
+        );
+        return None;
+    }
+    core.transport
+        .register_peer(caps.node_id.clone(), addr, addr);
+    let reply: DiscoverReply = call_json(
+        &core.network,
+        &caps.node_id,
+        METHOD_DISCOVER,
+        &DiscoverRequest {
+            node: core.describe(),
+        },
+        CALL_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if reply.node.id != caps.node_id
+        || reply.node.raft_id != ClusterNode::raft_id_for(&reply.node.id)
+    {
+        return None;
+    }
+    core.peers.register(&reply.node).await;
+    Some(Found { reply })
+}
+
+/// Keeps this node's own entry in the state equal to what the node knows about itself.
+async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver<bool>) {
+    let mut next_adoption = tokio::time::Instant::now();
+    loop {
+        if core.is_shutting_down() || *shutdown.borrow() {
+            return;
+        }
+        let mine = core.describe();
+        let state = core.state();
+        let current = state.node(&core.node_id);
+        let up_to_date = current.is_some_and(|n| same_description(n, &mine) && n.present);
+        if !up_to_date {
+            if core.is_leader() {
+                let delta = ClusterStateDelta::NodeJoined { node: mine };
+                if let Err(err) = commit_delta(core, delta).await {
+                    core.logger.warn(
+                        "discovery",
+                        "self_join_failed",
+                        &[("error", &err.to_string())],
+                    );
+                }
+            } else if let Some(leader) = core.leader_node() {
+                let _ = join(core, &leader).await;
+            }
+        }
+        if tokio::time::Instant::now() >= next_adoption && adoption_due(core) {
+            // A takeover that was cut short by a crash, or that the cluster refused, is tried
+            // again; a refusal is logged at a slow pace.
+            next_adoption = tokio::time::Instant::now() + ADOPTION_RETRY;
+            if let Err(err) = takeover::run(core).await {
+                core.logger.error(
+                    "discovery",
+                    "takeover_failed",
+                    &[("error", &err.to_string())],
+                );
+            }
+        }
+        if !pause(KEEPER_INTERVAL, shutdown).await {
+            return;
+        }
+    }
+}
+
+/// `true` when this node is the founder, still holds standalone metadata, and a leader exists
+/// that can commit it.
+fn adoption_due(core: &ClusterCore) -> bool {
+    founder_name(&core.settings.initial_cluster_manager_nodes)
+        == Some(core.settings.node_name.as_str())
+        && takeover::has_untaken_metadata(&core.state_dir)
+        && core.leader_id().is_some()
+        // The copies are placed by the order in which nodes got data: this node comes first.
+        && core
+            .state()
+            .node(&core.node_id)
+            .is_some_and(|node| node.present)
+}
+
+pub fn same_description(a: &ClusterNode, b: &ClusterNode) -> bool {
+    a.name == b.name
+        && a.control_addr == b.control_addr
+        && a.data_addr == b.data_addr
+        && a.http_addr == b.http_addr
+        && a.roles == b.roles
+        && a.version == b.version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn founder_is_the_smallest_initial_name() {
+        let names = vec![
+            "node-b".to_owned(),
+            "node-a".to_owned(),
+            "node-c".to_owned(),
+        ];
+        assert_eq!(founder_name(&names), Some("node-a"));
+        assert_eq!(founder_name(&[]), None);
+    }
+
+    #[test]
+    fn missing_initial_lists_unknown_names() {
+        let names = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let known: BTreeSet<&str> = ["a", "c"].into_iter().collect();
+        assert_eq!(missing_initial(&names, &known), vec!["b"]);
+    }
+}

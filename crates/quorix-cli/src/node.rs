@@ -6,16 +6,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quorix_common::{
-    BoxFuture, CircuitBreakerRegistry, IndexUuid, LocalWalMetadataStore, MemoryBudget,
-    MetadataStore, OsRng, QuorixError, QuorixResult, ThreadPoolRegistry, detect_memory_limit_bytes,
+    CircuitBreakerRegistry, ClusterNode, ClusterStateDelta, IndexUuid, LocalWalMetadataStore,
+    MemoryBudget, NodeId, OsRng, QuorixError, QuorixResult, ThreadPoolRegistry,
+    detect_memory_limit_bytes,
 };
+use quorix_http::cluster_service::{ClusterService, StandaloneCluster};
 use quorix_http::{
-    FullBytesBody, HeaderValue, HttpHandler, HttpRequestContext, HttpSecurityMode,
-    HttpServerConfig, LOCATION, NodeHandshakeInfo, NodePersistence, OtlpTracer, QuorixHttpServer,
-    Response, ServerHandle, SingleNodeEngine, StatusCode, UnifiedHttpHandler, error_response,
+    EngineMetadataStore, HttpHandler, HttpSecurityMode, HttpServerConfig, NodeHandshakeInfo,
+    NodePersistence, OtlpTracer, QuorixHttpServer, ServerHandle, SingleNodeEngine,
+    UnifiedHttpHandler,
 };
 use quorix_storage::{AlignedBufPool, NativeStorageIo, ReactorConfig};
 
+use crate::cluster::boot;
+use crate::cluster::discovery::same_description;
+use crate::cluster::engine_port::CurrentEngine;
+use crate::cluster::forward::ForwardingHandler;
+use crate::cluster::identity::{DataDirLock, load_or_create_node_id, write_atomic};
+use crate::cluster::loopback::LocalHttp;
+use crate::cluster::runtime::ClusterRuntime;
+use crate::cluster::service::CoreClusterService;
 use crate::config::{HotReloadableTlsConfig, NodeConfig, format_bytes, metadata_state_dir};
 use crate::logging::NodeLogger;
 use crate::storage_backend::{DEFAULT_WAL_SEGMENT_BYTES, DiskNodePersistence};
@@ -26,7 +36,7 @@ const MEMORY_TRIM_IDLE_AFTER: Duration = Duration::from_secs(2);
 /// Time given to idle workers to collect before the final program-wide purge runs.
 const MEMORY_TRIM_SETTLE: Duration = Duration::from_millis(500);
 
-/// Running Quorix server instance (data node or cluster_manager-only tiebreaker).
+/// Running Quorix server instance.
 pub struct QuorixNode {
     config: NodeConfig,
     logger: NodeLogger,
@@ -35,7 +45,11 @@ pub struct QuorixNode {
     refresh_cancel: Option<tokio::sync::watch::Sender<bool>>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
     server_handle: ServerHandle,
+    internal_server: Option<ServerHandle>,
+    cluster: Option<ClusterRuntime>,
     local_addr: SocketAddr,
+    /// Held until the node is gone: no second process may use the data directories.
+    _data_lock: DataDirLock,
 }
 
 impl QuorixNode {
@@ -88,10 +102,6 @@ impl QuorixNode {
             );
         }
 
-        if config.is_tiebreaker() {
-            return Self::start_tiebreaker(config, logger).await;
-        }
-
         // Compute deterministic JVM-less memory budget.
         let total_mem = config
             .memory_limit_bytes
@@ -125,37 +135,54 @@ impl QuorixNode {
         let pool_cfg = config.build_thread_pool_config(cores);
         let pools = Arc::new(ThreadPoolRegistry::new(pool_cfg)?);
 
-        // Ensure all path.data directories exist and open metadata WAL.
+        // Ensure all path.data directories exist, lock them, and open the metadata store.
         for dir in &config.path_data {
             std::fs::create_dir_all(dir)?;
         }
+        let data_lock = DataDirLock::acquire(&config.path_data)?;
         let state_dir = metadata_state_dir(&config.path_data);
         std::fs::create_dir_all(&state_dir)?;
+        let node_id = load_or_create_node_id(&state_dir)?;
         let cluster_uuid_path = state_dir.join("cluster_uuid");
         let cluster_uuid = load_or_create_cluster_uuid(&cluster_uuid_path)?;
-        let meta_wal_path = state_dir.join("metadata.qwal");
-        let store = Arc::new(LocalWalMetadataStore::open(
-            &meta_wal_path,
-            cluster_uuid,
-            &config.cluster_name,
-        )?);
-        let meta_stats = store.recovery_stats();
-        logger.info(
-            "quorix-cli",
-            "metadata_wal_opened",
-            &[
-                ("path", &meta_wal_path.display().to_string()),
-                ("replayed", &meta_stats.replayed_records.to_string()),
-                (
-                    "truncated_bytes",
-                    &meta_stats.truncated_tail_bytes.to_string(),
-                ),
-            ],
-        );
+        let io = Arc::new(NativeStorageIo::new(ReactorConfig::default())?);
+        let (engine_store, cluster_core) = if config.is_clustered() {
+            let parts = boot::open(
+                &config,
+                node_id.clone(),
+                &state_dir,
+                Arc::clone(&io),
+                cluster_uuid,
+                &logger,
+            )
+            .await?;
+            (parts.store, Some(parts.core))
+        } else {
+            let meta_wal_path = state_dir.join("metadata.qwal");
+            let store = Arc::new(LocalWalMetadataStore::open(
+                &meta_wal_path,
+                cluster_uuid,
+                &config.cluster_name,
+            )?);
+            let meta_stats = store.recovery_stats();
+            logger.info(
+                "quorix-cli",
+                "metadata_wal_opened",
+                &[
+                    ("path", &meta_wal_path.display().to_string()),
+                    ("replayed", &meta_stats.replayed_records.to_string()),
+                    (
+                        "truncated_bytes",
+                        &meta_stats.truncated_tail_bytes.to_string(),
+                    ),
+                ],
+            );
+            let engine_store = EngineMetadataStore::from_local(store);
+            register_alone(&engine_store, &config, &node_id, None)?;
+            (engine_store, None)
+        };
 
         // Initialize native storage reactor & 4KB-aligned buffer pool.
-        let reactor_cfg = ReactorConfig::default();
-        let io = Arc::new(NativeStorageIo::new(reactor_cfg)?);
         let buf_pool = AlignedBufPool::new();
         let persistence = Arc::new(DiskNodePersistence::new(
             Arc::clone(&io),
@@ -178,13 +205,18 @@ impl QuorixNode {
             .unwrap_or(quorix_http::DEFAULT_INDEXING_BUFFER_BYTES);
         let persistence_dyn: Arc<dyn NodePersistence> =
             Arc::clone(&persistence) as Arc<dyn NodePersistence>;
-        let engine = SingleNodeEngine::with_store_and_persistence(
-            Arc::clone(&store),
+        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            Arc::clone(&engine_store),
             Arc::clone(&pools),
             indexing_buf,
             Some(persistence_dyn),
         )?;
         engine.set_breakers(breakers.clone());
+        let cluster_service: Arc<dyn ClusterService> = match &cluster_core {
+            Some(core) => Arc::new(CoreClusterService::new(Arc::clone(core))),
+            None => Arc::new(StandaloneCluster::new(node_id.clone())),
+        };
+        engine.set_cluster(cluster_service);
         if let Some(ref repo_path) = config.path_repo {
             engine
                 .snapshot_engine()
@@ -193,13 +225,14 @@ impl QuorixNode {
         engine.restore_snapshot_repositories()?;
 
         // Recover all persisted indices, flushed .qseg bundles, and trailing WAL records.
-        let cluster_state = store.current_state();
+        let cluster_state = engine_store.current_state();
         let mut recovered_indices = 0usize;
         let mut recovered_segments = 0usize;
         let mut replayed_wal_records = 0usize;
         let cluster_indices: Vec<(IndexUuid, String)> = cluster_state
             .indices
             .iter()
+            .filter(|(_, meta)| holds_copy(&meta.allocation, &node_id))
             .map(|(uuid, meta)| (*uuid, meta.name.clone()))
             .collect();
         let clustered = !config.discovery_seed_hosts.is_empty()
@@ -255,17 +288,6 @@ impl QuorixNode {
             }
         }
 
-        if !config.discovery_seed_hosts.is_empty() {
-            logger.warn(
-                "quorix-cli",
-                "clustering_not_available",
-                &[(
-                    "reason",
-                    "discovery.seed_hosts is set, but this version runs as a single node and does not join other nodes",
-                )],
-            );
-        }
-
         // Bind HTTP server.
         let bind_addr = parse_bind_addr(&config.network_host, config.http_port)?;
         check_security_bind_policy(&logger, &config, bind_addr)?;
@@ -285,8 +307,15 @@ impl QuorixNode {
             .with_security_mode(security_mode)
             .with_handshake(handshake.clone());
 
-        let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), handshake));
-        let mut server = QuorixHttpServer::bind(http_cfg, breakers)
+        let unified: Arc<dyn HttpHandler> = Arc::new(UnifiedHttpHandler::new(
+            Arc::clone(&engine),
+            handshake.clone(),
+        ));
+        let handler: Arc<dyn HttpHandler> = match &cluster_core {
+            Some(core) => ForwardingHandler::new(unified, Arc::clone(core)),
+            None => unified,
+        };
+        let mut server = QuorixHttpServer::bind(http_cfg, breakers.clone())
             .await?
             .with_observability_engine(Arc::clone(&engine))
             .with_security_mode(security_mode)
@@ -302,7 +331,7 @@ impl QuorixNode {
             );
         }
         let local_addr = server.local_addr();
-        let server_handle = server.start(handler);
+        let server_handle = server.start(Arc::clone(&handler));
 
         logger.info(
             "quorix-cli",
@@ -316,6 +345,42 @@ impl QuorixNode {
                 ),
             ],
         );
+
+        // A clustered node runs requests of other nodes through a listener of its own that only
+        // this process can reach; they carry the credentials of the original request.
+        let mut internal_server = None;
+        let mut cluster = None;
+        if let Some(core) = &cluster_core {
+            let internal_cfg = HttpServerConfig::default()
+                .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .with_max_content_length(config.http_max_content_length)
+                .with_security_mode(security_mode)
+                .with_handshake(handshake.clone());
+            let internal = QuorixHttpServer::bind(internal_cfg, breakers)
+                .await?
+                .with_observability_engine(Arc::clone(&engine))
+                .with_security_mode(security_mode)
+                .with_security_store(Arc::clone(engine.security_config_store()));
+            let secret = {
+                let mut rng = OsRng::new();
+                format!(
+                    "{}{}",
+                    IndexUuid::generate(&mut rng).to_hyphenated_string(),
+                    IndexUuid::generate(&mut rng).to_hyphenated_string()
+                )
+            };
+            let _ = core
+                .local_http
+                .set(LocalHttp::new(internal.local_addr(), secret));
+            internal_server = Some(internal.start(Arc::clone(&handler)));
+            core.set_http_addr(local_addr);
+            cluster = Some(ClusterRuntime::start(
+                Arc::clone(core),
+                Arc::new(CurrentEngine::new(Arc::clone(&engine))),
+            ));
+        } else {
+            register_alone(&engine_store, &config, &node_id, Some(local_addr))?;
+        }
 
         // Start periodic background refresh scheduler (250ms tick).
         let (refresh_cancel, mut refresh_rx) = tokio::sync::watch::channel(false);
@@ -398,7 +463,10 @@ impl QuorixNode {
             refresh_cancel: Some(refresh_cancel),
             refresh_task: Some(refresh_task),
             server_handle,
+            internal_server,
+            cluster,
             local_addr,
+            _data_lock: data_lock,
         })
     }
 
@@ -414,86 +482,16 @@ impl QuorixNode {
         &self.config
     }
 
-    async fn start_tiebreaker(config: NodeConfig, logger: NodeLogger) -> QuorixResult<Self> {
-        // Tiebreaker nodes hold zero data shards: do not open shard persistence or an engine.
-        logger.info(
-            "quorix-cli",
-            "tiebreaker_boot",
-            &[
-                ("node", &config.node_name),
-                ("roles", &config.node_roles.join(",")),
-            ],
-        );
-        for dir in &config.path_data {
-            std::fs::create_dir_all(dir)?;
-        }
-        let state_dir = metadata_state_dir(&config.path_data);
-        std::fs::create_dir_all(&state_dir)?;
-        let cluster_uuid = load_or_create_cluster_uuid(&state_dir.join("cluster_uuid"))?;
-        let handshake = NodeHandshakeInfo::default()
-            .with_cluster_name(&config.cluster_name)
-            .with_node_name(&config.node_name)
-            .with_cluster_uuid(cluster_uuid.to_hyphenated_string());
-        let bind_addr = parse_bind_addr(&config.network_host, config.http_port)?;
-        check_security_bind_policy(&logger, &config, bind_addr)?;
-        let security_mode = if config.security_enabled {
-            HttpSecurityMode::Enforced
-        } else {
-            HttpSecurityMode::Disabled
-        };
-        let http_cfg = HttpServerConfig::default()
-            .with_bind_addr(bind_addr)
-            .with_max_content_length(config.http_max_content_length)
-            .with_security_mode(security_mode)
-            .with_handshake(handshake.clone());
-        let total_mem = config
-            .memory_limit_bytes
-            .unwrap_or_else(detect_memory_limit_bytes);
-        let budget = MemoryBudget::from_total_bytes(total_mem, config.memory_profile);
-        let breakers = CircuitBreakerRegistry::from_budget(&budget);
-        let mut server = QuorixHttpServer::bind(http_cfg, breakers)
-            .await?
-            .with_security_mode(security_mode)
-            .with_security_store(Arc::new(quorix_security::SecurityConfigStore::new()));
-        server = apply_http_tls(server, &config, &logger)?;
-        let local_addr = server.local_addr();
-        let handler = Arc::new(TiebreakerHttpHandler {
-            handshake,
-            redirect_host: config.discovery_seed_hosts.first().cloned(),
-            http_port: config.http_port,
-        });
-        let server_handle = server.start(handler);
-        logger.info(
-            "quorix-cli",
-            "http_listening",
-            &[
-                ("addr", &local_addr.to_string()),
-                ("cluster", &config.cluster_name),
-                ("role", "tiebreaker"),
-            ],
-        );
-        Ok(Self {
-            config,
-            logger,
-            engine: None,
-            persistence: None,
-            refresh_cancel: None,
-            refresh_task: None,
-            server_handle,
-            local_addr,
-        })
+    /// The cluster side of a node that is not alone.
+    #[must_use]
+    pub fn cluster_core(&self) -> Option<&Arc<crate::cluster::core::ClusterCore>> {
+        self.cluster.as_ref().map(ClusterRuntime::core)
     }
 
-    /// Returns the data engine for data nodes (`None` for cluster_manager-only tiebreakers).
+    /// Returns the engine of this node.
     #[must_use]
     pub fn engine(&self) -> Option<&Arc<SingleNodeEngine>> {
         self.engine.as_ref()
-    }
-
-    /// Returns `true` when this node is a cluster_manager-only tiebreaker.
-    #[must_use]
-    pub fn is_tiebreaker(&self) -> bool {
-        self.engine.is_none()
     }
 
     /// Executes the graceful shutdown drain protocol:
@@ -529,6 +527,15 @@ impl QuorixNode {
             }
         }
 
+        if let Some(internal) = self.internal_server {
+            internal.shutdown_handle().shutdown();
+            let _ = tokio::time::timeout(drain_timeout, internal.shutdown_and_wait()).await;
+        }
+        // Tell the cluster that this node goes before the data is flushed.
+        if let Some(cluster) = self.cluster.as_ref() {
+            cluster.leave().await;
+        }
+
         // Stop periodic refresh scheduler before final drain/flush.
         if let Some(cancel) = self.refresh_cancel {
             let _ = cancel.send(true);
@@ -561,55 +568,12 @@ impl QuorixNode {
         if let Some(persistence) = self.persistence.as_ref() {
             persistence.shutdown_all_wals()?;
         }
+        if let Some(cluster) = self.cluster {
+            cluster.stop().await;
+        }
         self.logger
             .info("quorix-cli", "shutdown_complete", &[("exit_code", "0")]);
         Ok(())
-    }
-}
-
-struct TiebreakerHttpHandler {
-    handshake: NodeHandshakeInfo,
-    redirect_host: Option<String>,
-    http_port: u16,
-}
-
-impl HttpHandler for TiebreakerHttpHandler {
-    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
-        let handshake = self.handshake.clone();
-        let redirect_host = self.redirect_host.clone();
-        let http_port = self.http_port;
-        Box::pin(async move {
-            if ctx.matched.route.operation_group == "info" {
-                return handshake.to_response();
-            }
-            let Some(host) = redirect_host else {
-                return error_response(&QuorixError::ServiceUnavailable {
-                    reason: "tiebreaker node redirects data requests to a healthy data node"
-                        .to_owned(),
-                });
-            };
-            let target = if host.contains(':') {
-                host
-            } else {
-                format!("{host}:{http_port}")
-            };
-            let path = match ctx.uri.path_and_query() {
-                Some(pq) => pq.as_str(),
-                None => ctx.uri.path(),
-            };
-            let location = format!("http://{target}{path}");
-            let mut resp = Response::new(FullBytesBody::new(
-                format!(
-                    "{{\"error\":\"tiebreaker node redirects data requests to a data node\",\"location\":\"{location}\"}}"
-                )
-                .into_bytes(),
-            ));
-            *resp.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-            if let Ok(value) = HeaderValue::from_str(&location) {
-                resp.headers_mut().insert(LOCATION, value);
-            }
-            resp
-        })
     }
 }
 
@@ -739,6 +703,51 @@ fn check_security_bind_policy(
     Ok(())
 }
 
+/// `true` when `node` holds a copy of the index, or the index was never placed.
+fn holds_copy(allocation: &quorix_common::IndexAllocation, node: &NodeId) -> bool {
+    let unplaced = allocation.primary.is_none()
+        && allocation.in_sync.is_empty()
+        && allocation.recovering.is_empty();
+    unplaced
+        || allocation.primary.as_ref() == Some(node)
+        || allocation.in_sync.contains(node)
+        || allocation.recovering.contains(node)
+}
+
+/// Lists a node that runs alone in its own cluster state; unchanged data writes nothing.
+fn register_alone(
+    store: &EngineMetadataStore,
+    config: &NodeConfig,
+    node_id: &NodeId,
+    http: Option<SocketAddr>,
+) -> QuorixResult<()> {
+    let known = store.current_state().node(node_id).cloned();
+    let http_addr = match http {
+        Some(addr) => addr.to_string(),
+        None => known
+            .as_ref()
+            .map(|n| n.http_addr.clone())
+            .unwrap_or_default(),
+    };
+    let node = ClusterNode {
+        id: node_id.clone(),
+        raft_id: ClusterNode::raft_id_for(node_id),
+        name: config.node_name.clone(),
+        control_addr: String::new(),
+        data_addr: String::new(),
+        http_addr,
+        roles: config.node_roles.clone(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        attributes: std::collections::BTreeMap::new(),
+        present: true,
+    };
+    if known.is_some_and(|k| k.present && same_description(&k, &node)) {
+        return Ok(());
+    }
+    store.apply_delta_sync(ClusterStateDelta::NodeJoined { node })?;
+    Ok(())
+}
+
 fn load_or_create_cluster_uuid(path: &std::path::Path) -> QuorixResult<IndexUuid> {
     if let Ok(content) = std::fs::read_to_string(path)
         && let Some(bytes) = parse_hyphenated_uuid(content.trim())
@@ -746,7 +755,7 @@ fn load_or_create_cluster_uuid(path: &std::path::Path) -> QuorixResult<IndexUuid
         return Ok(IndexUuid::from_bytes(bytes));
     }
     let uuid = IndexUuid::generate(&mut OsRng::new());
-    std::fs::write(path, uuid.to_hyphenated_string())?;
+    write_atomic(path, uuid.to_hyphenated_string().as_bytes())?;
     Ok(uuid)
 }
 

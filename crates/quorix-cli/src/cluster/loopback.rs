@@ -1,0 +1,272 @@
+//! Runs an HTTP request with the handler of this node, through its internal listener.
+//!
+//! A forwarded request must pass the same steps as a request of a client: authentication from
+//! the original credentials, permission checks, limits. The internal listener is the normal
+//! HTTP server bound to the loopback address; the marker header carries a secret that only this
+//! process knows, so a client cannot use it to skip forwarding.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use quorix_common::{QuorixError, QuorixResult};
+use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::wire::MAX_HTTP_ANSWER;
+
+/// Header that marks a request as forwarded by another node.
+pub const FORWARD_HEADER: &str = "x-quorix-forwarded";
+
+/// Longest head of a response that is read.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Client of the internal listener of this node.
+#[derive(Debug, Clone)]
+pub struct LocalHttp {
+    addr: SocketAddr,
+    secret: String,
+}
+
+impl LocalHttp {
+    /// Creates the client of the listener at `addr`; `secret` is the value of the marker header.
+    #[must_use]
+    pub fn new(addr: SocketAddr, secret: String) -> Self {
+        Self { addr, secret }
+    }
+
+    /// The marker value that the handler of this node accepts.
+    #[must_use]
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+
+    /// Runs `request` and returns the answer. Fails after `request.timeout`.
+    pub async fn run(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
+        match tokio::time::timeout(request.timeout, self.exchange(request)).await {
+            Ok(result) => result,
+            Err(_) => Err(QuorixError::Timeout {
+                reason: format!(
+                    "request {} {} did not finish within {:?}",
+                    request.method, request.path, request.timeout
+                ),
+            }),
+        }
+    }
+
+    async fn exchange(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
+        let io_err = |what: &str, err: std::io::Error| QuorixError::Io {
+            reason: format!("internal HTTP {what} failed: {err}"),
+            caused_by: None,
+        };
+        let head = self.request_head(request)?;
+        let mut stream =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(self.addr))
+                .await
+                .map_err(|_| QuorixError::ServiceUnavailable {
+                    reason: "internal HTTP listener did not accept a connection".to_owned(),
+                })?
+                .map_err(|err| io_err("connect", err))?;
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|err| io_err("write", err))?;
+        stream
+            .write_all(&request.body)
+            .await
+            .map_err(|err| io_err("write", err))?;
+        stream.flush().await.map_err(|err| io_err("write", err))?;
+
+        // `Connection: close` makes the end of the stream the end of the answer.
+        let mut raw = Vec::with_capacity(4096);
+        let mut limited =
+            (&mut stream).take(u64::try_from(MAX_HTTP_ANSWER).unwrap_or(u64::MAX) + 1);
+        limited
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|err| io_err("read", err))?;
+        if raw.len() > MAX_HTTP_ANSWER {
+            return Err(QuorixError::Internal {
+                reason: format!("the answer is larger than {MAX_HTTP_ANSWER} bytes"),
+                caused_by: None,
+            });
+        }
+        parse_response(&raw)
+    }
+
+    fn request_head(&self, request: &NodeHttpRequest) -> QuorixResult<String> {
+        let bad = |reason: String| QuorixError::IllegalArgument { reason };
+        if request.method.is_empty()
+            || !request
+                .method
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(bad(format!("invalid HTTP method [{}]", request.method)));
+        }
+        if request.path.bytes().any(|b| b <= b' ' || b == 0x7f) || !request.path.starts_with('/') {
+            return Err(bad("invalid request path".to_owned()));
+        }
+        let mut head = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            request.method, request.path, self.addr
+        );
+        for (name, value) in &request.headers {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host"
+                    | "content-length"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "accept-encoding"
+                    | "content-encoding"
+                    | "expect"
+                    | "upgrade"
+                    | FORWARD_HEADER
+            ) {
+                continue;
+            }
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+                || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                continue;
+            }
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str(&format!(
+            "{FORWARD_HEADER}: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            self.secret,
+            request.body.len()
+        ));
+        Ok(head)
+    }
+}
+
+/// Parses an HTTP/1.1 response that was read until the connection closed.
+fn parse_response(raw: &[u8]) -> QuorixResult<NodeHttpResponse> {
+    let broken = |why: &str| QuorixError::Internal {
+        reason: format!("internal HTTP answer is damaged: {why}"),
+        caused_by: None,
+    };
+    let head_end = find(raw, b"\r\n\r\n").ok_or_else(|| broken("no end of head"))?;
+    if head_end > MAX_HEAD_BYTES {
+        return Err(broken("head is too large"));
+    }
+    let head = std::str::from_utf8(&raw[..head_end]).map_err(|_| broken("head is not text"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| broken("no status line"))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| broken("no status"))?;
+    let mut headers = Vec::new();
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_owned();
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+            continue;
+        }
+        if matches!(name.as_str(), "content-length" | "connection") {
+            continue;
+        }
+        headers.push((name, value));
+    }
+    let body_bytes = &raw[head_end + 4..];
+    let body = if chunked {
+        decode_chunked(body_bytes).ok_or_else(|| broken("bad chunked body"))?
+    } else {
+        body_bytes.to_vec()
+    };
+    Ok(NodeHttpResponse {
+        status,
+        headers,
+        body: body.into(),
+    })
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = find(data, b"\r\n")?;
+        let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size_text = size_text.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_text, 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        let end = size.checked_add(2)?;
+        if data.len() < end {
+            return None;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[end..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_length_and_chunked_answers() {
+        let plain = b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}";
+        let answer = parse_response(plain).expect("plain");
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.body.as_ref(), b"{}");
+        assert_eq!(answer.headers.len(), 1);
+
+        let chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let answer = parse_response(chunked).expect("chunked");
+        assert_eq!(answer.body.as_ref(), b"abcde");
+
+        assert!(parse_response(b"garbage").is_err());
+        assert!(
+            parse_response(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn request_head_drops_client_markers_and_unsafe_headers() {
+        let local = LocalHttp::new("127.0.0.1:9200".parse().expect("addr"), "secret".to_owned());
+        let request = NodeHttpRequest {
+            method: "POST".to_owned(),
+            path: "/a/_doc/1?x=y".to_owned(),
+            headers: vec![
+                ("Authorization".to_owned(), "Basic abc".to_owned()),
+                (FORWARD_HEADER.to_owned(), "guess".to_owned()),
+                ("X-Evil".to_owned(), "a\r\nB: c".to_owned()),
+                ("Content-Length".to_owned(), "999".to_owned()),
+            ],
+            body: b"{}".to_vec().into(),
+            timeout: Duration::from_secs(1),
+        };
+        let head = local.request_head(&request).expect("head");
+        assert!(head.contains("Authorization: Basic abc"));
+        assert!(head.contains(&format!("{FORWARD_HEADER}: secret")));
+        assert!(!head.contains("guess"));
+        assert!(!head.contains("X-Evil"));
+        assert!(head.contains("Content-Length: 2"));
+        let bad = NodeHttpRequest {
+            path: "/a b".to_owned(),
+            ..request
+        };
+        assert!(local.request_head(&bad).is_err());
+    }
+}

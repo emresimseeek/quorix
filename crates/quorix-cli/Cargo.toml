@@ -46,6 +46,7 @@ quorix-security.workspace = true
 quorix-plugins = { workspace = true, default-features = false }
 quorix-http = { workspace = true, default-features = false }
 
+openraft = { workspace = true }
 rustls = { workspace = true, default-features = false, features = ["ring", "std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

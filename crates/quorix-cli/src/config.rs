@@ -383,6 +383,31 @@ impl HotReloadableTlsConfig {
     }
 }
 
+/// Default of `index.unassigned.node_left.delayed_timeout`.
+pub const DEFAULT_NODE_LEFT_DELAY: Duration = Duration::from_secs(60);
+
+/// Failure detection of the cluster manager: how it pings the other nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowerCheckConfig {
+    /// Time between two pings of a node (`cluster.fault_detection.follower_check.interval`).
+    pub interval: Duration,
+    /// Time one ping may take (`cluster.fault_detection.follower_check.timeout`).
+    pub timeout: Duration,
+    /// Failed pings in a row after which a node is dropped
+    /// (`cluster.fault_detection.follower_check.retry_count`).
+    pub retry_count: u32,
+}
+
+impl Default for FollowerCheckConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(10),
+            retry_count: 3,
+        }
+    }
+}
+
 /// Fully resolved Quorix node configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
@@ -428,6 +453,20 @@ pub struct NodeConfig {
     pub initial_cluster_manager_nodes: Vec<String>,
     /// Seed host addresses (`discovery.seed_hosts`).
     pub discovery_seed_hosts: Vec<String>,
+    /// `discovery.type` (`single-node` keeps the node alone even when seed hosts are set).
+    pub discovery_type: Option<String>,
+    /// Transport bind host (`transport.host`, `transport.bind_host`).
+    pub transport_host: Option<String>,
+    /// `network.host` / `network.bind_host` as written, the fallback of the transport bind host.
+    pub network_bind_host: Option<String>,
+    /// Address other nodes use to reach this node (`transport.publish_host`,
+    /// `network.publish_host`).
+    pub publish_host: Option<String>,
+    /// Failure detection of the cluster manager (`cluster.fault_detection.follower_check.*`).
+    pub follower_check: FollowerCheckConfig,
+    /// Time an absent node keeps its copies before they are placed elsewhere
+    /// (`index.unassigned.node_left.delayed_timeout`).
+    pub node_left_delay: Duration,
     /// Optional transport mTLS PEM configuration (`transport.tls.*`).
     pub transport_tls: Option<TransportTlsConfig>,
     /// Optional HTTP listener TLS PEM configuration (`plugins.security.ssl.http.*` / `http.tls.*`).
@@ -475,6 +514,12 @@ impl Default for NodeConfig {
             otlp_endpoint: None,
             initial_cluster_manager_nodes: Vec::new(),
             discovery_seed_hosts: Vec::new(),
+            discovery_type: None,
+            transport_host: None,
+            network_bind_host: None,
+            publish_host: None,
+            follower_check: FollowerCheckConfig::default(),
+            node_left_delay: DEFAULT_NODE_LEFT_DELAY,
             transport_tls: None,
             http_tls: None,
             security_enabled: false,
@@ -510,6 +555,15 @@ impl NodeConfig {
     #[must_use]
     pub fn is_tiebreaker(&self) -> bool {
         self.is_cluster_manager() && !self.is_data()
+    }
+
+    /// Returns `true` when the node joins or founds a cluster: seed hosts or initial cluster
+    /// manager nodes are set and `discovery.type` is not `single-node`.
+    #[must_use]
+    pub fn is_clustered(&self) -> bool {
+        self.discovery_type.as_deref() != Some("single-node")
+            && (!self.discovery_seed_hosts.is_empty()
+                || !self.initial_cluster_manager_nodes.is_empty())
     }
 
     /// Returns `true` when mTLS transport PEM files are configured.
@@ -1219,7 +1273,6 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         || (key.starts_with("indices.memory.") && key != "indices.memory.index_buffer_size")
         || key.starts_with("indices.breaker.")
         || key.starts_with("logger.")
-        || key == "discovery.type"
     {
         cfg.warnings.push(ConfigWarning {
             key: key.to_owned(),
@@ -1295,7 +1348,14 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         }
         // Resolved by `resolve_http_host` once the whole map is known, so the result does not
         // depend on the order of the keys.
-        "network.host" | "network.bind_host" | "http.host" | "http.bind_host" => {}
+        "network.host" | "network.bind_host" | "http.host" | "http.bind_host" => {
+            if matches!(key, "network.host" | "network.bind_host") {
+                cfg.network_bind_host = value
+                    .as_str()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+            }
+        }
         "http.port" => {
             let s = value.as_str().unwrap_or_default();
             cfg.http_port = parse_u16(key, s)?;
@@ -1311,6 +1371,47 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         "transport.control_port" | "network.control_port" => {
             let s = value.as_str().unwrap_or_default();
             cfg.transport_control_port = parse_u16(key, s)?;
+        }
+        "discovery.type" => {
+            cfg.discovery_type = value
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+        }
+        "transport.host" | "transport.bind_host" => {
+            cfg.transport_host = value
+                .as_str()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        "network.publish_host" | "transport.publish_host" => {
+            let host = value
+                .as_str()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            // The transport key wins over the network key, whatever their order.
+            if key == "transport.publish_host" || cfg.publish_host.is_none() {
+                cfg.publish_host = host;
+            }
+        }
+        "cluster.fault_detection.follower_check.interval" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.follower_check.interval = parse_duration(key, s)?;
+        }
+        "cluster.fault_detection.follower_check.timeout" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.follower_check.timeout = parse_duration(key, s)?;
+        }
+        "cluster.fault_detection.follower_check.retry_count" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.follower_check.retry_count =
+                u32::try_from(parse_usize(key, s)?).map_err(|_| QuorixError::IllegalArgument {
+                    reason: format!("invalid retry count [{s}] for setting [{key}]"),
+                })?;
+        }
+        "index.unassigned.node_left.delayed_timeout" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.node_left_delay = parse_duration(key, s)?;
         }
         "cluster.initial_cluster_manager_nodes" => {
             cfg.initial_cluster_manager_nodes = value
@@ -1444,9 +1545,18 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         "http.max_content_length",
         "transport.port",
         "transport.control_port",
+        "transport.host",
+        "transport.bind_host",
+        "transport.publish_host",
+        "network.publish_host",
         "cluster.initial_cluster_manager_nodes",
         "discovery.seed_hosts",
         "cluster.seed_hosts",
+        "discovery.type",
+        "cluster.fault_detection.follower_check.interval",
+        "cluster.fault_detection.follower_check.timeout",
+        "cluster.fault_detection.follower_check.retry_count",
+        "index.unassigned.node_left.delayed_timeout",
         "path.data",
         "path.logs",
         "path.repo",
@@ -1493,10 +1603,6 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         };
     }
     let mapped = match key {
-        "discovery.type" => Some((
-            "node.roles",
-            "Mapped to Quorix standalone/single-node discovery roles.",
-        )),
         "node.master" | "node.data" | "node.ingest" => {
             Some(("node.roles", "Legacy node role flag mapped to node.roles."))
         }
@@ -1752,7 +1858,39 @@ logger.level: INFO
             cfg.index_buffer_size,
             Some(IndexBufferSetting::Percent { basis_points: 1000 })
         );
-        assert_eq!(cfg.warnings.len(), 4);
+        assert_eq!(cfg.warnings.len(), 3);
+        assert_eq!(cfg.discovery_type.as_deref(), Some("single-node"));
+        assert!(!cfg.is_clustered());
+    }
+
+    #[test]
+    fn clustered_needs_discovery_settings_and_no_single_node_type() {
+        let cfg = NodeConfig::from_yaml_str("discovery.seed_hosts: [a, b]", &[]).expect("parse");
+        assert!(cfg.is_clustered());
+        let cfg = NodeConfig::from_yaml_str(
+            "cluster.initial_cluster_manager_nodes: [a]\ndiscovery.type: single-node",
+            &[],
+        )
+        .expect("parse");
+        assert!(!cfg.is_clustered());
+        assert!(!NodeConfig::default().is_clustered());
+    }
+
+    #[test]
+    fn parses_transport_hosts_and_failure_detection() {
+        let yaml = "network.publish_host: 10.0.0.1\ntransport.publish_host: 10.0.0.2\n\
+                    transport.host: 0.0.0.0\n\
+                    cluster.fault_detection.follower_check.interval: 500ms\n\
+                    cluster.fault_detection.follower_check.timeout: 4s\n\
+                    cluster.fault_detection.follower_check.retry_count: 5\n\
+                    index.unassigned.node_left.delayed_timeout: 2m";
+        let cfg = NodeConfig::from_yaml_str(yaml, &[]).expect("parse");
+        assert_eq!(cfg.publish_host.as_deref(), Some("10.0.0.2"));
+        assert_eq!(cfg.transport_host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cfg.follower_check.interval, Duration::from_millis(500));
+        assert_eq!(cfg.follower_check.timeout, Duration::from_secs(4));
+        assert_eq!(cfg.follower_check.retry_count, 5);
+        assert_eq!(cfg.node_left_delay, Duration::from_secs(120));
     }
 
     #[test]

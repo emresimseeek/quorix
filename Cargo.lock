@@ -4470,6 +4470,7 @@ name = "quorix-cli"
 version = "1.0.0"
 dependencies = [
  "mimalloc",
+ "openraft",
  "quorix-cluster",
  "quorix-common",
  "quorix-http",

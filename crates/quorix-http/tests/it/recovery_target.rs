@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 use hyper::body::Bytes;
 use quorix_common::{
-    IndexUuid, LocalWalMetadataStore, QuorixError, QuorixResult, ReplicationFault, SegmentUlid,
-    ThreadPoolRegistry,
+    IndexUuid, LocalWalMetadataStore, QuorixError, QuorixResult, SegmentUlid, ThreadPoolRegistry,
 };
 use quorix_http::replication::{OpKind, ReplicatedOp};
 use quorix_http::{

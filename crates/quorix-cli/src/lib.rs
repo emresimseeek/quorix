@@ -3,9 +3,10 @@
 #![deny(unsafe_code)]
 
 pub mod alloc_trim;
-pub mod cluster_boot;
+pub mod cluster;
 pub mod config;
 pub mod health;
+pub mod http_client;
 pub mod keystore;
 pub mod logging;
 pub mod migrate;
@@ -13,10 +14,6 @@ pub mod node;
 mod recovery_files;
 pub mod storage_backend;
 
-pub use cluster_boot::{
-    ClusterRaftStore, ClusterStorage, HttpReply, MultiNodeClusterHarness, QuorixClusterNode,
-    QuorixConfig, http_request,
-};
 pub use config::{
     CheckConfigArgs, CliAction, CliArgs, ConfigDiagnostic, ConfigDiagnosticKind,
     ConfigDiagnosticsReport, ConfigWarning, DiskWatermarks, HealthArgs, HotReloadableTlsConfig,
@@ -25,6 +22,7 @@ pub use config::{
     parse_cli_args, stripe_shard_dir,
 };
 pub use health::execute_health_command;
+pub use http_client::{HttpReply, http_request};
 pub use keystore::{
     DEFAULT_KEK_ID, DEFAULT_KEYSTORE_PATH, KeystoreCommand, execute_keystore_command,
     keystore_help_text, parse_keystore_args,
