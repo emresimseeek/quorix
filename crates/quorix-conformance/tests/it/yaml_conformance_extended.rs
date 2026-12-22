@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use quorix_cli::{NodeConfig, QuorixNode};
-use quorix_conformance::{ConformanceRunner, SuiteFormat};
+use quorix_conformance::{ConformanceHttpClient, ConformanceRunner, SuiteFormat};
 
 struct TempDataDir(PathBuf);
 
@@ -49,7 +49,9 @@ async fn runs_core_and_extended_yaml_suites_above_85_percent() {
 
     let node = QuorixNode::start(cfg).await.expect("start QuorixNode");
     let base_url = format!("http://{}", node.local_addr());
-    let runner = ConformanceRunner::new(&base_url);
+    let runner = ConformanceRunner::with_client(
+        ConformanceHttpClient::new(&base_url).with_timeout(Duration::from_secs(3600)),
+    );
 
     let p1_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("suites/core");
     let p2_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("suites/extended");

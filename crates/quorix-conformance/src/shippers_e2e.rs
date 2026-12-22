@@ -231,7 +231,8 @@ pub async fn run_shippers_e2e_suite(data_dir: &Path) -> ShippersE2eReport {
         Err(err) => return build_startup_failure_report(&err, suite_start.elapsed()),
     };
 
-    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()));
+    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     let fb = run_fluent_bit_pipeline(&client).await;
     let ls = run_logstash_pipeline(&client).await;

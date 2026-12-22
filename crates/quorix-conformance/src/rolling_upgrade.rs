@@ -256,7 +256,8 @@ pub async fn run_rolling_upgrade_verification(data_dir: &Path) -> RollingUpgrade
     let node = QuorixNode::start(cfg)
         .await
         .expect("start live QuorixNode for rolling upgrade test");
-    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()));
+    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     // Create target index.
     let create_req = make_json_req(

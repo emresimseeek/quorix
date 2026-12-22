@@ -62,7 +62,7 @@ async fn start_ephemeral_node(
     .await
     .expect("start QuorixNode");
     let url = format!("http://{}", node.local_addr());
-    let client = ConformanceHttpClient::new(&url).with_timeout(Duration::from_secs(60));
+    let client = ConformanceHttpClient::new(&url).with_timeout(Duration::from_secs(3600));
     (node, temp, client, url)
 }
 

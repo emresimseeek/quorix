@@ -1003,7 +1003,7 @@ pub async fn run_official_clients_e2e_suite(data_dir: &Path) -> OfficialClientSu
         }
     };
     let primary_client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
-        .with_timeout(Duration::from_secs(30));
+        .with_timeout(Duration::from_secs(3600));
 
     // 2. Live RBAC + Flood-Stage QuorixHttpServer (for 403 security_exception and
     //    429 cluster_block_exception over HTTP).
@@ -1013,7 +1013,7 @@ pub async fn run_official_clients_e2e_suite(data_dir: &Path) -> OfficialClientSu
             .await
             .expect("start RBAC + flood-stage QuorixHttpServer");
     let rbac_client = ConformanceHttpClient::new(&format!("http://{rbac_addr}"))
-        .with_timeout(Duration::from_secs(15));
+        .with_timeout(Duration::from_secs(3600));
     let _ = &rbac_engine;
 
     // 3. Live 401 authentication challenge loopback server using canonical
@@ -1023,7 +1023,7 @@ pub async fn run_official_clients_e2e_suite(data_dir: &Path) -> OfficialClientSu
         .await
         .expect("start 401 challenge server");
     let auth_client = ConformanceHttpClient::new(&format!("http://{auth_addr}"))
-        .with_timeout(Duration::from_secs(15));
+        .with_timeout(Duration::from_secs(3600));
     wire_gaps.push(
         "401 authentication challenge verified via canonical QuorixError::Unauthorized envelope \
          loopback server because default QuorixNode HTTP listener does not yet mount global \

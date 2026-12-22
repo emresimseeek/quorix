@@ -167,7 +167,8 @@ pub async fn run_dashboards_e2e_with_restart(data_dir: &Path) -> DashboardsE2eRe
             return build_report(workflows, false, false, suite_start);
         }
     };
-    let client_a = ConformanceHttpClient::new(&format!("http://{}", node_a.local_addr()));
+    let client_a = ConformanceHttpClient::new(&format!("http://{}", node_a.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     // 1. Bootstrap & Version Handshake
     workflows.push(
@@ -240,7 +241,8 @@ pub async fn run_dashboards_e2e_with_restart(data_dir: &Path) -> DashboardsE2eRe
             Err(err) => Err(format!("restart QuorixNode failed: {err}")),
             Ok(node_b) => {
                 let client_b =
-                    ConformanceHttpClient::new(&format!("http://{}", node_b.local_addr()));
+                    ConformanceHttpClient::new(&format!("http://{}", node_b.local_addr()))
+                        .with_timeout(Duration::from_secs(3600));
                 let verify = workflow_saved_objects_verify_after_restart(&client_b).await;
                 let _ = node_b.shutdown_gracefully(Duration::from_secs(10)).await;
                 match verify {

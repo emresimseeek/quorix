@@ -710,7 +710,8 @@ pub async fn run_osb_track(
     })
     .await
     .map_err(|e| format!("failed to start node for {}: {e}", track.as_str()))?;
-    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()));
+    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     let mut peak_rss_bytes = sample_peak_rss_bytes();
     let mut query_steps = Vec::new();

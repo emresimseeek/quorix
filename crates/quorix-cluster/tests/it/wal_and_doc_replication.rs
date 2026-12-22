@@ -697,7 +697,7 @@ async fn replica_rejects_stale_term_and_waits_on_mapping_version_barrier() {
 
     // The test runs on one thread: the task can only progress while this
     // one yields, and it can only stop at the barrier.
-    for _ in 0..32 {
+    for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
     assert!(

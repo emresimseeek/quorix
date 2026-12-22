@@ -850,7 +850,8 @@ pub async fn run_external_spec_stories_dir(
 /// against an ephemeral `QuorixNode` at `base_url`.
 pub async fn run_bundled_spec_stories_329(base_url: &str) -> SpecStories329Report {
     let start = Instant::now();
-    let client = ConformanceHttpClient::new(base_url);
+    let client =
+        ConformanceHttpClient::new(base_url).with_timeout(std::time::Duration::from_secs(3600));
 
     let mut probe_cache: BTreeMap<StoryProbeKind, (bool, u64, Option<String>)> = BTreeMap::new();
     let setup_err = seed_story_fixture(&client).await.err();

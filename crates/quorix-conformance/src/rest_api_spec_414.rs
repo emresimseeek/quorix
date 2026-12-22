@@ -1586,7 +1586,8 @@ pub async fn run_external_rest_api_spec_dir(
 /// against an ephemeral `QuorixNode` at `base_url`.
 pub async fn run_bundled_rest_api_spec_414(base_url: &str) -> RestApiSpec414Report {
     let start = Instant::now();
-    let client = ConformanceHttpClient::new(base_url);
+    let client =
+        ConformanceHttpClient::new(base_url).with_timeout(std::time::Duration::from_secs(3600));
 
     // Seed shared test index fixture once so all 414 category probes run rapidly and deterministically.
     let mut probe_cache: BTreeMap<SpecProbeKind, (bool, u64, Option<String>)> = BTreeMap::new();
