@@ -11,10 +11,7 @@ use quorix_query::{
 };
 
 fn bench_lucene10_bm25_scoring(c: &mut Criterion) {
-    let field_stats = ShardFieldStats {
-        doc_count: 100_000,
-        sum_total_term_freq: 2_400_000,
-    };
+    let field_stats = ShardFieldStats::new(100_000, 2_400_000);
     let term_stats = TermBm25Stats {
         field: field_stats,
         doc_freq: 4_200,

@@ -13,6 +13,7 @@ mod date_pattern;
 pub mod derived;
 pub mod engine;
 pub mod schema;
+pub mod text_params;
 
 pub use codecs::{
     RangeBoundsSpec, SearchAsYouTypeTokens, SemVer, compare_semver, decode_base64_rfc4648,
@@ -54,4 +55,9 @@ pub use schema::{
     field_search_analyzer, field_term_vector, mapping_with_normalizer_filters,
     normalize_keyword_query_value, parse_create_index_mapping, parse_mapping_body,
     parse_put_mapping_delta, render_index_mapping_response, render_mapping_json,
+};
+pub use text_params::{
+    FIELD_META_PARAMS, FieldParams, FreqFilter, IndexOptionsLevel, PrefixConfig, SimilarityKind,
+    SimilaritySpec, field_params, has_positions, resolve_field_similarities, text_field_options,
+    validate_similarity_settings,
 };

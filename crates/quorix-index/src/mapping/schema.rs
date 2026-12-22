@@ -17,6 +17,10 @@ use super::completion::{
     geohash_levels_for_meters, parse_distance_meters,
 };
 use super::derived::DerivedFieldSpec;
+use super::text_params::{
+    FieldSite, RawParam, RenderedParams, deserialize_some_param, field_params, merge_params,
+    parse_incoming, render_params, store_params,
+};
 use quorix_common::metadata::DynamicTemplate;
 use quorix_common::{
     DocMappingGroup, DynamicMappingMode, FieldMapping, FieldType, IndexMapping, IndexUuid,
@@ -686,6 +690,28 @@ struct RawFieldDef {
     preserve_position_increments: Option<bool>,
     #[serde(default, alias = "max_input_len")]
     max_input_length: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    norms: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    similarity: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    index_options: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    boost: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    eager_global_ordinals: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    fielddata: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    fielddata_frequency_filter: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    position_increment_gap: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    index_phrases: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    index_prefixes: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    split_queries_on_whitespace: Option<RawParam>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -857,6 +883,8 @@ struct RenderedFieldDef<'a> {
     compression_level: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     method: Option<RenderedKnnMethodDef>,
+    #[serde(flatten)]
+    params: Option<RenderedParams>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     properties: BTreeMap<&'a str, RenderedFieldDef<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -1240,6 +1268,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             mode: None,
             compression_level: None,
             method: None,
+            params: None,
             properties,
             fields,
         };
@@ -1356,6 +1385,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         mode,
         compression_level,
         method,
+        params: render_params(field),
         properties,
         fields,
     }
@@ -1582,6 +1612,16 @@ fn build_field_mapping(
         });
     }
 
+    let incoming_params = parse_incoming(
+        &FieldSite {
+            index_name,
+            leaf: leaf_name,
+            field_type,
+            indexed: raw.index.unwrap_or(true),
+        },
+        &present_text_params(&raw),
+    )?;
+
     validate_field_parameters(index_name, full_path, field_type, &raw, is_multi_field)?;
 
     let parsed_knn = if field_type == FieldType::KnnVector {
@@ -1790,6 +1830,12 @@ fn build_field_mapping(
         }
     }
 
+    let merged_params = match existing {
+        Some(ex) => merge_params(full_path, field_type, &field_params(ex), incoming_params)?,
+        None => incoming_params,
+    };
+    store_params(&mut field, &merged_params);
+
     if let Some(ignore_above) = raw.ignore_above {
         field.ignore_above = Some(ignore_above);
     }
@@ -1892,6 +1938,35 @@ fn build_field_mapping(
     }
 
     Ok(field)
+}
+
+/// Lists the text-search parameters present in `raw`.
+fn present_text_params(raw: &RawFieldDef) -> Vec<(&'static str, &RawParam)> {
+    [
+        ("norms", raw.norms.as_ref()),
+        ("similarity", raw.similarity.as_ref()),
+        ("index_options", raw.index_options.as_ref()),
+        ("boost", raw.boost.as_ref()),
+        ("eager_global_ordinals", raw.eager_global_ordinals.as_ref()),
+        ("fielddata", raw.fielddata.as_ref()),
+        (
+            "fielddata_frequency_filter",
+            raw.fielddata_frequency_filter.as_ref(),
+        ),
+        (
+            "position_increment_gap",
+            raw.position_increment_gap.as_ref(),
+        ),
+        ("index_phrases", raw.index_phrases.as_ref()),
+        ("index_prefixes", raw.index_prefixes.as_ref()),
+        (
+            "split_queries_on_whitespace",
+            raw.split_queries_on_whitespace.as_ref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|v| (name, v)))
+    .collect()
 }
 
 fn resolve_field_type(

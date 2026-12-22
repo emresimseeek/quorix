@@ -658,6 +658,71 @@ impl StoredSourceArena {
     }
 }
 
+/// Frequency range of the terms kept in the per-document terms of a `fielddata` text field.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FielddataFilter {
+    /// Minimum document frequency (a fraction of the documents when `<= 1`).
+    pub min: f64,
+    /// Maximum document frequency (a fraction of the documents when `<= 1`).
+    pub max: f64,
+    /// Segments with fewer documents are not filtered.
+    pub min_segment_size: i32,
+}
+
+impl FielddataFilter {
+    /// Returns whether a term occurring in `doc_freq` of the `doc_count` documents that have the
+    /// field is kept.
+    #[must_use]
+    pub fn accepts(&self, doc_freq: u32, doc_count: u32) -> bool {
+        if i64::from(doc_count) < i64::from(self.min_segment_size) {
+            return true;
+        }
+        let count = f64::from(doc_count);
+        let bound = |v: f64| {
+            if v > 1.0 {
+                v as i64
+            } else {
+                (count * v) as i64
+            }
+        };
+        let (min, max) = (bound(self.min), bound(self.max));
+        if min <= 1 && max >= i64::from(doc_count) {
+            return true;
+        }
+        (min..=max).contains(&i64::from(doc_freq))
+    }
+}
+
+/// Per-field indexing options of an analyzed text field (`norms`, `index_options`, ...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextFieldOptions {
+    /// Whether length norms are written.
+    pub norms: bool,
+    /// Whether term frequencies are kept (`index_options` above `docs`).
+    pub freqs: bool,
+    /// Whether positions are kept (`index_options` `positions` or `offsets`).
+    pub positions: bool,
+    /// `position_increment_gap` between the values of an array; `None` uses the analyzer default.
+    pub position_increment_gap: Option<u32>,
+    /// Segment text of the resolved similarity.
+    pub similarity: Option<String>,
+    /// Per-document terms are kept as doc values (`fielddata`).
+    pub fielddata: Option<FielddataFilter>,
+}
+
+impl Default for TextFieldOptions {
+    fn default() -> Self {
+        Self {
+            norms: true,
+            freqs: true,
+            positions: true,
+            position_increment_gap: None,
+            similarity: None,
+            fielddata: None,
+        }
+    }
+}
+
 /// Per-field in-memory indexing state accumulated inside a [`DwptBuffer`].
 #[derive(Debug)]
 pub struct FieldBuffer {
@@ -672,6 +737,7 @@ pub struct FieldBuffer {
     last_doc_utf16_offset_end: u32,
     analyzer_name: Option<String>,
     store_positions_offsets: bool,
+    text_opts: TextFieldOptions,
     term_dict: TermDictArena,
     norms: Vec<u8>,
     bm25_doc_count: u64,
@@ -692,6 +758,7 @@ impl FieldBuffer {
         analyzer_name: Option<String>,
         store_positions_offsets: bool,
         enable_doc_values: bool,
+        text_opts: TextFieldOptions,
     ) -> Self {
         let doc_values = if enable_doc_values {
             match kind {
@@ -741,7 +808,10 @@ impl FieldBuffer {
             last_doc_has_pos: false,
             last_doc_utf16_offset_end: 0,
             analyzer_name,
-            store_positions_offsets: store_positions_offsets && kind == DwptFieldKind::Text,
+            store_positions_offsets: store_positions_offsets
+                && kind == DwptFieldKind::Text
+                && text_opts.positions,
+            text_opts,
             term_dict: TermDictArena::new(),
             norms: Vec::new(),
             bm25_doc_count: 0,
@@ -847,6 +917,20 @@ impl FieldBuffer {
         &self.term_dict
     }
 
+    /// Number of documents that have at least one term in this field (`Text` fields).
+    #[inline]
+    #[must_use]
+    pub fn docs_with_field(&self) -> u32 {
+        u32::try_from(self.bm25_doc_count).unwrap_or(u32::MAX)
+    }
+
+    /// Indexing options of this field (`Text` fields).
+    #[inline]
+    #[must_use]
+    pub const fn text_options(&self) -> &TextFieldOptions {
+        &self.text_opts
+    }
+
     /// Borrows the 1-byte Lucene `SmallFloat` norms array (`Text` fields only).
     #[inline]
     #[must_use]
@@ -880,15 +964,24 @@ impl FieldBuffer {
             field_id: self.field_id.as_u32(),
             name: self.name.clone(),
             field_type: self.kind.as_opensearch_type().to_owned(),
-            multi_valued: self.multi_valued,
+            multi_valued: self.multi_valued || self.text_opts.fielddata.is_some(),
             indexed: is_indexed,
-            doc_values: self.doc_values.is_some(),
+            doc_values: self.doc_values.is_some() || self.text_opts.fielddata.is_some(),
             stored: false,
-            norms: is_text,
+            norms: is_text && self.text_opts.norms,
             has_positions: is_text && self.store_positions_offsets,
             has_offsets: is_text && self.store_positions_offsets,
             analyzer: self.analyzer_name.clone(),
-            similarity: is_text.then(|| "BM25".to_owned()),
+            similarity: if is_text {
+                Some(
+                    self.text_opts
+                        .similarity
+                        .clone()
+                        .unwrap_or_else(|| "BM25".to_owned()),
+                )
+            } else {
+                self.text_opts.similarity.clone()
+            },
         }
     }
 
@@ -898,7 +991,12 @@ impl FieldBuffer {
         (self.kind == DwptFieldKind::Text).then_some(FieldBm25Stats {
             field_id: self.field_id.as_u32(),
             doc_count: self.bm25_doc_count,
-            sum_total_term_freq: self.bm25_sum_total_term_freq,
+            // Without frequencies every posting counts once, as in Lucene.
+            sum_total_term_freq: if self.text_opts.freqs {
+                self.bm25_sum_total_term_freq
+            } else {
+                self.bm25_sum_doc_freq
+            },
             sum_doc_freq: self.bm25_sum_doc_freq,
         })
     }
@@ -924,6 +1022,7 @@ pub struct DwptBuffer {
     default_analyzer: Arc<Analyzer>,
     field_analyzers: CoarseMap<FieldId, (String, Arc<Analyzer>)>,
     disabled_doc_values: CoarseMap<FieldId, ()>,
+    text_options: CoarseMap<FieldId, TextFieldOptions>,
     fields: Vec<FieldBuffer>,
     fast_field_slots: Vec<u32>,
     overflow_field_slots: CoarseMap<FieldId, u32>,
@@ -984,6 +1083,7 @@ impl DwptBuffer {
             default_analyzer: analyzer,
             field_analyzers: CoarseMap::new(),
             disabled_doc_values: CoarseMap::new(),
+            text_options: CoarseMap::new(),
             fields: Vec::new(),
             fast_field_slots: Vec::new(),
             overflow_field_slots: CoarseMap::new(),
@@ -1030,6 +1130,15 @@ impl DwptBuffer {
             self.disabled_doc_values.remove(&field_id);
         } else {
             self.disabled_doc_values.insert(field_id, ());
+        }
+    }
+
+    /// Configures the indexing options of the text field `field_id` for buffers created later.
+    pub fn set_field_text_options(&mut self, field_id: FieldId, options: TextFieldOptions) {
+        if options == TextFieldOptions::default() {
+            self.text_options.remove(&field_id);
+        } else {
+            self.text_options.insert(field_id, options);
         }
     }
 
@@ -1504,6 +1613,14 @@ impl DwptBuffer {
             + owned_name.len()
             + analyzer_name.as_ref().map_or(0, String::len);
         let enable_doc_values = !self.disabled_doc_values.contains_key(&field_id);
+        let text_opts = if matches!(kind, DwptFieldKind::Text | DwptFieldKind::Keyword) {
+            self.text_options
+                .get(&field_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            TextFieldOptions::default()
+        };
         self.fields.push(FieldBuffer::new(
             field_id,
             owned_name,
@@ -1511,6 +1628,7 @@ impl DwptBuffer {
             analyzer_name,
             self.store_positions_offsets,
             enable_doc_values,
+            text_opts,
         ));
         self.field_capacity.push(0);
 
@@ -1559,7 +1677,10 @@ fn index_text_value(
     let mut bytes_delta = 0usize;
     let is_first_for_doc = mark_doc_value_seen(field, doc_id);
     let pos_gap = if !is_first_for_doc && field.last_doc_has_pos {
-        DEFAULT_POSITION_INCREMENT_GAP
+        field
+            .text_opts
+            .position_increment_gap
+            .unwrap_or(DEFAULT_POSITION_INCREMENT_GAP)
     } else {
         0
     };
@@ -1619,6 +1740,9 @@ fn index_text_value(
         field.bm25_doc_count = field.bm25_doc_count.saturating_add(1);
     }
 
+    if !field.text_opts.norms {
+        return Ok(bytes_delta);
+    }
     let required_len = doc_id as usize + 1;
     if field.norms.len() < required_len {
         let old_len = field.norms.len();
@@ -1984,5 +2108,54 @@ mod tests {
         }
         let recount: usize = dwpt.fields().iter().map(FieldBuffer::capacity_bytes).sum();
         assert_eq!(dwpt.field_capacity_total, recount);
+    }
+
+    #[test]
+    fn text_field_options_change_norms_frequencies_positions_and_gap() {
+        let fields = [
+            (FieldId::new(0), "a", DwptFieldValue::Text("x y x")),
+            (FieldId::new(0), "a", DwptFieldValue::Text("z")),
+            (FieldId::new(1), "b", DwptFieldValue::Text("x y x")),
+            (FieldId::new(1), "b", DwptFieldValue::Text("z")),
+        ];
+        let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([0xCD; 16]));
+        dwpt.set_field_text_options(
+            FieldId::new(0),
+            TextFieldOptions {
+                norms: false,
+                freqs: false,
+                positions: false,
+                ..TextFieldOptions::default()
+            },
+        );
+        dwpt.set_field_text_options(
+            FieldId::new(1),
+            TextFieldOptions {
+                position_increment_gap: Some(5),
+                ..TextFieldOptions::default()
+            },
+        );
+        let doc = DwptDocument {
+            id: DocumentId::user_provided("d").expect("id"),
+            op_type: DocOpType::Index,
+            concurrency: ConcurrencyCheck::None,
+            primary_term: PrimaryTerm::INITIAL,
+            fields: &fields,
+            raw_source: b"{}",
+        };
+        dwpt.index_document(&doc, SeqNo::new(0).expect("seq"), 1)
+            .expect("index");
+
+        let a = dwpt.field(FieldId::new(0)).expect("a");
+        let info = a.to_field_info();
+        assert!(!info.norms && !info.has_positions);
+        assert!(a.norms().is_empty());
+        // Without frequencies a posting counts once: x, y and z.
+        assert_eq!(a.to_bm25_stats().expect("stats").sum_total_term_freq, 3);
+
+        let b = dwpt.field(FieldId::new(1)).expect("b");
+        // Last position 2, then the gap of five and one more increment.
+        assert_eq!(b.term_dict().positions_for_term_doc("z", 0)[0].0, 8);
+        assert!(b.to_field_info().norms);
     }
 }

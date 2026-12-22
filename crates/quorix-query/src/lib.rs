@@ -52,9 +52,9 @@ pub use batch::{
     SelectionMask, default_simd_arch,
 };
 pub use bm25::{
-    Bm25Params, Bm25Scorer, NormStagingBuf, OMITTED_NORM_BYTE, SCORE_CAP_MAX_TF, STAGING_LANES,
-    ShardFieldStats, TermBm25Stats, TfStagingBuf, UPPER_BOUND_SLACK, compute_avgdl, compute_idf,
-    score_oracle_f64, score_oracle_lucene10_f32,
+    Bm25Params, Bm25Scorer, FieldSimilarity, NormStagingBuf, OMITTED_NORM_BYTE, SCORE_CAP_MAX_TF,
+    STAGING_LANES, ShardFieldStats, TermBm25Stats, TfStagingBuf, UPPER_BOUND_SLACK, compute_avgdl,
+    compute_idf, score_oracle_f64, score_oracle_lucene10_f32,
 };
 pub use bmw::{
     BMW_MAX_TERMS, BmwDisjunctionScorer, BmwStats, TermBlockMaxIterator, execute_bmw_disjunction,

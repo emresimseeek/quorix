@@ -12,7 +12,7 @@ use quorix_common::{
 };
 use quorix_storage::{AlignedBufPool, StorageIo};
 
-use crate::dwpt::buffer::{DwptBuffer, DwptDocument};
+use crate::dwpt::buffer::{DwptBuffer, DwptDocument, TextFieldOptions};
 use crate::dwpt::flush::{DwptFlushSink, FlushedSegmentInfo, QsegFlushSink};
 use crate::dwpt::version_map::{
     ConcurrencyCheck, DEFAULT_VERSION_MAP_SHARDS, DeleteOpResult, DocOpType, IndexResultKind,
@@ -416,6 +416,7 @@ pub struct DwptPool {
     default_analyzer: Arc<Analyzer>,
     field_analyzers: Vec<(FieldId, String, Arc<Analyzer>)>,
     disabled_doc_values: Mutex<Vec<FieldId>>,
+    text_options: Mutex<Vec<(FieldId, TextFieldOptions)>>,
     pool_state: Mutex<PoolState>,
     pool_cv: Condvar,
     active_buffered_bytes: AtomicUsize,
@@ -510,6 +511,7 @@ impl DwptPool {
             default_analyzer,
             field_analyzers: Vec::new(),
             disabled_doc_values: Mutex::new(Vec::new()),
+            text_options: Mutex::new(Vec::new()),
             pool_state: Mutex::new(PoolState {
                 checked_out_floors: vec![i64::MAX; slots.len()],
                 slots,
@@ -588,6 +590,30 @@ impl DwptPool {
         for slot in &mut state.slots {
             if let DwptSlot::Idle(buf) = slot {
                 buf.set_field_doc_values(field_id, enabled);
+            }
+        }
+    }
+
+    /// Configures the indexing options of the text field `field_id` on newly created and
+    /// currently idle [`DwptBuffer`]s.
+    pub fn set_field_text_options(&self, field_id: FieldId, options: &TextFieldOptions) {
+        {
+            let mut all = self
+                .text_options
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            all.retain(|(id, _)| *id != field_id);
+            if *options != TextFieldOptions::default() {
+                all.push((field_id, options.clone()));
+            }
+        }
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in &mut state.slots {
+            if let DwptSlot::Idle(buf) = slot {
+                buf.set_field_text_options(field_id, options.clone());
             }
         }
     }
@@ -1576,6 +1602,15 @@ impl DwptPool {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for &field_id in disabled.iter() {
                 dwpt.set_field_doc_values(field_id, false);
+            }
+        }
+        {
+            let options = self
+                .text_options
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (field_id, opts) in options.iter() {
+                dwpt.set_field_text_options(*field_id, opts.clone());
             }
         }
         dwpt

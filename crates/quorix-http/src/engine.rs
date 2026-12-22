@@ -2087,6 +2087,7 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
             };
             if let Some(field_id) = registry.get(&path) {
                 pool.set_field_doc_values(field_id, field.doc_values);
+                pool.set_field_text_options(field_id, &quorix_index::text_field_options(field));
             }
             if !field.sub_fields.is_empty() {
                 walk(&path, &field.sub_fields, registry, pool);
@@ -3378,8 +3379,13 @@ impl SingleNodeEngine {
             Some(tpl) => merge_create_index_body(tpl, body)?,
             None => body.to_vec(),
         };
-        let mapping = parse_create_index_mapping(name, &merged_body)?;
+        let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         let mut settings = parse_create_settings(&merged_body)?;
+        quorix_index::resolve_field_similarities(
+            name,
+            mapping.fields.values_mut(),
+            &settings.extra,
+        )?;
         crate::ingest::extract_pipeline_settings(&merged_body, &mut settings.extra);
         crate::search_pipeline_handler::extract_search_pipeline_settings(
             &merged_body,
@@ -3531,6 +3537,12 @@ impl SingleNodeEngine {
                     && let Some(field_id) = registry.get(&path)
                 {
                     pool_inner.set_field_doc_values(field_id, false);
+                }
+                if let Some(field_id) = registry.get(&path) {
+                    let options = quorix_index::text_field_options(field);
+                    if options != quorix_index::TextFieldOptions::default() {
+                        pool_inner.set_field_text_options(field_id, &options);
+                    }
                 }
                 if matches!(
                     field.field_type,
@@ -3924,6 +3936,11 @@ impl SingleNodeEngine {
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         ensure_timestamp_field_mapping(&mut mapping, &timestamp_field);
         let mut settings = parse_create_settings(&merged_body)?;
+        quorix_index::resolve_field_similarities(
+            name,
+            mapping.fields.values_mut(),
+            &settings.extra,
+        )?;
         settings
             .extra
             .insert("index.hidden".to_owned(), "true".to_owned());
@@ -4077,6 +4094,11 @@ impl SingleNodeEngine {
             let mut mapping = parse_create_index_mapping(&new_backing_index, &merged_body)?;
             ensure_timestamp_field_mapping(&mut mapping, &ds.timestamp_field);
             let mut settings = parse_create_settings(&merged_body)?;
+            quorix_index::resolve_field_similarities(
+                &new_backing_index,
+                mapping.fields.values_mut(),
+                &settings.extra,
+            )?;
             settings
                 .extra
                 .insert("index.hidden".to_owned(), "true".to_owned());
@@ -4319,7 +4341,14 @@ impl SingleNodeEngine {
         let shard = self.shard(name)?;
         let mut state = Self::lock(&shard);
         crate::indices_ops::check_metadata_write_allowed(&state.metadata)?;
-        let delta = parse_put_mapping_delta(name, shard.uuid, &state.metadata.mapping, body)?;
+        let mut delta = parse_put_mapping_delta(name, shard.uuid, &state.metadata.mapping, body)?;
+        for group in &mut delta.groups {
+            quorix_index::resolve_field_similarities(
+                name,
+                group.fields.iter_mut(),
+                &state.metadata.settings.extra,
+            )?;
+        }
         let outcome = self
             .store
             .apply_delta_sync(ClusterStateDelta::PutMappingDelta(delta))?;
@@ -9197,6 +9226,7 @@ impl SingleNodeEngine {
                         continue;
                     }
                     let mut mapped: Option<FieldType> = None;
+                    let mut fielddata = false;
                     for idx in targets {
                         let Ok(shard) = self.shard(idx) else {
                             continue;
@@ -9204,6 +9234,7 @@ impl SingleNodeEngine {
                         let state = Self::lock(&shard);
                         if let Some(field) = state.metadata.mapping.get_field_path(name) {
                             mapped = Some(field.field_type);
+                            fielddata = quorix_index::field_params(field).fielddata;
                             break;
                         }
                         // A path below a `flat_object` is a keyword leaf of it.
@@ -9224,7 +9255,7 @@ impl SingleNodeEngine {
                         }
                         Some(
                             FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType,
-                        ) => {
+                        ) if !fielddata => {
                             return Err(QuorixError::IllegalArgument {
                                 reason: format!(
                                     "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
@@ -9257,7 +9288,9 @@ impl SingleNodeEngine {
                 continue;
             };
             match ft {
-                FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
+                FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+                    if !self.fielddata_enabled_for_targets(targets, &spec.field) =>
+                {
                     return Err(QuorixError::IllegalArgument {
                         reason: format!(
                             "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
@@ -9353,7 +9386,9 @@ impl SingleNodeEngine {
             }
             let reason = match self.field_or_flat_leaf_type_for_targets(targets, &field) {
                 None => format!("painless runtime error: No field found for [{field}] in mapping"),
-                Some(FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType) => {
+                Some(FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType)
+                    if !self.fielddata_enabled_for_targets(targets, &field) =>
+                {
                     format!("painless runtime error: Fielddata is disabled on [{field}]")
                 }
                 Some(_) => continue,
@@ -9381,7 +9416,8 @@ impl SingleNodeEngine {
                     if matches!(
                         fm.field_type,
                         FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
-                    ) {
+                    ) && !quorix_index::field_params(fm).fielddata
+                    {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
                                 "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
@@ -9414,6 +9450,22 @@ impl SingleNodeEngine {
             let state = Self::lock(shard);
             quorix_index::is_flat_object_ancestor(&state.metadata.mapping, field)
                 .map(|_| FieldType::Keyword)
+        })
+    }
+
+    /// Whether `fielddata` is enabled on `field` in the first target index that maps it.
+    fn fielddata_enabled_for_targets(&self, targets: &[String], field: &str) -> bool {
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        targets.iter().any(|name| {
+            let Some(shard) = indices.get(name) else {
+                return false;
+            };
+            let state = Self::lock(shard);
+            state
+                .metadata
+                .mapping
+                .get_field_path(field)
+                .is_some_and(|fm| quorix_index::field_params(fm).fielddata)
         })
     }
 
@@ -10693,8 +10745,53 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
     }
     crate::index_settings::validate_analysis_limits(&extra)?;
     settings.extra.extend(extra);
+    settings.extra.extend(collect_similarity_settings(body));
+    quorix_index::validate_similarity_settings(&settings.extra)?;
     settings.validate()?;
     Ok(settings)
+}
+
+/// Collects the `index.similarity.<name>.<key>` entries of a create-index body as flat settings.
+fn collect_similarity_settings(body: &[u8]) -> BTreeMap<String, String> {
+    fn walk(prefix: &str, value: &serde_json::Value, out: &mut BTreeMap<String, String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let full = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    walk(&full, child, out);
+                }
+            }
+            serde_json::Value::String(text) => {
+                out.insert(prefix.to_owned(), text.clone());
+            }
+            serde_json::Value::Null => {}
+            other => {
+                out.insert(prefix.to_owned(), other.to_string());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if let Ok(root) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(settings) = root.get("settings")
+    {
+        let mut flat = BTreeMap::new();
+        walk("", settings, &mut flat);
+        for (key, value) in flat {
+            let full = if key.starts_with("index.") {
+                key
+            } else {
+                format!("index.{key}")
+            };
+            if full.starts_with("index.similarity.") {
+                out.insert(full, value);
+            }
+        }
+    }
+    out
 }
 
 const QUORIX_ROOT_FIELD: &str = "_quorix_root";
@@ -11005,7 +11102,57 @@ fn constant_keyword_leaf(
     quorix_query::constant_keyword_answer(query, value)
 }
 
+/// Applies the `boost` mapping parameter of the field to the term level queries on it.
 fn rewrite_scaled_and_root_nested(
+    query: &quorix_query::Query,
+    mapping: &IndexMapping,
+    in_nested: bool,
+) -> QuorixResult<quorix_query::Query> {
+    use quorix_query::Query;
+    let mut out = rewrite_scaled_and_root_nested_inner(query, mapping, in_nested)?;
+    split_keyword_match(mapping, &mut out);
+    let field = match &out {
+        Query::Term(q) => &q.field,
+        Query::Terms(q) => &q.field,
+        Query::Match(q) => &q.field,
+        Query::Range(q) => &q.field,
+        _ => return Ok(out),
+    };
+    let boost = lookup_mapping_field(mapping, field).map_or(1.0, |f| {
+        let params = quorix_index::field_params(f);
+        if params.boost.to_bits() == 1.0_f32.to_bits() {
+            1.0
+        } else {
+            params.boost
+        }
+    });
+    if boost.to_bits() == 1.0_f32.to_bits() {
+        return Ok(out);
+    }
+    match &mut out {
+        Query::Term(q) => q.boost *= boost,
+        Query::Terms(q) => q.boost *= boost,
+        Query::Match(q) => q.boost *= boost,
+        Query::Range(q) => q.boost *= boost,
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// Makes `match` on a keyword field with `split_queries_on_whitespace` analyze the query text
+/// into whitespace separated terms.
+fn split_keyword_match(mapping: &IndexMapping, out: &mut quorix_query::Query) {
+    if let quorix_query::Query::Match(q) = out
+        && q.analyzer.is_none()
+        && let Some(f) = lookup_mapping_field(mapping, &q.field)
+        && f.field_type == FieldType::Keyword
+        && quorix_index::field_params(f).split_queries_on_whitespace
+    {
+        q.analyzer = Some("whitespace".to_owned());
+    }
+}
+
+fn rewrite_scaled_and_root_nested_inner(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
     in_nested: bool,

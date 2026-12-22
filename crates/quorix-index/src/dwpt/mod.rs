@@ -11,7 +11,8 @@ pub mod version_map;
 
 pub use buffer::{
     BkdPointBuffer, DocValuesColumn, DwptBuffer, DwptDocument, DwptFieldKind, DwptFieldValue,
-    FieldBuffer, KeywordDocValues, NumericDocValues, StoredSourceArena, TermDictArena, TermEntry,
+    FieldBuffer, FielddataFilter, KeywordDocValues, NumericDocValues, StoredSourceArena,
+    TermDictArena, TermEntry, TextFieldOptions,
 };
 pub use flush::{
     DwptFlushSink, FlushedSegmentInfo, NORMS_DIR_ENTRY_LEN, NORMS_HEADER_LEN, NORMS_SECTION_MAGIC,

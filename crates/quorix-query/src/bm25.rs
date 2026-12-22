@@ -107,6 +107,88 @@ impl Default for Bm25Params {
     }
 }
 
+/// Per-field similarity read from the segment (`FIELD_INFOS.similarity`).
+///
+/// The default keeps the request-level [`Bm25Params`]; the other variants come from the
+/// `similarity` mapping parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FieldSimilarity {
+    kind: SimilarityMode,
+    k1_bits: u32,
+    b_bits: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SimilarityMode {
+    #[default]
+    Inherit,
+    Bm25,
+    LegacyBm25,
+    Boolean,
+}
+
+impl FieldSimilarity {
+    /// Parses `FIELD_INFOS.similarity`; plain `BM25` and unknown text keep the defaults.
+    #[must_use]
+    pub fn from_segment_string(text: &str) -> Self {
+        let (name, rest) = text.split_once(':').unwrap_or((text, ""));
+        let kind = match name {
+            "boolean" => {
+                return Self {
+                    kind: SimilarityMode::Boolean,
+                    k1_bits: 0.0_f32.to_bits(),
+                    b_bits: 0.0_f32.to_bits(),
+                };
+            }
+            "BM25" if !rest.is_empty() => SimilarityMode::Bm25,
+            "LegacyBM25" => SimilarityMode::LegacyBm25,
+            _ => return Self::default(),
+        };
+        let mut k1 = Bm25Params::DEFAULT_K1;
+        let mut b = Bm25Params::DEFAULT_B;
+        for part in rest.split(',') {
+            match part.split_once('=') {
+                Some(("k1", v)) => k1 = v.parse().unwrap_or(k1),
+                Some(("b", v)) => b = v.parse().unwrap_or(b),
+                _ => {}
+            }
+        }
+        Self {
+            kind,
+            k1_bits: k1.to_bits(),
+            b_bits: b.to_bits(),
+        }
+    }
+
+    /// The parameters this field scores with, given the request-level `base`.
+    #[must_use]
+    pub fn params(&self, base: Bm25Params) -> Bm25Params {
+        match self.kind {
+            SimilarityMode::Inherit => base,
+            _ => Bm25Params {
+                k1: f32::from_bits(self.k1_bits),
+                b: f32::from_bits(self.b_bits),
+            },
+        }
+    }
+
+    /// Whether the field scores every match with just the boost.
+    #[must_use]
+    pub const fn is_boolean(&self) -> bool {
+        matches!(self.kind, SimilarityMode::Boolean)
+    }
+
+    /// Boost factor of the `LegacyBM25` similarity (`1 + k1`), `1.0` for the others.
+    #[must_use]
+    pub fn boost_factor(&self) -> f32 {
+        if matches!(self.kind, SimilarityMode::LegacyBm25) {
+            1.0 + f32::from_bits(self.k1_bits)
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Shard-level (or cluster-level for DFS) per-field collection statistics.
 ///
 /// Mirrors Lucene `CollectionStatistics`: unmerged deleted documents remain counted in
@@ -117,6 +199,8 @@ pub struct ShardFieldStats {
     pub doc_count: u64,
     /// Sum of all term frequencies in the field (`sumTotalTermFreq`).
     pub sum_total_term_freq: i64,
+    /// Similarity the field is mapped with.
+    pub similarity: FieldSimilarity,
 }
 
 impl ShardFieldStats {
@@ -127,7 +211,19 @@ impl ShardFieldStats {
         Self {
             doc_count,
             sum_total_term_freq,
+            similarity: FieldSimilarity {
+                kind: SimilarityMode::Inherit,
+                k1_bits: 0,
+                b_bits: 0,
+            },
         }
+    }
+
+    /// Returns these statistics scored with `similarity`.
+    #[must_use]
+    pub const fn with_similarity(mut self, similarity: FieldSimilarity) -> Self {
+        self.similarity = similarity;
+        self
     }
 
     /// Aggregates per-segment [`FieldBm25Stats`] of one field into shard statistics.
@@ -143,10 +239,10 @@ impl ShardFieldStats {
             doc_count = doc_count.saturating_add(seg.doc_count);
             sum_total_term_freq = sum_total_term_freq.saturating_add(seg.sum_total_term_freq);
         }
-        Self {
+        Self::new(
             doc_count,
-            sum_total_term_freq: i64::try_from(sum_total_term_freq).unwrap_or(i64::MAX),
-        }
+            i64::try_from(sum_total_term_freq).unwrap_or(i64::MAX),
+        )
     }
 
     /// Average field length in `f64` (see [`compute_avgdl`]).
@@ -358,11 +454,18 @@ impl Bm25Scorer {
 
     /// Creates a scorer pinned to an explicit `pulp::Arch` (e.g. `Arch::Scalar` for parity tests).
     pub fn with_arch(params: Bm25Params, stats: TermBm25Stats, arch: Arch) -> QuorixResult<Self> {
+        let similarity = stats.field.similarity;
+        let params = similarity.params(params);
         params.validate()?;
         stats.validate()?;
-        let idf = stats.field.idf(stats.doc_freq);
+        let (idf, weight) = if similarity.is_boolean() {
+            (1.0, stats.boost)
+        } else {
+            let idf = stats.field.idf(stats.doc_freq);
+            let boost = stats.boost * similarity.boost_factor();
+            (idf, (f64::from(boost) * idf) as f32)
+        };
         let avgdl = stats.field.avgdl();
-        let weight = (f64::from(stats.boost) * idf) as f32;
         let norm_lut = Bm25NormLut::from_params(params, avgdl);
         Ok(Self {
             params,

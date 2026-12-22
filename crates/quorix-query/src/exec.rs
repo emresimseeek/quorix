@@ -206,14 +206,22 @@ impl<'a> ShardStatsView<'a> {
             return cached;
         }
         let mut per_seg = Vec::with_capacity(self.segments.len());
+        let mut similarity = crate::bm25::FieldSimilarity::default();
         for seg in &self.segments {
             if let Some(fid) = seg.field_id_by_name(field, self.sec)
                 && let Some(stats) = seg.field_bm25_stats(fid, self.sec)
             {
+                if per_seg.is_empty()
+                    && let Some(text) = seg
+                        .field_info(fid, self.sec)
+                        .and_then(|info| info.similarity.as_deref())
+                {
+                    similarity = crate::bm25::FieldSimilarity::from_segment_string(text);
+                }
                 per_seg.push(stats);
             }
         }
-        let agg = ShardFieldStats::from_segment_stats(per_seg);
+        let agg = ShardFieldStats::from_segment_stats(per_seg).with_similarity(similarity);
         self.field_stats.insert(field.to_owned(), agg);
         agg
     }

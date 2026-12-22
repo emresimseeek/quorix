@@ -367,7 +367,7 @@ fn parse_geo_point_lat_lon(raw: &str) -> Option<(f64, f64)> {
 }
 
 fn norm_for(field: &FieldBuffer, doc_id: u32) -> u8 {
-    if field.kind() == DwptFieldKind::Text {
+    if field.kind() == DwptFieldKind::Text && field.text_options().norms {
         field
             .norms()
             .get(doc_id as usize)
@@ -460,6 +460,7 @@ fn add_inverted_sections(
             continue;
         }
         let emit_positions = field.kind() == DwptFieldKind::Text && arena.position_count() > 0;
+        let has_freqs = field.kind() != DwptFieldKind::Text || field.text_options().freqs;
         let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::with_capacity(arena.term_count());
         for term_id in arena.sorted_term_ids() {
             let Some(term) = arena.term_str(term_id) else {
@@ -489,7 +490,7 @@ fn add_inverted_sections(
             if inputs.is_empty() {
                 continue;
             }
-            let posting_meta = postings.write_term(&inputs, true).map_err(internal)?;
+            let posting_meta = postings.write_term(&inputs, has_freqs).map_err(internal)?;
             let mut meta = TermMeta::from(&posting_meta);
             if emit_positions && !doc_spans.is_empty() {
                 let pos_meta = positions
@@ -528,6 +529,31 @@ fn add_inverted_sections(
     Ok(())
 }
 
+/// Per-document analyzed terms of a `fielddata` text field, restricted by its frequency filter.
+fn uninvert_text_terms<'a>(
+    field: &'a FieldBuffer,
+    filter: &quorix_index::FielddataFilter,
+    doc_count: u32,
+) -> Vec<Vec<&'a str>> {
+    let arena = field.term_dict();
+    let mut rows: Vec<Vec<&str>> = vec![Vec::new(); doc_count as usize];
+    let docs_with_field = field.docs_with_field();
+    for term_id in arena.sorted_term_ids() {
+        let (Some(term), Some(entry)) = (arena.term_str(term_id), arena.term_entry(term_id)) else {
+            continue;
+        };
+        if !filter.accepts(entry.doc_freq, docs_with_field) {
+            continue;
+        }
+        for (doc_id, _) in arena.postings_for_term(term) {
+            if let Some(row) = rows.get_mut(doc_id as usize) {
+                row.push(term);
+            }
+        }
+    }
+    rows
+}
+
 fn add_doc_values_section(
     dwpt: &DwptBuffer,
     field_types: &BTreeMap<String, FieldType>,
@@ -537,6 +563,19 @@ fn add_doc_values_section(
     let mut dv = DocValuesSectionWriter::new(doc_count).map_err(internal)?;
     let mut any = false;
     for field in dwpt.fields() {
+        if field.kind() == DwptFieldKind::Text
+            && let Some(filter) = field.text_options().fielddata
+        {
+            let rows = uninvert_text_terms(field, &filter, doc_count);
+            let refs: Vec<Vec<&[u8]>> = rows
+                .iter()
+                .map(|row| row.iter().map(|t| t.as_bytes()).collect())
+                .collect();
+            dv.add_sorted_keyword_multi_column(field.field_id(), &refs)
+                .map_err(internal)?;
+            any = true;
+            continue;
+        }
         let Some(column) = field.doc_values() else {
             continue;
         };
