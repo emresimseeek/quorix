@@ -294,6 +294,8 @@ fn proto_round_trips_hello_messages() {
         min_cluster_version: 1,
         max_cluster_version: 1,
         node_roles: vec!["voter".to_owned()],
+        node_name: "node-a".to_owned(),
+        cluster_uuid: "uuid-1".to_owned(),
     };
     let bytes = encode_message(&request).expect("encode hello request");
     assert_eq!(
@@ -317,6 +319,8 @@ fn proto_round_trips_hello_messages() {
         min_cluster_version: 1,
         max_cluster_version: 1,
         node_roles: vec!["data".to_owned()],
+        node_name: "node-b".to_owned(),
+        cluster_uuid: String::new(),
     };
     let bytes = encode_message(&response).expect("encode hello response");
     let decoded: HelloResponse = decode_message(&bytes).expect("decode hello response");
