@@ -2062,6 +2062,27 @@ pub(crate) fn run_scroll(
     Ok(())
 }
 
+/// Parses and validates a search request without running it. Returns whether it only asks for
+/// suggestions.
+pub(crate) fn precheck_search(
+    engine: &SingleNodeEngine,
+    expr: Option<&str>,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+) -> QuorixResult<bool> {
+    validate_search_params(params)?;
+    let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
+        engine
+            .get_stored_script(id)
+            .map(|record| (record.lang, record.source))
+    })?;
+    let effective_body = rewritten_body.as_deref().unwrap_or(body);
+    let parsed =
+        parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
+    validate_search_options(&parsed, expr, params)?;
+    Ok(parsed.suggest_only)
+}
+
 pub(crate) fn run_search(
     engine: &SingleNodeEngine,
     expr: Option<&str>,

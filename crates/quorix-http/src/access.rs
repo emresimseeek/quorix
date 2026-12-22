@@ -341,7 +341,14 @@ fn authorize_path(
 ) -> QuorixResult<()> {
     let group = ctx.matched.route.operation_group;
     let parameter = index_parameter(ctx);
-    let expression = parameter.and_then(|name| ctx.matched.param(name));
+    let expression = parameter
+        .and_then(|name| ctx.matched.param(name))
+        .or_else(|| {
+            // An asynchronous search names its indices in the query string.
+            (group == "asynchronous_search.search")
+                .then(|| ctx.query.extra.get("index").map(String::as_str))
+                .flatten()
+        });
     // A search in a point in time names no indices; they are checked when it is opened.
     if group == "search" && expression.is_none() && names_pit(ctx) {
         return Ok(());

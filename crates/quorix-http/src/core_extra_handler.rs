@@ -15,9 +15,7 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use hyper::StatusCode;
 use quorix_common::{QuorixError, QuorixResult};
@@ -30,37 +28,6 @@ use crate::server::{FullBytesBody, HttpRequestContext, error_envelope_response, 
 type Resp = hyper::Response<FullBytesBody>;
 
 const DEFAULT_NODE_ID: &str = "quorix-node-1";
-
-#[derive(Debug, Default)]
-struct CoreExtraState {
-    next_seq: u64,
-    async_searches: BTreeMap<String, Value>,
-}
-
-impl CoreExtraState {
-    fn next_id(&mut self) -> u64 {
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.next_seq
-    }
-}
-
-fn state() -> &'static Mutex<CoreExtraState> {
-    static STATE: OnceLock<Mutex<CoreExtraState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(CoreExtraState::default()))
-}
-
-fn now_ms() -> u64 {
-    #[cfg(not(miri))]
-    {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-    }
-    #[cfg(miri)]
-    {
-        1_700_000_000_000
-    }
-}
 
 fn json_ok(status: StatusCode, value: Value) -> QuorixResult<Resp> {
     let bytes = serde_json::to_vec(&value).map_err(|e| QuorixError::Internal {
@@ -81,6 +48,7 @@ fn parse_body_json(ctx: &HttpRequestContext) -> Value {
 /// Returns `None` if `ctx.matched.route.operation_group` is not owned by this module.
 pub async fn dispatch_core_extra(
     engine: &Arc<SingleNodeEngine>,
+    cluster_name: &str,
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
     let group = ctx.matched.route.operation_group;
@@ -91,10 +59,10 @@ pub async fn dispatch_core_extra(
         "tasks.cancel" => Some(tasks_json(crate::tasks_api::cancel(ctx))),
 
         // Asynchronous Search API (8 ops: /_plugins/_asynchronous_search* + /_opendistro/_asynchronous_search*)
-        "asynchronous_search.search" => Some(op_async_search(ctx)),
-        "asynchronous_search.get" => Some(op_async_search_get(ctx)),
-        "asynchronous_search.delete" => Some(op_async_search_delete(ctx)),
-        "asynchronous_search.stats" => Some(op_async_search_stats()),
+        "asynchronous_search.search" => Some(crate::async_search::submit(engine, ctx).await),
+        "asynchronous_search.get" => Some(crate::async_search::get(engine, ctx).await),
+        "asynchronous_search.delete" => Some(crate::async_search::delete(engine, ctx)),
+        "asynchronous_search.stats" => Some(crate::async_search::stats(engine, cluster_name)),
 
         // Scroll API (6 ops)
         "scroll" => Some(op_scroll(engine, ctx)),
@@ -142,88 +110,6 @@ pub async fn dispatch_core_extra(
 
         _ => None,
     }
-}
-
-fn op_async_search(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let _body = parse_body_json(ctx);
-    let mut guard = state().lock().map_err(|_| QuorixError::Internal {
-        reason: "async_search state lock poisoned".to_owned(),
-        caused_by: None,
-    })?;
-    let seq = guard.next_id();
-    let id = format!("async-search-{seq}");
-    let now = now_ms();
-    let payload = json!({
-        "id": id,
-        "is_partial": false,
-        "is_running": false,
-        "start_time_in_millis": now,
-        "expiration_time_in_millis": now + 86_400_000,
-        "response": {
-            "took": 0,
-            "timed_out": false,
-            "_shards": { "total": 1, "successful": 1, "skipped": 0, "failed": 0 },
-            "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] }
-        }
-    });
-    guard.async_searches.insert(id, payload.clone());
-    json_ok(StatusCode::OK, payload)
-}
-
-fn op_async_search_get(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let id = ctx.matched.param("id").unwrap_or("async-search-0");
-    let guard = state().lock().map_err(|_| QuorixError::Internal {
-        reason: "async_search state lock poisoned".to_owned(),
-        caused_by: None,
-    })?;
-    if let Some(found) = guard.async_searches.get(id) {
-        return json_ok(StatusCode::OK, found.clone());
-    }
-    json_ok(
-        StatusCode::NOT_FOUND,
-        json!({
-            "error": {
-                "root_cause": [{
-                    "type": "resource_not_found_exception",
-                    "reason": format!("asynchronous search [{id}] not found")
-                }],
-                "type": "resource_not_found_exception",
-                "reason": format!("asynchronous search [{id}] not found")
-            },
-            "status": 404
-        }),
-    )
-}
-
-fn op_async_search_delete(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let id = ctx.matched.param("id").unwrap_or("async-search-0");
-    let mut guard = state().lock().map_err(|_| QuorixError::Internal {
-        reason: "async_search state lock poisoned".to_owned(),
-        caused_by: None,
-    })?;
-    let removed = guard.async_searches.remove(id).is_some();
-    json_ok(StatusCode::OK, json!({ "acknowledged": removed }))
-}
-
-fn op_async_search_stats() -> QuorixResult<Resp> {
-    let guard = state().lock().map_err(|_| QuorixError::Internal {
-        reason: "async_search state lock poisoned".to_owned(),
-        caused_by: None,
-    })?;
-    let total = guard.async_searches.len() as u64;
-    json_ok(
-        StatusCode::OK,
-        json!({
-            "asynchronous_search_stats": {
-                "running_current": 0,
-                "persisted_current": total,
-                "submitted": total,
-                "completed_successfully": total,
-                "failed": 0,
-                "canceled": 0
-            }
-        }),
-    )
 }
 
 /// Returns `true` when `id` matches the compact 25-byte URL-safe base64 envelope emitted by

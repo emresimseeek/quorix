@@ -2319,8 +2319,12 @@ impl<F: HttpHandler> HttpHandler for AdminHttpHandler<F> {
                             Err(err) => error_response(&err),
                         };
                     }
-                    if let Some(res) =
-                        crate::core_extra_handler::dispatch_core_extra(&self.engine, &ctx).await
+                    if let Some(res) = crate::core_extra_handler::dispatch_core_extra(
+                        &self.engine,
+                        &self.info.cluster_name,
+                        &ctx,
+                    )
+                    .await
                     {
                         return match res {
                             Ok(resp) => resp,
