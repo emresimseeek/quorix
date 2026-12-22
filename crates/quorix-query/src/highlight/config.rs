@@ -101,6 +101,30 @@ impl BoundaryScanner {
     }
 }
 
+/// Fragment breaking strategy of the `plain` highlighter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fragmenter {
+    /// Breaks about every `fragment_size` characters, but never inside a matched phrase span.
+    #[default]
+    Span,
+    /// Breaks about every `fragment_size` characters.
+    Simple,
+}
+
+impl Fragmenter {
+    /// Parses a `fragmenter` string (`"span"`, `"simple"`).
+    pub fn parse(s: &str) -> QuorixResult<Self> {
+        match s {
+            "span" => Ok(Self::Span),
+            "simple" => Ok(Self::Simple),
+            other => Err(QuorixError::IllegalArgument {
+                reason: format!("unknown fragmenter [{other}]; must be [simple] or [span]"),
+            }),
+        }
+    }
+}
+
 /// Returned fragment ordering mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -150,6 +174,8 @@ pub struct HighlightFieldConfig {
     pub boundary_scanner: Option<BoundaryScanner>,
     /// Override fragment ordering (`none` / `score`).
     pub order: Option<HighlightOrder>,
+    /// Override the `plain` highlighter fragmenter.
+    pub fragmenter: Option<Fragmenter>,
     /// Optional analyzer name override for fallback re-analysis.
     pub analyzer: Option<String>,
     /// Optional `matched_fields` for FVH multi-field highlighting.
@@ -179,6 +205,8 @@ pub struct HighlightRequest {
     pub boundary_scanner: BoundaryScanner,
     /// Default fragment ordering (`none` = document order).
     pub order: HighlightOrder,
+    /// Default `plain` highlighter fragmenter (`span`).
+    pub fragmenter: Fragmenter,
     /// Optional global `tags_schema` (`"styled"`).
     pub tags_schema: Option<String>,
     /// Per-field highlight overrides keyed by field name.
@@ -198,6 +226,7 @@ impl Default for HighlightRequest {
             highlight_query: None,
             boundary_scanner: BoundaryScanner::Sentence,
             order: HighlightOrder::None,
+            fragmenter: Fragmenter::Span,
             tags_schema: None,
             fields: BTreeMap::new(),
         }
@@ -227,6 +256,8 @@ pub struct ResolvedHighlightConfig<'a> {
     pub boundary_scanner: BoundaryScanner,
     /// Fragment ordering mode.
     pub order: HighlightOrder,
+    /// Fragmenter of the `plain` highlighter.
+    pub fragmenter: Fragmenter,
     /// Optional analyzer override for fallback re-analysis.
     pub analyzer: Option<&'a str>,
     /// Optional `matched_fields` list.
@@ -272,6 +303,7 @@ impl HighlightRequest {
                 .and_then(|o| o.boundary_scanner)
                 .unwrap_or(self.boundary_scanner),
             order: ov.and_then(|o| o.order).unwrap_or(self.order),
+            fragmenter: ov.and_then(|o| o.fragmenter).unwrap_or(self.fragmenter),
             analyzer: ov.and_then(|o| o.analyzer.as_deref()),
             matched_fields: ov.and_then(|o| o.matched_fields.as_deref()),
         }
@@ -579,6 +611,7 @@ impl<'a> HighlightParser<'a> {
                     req.boundary_scanner = BoundaryScanner::parse(&self.parse_string()?)?;
                 }
                 "order" => req.order = HighlightOrder::parse(&self.parse_string()?)?,
+                "fragmenter" => req.fragmenter = Fragmenter::parse(&self.parse_string()?)?,
                 "fields" => self.parse_fields_map(&mut req.fields)?,
                 _ => self.skip_json_value()?,
             }
@@ -644,6 +677,7 @@ impl<'a> HighlightParser<'a> {
                     cfg.boundary_scanner = Some(BoundaryScanner::parse(&self.parse_string()?)?);
                 }
                 "order" => cfg.order = Some(HighlightOrder::parse(&self.parse_string()?)?),
+                "fragmenter" => cfg.fragmenter = Some(Fragmenter::parse(&self.parse_string()?)?),
                 "analyzer" => cfg.analyzer = Some(self.parse_string()?),
                 "matched_fields" => cfg.matched_fields = Some(self.parse_string_array()?),
                 _ => self.skip_json_value()?,

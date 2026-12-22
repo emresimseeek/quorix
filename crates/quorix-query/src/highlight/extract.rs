@@ -1,7 +1,7 @@
 //! Query term extraction and dual-path UTF-16 offset resolution (`POSITIONS_OFFSETS` fast path
 //! with automatic `quorix-analysis` re-analysis fallback).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
@@ -47,6 +47,8 @@ pub struct ExtractedQueryTerms {
     fuzzies: Vec<FuzzySpec>,
     /// Ordered phrase sequences `(tokens, slop, term_ids)`.
     phrases: Vec<PhraseSpec>,
+    /// Terms some clause matches at any position (not only inside a phrase).
+    free_terms: BTreeSet<String>,
     /// Span proximity hints for `span_near`.
     next_term_id: usize,
 }
@@ -61,9 +63,11 @@ struct FuzzySpec {
 }
 
 #[derive(Debug)]
-struct PhraseSpec {
-    tokens: Vec<String>,
-    slop: u32,
+pub(super) struct PhraseSpec {
+    pub(super) tokens: Vec<String>,
+    pub(super) slop: u32,
+    /// Position of each token relative to the first one.
+    pub(super) rel_pos: Vec<i64>,
     term_ids: Vec<usize>,
 }
 
@@ -80,6 +84,12 @@ impl ExtractedQueryTerms {
     }
 
     fn intern_exact(&mut self, term: String) -> usize {
+        self.free_terms.insert(term.clone());
+        self.intern_phrase_term(term)
+    }
+
+    /// Interns a term of a multi-token phrase: it matches only inside a phrase match.
+    fn intern_phrase_term(&mut self, term: String) -> usize {
         if let Some(&id) = self.exact_terms.get(&term) {
             return id;
         }
@@ -99,6 +109,20 @@ impl ExtractedQueryTerms {
         if let Some(&id) = self.exact_terms.get(term) {
             return Some(id);
         }
+        self.matches_pattern(term)
+    }
+
+    /// `true` when a clause other than a multi-token phrase matches `term` at any position.
+    pub(super) fn matches_free_term(&self, term: &str) -> bool {
+        self.free_terms.contains(term) || self.matches_pattern(term).is_some()
+    }
+
+    /// Multi-token phrases of the query.
+    pub(super) fn phrase_specs(&self) -> &[PhraseSpec] {
+        &self.phrases
+    }
+
+    fn matches_pattern(&self, term: &str) -> Option<usize> {
         for (prefix, id) in &self.prefixes {
             if term.starts_with(prefix.as_str()) {
                 return Some(*id);
@@ -158,7 +182,7 @@ fn field_matches(clause_field: &str, target_field: &str, require_field_match: bo
     parse_field_boost_spec(clause_field).is_ok_and(|p| p.pattern == target_field)
 }
 
-fn analyze_to_tokens(
+pub(super) fn analyze_to_tokens(
     registry: &AnalyzerRegistry,
     analyzer_name: &str,
     text: &str,
@@ -289,17 +313,24 @@ fn extract_query_recursive(
             if field_matches(&q.field, field, require_field_match) {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
                 let toks = analyze_to_tokens(registry, analyzer, &q.query);
-                if !toks.is_empty() {
+                if toks.len() == 1 {
+                    // One token is a plain term query.
+                    out.intern_exact(toks[0].0.clone());
+                } else if !toks.is_empty() {
+                    let first_pos = i64::from(toks[0].1);
                     let mut tokens = Vec::with_capacity(toks.len());
                     let mut term_ids = Vec::with_capacity(toks.len());
-                    for (t, _, _, _) in toks {
-                        let id = out.intern_exact(t.clone());
+                    let mut rel_pos = Vec::with_capacity(toks.len());
+                    for (t, pos, _, _) in toks {
+                        let id = out.intern_phrase_term(t.clone());
                         tokens.push(t);
                         term_ids.push(id);
+                        rel_pos.push(i64::from(pos) - first_pos);
                     }
                     out.phrases.push(PhraseSpec {
                         tokens,
                         slop: q.slop,
+                        rel_pos,
                         term_ids,
                     });
                 }

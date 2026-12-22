@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod extract;
+mod plain;
 pub mod render;
 pub mod scoring;
 pub mod utf16;
@@ -22,9 +23,9 @@ use crate::dsl::Query;
 
 pub use config::{
     BoundaryScanner, DEFAULT_FRAGMENT_SIZE, DEFAULT_NO_MATCH_SIZE, DEFAULT_NUMBER_OF_FRAGMENTS,
-    DEFAULT_POST_TAG, DEFAULT_PRE_TAG, HighlightFieldConfig, HighlightOrder, HighlightRequest,
-    HighlightResult, HighlightType, ResolvedHighlightConfig, STYLED_POST_TAGS, STYLED_PRE_TAGS,
-    parse_highlight_request, parse_highlight_request_bytes,
+    DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter, HighlightFieldConfig, HighlightOrder,
+    HighlightRequest, HighlightResult, HighlightType, ResolvedHighlightConfig, STYLED_POST_TAGS,
+    STYLED_PRE_TAGS, parse_highlight_request, parse_highlight_request_bytes,
 };
 pub use extract::{
     ExtractedQueryTerms, HighlightSpan, extract_query_terms, extract_spans_by_reanalysis,
@@ -148,6 +149,17 @@ pub fn highlight_field(
 
     if extracted.is_empty() {
         return Ok(no_match_fallback(text, cfg.no_match_size));
+    }
+
+    // `plain` breaks and marks the text the way Lucene's plain highlighter does.
+    if cfg.highlight_type == HighlightType::Plain {
+        let fragments =
+            plain::plain_fragments(text, &extracted, ctx.analyzer_registry, analyzer_name, &cfg);
+        return Ok(if fragments.is_empty() {
+            no_match_fallback(text, cfg.no_match_size)
+        } else {
+            fragments
+        });
     }
 
     // Offset extraction:
