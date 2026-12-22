@@ -1366,7 +1366,7 @@ fn validate_search_options(
 }
 
 /// Checks a request against the limits set on its indices and applies `slice`.
-fn apply_index_limits(
+pub(crate) fn apply_index_limits(
     engine: &SingleNodeEngine,
     indices: &[String],
     parsed: &ParsedSearch,
@@ -1441,7 +1441,7 @@ fn apply_index_limits(
 }
 
 /// Checks the fields used by a request against the mappings of its indices.
-fn validate_search_fields(
+pub(crate) fn validate_search_fields(
     engine: &SingleNodeEngine,
     indices: &[String],
     parsed: &ParsedSearch,
@@ -1489,7 +1489,7 @@ fn active_search_pipeline(
 }
 
 /// Request that reads the hits of `parsed`, with what highlighting and collapsing need.
-fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
+pub(crate) fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
     let mut request = parsed.request.clone();
     request.keep_full_source = parsed.highlight.is_some() || !parsed.fetch_fields.is_empty();
     if let Some(collapse) = &parsed.collapse {

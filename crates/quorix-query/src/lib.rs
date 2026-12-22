@@ -179,7 +179,10 @@ pub use source_hydrate::{
     hydrate_json_bytes_to_arena, hydrate_json_bytes_unrestricted, script_references_source,
     write_def_value_json, write_json_string,
 };
-pub use source_mutate::{CompiledSourceMutator, CtxOp, SourceMutationInput, SourceMutationOutcome};
+pub use source_mutate::{
+    ByQueryDoc, ByQueryMutation, CompiledSourceMutator, CtxOp, SourceMutationInput,
+    SourceMutationOutcome,
+};
 pub use span::{
     ContainingSpanIterator, FirstSpanIterator, NearSpanIterator, NotSpanIterator, OrSpanIterator,
     SPAN_MULTI_MAX_EXPANSIONS, Span, SpanIterator, TermSpanIterator, VecSpanIterator,

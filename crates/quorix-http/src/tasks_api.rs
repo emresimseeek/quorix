@@ -1,0 +1,319 @@
+//! `GET /_tasks`, `GET /_tasks/{id}`, `POST /_tasks/_cancel` and the `_rethrottle` operations of
+//! `_reindex`, `_update_by_query` and `_delete_by_query`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use quorix_common::{QuorixError, QuorixResult};
+use quorix_search::{CancelTasksRequest, ListTasksRequest, TaskGroupBy, TaskInfo};
+use serde_json::{Map, Value, json};
+
+use crate::by_query::{
+    NODE_ID, finished_task, live_task, registry, rethrottle_rate, task_info_json,
+};
+use crate::server::HttpRequestContext;
+
+/// Time `wait_for_completion` waits for a task when the request names no `timeout`.
+const DEFAULT_WAIT: Duration = Duration::from_secs(30);
+
+fn illegal(reason: impl Into<String>) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: reason.into(),
+    }
+}
+
+fn not_found(task_id: &str, reason: String) -> QuorixError {
+    QuorixError::ResourceNotFound {
+        resource_type: "task".to_owned(),
+        resource_id: task_id.to_owned(),
+        reason,
+    }
+}
+
+fn param_bool(params: &BTreeMap<String, String>, name: &str, default: bool) -> QuorixResult<bool> {
+    match params.get(name).map(String::as_str) {
+        None => Ok(default),
+        Some("" | "true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(illegal(format!(
+            "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [{name}]"
+        ))),
+    }
+}
+
+fn csv(params: &BTreeMap<String, String>, name: &str) -> Vec<String> {
+    params
+        .get(name)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Checks the shape of a task id (`node:number`) and returns its node.
+fn parse_task_id(raw: &str) -> QuorixResult<&str> {
+    let mut parts = raw.split(':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(node), Some(number), None) if number.parse::<i64>().is_ok() => Ok(node),
+        _ => Err(illegal(format!("malformed task id {raw}"))),
+    }
+}
+
+fn parse_time(raw: &str) -> QuorixResult<Duration> {
+    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (number, unit) = raw.split_at(split);
+    let number: u64 = number.parse().map_err(|_| {
+        illegal(format!(
+            "failed to parse [{raw}] as a time value: unit is missing or unrecognized"
+        ))
+    })?;
+    match unit {
+        "ms" => Ok(Duration::from_millis(number)),
+        "s" => Ok(Duration::from_secs(number)),
+        "m" => Ok(Duration::from_secs(number * 60)),
+        "h" => Ok(Duration::from_secs(number * 3600)),
+        "d" => Ok(Duration::from_secs(number * 86_400)),
+        _ => Err(illegal(format!(
+            "failed to parse [{raw}] as a time value: unit is missing or unrecognized"
+        ))),
+    }
+}
+
+fn group_by(params: &BTreeMap<String, String>) -> QuorixResult<TaskGroupBy> {
+    match params.get("group_by").map(String::as_str) {
+        None | Some("nodes") => Ok(TaskGroupBy::Nodes),
+        Some("parents") => Ok(TaskGroupBy::Parents),
+        Some("none") => Ok(TaskGroupBy::None),
+        Some(other) => Err(illegal(format!(
+            "[group_by] must be one of [nodes], [parents] or [none] but was [{other}]"
+        ))),
+    }
+}
+
+fn node_block(tasks: Map<String, Value>) -> Value {
+    json!({
+        "name": NODE_ID,
+        "transport_address": "127.0.0.1:9300",
+        "host": "127.0.0.1",
+        "ip": "127.0.0.1:9300",
+        "roles": ["cluster_manager", "data", "ingest"],
+        "tasks": tasks,
+    })
+}
+
+/// Lists `infos` the way `group_by` asks for.
+fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
+    match group {
+        TaskGroupBy::Nodes => {
+            let tasks: Map<String, Value> = infos
+                .iter()
+                .map(|info| (info.task_id(), task_info_json(info)))
+                .collect();
+            let mut nodes = Map::new();
+            if !tasks.is_empty() {
+                nodes.insert(NODE_ID.to_owned(), node_block(tasks));
+            }
+            json!({ "nodes": nodes })
+        }
+        TaskGroupBy::None => {
+            json!({ "tasks": infos.iter().map(task_info_json).collect::<Vec<_>>() })
+        }
+        TaskGroupBy::Parents => {
+            let ids: HashMap<String, usize> = infos
+                .iter()
+                .enumerate()
+                .map(|(i, info)| (info.task_id(), i))
+                .collect();
+            let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut roots = Vec::new();
+            for (i, info) in infos.iter().enumerate() {
+                match info.parent_task_id.as_ref().and_then(|p| ids.get(p)) {
+                    Some(parent) => children.entry(*parent).or_default().push(i),
+                    None => roots.push(i),
+                }
+            }
+            fn group_json(
+                i: usize,
+                infos: &[TaskInfo],
+                children: &HashMap<usize, Vec<usize>>,
+            ) -> Value {
+                let mut value = task_info_json(&infos[i]);
+                if let (Value::Object(map), Some(kids)) = (&mut value, children.get(&i)) {
+                    map.insert(
+                        "children".to_owned(),
+                        Value::Array(
+                            kids.iter()
+                                .map(|k| group_json(*k, infos, children))
+                                .collect(),
+                        ),
+                    );
+                }
+                value
+            }
+            let tasks: Map<String, Value> = roots
+                .into_iter()
+                .map(|i| (infos[i].task_id(), group_json(i, infos, &children)))
+                .collect();
+            json!({ "tasks": tasks })
+        }
+    }
+}
+
+/// `GET /_tasks`.
+pub(crate) fn list(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+    let params = &ctx.query.extra;
+    let group = group_by(params)?;
+    let request = ListTasksRequest {
+        nodes: csv(params, "nodes"),
+        actions: csv(params, "actions"),
+        parent_task_id: params
+            .get("parent_task_id")
+            .filter(|s| !s.is_empty())
+            .cloned(),
+        detailed: param_bool(params, "detailed", false)?,
+        group_by: TaskGroupBy::None,
+    };
+    let listing = registry().list_tasks(&request, &ctx.security_context)?;
+    let infos: Vec<TaskInfo> = listing
+        .tasks
+        .map(|tasks| tasks.into_values().collect())
+        .unwrap_or_default();
+    Ok(render(&infos, group))
+}
+
+fn finished_json(task: &crate::by_query::FinishedTask) -> Value {
+    let mut map = Map::new();
+    map.insert("completed".to_owned(), json!(true));
+    map.insert("task".to_owned(), task.task.clone());
+    if let Some(error) = &task.error {
+        map.insert("error".to_owned(), error.clone());
+    }
+    if let Some(response) = &task.response {
+        map.insert("response".to_owned(), response.clone());
+    }
+    Value::Object(map)
+}
+
+/// `GET /_tasks/{task_id}`.
+pub(crate) async fn get(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+    let params = &ctx.query.extra;
+    let raw = ctx.matched.param("task_id").unwrap_or_default().to_owned();
+    let node = parse_task_id(&raw)?.to_owned();
+    let wait = param_bool(params, "wait_for_completion", false)?;
+    let timeout = match params.get("timeout") {
+        Some(raw) => parse_time(raw)?,
+        None => DEFAULT_WAIT,
+    };
+    let sec = &ctx.security_context;
+    if node != NODE_ID {
+        return Err(not_found(
+            &raw,
+            format!(
+                "task [{raw}] belongs to the node [{node}] which isn't part of the cluster and there is no record of the task"
+            ),
+        ));
+    }
+    let kept = |sec: &quorix_common::SecurityContext| -> QuorixResult<Option<Value>> {
+        let Some(task) = finished_task(&raw) else {
+            return Ok(None);
+        };
+        if !task.owner.can_view(sec) {
+            return Err(QuorixError::Forbidden {
+                reason: format!(
+                    "principal [{}] is not authorized to view task [{raw}]",
+                    sec.principal.username
+                ),
+            });
+        }
+        Ok(Some(finished_json(&task)))
+    };
+    if let Some(value) = kept(sec)? {
+        return Ok(value);
+    }
+    if let Some(live) = live_task(&raw) {
+        let info = registry().get_task(&raw, true, sec)?;
+        if !wait {
+            return Ok(json!({ "completed": false, "task": task_info_json(&info.task) }));
+        }
+        let mut done = live.subscribe();
+        let _ = tokio::time::timeout(timeout, done.wait_for(|finished| *finished)).await;
+        if let Some(value) = kept(sec)? {
+            return Ok(value);
+        }
+        return Ok(json!({ "completed": true, "task": task_info_json(&info.task) }));
+    }
+    Err(not_found(
+        &raw,
+        format!("task [{raw}] isn't running and hasn't stored its results"),
+    ))
+}
+
+/// `POST /_tasks/_cancel` and `POST /_tasks/{task_id}/_cancel`.
+pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+    let params = &ctx.query.extra;
+    let group = group_by(params)?;
+    let sec = &ctx.security_context;
+    let response = match ctx.matched.param("task_id") {
+        Some(raw) => {
+            let node = parse_task_id(raw)?;
+            if node != NODE_ID {
+                return Err(not_found(raw, format!("task [{raw}] is missing")));
+            }
+            registry().cancel_task(raw, sec).map_err(|err| match err {
+                QuorixError::ResourceNotFound { .. } => {
+                    not_found(raw, format!("task [{raw}] is missing"))
+                }
+                other => other,
+            })?
+        }
+        None => registry().cancel_tasks(
+            &CancelTasksRequest {
+                nodes: csv(params, "nodes"),
+                actions: csv(params, "actions"),
+                parent_task_id: params
+                    .get("parent_task_id")
+                    .filter(|s| !s.is_empty())
+                    .cloned(),
+            },
+            sec,
+        )?,
+    };
+    let infos: Vec<TaskInfo> = response
+        .nodes
+        .into_values()
+        .flat_map(|node| node.tasks.into_values())
+        .collect();
+    Ok(render(&infos, group))
+}
+
+/// `POST /_reindex/{task_id}/_rethrottle` and the same for the other two operations.
+pub(crate) fn rethrottle(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+    let params = &ctx.query.extra;
+    let raw = ctx.matched.param("task_id").unwrap_or_default();
+    let node = parse_task_id(raw)?;
+    let rate = rethrottle_rate(params)?;
+    let group = group_by(params)?;
+    if node != NODE_ID {
+        return Err(not_found(raw, format!("task [{raw}] is missing")));
+    }
+    let info = registry()
+        .get_task(raw, true, &ctx.security_context)
+        .map_err(|err| match err {
+            QuorixError::ResourceNotFound { .. } => {
+                not_found(raw, format!("task [{raw}] is missing"))
+            }
+            other => other,
+        })?;
+    let Some(live) = live_task(raw) else {
+        return Err(not_found(
+            raw,
+            format!("task [{raw}] doesn't support this operation"),
+        ));
+    };
+    live.rethrottle(rate);
+    Ok(render(std::slice::from_ref(&info.task), group))
+}

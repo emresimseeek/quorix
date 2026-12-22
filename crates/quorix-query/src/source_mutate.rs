@@ -238,6 +238,208 @@ impl CompiledSourceMutator {
     }
 }
 
+/// Document as a `_reindex` / `_update_by_query` script sees it through `ctx`.
+#[derive(Debug, Clone, Copy)]
+pub struct ByQueryDoc<'a> {
+    /// `ctx._index`.
+    pub index: &'a str,
+    /// `ctx._id`.
+    pub id: &'a str,
+    /// `ctx._version` (`-1` when the version was not fetched).
+    pub version: i64,
+    /// `ctx._routing`.
+    pub routing: Option<&'a str>,
+    /// Raw JSON `ctx._source`.
+    pub source_json: &'a [u8],
+}
+
+/// Result of a by-query script. Metadata fields are `Some` only when the script changed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByQueryMutation {
+    /// Operation requested through `ctx.op`.
+    pub op: CtxOp,
+    /// `ctx._source` after the script.
+    pub source: Vec<u8>,
+    /// New `ctx._index`.
+    pub index: Option<String>,
+    /// New `ctx._id` (`Some(None)` when set to `null`).
+    pub id: Option<Option<String>>,
+    /// New `ctx._version` (`Some(None)` when set to `null`).
+    pub version: Option<Option<i64>>,
+    /// New `ctx._routing` (`Some(None)` when set to `null`).
+    pub routing: Option<Option<String>>,
+}
+
+impl CompiledSourceMutator {
+    /// Runs the script like OpenSearch does for `_reindex` and `_update_by_query`: `ctx` holds
+    /// `_index`, `_id`, `_version`, `_routing`, `_source` and `op` and nothing else.
+    pub fn apply_by_query(&mut self, doc: &ByQueryDoc<'_>) -> QuorixResult<ByQueryMutation> {
+        self.arena.reset();
+        let params_dv = self.arena.alloc_map().map_err(map_script_err)?;
+        let params_handle = params_dv
+            .as_chunk_ref()
+            .ok_or_else(|| internal("allocated params map missing chunk handle"))?;
+        for (k, v) in &self.params {
+            let key_dv = self.arena.alloc_str(k).map_err(map_script_err)?;
+            let val_dv = v.to_def_value(&mut self.arena)?;
+            self.arena
+                .map_insert(params_handle, key_dv, val_dv)
+                .map_err(map_script_err)?;
+        }
+        let ctx_dv = self.arena.alloc_map().map_err(map_script_err)?;
+        let ctx = ctx_dv
+            .as_chunk_ref()
+            .ok_or_else(|| internal("allocated ctx map missing chunk handle"))?;
+        let source_dv = hydrate_json_bytes_unrestricted(doc.source_json, &mut self.arena)?;
+        let mut keys = Vec::with_capacity(6);
+        for name in ["_source", "_index", "_id", "_version", "_routing", "op"] {
+            keys.push(self.arena.alloc_str(name).map_err(map_script_err)?);
+        }
+        let [k_source, k_index, k_id, k_version, k_routing, k_op] = keys[..] else {
+            return Err(internal("ctx keys were not allocated"));
+        };
+        let index_dv = self.arena.alloc_str(doc.index).map_err(map_script_err)?;
+        let id_dv = self.arena.alloc_str(doc.id).map_err(map_script_err)?;
+        let routing_dv = match doc.routing {
+            Some(routing) => self.arena.alloc_str(routing).map_err(map_script_err)?,
+            None => DefValue::null(),
+        };
+        let op_dv = self.arena.alloc_str("index").map_err(map_script_err)?;
+        for (key, value) in [
+            (k_source, source_dv),
+            (k_index, index_dv),
+            (k_id, id_dv),
+            (k_version, DefValue::from_i64(doc.version)),
+            (k_routing, routing_dv),
+            (k_op, op_dv),
+        ] {
+            self.arena
+                .map_insert(ctx, key, value)
+                .map_err(map_script_err)?;
+        }
+        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        self.vm
+            .execute(&self.bytecode, &mut self.arena, &inputs)
+            .map_err(map_script_err)?;
+
+        let op = match self.arena.map_get(ctx, &k_op) {
+            Some(dv) if dv.tag() == ValueTag::Str => {
+                let raw = dv
+                    .as_chunk_ref()
+                    .and_then(|h| self.arena.get_str(h))
+                    .unwrap_or_default()
+                    .to_lowercase();
+                match raw.as_str() {
+                    "noop" => CtxOp::Noop,
+                    "index" => CtxOp::Index,
+                    "delete" => CtxOp::Delete,
+                    other => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Operation type [{other}] not allowed, only [noop, index, delete] are allowed"
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Script cleared operation type".to_owned(),
+                });
+            }
+        };
+
+        let after = self
+            .arena
+            .map_get(ctx, &k_source)
+            .unwrap_or_else(DefValue::null);
+        let mut source = Vec::with_capacity(doc.source_json.len() + 32);
+        write_def_value_json(after, &self.arena, &mut source);
+
+        let new_index = self.ctx_string(ctx, &k_index)?;
+        let new_id = self.ctx_string(ctx, &k_id)?;
+        let new_routing = self.ctx_string(ctx, &k_routing)?;
+        let new_version = match self.arena.map_get(ctx, &k_version) {
+            None => None,
+            Some(dv) if dv.is_null() => None,
+            Some(dv) => Some(match (dv.as_i64(), dv.as_i32(), dv.as_f64()) {
+                (Some(v), _, _) => v,
+                (_, Some(v), _) => i64::from(v),
+                (_, _, Some(v)) if v.fract() == 0.0 && v.abs() < 9.0e15 => v as i64,
+                _ => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "_version may only be set to an int or a long".to_owned(),
+                    });
+                }
+            }),
+        };
+        if op == CtxOp::Index {
+            let known = [k_source, k_index, k_id, k_version, k_routing, k_op];
+            let mut extra = Vec::new();
+            for (key, _) in self.arena.map_entries(ctx).unwrap_or_default() {
+                if !known.iter().any(|k| k.structural_eq(&key, &self.arena))
+                    && let Some(name) = key.as_chunk_ref().and_then(|h| self.arena.get_str(h))
+                {
+                    extra.push(name.to_owned());
+                }
+            }
+            if !extra.is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Invalid fields added to context [{}]", extra.join(",")),
+                });
+            }
+        }
+        Ok(ByQueryMutation {
+            op,
+            source,
+            index: new_index.filter(|v| v != doc.index),
+            id: match new_id {
+                Some(v) if v == doc.id => None,
+                other => Some(other),
+            },
+            version: match new_version {
+                Some(v) if v == doc.version => None,
+                other => Some(other),
+            },
+            routing: match new_routing {
+                Some(v) if doc.routing == Some(v.as_str()) => None,
+                None if doc.routing.is_none() => None,
+                other => Some(other),
+            },
+        })
+    }
+
+    /// String value of `key` in `ctx`; `None` for a missing or `null` entry.
+    fn ctx_string(
+        &self,
+        ctx: quorix_painless::ChunkHandle,
+        key: &DefValue,
+    ) -> QuorixResult<Option<String>> {
+        match self.arena.map_get(ctx, key) {
+            None => Ok(None),
+            Some(dv) if dv.is_null() => Ok(None),
+            Some(dv) => match dv.tag() {
+                ValueTag::Str => Ok(dv
+                    .as_chunk_ref()
+                    .and_then(|h| self.arena.get_str(h))
+                    .map(str::to_owned)),
+                _ => {
+                    let mut out = Vec::new();
+                    write_def_value_json(dv, &self.arena, &mut out);
+                    Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+                }
+            },
+        }
+    }
+}
+
+fn internal(reason: &str) -> QuorixError {
+    QuorixError::Internal {
+        reason: reason.to_owned(),
+        caused_by: None,
+    }
+}
+
 fn map_script_err(err: impl std::fmt::Display) -> QuorixError {
     QuorixError::IllegalArgument {
         reason: format!("painless runtime error: {err}"),

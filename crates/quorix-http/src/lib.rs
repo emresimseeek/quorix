@@ -7,6 +7,7 @@ pub use hyper::{Method, Response, StatusCode};
 
 mod access;
 pub mod admin_handler;
+mod by_query;
 pub mod cat_list;
 pub mod cat_list_handler;
 pub mod cluster_alloc_handler;
@@ -48,6 +49,7 @@ pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;
 pub mod sql_ppl_handler;
+mod tasks_api;
 pub mod templates_handler;
 pub mod tls_handler;
 mod user_scope;

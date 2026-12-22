@@ -437,6 +437,19 @@ fn json_body(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     })
 }
 
+/// Checks that the user may write `index`, and create it when it does not exist yet.
+pub(crate) fn check_write_index(
+    engine: &SingleNodeEngine,
+    sec: &SecurityContext,
+    index: &str,
+) -> QuorixResult<()> {
+    check_expression(engine, sec, index, &[INDEX, BULK_SHARD])?;
+    if !engine.target_exists(index) {
+        sec.check_index(CREATE_INDEX, &[index])?;
+    }
+    Ok(())
+}
+
 /// Checks the indices that some operations name in the body.
 fn authorize_body(
     engine: &SingleNodeEngine,
