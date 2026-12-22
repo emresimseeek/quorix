@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use quorix_common::{BoxFuture, NodeId, QuorixResult};
 
+use crate::node_call::{NodeCallError, NodeCallRequest, NodeCallResponse};
 use crate::proto_codec::{SegmentFetchRequest, TransportSearchRequest};
 use crate::rkyv_codec::{BulkWalBatch, SearchHitBlock, SegmentChunkBlock};
 use crate::wire::TransportFrame;
@@ -100,12 +101,33 @@ pub trait QuorixNetwork: Send + Sync {
         req: TransportSearchRequest,
     ) -> BoxFuture<'_, QuorixResult<SearchStreamReceiver>>;
 
-    /// Opens a streamed segment-file chunk transfer from `peer`.
+    /// Opens a segment-file chunk transfer from `peer`.
     fn fetch_segment_chunks(
         &self,
         peer: NodeId,
         req: SegmentFetchRequest,
     ) -> BoxFuture<'_, QuorixResult<SegmentChunkStream>>;
+
+    /// Makes a streamed call: opaque header, request body that may be large, answer that is a
+    /// stream of chunks with an explicit end marker. The call has a deadline, is cancelled on
+    /// both sides when one side is dropped and carries typed errors.
+    ///
+    /// The default implementation refuses the call, so mocks need not implement it.
+    fn node_call(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> BoxFuture<'_, Result<NodeCallResponse, NodeCallError>> {
+        let _ = (peer, request);
+        Box::pin(async move {
+            Err(NodeCallError::new(
+                503,
+                "service_unavailable_exception",
+                "this network does not support node calls",
+                false,
+            ))
+        })
+    }
 }
 
 /// Compile-time assertion that [`QuorixNetwork`] is dyn-compatible.

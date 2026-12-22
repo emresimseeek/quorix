@@ -5,6 +5,7 @@ pub mod fallback;
 pub mod mtls;
 pub mod negotiation;
 pub mod network;
+pub mod node_call;
 pub mod proto_codec;
 pub mod quic;
 pub mod rkyv_codec;
@@ -17,12 +18,12 @@ pub mod upgrade_barrier;
 pub mod wire;
 
 pub use config::{
-    BULK_ALPN, CONTROL_ALPN, DEFAULT_CONNECTION_RECEIVE_WINDOW_BYTES, DEFAULT_CONTROL_IDLE_TIMEOUT,
-    DEFAULT_CONTROL_KEEP_ALIVE_INTERVAL, DEFAULT_CONTROL_PORT, DEFAULT_DATA_PORT, DEFAULT_DSCP_CS6,
-    DEFAULT_MAX_BIDI_STREAMS, DEFAULT_PLANE_IDLE_TIMEOUT, DEFAULT_SEND_WINDOW_BYTES,
-    DEFAULT_SOCKET_BUFFER_BYTES, DEFAULT_STREAM_RECEIVE_WINDOW_BYTES, MAX_SOCKET_BUFFER_BYTES,
-    MIN_SOCKET_BUFFER_BYTES, Plane, PlaneStats, QuicConfig, QuicTlsConfig, SEARCH_ALPN,
-    SEGMENT_CHUNK_BYTES, TlsPolicy, TransportStats, test_support,
+    BULK_ALPN, CONTROL_ALPN, DEFAULT_CONNECT_TIMEOUT, DEFAULT_CONNECTION_RECEIVE_WINDOW_BYTES,
+    DEFAULT_CONTROL_IDLE_TIMEOUT, DEFAULT_CONTROL_KEEP_ALIVE_INTERVAL, DEFAULT_CONTROL_PORT,
+    DEFAULT_DATA_PORT, DEFAULT_DSCP_CS6, DEFAULT_MAX_BIDI_STREAMS, DEFAULT_PLANE_IDLE_TIMEOUT,
+    DEFAULT_SEND_WINDOW_BYTES, DEFAULT_SOCKET_BUFFER_BYTES, DEFAULT_STREAM_RECEIVE_WINDOW_BYTES,
+    MAX_SOCKET_BUFFER_BYTES, MIN_SOCKET_BUFFER_BYTES, Plane, PlaneStats, QuicConfig, QuicTlsConfig,
+    SEARCH_ALPN, SEGMENT_CHUNK_BYTES, TlsPolicy, TransportStats, test_support,
 };
 pub use fallback::{
     AdaptiveTransport, DEFAULT_FALLBACK_PROBE_TIMEOUT, SelectedTransport, TransportMode,
@@ -32,13 +33,20 @@ pub use mtls::{
     TransportCertReport, TransportDnAllowlist, sha256_fingerprint_hex,
 };
 pub use negotiation::{
-    DEFAULT_ACTIVE_CLUSTER_VERSION, DEFAULT_FEATURE_BITS, DEFAULT_NODE_VERSION,
+    ClusterUuidCell, DEFAULT_ACTIVE_CLUSTER_VERSION, DEFAULT_FEATURE_BITS, DEFAULT_NODE_VERSION,
     DEFAULT_SCHEMA_VERSION, HelloCapabilities, HelloIdentity, MAX_WIRE_VERSION, MIN_WIRE_VERSION,
     NegotiatedCapabilities, WIRE_VERSION_V1, WIRE_VERSION_V2, features, negotiate_feature_bits,
-    negotiate_link, negotiate_wire_version, validate_cluster_version, version_mismatch_error,
+    negotiate_link, negotiate_wire_version, validate_cluster_identity, validate_cluster_version,
+    version_mismatch_error,
 };
 pub use network::{
     PeerCapabilities, QuorixNetwork, SearchStreamChunk, SearchStreamReceiver, SegmentChunkStream,
+};
+pub use node_call::{
+    BodyReceiver, BodySender, CALL_CHUNK_BYTES, CALL_QUEUE_CHUNKS, CallAttemptError, CallBody,
+    CallCancel, CallClass, CallPeer, ChunkReceiver, MAX_CALL_FRAME_PAYLOAD, MAX_CALL_HEADER_BYTES,
+    MAX_CALL_METHOD_BYTES, MAX_CALL_TIMEOUT, NODE_UNREACHABLE_TYPE, NodeCallContext, NodeCallError,
+    NodeCallRequest, NodeCallResponse, ResponseSender, TrySendError, body_channel,
 };
 pub use proto_codec::{
     ClusterStateDeltaProto, ControlRpcRequest, ControlRpcResponse, HelloRequest, HelloResponse,
@@ -65,9 +73,9 @@ pub use sim_turmoil::{
 pub use tcp::TcpTransport;
 pub use tcp_mux::{
     DEFAULT_MAX_DATA_FRAME_BYTES, DEFAULT_STREAM_WINDOW_BYTES, MAX_MUX_FRAME_PAYLOAD_LEN,
-    MUX_ERR_CANCELLED, MUX_ERR_TIMEOUT, MUX_FRAME_HEADER_LEN, MUX_PROTOCOL_VERSION, MuxConfig,
-    MuxConnection, MuxFrame, MuxFrameKind, MuxStream, StreamControl, decode_mux_frame,
-    default_mux_config, encode_mux_frame, parse_mux_frame,
+    MUX_ERR_CANCELLED, MUX_ERR_REFUSED, MUX_ERR_TIMEOUT, MUX_FRAME_HEADER_LEN,
+    MUX_PROTOCOL_VERSION, MuxConfig, MuxConnection, MuxFrame, MuxFrameKind, MuxStream,
+    StreamControl, decode_mux_frame, default_mux_config, encode_mux_frame, parse_mux_frame,
 };
 pub use timeout::RequestDeadline;
 pub use upgrade_barrier::{

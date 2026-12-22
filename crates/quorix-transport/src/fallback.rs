@@ -14,6 +14,7 @@ use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult};
 
 use crate::config::{CONTROL_ALPN, Plane, QuicConfig, QuicTlsConfig};
 use crate::network::{PeerCapabilities, QuorixNetwork, SearchStreamReceiver, SegmentChunkStream};
+use crate::node_call::{CallAttemptError, NodeCallError, NodeCallRequest, NodeCallResponse};
 use crate::proto_codec::{SegmentFetchRequest, TransportSearchRequest};
 use crate::quic::{QuicServerHandler, QuicTransport};
 use crate::rkyv_codec::BulkWalBatch;
@@ -254,6 +255,51 @@ impl AdaptiveTransport {
         self.clear_selection(&peer);
     }
 
+    /// Forgets a peer on both transports.
+    pub fn remove_peer(&self, peer: &NodeId) {
+        if let Some(quic) = &self.quic {
+            quic.remove_peer(peer);
+        }
+        if let Some(tcp) = &self.tcp {
+            tcp.remove_peer(peer);
+        }
+        self.clear_selection(peer);
+    }
+
+    /// Returns the control address other nodes should use to reach this node.
+    #[must_use]
+    pub fn advertised_control_addr(&self) -> SocketAddr {
+        if let Some(quic) = &self.quic {
+            quic.advertised_control_addr()
+        } else if let Some(tcp) = &self.tcp {
+            tcp.advertised_control_addr()
+        } else {
+            unreachable!("adaptive transport always has at least one transport")
+        }
+    }
+
+    /// Returns the data address other nodes should use to reach this node.
+    #[must_use]
+    pub fn advertised_data_addr(&self) -> SocketAddr {
+        if let Some(quic) = &self.quic {
+            quic.advertised_data_addr()
+        } else if let Some(tcp) = &self.tcp {
+            tcp.advertised_data_addr()
+        } else {
+            unreachable!("adaptive transport always has at least one transport")
+        }
+    }
+
+    /// Sets the cluster uuid this node sends in handshakes and calls.
+    pub fn set_cluster_uuid(&self, cluster_uuid: &str) {
+        if let Some(quic) = &self.quic {
+            quic.set_cluster_uuid(cluster_uuid);
+        }
+        if let Some(tcp) = &self.tcp {
+            tcp.set_cluster_uuid(cluster_uuid);
+        }
+    }
+
     fn clear_selection(&self, peer: &NodeId) {
         self.selected
             .lock()
@@ -376,6 +422,59 @@ impl AdaptiveTransport {
 }
 
 impl QuorixNetwork for AdaptiveTransport {
+    fn node_call(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> BoxFuture<'_, Result<NodeCallResponse, NodeCallError>> {
+        Box::pin(async move {
+            let selected = self
+                .selected_for(&peer)
+                .await
+                .map_err(|err| NodeCallError::from_quorix(&err, false))?;
+            let first = match selected {
+                SelectedTransport::Quic => match &self.quic {
+                    Some(quic) => quic.node_call_attempt(peer.clone(), request).await,
+                    None => {
+                        return Err(NodeCallError::from_quorix(
+                            &self.missing_transport_error(selected),
+                            false,
+                        ));
+                    }
+                },
+                SelectedTransport::Tcp => match &self.tcp {
+                    Some(tcp) => tcp.node_call_attempt(peer.clone(), request).await,
+                    None => {
+                        return Err(NodeCallError::from_quorix(
+                            &self.missing_transport_error(selected),
+                            false,
+                        ));
+                    }
+                },
+            };
+            let CallAttemptError { error, request } = match first {
+                Ok(response) => return Ok(response),
+                Err(attempt) => attempt,
+            };
+            // The call is repeated only when the request never left this node. A request that may
+            // have been executed is never sent a second time.
+            if let Some(request) = request
+                && !error.may_have_executed
+                && error.is_unreachable()
+                && self.mode == TransportMode::AutoFallback
+                && selected == SelectedTransport::Quic
+                && let Some(tcp) = &self.tcp
+            {
+                self.set_selected(&peer, SelectedTransport::Tcp);
+                return tcp
+                    .node_call_attempt(peer, *request)
+                    .await
+                    .map_err(|attempt| attempt.error);
+            }
+            Err(error)
+        })
+    }
+
     fn peer_capabilities(&self, peer: NodeId) -> BoxFuture<'_, QuorixResult<PeerCapabilities>> {
         Box::pin(async move {
             let selected = self.selected_for(&peer).await?;

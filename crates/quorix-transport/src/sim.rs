@@ -26,6 +26,10 @@ use crate::negotiation::{
     HelloCapabilities, HelloIdentity, negotiate_link, validate_cluster_version,
 };
 use crate::network::{PeerCapabilities, QuorixNetwork, SearchStreamReceiver, SegmentChunkStream};
+use crate::node_call::{
+    CallRead, CallWrite, MAX_CALL_FRAME_PAYLOAD, NodeCallError, NodeCallRequest, NodeCallResponse,
+    NodeCallServer, run_client_call, serve_node_call,
+};
 use crate::proto_codec::{
     HelloRequest, SegmentFetchRequest, TransportSearchRequest, decode_message, encode_message,
 };
@@ -852,6 +856,29 @@ impl SimNetworkHub {
         Ok((Arc::clone(&node.handler), node.peer_addr))
     }
 
+    fn call_server(&self, node_id: &NodeId) -> QuorixResult<(Arc<NodeCallServer>, SocketAddr)> {
+        let state = self.lock();
+        let node = state
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| QuorixError::ServiceUnavailable {
+                reason: format!("no simulated node registered as {node_id}"),
+            })?;
+        if node.crashed {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!("simulated node {node_id} is crashed"),
+            });
+        }
+        let server = NodeCallServer::new(
+            Arc::clone(&node.handler),
+            node.identity.clone(),
+            false,
+            node.config.max_control_calls_per_peer,
+            node.config.max_bulk_calls_per_peer,
+        );
+        Ok((server, node.peer_addr))
+    }
+
     fn mapping_version_of(&self, node_id: &NodeId) -> QuorixResult<u64> {
         let state = self.lock();
         let node = state
@@ -1287,6 +1314,54 @@ fn sim_protocol_error(reason: impl Into<String>) -> QuorixError {
 }
 
 impl QuorixNetwork for SimQuorixNetwork {
+    fn node_call(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> BoxFuture<'_, Result<NodeCallResponse, NodeCallError>> {
+        Box::pin(async move {
+            let deadline = request.validate()?;
+            let plane = request.class.plane();
+            // The opening of the call passes the fault model like any other frame.
+            let marker = TransportFrame::new(RpcOpcode::NodeCall, Vec::new());
+            self.hub
+                .route_frame(plane, &self.node_id, &peer, &marker, false)
+                .map_err(|err| {
+                    NodeCallError::unreachable(NodeCallError::from_quorix(&err, false).reason)
+                })?;
+            let (server, peer_addr) = self.hub.call_server(&peer).map_err(|err| {
+                NodeCallError::unreachable(NodeCallError::from_quorix(&err, false).reason)
+            })?;
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (client_read, client_write) = tokio::io::split(client_io);
+            let (server_read, server_write) = tokio::io::split(server_io);
+            tokio::spawn(async move {
+                let mut read = CallRead::Mem(server_read);
+                if let Ok(Some(head)) = read.read_frame(MAX_CALL_FRAME_PAYLOAD).await {
+                    serve_node_call(
+                        server,
+                        plane,
+                        head,
+                        read,
+                        CallWrite::Mem(server_write),
+                        peer_addr,
+                    )
+                    .await;
+                }
+            });
+            run_client_call(
+                CallRead::Mem(client_read),
+                CallWrite::Mem(client_write),
+                &self.identity,
+                &peer,
+                request,
+                deadline,
+                Box::new(()),
+            )
+            .await
+        })
+    }
+
     fn peer_capabilities(&self, peer: NodeId) -> BoxFuture<'_, QuorixResult<PeerCapabilities>> {
         Box::pin(async move { self.run_search_handshake(&peer) })
     }

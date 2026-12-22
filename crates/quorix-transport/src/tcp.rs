@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,11 @@ use crate::negotiation::{
     HelloCapabilities, HelloIdentity, negotiate_link, validate_cluster_version,
 };
 use crate::network::{PeerCapabilities, QuorixNetwork, SearchStreamReceiver, SegmentChunkStream};
+use crate::node_call::{
+    CallAttemptError, CallClass, CallRead, CallWrite, ConnectBackoff, NodeCallError,
+    NodeCallRequest, NodeCallResponse, NodeCallServer, PeerCallLimits, run_client_call,
+    serve_node_call,
+};
 use crate::proto_codec::{
     HelloRequest, HelloResponse, SegmentFetchRequest, TransportSearchRequest, decode_message,
     encode_message,
@@ -95,6 +100,9 @@ fn decrement_active(counter: &AtomicU64) {
 struct PeerAddresses {
     control: SocketAddr,
     data: SocketAddr,
+    /// Changes whenever the peer is registered again; background tasks of an older
+    /// registration stop.
+    generation: u64,
 }
 
 impl PeerAddresses {
@@ -108,6 +116,9 @@ impl PeerAddresses {
 
 struct PooledConnection {
     slot: tokio::sync::Mutex<Option<Arc<MuxConnection>>>,
+    /// Address the connection in `slot` was opened to.
+    connected_to: Mutex<Option<SocketAddr>>,
+    backoff: ConnectBackoff,
     last_used: Mutex<Instant>,
     in_flight: AtomicU64,
 }
@@ -116,6 +127,8 @@ impl PooledConnection {
     fn new() -> Self {
         Self {
             slot: tokio::sync::Mutex::new(None),
+            connected_to: Mutex::new(None),
+            backoff: ConnectBackoff::default(),
             last_used: Mutex::new(Instant::now()),
             in_flight: AtomicU64::new(0),
         }
@@ -161,6 +174,8 @@ struct ConnectionPool {
     entries: tokio::sync::Mutex<HashMap<NodeId, Arc<PooledConnection>>>,
     metrics: Arc<PlaneMetrics>,
     mux_config: MuxConfig,
+    connect_timeout: Duration,
+    stopped: AtomicBool,
 }
 
 impl ConnectionPool {
@@ -170,6 +185,7 @@ impl ConnectionPool {
         peers: Arc<RwLock<HashMap<NodeId, PeerAddresses>>>,
         metrics: Arc<PlaneMetrics>,
         mux_config: MuxConfig,
+        connect_timeout: Duration,
     ) -> Self {
         Self {
             client_config,
@@ -178,6 +194,8 @@ impl ConnectionPool {
             entries: tokio::sync::Mutex::new(HashMap::new()),
             metrics,
             mux_config,
+            connect_timeout,
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -204,11 +222,25 @@ impl ConnectionPool {
     }
 
     async fn acquire(&self, peer: &NodeId, plane: Plane) -> QuorixResult<ConnectionLease> {
+        self.acquire_with(peer, plane, false).await
+    }
+
+    /// Like [`Self::acquire`], but fails at once while the peer is in reconnect backoff.
+    async fn acquire_gated(&self, peer: &NodeId, plane: Plane) -> QuorixResult<ConnectionLease> {
+        self.acquire_with(peer, plane, true).await
+    }
+
+    async fn acquire_with(
+        &self,
+        peer: &NodeId,
+        plane: Plane,
+        gated: bool,
+    ) -> QuorixResult<ConnectionLease> {
         let addr = self.peer_addr(peer, plane)?;
         let entry = self.entry(peer).await;
         entry.in_flight.fetch_add(1, Ordering::AcqRel);
         entry.touch();
-        match self.ensure_live_connection(&entry, addr).await {
+        match self.ensure_live_connection(&entry, addr, gated).await {
             Ok(connection) => Ok(ConnectionLease { entry, connection }),
             Err(err) => {
                 entry.touch();
@@ -222,25 +254,52 @@ impl ConnectionPool {
         &self,
         entry: &PooledConnection,
         addr: SocketAddr,
+        gated: bool,
     ) -> QuorixResult<Arc<MuxConnection>> {
         let mut slot = entry.slot.lock().await;
+        let connected_to = *entry
+            .connected_to
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = slot.as_ref()
             && !existing.is_closed()
+            && connected_to == Some(addr)
         {
             return Ok(Arc::clone(existing));
         }
-        if slot.is_some() {
+        if let Some(old) = slot.take() {
+            // Closed, or opened to an address the peer no longer has.
+            old.close();
             decrement_active(&self.metrics.active_connections);
-            *slot = None;
+        }
+        if gated && let Some(left) = entry.backoff.remaining() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!("peer {addr} is unreachable, next connect attempt in {left:?}"),
+            });
         }
 
-        let connection = connect_tls_client(
+        let connection = match connect_tls_client(
             addr,
             Arc::clone(&self.client_config),
             &self.server_name,
             self.mux_config,
+            self.connect_timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(connection) => {
+                entry.backoff.record_success();
+                connection
+            }
+            Err(err) => {
+                entry.backoff.record_failure();
+                return Err(err);
+            }
+        };
+        *entry
+            .connected_to
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(addr);
         *slot = Some(Arc::clone(&connection));
         self.metrics
             .active_connections
@@ -274,7 +333,28 @@ impl ConnectionPool {
         }
     }
 
+    /// Closes and forgets the connection to `peer`.
+    async fn drop_peer(&self, peer: &NodeId) {
+        let entry = self.entries.lock().await.remove(peer);
+        if let Some(entry) = entry {
+            let mut slot = entry.slot.lock().await;
+            if let Some(connection) = slot.take() {
+                connection.close();
+                decrement_active(&self.metrics.active_connections);
+            }
+        }
+    }
+
+    /// Time until the next connect attempt to `peer` is allowed.
+    async fn retry_in(&self, peer: &NodeId) -> Duration {
+        let entry = self.entries.lock().await.get(peer).cloned();
+        entry
+            .and_then(|entry| entry.backoff.remaining())
+            .unwrap_or(Duration::ZERO)
+    }
+
     async fn stop_all(&self) {
+        self.stopped.store(true, Ordering::Release);
         let entries: Vec<Arc<PooledConnection>> = {
             let map = self.entries.lock().await;
             map.values().cloned().collect()
@@ -291,6 +371,7 @@ impl ConnectionPool {
 
 struct ServerContext {
     handler: Arc<dyn QuicServerHandler>,
+    calls: Arc<NodeCallServer>,
     identity: HelloIdentity,
     metrics: [Arc<PlaneMetrics>; 3],
     mapping_version: Arc<AtomicU64>,
@@ -314,6 +395,9 @@ pub struct TcpTransport {
     capabilities_cache: Mutex<HashMap<NodeId, PeerCapabilities>>,
     mux_config: MuxConfig,
     shutdown_tx: watch::Sender<bool>,
+    identity: HelloIdentity,
+    call_limits: Mutex<HashMap<NodeId, Arc<PeerCallLimits>>>,
+    next_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for TcpTransport {
@@ -445,8 +529,18 @@ async fn read_mux_frame(
             "TCP+TLS mux stream frame length {frame_len} exceeds maximum {MAX_STREAM_FRAME_LEN}"
         )));
     }
-    let mut frame_buf = vec![0u8; frame_len];
-    stream.read_exact(&mut frame_buf).await?;
+    // Grow with the bytes that arrive instead of trusting the length field.
+    let mut frame_buf = Vec::with_capacity(frame_len.min(64 * 1024));
+    while frame_buf.len() < frame_len {
+        let start = frame_buf.len();
+        let step = (frame_len - start).min(64 * 1024);
+        frame_buf.resize(start + step, 0);
+        let n = stream.read(&mut frame_buf[start..]).await?;
+        if n == 0 {
+            return Err(io_error("TCP+TLS mux stream reached FIN inside a frame"));
+        }
+        frame_buf.truncate(start + n);
+    }
     metrics.bytes_recv.fetch_add(
         (STREAM_LENGTH_PREFIX_LEN + frame_len) as u64,
         Ordering::Relaxed,
@@ -512,6 +606,7 @@ impl TcpTransport {
             Arc::clone(&peers),
             Arc::clone(&metrics[Plane::Control as usize]),
             mux_config,
+            config.connect_timeout,
         ));
         let search_pool = Arc::new(ConnectionPool::new(
             Arc::clone(&search_client_tls),
@@ -519,6 +614,7 @@ impl TcpTransport {
             Arc::clone(&peers),
             Arc::clone(&metrics[Plane::Search as usize]),
             mux_config,
+            config.connect_timeout,
         ));
         let bulk_pool = Arc::new(ConnectionPool::new(
             Arc::clone(&bulk_client_tls),
@@ -526,13 +622,23 @@ impl TcpTransport {
             Arc::clone(&peers),
             Arc::clone(&metrics[Plane::Bulk as usize]),
             mux_config,
+            config.connect_timeout,
         ));
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let identity = HelloIdentity::from_config(&config);
+        let calls = NodeCallServer::new(
+            Arc::clone(&handler),
+            identity.clone(),
+            tls.mtls_enabled(),
+            config.max_control_calls_per_peer,
+            config.max_bulk_calls_per_peer,
+        );
         let context = Arc::new(ServerContext {
             handler,
-            identity: HelloIdentity::from_config(&config),
+            calls,
+            identity: identity.clone(),
             metrics: [
                 Arc::clone(&metrics[0]),
                 Arc::clone(&metrics[1]),
@@ -559,6 +665,7 @@ impl TcpTransport {
                             continue;
                         };
                         let ctx = Arc::clone(&control_ctx);
+                        let conn_shutdown = control_shutdown.clone();
                         let server_tls = Arc::clone(&control_server);
                         tokio::spawn(async move {
                             let Ok(connection) = accept_tls_server(
@@ -569,7 +676,7 @@ impl TcpTransport {
                             ).await else {
                                 return;
                             };
-                            serve_control_connection(connection, peer, ctx).await;
+                            serve_control_connection(connection, peer, ctx, conn_shutdown).await;
                         });
                     }
                 }
@@ -594,6 +701,7 @@ impl TcpTransport {
                             continue;
                         };
                         let ctx = Arc::clone(&data_ctx);
+                        let conn_shutdown = data_shutdown.clone();
                         let server_tls = Arc::clone(&data_server);
                         tokio::spawn(async move {
                             let Ok(connection) = accept_tls_server(
@@ -612,7 +720,7 @@ impl TcpTransport {
                                     return;
                                 }
                             };
-                            serve_data_connection(connection, plane, peer, ctx).await;
+                            serve_data_connection(connection, plane, peer, ctx, conn_shutdown).await;
                         });
                     }
                 }
@@ -643,14 +751,19 @@ impl TcpTransport {
             capabilities_cache: Mutex::new(HashMap::new()),
             mux_config,
             shutdown_tx,
+            identity,
+            call_limits: Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(0),
         }))
     }
 
-    /// Registers a peer's Plane 0 control address and Plane 1/2 data address.
+    /// Registers a peer's Plane 0 control address and Plane 1/2 data address, or replaces the
+    /// addresses of a known peer. Connections to an old address are closed on their next use.
     ///
-    /// Spawns an eager background connection attempt on Plane 0 so the persistent
-    /// control connection is ready before the first heartbeat.
+    /// Starts a background task that keeps the Plane 0 connection open and reconnects with
+    /// backoff and jitter after a failure.
     pub fn register_peer(&self, peer: NodeId, control_addr: SocketAddr, data_addr: SocketAddr) {
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.peers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -659,19 +772,89 @@ impl TcpTransport {
                 PeerAddresses {
                     control: control_addr,
                     data: data_addr,
+                    generation,
                 },
             );
         self.capabilities_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&peer);
+        self.call_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(peer.clone())
+            .or_insert_with(|| {
+                PeerCallLimits::new(
+                    self.config.max_control_calls_per_peer,
+                    self.config.max_bulk_calls_per_peer,
+                )
+            });
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let pool = Arc::clone(&self.control_pool);
+            let peers = Arc::clone(&self.peers);
+            handle.spawn(keep_control_connected(pool, peers, peer, generation));
+        }
+    }
+
+    /// Forgets a peer: closes its connections and fails calls that wait for it.
+    pub fn remove_peer(&self, peer: &NodeId) {
+        self.peers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(peer);
+        self.capabilities_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(peer);
+        if let Some(limits) = self
+            .call_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(peer)
+        {
+            limits.close();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pools = [
+                Arc::clone(&self.control_pool),
+                Arc::clone(&self.search_pool),
+                Arc::clone(&self.bulk_pool),
+            ];
+            let peer = peer.clone();
             handle.spawn(async move {
-                let _ = pool.acquire(&peer, Plane::Control).await;
+                for pool in pools {
+                    pool.drop_peer(&peer).await;
+                }
             });
         }
+    }
+
+    /// Returns the registered control and data addresses of `peer`.
+    #[must_use]
+    pub fn peer_addresses(&self, peer: &NodeId) -> Option<(SocketAddr, SocketAddr)> {
+        self.peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(peer)
+            .map(|addresses| (addresses.control, addresses.data))
+    }
+
+    /// Returns the control address other nodes should use to reach this node.
+    #[must_use]
+    pub fn advertised_control_addr(&self) -> SocketAddr {
+        self.config.advertised_control_addr(self.control_addr)
+    }
+
+    /// Returns the data address other nodes should use to reach this node.
+    #[must_use]
+    pub fn advertised_data_addr(&self) -> SocketAddr {
+        self.config.advertised_data_addr(self.data_addr)
+    }
+
+    /// Sets the cluster uuid this node sends in handshakes and calls.
+    pub fn set_cluster_uuid(&self, cluster_uuid: &str) {
+        self.config.cluster_uuid.set(cluster_uuid);
     }
 
     /// Returns the bound Plane 0 control TCP address.
@@ -927,6 +1110,82 @@ impl TcpTransport {
         Ok(response)
     }
 
+    /// Starts a node call. While nothing has been sent, the request is returned in the error so
+    /// that the caller may try another route.
+    pub async fn node_call_attempt(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> Result<NodeCallResponse, CallAttemptError> {
+        let unsent = |error: NodeCallError, request: NodeCallRequest| CallAttemptError {
+            error,
+            request: Some(Box::new(request)),
+        };
+        let deadline = match request.validate() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                return Err(CallAttemptError {
+                    error,
+                    request: None,
+                });
+            }
+        };
+        let class = request.class;
+        let plane = class.plane();
+        let limits = self
+            .call_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .cloned();
+        let Some(limits) = limits else {
+            return Err(unsent(
+                NodeCallError::unreachable(format!(
+                    "no transport address registered for peer {peer}"
+                )),
+                request,
+            ));
+        };
+        let permit = match limits.acquire(class, deadline).await {
+            Ok(permit) => permit,
+            Err(error) => return Err(unsent(error, request)),
+        };
+        let pool = match class {
+            CallClass::Control => &self.control_pool,
+            CallClass::Bulk => &self.bulk_pool,
+        };
+        let lease = match tokio::time::timeout_at(deadline, pool.acquire_gated(&peer, plane)).await
+        {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(err)) => {
+                let reason = NodeCallError::from_quorix(&err, false).reason;
+                return Err(unsent(NodeCallError::unreachable(reason), request));
+            }
+            Err(_) => return Err(unsent(NodeCallError::timed_out(false), request)),
+        };
+        let stream = match lease.connection().open_stream() {
+            Ok(stream) => Arc::new(stream),
+            Err(err) => {
+                let reason = NodeCallError::from_quorix(&err, false).reason;
+                return Err(unsent(NodeCallError::unreachable(reason), request));
+            }
+        };
+        run_client_call(
+            CallRead::Mux(Arc::clone(&stream)),
+            CallWrite::Mux(stream),
+            &self.identity,
+            &peer,
+            request,
+            deadline,
+            Box::new((permit, lease)),
+        )
+        .await
+        .map_err(|error| CallAttemptError {
+            error,
+            request: None,
+        })
+    }
+
     /// Probes the negotiated ALPN of a fresh TCP+TLS connection to `peer` on `plane`.
     pub async fn probe_alpn(&self, peer: NodeId, plane: Plane) -> QuorixResult<Vec<u8>> {
         let addr = self.peer_address(&peer, plane)?;
@@ -935,6 +1194,7 @@ impl TcpTransport {
             Arc::clone(&self.client_configs[plane as usize]),
             &self.server_name,
             self.mux_config,
+            self.config.connect_timeout,
         )
         .await?;
         let alpn = connection
@@ -957,6 +1217,38 @@ impl TcpTransport {
     }
 }
 
+/// Keeps the Plane 0 connection to a peer open. Stops when the peer is removed, registered
+/// again or the transport is shut down.
+async fn keep_control_connected(
+    pool: Arc<ConnectionPool>,
+    peers: Arc<RwLock<HashMap<NodeId, PeerAddresses>>>,
+    peer: NodeId,
+    generation: u64,
+) {
+    const MIN_PAUSE: Duration = Duration::from_millis(100);
+    loop {
+        let current = peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .is_some_and(|addresses| addresses.generation == generation);
+        if !current || pool.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        match pool.acquire_gated(&peer, Plane::Control).await {
+            Ok(lease) => {
+                let connection = Arc::clone(lease.connection());
+                drop(lease);
+                connection.closed().await;
+                tokio::time::sleep(MIN_PAUSE).await;
+            }
+            Err(_) => {
+                tokio::time::sleep(pool.retry_in(&peer).await.max(MIN_PAUSE)).await;
+            }
+        }
+    }
+}
+
 fn spawn_idle_reaper(pool: Arc<ConnectionPool>, idle_timeout: Duration) {
     let interval = (idle_timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
     tokio::spawn(async move {
@@ -970,13 +1262,34 @@ fn spawn_idle_reaper(pool: Arc<ConnectionPool>, idle_timeout: Duration) {
     });
 }
 
+/// Waits for the next stream; closes the connection when the transport shuts down.
+async fn accept_or_shutdown(
+    connection: &Arc<MuxConnection>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<MuxStream> {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    connection.close();
+                    return None;
+                }
+            }
+            stream = connection.accept() => return stream,
+        }
+    }
+}
+
 async fn serve_control_connection(
     connection: Arc<MuxConnection>,
     peer: SocketAddr,
     ctx: Arc<ServerContext>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
-    while let Some(stream) = connection.accept().await {
+    while let Some(stream) = accept_or_shutdown(&connection, &mut shutdown).await {
         let ctx = Arc::clone(&ctx);
+        let stream = Arc::new(stream);
         tokio::spawn(async move {
             let _ = handle_control_stream(peer, &stream, ctx).await;
         });
@@ -985,7 +1298,7 @@ async fn serve_control_connection(
 
 async fn handle_control_stream(
     peer: SocketAddr,
-    stream: &MuxStream,
+    stream: &Arc<MuxStream>,
     ctx: Arc<ServerContext>,
 ) -> QuorixResult<()> {
     let metrics = &ctx.metrics[Plane::Control as usize];
@@ -999,6 +1312,19 @@ async fn handle_control_stream(
             return Err(err);
         }
     };
+
+    if request.header.opcode == RpcOpcode::NodeCall {
+        serve_node_call(
+            Arc::clone(&ctx.calls),
+            Plane::Control,
+            request,
+            CallRead::Mux(Arc::clone(stream)),
+            CallWrite::Mux(Arc::clone(stream)),
+            peer,
+        )
+        .await;
+        return Ok(());
+    }
 
     let response = if request.header.opcode == RpcOpcode::Hello {
         hello_response_frame(&request, &ctx.identity)
@@ -1035,9 +1361,11 @@ async fn serve_data_connection(
     plane: Plane,
     peer: SocketAddr,
     ctx: Arc<ServerContext>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
-    while let Some(stream) = connection.accept().await {
+    while let Some(stream) = accept_or_shutdown(&connection, &mut shutdown).await {
         let ctx = Arc::clone(&ctx);
+        let stream = Arc::new(stream);
         tokio::spawn(async move {
             let _ = handle_data_stream(plane, peer, &stream, ctx).await;
         });
@@ -1047,7 +1375,7 @@ async fn serve_data_connection(
 async fn handle_data_stream(
     plane: Plane,
     peer: SocketAddr,
-    stream: &MuxStream,
+    stream: &Arc<MuxStream>,
     ctx: Arc<ServerContext>,
 ) -> QuorixResult<()> {
     let metrics = &ctx.metrics[plane as usize];
@@ -1061,6 +1389,19 @@ async fn handle_data_stream(
             return Err(err);
         }
     };
+
+    if plane == Plane::Bulk && request.header.opcode == RpcOpcode::NodeCall {
+        serve_node_call(
+            Arc::clone(&ctx.calls),
+            Plane::Bulk,
+            request,
+            CallRead::Mux(Arc::clone(stream)),
+            CallWrite::Mux(Arc::clone(stream)),
+            peer,
+        )
+        .await;
+        return Ok(());
+    }
 
     let outcome: QuorixResult<()> = match plane {
         Plane::Search => handle_search_request(peer, stream, metrics, request, &ctx).await,
@@ -1200,6 +1541,18 @@ async fn handle_bulk_request(
 }
 
 impl QuorixNetwork for TcpTransport {
+    fn node_call(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> BoxFuture<'_, Result<NodeCallResponse, NodeCallError>> {
+        Box::pin(async move {
+            self.node_call_attempt(peer, request)
+                .await
+                .map_err(|attempt| attempt.error)
+        })
+    }
+
     fn peer_capabilities(&self, peer: NodeId) -> BoxFuture<'_, QuorixResult<PeerCapabilities>> {
         Box::pin(async move {
             let cached = self

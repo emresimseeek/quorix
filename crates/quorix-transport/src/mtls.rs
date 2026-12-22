@@ -349,6 +349,68 @@ impl ClientCertVerifier for AllowlistClientCertVerifier {
     }
 }
 
+/// Server certificate verifier of the explicit "accept any peer" mode: the certificate is not
+/// checked against any trust root, only the handshake signature is verified.
+#[derive(Debug)]
+pub struct AcceptAnyServerCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl AcceptAnyServerCertVerifier {
+    /// Creates the verifier using the signature algorithms of `provider`.
+    #[must_use]
+    pub fn new(provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ServerCertVerifier for AcceptAnyServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Server certificate verifier enforcing:
 /// 1. Valid CA chain and hostname/IP via [`WebPkiServerVerifier`].
 /// 2. Subject DN or SAN matches [`TransportDnAllowlist`].

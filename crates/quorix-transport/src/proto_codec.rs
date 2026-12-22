@@ -115,6 +115,12 @@ pub struct HelloRequest {
     /// Node roles (e.g., `voter`, `learner`, `data`, `ingest`, `ml`).
     #[prost(string, repeated, tag = "13")]
     pub node_roles: Vec<String>,
+    /// Human-readable node name.
+    #[prost(string, tag = "14")]
+    pub node_name: String,
+    /// Cluster uuid known to the sender (empty while it has none).
+    #[prost(string, tag = "15")]
+    pub cluster_uuid: String,
 }
 
 /// Handshake response returned by the remote peer.
@@ -159,6 +165,58 @@ pub struct HelloResponse {
     /// Node roles (e.g., `voter`, `learner`, `data`, `ingest`, `ml`).
     #[prost(string, repeated, tag = "13")]
     pub node_roles: Vec<String>,
+    /// Human-readable node name.
+    #[prost(string, tag = "14")]
+    pub node_name: String,
+    /// Cluster uuid known to the sender (empty while it has none).
+    #[prost(string, tag = "15")]
+    pub cluster_uuid: String,
+}
+
+/// Opening frame of a node call.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NodeCallHeadProto {
+    /// Method name routed by the receiving handler.
+    #[prost(string, tag = "1")]
+    pub method: String,
+    /// Opaque method header.
+    #[prost(bytes = "vec", tag = "2")]
+    pub header: Vec<u8>,
+    /// Call class (`0` control, `1` bulk).
+    #[prost(uint32, tag = "3")]
+    pub class: u32,
+    /// Node the caller believes it is talking to.
+    #[prost(string, tag = "4")]
+    pub target_node_id: String,
+    /// Caller node identifier.
+    #[prost(string, tag = "5")]
+    pub caller_node_id: String,
+    /// Caller node name.
+    #[prost(string, tag = "6")]
+    pub caller_node_name: String,
+    /// Caller cluster name.
+    #[prost(string, tag = "7")]
+    pub cluster_name: String,
+    /// Caller cluster uuid (empty while it has none).
+    #[prost(string, tag = "8")]
+    pub cluster_uuid: String,
+}
+
+/// Typed failure of a node call.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NodeCallErrorProto {
+    /// HTTP status.
+    #[prost(uint32, tag = "1")]
+    pub status: u32,
+    /// OpenSearch error type.
+    #[prost(string, tag = "2")]
+    pub error_type: String,
+    /// Human-readable reason.
+    #[prost(string, tag = "3")]
+    pub reason: String,
+    /// Whether the receiver may have executed the request.
+    #[prost(bool, tag = "4")]
+    pub may_have_executed: bool,
 }
 
 /// Envelope for Raft and cluster-control RPC requests.

@@ -75,6 +75,14 @@ pub enum RpcOpcode {
     SegmentChunk = 0x0040,
     /// Cancellation notification for an in-flight request.
     Cancel = 0x0050,
+    /// Opening frame of a node call.
+    NodeCall = 0x0060,
+    /// Body or answer chunk of a node call.
+    NodeCallData = 0x0061,
+    /// End marker of a node call body or answer.
+    NodeCallEnd = 0x0062,
+    /// Typed failure of a node call.
+    NodeCallError = 0x0063,
     /// Transport-level error response.
     Error = 0x00FF,
 }
@@ -100,6 +108,10 @@ impl RpcOpcode {
             0x0030 => Some(Self::SearchStream),
             0x0040 => Some(Self::SegmentChunk),
             0x0050 => Some(Self::Cancel),
+            0x0060 => Some(Self::NodeCall),
+            0x0061 => Some(Self::NodeCallData),
+            0x0062 => Some(Self::NodeCallEnd),
+            0x0063 => Some(Self::NodeCallError),
             0x00FF => Some(Self::Error),
             _ => None,
         }

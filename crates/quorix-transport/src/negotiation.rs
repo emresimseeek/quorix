@@ -7,7 +7,7 @@
 //! and stale nodes that attempt to rejoin after a cluster upgrade barrier has advanced.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use quorix_common::{NodeId, QuorixError, QuorixResult};
 
@@ -81,6 +81,66 @@ fn u16_version(field: &str, value: u32) -> QuorixResult<u16> {
     })
 }
 
+/// Shared, updatable cluster uuid of the local node (empty while it has none).
+#[derive(Debug, Clone, Default)]
+pub struct ClusterUuidCell(Arc<RwLock<String>>);
+
+impl ClusterUuidCell {
+    /// Creates a cell holding `uuid`.
+    #[must_use]
+    pub fn new(uuid: impl Into<String>) -> Self {
+        Self(Arc::new(RwLock::new(uuid.into())))
+    }
+
+    /// Returns the current uuid (empty when unknown).
+    #[must_use]
+    pub fn get(&self) -> String {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces the uuid.
+    pub fn set(&self, uuid: impl Into<String>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = uuid.into();
+    }
+}
+
+/// Refuses a peer that belongs to another cluster.
+///
+/// The cluster name must match. Two uuids must match when both are known; an empty uuid on
+/// either side is accepted because a node that has not joined yet has none.
+pub fn validate_cluster_identity(
+    local_cluster_name: &str,
+    local_cluster_uuid: &str,
+    remote_node: &str,
+    remote_cluster_name: &str,
+    remote_cluster_uuid: &str,
+) -> QuorixResult<()> {
+    if local_cluster_name != remote_cluster_name {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "node [{remote_node}] belongs to cluster [{remote_cluster_name}] but this node belongs to cluster [{local_cluster_name}]"
+            ),
+        });
+    }
+    if !local_cluster_uuid.is_empty()
+        && !remote_cluster_uuid.is_empty()
+        && local_cluster_uuid != remote_cluster_uuid
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "node [{remote_node}] has cluster uuid [{remote_cluster_uuid}] but this node has cluster uuid [{local_cluster_uuid}]"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Transport capability payload exchanged during the Plane 0 `Hello` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloCapabilities {
@@ -110,6 +170,10 @@ pub struct HelloCapabilities {
     pub min_schema_version: u16,
     /// Maximum supported schema version.
     pub max_schema_version: u16,
+    /// Human-readable node name.
+    pub node_name: String,
+    /// Cluster uuid known to the node (empty while it has none).
+    pub cluster_uuid: String,
 }
 
 impl HelloCapabilities {
@@ -129,6 +193,8 @@ impl HelloCapabilities {
             node_roles: request.node_roles.clone(),
             min_schema_version: u16_version("min_schema_version", request.min_schema_version)?,
             max_schema_version: u16_version("max_schema_version", request.max_schema_version)?,
+            node_name: request.node_name.clone(),
+            cluster_uuid: request.cluster_uuid.clone(),
         })
     }
 
@@ -148,6 +214,8 @@ impl HelloCapabilities {
             node_roles: response.node_roles.clone(),
             min_schema_version: u16_version("min_schema_version", response.min_schema_version)?,
             max_schema_version: u16_version("max_schema_version", response.max_schema_version)?,
+            node_name: response.node_name.clone(),
+            cluster_uuid: response.cluster_uuid.clone(),
         })
     }
 
@@ -167,6 +235,8 @@ impl HelloCapabilities {
             min_cluster_version: self.min_cluster_version,
             max_cluster_version: self.max_cluster_version,
             node_roles: self.node_roles.clone(),
+            node_name: self.node_name.clone(),
+            cluster_uuid: self.cluster_uuid.clone(),
         })
     }
 
@@ -186,6 +256,8 @@ impl HelloCapabilities {
             min_cluster_version: self.min_cluster_version,
             max_cluster_version: self.max_cluster_version,
             node_roles: self.node_roles.clone(),
+            node_name: self.node_name.clone(),
+            cluster_uuid: self.cluster_uuid.clone(),
         })
     }
 }
@@ -267,6 +339,13 @@ pub fn negotiate_link(
     remote: &HelloCapabilities,
     active_cluster_version: u32,
 ) -> QuorixResult<NegotiatedCapabilities> {
+    validate_cluster_identity(
+        &local.cluster_name,
+        &local.cluster_uuid,
+        remote.node_id.as_str(),
+        &remote.cluster_name,
+        &remote.cluster_uuid,
+    )?;
     let wire_version = negotiate_wire_version(
         local.min_wire_ver,
         local.max_wire_ver,
@@ -308,6 +387,10 @@ pub struct HelloIdentity {
     pub node_id: NodeId,
     /// Local cluster name.
     pub cluster_name: String,
+    /// Local node name.
+    pub node_name: String,
+    /// Local cluster uuid, updated when the node learns it.
+    pub cluster_uuid: ClusterUuidCell,
     /// Local build/version string.
     pub version: String,
     /// Local advertised capability names.
@@ -343,6 +426,8 @@ impl HelloIdentity {
         Self {
             node_id: config.node_id.clone(),
             cluster_name: config.cluster_name.clone(),
+            node_name: config.node_name.clone(),
+            cluster_uuid: config.cluster_uuid.clone(),
             version: config.version.clone(),
             capabilities: config.capabilities.clone(),
             min_wire_ver: config.min_wire_version,
@@ -386,6 +471,8 @@ impl HelloIdentity {
             node_roles: self.node_roles.clone(),
             min_schema_version: self.min_schema_version,
             max_schema_version: self.max_schema_version,
+            node_name: self.node_name.clone(),
+            cluster_uuid: self.cluster_uuid.get(),
         }
     }
 }

@@ -176,6 +176,8 @@ fn make_caps(node_id: &str, role: NodeRole, node_version: u32) -> HelloCapabilit
         node_roles: vec![role.as_str().to_owned()],
         min_schema_version: DEFAULT_SCHEMA_VERSION,
         max_schema_version: DEFAULT_SCHEMA_VERSION,
+        node_name: node_id.to_owned(),
+        cluster_uuid: String::new(),
     }
 }
 

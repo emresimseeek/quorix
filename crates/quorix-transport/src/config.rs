@@ -6,7 +6,7 @@
 //! (default `9300`) but always use separate QUIC connections distinguished by
 //! ALPN.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use crate::mtls::{
     AllowlistClientCertVerifier, AllowlistServerCertVerifier, HotReloadTransportCerts,
     TransportDnAllowlist,
 };
+use crate::negotiation::ClusterUuidCell;
 
 /// Default UDP port for Plane 0 (control / OpenRaft) connections.
 pub const DEFAULT_CONTROL_PORT: u16 = 9301;
@@ -55,6 +56,15 @@ pub const DEFAULT_CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Default per-connection QUIC send window (16 MiB).
 pub const DEFAULT_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default time allowed to open a connection (TCP connect plus TLS, or QUIC handshake).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Default number of concurrent control calls per peer.
+pub const DEFAULT_MAX_CONTROL_CALLS_PER_PEER: usize = 256;
+
+/// Default number of concurrent bulk calls per peer.
+pub const DEFAULT_MAX_BULK_CALLS_PER_PEER: usize = 32;
 
 /// Default QUIC keep-alive interval for Plane 0 control connections.
 pub const DEFAULT_CONTROL_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -124,6 +134,10 @@ pub struct QuicConfig {
     pub node_id: NodeId,
     /// Cluster name advertised in handshakes.
     pub cluster_name: String,
+    /// Node name advertised in handshakes.
+    pub node_name: String,
+    /// Cluster uuid of this node, empty until it is known; may be updated while running.
+    pub cluster_uuid: ClusterUuidCell,
     /// Quorix build/version string advertised in handshakes.
     pub version: String,
     /// Advertised feature capability names.
@@ -134,6 +148,18 @@ pub struct QuicConfig {
     pub control_port: u16,
     /// Plane 1 & 2 UDP port (`0` selects an ephemeral port; default `9300`).
     pub data_port: u16,
+    /// Address other nodes should use to reach this node; defaults to the bound address.
+    pub advertise_ip: Option<IpAddr>,
+    /// Advertised control port when it differs from the bound one (port mapping).
+    pub advertise_control_port: Option<u16>,
+    /// Advertised data port when it differs from the bound one (port mapping).
+    pub advertise_data_port: Option<u16>,
+    /// Time allowed to open one connection to a peer.
+    pub connect_timeout: Duration,
+    /// Concurrent control calls allowed per peer (client side; the server allows twice as many).
+    pub max_control_calls_per_peer: usize,
+    /// Concurrent bulk calls allowed per peer (client side; the server allows twice as many).
+    pub max_bulk_calls_per_peer: usize,
     /// Requested `SO_RCVBUF` / `SO_SNDBUF` size per UDP socket, clamped to 4–16 MiB.
     pub socket_buffer_bytes: usize,
     /// DSCP / TOS byte applied best-effort to each UDP socket (default `0xC0` CS6).
@@ -186,8 +212,10 @@ impl QuicConfig {
     #[must_use]
     pub fn new(node_id: NodeId) -> Self {
         Self {
+            node_name: node_id.as_str().to_owned(),
             node_id,
             cluster_name: "quorix".to_owned(),
+            cluster_uuid: ClusterUuidCell::default(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             capabilities: vec![
                 "quic-v1".to_owned(),
@@ -198,6 +226,12 @@ impl QuicConfig {
             bind_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             control_port: DEFAULT_CONTROL_PORT,
             data_port: DEFAULT_DATA_PORT,
+            advertise_ip: None,
+            advertise_control_port: None,
+            advertise_data_port: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            max_control_calls_per_peer: DEFAULT_MAX_CONTROL_CALLS_PER_PEER,
+            max_bulk_calls_per_peer: DEFAULT_MAX_BULK_CALLS_PER_PEER,
             socket_buffer_bytes: DEFAULT_SOCKET_BUFFER_BYTES,
             dscp: DEFAULT_DSCP_CS6,
             control_idle_timeout: DEFAULT_CONTROL_IDLE_TIMEOUT,
@@ -291,6 +325,68 @@ impl QuicConfig {
     pub fn with_cluster_name(mut self, cluster_name: impl Into<String>) -> Self {
         self.cluster_name = cluster_name.into();
         self
+    }
+
+    /// Sets the node name advertised in handshakes.
+    #[must_use]
+    pub fn with_node_name(mut self, node_name: impl Into<String>) -> Self {
+        self.node_name = node_name.into();
+        self
+    }
+
+    /// Sets the cluster uuid known at start (empty when the node has none yet).
+    #[must_use]
+    pub fn with_cluster_uuid(self, cluster_uuid: impl Into<String>) -> Self {
+        self.cluster_uuid.set(cluster_uuid);
+        self
+    }
+
+    /// Sets the address and ports other nodes use to reach this node. `None` ports keep the
+    /// bound ports.
+    #[must_use]
+    pub fn with_advertised(
+        mut self,
+        ip: IpAddr,
+        control_port: Option<u16>,
+        data_port: Option<u16>,
+    ) -> Self {
+        self.advertise_ip = Some(ip);
+        self.advertise_control_port = control_port;
+        self.advertise_data_port = data_port;
+        self
+    }
+
+    /// Sets the time allowed to open one connection to a peer.
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets the per-peer limits of concurrent control and bulk calls.
+    #[must_use]
+    pub const fn with_call_limits(mut self, control: usize, bulk: usize) -> Self {
+        self.max_control_calls_per_peer = control;
+        self.max_bulk_calls_per_peer = bulk;
+        self
+    }
+
+    /// Returns the control address other nodes should use, given the bound address.
+    #[must_use]
+    pub fn advertised_control_addr(&self, bound: SocketAddr) -> SocketAddr {
+        SocketAddr::new(
+            self.advertise_ip.unwrap_or_else(|| bound.ip()),
+            self.advertise_control_port.unwrap_or_else(|| bound.port()),
+        )
+    }
+
+    /// Returns the data address other nodes should use, given the bound address.
+    #[must_use]
+    pub fn advertised_data_addr(&self, bound: SocketAddr) -> SocketAddr {
+        SocketAddr::new(
+            self.advertise_ip.unwrap_or_else(|| bound.ip()),
+            self.advertise_data_port.unwrap_or_else(|| bound.port()),
+        )
     }
 
     /// Sets the advertised feature capabilities.
@@ -479,6 +575,7 @@ pub struct QuicTlsConfig {
     server_name: String,
     hot_certs: Arc<HotReloadTransportCerts>,
     mtls_allowlist: Option<TransportDnAllowlist>,
+    accept_any_peer: bool,
 }
 
 impl Clone for QuicTlsConfig {
@@ -490,6 +587,7 @@ impl Clone for QuicTlsConfig {
             server_name: self.server_name.clone(),
             hot_certs: Arc::clone(&self.hot_certs),
             mtls_allowlist: self.mtls_allowlist.clone(),
+            accept_any_peer: self.accept_any_peer,
         }
     }
 }
@@ -501,6 +599,7 @@ impl std::fmt::Debug for QuicTlsConfig {
             .field("roots_len", &self.roots.roots.len())
             .field("server_name", &self.server_name)
             .field("mtls_enabled", &self.mtls_allowlist.is_some())
+            .field("accept_any_peer", &self.accept_any_peer)
             .field("cert_generation", &self.hot_certs.generation())
             .finish_non_exhaustive()
     }
@@ -564,7 +663,55 @@ impl QuicTlsConfig {
             server_name,
             hot_certs,
             mtls_allowlist: None,
+            accept_any_peer: false,
         })
+    }
+
+    /// Builds the explicit "no TLS files configured" mode: this node makes its own self-signed
+    /// certificate and accepts the certificate of any peer. Traffic is encrypted but peers are
+    /// not authenticated. The caller must choose this mode deliberately; it is never a fallback.
+    pub fn self_signed_accept_any_peer(server_name: impl Into<String>) -> QuorixResult<Self> {
+        use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+
+        let server_name = server_name.into();
+        if server_name.trim().is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "TLS server_name cannot be empty".to_owned(),
+            });
+        }
+        let certgen =
+            |err: rcgen::Error| tls_error(format!("self-signed certificate failed: {err}"));
+        let key = KeyPair::generate().map_err(certgen)?;
+        let mut names = vec![server_name.clone()];
+        if server_name != "localhost" {
+            names.push("localhost".to_owned());
+        }
+        let mut params = CertificateParams::new(names).map_err(certgen)?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "quorix node");
+        params.distinguished_name = dn;
+        let cert = params.self_signed(&key).map_err(certgen)?;
+        let cert_chain = vec![cert.der().clone()];
+        let private_key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let hot_certs = Arc::new(HotReloadTransportCerts::from_der(
+            cert_chain.clone(),
+            private_key.clone_key(),
+        )?);
+        Ok(Self {
+            cert_chain,
+            private_key,
+            roots: RootCertStore::empty(),
+            server_name,
+            hot_certs,
+            mtls_allowlist: None,
+            accept_any_peer: true,
+        })
+    }
+
+    /// Returns `true` when this node accepts the certificate of any peer.
+    #[must_use]
+    pub const fn accepts_any_peer(&self) -> bool {
+        self.accept_any_peer
     }
 
     /// Builds a mandatory mTLS configuration enforcing CA chain + `allowlist` DN/SAN matching
@@ -664,6 +811,13 @@ impl QuicTlsConfig {
                 .with_client_cert_resolver(
                     Arc::clone(&self.hot_certs) as Arc<dyn rustls::client::ResolvesClientCert>
                 )
+        } else if self.accept_any_peer {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(
+                    crate::mtls::AcceptAnyServerCertVerifier::new(provider),
+                ))
+                .with_no_client_auth()
         } else {
             builder
                 .with_root_certificates(self.roots.clone())

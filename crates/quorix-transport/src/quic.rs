@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,11 @@ use crate::negotiation::{
     HelloCapabilities, HelloIdentity, negotiate_link, validate_cluster_version,
 };
 use crate::network::{PeerCapabilities, QuorixNetwork, SearchStreamReceiver, SegmentChunkStream};
+use crate::node_call::{
+    CallAttemptError, CallClass, CallRead, CallWrite, ConnectBackoff, NodeCallContext,
+    NodeCallError, NodeCallRequest, NodeCallResponse, NodeCallServer, PeerCallLimits,
+    run_client_call, serve_node_call,
+};
 use crate::proto_codec::{
     HelloRequest, HelloResponse, SegmentFetchRequest, TransportSearchRequest, decode_message,
     encode_message,
@@ -115,6 +120,14 @@ pub trait QuicServerHandler: Send + Sync {
         req: SegmentFetchRequest,
         mapping_version: u64,
     ) -> BoxFuture<'_, QuorixResult<Vec<SegmentChunkBlock>>>;
+
+    /// Handles a streamed node call. The call carries the method, header, request body stream,
+    /// deadline, the calling node and a sender for the answer. Returning `Ok(())` ends the
+    /// answer; an error is sent to the caller as a typed error. The default refuses the call.
+    fn handle_node_call(&self, call: NodeCallContext) -> BoxFuture<'_, Result<(), NodeCallError>> {
+        let method = call.method;
+        Box::pin(async move { Err(NodeCallError::unsupported_method(&method)) })
+    }
 }
 
 /// Minimal echo handler useful for smoke tests and default bindings.
@@ -202,6 +215,9 @@ fn decrement_active(counter: &AtomicU64) {
 struct PeerAddresses {
     control: SocketAddr,
     data: SocketAddr,
+    /// Changes whenever the peer is registered again; background tasks of an older
+    /// registration stop.
+    generation: u64,
 }
 
 impl PeerAddresses {
@@ -215,6 +231,9 @@ impl PeerAddresses {
 
 struct PooledConnection {
     slot: tokio::sync::Mutex<Option<Connection>>,
+    /// Address the connection in `slot` was opened to.
+    connected_to: Mutex<Option<SocketAddr>>,
+    backoff: ConnectBackoff,
     last_used: Mutex<Instant>,
     in_flight: AtomicU64,
 }
@@ -223,6 +242,8 @@ impl PooledConnection {
     fn new() -> Self {
         Self {
             slot: tokio::sync::Mutex::new(None),
+            connected_to: Mutex::new(None),
+            backoff: ConnectBackoff::default(),
             last_used: Mutex::new(Instant::now()),
             in_flight: AtomicU64::new(0),
         }
@@ -270,6 +291,8 @@ struct ConnectionPool {
     peers: Arc<RwLock<HashMap<NodeId, PeerAddresses>>>,
     entries: tokio::sync::Mutex<HashMap<NodeId, Arc<PooledConnection>>>,
     metrics: Arc<PlaneMetrics>,
+    connect_timeout: Duration,
+    stopped: AtomicBool,
 }
 
 impl ConnectionPool {
@@ -280,6 +303,7 @@ impl ConnectionPool {
         server_name: String,
         peers: Arc<RwLock<HashMap<NodeId, PeerAddresses>>>,
         metrics: Arc<PlaneMetrics>,
+        connect_timeout: Duration,
     ) -> Self {
         Self {
             plane,
@@ -289,6 +313,8 @@ impl ConnectionPool {
             peers,
             entries: tokio::sync::Mutex::new(HashMap::new()),
             metrics,
+            connect_timeout,
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -315,6 +341,15 @@ impl ConnectionPool {
     }
 
     async fn acquire(&self, peer: &NodeId) -> QuorixResult<ConnectionLease> {
+        self.acquire_with(peer, false).await
+    }
+
+    /// Like [`Self::acquire`], but fails at once while the peer is in reconnect backoff.
+    async fn acquire_gated(&self, peer: &NodeId) -> QuorixResult<ConnectionLease> {
+        self.acquire_with(peer, true).await
+    }
+
+    async fn acquire_with(&self, peer: &NodeId, gated: bool) -> QuorixResult<ConnectionLease> {
         let addr = self.peer_addr(peer)?;
         let entry = self.entry(peer).await;
 
@@ -323,7 +358,7 @@ impl ConnectionPool {
         entry.in_flight.fetch_add(1, Ordering::AcqRel);
         entry.touch();
 
-        let result = self.ensure_live_connection(&entry, addr).await;
+        let result = self.ensure_live_connection(&entry, addr, gated).await;
         match result {
             Ok(connection) => Ok(ConnectionLease { entry, connection }),
             Err(err) => {
@@ -338,28 +373,87 @@ impl ConnectionPool {
         &self,
         entry: &PooledConnection,
         addr: SocketAddr,
+        gated: bool,
     ) -> QuorixResult<Connection> {
         let mut slot = entry.slot.lock().await;
+        let connected_to = *entry
+            .connected_to
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = slot.as_ref()
             && existing.close_reason().is_none()
+            && connected_to == Some(addr)
         {
             return Ok(existing.clone());
         }
-        if slot.is_some() {
+        if let Some(old) = slot.take() {
+            // Closed, or opened to an address the peer no longer has.
+            if old.close_reason().is_none() {
+                old.close(VarInt::from_u32(0), b"peer-address-changed");
+            }
             decrement_active(&self.metrics.active_connections);
-            *slot = None;
+        }
+        if gated && let Some(left) = entry.backoff.remaining() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!("peer {addr} is unreachable, next connect attempt in {left:?}"),
+            });
         }
 
-        let connecting = self
-            .endpoint
-            .connect_with(self.client_config.clone(), addr, &self.server_name)
-            .map_err(connect_error)?;
-        let connection = connecting.await.map_err(connect_error)?;
+        let connection = match self.connect(addr).await {
+            Ok(connection) => {
+                entry.backoff.record_success();
+                connection
+            }
+            Err(err) => {
+                entry.backoff.record_failure();
+                return Err(err);
+            }
+        };
+        *entry
+            .connected_to
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(addr);
         *slot = Some(connection.clone());
         self.metrics
             .active_connections
             .fetch_add(1, Ordering::Release);
         Ok(connection)
+    }
+
+    async fn connect(&self, addr: SocketAddr) -> QuorixResult<Connection> {
+        let connecting = self
+            .endpoint
+            .connect_with(self.client_config.clone(), addr, &self.server_name)
+            .map_err(connect_error)?;
+        match tokio::time::timeout(self.connect_timeout, connecting).await {
+            Ok(connection) => connection.map_err(connect_error),
+            Err(_) => Err(QuorixError::Timeout {
+                reason: format!(
+                    "QUIC connect to {addr} timed out after {:?}",
+                    self.connect_timeout
+                ),
+            }),
+        }
+    }
+
+    /// Closes and forgets the connection to `peer`.
+    async fn drop_peer(&self, peer: &NodeId) {
+        let entry = self.entries.lock().await.remove(peer);
+        if let Some(entry) = entry {
+            let mut slot = entry.slot.lock().await;
+            if let Some(connection) = slot.take() {
+                connection.close(VarInt::from_u32(0), b"peer-removed");
+                decrement_active(&self.metrics.active_connections);
+            }
+        }
+    }
+
+    /// Time until the next connect attempt to `peer` is allowed.
+    async fn retry_in(&self, peer: &NodeId) -> Duration {
+        let entry = self.entries.lock().await.get(peer).cloned();
+        entry
+            .and_then(|entry| entry.backoff.remaining())
+            .unwrap_or(Duration::ZERO)
     }
 
     async fn reap_idle(&self, idle_timeout: Duration) {
@@ -389,6 +483,7 @@ impl ConnectionPool {
     }
 
     async fn stop_all(&self) {
+        self.stopped.store(true, Ordering::Release);
         let entries: Vec<Arc<PooledConnection>> = {
             let map = self.entries.lock().await;
             map.values().cloned().collect()
@@ -405,6 +500,7 @@ impl ConnectionPool {
 
 struct ServerContext {
     handler: Arc<dyn QuicServerHandler>,
+    calls: Arc<NodeCallServer>,
     identity: HelloIdentity,
     metrics: [Arc<PlaneMetrics>; 3],
     mapping_version: Arc<AtomicU64>,
@@ -495,6 +591,9 @@ pub struct QuicTransport {
     client_configs: [quinn::ClientConfig; 3],
     mapping_version: Arc<AtomicU64>,
     capabilities_cache: Mutex<HashMap<NodeId, PeerCapabilities>>,
+    identity: HelloIdentity,
+    call_limits: Mutex<HashMap<NodeId, Arc<PeerCallLimits>>>,
+    next_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for QuicTransport {
@@ -703,11 +802,16 @@ where
             "QUIC stream frame length {frame_len} exceeds maximum {MAX_STREAM_FRAME_LEN}"
         )));
     }
-    let mut frame_buf = vec![0u8; frame_len];
-    reader
-        .read_exact(&mut frame_buf)
+    // Grow with the bytes that arrive instead of trusting the length field.
+    let mut frame_buf = Vec::with_capacity(frame_len.min(64 * 1024));
+    (&mut *reader)
+        .take(frame_len as u64)
+        .read_to_end(&mut frame_buf)
         .await
         .map_err(|err| io_error(format!("truncated QUIC stream frame payload: {err}")))?;
+    if frame_buf.len() != frame_len {
+        return Err(io_error("truncated QUIC stream frame payload"));
+    }
     metrics.bytes_recv.fetch_add(
         (STREAM_LENGTH_PREFIX_LEN + frame_len) as u64,
         Ordering::Relaxed,
@@ -768,6 +872,8 @@ impl QuicTransport {
     ) -> QuorixResult<Arc<Self>> {
         let server_name = tls.server_name().to_owned();
         let tls_policy = tls.policy();
+        let mtls_enabled = tls.mtls_enabled();
+        let identity = HelloIdentity::from_config(&config);
 
         let control_server_rustls = tls.build_server_config(&[CONTROL_ALPN])?;
         let data_server_rustls = tls.build_server_config(&[SEARCH_ALPN, BULK_ALPN])?;
@@ -846,6 +952,7 @@ impl QuicTransport {
             server_name.clone(),
             Arc::clone(&peers),
             Arc::clone(&metrics[Plane::Control as usize]),
+            config.connect_timeout,
         ));
         let search_pool = Arc::new(ConnectionPool::new(
             Plane::Search,
@@ -854,6 +961,7 @@ impl QuicTransport {
             server_name.clone(),
             Arc::clone(&peers),
             Arc::clone(&metrics[Plane::Search as usize]),
+            config.connect_timeout,
         ));
         let bulk_pool = Arc::new(ConnectionPool::new(
             Plane::Bulk,
@@ -862,6 +970,7 @@ impl QuicTransport {
             server_name.clone(),
             Arc::clone(&peers),
             Arc::clone(&metrics[Plane::Bulk as usize]),
+            config.connect_timeout,
         ));
 
         let mapping_version = Arc::new(AtomicU64::new(config.mapping_version));
@@ -887,11 +996,22 @@ impl QuicTransport {
             client_configs: [control_client, search_client, bulk_client],
             mapping_version: Arc::clone(&mapping_version),
             capabilities_cache: Mutex::new(HashMap::new()),
+            identity: identity.clone(),
+            call_limits: Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(0),
         });
 
+        let calls = NodeCallServer::new(
+            Arc::clone(&handler),
+            identity.clone(),
+            mtls_enabled,
+            config.max_control_calls_per_peer,
+            config.max_bulk_calls_per_peer,
+        );
         let context = Arc::new(ServerContext {
             handler,
-            identity: HelloIdentity::from_config(&config),
+            calls,
+            identity,
             metrics: [
                 Arc::clone(&metrics[0]),
                 Arc::clone(&metrics[1]),
@@ -956,11 +1076,13 @@ impl QuicTransport {
         Ok(transport)
     }
 
-    /// Registers a peer's Plane 0 control address and Plane 1/2 data address.
+    /// Registers a peer's Plane 0 control address and Plane 1/2 data address, or replaces the
+    /// addresses of a known peer. Connections to an old address are closed on their next use.
     ///
-    /// Spawns an eager background connection attempt on Plane 0 so the
-    /// persistent control connection is ready before the first heartbeat.
+    /// Starts a background task that keeps the Plane 0 connection open and reconnects with
+    /// backoff and jitter after a failure.
     pub fn register_peer(&self, peer: NodeId, control_addr: SocketAddr, data_addr: SocketAddr) {
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.peers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -969,19 +1091,168 @@ impl QuicTransport {
                 PeerAddresses {
                     control: control_addr,
                     data: data_addr,
+                    generation,
                 },
             );
         self.capabilities_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&peer);
+        self.call_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(peer.clone())
+            .or_insert_with(|| {
+                PeerCallLimits::new(
+                    self.config.max_control_calls_per_peer,
+                    self.config.max_bulk_calls_per_peer,
+                )
+            });
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let pool = Arc::clone(&self.control_pool);
+            let peers = Arc::clone(&self.peers);
+            handle.spawn(keep_control_connected(pool, peers, peer, generation));
+        }
+    }
+
+    /// Forgets a peer: closes its connections and fails calls that wait for it.
+    pub fn remove_peer(&self, peer: &NodeId) {
+        self.peers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(peer);
+        self.capabilities_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(peer);
+        if let Some(limits) = self
+            .call_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(peer)
+        {
+            limits.close();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pools = [
+                Arc::clone(&self.control_pool),
+                Arc::clone(&self.search_pool),
+                Arc::clone(&self.bulk_pool),
+            ];
+            let peer = peer.clone();
             handle.spawn(async move {
-                let _ = pool.acquire(&peer).await;
+                for pool in pools {
+                    pool.drop_peer(&peer).await;
+                }
             });
         }
+    }
+
+    /// Returns the registered control and data addresses of `peer`.
+    #[must_use]
+    pub fn peer_addresses(&self, peer: &NodeId) -> Option<(SocketAddr, SocketAddr)> {
+        self.peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(peer)
+            .map(|addresses| (addresses.control, addresses.data))
+    }
+
+    /// Returns the control address other nodes should use to reach this node.
+    #[must_use]
+    pub fn advertised_control_addr(&self) -> SocketAddr {
+        self.config.advertised_control_addr(self.control_addr)
+    }
+
+    /// Returns the data address other nodes should use to reach this node.
+    #[must_use]
+    pub fn advertised_data_addr(&self) -> SocketAddr {
+        self.config.advertised_data_addr(self.data_addr)
+    }
+
+    /// Sets the cluster uuid this node sends in handshakes and calls.
+    pub fn set_cluster_uuid(&self, cluster_uuid: &str) {
+        self.config.cluster_uuid.set(cluster_uuid);
+    }
+
+    /// Starts a node call. While nothing has been sent, the request is returned in the error so
+    /// that the caller may try another route.
+    pub async fn node_call_attempt(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> Result<NodeCallResponse, CallAttemptError> {
+        let unsent = |error: NodeCallError, request: NodeCallRequest| CallAttemptError {
+            error,
+            request: Some(Box::new(request)),
+        };
+        let deadline = match request.validate() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                return Err(CallAttemptError {
+                    error,
+                    request: None,
+                });
+            }
+        };
+        let class = request.class;
+        let limits = self
+            .call_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .cloned();
+        let Some(limits) = limits else {
+            return Err(unsent(
+                NodeCallError::unreachable(format!(
+                    "no transport address registered for peer {peer}"
+                )),
+                request,
+            ));
+        };
+        let permit = match limits.acquire(class, deadline).await {
+            Ok(permit) => permit,
+            Err(error) => return Err(unsent(error, request)),
+        };
+        let pool = match class {
+            CallClass::Control => &self.control_pool,
+            CallClass::Bulk => &self.bulk_pool,
+        };
+        let lease = match tokio::time::timeout_at(deadline, pool.acquire_gated(&peer)).await {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(err)) => {
+                let reason = NodeCallError::from_quorix(&err, false).reason;
+                return Err(unsent(NodeCallError::unreachable(reason), request));
+            }
+            Err(_) => return Err(unsent(NodeCallError::timed_out(false), request)),
+        };
+        let (send, recv) = match tokio::time::timeout_at(deadline, lease.connection().open_bi())
+            .await
+        {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(err)) => {
+                return Err(unsent(
+                    NodeCallError::unreachable(format!("QUIC stream could not be opened: {err}")),
+                    request,
+                ));
+            }
+            Err(_) => return Err(unsent(NodeCallError::timed_out(false), request)),
+        };
+        run_client_call(
+            CallRead::Quic(recv),
+            CallWrite::Quic(send),
+            &self.identity,
+            &peer,
+            request,
+            deadline,
+            Box::new((permit, lease)),
+        )
+        .await
+        .map_err(|error| CallAttemptError {
+            error,
+            request: None,
+        })
     }
 
     /// Returns the bound Plane 0 control UDP address.
@@ -1263,7 +1534,12 @@ impl QuicTransport {
                 &self.server_name,
             )
             .map_err(connect_error)?;
-        let connection = connecting.await.map_err(connect_error)?;
+        let connection = tokio::time::timeout(self.config.connect_timeout, connecting)
+            .await
+            .map_err(|_| QuorixError::Timeout {
+                reason: format!("QUIC connect to {addr} timed out"),
+            })?
+            .map_err(connect_error)?;
         let alpn = negotiated_alpn(&connection)
             .ok_or_else(|| protocol_error("peer did not negotiate an ALPN protocol"))?;
         connection.close(VarInt::from_u32(0), b"alpn-probe");
@@ -1297,6 +1573,38 @@ impl QuicTransport {
                 let connection = connecting.await.map_err(connect_error)?;
                 connection.close(VarInt::from_u32(0), b"zero-rtt-probe");
                 Ok(false)
+            }
+        }
+    }
+}
+
+/// Keeps the Plane 0 connection to a peer open. Stops when the peer is removed, registered
+/// again or the transport is shut down.
+async fn keep_control_connected(
+    pool: Arc<ConnectionPool>,
+    peers: Arc<RwLock<HashMap<NodeId, PeerAddresses>>>,
+    peer: NodeId,
+    generation: u64,
+) {
+    const MIN_PAUSE: Duration = Duration::from_millis(100);
+    loop {
+        let current = peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .is_some_and(|addresses| addresses.generation == generation);
+        if !current || pool.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        match pool.acquire_gated(&peer).await {
+            Ok(lease) => {
+                let connection = lease.connection().clone();
+                drop(lease);
+                connection.closed().await;
+                tokio::time::sleep(MIN_PAUSE).await;
+            }
+            Err(_) => {
+                tokio::time::sleep(pool.retry_in(&peer).await.max(MIN_PAUSE)).await;
             }
         }
     }
@@ -1342,6 +1650,19 @@ async fn handle_control_stream(
             return Err(err);
         }
     };
+
+    if request.header.opcode == RpcOpcode::NodeCall {
+        serve_node_call(
+            Arc::clone(&ctx.calls),
+            Plane::Control,
+            request,
+            CallRead::Quic(recv),
+            CallWrite::Quic(send),
+            connection.remote_address(),
+        )
+        .await;
+        return Ok(());
+    }
 
     let response = if request.header.opcode == RpcOpcode::Hello {
         hello_response_frame(&request, &ctx.identity)
@@ -1403,6 +1724,19 @@ async fn handle_data_stream(
             return Err(err);
         }
     };
+
+    if plane == Plane::Bulk && request.header.opcode == RpcOpcode::NodeCall {
+        serve_node_call(
+            Arc::clone(&ctx.calls),
+            Plane::Bulk,
+            request,
+            CallRead::Quic(recv),
+            CallWrite::Quic(send),
+            connection.remote_address(),
+        )
+        .await;
+        return Ok(());
+    }
 
     let outcome: QuorixResult<()> = match plane {
         Plane::Search => {
@@ -1571,6 +1905,18 @@ async fn handle_bulk_request(
 }
 
 impl QuorixNetwork for QuicTransport {
+    fn node_call(
+        &self,
+        peer: NodeId,
+        request: NodeCallRequest,
+    ) -> BoxFuture<'_, Result<NodeCallResponse, NodeCallError>> {
+        Box::pin(async move {
+            self.node_call_attempt(peer, request)
+                .await
+                .map_err(|attempt| attempt.error)
+        })
+    }
+
     fn peer_capabilities(&self, peer: NodeId) -> BoxFuture<'_, QuorixResult<PeerCapabilities>> {
         Box::pin(async move {
             let cached = self
