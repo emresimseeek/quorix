@@ -13,6 +13,20 @@ use quorix_query::{
 };
 use serde_json::Value;
 
+/// Hidden keyword field that holds the routing a document of a join index was written with.
+pub(crate) const ROUTING_FIELD: &str = "_quorix_routing";
+
+/// The routing the document `doc` of `segment` was written with.
+pub(crate) fn routing_of(
+    segment: &dyn quorix_index::SegmentReader,
+    doc: u32,
+    sec: &quorix_common::SecurityContext,
+) -> Option<String> {
+    let fid = segment.field_id_by_name(ROUTING_FIELD, sec)?;
+    let terms = segment.doc_values(fid, sec)?.doc_terms(doc).ok()?;
+    String::from_utf8(terms.into_iter().next()?).ok()
+}
+
 /// Name of the hidden field that links the documents of `parent` relation.
 pub(crate) fn link_field(join_field: &str, parent: &str) -> String {
     format!("{join_field}#{parent}")
@@ -283,4 +297,26 @@ pub(crate) fn resolve_parent_id(mapping: &IndexMapping, q: &ParentIdQuery) -> Qu
         filter: vec![term(name.to_owned(), &q.type_name, 1.0)],
         ..BoolQuery::default()
     }))
+}
+
+/// Adds `_routing` to the hits of a search over join indices.
+pub(crate) fn populate_routing(
+    scope: &crate::engine::SearchScope,
+    result: &mut crate::engine::EngineSearchResult,
+    sec: &quorix_common::SecurityContext,
+) {
+    for (pos, hit) in result.response.hits.iter().enumerate() {
+        let Some(segment) = scope.snapshot.segments.get(hit.segment_index) else {
+            continue;
+        };
+        let Some(routing) = routing_of(segment.as_ref(), hit.doc_id, sec) else {
+            continue;
+        };
+        if result.hit_extras.len() <= pos {
+            result.hit_extras.resize_with(pos + 1, || None);
+        }
+        result.hit_extras[pos]
+            .get_or_insert_with(serde_json::Map::new)
+            .insert("_routing".to_owned(), Value::String(routing));
+    }
 }

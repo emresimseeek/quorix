@@ -577,6 +577,8 @@ pub struct DocSnapshot {
     pub primary_term: u64,
     /// Raw canonical UTF-8 JSON `_source`.
     pub source: Bytes,
+    /// `_routing` a document of a join index was written with.
+    pub routing: Option<String>,
 }
 
 /// `POST /{index}/_update/{id}` request payload (raw JSON sub-objects).
@@ -902,6 +904,7 @@ const LIVE_DOCS_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) struct PendingDoc {
     pub(crate) source: Bytes,
+    pub(crate) routing: Option<String>,
 }
 
 pub(crate) struct SegmentEntry {
@@ -1143,6 +1146,8 @@ pub(crate) struct ShardState {
     pub(crate) commit_pending: bool,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
+    /// Routing of the write that holds the shard lock; join indices keep it with the document.
+    pub(crate) routing_hint: Option<String>,
 }
 
 pub(crate) struct IndexShard {
@@ -3806,6 +3811,7 @@ impl SingleNodeEngine {
                 durable_seq_floor: -1,
                 commit_pending: false,
                 last_live_docs_commit: Instant::now(),
+                routing_hint: None,
             }),
             readers,
             has_unrefreshed_writes: std::sync::atomic::AtomicBool::new(false),
@@ -6518,6 +6524,7 @@ impl SingleNodeEngine {
                             out.id.clone(),
                             PendingDoc {
                                 source: shared.slice(range),
+                                routing: None,
                             },
                         );
                     }
@@ -6936,6 +6943,7 @@ impl SingleNodeEngine {
                     opts.routing.as_deref(),
                 )?;
                 let defer_wal = wal_batch.is_some();
+                guard.routing_hint.clone_from(&opts.routing);
                 let outcome = self.write_locked_inner(
                     &target_shard,
                     &mut guard,
@@ -7161,6 +7169,7 @@ impl SingleNodeEngine {
         persist_wal: bool,
         forced_seq_no: Option<SeqNo>,
     ) -> QuorixResult<WriteOutcome> {
+        let routing = state.routing_hint.take();
         // 1. Dynamic / strict mapping preparation.
         let has_nested = mapping_has_nested_fields(&state.metadata.mapping);
         let (parent_canonical_owned, extracted_nested_children) = if has_nested {
@@ -7279,6 +7288,13 @@ impl SingleNodeEngine {
                     DwptFieldValue::Keyword(value.as_str()),
                 ));
             }
+            if let Some(routing) = routing.as_deref() {
+                fields.push((
+                    registry.get_or_assign(crate::join_field::ROUTING_FIELD),
+                    crate::join_field::ROUTING_FIELD,
+                    DwptFieldValue::Keyword(routing),
+                ));
+            }
         }
         if has_nested {
             let root_fid = shard
@@ -7389,6 +7405,7 @@ impl SingleNodeEngine {
             res.id.clone(),
             PendingDoc {
                 source: Bytes::copy_from_slice(canonical),
+                routing: routing.clone(),
             },
         );
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
@@ -7565,6 +7582,11 @@ impl SingleNodeEngine {
 
         let unrestricted = SecurityContext::unrestricted();
         let existing = Self::read_locked(&shard, state, id, true, &unrestricted)?;
+        // An update keeps the routing of the document unless the request names one.
+        let update_routing = opts
+            .routing
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()));
         let (outcome, snapshot_source): (WriteOutcome, Vec<u8>) = match existing {
             None => {
                 let upsert_source: Vec<u8> = if request.scripted_upsert
@@ -7620,6 +7642,7 @@ impl SingleNodeEngine {
                         doc_id: id.to_owned(),
                     });
                 };
+                state.routing_hint.clone_from(&update_routing);
                 let out = self.write_locked(
                     &shard,
                     state,
@@ -7704,6 +7727,7 @@ impl SingleNodeEngine {
                                 let updated = mutation
                                     .updated_source
                                     .unwrap_or_else(|| current.source.to_vec());
+                                state.routing_hint.clone_from(&update_routing);
                                 let out = self.write_locked(
                                     &shard,
                                     state,
@@ -7752,6 +7776,7 @@ impl SingleNodeEngine {
                             if_seq_no: current.seq_no,
                             if_primary_term: current.primary_term,
                         };
+                        state.routing_hint.clone_from(&update_routing);
                         let out = self.write_locked(
                             &shard,
                             state,
@@ -7777,6 +7802,7 @@ impl SingleNodeEngine {
             seq_no: outcome.seq_no,
             primary_term: outcome.primary_term,
             source: Bytes::from(snapshot_source),
+            routing: update_routing,
         };
         Ok((
             WriteOutcome {
@@ -7853,16 +7879,18 @@ impl SingleNodeEngine {
             if entry.deleted {
                 return Ok(None);
             }
-            let snapshot = |source: Bytes| DocSnapshot {
+            let snapshot = |source: Bytes, routing: Option<String>| DocSnapshot {
                 index: shard.name.clone(),
                 id: id.to_owned(),
                 version: entry.version,
                 seq_no: entry.seq_no.as_i64(),
                 primary_term: entry.primary_term.as_u64(),
                 source,
+                routing,
             };
             if let Some(pending) = state.pending.get(id) {
-                return Ok(realtime.then(|| snapshot(pending.source.clone())));
+                return Ok(realtime
+                    .then(|| snapshot(pending.source.clone(), pending.routing.clone())));
             }
             let (Some(ulid), Some(doc_id)) = (entry.segment_ulid, entry.doc_id) else {
                 return Ok(None);
@@ -7882,7 +7910,12 @@ impl SingleNodeEngine {
             };
             let ids = [doc_id];
             let fetched = block_on_ready(reader.fetch_stored_sources(&ids, sec))?;
-            return Ok(fetched.into_iter().next().flatten().map(snapshot));
+            let routing = crate::join_field::routing_of(&*reader, doc_id, sec);
+            return Ok(fetched
+                .into_iter()
+                .next()
+                .flatten()
+                .map(|source| snapshot(source, routing)));
         }
 
         // Fallback for segments recovered from disk before LiveVersionMap contains this _id.
@@ -7903,6 +7936,7 @@ impl SingleNodeEngine {
         };
         let ids = [found.doc_id];
         let fetched = block_on_ready(reader.fetch_stored_sources(&ids, sec))?;
+        let routing = crate::join_field::routing_of(&*reader, found.doc_id, sec);
         Ok(fetched
             .into_iter()
             .next()
@@ -7914,6 +7948,7 @@ impl SingleNodeEngine {
                 seq_no: found.seq_no.as_i64(),
                 primary_term: found.primary_term.as_u64(),
                 source,
+                routing,
             }))
     }
 

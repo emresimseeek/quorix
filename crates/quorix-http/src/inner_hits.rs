@@ -340,11 +340,21 @@ impl<'a> Run<'a> {
                     .stored_fields
                     .as_deref()
                     .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_");
-                if matches!(def.kind, InnerHitKind::HasChild { .. })
-                    && !stored_none
-                    && let Some(routing) = prepared.routing(hit.doc_id)
-                {
-                    map.insert("_routing".to_owned(), Value::String(routing.to_owned()));
+                if !stored_none {
+                    let stored = self
+                        .scope
+                        .snapshot
+                        .segments
+                        .get(hit.segment_index)
+                        .and_then(|seg| {
+                            crate::join_field::routing_of(seg.as_ref(), hit.doc_id, self.sec)
+                        });
+                    let derived = matches!(def.kind, InnerHitKind::HasChild { .. })
+                        .then(|| prepared.routing(hit.doc_id).map(str::to_owned))
+                        .flatten();
+                    if let Some(routing) = stored.or(derived) {
+                        map.insert("_routing".to_owned(), Value::String(routing));
+                    }
                 }
                 if parsed.version || parsed.seq_no_primary_term {
                     let entry = self.engine.hit_version(self.scope, hit, self.sec);

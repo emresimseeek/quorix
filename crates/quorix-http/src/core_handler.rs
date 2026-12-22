@@ -265,6 +265,10 @@ fn write_get_doc(out: &mut Vec<u8>, snap: &DocSnapshot, source: Option<&Bytes>) 
     crate::json_out::write_i64(out, snap.seq_no);
     out.extend_from_slice(b",\"_primary_term\":");
     write_u64(out, snap.primary_term);
+    if let Some(routing) = &snap.routing {
+        out.extend_from_slice(b",\"_routing\":");
+        write_json_str(out, routing);
+    }
     out.extend_from_slice(b",\"found\":true");
     if let Some(source) = source {
         out.extend_from_slice(b",\"_source\":");
@@ -1753,6 +1757,7 @@ impl SearchRun<'_> {
                 .map_err(|err| run.fetch_failed(err))?;
         }
         engine.populate_ignored_metadata(scope, &mut result, sec);
+        crate::join_field::populate_routing(scope, &mut result, sec);
         if !parsed.fetch_fields.is_empty() {
             let skip = request.derived.keys().map(String::as_str).collect();
             crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)
