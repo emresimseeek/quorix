@@ -557,6 +557,7 @@ fn ubi_request_and_response_tagging() {
 #[test]
 fn top_queries_tracker_ranks_and_bounds_window() {
     let tracker = TopQueriesTracker::new(2, 60_000);
+    // An explicit range: without one the tracker drops what is older than its window.
     let now = 1_700_000_000_000u64;
 
     for (lat, cpu, mem) in [(100, 500, 1024), (500, 200, 4096), (300, 900, 2048)] {
@@ -576,16 +577,35 @@ fn top_queries_tracker_ranks_and_bounds_window() {
     }
 
     assert_eq!(tracker.total_recorded(), 3);
-    let top_lat = tracker.top_queries(TopQueryMetricType::Latency, None, None);
+    let top_lat = tracker.top_queries(TopQueryMetricType::Latency, Some(now), Some(now));
     assert_eq!(top_lat.len(), 2);
     assert_eq!(top_lat[0].measurements.latency_ns, 500);
     assert_eq!(top_lat[1].measurements.latency_ns, 300);
 
-    let top_cpu = tracker.top_queries(TopQueryMetricType::Cpu, None, None);
+    let top_cpu = tracker.top_queries(TopQueryMetricType::Cpu, Some(now), Some(now));
     assert_eq!(top_cpu[0].measurements.cpu_ns, 900);
     assert_eq!(top_cpu[1].measurements.cpu_ns, 500);
 
-    let top_mem = tracker.top_queries(TopQueryMetricType::Memory, None, None);
+    let top_mem = tracker.top_queries(TopQueryMetricType::Memory, Some(now), Some(now));
     assert_eq!(top_mem[0].measurements.memory_bytes, 4096);
     assert_eq!(top_mem[1].measurements.memory_bytes, 2048);
+
+    // An observation one window later pushes the older ones out.
+    let later = now + 60_001;
+    tracker.record(QueryObservation {
+        timestamp_ms: later,
+        indices: vec!["idx".to_owned()],
+        search_type: "query_then_fetch".to_owned(),
+        node_id: "node-1".to_owned(),
+        total_shards: 1,
+        source: None,
+        measurements: QueryMeasurements {
+            latency_ns: 900,
+            cpu_ns: 1000,
+            memory_bytes: 8192,
+        },
+    });
+    let kept = tracker.top_queries(TopQueryMetricType::Latency, Some(now), Some(later));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].timestamp_ms, later);
 }

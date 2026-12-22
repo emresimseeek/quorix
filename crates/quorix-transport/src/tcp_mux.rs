@@ -1241,6 +1241,12 @@ impl TlsStream {
         loop {
             let mut progressed = false;
             let need_read = loop {
+                // What follows the handshake belongs to the connection: a fast peer sends data
+                // at once, and reading on here without taking it out would fill the plaintext
+                // buffer of the TLS session and end the connection with an error.
+                if !self.conn.is_handshaking() {
+                    break false;
+                }
                 match self
                     .read_tls_once()
                     .map_err(|err| io_error(format!("TCP+TLS handshake read failed: {err}")))?
@@ -1545,6 +1551,67 @@ pub const fn default_mux_config() -> MuxConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BULK_ALPN;
+    use crate::config::test_support::loopback_tls_config;
+
+    /// The peer finishes the handshake and sends a large request before this side looks at the
+    /// socket again.
+    #[tokio::test]
+    async fn data_that_follows_the_handshake_at_once_is_kept() {
+        const DATA: usize = 64 * 1024;
+        let tls = loopback_tls_config().expect("tls");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("address");
+        let (client_sock, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = TlsStream::new_client(
+            client_sock.expect("connect"),
+            Arc::new(tls.build_client_config(&[BULK_ALPN]).expect("client")),
+            "localhost",
+        )
+        .expect("client session");
+        let mut server = TlsStream::new_server(
+            accepted.expect("accept").0,
+            Arc::new(tls.build_server_config(&[BULK_ALPN]).expect("server")),
+        )
+        .expect("server session");
+
+        // First flight of both sides, by hand.
+        client.flush_nonblocking().expect("client hello");
+        while server.conn.wants_read() && !server.conn.wants_write() {
+            server.sock.readable().await.expect("readable");
+            server.read_tls_once().expect("client hello");
+        }
+        assert!(!server.flush_nonblocking().expect("flight").would_block);
+        client.handshake().await.expect("client handshake");
+
+        // The data follows; the server reads only when all of it waits in the socket.
+        let data = vec![7u8; DATA];
+        let mut sent = 0;
+        while sent < DATA {
+            sent += client.encrypt_plaintext(&data[sent..]).expect("encrypt");
+            while client.flush_nonblocking().expect("send").would_block {
+                client.sock.writable().await.expect("writable");
+            }
+        }
+        let mut waiting = vec![0u8; DATA];
+        while server.sock.peek(&mut waiting).await.expect("peek") < DATA {
+            tokio::task::yield_now().await;
+        }
+
+        server.handshake().await.expect("server handshake");
+        let mut received = Vec::new();
+        loop {
+            server.drain_plaintext(&mut received).expect("plaintext");
+            if received.len() >= DATA {
+                break;
+            }
+            server.sock.readable().await.expect("readable");
+            server.read_tls_once().expect("data");
+        }
+        assert_eq!(received, data);
+    }
 
     #[test]
     fn mux_frame_roundtrip_and_validation() {

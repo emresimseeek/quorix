@@ -430,7 +430,7 @@ async fn answer_that_ends_early_stops_the_body_producer() {
         });
         let req = request(CallClass::Bulk, "reject", b"").with_body_stream(body);
         let err = finish(a.call(&b, req), 16).await.expect_err("rejected");
-        assert_eq!(err.status, 429, "{kind:?}");
+        assert_eq!(err.status, 429, "{kind:?}: {err}");
         assert!(!err.may_have_executed);
         assert!(
             guard(producer).await.expect("producer"),
