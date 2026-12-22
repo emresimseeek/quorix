@@ -65,7 +65,7 @@ jobs:
     if: needs.tested.outputs.runs == '0'
     uses: ./.github/workflows/ci.yml
 
-  # PGO + BOLT optimised binaries for all four targets.
+  # PGO + BOLT optimised binaries for all three targets.
   build:
     needs: [notes, tested, checks]
     if: >-

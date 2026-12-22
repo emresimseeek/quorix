@@ -1,6 +1,6 @@
 //! Validation for the release PGO + LLVM BOLT pipeline (`cargo xtask verify-release-pipeline`).
 //!
-//! Checks the release scripts, workflow trigger/structure, macOS JIT entitlement plist,
+//! Checks the release scripts, workflow trigger/structure,
 //! portability output parsers, and runs a live portability audit against a locally built
 //! `quorix` binary when one is present.
 
@@ -11,7 +11,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const ENTITLEMENTS_REL_PATH: &str = "config/entitlements/quorix-macos.entitlements";
 const WORKFLOW_REL_PATH: &str = ".github/workflows/release-pgo-bolt.yml";
 const MAX_GLIBC: (u32, u32) = (2, 28);
 
@@ -27,11 +26,8 @@ const RELEASE_SCRIPTS: &[(&str, &[&str])] = &[
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-unknown-linux-musl",
-            "aarch64-apple-darwin",
             "-C target-cpu=x86-64-v2",
             "JEMALLOC_SYS_WITH_LG_PAGE=16",
-            "codesign",
-            "config/entitlements/quorix-macos.entitlements",
             "cargo pgo instrument build",
             "cargo pgo optimize build",
             "cargo pgo bolt build --with-pgo",
@@ -63,9 +59,6 @@ const RELEASE_SCRIPTS: &[(&str, &[&str])] = &[
             "objdump -T",
             "GLIBC_2.28",
             "zmm",
-            "otool -L",
-            "codesign -d --entitlements -",
-            "com.apple.security.cs.allow-jit",
             "statically linked",
         ],
     ),
@@ -79,44 +72,11 @@ const RELEASE_SCRIPTS: &[(&str, &[&str])] = &[
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-unknown-linux-musl",
-            "aarch64-apple-darwin",
             "manylinux_2_28",
             "SHA-256",
         ],
     ),
 ];
-
-/// Verifies entitlements XML grants `com.apple.security.cs.allow-jit` as `<true/>`.
-pub fn validate_entitlements_xml(xml: &str) -> Result<(), String> {
-    let trimmed = xml.trim();
-    if !trimmed.starts_with("<?xml") {
-        return Err("entitlements plist must start with an XML declaration".to_owned());
-    }
-    if !trimmed.contains("<plist") || !trimmed.contains("</plist>") {
-        return Err("entitlements file is missing a plist root element".to_owned());
-    }
-    if !trimmed.contains("<dict>") || !trimmed.contains("</dict>") {
-        return Err("entitlements file is missing a dictionary".to_owned());
-    }
-    let key = "<key>com.apple.security.cs.allow-jit</key>";
-    let count = trimmed.matches(key).count();
-    if count != 1 {
-        return Err(format!(
-            "entitlements must contain exactly one `com.apple.security.cs.allow-jit` key, found {count}"
-        ));
-    }
-    let Some(key_pos) = trimmed.find(key) else {
-        return Err("missing `com.apple.security.cs.allow-jit` key".to_owned());
-    };
-    let after_key = trimmed[key_pos + key.len()..].trim_start();
-    if !(after_key.starts_with("<true/>") || after_key.starts_with("<true />")) {
-        return Err("`com.apple.security.cs.allow-jit` must be set to <true/>".to_owned());
-    }
-    if trimmed.contains("<false/>") || trimmed.contains("<false />") {
-        return Err("entitlements must not contain false values".to_owned());
-    }
-    Ok(())
-}
 
 fn strip_yaml_comment(line: &str) -> &str {
     let mut in_single = false;
@@ -217,7 +177,6 @@ pub fn validate_release_workflow_yaml(content: &str) -> Result<(), String> {
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
-        "aarch64-apple-darwin",
         "manylinux_2_28",
         "scripts/release/build-pgo-bolt.sh",
         "scripts/release/verify-portability.sh",
@@ -516,70 +475,6 @@ pub fn validate_avx512_disassembly(disasm: &str) -> Result<usize, String> {
     audit.finish()
 }
 
-/// Parses `otool -L` output into dylib paths.
-pub fn parse_otool_libraries(output: &str) -> Result<Vec<String>, String> {
-    let mut libs = Vec::new();
-    for raw in output.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            continue;
-        }
-        // Mach-O header line (binary path, usually ending in ':') has no indentation.
-        if !line.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let trimmed = line.trim();
-        let Some(token) = trimmed.split_whitespace().next() else {
-            continue;
-        };
-        libs.push(token.to_owned());
-    }
-    if libs.is_empty() {
-        return Err("otool -L output contained no dylib lines".to_owned());
-    }
-    Ok(libs)
-}
-
-/// Validates macOS `otool -L` output links only libSystem and standard Apple frameworks.
-pub fn validate_macos_otool_output(output: &str) -> Result<Vec<String>, String> {
-    let libs = parse_otool_libraries(output)?;
-    let mut saw_libsystem = false;
-    for lib in &libs {
-        if lib == "/usr/lib/libSystem.B.dylib" {
-            saw_libsystem = true;
-            continue;
-        }
-        if lib.starts_with("/System/Library/Frameworks/") {
-            continue;
-        }
-        return Err(format!("unexpected macOS dylib dependency: {lib}"));
-    }
-    if !saw_libsystem {
-        return Err("otool -L output did not list /usr/lib/libSystem.B.dylib".to_owned());
-    }
-    Ok(libs)
-}
-
-/// Validates `codesign -d --entitlements -` output grants allow-jit as true.
-pub fn validate_codesign_entitlements_output(output: &str) -> Result<(), String> {
-    let key = "<key>com.apple.security.cs.allow-jit</key>";
-    if !output.contains("com.apple.security.cs.allow-jit") {
-        return Err("code signature is missing com.apple.security.cs.allow-jit".to_owned());
-    }
-    let Some(pos) = output.find(key) else {
-        return Err(
-            "codesign entitlements output lacks an XML key for com.apple.security.cs.allow-jit"
-                .to_owned(),
-        );
-    };
-    let after = output[pos + key.len()..].trim_start();
-    if after.starts_with("<true/>") || after.starts_with("<true />") {
-        Ok(())
-    } else {
-        Err("com.apple.security.cs.allow-jit entitlement is not granted (true)".to_owned())
-    }
-}
-
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -622,11 +517,6 @@ pub fn validate_release_repo(root: &Path) -> Result<Vec<String>, String> {
         checked.push((*rel_path).to_owned());
     }
 
-    let entitlements = read_repo_file(root, ENTITLEMENTS_REL_PATH)?;
-    validate_entitlements_xml(&entitlements)
-        .map_err(|e| format!("`{ENTITLEMENTS_REL_PATH}`: {e}"))?;
-    checked.push(ENTITLEMENTS_REL_PATH.to_owned());
-
     let workflow = read_repo_file(root, WORKFLOW_REL_PATH)?;
     validate_release_workflow_yaml(&workflow).map_err(|e| format!("`{WORKFLOW_REL_PATH}`: {e}"))?;
     checked.push(WORKFLOW_REL_PATH.to_owned());
@@ -655,9 +545,7 @@ fn check_shell_syntax(root: &Path) -> Result<(), String> {
 }
 
 fn host_release_target() -> &'static str {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "aarch64-apple-darwin"
-    } else if cfg!(all(
+    if cfg!(all(
         target_os = "linux",
         target_arch = "x86_64",
         target_env = "musl"
@@ -754,31 +642,6 @@ fn live_linux_musl(binary: &Path) -> Result<String, String> {
     Ok("Live Linux musl static check passed".to_owned())
 }
 
-fn live_macos(binary: &Path) -> Result<String, String> {
-    let bin = binary.to_string_lossy().into_owned();
-    let otool = capture_command("otool", &["-L", &bin])?;
-    validate_macos_otool_output(&otool)?;
-
-    let verify = Command::new("codesign")
-        .args(["--verify", "--strict", "--verbose=2", &bin])
-        .output()
-        .map_err(|e| format!("failed to run `codesign --verify`: {e}"))?;
-    if !verify.status.success() {
-        return Err(format!(
-            "`codesign --verify --strict` failed: {}",
-            String::from_utf8_lossy(&verify.stderr).trim()
-        ));
-    }
-
-    let entitlements =
-        capture_command_any_status("codesign", &["-d", "--entitlements", "-", "--xml", &bin])
-            .or_else(|_| {
-                capture_command_any_status("codesign", &["-d", "--entitlements", ":-", &bin])
-            })?;
-    validate_codesign_entitlements_output(&entitlements)?;
-    Ok("Live macOS arm64 check passed (libSystem-only + allow-jit entitlement)".to_owned())
-}
-
 fn run_live_portability_check(root: &Path) -> Result<String, String> {
     let host = host_release_target();
     if host == "unknown" {
@@ -793,7 +656,6 @@ fn run_live_portability_check(root: &Path) -> Result<String, String> {
         "x86_64-unknown-linux-gnu" => live_linux_glibc(&binary)?,
         "aarch64-unknown-linux-gnu" => live_linux_glibc(&binary)?,
         "x86_64-unknown-linux-musl" => live_linux_musl(&binary)?,
-        "aarch64-apple-darwin" => live_macos(&binary)?,
         other => {
             return Err(format!(
                 "unsupported live portability host target `{other}`"
@@ -826,39 +688,11 @@ pub fn run_verify_release_pipeline() -> Result<String, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn entitlements_accepts_allow_jit_true() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.cs.allow-jit</key>
-    <true/>
-</dict>
-</plist>
-"#;
-        assert!(validate_entitlements_xml(xml).is_ok());
-    }
-
-    #[test]
-    fn entitlements_rejects_missing_or_false_allow_jit() {
-        let missing = r#"<?xml version="1.0"?>
-<plist version="1.0"><dict><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/></dict></plist>"#;
-        let err = validate_entitlements_xml(missing).expect_err("missing key must fail");
-        assert!(err.contains("allow-jit"));
-
-        let false_value = r#"<?xml version="1.0"?>
-<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><false/></dict></plist>"#;
-        let err = validate_entitlements_xml(false_value).expect_err("false must fail");
-        assert!(err.contains("<true/>"));
-    }
-
     fn minimal_valid_workflow() -> String {
         let matrix_targets = [
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-unknown-linux-musl",
-            "aarch64-apple-darwin",
         ];
         let mut text = String::from(
             "name: Release\non:\n  workflow_dispatch:\n    inputs: {}\njobs:\n  build:\n    strategy:\n      matrix:\n        include:\n",
@@ -896,9 +730,9 @@ mod tests {
     #[test]
     fn workflow_validator_rejects_missing_target_or_upload() {
         let missing_target =
-            minimal_valid_workflow().replace("aarch64-apple-darwin", "aarch64-unknown-freebsd");
+            minimal_valid_workflow().replace("x86_64-unknown-linux-musl", "x86_64-unknown-freebsd");
         let err = validate_release_workflow_yaml(&missing_target).expect_err("target missing");
-        assert!(err.contains("aarch64-apple-darwin"));
+        assert!(err.contains("x86_64-unknown-linux-musl"));
 
         let missing_upload =
             minimal_valid_workflow().replace("actions/upload-artifact@v4", "actions/cache@v4");
@@ -982,46 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn otool_accepts_libsystem_and_standard_frameworks() {
-        let output = "/tmp/quorix:\n\
-\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\
-\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 1.0.0)\n";
-        let libs = validate_macos_otool_output(output).expect("stdlib + framework allowed");
-        assert_eq!(libs[0], "/usr/lib/libSystem.B.dylib");
-        assert!(
-            libs.iter()
-                .any(|lib| lib.contains("CoreFoundation.framework"))
-        );
-    }
-
-    #[test]
-    fn otool_rejects_non_system_dylibs() {
-        let bad_homebrew = "/tmp/quorix:\n\
-\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n\
-\t/opt/homebrew/lib/libfoo.dylib (compatibility version 1.0.0)\n";
-        let err = validate_macos_otool_output(bad_homebrew).expect_err("homebrew lib must fail");
-        assert!(err.contains("/opt/homebrew/lib/libfoo.dylib"));
-
-        let err = validate_macos_otool_output(
-            "/tmp/quorix:\n\t@rpath/libfoo.dylib (compatibility version 1.0.0)\n",
-        )
-        .expect_err("rpath lib must fail");
-        assert!(err.contains("@rpath/libfoo.dylib"));
-    }
-
-    #[test]
-    fn codesign_entitlements_parser_checks_allow_jit_true() {
-        let good = "Executable=/tmp/quorix\n<?xml version=\"1.0\"?><plist><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>";
-        assert!(validate_codesign_entitlements_output(good).is_ok());
-
-        let missing = "Executable=/tmp/quorix\n";
-        assert!(validate_codesign_entitlements_output(missing).is_err());
-
-        let false_value = "<key>com.apple.security.cs.allow-jit</key>\n<false/>";
-        assert!(validate_codesign_entitlements_output(false_value).is_err());
-    }
-
-    #[test]
     fn static_file_and_ldd_validation_rules() {
         assert!(
             validate_static_file_output(
@@ -1043,7 +837,6 @@ mod tests {
     fn repository_release_pipeline_files_validate() {
         let root = repo_root();
         let checked = validate_release_repo(&root).expect("release pipeline files must validate");
-        assert!(checked.contains(&ENTITLEMENTS_REL_PATH.to_owned()));
         assert!(checked.contains(&WORKFLOW_REL_PATH.to_owned()));
         assert_eq!(
             checked.iter().filter(|path| path.ends_with(".sh")).count(),

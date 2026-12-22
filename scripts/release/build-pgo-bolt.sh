@@ -6,13 +6,11 @@
 #   2. train        scripts/release/pgo-training-workload.sh drives representative workloads
 #   3. pgo-optimize cargo-pgo merges .profraw and rebuilds with -Cprofile-use
 #   4. llvm-bolt    cargo-pgo instruments, trains, and BOLT-optimizes the PGO binary
-#                   (Mach-O targets skip BOLT and are codesigned with the JIT entitlement)
 #
 # Supported targets:
 #   x86_64-unknown-linux-gnu    glibc 2.28 / manylinux_2_28 baseline, -C target-cpu=x86-64-v2
 #   aarch64-unknown-linux-gnu   glibc 2.28 / manylinux_2_28 baseline, JEMALLOC_SYS_WITH_LG_PAGE=16
 #   x86_64-unknown-linux-musl   100% static binary, `ort` disabled at compile time
-#   aarch64-apple-darwin        signed with config/entitlements/quorix-macos.entitlements
 #
 # The glibc targets must be built inside a glibc 2.28 environment (manylinux_2_28) to
 # guarantee the GLIBC_2.28 symbol ceiling verified by verify-portability.sh.
@@ -20,7 +18,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-ENTITLEMENTS="${REPO_ROOT}/config/entitlements/quorix-macos.entitlements"
 TRAIN_SCRIPT="${SCRIPT_DIR}/pgo-training-workload.sh"
 VERIFY_SCRIPT="${SCRIPT_DIR}/verify-portability.sh"
 
@@ -40,7 +37,6 @@ Options:
                         x86_64-unknown-linux-gnu
                         aarch64-unknown-linux-gnu
                         x86_64-unknown-linux-musl
-                        aarch64-apple-darwin
   --out-dir <DIR>     Output directory for quorix-<TRIPLE> and its .sha256
                       (default: dist/release)
   --work-dir <DIR>    Working directory for cargo target, profiles, and training data
@@ -53,14 +49,12 @@ Options:
 Environment:
   QUORIX_TRAIN_DOCS         Documents per workload (training default: 2000)
   QUORIX_TRAIN_ITERATIONS   Query repetitions per workload step (default: 25)
-  QUORIX_CODESIGN_IDENTITY  macOS codesign identity (default: "-", ad-hoc)
   QUORIX_AARCH64_TARGET_CPU aarch64 Linux CPU baseline (default: neoverse-n1)
   SOURCE_DATE_EPOCH         Reproducible timestamp (default: last git commit timestamp)
 
 Prerequisites:
   cargo-pgo (`cargo install cargo-pgo --locked`), llvm-tools-preview component,
-  llvm-bolt and merge-fdata in PATH for ELF targets, python3 + curl for training,
-  and codesign on macOS.
+  llvm-bolt and merge-fdata in PATH, python3 + curl for training.
 EOF
 }
 
@@ -140,7 +134,6 @@ done
 [[ -n "${TARGET}" ]] || die "--target is required"
 
 TARGET_CPU=""
-BOLT_SUPPORTED=1
 USE_STATIC_MUSL=0
 CARGO_EXTRA_ARGS=()
 LINK_FLAGS=()
@@ -162,12 +155,6 @@ case "${TARGET}" in
     # `ort` is already cfg-gated off for musl; explicitly keep the default feature set off `onnx`.
     CARGO_EXTRA_ARGS=(--no-default-features --features allocator-mimalloc,all-plugins)
     LINK_FLAGS=("-C target-feature=+crt-static" "-C link-arg=-static" "-C link-arg=-Wl,--build-id=sha1")
-    ;;
-  aarch64-apple-darwin)
-    TARGET_CPU="${QUORIX_AARCH64_APPLE_TARGET_CPU:-apple-m1}"
-    # LLVM BOLT does not support Mach-O; the PGO-optimized binary is signed instead.
-    BOLT_SUPPORTED=0
-    LINK_FLAGS=("-C link-arg=-Wl,-dead_strip" "-C link-arg=-Wl,-no_uuid")
     ;;
   *)
     die "unsupported target '${TARGET}'"
@@ -210,10 +197,6 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   [[ -x "${VERIFY_SCRIPT}" ]] || die "missing executable portability verifier: ${VERIFY_SCRIPT}"
   command -v python3 >/dev/null 2>&1 || die "python3 is required for the PGO/BOLT training workload"
   command -v curl >/dev/null 2>&1 || die "curl is required for training node readiness checks"
-  if [[ "${TARGET}" == "aarch64-apple-darwin" ]]; then
-    [[ -f "${ENTITLEMENTS}" ]] || die "missing macOS entitlements: ${ENTITLEMENTS}"
-    command -v codesign >/dev/null 2>&1 || die "codesign is required on macOS"
-  fi
 fi
 
 stage_instrument() {
@@ -266,9 +249,7 @@ stage_llvm_bolt() {
   local final="${OUT_DIR}/quorix-${TARGET}"
   local source_bin="${WORK_DIR}/quorix-pgo"
 
-  if [[ "${BOLT_SUPPORTED}" -eq 0 ]]; then
-    log "LLVM BOLT is unavailable for Mach-O (${TARGET}); promoting the PGO-optimized binary."
-  elif [[ "${SKIP_BOLT}" -eq 1 ]]; then
+  if [[ "${SKIP_BOLT}" -eq 1 ]]; then
     log "BOLT skipped by --skip-bolt; promoting the PGO-optimized binary."
   else
     if [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -303,13 +284,6 @@ stage_llvm_bolt() {
   run mkdir -p "${OUT_DIR}"
   run cp "${source_bin}" "${final}"
   run chmod 755 "${final}"
-
-  if [[ "${TARGET}" == "aarch64-apple-darwin" ]]; then
-    local identity="${QUORIX_CODESIGN_IDENTITY:--}"
-    # Sign with hardened runtime + allow-jit entitlement for Cranelift Painless JIT.
-    run codesign --force --sign "${identity}" --options runtime --timestamp=none \
-      --entitlements "${ENTITLEMENTS}" "${final}"
-  fi
 
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     local dir base hash

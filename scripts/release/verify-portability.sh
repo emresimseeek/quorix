@@ -6,14 +6,10 @@
 #     enforce a max GLIBC_2.28 symbol version, and reject unguarded static AVX-512
 #     (zmm) instructions in the baseline x86-64-v2 build.
 #   - Linux musl: file + ldd confirm 100% static linking with no dynamic libc.
-#   - macOS arm64: otool -L allows only /usr/lib/libSystem.B.dylib (plus standard
-#     /System/Library/Frameworks/*), and codesign -d --entitlements - confirms
-#     com.apple.security.cs.allow-jit for Cranelift Painless JIT.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-ENTITLEMENTS="${REPO_ROOT}/config/entitlements/quorix-macos.entitlements"
 
 BINARY=""
 TARGET=""
@@ -29,7 +25,6 @@ Options:
                              x86_64-unknown-linux-gnu
                              aarch64-unknown-linux-gnu
                              x86_64-unknown-linux-musl
-                             aarch64-apple-darwin
   --expected-glibc <VER>   Max allowed GLIBC symbol version (default: 2.28)
   -h, --help               Show this help
 EOF
@@ -225,68 +220,6 @@ verify_linux_musl() {
   fi
 }
 
-verify_macos() {
-  [[ "$(uname -s)" == "Darwin" ]] || fail "macOS verification must run on a Darwin host"
-  require_tool otool
-  require_tool codesign
-  require_tool file
-
-  local file_out
-  file_out="$(file -b "${BINARY}" 2>&1)" || fail "file failed: ${file_out}"
-  [[ "${file_out}" == *"arm64"* ]] || fail "expected arm64 Mach-O binary, file reported: ${file_out}"
-
-  local otool_output
-  if ! otool_output="$(otool -L "${BINARY}" 2>&1)"; then
-    fail "otool -L failed: ${otool_output}"
-  fi
-
-  local line trimmed lib saw_libsystem=0
-  while IFS= read -r line; do
-    [[ -n "${line}" ]] || continue
-    [[ "${line}" =~ [^[:space:]] ]] || continue
-    # Header line (path:) has no leading whitespace; library lines are indented.
-    if [[ "${line}" != [[:space:]]* ]]; then
-      continue
-    fi
-    trimmed="$(printf '%s' "${line}" | sed 's/^[[:space:]]*//')"
-    lib="${trimmed%%[[:space:]]*}"
-    case "${lib}" in
-      /usr/lib/libSystem.B.dylib)
-        saw_libsystem=$((saw_libsystem + 1))
-        ;;
-      /System/Library/Frameworks/*)
-        # Standard Apple system frameworks are permitted.
-        ;;
-      *)
-        fail "unexpected macOS dylib dependency: ${line}"
-        ;;
-    esac
-  done <<< "${otool_output}"
-  [[ "${saw_libsystem}" -ge 1 ]] || fail "otool -L did not list /usr/lib/libSystem.B.dylib"
-
-  if ! codesign --verify --strict --verbose=2 "${BINARY}" >/dev/null 2>&1; then
-    fail "codesign --verify --strict failed for ${BINARY}"
-  fi
-
-  local entitlements_out
-  entitlements_out="$(codesign -d --entitlements - --xml "${BINARY}" 2>&1 ||
-    codesign -d --entitlements - "${BINARY}" 2>&1 || true)"
-  if ! printf '%s' "${entitlements_out}" | grep -q 'com.apple.security.cs.allow-jit'; then
-    fail "missing com.apple.security.cs.allow-jit entitlement"
-  fi
-  if ! printf '%s' "${entitlements_out}" | tr '\n' ' ' |
-    grep -qE '<key>com\.apple\.security\.cs\.allow-jit</key>[[:space:]]*<true[[:space:]]*/?>'; then
-    fail "com.apple.security.cs.allow-jit entitlement is not granted (true)"
-  fi
-
-  if [[ -f "${ENTITLEMENTS}" ]]; then
-    grep -q '<key>com.apple.security.cs.allow-jit</key>' "${ENTITLEMENTS}" ||
-      fail "repository entitlement plist is missing com.apple.security.cs.allow-jit"
-  else
-    fail "repository entitlement plist not found: ${ENTITLEMENTS}"
-  fi
-}
-
 case "${TARGET}" in
   x86_64-unknown-linux-gnu)
     verify_linux_glibc
@@ -297,9 +230,6 @@ case "${TARGET}" in
     ;;
   x86_64-unknown-linux-musl)
     verify_linux_musl
-    ;;
-  aarch64-apple-darwin)
-    verify_macos
     ;;
   *)
     fail "unsupported target '${TARGET}'"

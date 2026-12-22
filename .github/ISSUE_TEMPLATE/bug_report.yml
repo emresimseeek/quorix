@@ -58,7 +58,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, CPU architecture, packaging (glibc/musl/macOS/Docker), and Rust version if built from source.
+      description: OS, CPU architecture, packaging (glibc/musl/Docker), and Rust version if built from source.
       placeholder: "Linux x86_64 (glibc), Docker, Rust 1.100.1"
     validations:
       required: true
