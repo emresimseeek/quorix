@@ -419,12 +419,22 @@ fn cbo_folds_and_recurses_into_compound_and_function_score() {
 
     // dis_max drops match_none and unwraps singleton
     let q = parse_query_dsl(
+        r#"{ "dis_max": { "queries": [ { "match_none": {} }, { "term": { "tag": "a" } } ], "tie_breaker": 0.5 } }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        optimize_query(q, &stats),
+        Query::Term(t) if t.value == TermValue::String("a".into()) && t.boost == 1.0
+    ));
+
+    // A boosted singleton stays: its boost is merged with those around it when scores are planned.
+    let q = parse_query_dsl(
         r#"{ "dis_max": { "queries": [ { "match_none": {} }, { "term": { "tag": "a" } } ], "tie_breaker": 0.5, "boost": 1.5 } }"#,
     )
     .unwrap();
     assert!(matches!(
         optimize_query(q, &stats),
-        Query::Term(t) if t.value == TermValue::String("a".into()) && (t.boost - 1.5).abs() < 1e-6
+        Query::DisMax(d) if d.queries.len() == 1 && d.boost == 1.5
     ));
 
     // function_score drops functions with match_none filter and strips match_all filter

@@ -553,6 +553,41 @@ fn rejects_unknown_and_malformed_queries_with_parsing_error() {
 // 2. CBO Optimizer Rewrite Tests
 // ============================================================================
 
+/// The scores of a boosted bool are summed on their own, so it is not inlined.
+#[test]
+fn cbo_keeps_a_boosted_required_bool_as_one_clause() {
+    let raw = parse_query_dsl(
+        r#"{ "bool": { "must": [
+            { "bool": { "must": [
+                { "term": { "title": "common" } },
+                { "term": { "title": "rare" } }
+            ], "boost": 2.0 } },
+            { "term": { "title": "other" } }
+        ] } }"#,
+    )
+    .unwrap();
+    let mut stats = StaticQueryCostStats::new(1000);
+    stats.insert_term_df("title", "common", 900);
+    stats.insert_term_df("title", "rare", 3);
+    stats.insert_term_df("title", "other", 500);
+    let Query::Bool(b) = optimize_query(raw, &stats) else {
+        panic!("expected a bool");
+    };
+    assert_eq!(b.must.len(), 2);
+    let child = b
+        .must
+        .iter()
+        .find_map(|c| match c {
+            Query::Bool(child) => Some(child),
+            _ => None,
+        })
+        .expect("the boosted bool is kept");
+    assert_eq!(child.boost, 2.0);
+    assert!(
+        matches!(&child.must[0], Query::Term(t) if t.value == TermValue::String("rare".into()))
+    );
+}
+
 #[test]
 fn cbo_flattens_nested_bools_folds_constants_dedups_and_reorders() {
     let raw = parse_query_dsl(
@@ -564,8 +599,7 @@ fn cbo_flattens_nested_bools_folds_constants_dedups_and_reorders() {
                         { "term": { "title": "rare" } }
                     ],
                     "filter": { "term": { "status": "published" } },
-                    "must_not": { "term": { "status": "archived" } },
-                    "boost": 2.0
+                    "must_not": { "term": { "status": "archived" } }
                 } }
             ],
             "filter": [
@@ -599,13 +633,13 @@ fn cbo_flattens_nested_bools_folds_constants_dedups_and_reorders() {
         panic!("expected optimized Bool, got {opt:?}");
     };
 
-    // Flattened + leader-reordered (`rare` df=3 before `common` df=900) with child boost propagated.
+    // Flattened + leader-reordered (`rare` df=3 before `common` df=900).
     assert_eq!(b.must.len(), 2);
     assert!(
-        matches!(&b.must[0], Query::Term(t) if t.value == TermValue::String("rare".into()) && (t.boost - 2.0).abs() < 1e-6)
+        matches!(&b.must[0], Query::Term(t) if t.value == TermValue::String("rare".into()) && t.boost == 1.0)
     );
     assert!(
-        matches!(&b.must[1], Query::Term(t) if t.value == TermValue::String("common".into()) && (t.boost - 2.0).abs() < 1e-6)
+        matches!(&b.must[1], Query::Term(t) if t.value == TermValue::String("common".into()) && t.boost == 1.0)
     );
 
     // `match_all` folded out and duplicate `published` filter deduplicated.

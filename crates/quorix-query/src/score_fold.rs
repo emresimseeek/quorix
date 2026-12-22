@@ -348,7 +348,7 @@ mod tests {
             ..BoolQuery::default()
         });
         let boosted_inner = Query::Bool(BoolQuery {
-            should: vec![term("c", 1.0)],
+            should: vec![term("c", 1.0), term("f", 1.0)],
             boost: 2.0,
             ..BoolQuery::default()
         });
@@ -409,7 +409,7 @@ mod tests {
             boost: 1.5,
         });
         let outer = Query::Bool(BoolQuery {
-            should: vec![q],
+            should: vec![q, term("c", 1.0)],
             boost: 2.0,
             ..BoolQuery::default()
         });
