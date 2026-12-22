@@ -93,6 +93,20 @@ fn explain_query(
                 return suppressed_field_explanation();
             }
             let term = q.value.as_term_string();
+            let constant = segment
+                .field_id_by_name(&q.field, sec)
+                .and_then(|fid| segment.field_info(fid, sec))
+                .is_some_and(|info| is_constant_score_type(&info.field_type));
+            if constant && q.doc_freq.is_none() {
+                return ScoreExplanation {
+                    value: q.boost,
+                    description: constant_score_description(
+                        &format!("{}:{}", q.field, term),
+                        q.boost,
+                    ),
+                    details: Vec::new(),
+                };
+            }
             explain_term(&q.field, term.as_ref(), q.boost, plan, segment, doc_id, sec).unwrap_or(
                 ScoreExplanation {
                     value: fallback_score,
@@ -243,10 +257,7 @@ fn explain_query(
             }
             ScoreExplanation {
                 value: q.boost,
-                description: format!(
-                    "constant_score(prefix({}:{}*)) boost={}",
-                    q.field, q.value, q.boost
-                ),
+                description: format!("{}:{}*", q.field, q.value),
                 details: Vec::new(),
             }
         }
@@ -260,15 +271,17 @@ fn explain_query(
                 details: Vec::new(),
             }
         }
-        Query::ConstantScore(q) => ScoreExplanation {
-            value: q.boost,
-            description: format!("constant_score (boost={})", q.boost),
-            details: vec![ScoreExplanation {
-                value: 0.0,
-                description: "filter clause (non-scoring)".to_owned(),
+        Query::ConstantScore(q) => {
+            let filter = match &*q.filter {
+                Query::Term(t) => format!("{}:{}", t.field, t.value.as_term_string()),
+                _ => "filter".to_owned(),
+            };
+            ScoreExplanation {
+                value: q.boost,
+                description: constant_score_description(&filter, q.boost),
                 details: Vec::new(),
-            }],
-        },
+            }
+        }
         Query::Boosting(q) => {
             let pos = explain_query(
                 &q.positive,
@@ -288,15 +301,27 @@ fn explain_query(
                 details: vec![pos],
             }
         }
-        Query::DisMax(q) => ScoreExplanation {
-            value: fallback_score,
-            description: format!("dis_max (tie_breaker={}, boost={})", q.tie_breaker, q.boost),
-            details: q
+        Query::DisMax(q) => {
+            let details: Vec<ScoreExplanation> = q
                 .queries
                 .iter()
                 .map(|c| explain_query(c, plan, segment, doc_id, 0.0, sec, analyzers))
-                .collect(),
-        },
+                .filter(|d| d.value > 0.0)
+                .collect();
+            let description = if q.tie_breaker == 0.0 {
+                "max of:".to_owned()
+            } else {
+                format!(
+                    "max plus {} times others of:",
+                    java_float_to_string(q.tie_breaker)
+                )
+            };
+            ScoreExplanation {
+                value: fallback_score,
+                description,
+                details,
+            }
+        }
         Query::FunctionScore(q) => {
             let base = explain_query(
                 &q.query,
@@ -320,14 +345,14 @@ fn explain_query(
             if !field_visible(sec, &q.field) {
                 return suppressed_field_explanation();
             }
-            ScoreExplanation {
+            explain_phrase(q, plan, segment, doc_id, sec, analyzers).unwrap_or(ScoreExplanation {
                 value: fallback_score,
                 description: format!(
                     "phrase({}:\"{}\"~{} boost={})",
                     q.field, q.query, q.slop, q.boost
                 ),
                 details: Vec::new(),
-            }
+            })
         }
         Query::MatchPhrasePrefix(q) => {
             if !field_visible(sec, &q.field) {
@@ -834,6 +859,177 @@ fn explain_term(
     Some(ScoreExplanation {
         value: score,
         description: format!("weight({field}:{term} in {doc_id}) [PerFieldSimilarity], result of:"),
+        details: vec![ScoreExplanation {
+            value: score,
+            description: format!(
+                "score(freq={}), computed as boost * idf * tf from:",
+                java_float_to_string(freq_f32)
+            ),
+            details: parts,
+        }],
+    })
+}
+
+/// Lucene's text of a `ConstantScoreQuery`, with the boost when it is not 1.
+fn constant_score_description(filter: &str, boost: f32) -> String {
+    if boost == 1.0 {
+        format!("ConstantScore({filter})")
+    } else {
+        format!("ConstantScore({filter})^{}", java_float_to_string(boost))
+    }
+}
+
+/// Field types that score with a constant instead of BM25.
+fn is_constant_score_type(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "keyword"
+            | "constant_keyword"
+            | "ip"
+            | "long"
+            | "integer"
+            | "short"
+            | "byte"
+            | "unsigned_long"
+            | "double"
+            | "float"
+            | "half_float"
+            | "scaled_float"
+            | "date"
+            | "date_nanos"
+            | "token_count"
+            | "wildcard"
+            | "flat_object"
+    )
+}
+
+/// Explains a phrase like Lucene's `PhraseWeight`: the idf of every term summed, and the term
+/// frequency part computed from the phrase frequency.
+fn explain_phrase(
+    q: &quorix_query::MatchPhraseQuery,
+    plan: &PreparedShardPlan,
+    segment: &dyn SegmentReader,
+    doc_id: u32,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> Option<ScoreExplanation> {
+    let fid = segment.field_id_by_name(&q.field, sec)?;
+    let analyzer = q
+        .analyzer
+        .as_deref()
+        .or_else(|| segment.field_info(fid, sec)?.analyzer.as_deref())
+        .unwrap_or("standard");
+    let tokens = quorix_query::analyze_phrase_tokens(analyzers, analyzer, &q.query).ok()?;
+    if tokens.len() < 2 {
+        return None;
+    }
+    let freq = quorix_query::phrase_freq_in_doc(segment, sec, &q.field, &tokens, q.slop, doc_id)?;
+    if freq <= 0.0 {
+        return None;
+    }
+    let dict = segment.term_dict(fid, sec)?;
+    let leaf = |value: f32, description: &str| ScoreExplanation {
+        value,
+        description: description.to_owned(),
+        details: Vec::new(),
+    };
+    let mut idf_parts = Vec::with_capacity(tokens.len());
+    let mut sum_idf = 0.0_f64;
+    let mut first_scorer = None;
+    for tok in &tokens {
+        let meta = dict.seek_exact(tok.term.as_bytes()).ok()??;
+        let (field_stats, doc_freq) = plan
+            .cached_term_stats(&q.field, tok.term.as_bytes())
+            .unwrap_or_else(|| {
+                let fs =
+                    segment
+                        .field_bm25_stats(fid, sec)
+                        .map_or(ShardFieldStats::new(1, 1), |s| {
+                            ShardFieldStats::new(
+                                s.doc_count,
+                                i64::try_from(s.sum_total_term_freq).unwrap_or(i64::MAX),
+                            )
+                        });
+                (fs, u64::from(meta.doc_freq))
+            });
+        let scorer = Bm25Scorer::new(
+            plan.bm25(),
+            TermBm25Stats::new(field_stats, doc_freq.min(field_stats.doc_count), 1.0),
+        )
+        .ok()?;
+        let idf = scorer.idf() as f32;
+        sum_idf += f64::from(idf);
+        idf_parts.push(ScoreExplanation {
+            value: idf,
+            description: "idf, computed as log(1 + (N - n + 0.5) / (n + 0.5)) from:".to_owned(),
+            details: vec![
+                leaf(doc_freq as f32, "n, number of documents containing term"),
+                leaf(
+                    field_stats.doc_count as f32,
+                    "N, total number of documents with field",
+                ),
+            ],
+        });
+        first_scorer.get_or_insert(scorer);
+    }
+    let scorer = first_scorer?;
+    let params = scorer.params();
+    let norm_byte = segment
+        .norms(fid, sec)
+        .and_then(|n| n.get(doc_id as usize).copied())
+        .unwrap_or(OMITTED_NORM_BYTE);
+    let inv = scorer.norm_lut().get(norm_byte);
+    let freq_f32 = freq as f32;
+    let weight = q.boost * (sum_idf as f32);
+    let score = weight - weight / (1.0_f32 + freq_f32 * inv);
+    let tf = 1.0_f32 - 1.0_f32 / (1.0_f32 + freq_f32 * inv);
+    let mut parts = Vec::with_capacity(3);
+    if q.boost != 1.0 {
+        parts.push(leaf(q.boost, "boost"));
+    }
+    parts.push(ScoreExplanation {
+        value: sum_idf as f32,
+        description: "idf, sum of:".to_owned(),
+        details: idf_parts,
+    });
+    parts.push(ScoreExplanation {
+        value: tf,
+        description: "tf, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl)) from:"
+            .to_owned(),
+        details: vec![
+            leaf(
+                freq_f32,
+                &format!("phraseFreq={}", java_float_to_string(freq_f32)),
+            ),
+            leaf(params.k1, "k1, term saturation parameter"),
+            leaf(params.b, "b, length normalization parameter"),
+            leaf(
+                byte4_to_int(norm_byte) as f32,
+                if norm_byte > 39 {
+                    "dl, length of field (approximate)"
+                } else {
+                    "dl, length of field"
+                },
+            ),
+            leaf(scorer.avgdl() as f32, "avgdl, average length of field"),
+        ],
+    });
+    let text = tokens
+        .iter()
+        .map(|t| t.term.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let slop = if q.slop > 0 {
+        format!("~{}", q.slop)
+    } else {
+        String::new()
+    };
+    Some(ScoreExplanation {
+        value: score,
+        description: format!(
+            "weight({}:\"{text}\"{slop} in {doc_id}) [PerFieldSimilarity], result of:",
+            q.field
+        ),
         details: vec![ScoreExplanation {
             value: score,
             description: format!(

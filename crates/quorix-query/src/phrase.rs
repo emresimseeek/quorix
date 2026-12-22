@@ -600,6 +600,46 @@ pub fn sloppy_phrase_freq_with(
     f64::from(freq)
 }
 
+/// Frequency of the analyzed phrase `tokens` in one document, as the scorer computes it, or
+/// `None` when a term is missing from the document.
+pub fn phrase_freq_in_doc(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    field: &str,
+    tokens: &[PhraseToken],
+    slop: u32,
+    doc_id: u32,
+) -> Option<f64> {
+    let fid = segment.field_id_by_name(field, sec)?;
+    let dict = segment.term_dict(fid, sec)?;
+    let view = segment.positions_offsets(fid, sec)?;
+    let mut offsets = Vec::with_capacity(tokens.len());
+    let mut ids = Vec::with_capacity(tokens.len());
+    let mut positions = Vec::with_capacity(tokens.len());
+    let mut seen: Vec<&str> = Vec::new();
+    for tok in tokens {
+        let meta = dict.seek_exact(tok.term.as_bytes()).ok()??;
+        let mut reader = view.open_term(&meta).ok()?;
+        let mut list = Vec::new();
+        if !reader.read_doc_positions_into(doc_id, &mut list).ok()? {
+            return None;
+        }
+        list.sort_unstable();
+        let id = seen.iter().position(|t| *t == tok.term).unwrap_or_else(|| {
+            seen.push(&tok.term);
+            seen.len() - 1
+        });
+        offsets.push(tok.rel_pos);
+        ids.push(id as u32);
+        positions.push(list);
+    }
+    Some(if slop == 0 {
+        exact_phrase_freq(&offsets, &positions)
+    } else {
+        sloppy_phrase_freq(&offsets, &ids, &positions, slop)
+    })
+}
+
 /// Weight of a phrase: `boost * (sum_idf as f32)`. `sum_idf` is the `f64` sum of the `f32`-narrowed
 /// idf of every term, which Lucene narrows once more before multiplying with the boost.
 #[must_use]

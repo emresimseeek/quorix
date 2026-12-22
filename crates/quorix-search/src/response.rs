@@ -146,7 +146,7 @@ impl Serialize for FieldValue {
 }
 
 /// Recursive OpenSearch-compatible score explanation tree returned when `explain: true`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScoreExplanation {
     /// Numeric value computed at this node.
     pub value: f32,
@@ -154,6 +154,34 @@ pub struct ScoreExplanation {
     pub description: String,
     /// Child contribution nodes.
     pub details: Vec<ScoreExplanation>,
+}
+
+impl ScoreExplanation {
+    /// Whether the value is a count Lucene explains as a `long` (document frequency and
+    /// document count), which is printed without a fraction.
+    #[must_use]
+    pub fn is_count(&self) -> bool {
+        self.description
+            .starts_with("n, number of documents containing term")
+            || self
+                .description
+                .starts_with("N, total number of documents with field")
+    }
+}
+
+impl Serialize for ScoreExplanation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = serializer.serialize_struct("ScoreExplanation", 3)?;
+        if self.is_count() {
+            st.serialize_field("value", &(self.value as u64))?;
+        } else {
+            st.serialize_field("value", &self.value)?;
+        }
+        st.serialize_field("description", &self.description)?;
+        st.serialize_field("details", &self.details)?;
+        st.end()
+    }
 }
 
 /// Single hit returned by [`crate::LocalSearchCoordinator::search`].

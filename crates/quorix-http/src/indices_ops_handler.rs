@@ -17,7 +17,7 @@ use quorix_search::ScoreExplanation;
 
 use crate::engine::SingleNodeEngine;
 use crate::indices_ops::{FieldCapEntry, TermVectorsRequest, TermVectorsResult};
-use crate::json_out::{write_bool, write_f64, write_json_str, write_key, write_u64};
+use crate::json_out::{write_bool, write_f32, write_json_str, write_key, write_u64};
 use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
@@ -130,7 +130,11 @@ fn write_ack_with_index(index: &str) -> Vec<u8> {
 
 fn write_explanation(out: &mut Vec<u8>, exp: &ScoreExplanation) {
     out.extend_from_slice(b"{\"value\":");
-    write_f64(out, f64::from(exp.value));
+    if exp.is_count() {
+        write_u64(out, exp.value as u64);
+    } else {
+        write_f32(out, exp.value);
+    }
     out.extend_from_slice(b",\"description\":");
     write_json_str(out, &exp.description);
     out.extend_from_slice(b",\"details\":[");

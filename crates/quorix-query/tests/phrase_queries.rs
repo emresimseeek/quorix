@@ -341,12 +341,20 @@ fn phrase_freq_exact_and_sloppy_edge_cases() {
     let swapped = vec![vec![1], vec![0]];
     assert_eq!(sloppy_phrase_freq(&t_offsets, &t_tids, &swapped, 1), 0.0);
     let freq_s2 = sloppy_phrase_freq(&t_offsets, &t_tids, &swapped, 2);
-    assert!((freq_s2 - 1.0 / 3.0).abs() < 1e-12, "got {freq_s2}");
+    assert_eq!(freq_s2, f64::from(1.0_f32 / 3.0_f32));
 
     // Gap of 1: "a b" against "a x b" (a@0, b@2) -> distance = 1, freq = 0.5.
     let gapped = vec![vec![0], vec![2]];
     let freq_s1 = sloppy_phrase_freq(&t_offsets, &t_tids, &gapped, 1);
     assert!((freq_s1 - 0.5).abs() < 1e-12, "got {freq_s1}");
+
+    // Several matches add up in `f32`: "a b" against a@0 b@2 and a@5 b@6 scores 1/2 and 1/1.
+    let two = vec![vec![0, 5], vec![2, 6]];
+    assert_eq!(sloppy_phrase_freq(&t_offsets, &t_tids, &two, 1), 1.5);
+
+    // A document where the phrase can only match by reusing one occurrence of a repeated term.
+    let rep = vec![vec![3, 4], vec![3, 4]];
+    assert_eq!(sloppy_phrase_freq(&rep_offsets, &rep_tids, &rep, 0), 1.0);
 }
 
 // ============================================================================

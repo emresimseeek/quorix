@@ -143,3 +143,87 @@ fn gather_should(clauses: Vec<Query>, acc: f32, expand: Expand<'_>, out: &mut Ve
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::BoolQuery;
+
+    fn term(value: &str, boost: f32) -> Query {
+        Query::Term(TermQuery {
+            field: "t".to_owned(),
+            value: TermValue::String(value.to_owned()),
+            doc_freq: None,
+            boost,
+        })
+    }
+
+    fn no_expand(_: &MatchQuery) -> Option<Vec<(String, u32)>> {
+        None
+    }
+
+    #[test]
+    fn bool_boost_moves_into_the_clauses_as_one_float_product() {
+        let q = Query::Bool(BoolQuery {
+            should: vec![term("a", 2.3), term("b", 1.0)],
+            boost: 1.7,
+            ..BoolQuery::default()
+        });
+        let Query::Bool(b) = fold_boosts(q, &no_expand) else {
+            panic!("bool expected");
+        };
+        assert_eq!(b.boost, 1.0);
+        assert_eq!(b.should[0].boost(), 2.3_f32 * 1.7_f32);
+        assert_eq!(b.should[1].boost(), 1.7);
+    }
+
+    #[test]
+    fn unboosted_nested_disjunction_joins_the_outer_one_and_a_match_becomes_its_terms() {
+        let inner = Query::Bool(BoolQuery {
+            should: vec![term("a", 1.0), term("b", 1.0)],
+            ..BoolQuery::default()
+        });
+        let boosted_inner = Query::Bool(BoolQuery {
+            should: vec![term("c", 1.0)],
+            boost: 2.0,
+            ..BoolQuery::default()
+        });
+        let m = Query::Match(MatchQuery {
+            field: "t".to_owned(),
+            query: "d d e".to_owned(),
+            operator: crate::dsl::MatchOperator::Or,
+            minimum_should_match: None,
+            analyzer: None,
+            zero_terms_query: crate::dsl::ZeroTermsQuery::None,
+            fuzzy: None,
+            lenient: false,
+            boost: 1.0,
+        });
+        let q = Query::Bool(BoolQuery {
+            should: vec![inner, boosted_inner, m],
+            ..BoolQuery::default()
+        });
+        let expand = |_: &MatchQuery| Some(vec![("d".to_owned(), 2), ("e".to_owned(), 1)]);
+        let Query::Bool(b) = fold_boosts(q, &expand) else {
+            panic!("bool expected");
+        };
+        let boosts: Vec<f32> = b.should.iter().map(Query::boost).collect();
+        assert_eq!(b.should.len(), 5);
+        // The boosted bool stays a clause of its own and passes its boost to its term.
+        assert_eq!(boosts, vec![1.0, 1.0, 1.0, 2.0, 1.0]);
+        let Query::Bool(kept) = &b.should[2] else {
+            panic!("bool expected");
+        };
+        assert_eq!(kept.should[0].boost(), 2.0);
+    }
+
+    #[test]
+    fn a_clause_that_cannot_take_a_boost_keeps_the_boost_of_its_bool() {
+        let q = Query::Bool(BoolQuery {
+            should: vec![Query::Wildcard(crate::dsl::WildcardQuery::new("t", "a*"))],
+            boost: 1.7,
+            ..BoolQuery::default()
+        });
+        assert_eq!(fold_boosts(q, &no_expand).boost(), 1.7);
+    }
+}
