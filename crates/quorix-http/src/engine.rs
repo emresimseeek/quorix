@@ -2356,6 +2356,18 @@ impl MetadataStore for EngineMetadataStore {
     fn apply_delta(&self, delta: ClusterStateDelta) -> BoxFuture<'_, QuorixResult<ApplyOutcome>> {
         self.inner.apply_delta(delta)
     }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe()
+    }
+
+    fn wait_for_state_version(
+        &self,
+        version: u64,
+        timeout: Duration,
+    ) -> BoxFuture<'_, QuorixResult<()>> {
+        self.inner.wait_for_state_version(version, timeout)
+    }
 }
 
 type FilterCacheKey = (SegmentUlid, u64, String);
@@ -2592,6 +2604,7 @@ pub struct SingleNodeEngine {
     pub(crate) remote_clusters: Arc<RemoteClusterRegistry>,
     pub(crate) ccr_replication: Arc<CcrReplicationManager>,
     pub(crate) wlm: Arc<WlmManager>,
+    cluster: RwLock<Arc<dyn crate::cluster_service::ClusterService>>,
     pub(crate) cluster_admin: Arc<crate::cluster_extra_handler::ClusterAdminState>,
     pub(crate) shard_allocator: Arc<quorix_cluster::BalancedShardAllocator>,
     pub(crate) watermark_monitor: Arc<quorix_cluster::WatermarkMonitor>,
@@ -3070,6 +3083,9 @@ impl SingleNodeEngine {
             remote_clusters: Arc::new(RemoteClusterRegistry::new()),
             ccr_replication: Arc::new(CcrReplicationManager::new()),
             wlm: Arc::new(WlmManager::new()),
+            cluster: RwLock::new(Arc::new(
+                crate::cluster_service::StandaloneCluster::unnamed(),
+            )),
             cluster_admin: Arc::new(crate::cluster_extra_handler::ClusterAdminState::new()),
             shard_allocator: Arc::new(quorix_cluster::BalancedShardAllocator::default()),
             watermark_monitor: Arc::new(quorix_cluster::WatermarkMonitor::default()),
@@ -3332,6 +3348,28 @@ impl SingleNodeEngine {
             current = rewritten;
         }
         Ok(current)
+    }
+
+    /// The cluster this node belongs to.
+    #[must_use]
+    pub fn cluster(&self) -> Arc<dyn crate::cluster_service::ClusterService> {
+        Arc::clone(&self.cluster.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Connects the engine to its cluster. Called once at start, before the node serves requests.
+    pub fn set_cluster(&self, cluster: Arc<dyn crate::cluster_service::ClusterService>) {
+        *self.cluster.write().unwrap_or_else(|p| p.into_inner()) = cluster;
+    }
+
+    /// This node as the cluster state describes it.
+    #[must_use]
+    pub fn local_node(&self) -> Arc<quorix_common::ClusterNode> {
+        let id = self.cluster().local_node_id();
+        self.store
+            .current_state()
+            .node(&id)
+            .cloned()
+            .unwrap_or_else(|| crate::cluster_service::unknown_node(id))
     }
 
     /// Returns the backing cluster metadata store.
