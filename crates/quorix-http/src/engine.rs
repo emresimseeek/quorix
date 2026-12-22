@@ -948,6 +948,7 @@ struct MergeSnapshot {
     retired_ulids: Vec<SegmentUlid>,
     retired_bytes: u64,
     knn_configs: BTreeMap<String, (usize, String)>,
+    index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
     file_store: Option<Arc<dyn SegmentFileStore>>,
     /// Lower bound of the sequence numbers of the deletes that reach the sources after the
     /// snapshot: the merged segment carries them in its live docs.
@@ -1929,18 +1930,7 @@ fn normalize_mapping_limit_error(err: QuorixError) -> QuorixError {
 /// Returns `true` when `key` (canonical dotted setting name) is a static/non-dynamic index
 /// setting that cannot be updated on an open index.
 fn is_non_dynamic_index_setting(key: &str) -> bool {
-    let short = key.strip_prefix("index.").unwrap_or(key);
-    matches!(
-        short,
-        "number_of_shards"
-            | "routing_partition_size"
-            | "codec"
-            | "shard.check_on_startup"
-            | "store.type"
-            | "mode"
-            | "sort.field"
-            | "sort.order"
-    ) || short.starts_with("analysis.")
+    crate::index_settings::is_known(key) && !crate::index_settings::is_dynamic(key)
 }
 
 /// `random_score` salt of a shard: Java `String.hashCode` of the index name shifted left by 10,
@@ -3425,6 +3415,7 @@ impl SingleNodeEngine {
         mapping: IndexMapping,
         settings: IndexSettings,
     ) -> QuorixResult<Arc<IndexMetadata>> {
+        crate::index_settings::validate_new_index(name, &mapping, &settings)?;
         let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = indices.get(name) {
             return Err(QuorixError::ResourceAlreadyExists {
@@ -3475,6 +3466,11 @@ impl SingleNodeEngine {
             None => SearchSegmentSink::with_capture(self.persistence.is_some()),
         });
         sink.sync_mapping(&metadata.mapping);
+        sink.set_index_sort(
+            crate::index_settings::index_sort_plan(&metadata.settings.extra, None)
+                .ok()
+                .flatten(),
+        );
         // Block-join (`has_child` / `has_parent`) requires parent and child docs to be
         // co-located in the same segment; keep a single active DWPT for join indices while
         // enabling full multi-DWPT parallelism for all other indices.
@@ -4399,6 +4395,21 @@ impl SingleNodeEngine {
                     ),
                 });
             }
+        } else if let Some(key) = update
+            .extra
+            .keys()
+            .find(|key| crate::index_settings::is_final(key))
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "final index setting [{}], not updateable",
+                    if key.starts_with("index.") {
+                        key.clone()
+                    } else {
+                        format!("index.{key}")
+                    }
+                ),
+            });
         }
         let only_block_or_state = update.number_of_replicas.is_none()
             && update.total_fields_limit.is_none()
@@ -4448,6 +4459,11 @@ impl SingleNodeEngine {
             .sync_from_mapping(&metadata.mapping);
         sync_doc_values_from_mapping(shard, &metadata.mapping);
         state.sink.sync_mapping(&metadata.mapping);
+        state.sink.set_index_sort(
+            crate::index_settings::index_sort_plan(&metadata.settings.extra, None)
+                .ok()
+                .flatten(),
+        );
         let translog_async = metadata
             .settings
             .extra
@@ -5281,6 +5297,7 @@ impl SingleNodeEngine {
             retired_ulids,
             retired_bytes,
             knn_configs: state.sink.knn_configs(),
+            index_sort: state.sink.index_sort(),
             file_store: state.sink.file_store(),
             // A delete that reaches a source later is either pending now, still running, or
             // allocated later: all of them are above the settled sequence number.
@@ -5316,6 +5333,7 @@ impl SingleNodeEngine {
             retired_ulids: ulids.to_vec(),
             retired_bytes,
             knn_configs: state.sink.knn_configs(),
+            index_sort: state.sink.index_sort(),
             file_store: state.sink.file_store(),
             // Their deletes are pending tombstones that the swap remaps; none reaches a live
             // docs of a source.
@@ -5428,12 +5446,28 @@ impl SingleNodeEngine {
             retired_ulids,
             retired_bytes,
             knn_configs,
+            index_sort,
             file_store,
             carry_del_floor,
             unregistered,
         } = snapshot;
         let output_ulid = fresh_segment_ulid();
-        let result = quorix_index::compact_segments(&inputs, output_ulid, options)?;
+        let result = match &index_sort {
+            Some(plan) => {
+                let keys = inputs
+                    .iter()
+                    .map(|input| quorix_index::sort_keys_from_qseg(&input.qseg, plan))
+                    .collect::<QuorixResult<Vec<_>>>()?;
+                quorix_index::compact_segments_sorted(
+                    &inputs,
+                    output_ulid,
+                    &plan.spec,
+                    &keys,
+                    options,
+                )?
+            }
+            None => quorix_index::compact_segments(&inputs, output_ulid, options)?,
+        };
         let vmap = shard.pool.live_version_map();
 
         match result {
@@ -9250,15 +9284,25 @@ impl SingleNodeEngine {
             .filter_map(|index| self.shard(index).ok())
             .map(|shard| {
                 let state = Self::lock(&shard);
-                let extra = &state.metadata.settings.extra;
-                extra
-                    .get(&format!("index.{name}"))
-                    .or_else(|| extra.get(name))
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(default)
+                crate::index_settings::limit(&state.metadata.settings.extra, name, default)
             })
             .min()
             .unwrap_or(default)
+    }
+
+    /// `index.query.default_field` when every index of `targets` sets the same fields.
+    pub(crate) fn index_default_fields(&self, targets: &[String]) -> Option<Vec<String>> {
+        let mut found: Option<Vec<String>> = None;
+        for index in targets {
+            let shard = self.shard(index).ok()?;
+            let state = Self::lock(&shard);
+            let fields = crate::index_settings::default_fields(&state.metadata.settings.extra)?;
+            if found.as_ref().is_some_and(|f| *f != fields) {
+                return None;
+            }
+            found = Some(fields);
+        }
+        found
     }
 
     /// Documents can be split into slices by `_id` and by numeric fields with doc values.
@@ -10303,65 +10347,7 @@ fn collect_agg_field_names(tree: &quorix_agg::AggTree, out: &mut Vec<String>) {
 }
 
 fn is_known_create_setting(short: &str) -> bool {
-    matches!(
-        short,
-        "number_of_shards"
-            | "number_of_replicas"
-            | "number_of_routing_shards"
-            | "routing_partition_size"
-            | "refresh_interval"
-            | "max_result_window"
-            | "max_inner_result_window"
-            | "max_rescore_window"
-            | "max_docvalue_fields_search"
-            | "max_script_fields"
-            | "max_ngram_diff"
-            | "max_shingle_diff"
-            | "default_pipeline"
-            | "final_pipeline"
-            | "search.default_pipeline"
-            | "codec"
-            | "mode"
-            | "store.type"
-            | "shard.check_on_startup"
-            | "sort.field"
-            | "sort.order"
-            | "gc_deletes"
-            | "auto_expand_replicas"
-            | "priority"
-            | "hidden"
-            | "verified_before_close"
-            | "compound_format"
-            | "flush_after_merge"
-            | "load_fixed_bitset_filters_eagerly"
-            | "analysis"
-            | "mapping"
-            | "blocks"
-            | "translog"
-            | "knn"
-            | "query"
-            | "search"
-            | "replication"
-            | "replication.type"
-    ) || short.starts_with("analysis.")
-        || short.starts_with("mapping.")
-        || short.starts_with("blocks.")
-        || short.starts_with("translog.")
-        || short.starts_with("knn.")
-        || short.starts_with("query.")
-        || short.starts_with("search.")
-        || short.starts_with("merge.")
-        || short.starts_with("indexing.")
-        || short.starts_with("write.")
-        || short.starts_with("unassigned.")
-        || short.starts_with("soft_deletes.")
-        || short.starts_with("lifecycle.")
-        || short.starts_with("flush.")
-        || short.starts_with("recovery.")
-        || short.starts_with("routing.")
-        || short.starts_with("store.")
-        || short.starts_with("sort.")
-        || short.starts_with("shard.")
+    crate::index_settings::is_known(short)
 }
 
 fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
@@ -10389,12 +10375,11 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
             } else {
                 format!("{prefix}.{key}")
             };
-            if let Some(child) = value.as_object()
-                && !child.is_empty()
-            {
-                collect_keys(&full, child, out);
-            } else {
-                out.push(full);
+            match value.as_object() {
+                Some(child) if !child.is_empty() => collect_keys(&full, child, out),
+                // An empty group sets nothing.
+                Some(_) => {}
+                None => out.push(full),
             }
         }
     }
@@ -10553,6 +10538,11 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
             }
         })?;
         validate_create_settings_keys(body)?;
+        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(body)
+            && let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object)
+        {
+            crate::index_settings::store_create_settings(settings, &mut extra)?;
+        }
         if let Some(block) = parsed.settings {
             let mut blocks = vec![&block];
             if let Some(inner) = block.index.as_deref() {
@@ -10712,6 +10702,7 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
             "true".to_owned(),
         );
     }
+    crate::index_settings::validate_analysis_limits(&extra)?;
     settings.extra.extend(extra);
     settings.validate()?;
     Ok(settings)

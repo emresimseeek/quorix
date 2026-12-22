@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use quorix_common::{
     ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta, IndexUuid, MetadataStore, NodeId,
-    QuorixError, QuorixResult, ThreadPoolRegistry, calculate_shard_id,
+    QuorixError, QuorixResult, ThreadPoolRegistry, calculate_partitioned_shard_id,
+    calculate_shard_id,
 };
 use quorix_http::{
     EngineMetadataStore, FullBytesBody, HeaderValue, HttpHandler, HttpRequestContext,
@@ -634,13 +635,31 @@ async fn broadcast_refresh(node: &Arc<NodeInner>, index_expr: Option<&str>) {
     }
 }
 
+/// Shard of a document; indices with `index.routing_partition_size` spread one routing value
+/// over that many shards.
+fn route_document(
+    meta: &quorix_common::IndexMetadata,
+    id: &str,
+    routing: Option<&str>,
+) -> QuorixResult<u32> {
+    let shards = meta.settings.number_of_shards;
+    let partition = ["index.routing_partition_size", "routing_partition_size"]
+        .iter()
+        .find_map(|key| meta.settings.extra.get(*key))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|p| *p > 1);
+    let shard = match (routing, partition) {
+        (Some(routing), Some(p)) => calculate_partitioned_shard_id(id, routing, p, shards, 1)?,
+        _ => calculate_shard_id(routing.unwrap_or(id), shards, 1)?,
+    };
+    Ok(shard.as_u32())
+}
+
 impl NodeInner {
     fn compute_shard_id(&self, index: &str, id: &str, routing: Option<&str>) -> Option<u32> {
         let state = self.raft.get()?.current_state();
         let meta = state.index_by_name(index)?;
-        let shard =
-            calculate_shard_id(routing.unwrap_or(id), meta.settings.number_of_shards, 1).ok()?;
-        Some(shard.as_u32())
+        route_document(meta, id, routing).ok()
     }
 }
 
@@ -773,9 +792,7 @@ impl QuorixClusterNode {
                 index: index.to_owned(),
                 index_uuid: None,
             })?;
-        let shard =
-            calculate_shard_id(routing.unwrap_or(doc_id), meta.settings.number_of_shards, 1)?;
-        Ok(shard.as_u32())
+        route_document(meta, doc_id, routing)
     }
 
     /// Gracefully shuts down this node (HTTP listener, QUIC transport, and Raft core).

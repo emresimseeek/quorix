@@ -569,7 +569,11 @@ fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String, String> {
         } else {
             format!("index.{k}")
         };
-        map.insert(full_key, quote(v));
+        if crate::index_settings::is_list(&full_key) {
+            map.insert(full_key, v.clone());
+        } else {
+            map.insert(full_key, quote(v));
+        }
     }
     if let Some(raw) = s.extra.get("__quorix_analysis")
         && let Ok(serde_json::Value::Object(analysis)) =
@@ -610,6 +614,27 @@ fn default_index_settings_dotted() -> BTreeMap<String, String> {
         "\"1000\"".to_owned(),
     );
     map.insert("index.max_result_window".to_owned(), "\"10000\"".to_owned());
+    for (key, value) in [
+        ("index.max_inner_result_window", "100"),
+        ("index.max_rescore_window", "10000"),
+        ("index.max_script_fields", "32"),
+        ("index.max_docvalue_fields_search", "100"),
+        ("index.max_ngram_diff", "1"),
+        ("index.max_shingle_diff", "3"),
+        ("index.max_terms_count", "65536"),
+        ("index.max_regex_length", "1000"),
+        ("index.max_adjacency_matrix_filters", "100"),
+        ("index.highlight.max_analyzed_offset", "1000000"),
+        ("index.analyze.max_token_count", "10000"),
+        ("index.query.max_nested_depth", "20"),
+        ("index.max_slices_per_scroll", "1024"),
+        ("index.max_slices_per_pit", "1024"),
+        ("index.max_refresh_listeners", "1000"),
+        ("index.routing_partition_size", "1"),
+    ] {
+        map.insert(key.to_owned(), format!("\"{value}\""));
+    }
+    map.insert("index.query.default_field".to_owned(), "[\"*\"]".to_owned());
     map.insert("index.gc_deletes".to_owned(), "\"60s\"".to_owned());
     map
 }
@@ -697,7 +722,10 @@ fn parse_refresh_interval_ms(raw: &str) -> QuorixResult<u64> {
 fn canonical_extra_setting_key(short: &str) -> String {
     if short.starts_with("index.") {
         short.to_owned()
-    } else if short.starts_with("blocks.") || short == "state" {
+    } else if short.starts_with("blocks.")
+        || short == "state"
+        || crate::index_settings::is_stored(short)
+    {
         format!("index.{short}")
     } else {
         short.to_owned()
@@ -717,6 +745,16 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
     let mut update = IndexSettingsUpdate::default();
     for (key, value) in flat {
         let short = key.strip_prefix("index.").unwrap_or(&key);
+        if !crate::index_settings::is_known(short) {
+            return Err(crate::index_settings::unknown_setting(short));
+        }
+        if crate::index_settings::is_private(short) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "can not update private setting [index.{short}]; this setting is managed by OpenSearch"
+                ),
+            });
+        }
         match (short, value) {
             ("number_of_replicas", Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
@@ -752,9 +790,15 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             }
             (other, Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
+                crate::index_settings::validate_value(other, &s)?;
                 crate::knn_handler::validate_knn_index_setting(other, &s)?;
                 let canonical = canonical_extra_setting_key(other);
-                update.extra.insert(canonical, Some(s));
+                let value = if crate::index_settings::is_stored(other) {
+                    crate::index_settings::canonical_value(other, &s)
+                } else {
+                    s
+                };
+                update.extra.insert(canonical, Some(value));
             }
             (other, None) => {
                 let canonical = canonical_extra_setting_key(other);

@@ -180,6 +180,8 @@ pub struct HighlightFieldConfig {
     pub analyzer: Option<String>,
     /// Optional `matched_fields` for FVH multi-field highlighting.
     pub matched_fields: Option<Vec<String>>,
+    /// Limit of characters analyzed for this field; longer text is cut.
+    pub max_analyzer_offset: Option<usize>,
 }
 
 /// Top-level OpenSearch 3.10.1 `highlight` request configuration.
@@ -209,6 +211,8 @@ pub struct HighlightRequest {
     pub fragmenter: Fragmenter,
     /// Optional global `tags_schema` (`"styled"`).
     pub tags_schema: Option<String>,
+    /// Limit of characters analyzed per field; longer text is cut.
+    pub max_analyzer_offset: Option<usize>,
     /// Per-field highlight overrides keyed by field name.
     pub fields: BTreeMap<String, HighlightFieldConfig>,
 }
@@ -228,6 +232,7 @@ impl Default for HighlightRequest {
             order: HighlightOrder::None,
             fragmenter: Fragmenter::Span,
             tags_schema: None,
+            max_analyzer_offset: None,
             fields: BTreeMap::new(),
         }
     }
@@ -612,6 +617,7 @@ impl<'a> HighlightParser<'a> {
                 }
                 "order" => req.order = HighlightOrder::parse(&self.parse_string()?)?,
                 "fragmenter" => req.fragmenter = Fragmenter::parse(&self.parse_string()?)?,
+                "max_analyzer_offset" => req.max_analyzer_offset = Some(self.parse_usize()?),
                 "fields" => self.parse_fields_map(&mut req.fields)?,
                 _ => self.skip_json_value()?,
             }
@@ -680,6 +686,7 @@ impl<'a> HighlightParser<'a> {
                 "fragmenter" => cfg.fragmenter = Some(Fragmenter::parse(&self.parse_string()?)?),
                 "analyzer" => cfg.analyzer = Some(self.parse_string()?),
                 "matched_fields" => cfg.matched_fields = Some(self.parse_string_array()?),
+                "max_analyzer_offset" => cfg.max_analyzer_offset = Some(self.parse_usize()?),
                 _ => self.skip_json_value()?,
             }
             match self.skip_ws() {

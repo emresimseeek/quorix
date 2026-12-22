@@ -70,6 +70,8 @@ struct SinkRegistry {
     capture_bytes: bool,
     field_types: BTreeMap<String, FieldType>,
     knn_configs: BTreeMap<String, (usize, String)>,
+    /// Sort of the index; flushed segments are written in this order.
+    index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
 }
 
 /// [`DwptFlushSink`] producing fully searchable in-memory `.qseg` v1.2 bundles.
@@ -317,6 +319,25 @@ impl SearchSegmentSink {
         let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
         guard.field_types = map;
         guard.knn_configs = knn_configs;
+    }
+
+    /// Sets the index sort that flushed segments follow (`None` for an unsorted index).
+    pub fn set_index_sort(&self, plan: Option<quorix_index::IndexSortPlan>) {
+        let plan = plan.map(Arc::new);
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        if guard.index_sort != plan {
+            guard.index_sort = plan;
+        }
+    }
+
+    /// The index sort that flushed and merged segments follow.
+    #[must_use]
+    pub fn index_sort(&self) -> Option<Arc<quorix_index::IndexSortPlan>> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .index_sort
+            .clone()
     }
 
     fn snapshot_mapping_info(
@@ -974,6 +995,47 @@ fn build_writer_with_mapping_types(
     Ok((writer, field_infos, bm25_stats, min_max_stats))
 }
 
+/// Rewrites a flushed bundle in the order of the index sort. Returns the writer of the sorted
+/// bundle and the new document id of every buffered document.
+fn sort_flushed_segment(
+    writer: QsegWriter,
+    plan: &quorix_index::IndexSortPlan,
+    knn_configs: &BTreeMap<String, (usize, String)>,
+) -> QuorixResult<(QsegWriter, Option<Vec<u32>>)> {
+    let (bytes, summary) = writer.into_bytes()?;
+    let qseg = Arc::new(QsegReader::open_owned(bytes)?);
+    let keys = quorix_index::sort_keys_from_qseg(&qseg, plan)?;
+    let live = quorix_index::LiveDocs::new_all_live(summary.segment_ulid, summary.doc_count)
+        .map_err(internal)?;
+    let inputs = [quorix_index::MergeSegmentInput::new(
+        Arc::clone(&qseg),
+        live,
+    )?];
+    let result = quorix_index::compact_segments_sorted(
+        &inputs,
+        summary.segment_ulid,
+        &plan.spec,
+        &[keys],
+        &quorix_index::CompactionOptions::default(),
+    )?;
+    let quorix_index::CompactionResult::Merged {
+        mut writer, remap, ..
+    } = result
+    else {
+        return Err(internal("sorting a flushed segment dropped every document"));
+    };
+    add_merged_vectors_section(&mut writer, &inputs, &remap, knn_configs)?;
+    let doc_remap = (0..summary.doc_count)
+        .map(|old| {
+            remap
+                .map(summary.segment_ulid, old)
+                .filter(|new| *new != quorix_index::DELETED_DOC_ID)
+                .unwrap_or(old)
+        })
+        .collect();
+    Ok((writer, Some(doc_remap)))
+}
+
 impl DwptFlushSink for SearchSegmentSink {
     fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
         let bytes_flushed = dwpt.estimated_bytes();
@@ -989,6 +1051,10 @@ impl DwptFlushSink for SearchSegmentSink {
                 .map_err(internal)?;
             bj.write_to_qseg(&mut writer).map_err(internal)?;
         }
+        let (writer, doc_remap) = match self.index_sort() {
+            Some(plan) => sort_flushed_segment(writer, &plan, &knn_configs)?,
+            None => (writer, None),
+        };
         let (file_store, capture_bytes) = {
             let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
             (guard.file_store.clone(), guard.capture_bytes)
@@ -1031,6 +1097,7 @@ impl DwptFlushSink for SearchSegmentSink {
             min_max_stats,
             file_xxh3_128: summary.file_xxh3_128,
             path: None,
+            doc_remap,
         })
     }
 

@@ -910,9 +910,60 @@ fn compute_highlights(
             out.push(None);
             continue;
         }
-        let field_values = |field: &str| -> Option<&str> {
-            source_field_value(&source, field).and_then(serde_json::Value::as_str)
-        };
+        let limit = engine.index_limit(
+            std::slice::from_ref(&hit.index),
+            "highlight.max_analyzed_offset",
+            crate::index_settings::DEFAULT_MAX_ANALYZED_OFFSET,
+        );
+        let mut cut: BTreeMap<String, &str> = BTreeMap::new();
+        for (field, cfg) in &expanded.fields {
+            let Some(text) = source_field_value(&source, field).and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let per_field = cfg.max_analyzer_offset.or(expanded.max_analyzer_offset);
+            let length = text.encode_utf16().count();
+            let setting_hint = "This maximum can be set by changing the \
+                 [index.highlight.max_analyzed_offset] index level setting.";
+            if let Some(max) = per_field {
+                if max > limit {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "max_analyzer_offset has exceeded [{limit}] - maximum allowed to be \
+                             analyzed for highlighting. {setting_hint} For large texts, indexing \
+                             with offsets or term vectors is recommended!"
+                        ),
+                    });
+                }
+                cut.insert(field.clone(), quorix_query::truncate_utf16_safe(text, max));
+                continue;
+            }
+            let kind = expanded.resolve_for_field(field).highlight_type;
+            let analyzed = match kind {
+                quorix_query::HighlightType::Plain => Some(
+                    "For large texts, indexing with offsets or term vectors, and highlighting \
+                     with unified or fvh highlighter is recommended!",
+                ),
+                quorix_query::HighlightType::Unified if !offsets_mapped(field) => {
+                    Some("For large texts, indexing with offsets or term vectors is recommended!")
+                }
+                _ => None,
+            };
+            if let Some(advice) = analyzed
+                && length > limit
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "The length of [{field}] field of [{}] doc of [{}] index has exceeded \
+                         [{limit}] - maximum allowed to be analyzed for highlighting. \
+                         {setting_hint} {advice}",
+                        hit.id, hit.index
+                    ),
+                });
+            }
+            cut.insert(field.clone(), text);
+        }
+        let field_values = |field: &str| -> Option<&str> { cut.get(field).copied() };
         let result = quorix_query::highlight_document(field_values, query, &expanded, &ctx)?;
         if result.is_empty() {
             out.push(None);
@@ -1378,6 +1429,85 @@ pub(crate) fn apply_index_limits(
             "{what} This limit can be set by changing the [index.{setting}] index level setting."
         ),
     };
+    if request.size != 0 {
+        let max = engine.index_limit(
+            indices,
+            "max_script_fields",
+            crate::index_settings::DEFAULT_MAX_SCRIPT_FIELDS,
+        );
+        if request.script_fields.len() > max {
+            return Err(too_large(
+                format!(
+                    "Trying to retrieve too many script_fields. Must be less than or equal to: \
+                     [{max}] but was [{}].",
+                    request.script_fields.len()
+                ),
+                "max_script_fields",
+            ));
+        }
+    }
+    let max_docvalue = engine.index_limit(
+        indices,
+        "max_docvalue_fields_search",
+        crate::index_settings::DEFAULT_MAX_DOCVALUE_FIELDS,
+    );
+    if request.docvalue_fields.len() > max_docvalue {
+        return Err(too_large(
+            format!(
+                "Trying to retrieve too many docvalue_fields. Must be less than or equal to: \
+                 [{max_docvalue}] but was [{}].",
+                request.docvalue_fields.len()
+            ),
+            "max_docvalue_fields_search",
+        ));
+    }
+    let limits = crate::search_limits::Limits {
+        terms_count: engine.index_limit(
+            indices,
+            "max_terms_count",
+            crate::index_settings::DEFAULT_MAX_TERMS_COUNT,
+        ),
+        regex_length: engine.index_limit(
+            indices,
+            "max_regex_length",
+            crate::index_settings::DEFAULT_MAX_REGEX_LENGTH,
+        ),
+        inner_result_window: engine.index_limit(
+            indices,
+            "max_inner_result_window",
+            crate::index_settings::DEFAULT_MAX_INNER_RESULT_WINDOW,
+        ),
+        adjacency_filters: engine.index_limit(
+            indices,
+            "max_adjacency_matrix_filters",
+            crate::index_settings::DEFAULT_MAX_ADJACENCY_MATRIX_FILTERS,
+        ),
+    };
+    crate::search_limits::check_query(&request.query, &limits)?;
+    if let Some(post_filter) = &parsed.post_filter {
+        crate::search_limits::check_query(post_filter, &limits)?;
+    }
+    if let Some(aggs) = &parsed.aggs {
+        crate::search_limits::check_aggs(aggs, &limits)?;
+    }
+    if let Some(collapse) = &parsed.collapse {
+        for (name, inner) in &collapse.inner_hits {
+            let window = inner.request.from.saturating_add(inner.request.size);
+            if window > limits.inner_result_window {
+                return Err(too_large(
+                    format!(
+                        "Inner result window is too large, the inner hit definition's [{name}]'s \
+                         from + size must be less than or equal to: [{}] but was [{window}].",
+                        limits.inner_result_window
+                    ),
+                    "max_inner_result_window",
+                ));
+            }
+        }
+    }
+    if let Some(fields) = engine.index_default_fields(indices) {
+        crate::search_limits::fill_default_fields(&mut request.query, &fields);
+    }
     request.max_result_window =
         engine.index_limit(indices, "max_result_window", request.max_result_window);
     let window = request.from.saturating_add(request.size);

@@ -12,6 +12,10 @@ use quorix_common::{BitsetView, FixedBitset, ParentBitset, QuorixError, QuorixRe
 
 use crate::qseg::IndexSortField as ProtoIndexSortField;
 
+mod keys;
+
+pub use keys::{IndexSortMode, IndexSortPlan, sort_keys_from_qseg};
+
 /// Binary encoding tag for [`IndexSortOrder::Asc`].
 const ORDER_ASC_TAG: u8 = 0;
 /// Binary encoding tag for [`IndexSortOrder::Desc`].

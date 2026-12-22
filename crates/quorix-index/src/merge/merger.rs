@@ -45,7 +45,9 @@ use crate::dwpt::{
 use crate::id_index::{
     DEFAULT_BLOOM_BITS_PER_KEY, IdEntry, IdPrimaryIndexIter, IdPrimaryIndexReader, SortedIdTable,
 };
-use crate::index_sort::{IndexSortSpec, SortKeyValue, SortedMergeUnit, kway_merge_sorted_units};
+use crate::index_sort::{
+    IndexSortSpec, SortKeyValue, SortedMergeUnit, compare_sort_key_slices, kway_merge_sorted_units,
+};
 use crate::merge::delete_queue::{DELETED_DOC_ID, DocIdRemap, MergeDeleteQueue, MergeId};
 use crate::merge::dv_merge::{ColumnInputs, DocOrder, merge_keyword_column, merge_numeric_column};
 use crate::merge::kway::KWayHeap;
@@ -676,6 +678,9 @@ pub fn compact_segments_sorted(
             }
             bj_readers.push(None);
         }
+        // A segment flushed before it was sorted arrives in arrival order; the sort is stable,
+        // so an already sorted input keeps its order.
+        units.sort_by(|a, b| compare_sort_key_slices(&a.key, &b.key, sort_spec));
         streams.push(units);
     }
 

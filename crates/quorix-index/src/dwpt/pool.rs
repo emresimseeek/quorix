@@ -1464,6 +1464,16 @@ impl DwptPool {
             .map(|(id, entry)| (id.clone(), entry.seq_no, entry.doc_id))
             .collect();
         let info = self.flush_sink.flush_dwpt(sealed)?;
+        let flushed_docs = match &info.doc_remap {
+            Some(remap) => flushed_docs
+                .into_iter()
+                .map(|(id, seq_no, doc_id)| {
+                    let doc_id = remap.get(doc_id as usize).copied().unwrap_or(doc_id);
+                    (id, seq_no, doc_id)
+                })
+                .collect(),
+            None => flushed_docs,
+        };
         self.live_version_map
             .attach_flushed_segment(info.segment_ulid, &flushed_docs);
         self.flush_sink.segment_attached(info.segment_ulid);

@@ -171,6 +171,9 @@ pub struct FlushedSegmentInfo {
     pub file_xxh3_128: u128,
     /// On-disk path when flushed via [`QsegFlushSink::flush_dwpt_to_storage`], or `None` in memory.
     pub path: Option<PathBuf>,
+    /// New document id of each buffered document when the flush reordered them (index sort),
+    /// indexed by the id the buffer assigned; `None` when the order is unchanged.
+    pub doc_remap: Option<Vec<u32>>,
 }
 
 /// Sink turning a sealed [`DwptBuffer`] into an immutable segment artifact.
@@ -1261,6 +1264,7 @@ impl QsegFlushSink {
             min_max_stats,
             file_xxh3_128: summary.file_xxh3_128,
             path: Some(path),
+            doc_remap: None,
         })
     }
 }
@@ -1289,6 +1293,7 @@ impl DwptFlushSink for QsegFlushSink {
             min_max_stats,
             file_xxh3_128: summary.file_xxh3_128,
             path: None,
+            doc_remap: None,
         })
     }
 }

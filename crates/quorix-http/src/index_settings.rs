@@ -1,0 +1,927 @@
+//! Index settings of OpenSearch: which keys exist, which of them can be changed on an open
+//! index, how their values are checked, and the limits an index applies to searches.
+
+use std::collections::BTreeMap;
+
+use quorix_common::{FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult};
+use quorix_index::{
+    IndexSortMissing, IndexSortMode, IndexSortOrder, IndexSortPlan, IndexSortSpec,
+    SegmentIndexSortField,
+};
+
+/// Every index setting OpenSearch registers, with whether an open index accepts an update.
+const KNOWN: &[(&str, bool)] = &[
+    ("index.aggregation.streaming.min_segment_size", true),
+    ("index.allocation.max_retries", true),
+    ("index.analyze.max_token_count", true),
+    ("index.append_only.enabled", false),
+    ("index.auto_expand_replicas", true),
+    ("index.auto_expand_search_replicas", true),
+    ("index.auto_force_merge.enabled", true),
+    ("index.blocks.metadata", true),
+    ("index.blocks.read", true),
+    ("index.blocks.read_only", true),
+    ("index.blocks.read_only_allow_delete", true),
+    ("index.blocks.search_only", true),
+    ("index.blocks.write", true),
+    ("index.bulk.adaptive_shard_selection.enabled", true),
+    ("index.check_pending_flush.enabled", false),
+    ("index.codec", false),
+    ("index.codec.compression_level", false),
+    ("index.composite_index", false),
+    (
+        "index.composite_index.star_tree.default.max_leaf_docs",
+        false,
+    ),
+    (
+        "index.composite_index.star_tree.field.default.date_intervals",
+        false,
+    ),
+    (
+        "index.composite_index.star_tree.field.default.metrics",
+        false,
+    ),
+    (
+        "index.composite_index.star_tree.field.max_base_metrics",
+        false,
+    ),
+    (
+        "index.composite_index.star_tree.field.max_date_intervals",
+        false,
+    ),
+    (
+        "index.composite_index.star_tree.field.max_dimensions",
+        false,
+    ),
+    ("index.composite_index.star_tree.max_fields", false),
+    ("index.composite_store.type", false),
+    ("index.compound_format", true),
+    ("index.context.created_version", false),
+    ("index.context.current_version", false),
+    ("index.context_aware.enabled", false),
+    (
+        "index.context_aware.max_retry_on_lookup_map_acquisition_exception",
+        true,
+    ),
+    ("index.creation_date", false),
+    ("index.data_path", false),
+    ("index.default_pipeline", true),
+    ("index.derived_source.enabled", false),
+    ("index.derived_source.translog.enabled", true),
+    ("index.final_pipeline", true),
+    ("index.flush_after_merge", true),
+    ("index.force_memory_term_dictionary", false),
+    ("index.format", false),
+    ("index.gc_deletes", true),
+    ("index.hidden", true),
+    ("index.highlight.max_analyzed_offset", true),
+    ("index.history.uuid", false),
+    ("index.indexing.slowlog.level", true),
+    ("index.indexing.slowlog.reformat", true),
+    ("index.indexing.slowlog.source", true),
+    ("index.indexing.slowlog.threshold.index.debug", true),
+    ("index.indexing.slowlog.threshold.index.info", true),
+    ("index.indexing.slowlog.threshold.index.trace", true),
+    ("index.indexing.slowlog.threshold.index.warn", true),
+    ("index.load_fixed_bitset_filters_eagerly", false),
+    ("index.mapper.dynamic", true),
+    ("index.mapping.coerce", false),
+    ("index.mapping.depth.limit", false),
+    ("index.mapping.dynamic_properties.lucene_field.limit", true),
+    ("index.mapping.field_name_length.limit", false),
+    ("index.mapping.ignore_malformed", false),
+    ("index.mapping.nested_fields.limit", true),
+    ("index.mapping.nested_objects.limit", true),
+    ("index.mapping.total_fields.limit", true),
+    ("index.max_adjacency_matrix_filters", true),
+    ("index.max_docvalue_fields_search", true),
+    ("index.max_inner_result_window", true),
+    ("index.max_ngram_diff", true),
+    ("index.max_refresh_listeners", true),
+    ("index.max_regex_length", true),
+    ("index.max_rescore_window", true),
+    ("index.max_result_window", true),
+    ("index.max_script_fields", true),
+    ("index.max_shingle_diff", true),
+    ("index.max_slices_per_pit", true),
+    ("index.max_slices_per_scroll", true),
+    ("index.max_terms_count", true),
+    ("index.merge.log_byte_size_policy.max_merge_segment", true),
+    (
+        "index.merge.log_byte_size_policy.max_merge_segment_forced_merge",
+        true,
+    ),
+    ("index.merge.log_byte_size_policy.max_merged_docs", true),
+    ("index.merge.log_byte_size_policy.merge_factor", true),
+    ("index.merge.log_byte_size_policy.min_merge", true),
+    ("index.merge.log_byte_size_policy.no_cfs_ratio", true),
+    ("index.merge.policy", false),
+    ("index.merge.policy.deletes_pct_allowed", true),
+    ("index.merge.policy.expunge_deletes_allowed", true),
+    ("index.merge.policy.floor_segment", true),
+    ("index.merge.policy.max_merge_at_once", true),
+    ("index.merge.policy.max_merged_segment", true),
+    ("index.merge.policy.reclaim_deletes_weight", true),
+    ("index.merge.policy.segments_per_tier", true),
+    ("index.merge.scheduler.auto_throttle", true),
+    ("index.merge.scheduler.max_force_merge_mb_per_sec", true),
+    ("index.merge.scheduler.max_merge_count", true),
+    ("index.merge.scheduler.max_thread_count", true),
+    ("index.merge_on_flush.enabled", true),
+    ("index.merge_on_flush.max_full_flush_merge_wait_time", true),
+    ("index.merge_on_flush.policy", true),
+    ("index.number_of_replicas", true),
+    ("index.number_of_routing_shards", false),
+    ("index.number_of_search_replicas", true),
+    ("index.number_of_shards", false),
+    ("index.number_of_virtual_shards", false),
+    ("index.optimize_auto_generated_id", true),
+    ("index.optimize_doc_id_lookup.fuzzy_set.enabled", true),
+    (
+        "index.optimize_doc_id_lookup.fuzzy_set.false_positive_probability",
+        true,
+    ),
+    ("index.periodic_flush_interval", false),
+    ("index.pluggable.dataformat", false),
+    ("index.pluggable.dataformat.enabled", false),
+    ("index.priority", true),
+    ("index.provided_name", false),
+    ("index.queries.cache.enabled", false),
+    ("index.queries.cache.everything", false),
+    ("index.query.default_field", true),
+    ("index.query.derived_field.enabled", true),
+    ("index.query.max_nested_depth", true),
+    ("index.query.parse.allow_unmapped_fields", false),
+    ("index.query_string.lenient", false),
+    ("index.read_only", true),
+    ("index.read_only_allow_delete", true),
+    ("index.recovery.file_based_threshold", false),
+    ("index.recovery.type", false),
+    ("index.refresh_interval", true),
+    ("index.remote_store.auto_restore.enabled", true),
+    ("index.remote_store.enabled", false),
+    ("index.remote_store.fencing.enabled", true),
+    (
+        "index.remote_store.flush_on_uncommitted_segments.threshold_size",
+        true,
+    ),
+    ("index.remote_store.segment.path_prefix", false),
+    ("index.remote_store.segment.repository", false),
+    ("index.remote_store.translog.buffer_interval", true),
+    ("index.remote_store.translog.keep_extra_gen", true),
+    ("index.remote_store.translog.repository", false),
+    ("index.replication.type", false),
+    ("index.requests.cache.enable", true),
+    ("index.routing.allocation.enable", true),
+    ("index.routing.allocation.initial_recovery._id", false),
+    (
+        "index.routing.allocation.total_primary_shards_per_node",
+        true,
+    ),
+    (
+        "index.routing.allocation.total_remote_capable_primary_shards_per_node",
+        true,
+    ),
+    (
+        "index.routing.allocation.total_remote_capable_shards_per_node",
+        true,
+    ),
+    ("index.routing.allocation.total_shards_per_node", true),
+    ("index.routing.rebalance.enable", true),
+    ("index.routing_partition_size", false),
+    ("index.search.concurrent.max_slice_count", true),
+    ("index.search.concurrent_segment_search.enabled", true),
+    ("index.search.concurrent_segment_search.mode", false),
+    (
+        "index.search.concurrent_segment_search.partition_min_segment_size",
+        true,
+    ),
+    (
+        "index.search.concurrent_segment_search.partition_strategy",
+        false,
+    ),
+    ("index.search.default_pipeline", true),
+    ("index.search.idle.after", true),
+    ("index.search.slowlog.level", true),
+    ("index.search.slowlog.threshold.fetch.debug", true),
+    ("index.search.slowlog.threshold.fetch.info", true),
+    ("index.search.slowlog.threshold.fetch.trace", true),
+    ("index.search.slowlog.threshold.fetch.warn", true),
+    ("index.search.slowlog.threshold.query.debug", true),
+    ("index.search.slowlog.threshold.query.info", true),
+    ("index.search.slowlog.threshold.query.trace", true),
+    ("index.search.slowlog.threshold.query.warn", true),
+    ("index.search.star_tree_index.enabled", true),
+    ("index.search.throttled", true),
+    ("index.searchable_snapshot.index.id", false),
+    ("index.searchable_snapshot.repository", false),
+    ("index.searchable_snapshot.shard_path_type", false),
+    ("index.searchable_snapshot.snapshot_id.name", false),
+    ("index.searchable_snapshot.snapshot_id.uuid", false),
+    (
+        "index.segment_replication.publish_referenced_segments_interval",
+        true,
+    ),
+    ("index.shard.check_on_startup", false),
+    ("index.soft_deletes.enabled", false),
+    ("index.soft_deletes.retention.operations", true),
+    ("index.soft_deletes.retention_lease.period", true),
+    ("index.sort.field", false),
+    ("index.sort.missing", false),
+    ("index.sort.mode", false),
+    ("index.sort.order", false),
+    ("index.store.data_locality", false),
+    ("index.store.factory", false),
+    ("index.store.fs.fs_lock", false),
+    ("index.store.hybrid.nio.extensions", false),
+    ("index.store.preload", false),
+    ("index.store.stats_refresh_interval", false),
+    ("index.store.type", false),
+    ("index.tiering.state", false),
+    ("index.translog.batch_append.enabled", true),
+    ("index.translog.batch_append.max_operations", true),
+    ("index.translog.batch_append.max_size", true),
+    ("index.translog.durability", true),
+    ("index.translog.flush_threshold_size", true),
+    ("index.translog.generation_threshold_size", true),
+    ("index.translog.read_forward", false),
+    ("index.translog.retention.age", true),
+    ("index.translog.retention.size", true),
+    ("index.translog.retention.total_files", false),
+    ("index.translog.sync_interval", true),
+    ("index.unassigned.node_left.delayed_timeout", true),
+    ("index.unreferenced_file_cleanup.enabled", true),
+    ("index.use_compound_file", false),
+    ("index.uuid", false),
+    ("index.verified_before_close", false),
+    ("index.version.created", false),
+    ("index.version.upgraded", false),
+    ("index.warm", false),
+    ("index.warmer.enabled", true),
+    ("index.write.wait_for_active_shards", true),
+];
+
+/// Settings of bundled features and groups whose keys are open: prefix and whether an update of
+/// an open index is accepted.
+const FAMILIES: &[(&str, bool)] = &[
+    ("index.analysis.", false),
+    ("index.similarity.", false),
+    ("index.routing.allocation.include.", true),
+    ("index.routing.allocation.exclude.", true),
+    ("index.routing.allocation.require.", true),
+    ("index.routing.allocation.initial_recovery.", false),
+    ("index.ingestion_source.", false),
+    ("index.resize.source.", false),
+    ("index.shrink.source.", false),
+    ("index.version.", false),
+    ("index.knn", true),
+    ("index.plugins.", true),
+    ("index.opendistro.", true),
+    ("index.tiering.", true),
+];
+
+/// Settings that OpenSearch keeps private; they are accepted when an index is created from a
+/// snapshot or a template, but cannot be updated.
+const PRIVATE: &[&str] = &[
+    "index.uuid",
+    "index.creation_date",
+    "index.creation_date_string",
+    "index.provided_name",
+    "index.history.uuid",
+    "index.version.created",
+    "index.version.created_string",
+    "index.version.upgraded",
+    "index.version.upgraded_string",
+    "index.merge.enabled",
+];
+
+/// Settings that cannot be changed on an index, closed or not.
+const FINAL: &[&str] = &[
+    "index.number_of_shards",
+    "index.number_of_virtual_shards",
+    "index.number_of_routing_shards",
+    "index.routing_partition_size",
+    "index.replication.type",
+    "index.append_only.enabled",
+    "index.remote_store.enabled",
+    "index.sort.field",
+    "index.sort.order",
+    "index.sort.mode",
+    "index.sort.missing",
+];
+
+/// Integer settings with their lower bound; values are 32-bit like in OpenSearch.
+const INT_MIN: &[(&str, i64)] = &[
+    ("index.max_result_window", 1),
+    ("index.max_inner_result_window", 1),
+    ("index.max_rescore_window", 1),
+    ("index.max_script_fields", 0),
+    ("index.max_docvalue_fields_search", 0),
+    ("index.max_ngram_diff", 0),
+    ("index.max_shingle_diff", 0),
+    ("index.max_terms_count", 1),
+    ("index.max_regex_length", 1),
+    ("index.max_adjacency_matrix_filters", 2),
+    ("index.highlight.max_analyzed_offset", 1),
+    ("index.analyze.max_token_count", 1),
+    ("index.query.max_nested_depth", 1),
+    ("index.max_slices_per_scroll", 1),
+    ("index.max_slices_per_pit", 1),
+    ("index.max_refresh_listeners", 0),
+    ("index.routing_partition_size", 1),
+];
+
+/// Settings whose value is a list.
+const LISTS: &[&str] = &[
+    "index.sort.field",
+    "index.sort.order",
+    "index.sort.mode",
+    "index.sort.missing",
+    "index.query.default_field",
+];
+
+/// Settings kept in the index settings as given; the rest are handled where they are parsed.
+const STORED: &[&str] = &[
+    "index.max_result_window",
+    "index.max_inner_result_window",
+    "index.max_rescore_window",
+    "index.max_script_fields",
+    "index.max_docvalue_fields_search",
+    "index.max_ngram_diff",
+    "index.max_shingle_diff",
+    "index.max_terms_count",
+    "index.max_regex_length",
+    "index.max_adjacency_matrix_filters",
+    "index.highlight.max_analyzed_offset",
+    "index.analyze.max_token_count",
+    "index.query.max_nested_depth",
+    "index.max_slices_per_scroll",
+    "index.max_slices_per_pit",
+    "index.max_refresh_listeners",
+    "index.query.default_field",
+    "index.routing_partition_size",
+    "index.sort.field",
+    "index.sort.order",
+    "index.sort.mode",
+    "index.sort.missing",
+];
+
+/// Default of `index.max_inner_result_window`.
+pub(crate) const DEFAULT_MAX_INNER_RESULT_WINDOW: usize = 100;
+/// Default of `index.max_script_fields`.
+pub(crate) const DEFAULT_MAX_SCRIPT_FIELDS: usize = 32;
+/// Default of `index.max_docvalue_fields_search`.
+pub(crate) const DEFAULT_MAX_DOCVALUE_FIELDS: usize = 100;
+/// Default of `index.max_ngram_diff`.
+pub(crate) const DEFAULT_MAX_NGRAM_DIFF: usize = 1;
+/// Default of `index.max_shingle_diff`.
+pub(crate) const DEFAULT_MAX_SHINGLE_DIFF: usize = 3;
+/// Default of `index.max_terms_count`.
+pub(crate) const DEFAULT_MAX_TERMS_COUNT: usize = 65_536;
+/// Default of `index.max_regex_length`.
+pub(crate) const DEFAULT_MAX_REGEX_LENGTH: usize = 1_000;
+/// Default of `index.max_adjacency_matrix_filters`.
+pub(crate) const DEFAULT_MAX_ADJACENCY_MATRIX_FILTERS: usize = 100;
+/// Default of `index.highlight.max_analyzed_offset`.
+pub(crate) const DEFAULT_MAX_ANALYZED_OFFSET: usize = 1_000_000;
+
+fn full_key(key: &str) -> String {
+    if key.starts_with("index.") {
+        key.to_owned()
+    } else {
+        format!("index.{key}")
+    }
+}
+
+fn family(key: &str) -> Option<bool> {
+    FAMILIES
+        .iter()
+        .find(|(prefix, _)| key.starts_with(prefix))
+        .map(|(_, dynamic)| *dynamic)
+}
+
+fn is_slowlog(key: &str) -> bool {
+    key.starts_with("index.search.slowlog.") || key.starts_with("index.indexing.slowlog.")
+}
+
+/// Whether `key` (with or without the `index.` prefix) is an index setting of OpenSearch or of
+/// one of the bundled plugins.
+pub(crate) fn is_known(key: &str) -> bool {
+    let key = full_key(key);
+    KNOWN.iter().any(|(k, _)| *k == key)
+        || PRIVATE.contains(&key.as_str())
+        || family(&key).is_some()
+        || is_slowlog(&key)
+}
+
+/// Whether an open index accepts an update of the known setting `key`.
+pub(crate) fn is_dynamic(key: &str) -> bool {
+    let key = full_key(key);
+    if let Some((_, dynamic)) = KNOWN.iter().find(|(k, _)| *k == key) {
+        return *dynamic;
+    }
+    if PRIVATE.contains(&key.as_str()) {
+        return false;
+    }
+    family(&key).unwrap_or(true)
+}
+
+/// Whether the setting is fixed once the index exists, closed or not.
+pub(crate) fn is_final(key: &str) -> bool {
+    FINAL.contains(&full_key(key).as_str())
+}
+
+/// Whether the setting is private to OpenSearch.
+pub(crate) fn is_private(key: &str) -> bool {
+    PRIVATE.contains(&full_key(key).as_str())
+}
+
+/// Whether the setting is kept in the index settings under its canonical `index.` key.
+pub(crate) fn is_stored(key: &str) -> bool {
+    STORED.contains(&full_key(key).as_str())
+}
+
+/// Whether the value of the setting is a list (rendered as an array).
+pub(crate) fn is_list(key: &str) -> bool {
+    LISTS.contains(&full_key(key).as_str())
+}
+
+/// Similarity of two keys as Lucene's spell checker computes it: `1 - edits / longer length`.
+fn similarity(a: &str, b: &str) -> f32 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() || b.is_empty() {
+        return if a.len() == b.len() { 1.0 } else { 0.0 };
+    }
+    let mut prev: Vec<usize> = (0..=a.len()).collect();
+    let mut cur = vec![0usize; a.len() + 1];
+    for (j, bc) in b.iter().enumerate() {
+        cur[0] = j + 1;
+        for (i, ac) in a.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            cur[i + 1] = (cur[i] + 1).min(prev[i + 1] + 1).min(prev[i] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    1.0 - prev[a.len()] as f32 / a.len().max(b.len()) as f32
+}
+
+/// The error of OpenSearch for a setting it does not know.
+pub(crate) fn unknown_setting(key: &str) -> QuorixError {
+    let key = full_key(key);
+    let mut near: Vec<(f32, &str)> = KNOWN
+        .iter()
+        .map(|(k, _)| (similarity(&key, k), *k))
+        .filter(|(distance, _)| *distance > 0.7)
+        .collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let mut reason = format!("unknown setting [{key}]");
+    match near.as_slice() {
+        [] => reason.push_str(
+            " please check that any required plugins are installed, or check the breaking changes documentation for removed settings",
+        ),
+        [(_, only)] => reason.push_str(&format!(" did you mean [{only}]?")),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, k)| *k).collect();
+            reason.push_str(&format!(" did you mean any of [{}]?", names.join(", ")));
+        }
+    }
+    QuorixError::IllegalArgument { reason }
+}
+
+/// Checks a value like the setting of OpenSearch parses it.
+pub(crate) fn validate_value(key: &str, value: &str) -> QuorixResult<()> {
+    let key = full_key(key);
+    let Some((_, min)) = INT_MIN.iter().find(|(k, _)| *k == key) else {
+        return Ok(());
+    };
+    let parsed = value
+        .trim_ascii()
+        .parse::<i64>()
+        .ok()
+        .filter(|v| i32::try_from(*v).is_ok());
+    let Some(parsed) = parsed else {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("Failed to parse value [{value}] for setting [{key}]"),
+        });
+    };
+    if parsed < *min {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("Failed to parse value [{value}] for setting [{key}] must be >= {min}"),
+        });
+    }
+    Ok(())
+}
+
+/// Reads a list value kept in the settings: a JSON array, or a comma separated text.
+pub(crate) fn parse_list(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.starts_with('[')
+        && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw)
+    {
+        return items
+            .into_iter()
+            .map(|item| match item {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect();
+    }
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The value of an index setting as it is kept in the index settings: lists as a JSON array,
+/// numbers and flags as text.
+pub(crate) fn canonical_value(key: &str, raw: &str) -> String {
+    if is_list(key) {
+        serde_json::to_string(&parse_list(raw)).unwrap_or_else(|_| raw.to_owned())
+    } else {
+        raw.trim().to_owned()
+    }
+}
+
+/// The text of a settings value given in a request body.
+fn json_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(_) => value.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Flattens the `settings` object of a create request to `index.`-prefixed keys.
+pub(crate) fn flatten_settings(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(String, serde_json::Value)> {
+    fn walk(
+        prefix: &str,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        out: &mut Vec<(String, serde_json::Value)>,
+    ) {
+        for (key, value) in obj {
+            let full = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            match value.as_object() {
+                Some(child) if !child.is_empty() => walk(&full, child, out),
+                _ => out.push((full_key(&full), value.clone())),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk("", settings, &mut out);
+    out
+}
+
+/// Validates the settings of a create request and keeps the ones the engine applies in `extra`.
+pub(crate) fn store_create_settings(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    extra: &mut BTreeMap<String, String>,
+) -> QuorixResult<()> {
+    for (key, value) in flatten_settings(settings) {
+        let text = json_text(&value);
+        validate_value(&key, &text)?;
+        if is_stored(&key) && !value.is_null() {
+            extra.insert(key.clone(), canonical_value(&key, &text));
+        }
+    }
+    Ok(())
+}
+
+/// The value of `index.<short>` in the index settings (an update keeps the key without prefix).
+pub(crate) fn setting<'a>(extra: &'a BTreeMap<String, String>, short: &str) -> Option<&'a str> {
+    let short = short.strip_prefix("index.").unwrap_or(short);
+    extra
+        .get(&format!("index.{short}"))
+        .or_else(|| extra.get(short))
+        .map(String::as_str)
+}
+
+/// A numeric limit of the index, or `default` when the index does not set it.
+pub(crate) fn limit(extra: &BTreeMap<String, String>, short: &str, default: usize) -> usize {
+    setting(extra, short)
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// `index.query.default_field`, or `None` when the index keeps the default of all fields.
+pub(crate) fn default_fields(extra: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    let fields = parse_list(setting(extra, "query.default_field")?);
+    (!fields.is_empty() && !fields.iter().any(|f| f == "*")).then_some(fields)
+}
+
+fn lookup_field<'a>(mapping: &'a IndexMapping, path: &str) -> Option<&'a FieldMapping> {
+    mapping.get_field_path(path)
+}
+
+fn list_setting(extra: &BTreeMap<String, String>, short: &str) -> Option<Vec<String>> {
+    setting(extra, short).map(parse_list)
+}
+
+fn listed(values: &[String]) -> String {
+    format!("[{}]", values.join(", "))
+}
+
+/// Builds the sort of an index from its settings and checks it against the mapping. Returns
+/// `None` for an index without sort.
+pub(crate) fn index_sort_plan(
+    extra: &BTreeMap<String, String>,
+    mapping: Option<&IndexMapping>,
+) -> QuorixResult<Option<IndexSortPlan>> {
+    let illegal = |reason: String| QuorixError::IllegalArgument { reason };
+    let fields = list_setting(extra, "sort.field").unwrap_or_default();
+    let orders = list_setting(extra, "sort.order");
+    let modes = list_setting(extra, "sort.mode");
+    let missings = list_setting(extra, "sort.missing");
+
+    let parsed_orders = orders
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|v| match v.to_ascii_uppercase().as_str() {
+                    "ASC" => Ok(IndexSortOrder::Asc),
+                    "DESC" => Ok(IndexSortOrder::Desc),
+                    _ => Err(illegal(format!("Illegal sort order:{v}"))),
+                })
+                .collect::<QuorixResult<Vec<_>>>()
+        })
+        .transpose()?;
+    let parsed_modes = modes
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|v| match v.to_ascii_uppercase().as_str() {
+                    "MIN" => Ok(IndexSortMode::Min),
+                    "MAX" => Ok(IndexSortMode::Max),
+                    "SUM" | "AVG" | "MEDIAN" => Err(illegal(format!(
+                        "Illegal index sort mode:[{}], must be one of [MAX, MIN]",
+                        v.to_ascii_uppercase()
+                    ))),
+                    _ => Err(illegal(format!("Illegal sort mode: {v}"))),
+                })
+                .collect::<QuorixResult<Vec<_>>>()
+        })
+        .transpose()?;
+    let parsed_missing = missings
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|v| match v.as_str() {
+                    "_last" => Ok(IndexSortMissing::Last),
+                    "_first" => Ok(IndexSortMissing::First),
+                    _ => Err(illegal(format!(
+                        "Illegal missing value:[{v}], must be one of [_last, _first]"
+                    ))),
+                })
+                .collect::<QuorixResult<Vec<_>>>()
+        })
+        .transpose()?;
+
+    if let (Some(list), Some(parsed)) = (&orders, &parsed_orders)
+        && parsed.len() != fields.len()
+    {
+        return Err(illegal(format!(
+            "index.sort.field:{} index.sort.order:{}, size mismatch",
+            listed(&fields),
+            listed(
+                &list
+                    .iter()
+                    .map(|v| v.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            )
+        )));
+    }
+    if let (Some(list), Some(parsed)) = (&modes, &parsed_modes)
+        && parsed.len() != fields.len()
+    {
+        return Err(illegal(format!(
+            "index.sort.field:{} index.sort.mode:{}, size mismatch",
+            listed(&fields),
+            listed(
+                &list
+                    .iter()
+                    .map(|v| v.to_ascii_uppercase())
+                    .collect::<Vec<_>>()
+            )
+        )));
+    }
+    if let (Some(list), Some(parsed)) = (&missings, &parsed_missing)
+        && parsed.len() != fields.len()
+    {
+        return Err(illegal(format!(
+            "index.sort.field:{} index.sort.missing:{}, size mismatch",
+            listed(&fields),
+            listed(list)
+        )));
+    }
+    if fields.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sort_fields = Vec::with_capacity(fields.len());
+    let mut sort_modes = Vec::with_capacity(fields.len());
+    for (idx, name) in fields.iter().enumerate() {
+        let order = parsed_orders
+            .as_ref()
+            .map_or(IndexSortOrder::Asc, |list| list[idx]);
+        let missing = parsed_missing
+            .as_ref()
+            .map_or(IndexSortMissing::Last, |list| list[idx]);
+        let mode = parsed_modes.as_ref().map_or(
+            if order.is_descending() {
+                IndexSortMode::Max
+            } else {
+                IndexSortMode::Min
+            },
+            |list| list[idx],
+        );
+        if let Some(mapping) = mapping {
+            check_sort_field(mapping, name)?;
+        }
+        sort_fields.push(SegmentIndexSortField::new(name.clone(), order, missing));
+        sort_modes.push(mode);
+    }
+    Ok(Some(IndexSortPlan {
+        spec: IndexSortSpec::new(sort_fields)?,
+        modes: sort_modes,
+    }))
+}
+
+/// The mapping of an index sort field must exist, have doc values and be of a sortable type.
+fn check_sort_field(mapping: &IndexMapping, name: &str) -> QuorixResult<()> {
+    let Some(field) = lookup_field(mapping, name) else {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("unknown index sort field:[{name}]"),
+        });
+    };
+    let no_doc_values = || QuorixError::IllegalArgument {
+        reason: format!("docvalues not found for index sort field:[{name}]"),
+    };
+    match field.field_type {
+        FieldType::Text
+        | FieldType::MatchOnlyText
+        | FieldType::SearchAsYouType
+        | FieldType::Binary => Err(no_doc_values()),
+        FieldType::Byte
+        | FieldType::Short
+        | FieldType::Integer
+        | FieldType::Long
+        | FieldType::UnsignedLong
+        | FieldType::HalfFloat
+        | FieldType::Float
+        | FieldType::Double
+        | FieldType::ScaledFloat
+        | FieldType::Date
+        | FieldType::DateNanos
+        | FieldType::Boolean
+        | FieldType::Keyword
+        | FieldType::ConstantKeyword
+        | FieldType::Ip => {
+            if field.doc_values {
+                Ok(())
+            } else {
+                Err(no_doc_values())
+            }
+        }
+        _ => Err(QuorixError::IllegalArgument {
+            reason: format!("invalid index sort field:[{name}]"),
+        }),
+    }
+}
+
+/// Checks the settings an index is created with against its name, mapping and shard count.
+pub(crate) fn validate_new_index(
+    name: &str,
+    mapping: &IndexMapping,
+    settings: &quorix_common::IndexSettings,
+) -> QuorixResult<()> {
+    let partition = limit(&settings.extra, "routing_partition_size", 1);
+    if partition != 1 && partition >= settings.routing_num_shards as usize {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "routing partition size [{partition}] should be a positive number less than the number of shards [{}] for [{name}]",
+                settings.routing_num_shards
+            ),
+        });
+    }
+    index_sort_plan(&settings.extra, Some(mapping))?;
+    Ok(())
+}
+
+fn gram_size(def: &serde_json::Value, key: &str, default: i64) -> i64 {
+    match def.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(default),
+        Some(serde_json::Value::String(text)) => text.trim().parse().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn flag(def: &serde_json::Value, key: &str, default: bool) -> bool {
+    match def.get(key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(text)) => text.trim().eq_ignore_ascii_case("true"),
+        _ => default,
+    }
+}
+
+/// Checks the n-gram and shingle definitions of the analysis settings against
+/// `index.max_ngram_diff` and `index.max_shingle_diff`.
+pub(crate) fn validate_analysis_limits(extra: &BTreeMap<String, String>) -> QuorixResult<()> {
+    let Some(analysis) = extra
+        .get("__quorix_analysis")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return Ok(());
+    };
+    let max_ngram_diff = limit(extra, "max_ngram_diff", DEFAULT_MAX_NGRAM_DIFF) as i64;
+    let max_shingle_diff = limit(extra, "max_shingle_diff", DEFAULT_MAX_SHINGLE_DIFF) as i64;
+    for section in ["tokenizer", "filter"] {
+        let Some(defs) = analysis.get(section).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for def in defs.values() {
+            let kind = def.get("type").and_then(serde_json::Value::as_str);
+            match kind {
+                Some("ngram" | "nGram") => {
+                    let diff = gram_size(def, "max_gram", 2) - gram_size(def, "min_gram", 1);
+                    if diff > max_ngram_diff {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "The difference between max_gram and min_gram in NGram Tokenizer must be less than or equal to: [{max_ngram_diff}] but was [{diff}]. This limit can be set by changing the [index.max_ngram_diff] index level setting."
+                            ),
+                        });
+                    }
+                }
+                Some("shingle") if section == "filter" => {
+                    let diff = gram_size(def, "max_shingle_size", 2)
+                        - gram_size(def, "min_shingle_size", 2)
+                        + i64::from(flag(def, "output_unigrams", true));
+                    if diff > max_shingle_diff {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "In Shingle TokenFilter the difference between max_shingle_size and min_shingle_size (and +1 if outputting unigrams) must be less than or equal to: [{max_shingle_diff}] but was [{diff}]. This limit can be set by changing the [index.max_shingle_diff] index level setting."
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reason(error: QuorixError) -> String {
+        match error {
+            QuorixError::IllegalArgument { reason } => reason,
+            other => other.to_string(),
+        }
+    }
+
+    #[test]
+    fn unknown_setting_is_rejected_with_the_opensearch_text() {
+        let reason = reason(unknown_setting("index.no_such_thing"));
+        assert!(reason.contains(
+            "unknown setting [index.no_such_thing] please check that any required plugins are \
+             installed, or check the breaking changes documentation for removed settings"
+        ));
+    }
+
+    #[test]
+    fn limits_are_checked_against_their_minimum() {
+        assert!(validate_value("index.max_result_window", "0").is_err());
+        assert!(validate_value("index.max_result_window", "5").is_ok());
+        let failed = reason(validate_value("index.max_result_window", "x").unwrap_err());
+        assert!(failed.contains("Failed to parse value [x] for setting [index.max_result_window]"));
+    }
+
+    #[test]
+    fn sort_settings_with_mismatching_sizes_are_rejected() {
+        let mut extra = BTreeMap::new();
+        extra.insert("index.sort.field".to_owned(), "[\"a\",\"b\"]".to_owned());
+        extra.insert("index.sort.order".to_owned(), "[\"asc\"]".to_owned());
+        let failed = reason(index_sort_plan(&extra, None).unwrap_err());
+        assert_eq!(
+            failed,
+            "index.sort.field:[a, b] index.sort.order:[asc], size mismatch"
+        );
+    }
+
+    #[test]
+    fn limits_use_defaults_and_both_key_forms() {
+        let mut extra = BTreeMap::new();
+        assert_eq!(limit(&extra, "max_terms_count", 65_536), 65_536);
+        extra.insert("max_terms_count".to_owned(), "7".to_owned());
+        assert_eq!(limit(&extra, "index.max_terms_count", 65_536), 7);
+    }
+}

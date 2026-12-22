@@ -102,10 +102,11 @@ pub use id_index::{
     SortedIdTable, SplitBlockBloomBuilder, SplitBlockBloomFilter, SplitBlockBloomView, hash_doc_id,
 };
 pub use index_sort::{
-    EarlyTermScanResult, IndexSortField as SegmentIndexSortField, IndexSortMissing, IndexSortOrder,
-    IndexSortSpec, SortKeyValue, SortedMergeUnit, compare_sort_key_slices, compare_sort_values,
-    compute_block_join_sort_permutation, compute_doc_sort_permutation, kway_merge_sorted_units,
-    remap_parent_bitset,
+    EarlyTermScanResult, IndexSortField as SegmentIndexSortField, IndexSortMissing, IndexSortMode,
+    IndexSortOrder, IndexSortPlan, IndexSortSpec, SortKeyValue, SortedMergeUnit,
+    compare_sort_key_slices, compare_sort_values, compute_block_join_sort_permutation,
+    compute_doc_sort_permutation, kway_merge_sorted_units, remap_parent_bitset,
+    sort_keys_from_qseg,
 };
 pub use mapping::{
     BulkDocOutcome, BulkMappingBatchResult, CompletionContextDef, CompletionContextKind,
