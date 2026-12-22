@@ -7164,7 +7164,7 @@ impl SingleNodeEngine {
         // 1. Dynamic / strict mapping preparation.
         let has_nested = mapping_has_nested_fields(&state.metadata.mapping);
         let (parent_canonical_owned, extracted_nested_children) = if has_nested {
-            split_nested_document_json(canonical, &state.metadata.mapping)
+            crate::nested_split::split_nested_document(canonical, &state.metadata.mapping)
         } else {
             (None, Vec::new())
         };
@@ -7179,15 +7179,13 @@ impl SingleNodeEngine {
                 &mut state.scratch,
             )
             .map_err(normalize_mapping_limit_error)?;
-        let mut prepared_nested: Vec<(Vec<u8>, PreparedDocument<'static>)> =
+        let mut prepared_nested: Vec<(Vec<u8>, u8, String, PreparedDocument<'static>)> =
             Vec::with_capacity(extracted_nested_children.len());
-        for (nested_path, child_raw) in extracted_nested_children {
-            let mut wrapped = Vec::with_capacity(nested_path.len() + child_raw.len() + 6);
-            wrapped.extend_from_slice(b"{\"");
-            wrapped.extend_from_slice(nested_path.as_bytes());
-            wrapped.extend_from_slice(b"\":");
-            wrapped.extend_from_slice(&child_raw);
-            wrapped.push(b'}');
+        for part in extracted_nested_children {
+            let wrapped = crate::nested_split::wrap_in_path(
+                &part.path,
+                part.own.as_deref().unwrap_or(&part.source),
+            );
             let child_prep = MappingEngine::new()
                 .prepare_document_with_scratch_and_settings(
                     &shard.name,
@@ -7198,7 +7196,7 @@ impl SingleNodeEngine {
                     &mut state.scratch,
                 )
                 .map_err(normalize_mapping_limit_error)?;
-            prepared_nested.push((child_raw, child_prep.into_owned()));
+            prepared_nested.push((part.source, part.depth, part.path, child_prep.into_owned()));
         }
         if let Some(group) = prepared.discovered_delta.clone() {
             let delta = PutMappingDelta::new(shard.uuid, vec![group]);
@@ -7290,15 +7288,31 @@ impl SingleNodeEngine {
                 .get_or_assign(QUORIX_ROOT_FIELD);
             fields.push((root_fid, QUORIX_ROOT_FIELD, DwptFieldValue::Keyword("1")));
         }
+        let path_fid = (!prepared_nested.is_empty()).then(|| {
+            shard
+                .registry
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_assign(quorix_query::NESTED_PATH_FIELD)
+        });
         let nested_field_vecs: Vec<Vec<(FieldId, &str, DwptFieldValue<'_>)>> = prepared_nested
             .iter()
-            .map(|(_, child_prep)| resolve_dwpt_fields(&shard.registry, child_prep))
+            .map(|(_, _, path, child_prep)| {
+                let mut fields = resolve_dwpt_fields(&shard.registry, child_prep);
+                if let Some(fid) = path_fid {
+                    fields.push((
+                        fid,
+                        quorix_query::NESTED_PATH_FIELD,
+                        DwptFieldValue::Keyword(path.as_str()),
+                    ));
+                }
+                fields
+            })
             .collect();
-        #[allow(clippy::type_complexity)]
-        let nested_slices: Vec<(&[u8], &[(FieldId, &str, DwptFieldValue<'_>)])> = prepared_nested
+        let nested_slices: Vec<quorix_index::dwpt::NestedChild<'_>> = prepared_nested
             .iter()
             .zip(nested_field_vecs.iter())
-            .map(|((raw, _), fvec)| (raw.as_slice(), fvec.as_slice()))
+            .map(|((raw, depth, _, _), fvec)| (raw.as_slice(), *depth, fvec.as_slice()))
             .collect();
         let doc = DwptDocument {
             id: doc_id,
@@ -10920,60 +10934,6 @@ fn mapping_has_join_or_nested_fields(mapping: &IndexMapping) -> bool {
         })
     }
     walk(&mapping.fields)
-}
-
-#[allow(clippy::type_complexity)]
-fn split_nested_document_json(
-    canonical: &[u8],
-    mapping: &IndexMapping,
-) -> (Option<Vec<u8>>, Vec<(String, Vec<u8>)>) {
-    let Ok(serde_json::Value::Object(mut root)) = serde_json::from_slice(canonical) else {
-        return (None, Vec::new());
-    };
-    let mut children = Vec::new();
-    let mut modified = false;
-    for (name, field) in &mapping.fields {
-        if field.field_type != FieldType::Nested {
-            continue;
-        }
-        if let Some(val) = root.get(name) {
-            if !matches!(
-                val,
-                serde_json::Value::Array(_)
-                    | serde_json::Value::Object(_)
-                    | serde_json::Value::Null
-            ) {
-                // Leave scalar values in root so MappingEngine rejects with HTTP 400.
-                continue;
-            }
-            if let Some(val) = root.remove(name) {
-                modified = true;
-                match val {
-                    serde_json::Value::Array(items) => {
-                        for item in items {
-                            if item.is_object()
-                                && let Ok(bytes) = serde_json::to_vec(&item)
-                            {
-                                children.push((name.clone(), bytes));
-                            }
-                        }
-                    }
-                    serde_json::Value::Object(_) => {
-                        if let Ok(bytes) = serde_json::to_vec(&val) {
-                            children.push((name.clone(), bytes));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let parent_json = if modified {
-        serde_json::to_vec(&serde_json::Value::Object(root)).ok()
-    } else {
-        None
-    };
-    (parent_json, children)
 }
 
 pub(crate) fn lookup_mapping_field<'a>(

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{BitsetView, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, ScopedIdIndex, SegmentReader};
 use quorix_vector::{FilteredSearchParams, RadialConstraint};
 use roaring::RoaringBitmap;
@@ -721,6 +721,33 @@ fn eval_inner_query(
 
 type ParentChildGroups = Vec<(u32, Vec<(u32, f32)>)>;
 
+/// Hidden keyword field that names the nested path of every nested document.
+pub const NESTED_PATH_FIELD: &str = "_quorix_nested_path";
+
+/// The documents of the nested path `path` in `segment`; `None` for a segment written before the
+/// documents carried their path, which tells the nesting depth only.
+///
+/// # Errors
+/// Returns an error when the posting list cannot be read.
+pub fn nested_path_bitset(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    path: &str,
+) -> QuorixResult<Option<quorix_common::FixedBitset>> {
+    let Some(fid) = segment.field_id_by_name(NESTED_PATH_FIELD, sec) else {
+        return Ok(None);
+    };
+    let max_doc = segment.effective_live_docs(sec).max_doc();
+    let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(match dict.seek_exact(path.as_bytes())? {
+        Some(meta) => postings.term_bitset(meta.to_term_posting_meta(), max_doc)?,
+        None => quorix_common::FixedBitset::new_empty(max_doc),
+    }))
+}
+
 fn nested_level_for_path(path: &str) -> usize {
     path.split('.').count().saturating_sub(1)
 }
@@ -942,6 +969,9 @@ fn nested_match_groups_mode(
         return Ok(groups);
     }
     let inner = eval_inner_query_contextual(&q.query, segment, sec, analyzers, bm25, stats)?;
+    // Documents one level deeper than `path` sit in the same block and are not its children.
+    let deeper = bj.parent_bitset(depth + 1);
+    let on_path = nested_path_bitset(segment, sec, &q.path)?;
     let root_bits = if climb_to_root {
         bj.parent_bitset(0)
     } else {
@@ -949,7 +979,10 @@ fn nested_match_groups_mode(
     };
     let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
     for (child_doc, score) in inner {
-        if !live.is_live(child_doc) {
+        if !live.is_live(child_doc)
+            || deeper.as_ref().is_some_and(|d| !d.is_parent(child_doc))
+            || on_path.as_ref().is_some_and(|p| !p.contains(child_doc))
+        {
             continue;
         }
         let Some(mut parent_doc) = parent_bits.next_set_bit(child_doc) else {
@@ -1581,6 +1614,8 @@ pub struct PreparedInnerHit<'a> {
     /// Parent id of every child document (`has_child` only).
     routing: HashMap<u32, String>,
     depth: usize,
+    /// The documents of every nested path on the way to the inner hits path.
+    path_sets: Vec<quorix_common::FixedBitset>,
 }
 
 impl<'a> PreparedInnerHit<'a> {
@@ -1598,6 +1633,7 @@ impl<'a> PreparedInnerHit<'a> {
             by_hit: HashMap::new(),
             routing: HashMap::new(),
             depth: 0,
+            path_sets: Vec::new(),
         };
         match &def.kind {
             InnerHitKind::Nested { path } => {
@@ -1610,36 +1646,43 @@ impl<'a> PreparedInnerHit<'a> {
                     boost: 1.0,
                 };
                 prepared.depth = nested_level_for_path(path);
-                // Documents of other nested paths sit in the same blocks; the documents that have
-                // fields under `path` are the ones of this path.
-                let on_path: HashSet<u32> = if matches!(def.query, Query::Knn(_)) {
-                    HashSet::new()
-                } else {
-                    eval_inner_query(
-                        segment,
-                        &Query::Exists(crate::dsl::ExistsQuery {
-                            field: path.clone(),
-                            boost: 1.0,
-                        }),
-                        sec,
-                        analyzers,
-                        bm25,
-                        None,
-                    )?
-                    .into_iter()
-                    .map(|(doc, _)| doc)
-                    .collect()
-                };
+                let mut prefix = String::new();
+                for part in path.split('.') {
+                    if !prefix.is_empty() {
+                        prefix.push('.');
+                    }
+                    prefix.push_str(part);
+                    if let Some(set) = nested_path_bitset(segment, sec, &prefix)? {
+                        prepared.path_sets.push(set);
+                    }
+                }
+                let bj = segment.block_join(sec);
                 for (parent, children) in
                     nested_match_groups_mode(&nested, segment, sec, analyzers, bm25, false, None)?
                 {
-                    let children: Vec<(u32, f32)> = children
-                        .into_iter()
-                        .filter(|(doc, _)| on_path.is_empty() || on_path.contains(doc))
-                        .collect();
-                    if !children.is_empty() {
-                        prepared.by_hit.insert(parent, children);
+                    if children.is_empty() {
+                        continue;
                     }
+                    // A hit that sits above `parent` owns the documents below it as well.
+                    if let Some(bj) = bj.as_ref() {
+                        for level in 0..prepared.depth {
+                            if let Some(owner) = bj
+                                .parent_bitset(level)
+                                .and_then(|pb| pb.next_set_bit(parent))
+                                .filter(|&owner| owner != parent)
+                            {
+                                prepared
+                                    .by_hit
+                                    .entry(owner)
+                                    .or_default()
+                                    .extend(children.iter().copied());
+                            }
+                        }
+                    }
+                    prepared.by_hit.insert(parent, children);
+                }
+                for children in prepared.by_hit.values_mut() {
+                    children.sort_by_key(|(doc, _)| *doc);
                 }
             }
             InnerHitKind::HasChild { relation } => {
@@ -1704,7 +1747,7 @@ impl<'a> PreparedInnerHit<'a> {
     /// Position of the nested document `doc` at every nesting level, outermost first.
     #[must_use]
     pub fn nested_offsets(&self, doc: u32) -> Vec<u32> {
-        nested_offsets(self.segment, self.sec, doc, self.depth)
+        nested_offsets_in(self.segment, self.sec, doc, self.depth, &self.path_sets)
     }
 }
 
@@ -1716,6 +1759,18 @@ pub fn nested_offsets(
     sec: &SecurityContext,
     doc: u32,
     depth: usize,
+) -> Vec<u32> {
+    nested_offsets_in(segment, sec, doc, depth, &[])
+}
+
+/// As [`nested_offsets`], counting only the siblings of the same nested path; `path_sets` holds
+/// the documents of each path on the way to `doc`.
+fn nested_offsets_in(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    doc: u32,
+    depth: usize,
+    path_sets: &[quorix_common::FixedBitset],
 ) -> Vec<u32> {
     let mut offsets = vec![0_u32; depth + 1];
     let Some(bj) = segment.block_join(sec) else {
@@ -1752,7 +1807,10 @@ pub fn nested_offsets(
             .checked_sub(1)
             .and_then(|d| pb.prev_set_bit(d))
             .map_or(root_start, |prev| (prev + 1).max(root_start));
-        offsets[level] = (start..current).filter(|&d| depth_of(d) == level).count() as u32;
+        let same_path = path_sets.iter().find(|set| set.contains(current));
+        offsets[level] = (start..current)
+            .filter(|&d| depth_of(d) == level && same_path.is_none_or(|set| set.contains(d)))
+            .count() as u32;
         let Some(parent) = pb.next_set_bit(current) else {
             break;
         };

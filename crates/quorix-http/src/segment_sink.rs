@@ -1086,8 +1086,11 @@ impl DwptFlushSink for SearchSegmentSink {
         add_bkd_section(&dwpt, &field_types, &mut writer)?;
         add_vector_section(&dwpt, &knn_configs, &mut writer)?;
         if let Some(root_bits) = dwpt.block_join_parent_bitset() {
-            let bj = quorix_index::block_join::BlockJoinWriter::from_root_bitset(root_bits)
+            let mut bj = quorix_index::block_join::BlockJoinWriter::from_root_bitset(root_bits)
                 .map_err(internal)?;
+            for level in dwpt.block_join_nested_level_bitsets() {
+                bj.add_nested_level_bitset(level).map_err(internal)?;
+            }
             bj.write_to_qseg(&mut writer).map_err(internal)?;
         }
         let (writer, doc_remap) = match self.index_sort() {

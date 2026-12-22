@@ -132,7 +132,7 @@ pub use intervals::{
 };
 pub use joining::{
     InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinRelationMap,
-    PreparedInnerHit, extract_inner_hit_defs, nested_offsets, parse_join_field_value,
+    NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets, nested_path_bitset, parse_join_field_value,
     query_has_inner_hits, validate_join_document, validate_routing_co_location,
 };
 pub use max_score::{

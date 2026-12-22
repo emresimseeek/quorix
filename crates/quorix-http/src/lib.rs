@@ -37,6 +37,7 @@ mod join_field;
 pub mod json_out;
 pub mod knn_handler;
 mod lucene_string;
+mod nested_split;
 pub mod metrics_handler;
 pub mod ml_handler;
 pub mod mustache;

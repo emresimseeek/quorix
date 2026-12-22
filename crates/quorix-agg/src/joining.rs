@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use quorix_common::{EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{BitsetView, EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask};
 
@@ -222,40 +222,33 @@ fn reserve_docs(tracker: &mut AggMemoryTracker<'_>, count: usize) -> QuorixResul
     tracker.reserve((count as u64).saturating_mul(16).saturating_add(16))
 }
 
+/// The live documents of nesting depth `level + 1` below `parent`, a document of depth `level`
+/// or less. `on_path` keeps those of one nested path when the segment records it.
 fn nested_children_for_parent(
     bj: &quorix_index::ScopedBlockJoin<'_>,
     live: EffectiveLiveDocs<'_>,
     level: usize,
     parent: u32,
+    on_path: Option<&quorix_common::FixedBitset>,
 ) -> Vec<u32> {
-    let Some(range) = bj.child_range(level, parent) else {
+    let levels = bj.level_count();
+    let Some(own) = (0..levels).find(|&k| bj.parent_bitset(k).is_some_and(|pb| pb.is_parent(parent)))
+    else {
         return Vec::new();
     };
-    let mut children: Vec<u32> = range.filter(|&child| live.is_live(child)).collect();
-    // Exclude proper descendants of deeper nested parent boundaries so direct nested docs
-    // remain at the requested path level (e.g. `a` excludes `a.b` children beneath `a` docs).
-    for deeper_level in (level + 1)..bj.level_count() {
-        let Some(deeper_bits) = bj.parent_bitset(deeper_level) else {
-            continue;
-        };
-        let mut excluded: HashSet<u32> = HashSet::new();
-        for &child in &children {
-            if child != parent
-                && deeper_bits.is_parent(child)
-                && let Some(inner_range) = bj.child_range(deeper_level, child)
-            {
-                for d in inner_range {
-                    if live.is_live(d) {
-                        excluded.insert(d);
-                    }
-                }
-            }
-        }
-        if !excluded.is_empty() {
-            children.retain(|d| !excluded.contains(d));
-        }
-    }
-    children
+    let Some(range) = bj.child_range(own, parent) else {
+        return Vec::new();
+    };
+    let at_level = bj.parent_bitset(level);
+    let below = bj.parent_bitset(level + 1);
+    range
+        .filter(|&d| {
+            live.is_live(d)
+                && at_level.as_ref().is_none_or(|pb| !pb.is_parent(d))
+                && below.as_ref().is_none_or(|pb| pb.is_parent(d))
+                && on_path.is_none_or(|p| p.contains(d))
+        })
+        .collect()
 }
 
 /// Executes a `nested` single-bucket aggregation.
@@ -287,12 +280,19 @@ where
         let Some(parent_bits) = bj.parent_bitset(level) else {
             continue;
         };
+        let on_path = quorix_query::nested_path_bitset(segment.as_ref(), sec, &spec.path)?;
         let mut docs = Vec::new();
         for &doc in &selected[seg_idx] {
             if !parent_bits.is_parent(doc) {
                 continue;
             }
-            docs.extend(nested_children_for_parent(&bj, live, level, doc));
+            docs.extend(nested_children_for_parent(
+                &bj,
+                live,
+                level,
+                doc,
+                on_path.as_ref(),
+            ));
         }
         docs.sort_unstable();
         docs.dedup();
