@@ -233,9 +233,9 @@ pub(crate) fn check_query(query: &Query, limits: &Limits) -> QuorixResult<()> {
                     }
                 }
             }
-            Query::Nested(n) => check_inner(n.inner_hits.as_ref(), &n.path, limits)?,
-            Query::HasChild(n) => check_inner(n.inner_hits.as_ref(), &n.type_name, limits)?,
-            Query::HasParent(n) => check_inner(n.inner_hits.as_ref(), &n.parent_type, limits)?,
+            Query::Nested(n) => check_inner(n.inner_hits.as_ref(), limits)?,
+            Query::HasChild(n) => check_inner(n.inner_hits.as_ref(), limits)?,
+            Query::HasParent(n) => check_inner(n.inner_hits.as_ref(), limits)?,
             _ => {}
         }
         Ok(())
@@ -325,13 +325,10 @@ fn prefix_reason() -> String {
     )
 }
 
-fn check_inner(
-    spec: Option<&quorix_query::InnerHitsSpec>,
-    default_name: &str,
-    limits: &Limits,
-) -> QuorixResult<()> {
+fn check_inner(spec: Option<&quorix_query::InnerHitsSpec>, limits: &Limits) -> QuorixResult<()> {
     if let Some(spec) = spec {
-        let name = spec.name.as_deref().unwrap_or(default_name);
+        // The limit message names the definition only when the request gave it a name.
+        let name = spec.name.as_deref().unwrap_or("null");
         inner_hits_window(
             spec.from.saturating_add(spec.size),
             name,

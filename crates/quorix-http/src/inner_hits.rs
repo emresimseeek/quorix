@@ -28,19 +28,13 @@ use crate::engine::{
 };
 use crate::search_dsl::{ParsedSearch, parse_inner_hits_body, write_hits};
 
-fn illegal(reason: impl Into<String>) -> QuorixError {
-    QuorixError::IllegalArgument {
-        reason: reason.into(),
-    }
-}
-
 /// Parses the options of a definition and rejects the ones that its kind does not support.
 fn parse_definition(def: &InnerHitDef, max_clause_count: usize) -> QuorixResult<ParsedSearch> {
     let parsed = parse_inner_hits_body(&def.spec.body, max_clause_count)?;
     if matches!(def.kind, InnerHitKind::Nested { .. }) && parsed.seq_no_primary_term {
-        return Err(illegal(
-            "nested documents are not assigned sequence numbers",
-        ));
+        return Err(QuorixError::UnsupportedOperation {
+            reason: "nested documents are not assigned sequence numbers".to_owned(),
+        });
     }
     Ok(parsed)
 }
@@ -239,6 +233,25 @@ impl<'a> Run<'a> {
         let mut request = hit_request(&parsed);
         request.query = def.query.clone();
         request.index_name = self.index.to_owned();
+        // Sorting by score alone is the default order; `collapse` changes nothing about what an
+        // inner hit shows.
+        if matches!(request.sort.as_slice(), [spec]
+            if spec.field == quorix_search::SortField::Score
+                && spec.order == quorix_search::SortOrder::Desc)
+        {
+            request.sort.clear();
+        }
+        let collapse = request.collapse.take();
+        if let Some(field) = &collapse
+            && !parsed
+                .request
+                .docvalue_fields
+                .iter()
+                .any(|d| &d.field == field)
+        {
+            // The collapse key is not shown as a field of an inner hit.
+            request.docvalue_fields.retain(|d| &d.field != field);
+        }
         for spec in &mut request.sort {
             if let quorix_search::SortField::Field(name) = &mut spec.field {
                 let target = resolve_field_alias(self.mapping, name)?;
@@ -251,15 +264,28 @@ impl<'a> Run<'a> {
         convert_sort_missing(&mut request.sort, self.mapping);
 
         let segments = &self.scope.snapshot.segments;
-        let ranked = rank_inner_docs(segments, &request, &docs, self.analyzers, self.sec)?;
+        let mut ranked = rank_inner_docs(segments, &request, &docs, self.analyzers, self.sec)?;
         let total = ranked.len() as u64;
+        if let Some(field) = &collapse {
+            let target = resolve_field_alias(self.mapping, field)?;
+            ranked = quorix_search::keep_first_per_value(ranked, segments, target, self.sec)?;
+        }
         let sorted = !request.sort.is_empty();
+        let sorted_by_score = request
+            .sort
+            .iter()
+            .any(|spec| spec.field == quorix_search::SortField::Score);
         let max_score = if parsed.request.size == 0 {
             None
         } else if !sorted {
             ranked.first().map(|c| c.score)
         } else if request.track_scores {
-            ranked.iter().map(|c| c.score).reduce(f32::max)
+            // Only a sort on the score gives the collector scores to track.
+            if sorted_by_score {
+                ranked.iter().map(|c| c.score).reduce(f32::max)
+            } else {
+                Some(0.0)
+            }
         } else {
             None
         };
@@ -294,7 +320,7 @@ impl<'a> Run<'a> {
             if nested.is_some() {
                 hit.id.clone_from(&owner.id);
             }
-            if sorted && !request.track_scores {
+            if sorted {
                 hit.score = None;
             }
         }
@@ -306,8 +332,16 @@ impl<'a> Run<'a> {
             if let Some(levels) = &levels {
                 let offsets = prepared.nested_offsets(hit.doc_id);
                 map.insert("_nested".to_owned(), nested_identity(levels, &offsets));
+                if parsed.version {
+                    map.insert("_version".to_owned(), serde_json::json!(1));
+                }
             } else {
+                let stored_none = request
+                    .stored_fields
+                    .as_deref()
+                    .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_");
                 if matches!(def.kind, InnerHitKind::HasChild { .. })
+                    && !stored_none
                     && let Some(routing) = prepared.routing(hit.doc_id)
                 {
                     map.insert("_routing".to_owned(), Value::String(routing.to_owned()));
@@ -363,10 +397,12 @@ impl<'a> Run<'a> {
             pipeline_telemetry: None,
             hit_extras: extras,
             terminated_early: false,
-            omit_hit_id: request
-                .stored_fields
-                .as_deref()
-                .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_"),
+            // A nested hit always names its root document.
+            omit_hit_id: nested.is_none()
+                && request
+                    .stored_fields
+                    .as_deref()
+                    .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_"),
             suggest_json: None,
             failures: Vec::new(),
         };
@@ -403,12 +439,7 @@ impl<'a> Run<'a> {
 
         let mut bytes = Vec::with_capacity(256);
         write_hits(&mut bytes, &result, false);
-        let hits =
-            serde_json::from_slice::<Value>(&bytes).map_err(|err| QuorixError::Internal {
-                reason: format!("failed to render inner hits: {err}"),
-                caused_by: None,
-            })?;
-        Ok(serde_json::json!({ "hits": hits }))
+        Ok(serde_json::json!({ "hits": crate::search_dsl::raw_json(bytes)? }))
     }
 }
 

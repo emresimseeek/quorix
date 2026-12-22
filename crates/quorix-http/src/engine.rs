@@ -6412,6 +6412,9 @@ impl SingleNodeEngine {
             Arc::clone(&state.metadata)
         };
         let mapping = shard.mapping_snapshot.load_full();
+        if crate::join_field::join_field(&mapping).is_some() {
+            return Ok(None);
+        }
         let registry = shard
             .registry
             .read()
@@ -6927,6 +6930,11 @@ impl SingleNodeEngine {
                 };
                 let mut guard = Self::lock(&target_shard);
                 self.check_write_allowed(&guard.metadata)?;
+                crate::join_field::check_routing(
+                    &guard.metadata.mapping,
+                    write_bytes,
+                    opts.routing.as_deref(),
+                )?;
                 let defer_wal = wal_batch.is_some();
                 let outcome = self.write_locked_inner(
                     &target_shard,
@@ -7255,7 +7263,25 @@ impl SingleNodeEngine {
         };
         let doc_id_string = doc_id.to_id_string();
         let pool = Arc::clone(&shard.pool);
+        let join_values =
+            crate::join_field::join_values(&state.metadata.mapping, canonical, &doc_id_string)?;
         let mut fields = resolve_dwpt_fields(&shard.registry, &prepared);
+        if let Some(join) = &join_values {
+            fields.retain(|(_, name, _)| *name != join.field.as_str());
+            let mut registry = shard.registry.write().unwrap_or_else(|p| p.into_inner());
+            fields.push((
+                registry.get_or_assign(&join.field),
+                join.field.as_str(),
+                DwptFieldValue::Keyword(join.relation.as_str()),
+            ));
+            for (link, value) in &join.links {
+                fields.push((
+                    registry.get_or_assign(link),
+                    link.as_str(),
+                    DwptFieldValue::Keyword(value.as_str()),
+                ));
+            }
+        }
         if has_nested {
             let root_fid = shard
                 .registry
@@ -9324,8 +9350,17 @@ impl SingleNodeEngine {
     /// integral numbers are accepted, a `scaled_float` is not.
     pub fn validate_collapse_field(&self, targets: &[String], field: &str) -> QuorixResult<()> {
         let mut mapped = targets.is_empty();
+        let metadata = matches!(
+            field,
+            "_id" | "_index" | "_routing" | "_seq_no" | "_version" | "_ignored" | "_field_names"
+        );
         for target in targets {
-            let Some(field_type) = self.resolved_field_type(target, field) else {
+            let resolved = self.resolved_field_type(target, field);
+            // An object has no type of its own to collapse on, a metadata field a wrong one.
+            let Some(field_type) = resolved
+                .filter(|t| !matches!(t, FieldType::Object | FieldType::Nested))
+                .or_else(|| metadata.then_some(FieldType::Binary))
+            else {
                 continue;
             };
             mapped = true;
@@ -12177,15 +12212,15 @@ fn rewrite_query_aliases(
         }
         Query::HasChild(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
-            Query::HasChild(out)
+            *out.query = rewrite_query_aliases(&q.query, mapping)?;
+            crate::join_field::resolve_has_child(mapping, &out)?
         }
         Query::HasParent(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
-            Query::HasParent(out)
+            *out.query = rewrite_query_aliases(&q.query, mapping)?;
+            crate::join_field::resolve_has_parent(mapping, &out)?
         }
-        Query::ParentId(q) => Query::ParentId(q.clone()),
+        Query::ParentId(q) => crate::join_field::resolve_parent_id(mapping, q)?,
         Query::Knn(q) => {
             let mut out = q.clone();
             out.field = resolve(&q.field)?;

@@ -675,7 +675,9 @@ impl LocalSearchCoordinator {
             slots.into_iter().flatten().collect()
         };
 
-        let max_score = if request.sort.is_empty()
+        let max_score = if request.size == 0 {
+            None
+        } else if request.sort.is_empty()
             || request.track_scores
             || (request.sort[0].field == SortField::Score
                 && request.sort[0].order == SortOrder::Desc)

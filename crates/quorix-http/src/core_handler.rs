@@ -1364,6 +1364,11 @@ fn validate_search_options(
             ([spec], Some(collapse))
                 if spec.field == quorix_search::SortField::Field(collapse.field.clone())
         );
+        if request.search_after.is_some() && request.sort.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Sort must contain at least one field.".to_owned(),
+            });
+        }
         if request.search_after.is_some() && !sorted_by_field {
             return Err(search_exception(
                 "collapse field and sort field must be the same when use `collapse` in \
@@ -1861,6 +1866,12 @@ impl SearchRun<'_> {
             inner.index_name.clone_from(&request.index_name);
             inner.derived.clone_from(&request.derived);
             inner.max_result_window = request.max_result_window;
+            // Sorting by score alone is the default order, and `stored_fields` is not read here.
+            if matches!(inner.sort.as_slice(), [spec] if spec.field == quorix_search::SortField::Score && spec.order == quorix_search::SortOrder::Desc)
+            {
+                inner.sort.clear();
+            }
+            inner.stored_fields = None;
             let run = SearchRun {
                 parsed: &parsed,
                 ..*self
@@ -1896,17 +1907,11 @@ impl SearchRun<'_> {
                 let page = run.execute(&inner, None, false, keep_result)?;
                 let mut bytes = Vec::with_capacity(256);
                 write_hits(&mut bytes, &page.result, parsed.omit_total);
-                let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
-                    QuorixError::Internal {
-                        reason: format!("failed to render inner hits: {err}"),
-                        caused_by: None,
-                    }
-                })?;
                 let groups = extras
                     .get_or_insert_with(serde_json::Map::new)
                     .entry("inner_hits")
                     .or_insert_with(|| serde_json::json!({}));
-                groups[name] = serde_json::json!({ "hits": hits });
+                groups[name] = serde_json::json!({ "hits": crate::search_dsl::raw_json(bytes)? });
             }
         }
         Ok(())
