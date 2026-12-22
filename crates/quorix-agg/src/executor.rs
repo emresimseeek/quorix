@@ -344,6 +344,36 @@ where
     )
 }
 
+/// Executes all aggregations in `tree` over `segments` that belong to several indices:
+/// `owners[segment]` is the position of the index of a segment, and the aggregations that keep
+/// a number of buckets or documents per shard keep them per index. All documents match when
+/// `matches` is `None`.
+pub fn execute_aggs_per_index<S>(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    owners: &[usize],
+    matches: Option<&MatchSource>,
+    score_for_doc: S,
+) -> QuorixResult<BTreeMap<String, AggResult>>
+where
+    S: Fn(usize, u32) -> f32 + Sync,
+{
+    let ctx = AggContext::new(breaker)
+        .with_scores(&score_for_doc)
+        .with_owners(owners);
+    match matches {
+        Some(matches) => {
+            execute_aggs_inner(tree, segments, sec, ctx, Some(matches), matches.fill_fn())
+        }
+        None => {
+            let all = MatchSource::all(segments.len());
+            execute_aggs_inner(tree, segments, sec, ctx, Some(&all), all.fill_fn())
+        }
+    }
+}
+
 /// Executes the sub-aggregations of a bucket over the documents that `fill_mask` selects.
 pub(crate) fn execute_sub_aggs<F>(
     tree: &AggTree,

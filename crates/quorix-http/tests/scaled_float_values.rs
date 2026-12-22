@@ -362,8 +362,9 @@ async fn collapse_on_scaled_float_is_rejected() {
     let (status, v) = search(&n, r#"{"collapse":{"field":"sf"},"sort":["i"]}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["type"], "search_phase_execution_exception");
+    assert_eq!(v["error"]["reason"], "all shards failed");
     assert_eq!(
-        v["error"]["reason"],
+        v["error"]["root_cause"][0]["reason"],
         "unknown type for collapse field `sf`, only keywords and numbers are accepted"
     );
     n.shutdown().await;

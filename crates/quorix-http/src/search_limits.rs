@@ -202,23 +202,23 @@ pub(crate) fn check_query(query: &Query, limits: &Limits) -> QuorixResult<()> {
     visit(query, &mut |q| {
         match q {
             Query::Terms(t) if t.values.len() > limits.terms_count => {
-                return Err(illegal(format!(
+                return Err(QuorixError::query_creation_failed(illegal(format!(
                     "The number of terms [{}] used in the Terms Query request has exceeded the \
                      allowed maximum of [{}]. This maximum can be set by changing the \
                      [index.max_terms_count] index level setting.",
                     t.values.len(),
                     limits.terms_count
-                )));
+                ))));
             }
             Query::Regexp(r) => {
                 let len = r.value.encode_utf16().count();
                 if len > limits.regex_length {
-                    return Err(illegal(format!(
+                    return Err(QuorixError::query_creation_failed(illegal(format!(
                         "The length of regex [{len}] used in the Regexp Query request has \
                          exceeded the allowed maximum of [{}]. This maximum can be set by \
                          changing the [index.max_regex_length] index level setting.",
                         limits.regex_length
-                    )));
+                    ))));
                 }
             }
             Query::QueryString(qs) => {
@@ -247,18 +247,11 @@ const EXPENSIVE_QUERIES: &str = "search.allow_expensive_queries";
 /// The failure of a query that is expensive, as OpenSearch raises it while it builds the query
 /// on a shard.
 fn expensive(what: &str) -> QuorixError {
-    QuorixError::Internal {
+    QuorixError::Generic {
         reason: format!(
             "[{what}] queries cannot be executed when '{EXPENSIVE_QUERIES}' is set to false."
         ),
-        caused_by: None,
     }
-}
-
-/// Whether `err` is the failure of an expensive query.
-pub(crate) fn is_expensive_failure(err: &QuorixError) -> bool {
-    matches!(err, QuorixError::Internal { reason, .. }
-        if reason.contains(&format!("cannot be executed when '{EXPENSIVE_QUERIES}' is set to false")))
 }
 
 /// Rejects the queries that run only while `search.allow_expensive_queries` is true.
@@ -272,20 +265,17 @@ pub(crate) fn check_expensive(
         Query::Regexp(_) => Err(expensive("regexp")),
         Query::Fuzzy(_) => Err(expensive("fuzzy")),
         Query::Match(m) if m.fuzzy.is_some() => Err(expensive("fuzzy")),
-        Query::MatchBoolPrefix(_) => Err(QuorixError::Internal {
+        Query::MatchBoolPrefix(_) => Err(QuorixError::Generic {
             reason: prefix_reason(),
-            caused_by: None,
         }),
-        Query::Prefix(_) => Err(QuorixError::Internal {
+        Query::Prefix(_) => Err(QuorixError::Generic {
             reason: prefix_reason(),
-            caused_by: None,
         }),
-        Query::Range(r) if string_field(&r.field) => Err(QuorixError::Internal {
+        Query::Range(r) if string_field(&r.field) => Err(QuorixError::Generic {
             reason: format!(
                 "[range] queries on [text] or [keyword] fields cannot be executed when \
                  '{EXPENSIVE_QUERIES}' is set to false."
             ),
-            caused_by: None,
         }),
         Query::Script(_) => Err(expensive("script")),
         Query::ScriptScore(_) => Err(expensive("script score")),
@@ -293,6 +283,38 @@ pub(crate) fn check_expensive(
             Err(expensive("joining"))
         }
         _ => Ok(()),
+    })
+}
+
+/// Rejects aggregations whose filters run only while `search.allow_expensive_queries` is true.
+pub(crate) fn check_expensive_aggs(
+    tree: &AggTree,
+    string_field: &dyn Fn(&str) -> bool,
+) -> QuorixResult<()> {
+    let check = |filter: &Query| check_expensive(filter, string_field);
+    for spec in tree.aggs.values() {
+        match &spec.kind {
+            AggKind::Filter(f) => check(&f.filter)?,
+            AggKind::AdjacencyMatrix(a) => a.filters.values().try_for_each(check)?,
+            AggKind::Filters(f) => match &f.filters {
+                quorix_agg::FiltersInput::Keyed(map) => map.values().try_for_each(check)?,
+                quorix_agg::FiltersInput::Anonymous(list) => list.iter().try_for_each(check)?,
+            },
+            _ => {}
+        }
+        check_expensive_aggs(&spec.sub_aggs, string_field)?;
+    }
+    Ok(())
+}
+
+/// Checks the filter of an aggregation. OpenSearch reports its failure as it is, not as the
+/// failure of the search query.
+fn check_filter(filter: &Query, limits: &Limits) -> QuorixResult<()> {
+    check_query(filter, limits).map_err(|err| match err {
+        QuorixError::QueryShard {
+            cause: Some(cause), ..
+        } => *cause,
+        other => other,
     })
 }
 
@@ -359,19 +381,19 @@ pub(crate) fn check_aggs(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
                     )));
                 }
                 for filter in a.filters.values() {
-                    check_query(filter, limits)?;
+                    check_filter(filter, limits)?;
                 }
             }
-            AggKind::Filter(f) => check_query(&f.filter, limits)?,
+            AggKind::Filter(f) => check_filter(&f.filter, limits)?,
             AggKind::Filters(f) => match &f.filters {
                 quorix_agg::FiltersInput::Keyed(map) => {
                     for filter in map.values() {
-                        check_query(filter, limits)?;
+                        check_filter(filter, limits)?;
                     }
                 }
                 quorix_agg::FiltersInput::Anonymous(list) => {
                     for filter in list {
-                        check_query(filter, limits)?;
+                        check_filter(filter, limits)?;
                     }
                 }
             },

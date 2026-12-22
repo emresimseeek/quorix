@@ -40,7 +40,7 @@ use quorix_common::{
     IndexSettingsUpdate, IndexTemplate, IndexUuid, LegacyIndexTemplate, LocalWalMetadataStore,
     MappingRejectionReason, MemoryBudget, MemoryProfile, MetadataStore, PoolKind, PoolStats,
     PrimaryTerm, PutMappingDelta, QuorixClock, QuorixError, QuorixResult, SecurityContext,
-    SegmentUlid, SeqNo, ShardId, ThreadPoolRegistry, wildcard_match,
+    SegmentUlid, SeqNo, ShardId, ShardSearchFailure, ThreadPoolRegistry, wildcard_match,
 };
 use quorix_index::{
     CompactionOptions, CompactionResult, ConcurrencyCheck, DeleteResultKind, DocOpType, DocumentId,
@@ -78,6 +78,8 @@ pub const DEFAULT_MAX_BUCKETS: u64 = 65_535;
 
 /// Cluster setting key governing the maximum number of aggregation buckets per search request.
 pub const MAX_BUCKETS_SETTING: &str = "search.max_buckets";
+/// Cluster setting: whether a search may return partial results.
+pub const ALLOW_PARTIAL_RESULTS_SETTING: &str = "search.default_allow_partial_results";
 
 /// Marker prefix in [`QuorixError::CircuitBreaking`] reasons mapped to `too_many_buckets_exception`.
 pub(crate) const TOO_MANY_BUCKETS_MARKER: &str = "too_many_buckets_exception:";
@@ -725,15 +727,19 @@ pub struct EngineSearchResult {
     pub omit_hit_id: bool,
     /// Pre-formatted JSON object for `"suggest": {...}` when suggesters were requested.
     pub suggest_json: Option<String>,
+    /// Shards that failed while the search ran; their hits are missing.
+    pub failures: Vec<ShardSearchFailure>,
 }
 
 /// Result of [`SingleNodeEngine::count`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EngineCountResult {
     /// Coordinator response.
     pub response: CountResponse,
     /// Number of shards searched.
     pub shards_total: u32,
+    /// Shards that failed; their documents are not counted.
+    pub failures: Vec<ShardSearchFailure>,
     /// Whether `terminate_after` stopped collection early.
     pub terminated_early: bool,
 }
@@ -1361,6 +1367,52 @@ fn run_bulk_worker(
     out
 }
 
+/// Whether `err` is a failure of the shard that ran a request, which other shards can survive.
+/// Security, admission and cancellation errors fail the whole request.
+pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
+    !matches!(
+        err,
+        QuorixError::Unauthorized { .. }
+            | QuorixError::Forbidden { .. }
+            | QuorixError::CircuitBreaking { .. }
+            | QuorixError::TaskCancelled { .. }
+            | QuorixError::Timeout { .. }
+            | QuorixError::RejectedExecution { .. }
+            | QuorixError::ClusterBlock { .. }
+            | QuorixError::IndexNotFound { .. }
+            | QuorixError::UnavailableShards { .. }
+            | QuorixError::ClusterManagerNotDiscovered { .. }
+            | QuorixError::ServiceUnavailable { .. }
+            | QuorixError::ActionRequestValidation { .. }
+            | QuorixError::StaleWriteIndex { .. }
+            | QuorixError::ShardFailed { .. }
+            | QuorixError::SearchPhase { .. }
+    )
+}
+
+/// The error of a query phase in which `failures` of the `total` shards failed: all shards
+/// failed, or partial results are not allowed.
+pub(crate) fn failed_phase(total: usize, failures: Vec<ShardSearchFailure>) -> QuorixError {
+    let reason = if failures.len() >= total {
+        quorix_common::ALL_SHARDS_FAILED
+    } else {
+        "Partial shards failure"
+    };
+    QuorixError::search_phase("query", reason, failures)
+}
+
+/// Result of a run over the shards that did not fail.
+pub(crate) struct PartialRun<T> {
+    /// What the run returned.
+    pub(crate) value: T,
+    /// The scope the run used: the targets that did not fail.
+    pub(crate) scope: SearchScope,
+    /// Positions of those targets in the scope the run started with.
+    pub(crate) kept: Vec<usize>,
+    /// The targets that failed.
+    pub(crate) failures: Vec<ShardSearchFailure>,
+}
+
 /// Segments of all targets of one search. They are collected once, so that every step of the
 /// search (hits, aggregations, highlighting, later scroll pages) reads the same documents.
 #[derive(Clone)]
@@ -1449,6 +1501,51 @@ impl SearchScope {
     fn segment_range(&self, position: usize) -> std::ops::Range<usize> {
         let owners = &self.snapshot.owners;
         owners.partition_point(|&o| o < position)..owners.partition_point(|&o| o <= position)
+    }
+
+    /// The scope of the targets at `positions` (ascending), with their segments only.
+    pub(crate) fn restrict(&self, positions: &[usize]) -> SearchScope {
+        let raw = self.snapshot.as_ref();
+        let mut snapshot = TargetSnapshot {
+            segments: Vec::new(),
+            readers: Vec::new(),
+            owners: Vec::new(),
+            shards: Vec::with_capacity(positions.len()),
+            del_gens: Vec::new(),
+            ulids: Vec::new(),
+            rules: Vec::new(),
+        };
+        for (owner, &position) in positions.iter().enumerate() {
+            for segment in self.segment_range(position) {
+                snapshot.segments.push(Arc::clone(&raw.segments[segment]));
+                snapshot.readers.push(Arc::clone(&raw.readers[segment]));
+                snapshot.owners.push(owner);
+                snapshot.del_gens.push(raw.del_gens[segment]);
+                snapshot.ulids.push(raw.ulids[segment]);
+            }
+            snapshot.shards.push(Arc::clone(&raw.shards[position]));
+            if let Some(rules) = raw.rules.get(position) {
+                snapshot.rules.push(Arc::clone(rules));
+            }
+        }
+        let indices: Vec<String> = positions
+            .iter()
+            .map(|&position| self.resolved.indices[position].clone())
+            .collect();
+        let index_filters = self
+            .resolved
+            .index_filters
+            .iter()
+            .filter(|(name, _)| indices.contains(name))
+            .map(|(name, filters)| (name.clone(), filters.clone()))
+            .collect();
+        SearchScope {
+            resolved: ResolvedTarget {
+                indices,
+                index_filters,
+            },
+            snapshot: Arc::new(snapshot),
+        }
     }
 
     /// Name of the index that owns the segment.
@@ -8063,6 +8160,79 @@ impl SingleNodeEngine {
         Ok((docs_out, Vec::new()))
     }
 
+    /// The failure of the shard of `index` with `cause`.
+    pub(crate) fn shard_failure(&self, index: &str, cause: QuorixError) -> ShardSearchFailure {
+        ShardSearchFailure {
+            index: index.to_owned(),
+            index_uuid: self.shard(index).ok().map(|shard| shard.uuid.to_string()),
+            shard: 0,
+            node: Some(crate::admin_handler::DEFAULT_NODE_ID.to_owned()),
+            cause: Box::new(cause),
+        }
+    }
+
+    /// Runs `run` over `scope`. When it fails on a shard error and the scope has several indices,
+    /// every index runs alone to find out which of them fail; the others run again without the
+    /// failing ones. The run fails when all indices fail, when `allow_partial` is not set and one
+    /// fails, or when the error does not come from a single index.
+    pub(crate) fn run_partial<T>(
+        &self,
+        scope: &SearchScope,
+        allow_partial: bool,
+        run: impl Fn(&SearchScope) -> QuorixResult<T>,
+    ) -> QuorixResult<PartialRun<T>> {
+        let total = scope.indices.len();
+        let all: Vec<usize> = (0..total).collect();
+        let err = match run(scope) {
+            Ok(value) => {
+                return Ok(PartialRun {
+                    value,
+                    scope: scope.clone(),
+                    kept: all,
+                    failures: Vec::new(),
+                });
+            }
+            Err(err) => err,
+        };
+        if total == 0 || !is_shard_error(&err) {
+            return Err(err);
+        }
+        if total < 2 {
+            let failures = scope
+                .indices
+                .iter()
+                .map(|index| self.shard_failure(index, err.clone()))
+                .collect();
+            return Err(failed_phase(total.max(1), failures));
+        }
+        let mut failures = Vec::new();
+        let mut kept = Vec::new();
+        for (position, index) in scope.indices.iter().enumerate() {
+            match run(&scope.restrict(&[position])) {
+                Ok(_) => kept.push(position),
+                Err(alone) if is_shard_error(&alone) => {
+                    failures.push(self.shard_failure(index, alone));
+                }
+                Err(alone) => return Err(alone),
+            }
+        }
+        if failures.is_empty() {
+            // Every index runs alone: the error comes from merging their results.
+            return Err(err);
+        }
+        if kept.is_empty() || !allow_partial {
+            return Err(failed_phase(total, failures));
+        }
+        let restricted = scope.restrict(&kept);
+        let value = run(&restricted)?;
+        Ok(PartialRun {
+            value,
+            scope: restricted,
+            kept,
+            failures,
+        })
+    }
+
     /// Executes a search across `targets` using the refreshed segment snapshots.
     pub fn search(
         &self,
@@ -8215,6 +8385,7 @@ impl SingleNodeEngine {
             terminated_early: false,
             omit_hit_id: false,
             suggest_json: None,
+            failures: Vec::new(),
         })
     }
 
@@ -8298,7 +8469,19 @@ impl SingleNodeEngine {
                     ));
                 }
                 {
-                    let results = quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?;
+                    let results = if resolved.indices.len() > 1 {
+                        quorix_agg::execute_aggs_per_index(
+                            tree,
+                            segments,
+                            sec,
+                            Some(&breakers),
+                            owners,
+                            None,
+                            |_, _| 1.0,
+                        )?
+                    } else {
+                        quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?
+                    };
                     enforce_returned_bucket_limit(&results, max_buckets)?;
                     results
                 }
@@ -8319,22 +8502,37 @@ impl SingleNodeEngine {
                 }
                 let match_source = quorix_agg::MatchSource::new(per_seg_docs);
 
-                let results = quorix_agg::execute_aggs_with_matches_and_scores(
-                    tree,
-                    segments,
-                    sec,
-                    Some(&breakers),
-                    &match_source,
-                    |seg_idx, doc_id| {
-                        if !needs_scores {
-                            return 0.0;
-                        }
-                        per_seg_scores
-                            .get(seg_idx)
-                            .and_then(|m| m.get(&doc_id).copied())
-                            .unwrap_or(0.0)
-                    },
-                )?;
+                let score_of = |seg_idx: usize, doc_id: u32| -> f32 {
+                    if !needs_scores {
+                        return 0.0;
+                    }
+                    per_seg_scores
+                        .get(seg_idx)
+                        .and_then(|m| m.get(&doc_id).copied())
+                        .unwrap_or(0.0)
+                };
+                // Aggregations that keep a number of buckets or documents per shard keep them
+                // per index.
+                let results = if resolved.indices.len() > 1 {
+                    quorix_agg::execute_aggs_per_index(
+                        tree,
+                        segments,
+                        sec,
+                        Some(&breakers),
+                        owners,
+                        Some(&match_source),
+                        score_of,
+                    )?
+                } else {
+                    quorix_agg::execute_aggs_with_matches_and_scores(
+                        tree,
+                        segments,
+                        sec,
+                        Some(&breakers),
+                        &match_source,
+                        score_of,
+                    )?
+                };
                 enforce_returned_bucket_limit(&results, max_buckets)?;
                 results
             };
@@ -8372,6 +8570,7 @@ impl SingleNodeEngine {
                 terminated_early: false,
                 omit_hit_id: false,
                 suggest_json: None,
+                failures: Vec::new(),
             });
         }
 
@@ -8466,7 +8665,19 @@ impl SingleNodeEngine {
             let mut derived_per_seg_docs: Option<Vec<Vec<u32>>> = None;
             let agg_results = if all_match_all && !resolved.has_any_filter() && !has_derived_agg {
                 {
-                    let results = quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?;
+                    let results = if resolved.indices.len() > 1 {
+                        quorix_agg::execute_aggs_per_index(
+                            tree,
+                            segments,
+                            sec,
+                            Some(&breakers),
+                            owners,
+                            None,
+                            |_, _| 1.0,
+                        )?
+                    } else {
+                        quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?
+                    };
                     enforce_returned_bucket_limit(&results, max_buckets)?;
                     results
                 }
@@ -8495,22 +8706,37 @@ impl SingleNodeEngine {
                 }
                 let match_source = quorix_agg::MatchSource::new(per_seg_docs);
 
-                let results = quorix_agg::execute_aggs_with_matches_and_scores(
-                    tree,
-                    segments,
-                    sec,
-                    Some(&breakers),
-                    &match_source,
-                    |seg_idx, doc_id| {
-                        if !needs_scores {
-                            return 0.0;
-                        }
-                        per_seg_scores
-                            .get(seg_idx)
-                            .and_then(|m| m.get(&doc_id).copied())
-                            .unwrap_or(0.0)
-                    },
-                )?;
+                let score_of = |seg_idx: usize, doc_id: u32| -> f32 {
+                    if !needs_scores {
+                        return 0.0;
+                    }
+                    per_seg_scores
+                        .get(seg_idx)
+                        .and_then(|m| m.get(&doc_id).copied())
+                        .unwrap_or(0.0)
+                };
+                // Aggregations that keep a number of buckets or documents per shard keep them
+                // per index.
+                let results = if resolved.indices.len() > 1 {
+                    quorix_agg::execute_aggs_per_index(
+                        tree,
+                        segments,
+                        sec,
+                        Some(&breakers),
+                        owners,
+                        Some(&match_source),
+                        score_of,
+                    )?
+                } else {
+                    quorix_agg::execute_aggs_with_matches_and_scores(
+                        tree,
+                        segments,
+                        sec,
+                        Some(&breakers),
+                        &match_source,
+                        score_of,
+                    )?
+                };
                 enforce_returned_bucket_limit(&results, max_buckets)?;
                 results
             };
@@ -9176,10 +9402,11 @@ impl SingleNodeEngine {
                     }
                     match mapped {
                         None => {
-                            return Err(QuorixError::IllegalArgument {
+                            return Err(QuorixError::QueryShard {
                                 reason: format!(
                                     "No mapping found for [{name}] in order to sort on"
                                 ),
+                                cause: None,
                             });
                         }
                         Some(
@@ -9485,42 +9712,78 @@ impl SingleNodeEngine {
     }
 
     /// Executes `_count` over `scope`; every index counts with the query adapted to its mapping.
+    /// A failing index fails the count.
     pub fn count_scope(
         &self,
         scope: &SearchScope,
         request: &CountRequest,
         sec: &SecurityContext,
     ) -> QuorixResult<EngineCountResult> {
+        self.count_scope_partial(scope, request, sec, false)
+    }
+
+    /// Like [`Self::count_scope`]; with `allow_partial` the documents of the indices that run
+    /// are counted and the others are listed as failures, unless all of them fail.
+    pub fn count_scope_partial(
+        &self,
+        scope: &SearchScope,
+        request: &CountRequest,
+        sec: &SecurityContext,
+        allow_partial: bool,
+    ) -> QuorixResult<EngineCountResult> {
         let analyzers = self.analyzers_for_targets(&scope.indices);
         let mut response = CountResponse {
             count: 0,
             timed_out: false,
         };
+        let mut failures = Vec::new();
+        let allow_expensive = self.allow_expensive_queries();
         for (position, shard) in scope.snapshot.shards.iter().enumerate() {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
-            let mapping = shard.mapping_snapshot.load();
-            let mut req = request.clone();
-            if let Some(name) = scope.indices.get(position) {
-                let filters = scope.filters_for(name);
-                if !filters.is_empty() {
-                    req.query = wrap_query_with_alias_filters(&req.query, filters)?;
+            let part = (|| {
+                if !allow_expensive {
+                    let index = std::slice::from_ref(&shard.name);
+                    let string_field = |field: &str| self.field_is_string(index, field);
+                    crate::search_limits::check_expensive(&request.query, &string_field)
+                        .map_err(QuorixError::query_creation_failed)?;
                 }
+                let mapping = shard.mapping_snapshot.load();
+                let mut req = request.clone();
+                if let Some(name) = scope.indices.get(position) {
+                    let filters = scope.filters_for(name);
+                    if !filters.is_empty() {
+                        req.query = wrap_query_with_alias_filters(&req.query, filters)?;
+                    }
+                }
+                req.query = rewrite_query_for_index(&req.query, &mapping)?;
+                req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+                self.coordinator.count(
+                    &scope.snapshot.segments[scope.segment_range(position)],
+                    &req,
+                    &analyzers,
+                    sec,
+                    CancellationToken::new(),
+                )
+            })();
+            match part {
+                Ok(part) => {
+                    response.count = response.count.saturating_add(part.count);
+                    response.timed_out |= part.timed_out;
+                }
+                Err(err) if is_shard_error(&err) => {
+                    failures.push(self.shard_failure(&shard.name, err));
+                }
+                Err(err) => return Err(err),
             }
-            req.query = rewrite_query_for_index(&req.query, &mapping)?;
-            req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
-            let part = self.coordinator.count(
-                &scope.snapshot.segments[scope.segment_range(position)],
-                &req,
-                &analyzers,
-                sec,
-                CancellationToken::new(),
-            )?;
-            response.count = response.count.saturating_add(part.count);
-            response.timed_out |= part.timed_out;
+        }
+        let total = scope.indices.len();
+        if !failures.is_empty() && (failures.len() == total || !allow_partial) {
+            return Err(failed_phase(total, failures));
         }
         Ok(EngineCountResult {
             response,
-            shards_total: u32::try_from(scope.indices.len()).unwrap_or(u32::MAX),
+            shards_total: u32::try_from(total).unwrap_or(u32::MAX),
+            failures,
             terminated_early: false,
         })
     }
@@ -9579,6 +9842,15 @@ impl SingleNodeEngine {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_MAX_BUCKETS)
+    }
+
+    /// Whether searches may return the results of the shards that run when others fail, unless
+    /// a request says otherwise (`search.default_allow_partial_results`, default `true`).
+    #[must_use]
+    pub fn default_allow_partial_results(&self) -> bool {
+        self.cluster_setting(ALLOW_PARTIAL_RESULTS_SETTING)
+            .as_deref()
+            != Some("false")
     }
 
     /// Synchronizes every resident shard's metadata, field registry, and segment sink with the
@@ -11346,7 +11618,10 @@ fn check_geo_field(
             "geo_shape" | "xy_shape" => format!("failed to find type for field [{field}]"),
             _ => format!("failed to find geo field [{field}]"),
         };
-        return Err(QuorixError::IllegalArgument { reason });
+        return Err(QuorixError::QueryShard {
+            reason,
+            cause: None,
+        });
     };
     let field_type = mapped.field_type;
     let supported = match query_name {
@@ -11362,7 +11637,7 @@ fn check_geo_field(
         return Ok(query.clone());
     }
     let type_name = field_type.as_str();
-    Err(QuorixError::IllegalArgument {
+    Err(QuorixError::QueryShard {
         reason: match query_name {
             "geo_polygon" => format!("field [{field}] is not a geo_point field"),
             "geo_shape" | "xy_shape" => format!(
@@ -11372,6 +11647,7 @@ fn check_geo_field(
                 "type [{type_name}] for field [{field}] is not supported for [{query_name}] queries. Must be one of [geo_point] or [geo_shape]"
             ),
         },
+        cause: None,
     })
 }
 

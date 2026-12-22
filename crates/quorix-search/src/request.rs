@@ -400,6 +400,9 @@ pub struct SearchRequest {
     pub track_total_hits: TrackTotalHits,
     /// Whether to compute and return `_score` / `max_score` when sorting by fields without `_score`.
     pub track_scores: bool,
+    /// Whether scores use the term statistics of all searched indices together
+    /// (`search_type=dfs_query_then_fetch`) instead of those of every index alone.
+    pub dfs_statistics: bool,
     /// `_source` filtering policy.
     pub source_filter: SourceFilter,
     /// Optional `stored_fields` selection (supports `["_none_"]`, `["_source"]`, field names).
@@ -502,6 +505,7 @@ impl SearchRequest {
             min_score: None,
             track_total_hits: TrackTotalHits::DEFAULT,
             track_scores: false,
+            dfs_statistics: false,
             source_filter: SourceFilter::All,
             stored_fields: None,
             docvalue_fields: Vec::new(),

@@ -1323,6 +1323,15 @@ pub fn parse_search_request_with_limit(
     };
 
     apply_params(params, &mut request, &mut omit_total)?;
+    match params.get("search_type").map(String::as_str) {
+        None | Some("query_then_fetch") => {}
+        Some("dfs_query_then_fetch") => request.dfs_statistics = true,
+        Some(other) => {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("No search type for [{other}]"),
+            });
+        }
+    }
     if params.contains_key("_source")
         || params.contains_key("_source_includes")
         || params.contains_key("_source_include")
@@ -2085,12 +2094,24 @@ where
 // Response formatting
 // ---------------------------------------------------------------------------------------------
 
-fn write_shards(out: &mut Vec<u8>, total: u32) {
+fn write_shards(out: &mut Vec<u8>, total: u32, failures: &[quorix_common::ShardSearchFailure]) {
+    let failed = u32::try_from(failures.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, u64::from(total));
     out.extend_from_slice(b",\"successful\":");
-    write_u64(out, u64::from(total));
-    out.extend_from_slice(b",\"skipped\":0,\"failed\":0}");
+    write_u64(out, u64::from(total.saturating_sub(failed)));
+    out.extend_from_slice(b",\"skipped\":0,\"failed\":");
+    write_u64(out, u64::from(failed));
+    if !failures.is_empty() {
+        let grouped: Vec<quorix_common::FailedShard> =
+            quorix_common::group_shard_failures(failures)
+                .into_iter()
+                .map(quorix_common::ShardSearchFailure::failed_shard)
+                .collect();
+        out.extend_from_slice(b",\"failures\":");
+        write_fragment(out, &grouped);
+    }
+    out.push(b'}');
 }
 
 fn write_fragment<T: serde::Serialize>(out: &mut Vec<u8>, value: &T) {
@@ -2528,7 +2549,7 @@ pub fn write_search_response(
         out.extend_from_slice(b",\"terminated_early\":true");
     }
     out.push(b',');
-    write_shards(out, result.shards_total);
+    write_shards(out, result.shards_total, &result.failures);
     out.extend_from_slice(b",\"hits\":");
     write_hits(out, result, omit_total);
     if let Some(ref aggs_json) = result.aggregations_json {
@@ -2576,17 +2597,13 @@ pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
         out.extend_from_slice(b",\"terminated_early\":true");
     }
     out.push(b',');
-    write_shards(out, result.shards_total);
+    write_shards(out, result.shards_total, &result.failures);
     out.push(b'}');
 }
 
 /// Serializes a per-search `_msearch` error item: `{"error":{...},"status":N}`.
 pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError) {
-    let envelope: OpenSearchErrorEnvelope = if crate::search_limits::is_expensive_failure(err) {
-        crate::core_handler::search_failure_envelope(err).unwrap_or_else(|| err.to_envelope())
-    } else {
-        err.to_envelope()
-    };
+    let envelope: OpenSearchErrorEnvelope = err.to_envelope();
     out.extend_from_slice(b"{\"error\":");
     write_fragment(out, &envelope.error);
     out.extend_from_slice(b",\"status\":");

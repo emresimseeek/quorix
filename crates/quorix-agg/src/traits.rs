@@ -12,12 +12,13 @@ use crate::ast::MetricResult;
 /// Score of a matching document, by segment and document number.
 pub type ScoreSource<'a> = &'a (dyn Fn(usize, u32) -> f32 + Sync);
 
-/// What all levels of one aggregation run share: the circuit breaker and the scores of the
-/// documents.
+/// What all levels of one aggregation run share: the circuit breaker, the scores of the
+/// documents and the index every segment belongs to.
 #[derive(Clone, Copy, Default)]
 pub struct AggContext<'a> {
     breaker: Option<&'a CircuitBreakerRegistry>,
     scores: Option<ScoreSource<'a>>,
+    owners: Option<&'a [usize]>,
 }
 
 impl<'a> AggContext<'a> {
@@ -27,7 +28,28 @@ impl<'a> AggContext<'a> {
         Self {
             breaker,
             scores: None,
+            owners: None,
         }
+    }
+
+    /// Tells which index every segment belongs to: `owners[segment]` is the position of its
+    /// index. Aggregations that keep a number of buckets or documents per shard keep them per
+    /// index.
+    #[must_use]
+    pub const fn with_owners(self, owners: &'a [usize]) -> Self {
+        Self {
+            owners: Some(owners),
+            ..self
+        }
+    }
+
+    /// Position of the index that owns `segment`; `0` when the run has a single index.
+    #[must_use]
+    pub fn owner(&self, segment: usize) -> usize {
+        self.owners
+            .and_then(|owners| owners.get(segment))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Reads the scores from `scores`.

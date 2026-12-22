@@ -368,6 +368,7 @@ impl<'a> Run<'a> {
                 .as_deref()
                 .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_"),
             suggest_json: None,
+            failures: Vec::new(),
         };
         result.hit_indices = result
             .response

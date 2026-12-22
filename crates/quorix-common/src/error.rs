@@ -40,6 +40,12 @@ pub struct CausedBy {
     pub error_type: String,
     /// Human-readable diagnostic message.
     pub reason: String,
+    /// Index UUID, for causes that belong to an index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_uuid: Option<String>,
+    /// Index name, for causes that belong to an index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
     /// Optional deeper underlying cause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<Box<CausedBy>>,
@@ -52,6 +58,8 @@ impl CausedBy {
         Self {
             error_type: error_type.into(),
             reason: reason.into(),
+            index_uuid: None,
+            index: None,
             caused_by: None,
         }
     }
@@ -165,9 +173,119 @@ pub struct OpenSearchErrorBody {
     /// 1-based column number for parsing errors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub col: Option<u32>,
+    /// Search phase that failed (`search_phase_execution_exception`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// Whether `failed_shards` holds one entry per distinct failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped: Option<bool>,
+    /// The shards that failed (`search_phase_execution_exception`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_shards: Option<Vec<FailedShard>>,
     /// Optional nested causal exception chain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<Box<CausedBy>>,
+}
+
+/// One entry of `failed_shards` and of `_shards.failures`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedShard {
+    /// Shard number.
+    pub shard: i32,
+    /// Index of the shard.
+    pub index: Option<String>,
+    /// Node the shard runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Why the shard failed.
+    pub reason: CausedBy,
+}
+
+/// A failure while one shard ran a search request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSearchFailure {
+    /// Index of the shard.
+    pub index: String,
+    /// UUID of the index.
+    pub index_uuid: Option<String>,
+    /// Shard number.
+    pub shard: u32,
+    /// Node the shard runs on.
+    pub node: Option<String>,
+    /// What went wrong.
+    pub cause: Box<QuorixError>,
+}
+
+impl ShardSearchFailure {
+    /// The reason of the failure, as shown in `failed_shards` and `_shards.failures`.
+    #[must_use]
+    pub fn reason_body(&self) -> CausedBy {
+        let inner = self.cause.to_envelope().error;
+        let mut body = CausedBy::new(inner.error_type, inner.reason);
+        body.index = inner.index;
+        body.index_uuid = inner.index_uuid;
+        body.caused_by = inner.caused_by;
+        if matches!(*self.cause, QuorixError::QueryShard { .. }) {
+            body.index_uuid = Some(self.index_uuid.clone().unwrap_or_else(|| "_na_".to_owned()));
+            body.index = Some(self.index.clone());
+        }
+        body
+    }
+
+    /// The innermost OpenSearch exception of the failure: a query that fails with one is reported
+    /// as that exception, any other cause is reported as the query failure around it.
+    fn root_body(&self) -> CausedBy {
+        match self.cause.as_ref() {
+            QuorixError::QueryShard {
+                cause: Some(cause), ..
+            } if matches!(**cause, QuorixError::Generic { .. }) => {
+                let inner = cause.to_envelope().error;
+                CausedBy::new(inner.error_type, inner.reason)
+            }
+            _ => self.reason_body(),
+        }
+    }
+
+    /// The root cause that OpenSearch names for this failure.
+    #[must_use]
+    pub fn root_cause(&self) -> RootCause {
+        let body = self.root_body();
+        let mut root = RootCause::new(body.error_type, body.reason);
+        root.index = body.index;
+        root.index_uuid = body.index_uuid;
+        root
+    }
+
+    /// The entry of `failed_shards` and `_shards.failures` for this failure.
+    #[must_use]
+    pub fn failed_shard(&self) -> FailedShard {
+        FailedShard {
+            shard: i32::try_from(self.shard).unwrap_or(i32::MAX),
+            index: (!self.index.is_empty()).then(|| self.index.clone()),
+            node: self.node.clone(),
+            reason: self.reason_body(),
+        }
+    }
+
+    /// Whether two failures are the same for `groupBy`: same index, type and reason.
+    fn same_group(&self, other: &Self) -> bool {
+        self.index == other.index && {
+            let (a, b) = (self.reason_body(), other.reason_body());
+            a.error_type == b.error_type && a.reason == b.reason
+        }
+    }
+}
+
+/// Keeps the first failure of every group of failures that are alike.
+#[must_use]
+pub fn group_shard_failures(failures: &[ShardSearchFailure]) -> Vec<&ShardSearchFailure> {
+    let mut grouped: Vec<&ShardSearchFailure> = Vec::new();
+    for failure in failures {
+        if !grouped.iter().any(|seen| seen.same_group(failure)) {
+            grouped.push(failure);
+        }
+    }
+    grouped
 }
 
 impl OpenSearchErrorBody {
@@ -187,6 +305,9 @@ impl OpenSearchErrorBody {
             durability: root_cause.durability.clone(),
             line: root_cause.line,
             col: root_cause.col,
+            phase: None,
+            grouped: None,
+            failed_shards: None,
             root_cause: vec![root_cause],
             caused_by,
         }
@@ -375,6 +496,16 @@ pub enum QuorixError {
         /// What is wrong.
         reason: String,
     },
+    /// A failure that OpenSearch reports without a type of its own (`500`, `exception`).
+    Generic {
+        /// What is wrong.
+        reason: String,
+    },
+    /// An internal state that must not happen (`500`, `illegal_state_exception`).
+    IllegalState {
+        /// What is wrong.
+        reason: String,
+    },
     /// In-flight request or task was cancelled (`400`, `task_cancelled_exception`).
     TaskCancelled {
         /// Cancellation reason.
@@ -396,6 +527,32 @@ pub enum QuorixError {
     TooComplexToDeterminize {
         /// Determinization failure explanation.
         reason: String,
+    },
+    /// A failure while a shard ran a search request. It becomes a failed shard in
+    /// `_shards.failures`, or `search_phase_execution_exception` when no shard can answer.
+    ShardFailed {
+        /// Phase that failed (`query`, `fetch`).
+        phase: String,
+        /// The failed shard.
+        failure: Box<ShardSearchFailure>,
+    },
+    /// The query of a request cannot be built on a shard (`400`, `query_shard_exception`). The
+    /// index is added where the shard failure is recorded.
+    QueryShard {
+        /// What is wrong.
+        reason: String,
+        /// The failure that made the query fail, when there is one.
+        cause: Option<Box<QuorixError>>,
+    },
+    /// A search phase that failed (`search_phase_execution_exception`); the status is the one
+    /// of the shard failures.
+    SearchPhase {
+        /// Name of the phase (`query`, `fetch`).
+        phase: String,
+        /// Why the phase failed (`all shards failed`, `Partial shards failure`).
+        reason: String,
+        /// The shards that failed.
+        failures: Vec<ShardSearchFailure>,
     },
     /// Write targeted a rolled-over data stream backing index using a stale `ClusterState`
     /// generation (`409`, `stale_write_index_exception`, retryable).
@@ -420,7 +577,7 @@ impl QuorixError {
 
     /// Returns the HTTP status code associated with this error variant.
     #[must_use]
-    pub const fn status_code(&self) -> u16 {
+    pub fn status_code(&self) -> u16 {
         match self {
             Self::IllegalArgument { .. }
             | Self::Parsing { .. }
@@ -440,11 +597,16 @@ impl QuorixError {
             Self::NotAcceptable { .. } => 406,
             Self::Timeout { .. } => 408,
             Self::VersionConflict { .. } | Self::StaleWriteIndex { .. } => 409,
+            Self::ShardFailed { failure, .. } => failure.cause.status_code(),
+            Self::QueryShard { .. } => 400,
+            Self::SearchPhase { failures, .. } => phase_status(failures),
             Self::CircuitBreaking { .. } | Self::RejectedExecution { .. } => 429,
             Self::Internal { .. }
             | Self::StorageCorruption { .. }
             | Self::Io { .. }
-            | Self::Search { .. } => 500,
+            | Self::Search { .. }
+            | Self::Generic { .. }
+            | Self::IllegalState { .. } => 500,
             Self::UnavailableShards { .. }
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::ServiceUnavailable { .. } => 503,
@@ -478,11 +640,17 @@ impl QuorixError {
             Self::ClusterManagerNotDiscovered { .. } => "cluster_manager_not_discovered_exception",
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
             Self::Search { .. } => "search_exception",
+            Self::Generic { .. } => "exception",
+            Self::IllegalState { .. } => "illegal_state_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
             Self::TooComplexToDeterminize { .. } => "too_complex_to_determinize_exception",
             Self::StaleWriteIndex { .. } => "stale_write_index_exception",
+            Self::ShardFailed { .. } | Self::SearchPhase { .. } => {
+                "search_phase_execution_exception"
+            }
+            Self::QueryShard { .. } => "query_shard_exception",
         }
     }
 
@@ -510,10 +678,16 @@ impl QuorixError {
             | Self::ClusterManagerNotDiscovered { reason }
             | Self::ServiceUnavailable { reason }
             | Self::Search { reason }
+            | Self::Generic { reason }
+            | Self::IllegalState { reason }
             | Self::TaskCancelled { reason }
             | Self::Timeout { reason }
             | Self::AggregationExecution { reason }
             | Self::TooComplexToDeterminize { reason } => Cow::Borrowed(reason.as_str()),
+            Self::ShardFailed { .. } => Cow::Borrowed(ALL_SHARDS_FAILED),
+            Self::SearchPhase { reason, .. } | Self::QueryShard { reason, .. } => {
+                Cow::Borrowed(reason.as_str())
+            }
             Self::IndexNotFound { index, .. } => Cow::Owned(format!("no such index [{index}]")),
             Self::DocumentMissing { doc_id, .. } => {
                 Cow::Owned(format!("[{doc_id}]: document missing"))
@@ -529,9 +703,106 @@ impl QuorixError {
         }
     }
 
+    /// A search phase that failed because the shards in `failures` did.
+    #[must_use]
+    pub fn search_phase(phase: &str, reason: &str, failures: Vec<ShardSearchFailure>) -> Self {
+        Self::SearchPhase {
+            phase: phase.to_owned(),
+            reason: reason.to_owned(),
+            failures,
+        }
+    }
+
+    /// A failure of the shard of `index` in `phase` of a search request.
+    #[must_use]
+    pub fn shard_failed(phase: &str, index: &str, cause: Self) -> Self {
+        Self::ShardFailed {
+            phase: phase.to_owned(),
+            failure: Box::new(ShardSearchFailure {
+                index: index.to_owned(),
+                index_uuid: None,
+                shard: 0,
+                node: None,
+                cause: Box::new(cause),
+            }),
+        }
+    }
+
+    /// The failure of a query that cannot be built because `cause` went wrong: OpenSearch
+    /// reports it as `failed to create query: <reason of the cause>`.
+    #[must_use]
+    pub fn query_creation_failed(cause: Self) -> Self {
+        Self::QueryShard {
+            reason: format!("failed to create query: {}", cause.formatted_reason()),
+            cause: Some(Box::new(cause)),
+        }
+    }
+
+    /// The envelope of a search phase: root causes of the distinct failures, the failed shards
+    /// and the cause of the first failure.
+    fn search_phase_envelope(
+        phase: &str,
+        reason: &str,
+        failures: &[ShardSearchFailure],
+        status: u16,
+    ) -> OpenSearchErrorEnvelope {
+        let grouped = group_shard_failures(failures);
+        let root_cause: Vec<RootCause> = grouped.iter().map(|f| f.root_cause()).collect();
+        let failed_shards: Vec<FailedShard> = grouped.iter().map(|f| f.failed_shard()).collect();
+        // With every shard failed, the cause is the root cause of the first failure, which keeps
+        // the cause it wraps; otherwise it is the failure of the first shard.
+        let caused_by = grouped.first().map(|first| {
+            let mut cause = if reason == ALL_SHARDS_FAILED {
+                first.root_body()
+            } else {
+                first.reason_body()
+            };
+            // A cause that is no OpenSearch exception is wrapped into one when it becomes the
+            // root cause.
+            if reason == ALL_SHARDS_FAILED
+                && matches!(
+                    *first.cause,
+                    Self::IllegalArgument { .. } | Self::TooComplexToDeterminize { .. }
+                )
+            {
+                let mut wrapper = CausedBy::new(cause.error_type.clone(), cause.reason.clone());
+                wrapper.caused_by = Some(Box::new(cause));
+                cause = wrapper;
+            }
+            Box::new(cause)
+        });
+        let mut error = OpenSearchErrorBody::from_root_cause(
+            RootCause::new("search_phase_execution_exception", reason),
+            caused_by,
+        );
+        error.root_cause = root_cause;
+        error.phase = Some(phase.to_owned());
+        error.grouped = Some(true);
+        error.failed_shards = Some(failed_shards);
+        OpenSearchErrorEnvelope { error, status }
+    }
+
     /// Converts this error into an OpenSearch 3.10.1-compatible [`OpenSearchErrorEnvelope`].
     #[must_use]
     pub fn to_envelope(&self) -> OpenSearchErrorEnvelope {
+        match self {
+            Self::ShardFailed { phase, failure } => {
+                return Self::search_phase_envelope(
+                    phase,
+                    ALL_SHARDS_FAILED,
+                    std::slice::from_ref(failure.as_ref()),
+                    self.status_code(),
+                );
+            }
+            Self::SearchPhase {
+                phase,
+                reason,
+                failures,
+            } => {
+                return Self::search_phase_envelope(phase, reason, failures, self.status_code());
+            }
+            _ => {}
+        }
         let mut root_cause =
             RootCause::new(self.error_type(), self.formatted_reason().into_owned());
         let mut outer_cause: Option<Box<CausedBy>> = None;
@@ -546,6 +817,8 @@ impl QuorixError {
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::ServiceUnavailable { .. }
             | Self::Search { .. }
+            | Self::Generic { .. }
+            | Self::IllegalState { .. }
             | Self::TaskCancelled { .. }
             | Self::Timeout { .. }
             | Self::AggregationExecution { .. }
@@ -655,6 +928,19 @@ impl QuorixError {
             | Self::Io { caused_by, .. } => {
                 outer_cause = caused_by.clone();
             }
+            Self::ShardFailed { .. } | Self::SearchPhase { .. } => {}
+            Self::QueryShard { cause, .. } => {
+                outer_cause = cause.as_ref().map(|cause| {
+                    let inner = cause.to_envelope().error;
+                    Box::new(CausedBy {
+                        error_type: inner.error_type,
+                        reason: inner.reason,
+                        index_uuid: None,
+                        index: None,
+                        caused_by: inner.caused_by,
+                    })
+                });
+            }
         }
 
         OpenSearchErrorEnvelope {
@@ -662,6 +948,30 @@ impl QuorixError {
             status: self.status_code(),
         }
     }
+}
+
+/// Reason of a search phase in which no shard answered.
+pub const ALL_SHARDS_FAILED: &str = "all shards failed";
+
+impl ShardSearchFailure {
+    /// The HTTP status of this failure.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.cause.status_code()
+    }
+}
+
+/// Status of a failed phase: that of the first failure, unless a later one is a server error.
+fn phase_status(failures: &[ShardSearchFailure]) -> u16 {
+    let Some(first) = failures.first() else {
+        return 503;
+    };
+    failures
+        .iter()
+        .skip(1)
+        .map(ShardSearchFailure::status)
+        .rfind(|status| *status >= 500)
+        .unwrap_or_else(|| first.status())
 }
 
 impl From<&QuorixError> for OpenSearchErrorEnvelope {
@@ -1028,5 +1338,95 @@ mod tests {
         assert_eq!(io_err.status_code(), 500);
         assert_eq!(io_err.error_type(), "io_exception");
         assert!(io_err.to_string().contains("access denied"));
+    }
+
+    fn failure(index: &str, cause: QuorixError) -> ShardSearchFailure {
+        ShardSearchFailure {
+            index: index.to_owned(),
+            index_uuid: Some("uuid".to_owned()),
+            shard: 0,
+            node: Some("n1".to_owned()),
+            cause: Box::new(cause),
+        }
+    }
+
+    #[test]
+    fn all_shards_failed_wraps_the_cause_of_a_plain_failure_once_more() {
+        let err = QuorixError::search_phase(
+            "query",
+            ALL_SHARDS_FAILED,
+            vec![failure(
+                "i",
+                QuorixError::IllegalArgument {
+                    reason: "r".to_owned(),
+                },
+            )],
+        );
+        assert_eq!(
+            err.to_envelope().to_json_string().expect("serialize"),
+            r#"{"error":{"root_cause":[{"type":"illegal_argument_exception","reason":"r"}],"type":"search_phase_execution_exception","reason":"all shards failed","phase":"query","grouped":true,"failed_shards":[{"shard":0,"index":"i","node":"n1","reason":{"type":"illegal_argument_exception","reason":"r"}}],"caused_by":{"type":"illegal_argument_exception","reason":"r","caused_by":{"type":"illegal_argument_exception","reason":"r"}}},"status":400}"#
+        );
+    }
+
+    #[test]
+    fn query_shard_failures_carry_the_index_and_group_by_index_and_reason() {
+        let query_failure = |index: &str| {
+            failure(
+                index,
+                QuorixError::query_creation_failed(QuorixError::IllegalArgument {
+                    reason: "r".to_owned(),
+                }),
+            )
+        };
+        let err = QuorixError::search_phase(
+            "query",
+            "Partial shards failure",
+            vec![query_failure("a"), query_failure("a"), query_failure("b")],
+        );
+        let envelope = err.to_envelope();
+        assert_eq!(envelope.status, 400);
+        let body = envelope.error;
+        assert_eq!(body.root_cause.len(), 2);
+        assert_eq!(body.root_cause[0].error_type, "query_shard_exception");
+        assert_eq!(body.root_cause[0].reason, "failed to create query: r");
+        assert_eq!(body.root_cause[0].index.as_deref(), Some("a"));
+        assert_eq!(body.root_cause[0].index_uuid.as_deref(), Some("uuid"));
+        let failed = body.failed_shards.expect("failed shards");
+        assert_eq!(failed.len(), 2);
+        let inner = failed[1].reason.caused_by.as_deref().expect("inner cause");
+        assert_eq!(inner.error_type, "illegal_argument_exception");
+        assert_eq!(inner.reason, "r");
+        // A partial failure shows the failure of the first shard as it is.
+        let cause = body.caused_by.expect("cause");
+        assert_eq!(cause.error_type, "query_shard_exception");
+        assert_eq!(cause.index.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_phase_without_failures_is_unavailable_and_a_server_error_wins() {
+        assert_eq!(
+            QuorixError::search_phase("fetch", "x", Vec::new()).status_code(),
+            503
+        );
+        let err = QuorixError::search_phase(
+            "query",
+            "x",
+            vec![
+                failure(
+                    "a",
+                    QuorixError::IllegalArgument {
+                        reason: "r".to_owned(),
+                    },
+                ),
+                failure(
+                    "b",
+                    QuorixError::Internal {
+                        reason: "boom".to_owned(),
+                        caused_by: None,
+                    },
+                ),
+            ],
+        );
+        assert_eq!(err.status_code(), 500);
     }
 }

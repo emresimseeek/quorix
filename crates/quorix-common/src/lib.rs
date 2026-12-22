@@ -25,7 +25,8 @@ pub use bitset::{
 pub use cancel::CancellationToken;
 pub use clock_rng::{OsRng, QuorixClock, QuorixRng, SimClock, SimRng, SystemClock};
 pub use error::{
-    CausedBy, OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, QuorixResult, RootCause,
+    ALL_SHARDS_FAILED, CausedBy, FailedShard, OpenSearchErrorBody, OpenSearchErrorEnvelope,
+    QuorixError, QuorixResult, RootCause, ShardSearchFailure, group_shard_failures,
 };
 pub use ids::{FieldId, IndexUuid, NodeId, PrimaryTerm, SegmentUlid, SeqNo, ShardId};
 pub use memory::{

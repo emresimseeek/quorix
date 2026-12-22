@@ -576,11 +576,9 @@ impl<F> CoreHttpHandler<F> {
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
-            if !engine.allow_expensive_queries() {
-                let string_field = |field: &str| engine.field_is_string(&scope.indices, field);
-                crate::search_limits::check_expensive(&parsed.request.query, &string_field)?;
-            }
-            let mut result = engine.count_scope(&scope, &parsed.request, &sec)?;
+            let allow_partial = allow_partial_results(&engine, &params)?;
+            let mut result =
+                engine.count_scope_partial(&scope, &parsed.request, &sec, allow_partial)?;
             if let Some(limit) = parsed.terminate_after
                 && limit > 0
                 && result.response.count > limit
@@ -1001,12 +999,13 @@ fn validate_query_against_meta(
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && !is_text_like_field(mapping.field_type)
             {
-                return Err(QuorixError::IllegalArgument {
+                return Err(QuorixError::QueryShard {
                     reason: format!(
                         "Can only use wildcard queries on keyword and text fields - not on [{}] which is of type [{}]",
                         q.field,
                         format!("{:?}", mapping.field_type).to_ascii_lowercase()
                     ),
+                    cause: None,
                 });
             }
         }
@@ -1014,12 +1013,13 @@ fn validate_query_against_meta(
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && !is_text_like_field(mapping.field_type)
             {
-                return Err(QuorixError::IllegalArgument {
+                return Err(QuorixError::QueryShard {
                     reason: format!(
                         "Can only use prefix queries on keyword and text fields - not on [{}] which is of type [{}]",
                         q.field,
                         format!("{:?}", mapping.field_type).to_ascii_lowercase()
                     ),
+                    cause: None,
                 });
             }
         }
@@ -1232,6 +1232,7 @@ fn suggest_only_result(took: Duration, shards_total: usize) -> crate::engine::En
         terminated_early: false,
         omit_hit_id: false,
         suggest_json: None,
+        failures: Vec::new(),
     }
 }
 
@@ -1370,11 +1371,6 @@ fn validate_search_options(
             ));
         }
     }
-    if has_rescore && !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
-        return Err(QuorixError::IllegalArgument {
-            reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
-        });
-    }
     Ok(())
 }
 
@@ -1451,9 +1447,14 @@ pub(crate) fn apply_index_limits(
     }
     if !engine.allow_expensive_queries() {
         let string_field = |field: &str| engine.field_is_string(indices, field);
-        crate::search_limits::check_expensive(&request.query, &string_field)?;
+        crate::search_limits::check_expensive(&request.query, &string_field)
+            .map_err(QuorixError::query_creation_failed)?;
         if let Some(post_filter) = &parsed.post_filter {
-            crate::search_limits::check_expensive(post_filter, &string_field)?;
+            crate::search_limits::check_expensive(post_filter, &string_field)
+                .map_err(QuorixError::query_creation_failed)?;
+        }
+        if let Some(aggs) = &parsed.aggs {
+            crate::search_limits::check_expensive_aggs(aggs, &string_field)?;
         }
     }
     if request.timeout.is_none() {
@@ -1562,7 +1563,56 @@ pub(crate) fn validate_search_fields(
         engine.validate_script_fields(indices, &request.script_fields)?;
     }
     crate::inner_hits::validate_inner_hits(engine, indices, &request.query)?;
+    if !request.rescore.is_empty() && !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
+        });
+    }
     Ok(())
+}
+
+/// Whether a search may answer with the indices that run when others fail: the request
+/// parameter, else the cluster setting.
+pub(crate) fn allow_partial_results(
+    engine: &SingleNodeEngine,
+    params: &BTreeMap<String, String>,
+) -> QuorixResult<bool> {
+    if params.contains_key("allow_partial_search_results") {
+        return param_bool(params, "allow_partial_search_results", true);
+    }
+    Ok(engine.default_allow_partial_results())
+}
+
+/// Checks the request against every index alone, the way every shard checks it before it runs:
+/// fields, sorts, limits. Returns the positions of the indices that pass; the others are
+/// returned as failures. Fails when every index fails or when a failure is not allowed.
+pub(crate) fn check_indices(
+    engine: &SingleNodeEngine,
+    indices: &[String],
+    parsed: &ParsedSearch,
+    request: &SearchRequest,
+    scroll: bool,
+    allow_partial: bool,
+) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
+    let mut kept = Vec::with_capacity(indices.len());
+    let mut failures = Vec::new();
+    for (position, index) in indices.iter().enumerate() {
+        let one = std::slice::from_ref(index);
+        let mut probe = request.clone();
+        let checked = validate_search_fields(engine, one, parsed, request)
+            .and_then(|()| apply_index_limits(engine, one, parsed, scroll, &mut probe));
+        match checked {
+            Ok(()) => kept.push(position),
+            Err(err @ (QuorixError::Unauthorized { .. } | QuorixError::Forbidden { .. })) => {
+                return Err(err);
+            }
+            Err(err) => failures.push(engine.shard_failure(index, err)),
+        }
+    }
+    if !failures.is_empty() && (kept.is_empty() || !allow_partial) {
+        return Err(crate::engine::failed_phase(indices.len(), failures));
+    }
+    Ok((kept, failures))
 }
 
 /// Search pipeline of a request (`?search_pipeline=` before `index.search.default_pipeline`);
@@ -1626,12 +1676,18 @@ struct SearchRun<'a> {
     /// Queries of the request that carry a `_name`.
     named_queries: &'a [(String, Query)],
     sec: &'a SecurityContext,
+    /// Whether the indices that run answer when others fail.
+    allow_partial: bool,
 }
 
 /// Page of a search and the sort values that a scroll continues after.
 struct SearchPage {
     result: crate::engine::EngineSearchResult,
     last_sort_values: Option<Vec<quorix_search::SortValue>>,
+    /// The scope the page was read from: the indices that did not fail.
+    scope: SearchScope,
+    /// Positions of those indices in the scope the search started with.
+    kept: Vec<usize>,
 }
 
 impl SearchRun<'_> {
@@ -1650,40 +1706,59 @@ impl SearchRun<'_> {
             parsed,
             named_queries,
             sec,
+            allow_partial,
         } = *self;
-        let mut result = engine.search_scope_with_aggs(
-            scope,
-            request,
-            aggs,
-            parsed.post_filter.as_ref(),
-            sec,
-            scroll,
-        )?;
+        let started_with = scope.indices.len();
+        let crate::engine::PartialRun {
+            value: mut result,
+            scope: kept_scope,
+            kept,
+            failures,
+        } = engine.run_partial(scope, allow_partial, |scope| {
+            engine.search_scope_with_aggs(
+                scope,
+                request,
+                aggs,
+                parsed.post_filter.as_ref(),
+                sec,
+                scroll,
+            )
+        })?;
+        result.failures = failures;
+        result.shards_total = u32::try_from(started_with).unwrap_or(u32::MAX);
+        let scope = &kept_scope;
+        let run = SearchRun { scope, ..*self };
         let last_sort_values = result.response.hits.last().map(|h| h.sort.clone());
         for hit in &mut result.response.hits {
             hit.sort.truncate(request.sort.len());
         }
         if let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0) {
-            self.terminate_after(request, limit, &mut result)?;
+            run.terminate_after(request, limit, &mut result)?;
         }
         after_query(&mut result)?;
 
         normalize_sort_values_and_order(engine, scope, &request.sort, &mut result);
         if quorix_query::joining::query_has_inner_hits(&request.query) {
-            engine.populate_inner_hits(scope, &request.query, &mut result, sec)?;
+            engine
+                .populate_inner_hits(scope, &request.query, &mut result, sec)
+                .map_err(|err| run.fetch_failed(err))?;
         }
         engine.populate_ignored_metadata(scope, &mut result, sec);
         if !parsed.fetch_fields.is_empty() {
             let skip = request.derived.keys().map(String::as_str).collect();
-            crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)?;
+            crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)
+                .map_err(|err| run.fetch_failed(err))?;
         }
-        engine.populate_matched_queries(scope, named_queries, &mut result, sec)?;
+        engine
+            .populate_matched_queries(scope, named_queries, &mut result, sec)
+            .map_err(|err| run.fetch_failed(err))?;
         let hit_count = result.response.hits.len();
         if result.hit_extras.len() < hit_count {
             result.hit_extras.resize_with(hit_count, || None);
         }
         if let Some(collapse) = &parsed.collapse {
-            self.expand_groups(request, collapse, &mut result)?;
+            run.expand_groups(request, collapse, &mut result)
+                .map_err(|err| run.fetch_failed(err))?;
         }
         if let Some(highlight) = &parsed.highlight {
             let highlights = compute_highlights(
@@ -1692,7 +1767,8 @@ impl SearchRun<'_> {
                 &request.query,
                 &result.response.hits,
                 sec,
-            )?;
+            )
+            .map_err(|err| run.fetch_failed(err))?;
             for (slot, extra) in result.hit_extras.iter_mut().zip(highlights) {
                 if let Some(extra) = extra {
                     slot.get_or_insert_with(serde_json::Map::new).extend(extra);
@@ -1742,7 +1818,25 @@ impl SearchRun<'_> {
         Ok(SearchPage {
             result,
             last_sort_values,
+            scope: kept_scope,
+            kept,
         })
+    }
+
+    /// The error of a failure while the hits of the search were read: the shard failed in the
+    /// fetch phase. The index is known only when there is one.
+    fn fetch_failed(&self, err: QuorixError) -> QuorixError {
+        if !crate::engine::is_shard_error(&err) {
+            return err;
+        }
+        let index = match self.scope.indices.as_slice() {
+            [only] => only.as_str(),
+            _ => "",
+        };
+        QuorixError::ShardFailed {
+            phase: "fetch".to_owned(),
+            failure: Box::new(self.engine.shard_failure(index, err)),
+        }
     }
 
     /// Adds the `inner_hits` of a collapsed search: one search per hit and entry, limited to the
@@ -1972,6 +2066,9 @@ struct ScrollState {
     max_score: Option<f32>,
     /// Suggestions of the first page, repeated on every page.
     suggest_json: Option<String>,
+    /// Indices of the search, with the ones that failed when it started.
+    shards_total: u32,
+    failures: Vec<quorix_common::ShardSearchFailure>,
 }
 
 /// Returns the next page of a scroll search.
@@ -2007,6 +2104,7 @@ pub(crate) fn run_scroll(
             parsed: &state.parsed,
             named_queries: &state.named_queries,
             sec: &sec,
+            allow_partial: true,
         };
         let page = run.execute(&request, None, true, keep_result)?;
         let exhausted = page.result.response.hits.len() < request.size;
@@ -2020,6 +2118,8 @@ pub(crate) fn run_scroll(
     if let Some(total) = cursor.total_hits {
         result.response.total_hits = total;
     }
+    result.shards_total = state.shards_total;
+    result.failures.clone_from(&state.failures);
     result.response.max_score = state.max_score;
     result.suggest_json.clone_from(&state.suggest_json);
     write_search_response(out, &result, false, None, Some(scroll_id));
@@ -2040,35 +2140,6 @@ pub(crate) fn search_failure_envelope(err: &QuorixError) -> Option<OpenSearchErr
             error,
             status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
         });
-    }
-    if let QuorixError::IllegalArgument { reason } = err
-        && (reason.starts_with("painless compile error")
-            || reason.starts_with("painless runtime error")
-            || reason.starts_with("Can't load fielddata on [")
-            || reason.contains("fast vector highlighter")
-            || reason.starts_with("[nested] failed to find nested object under path [")
-            || reason.starts_with("failed to find nested object under path [")
-            || reason.starts_with("search_after has ")
-            || reason.starts_with("Invalid interval specified,"))
-    {
-        let mut envelope = err.to_envelope();
-        envelope.error.error_type = "search_phase_execution_exception".to_owned();
-        return Some(envelope);
-    }
-    if crate::search_limits::is_expensive_failure(err) {
-        let mut envelope = err.to_envelope();
-        envelope.error.error_type = "search_phase_execution_exception".to_owned();
-        for rc in &mut envelope.error.root_cause {
-            rc.error_type = "exception".to_owned();
-        }
-        return Some(envelope);
-    }
-    if let QuorixError::Parsing { reason, .. } = err
-        && reason.contains("in query_string")
-    {
-        let mut envelope = err.to_envelope();
-        envelope.error.error_type = "search_phase_execution_exception".to_owned();
-        return Some(envelope);
     }
     if let QuorixError::Parsing { reason, .. } = err
         && reason.contains("JSON document root must be an object")
@@ -2108,7 +2179,12 @@ pub(crate) fn precheck_search(
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
-    validate_search_options(&parsed, expr, params)?;
+    validate_search_options(&parsed, expr, params).map_err(|err| match err {
+        QuorixError::Search { .. } => {
+            crate::engine::failed_phase(1, vec![engine.shard_failure("", err)])
+        }
+        other => other,
+    })?;
     Ok(parsed.suggest_only)
 }
 
@@ -2132,7 +2208,12 @@ pub(crate) fn run_search(
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
-    validate_search_options(&parsed, expr, params)?;
+    // A search option that a shard refuses fails on the shards, after the indices are known.
+    let options_error = match validate_search_options(&parsed, expr, params) {
+        Err(err @ QuorixError::Search { .. }) => Some(err),
+        Err(err) => return Err(err),
+        Ok(()) => None,
+    };
     let typed_keys = typed_keys_requested(params);
     let scroll = params.get("scroll");
     let mut request = hit_request(&parsed);
@@ -2152,22 +2233,44 @@ pub(crate) fn run_search(
     // A point in time brings its own indices and segments.
     let mut remote_cluster = None;
     let open_scope = match &request.pit {
-        Some(pit) => {
-            let scope = engine.open_pit_scope(pit, sec)?;
-            validate_search_fields(engine, &scope.indices, &parsed, &request)?;
-            scope
-        }
+        Some(pit) => engine.open_pit_scope(pit, sec)?,
         None => {
             let (local_expr, remote) = resolve_search_expression(engine, expr)?;
             remote_cluster = remote;
             let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
             let resolved = engine.searchable_targets(resolved, sec)?;
-            validate_search_fields(engine, &resolved.indices, &parsed, &request)?;
             Arc::new(engine.open_search_scope(resolved)?)
         }
     };
     let (scope, limited_sec) = engine.scope_for_user(Arc::clone(&open_scope), sec)?;
     let sec = &limited_sec;
+    let allow_partial = allow_partial_results(engine, params)?;
+    let total_indices = scope.indices.len();
+    if let Some(err) = options_error {
+        let failures = scope
+            .indices
+            .iter()
+            .map(|index| engine.shard_failure(index, err.clone()))
+            .collect();
+        return Err(crate::engine::failed_phase(total_indices, failures));
+    }
+    // Every index checks the request alone; the ones that fail are left out.
+    let (kept, mut failures) = check_indices(
+        engine,
+        &scope.indices,
+        &parsed,
+        &request,
+        scroll.is_some(),
+        allow_partial,
+    )?;
+    let (open_scope, scope) = if kept.len() == total_indices {
+        (open_scope, scope)
+    } else {
+        (
+            Arc::new(open_scope.restrict(&kept)),
+            Arc::new(scope.restrict(&kept)),
+        )
+    };
     request.index_name = scope.indices.first().cloned().unwrap_or_default();
     apply_index_limits(
         engine,
@@ -2183,7 +2286,8 @@ pub(crate) fn run_search(
     {
         let started = Instant::now();
         let suggest_json = engine.suggest_json(&scope, suggest, typed_keys, sec)?;
-        let mut result = suggest_only_result(started.elapsed(), scope.indices.len());
+        let mut result = suggest_only_result(started.elapsed(), total_indices);
+        result.failures = failures;
         result.suggest_json = Some(suggest_json);
         write_search_response(out, &result, parsed.omit_total, status, None);
         if let Some(remote) = remote_cluster {
@@ -2222,6 +2326,7 @@ pub(crate) fn run_search(
         || effective_body.windows(12).any(|w| w == b"random_score");
     let is_agg_or_count_only = parsed.aggs.is_some() || !parsed.omit_total;
     let request_cache_eligible = request.size == 0
+        && failures.is_empty()
         && is_agg_or_count_only
         && request_cache_param_allows
         && !request.explain
@@ -2279,10 +2384,13 @@ pub(crate) fn run_search(
         parsed: &parsed,
         named_queries: &named_queries,
         sec,
+        allow_partial,
     };
     let SearchPage {
         mut result,
         last_sort_values,
+        scope: kept_scope,
+        kept: kept_after,
     } = run.execute(&request, parsed.aggs.as_ref(), scroll.is_some(), |result| {
         let Some(pipeline) = &active_pipeline else {
             return Ok(());
@@ -2304,6 +2412,20 @@ pub(crate) fn run_search(
         result.pipeline_telemetry = telemetry.take();
         Ok(())
     })?;
+    // What the rest of the request reads is what did not fail.
+    let open_scope = if kept_after.len() == scope.indices.len() {
+        open_scope
+    } else {
+        Arc::new(open_scope.restrict(&kept_after))
+    };
+    let scope = Arc::new(kept_scope);
+    let run = SearchRun {
+        scope: &scope,
+        ..run
+    };
+    failures.append(&mut result.failures);
+    result.failures = failures;
+    result.shards_total = u32::try_from(total_indices).unwrap_or(u32::MAX);
     if let Some(suggest) = &parsed.suggest {
         result.suggest_json = Some(engine.suggest_json(&scope, suggest, typed_keys, sec)?);
     }
@@ -2333,6 +2455,8 @@ pub(crate) fn run_search(
                     named_queries,
                     max_score: result.response.max_score,
                     suggest_json: result.suggest_json.clone(),
+                    shards_total: result.shards_total,
+                    failures: result.failures.clone(),
                 })),
                 request: request.clone(),
             };

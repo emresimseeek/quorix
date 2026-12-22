@@ -481,6 +481,11 @@ async fn geo_queries_need_a_mapped_geo_field() {
             .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{kind}: {v}");
         assert_eq!(v["error"]["root_cause"][0]["reason"], reason, "{kind}");
+        assert_eq!(
+            v["error"]["root_cause"][0]["type"], "query_shard_exception",
+            "{kind}"
+        );
+        assert_eq!(v["error"]["root_cause"][0]["index"], "tmp_geo", "{kind}");
         let ignoring = query(kind, "gone", r#","ignore_unmapped":true"#);
         let (st, v) = n.call("POST", "/tmp_geo/_search", &ignoring).await;
         assert_eq!(st, StatusCode::OK, "{kind}: {v}");

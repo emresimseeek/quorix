@@ -37,7 +37,7 @@ pub(crate) fn group_key(
             return Ok(GroupKey::Missing);
         };
         if values.next().is_some() {
-            return Err(QuorixError::Search {
+            return Err(QuorixError::IllegalState {
                 reason: format!(
                     "failed to collapse {doc_id}, the collapse field must be single valued"
                 ),

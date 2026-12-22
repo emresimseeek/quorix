@@ -575,12 +575,19 @@ impl LocalSearchCoordinator {
         let mut phase = if unwrap_hybrid_query(&request.query).is_some() {
             self.hybrid_query_phase(segments, shards, analyzers, sec, &eff_cancel)?
         } else {
+            // Scores that use the statistics of all indices read the segments of every index.
+            let all_segments: Vec<&dyn SegmentReader> = if request.dfs_statistics {
+                segments.iter().map(Arc::as_ref).collect()
+            } else {
+                Vec::new()
+            };
             let run = |idx: usize| {
                 let (range, request) = &shards[idx];
                 self.query_phase(
                     &segments[range.clone()],
                     &offsets[range.clone()],
                     request,
+                    request.dfs_statistics.then_some(all_segments.as_slice()),
                     k,
                     analyzers,
                     sec,
@@ -696,6 +703,7 @@ impl LocalSearchCoordinator {
         segments: &[Arc<dyn SegmentReader>],
         offsets: &[u32],
         request: &SearchRequest,
+        stats_segments: Option<&[&dyn SegmentReader]>,
         k: usize,
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
@@ -761,6 +769,7 @@ impl LocalSearchCoordinator {
             opts.bm25 = request.bm25;
             opts.enable_cbo = request.enable_cbo;
             opts.cancel = Some(eff_cancel);
+            opts.stats_segments = stats_segments;
 
             let res = execute_top_k_on_shard(active_query, &seg_refs, opts)?;
             let winners: Vec<SortCandidate> = res
@@ -785,9 +794,10 @@ impl LocalSearchCoordinator {
             }
         } else {
             // Concurrent Multi-Segment Path: prepare once, fan out per segment on PoolKind::Search.
-            let plan = Arc::new(PreparedShardPlan::prepare(
+            let plan = Arc::new(PreparedShardPlan::prepare_with_stats(
                 active_query,
                 &seg_refs,
+                stats_segments.unwrap_or(&seg_refs),
                 sec,
                 analyzers,
                 QueryExecOptions {

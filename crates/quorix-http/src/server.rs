@@ -596,11 +596,6 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
         };
     }
-    if crate::search_limits::is_expensive_failure(err)
-        && let Some(envelope) = crate::core_handler::search_failure_envelope(err)
-    {
-        return envelope;
-    }
     let mut envelope = err.to_envelope();
     if let QuorixError::ClusterBlock { reason, .. } = err
         && reason.contains(crate::indices_ops::FLOOD_STAGE_BLOCK_MARKER)
@@ -643,17 +638,6 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
         }
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
-    if let QuorixError::Search { reason } = err {
-        if reason.starts_with("failed to collapse ") {
-            retype_envelope(&mut envelope, "illegal_state_exception");
-        }
-        envelope.error.error_type = "search_phase_execution_exception".to_owned();
-    }
-    if let QuorixError::RejectedExecution { reason } = err
-        && reason.starts_with("The number of slices [")
-    {
-        envelope.error.error_type = "search_phase_execution_exception".to_owned();
-    }
     if let QuorixError::IllegalArgument { reason } = err
         && reason.starts_with("Validation Failed: 1: this action would add [")
     {
@@ -670,48 +654,6 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
                     || reason.ends_with("], not dynamically updateable")))
         {
             retype_envelope(&mut envelope, "settings_exception");
-        } else if reason.starts_with("Text fields are not optimised")
-            || reason.starts_with("No mapping found for [")
-            || reason.starts_with("no mapping found for [")
-            || reason.starts_with("no mapping found for `")
-            || reason.starts_with("failed to find geo_point field")
-            || reason.starts_with("unknown type for collapse field")
-            || reason.ends_with("does not support doc_value in root field")
-            || reason.starts_with("Can only use wildcard queries")
-            || reason.starts_with("Can only use prefix queries")
-            || reason.starts_with("Can only use fuzzy queries")
-            || reason.starts_with("Can only use regexp queries")
-            || reason.starts_with("failed to create query:")
-            || (reason.starts_with("invalid IP address [") && reason.ends_with(" in range query"))
-            || (reason.starts_with("field [")
-                && reason.contains("] has non-numeric Doc Values kind ["))
-            || reason.starts_with("Failed to parse query [")
-            || reason.starts_with("failed to parse date field")
-            || reason.starts_with("Result window is too large,")
-            || reason.starts_with("Batch size is too large,")
-            || reason.starts_with("Rescore window [")
-            || reason.starts_with("Cannot use [sort] option in conjunction with [rescore]")
-            || reason.starts_with("The number of slices [")
-            || reason.starts_with("cannot load numeric doc values on ")
-            || (reason.starts_with("field ") && reason.ends_with(" not found"))
-            || reason.starts_with("unsupported highlighter type [")
-            || reason.contains("in regexp pattern")
-            || reason.ends_with("is not knn_vector type.")
-            || reason.starts_with("filtered k-NN query dim mismatch:")
-            || reason.starts_with("script score function must not produce negative scores")
-            || reason.ends_with("doesn't support formats.")
-            || reason.starts_with("Unrecognized geometry format [")
-            || reason.starts_with("numHits must be > 0;")
-            || reason == "Sample diversifying key must be a single valued-field"
-            || reason.starts_with("subsetFreq > supersetFreq")
-            || reason.starts_with("subsetSize > supersetSize")
-            || reason.starts_with("supersetFreq - subsetFreq > supersetSize - subsetSize")
-            || reason.starts_with("subsetFreq > subsetSize, in ")
-            || reason.starts_with("supersetFreq > supersetSize, in ")
-        {
-            // OpenSearch wraps shard-level sort/aggregation/script field validation in a
-            // `search_phase_execution_exception` outer envelope.
-            envelope.error.error_type = "search_phase_execution_exception".to_owned();
         } else if reason.starts_with("alias action requires")
             || reason.starts_with("alias action [add] requires")
             || reason.starts_with("unsupported alias action")

@@ -1572,7 +1572,8 @@ fn execute_keyword_terms(
     }
 
     let mut streams: Vec<AnyStream<'_>> = Vec::with_capacity(segments.len());
-    for (segment, counts_opt) in segments.iter().zip(seg_counts) {
+    let mut stream_owners: Vec<usize> = Vec::with_capacity(segments.len());
+    for (seg_idx, (segment, counts_opt)) in segments.iter().zip(seg_counts).enumerate() {
         let Some(counts) = counts_opt else {
             continue;
         };
@@ -1589,10 +1590,12 @@ fn execute_keyword_terms(
                         term_count,
                         emit_zero_count: emit_zero,
                     })));
+                    stream_owners.push(ctx.owner(seg_idx));
                 }
             }
             SegmentKeywordCounts::Sparse { entries } => {
                 streams.push(AnyStream::Sparse(VecTermStream { entries, pos: 0 }));
+                stream_owners.push(ctx.owner(seg_idx));
             }
         }
     }
@@ -1605,7 +1608,11 @@ fn execute_keyword_terms(
         merge_spec.shard_size = Some(usize::MAX);
     }
 
-    let (mut result, _stats) = streaming_kway_merge_streams(&mut streams, &merge_spec, allow_zero)?;
+    let mut result = if stream_owners.iter().any(|&owner| owner != stream_owners[0]) {
+        merge_per_index(streams, &stream_owners, &merge_spec, allow_zero)?
+    } else {
+        streaming_kway_merge_streams(&mut streams, &merge_spec, allow_zero)?.0
+    };
 
     // Merge optional `missing` bucket into results; a real term equal to the `missing` value
     // shares its bucket.
@@ -1671,6 +1678,83 @@ fn execute_keyword_terms(
     }
 
     Ok(result)
+}
+
+/// Merges the term streams of every index on its own, so that each index keeps `shard_size`
+/// terms, and adds the counts of the indices. A term that an index dropped is missing from
+/// that index's count, which the error bound of the result accounts for.
+fn merge_per_index<S: SortedTermStream>(
+    streams: Vec<S>,
+    owners: &[usize],
+    spec: &TermsAggSpec,
+    allow_zero: bool,
+) -> QuorixResult<TermsResult> {
+    let mut groups: BTreeMap<usize, Vec<S>> = BTreeMap::new();
+    for (stream, &owner) in streams.into_iter().zip(owners) {
+        groups.entry(owner).or_default().push(stream);
+    }
+    // Every index returns its best `shard_size` terms.
+    let mut per_index_spec = spec.clone();
+    per_index_spec.size = spec.effective_shard_size();
+    let by_count_desc = spec.order.first().is_some_and(|criterion| {
+        criterion.key == TermsOrderKey::Count && criterion.dir == TermsOrderDir::Desc
+    });
+    let mut counts: BTreeMap<String, (u64, Vec<usize>)> = BTreeMap::new();
+    let mut sum_other_doc_count = 0_u64;
+    // Per index: the count of its last term when it dropped terms, else `None`.
+    let mut cut_at: Vec<Option<u64>> = Vec::with_capacity(groups.len());
+    for (position, mut group) in groups.into_values().enumerate() {
+        let (result, _) = streaming_kway_merge_streams(&mut group, &per_index_spec, allow_zero)?;
+        sum_other_doc_count = sum_other_doc_count.saturating_add(result.sum_other_doc_count);
+        cut_at.push(
+            (result.sum_other_doc_count > 0)
+                .then(|| result.buckets.last().map_or(0, |bucket| bucket.doc_count)),
+        );
+        for bucket in result.buckets {
+            let BucketKey::String(key) = bucket.key else {
+                continue;
+            };
+            let entry = counts.entry(key).or_default();
+            entry.0 = entry.0.saturating_add(bucket.doc_count);
+            entry.1.push(position);
+        }
+    }
+    let mut buckets: Vec<TermsBucket> = counts
+        .into_iter()
+        .map(|(key, (doc_count, seen_in))| {
+            let missing_in: u64 = cut_at
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| !seen_in.contains(position))
+                .filter_map(|(_, cut)| *cut)
+                .sum();
+            TermsBucket {
+                key: BucketKey::String(key),
+                key_as_string: None,
+                doc_count,
+                doc_count_error_upper_bound: spec
+                    .show_term_doc_count_error
+                    .then_some(if by_count_desc { missing_in } else { 0 }),
+                sub_aggs: BTreeMap::new(),
+            }
+        })
+        .collect();
+    sort_terms_buckets(&mut buckets, &spec.order);
+    if buckets.len() > spec.size {
+        for dropped in buckets.split_off(spec.size) {
+            sum_other_doc_count = sum_other_doc_count.saturating_add(dropped.doc_count);
+        }
+    }
+    let doc_count_error_upper_bound = if by_count_desc {
+        cut_at.iter().flatten().sum()
+    } else {
+        0
+    };
+    Ok(TermsResult {
+        doc_count_error_upper_bound,
+        sum_other_doc_count,
+        buckets,
+    })
 }
 
 /// Converts a `missing` substitution into the key domain of a numeric, date or boolean column;

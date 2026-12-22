@@ -482,3 +482,227 @@ async fn integer_options_are_read_like_java_numbers() {
     }
     n.shutdown().await;
 }
+
+/// `ga` maps `loc` as `geo_point`, `gb` and `gc` do not map it.
+async fn geo_indices(n: &Node) {
+    for (index, mapping) in [
+        (
+            "ga",
+            r#"{"properties":{"loc":{"type":"geo_point"},"tag":{"type":"keyword"}}}"#,
+        ),
+        ("gb", r#"{"properties":{"tag":{"type":"keyword"}}}"#),
+        ("gc", r#"{"properties":{"tag":{"type":"keyword"}}}"#),
+    ] {
+        let body = format!(r#"{{"mappings":{mapping}}}"#);
+        let (st, v) = n.call("PUT", &format!("/{index}"), &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let doc = if index == "ga" {
+            r#"{"loc":{"lat":41.0,"lon":29.0},"tag":"a"}"#
+        } else {
+            r#"{"tag":"b"}"#
+        };
+        let (st, v) = n
+            .call("PUT", &format!("/{index}/_doc/1?refresh=true"), doc)
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+}
+
+const GEO_QUERY: &str = r#"{"query":{"geo_distance":{"distance":"1km","loc":"41,29"}}}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_index_leaves_the_results_of_the_others() {
+    let n = node().await;
+    geo_indices(&n).await;
+    let (st, v) = n.call("POST", "/ga,gb/_search", GEO_QUERY).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), ["1"], "{v}");
+    assert_eq!(v["hits"]["hits"][0]["_index"], "ga");
+    let shards = &v["_shards"];
+    assert_eq!(shards["total"], 2, "{v}");
+    assert_eq!(shards["successful"], 1, "{v}");
+    assert_eq!(shards["failed"], 1, "{v}");
+    let failure = &shards["failures"][0];
+    assert_eq!(shards["failures"].as_array().map(Vec::len), Some(1));
+    assert_eq!(failure["shard"], 0);
+    assert_eq!(failure["index"], "gb");
+    assert!(failure["node"].is_string(), "{failure}");
+    assert_eq!(failure["reason"]["type"], "query_shard_exception");
+    assert_eq!(
+        failure["reason"]["reason"],
+        "failed to find geo field [loc]"
+    );
+    assert_eq!(failure["reason"]["index"], "gb");
+    assert!(failure["reason"]["index_uuid"].is_string(), "{failure}");
+
+    // The count leaves the failing index out in the same way.
+    let (st, v) = n
+        .call(
+            "POST",
+            "/ga,gb/_count",
+            r#"{"query":{"geo_distance":{"distance":"1km","loc":"41,29"}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["_shards"]["failed"], 1, "{v}");
+    assert_eq!(v["_shards"]["failures"][0]["index"], "gb");
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_results_can_be_refused() {
+    let n = node().await;
+    geo_indices(&n).await;
+    let (st, v) = n
+        .call(
+            "POST",
+            "/ga,gb/_search?allow_partial_search_results=false",
+            GEO_QUERY,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let error = &v["error"];
+    assert_eq!(error["type"], "search_phase_execution_exception");
+    assert_eq!(error["reason"], "Partial shards failure");
+    assert_eq!(error["phase"], "query");
+    assert_eq!(error["grouped"], true);
+    assert_eq!(error["failed_shards"][0]["index"], "gb");
+    assert_eq!(error["caused_by"]["type"], "query_shard_exception");
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_fails_when_every_index_fails() {
+    let n = node().await;
+    geo_indices(&n).await;
+    let (st, v) = n.call("POST", "/gb,gc/_search", GEO_QUERY).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let error = &v["error"];
+    assert_eq!(error["type"], "search_phase_execution_exception");
+    assert_eq!(error["reason"], "all shards failed");
+    assert_eq!(error["phase"], "query");
+    assert_eq!(error["grouped"], true);
+    let roots = error["root_cause"].as_array().expect("root causes");
+    assert_eq!(roots.len(), 2, "{v}");
+    for (root, index) in roots.iter().zip(["gb", "gc"]) {
+        assert_eq!(root["type"], "query_shard_exception");
+        assert_eq!(root["reason"], "failed to find geo field [loc]");
+        assert_eq!(root["index"], index);
+        assert!(root["index_uuid"].is_string(), "{root}");
+    }
+    let failed = error["failed_shards"].as_array().expect("failed shards");
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[1]["reason"]["index"], "gc");
+    assert_eq!(error["caused_by"]["type"], "query_shard_exception");
+    assert_eq!(error["caused_by"]["index"], "gb");
+    assert_eq!(v["status"], 400);
+
+    // A request that is wrong for the whole search stays what it is.
+    let (st, v) = n
+        .call("POST", "/ga,gb/_search", r#"{"query":{"bogus":{}}}"#)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_ne!(v["error"]["type"], "search_phase_execution_exception");
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_of_one_index_fail_only_that_index() {
+    let n = node().await;
+    for (index, limit) in [("la", 2), ("lb", 10)] {
+        let body = format!(r#"{{"settings":{{"index.max_terms_count":"{limit}"}}}}"#);
+        let (st, v) = n.call("PUT", &format!("/{index}"), &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = n
+            .call(
+                "PUT",
+                &format!("/{index}/_doc/1?refresh=true"),
+                r#"{"k":"a"}"#,
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let body = r#"{"query":{"terms":{"k":["a","b","c"]}}}"#;
+    let (st, v) = n.call("POST", "/la,lb/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["hits"]["hits"][0]["_index"], "lb");
+    let failure = &v["_shards"]["failures"][0];
+    assert_eq!(failure["index"], "la");
+    assert_eq!(failure["reason"]["type"], "query_shard_exception");
+    assert_eq!(
+        failure["reason"]["reason"],
+        "failed to create query: The number of terms [3] used in the Terms Query request has \
+         exceeded the allowed maximum of [2]. This maximum can be set by changing the \
+         [index.max_terms_count] index level setting."
+    );
+    assert_eq!(
+        failure["reason"]["caused_by"]["type"],
+        "illegal_argument_exception"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dfs_query_then_fetch_scores_with_the_statistics_of_all_indices() {
+    let n = node().await;
+    let mapping = r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#;
+    for (index, texts) in [
+        ("sa", vec!["fox", "dog", "dog", "dog"]),
+        ("sb", vec!["fox", "dog"]),
+    ] {
+        let (st, v) = n.call("PUT", &format!("/{index}"), mapping).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        for (i, text) in texts.iter().enumerate() {
+            let body = format!(r#"{{"t":"{text}"}}"#);
+            let path = format!("/{index}/_doc/{i}?refresh=true");
+            let (st, v) = n.call("PUT", &path, &body).await;
+            assert_eq!(st, StatusCode::CREATED, "{v}");
+        }
+    }
+    let body = r#"{"query":{"match":{"t":"fox"}}}"#;
+    let scores = |v: &Value| -> Vec<f64> {
+        v["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| h["_score"].as_f64().expect("score"))
+            .collect()
+    };
+    let (st, plain) = n.call("POST", "/sa,sb/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+    let plain = scores(&plain);
+    assert_eq!(plain.len(), 2);
+    assert!((plain[0] - plain[1]).abs() > 1e-6, "{plain:?}");
+    let (st, dfs) = n
+        .call(
+            "POST",
+            "/sa,sb/_search?search_type=dfs_query_then_fetch",
+            body,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dfs}");
+    let dfs = scores(&dfs);
+    assert_eq!(dfs.len(), 2);
+    assert!((dfs[0] - dfs[1]).abs() < 1e-6, "{dfs:?}");
+    let (st, v) = n
+        .call("POST", "/sa,sb/_search?search_type=nope", body)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["reason"], "No search type for [nope]");
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn samplers_keep_their_documents_per_index() {
+    let n = node().await;
+    two_indices(&n).await;
+    let body = r#"{"size":0,"aggs":{
+        "s":{"sampler":{"shard_size":1}},
+        "d":{"diversified_sampler":{"field":"n","shard_size":1}}}}"#;
+    let (st, v) = n.call("POST", "/a1,b1/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["aggregations"]["s"]["doc_count"], 2, "{v}");
+    assert_eq!(v["aggregations"]["d"]["doc_count"], 2, "{v}");
+    n.shutdown().await;
+}

@@ -584,9 +584,10 @@ where
     let shard_size = spec.shard_size.unwrap_or(DEFAULT_SAMPLER_SHARD_SIZE);
     tracker.reserve((shard_size as u64).saturating_mul(size_of::<SampledDoc>() as u64))?;
 
-    // The worst document of the sample is on top.
-    let mut heap: BinaryHeap<SampledDoc> = BinaryHeap::new();
+    // Every index samples on its own; the worst document of a sample is on top.
+    let mut heaps: BTreeMap<usize, BinaryHeap<SampledDoc>> = BTreeMap::new();
     for_each_scored_doc(segments, sec, ctx, fill_mask, |doc| {
+        let heap = heaps.entry(ctx.owner(doc.segment)).or_default();
         if heap.len() < shard_size {
             heap.push(doc);
         } else if let Some(mut worst) = heap.peek_mut()
@@ -596,7 +597,7 @@ where
         }
         Ok(())
     })?;
-    sample_result(heap.into_iter(), sub_aggs, segments, sec, ctx)
+    sample_result(heaps.into_values().flatten(), sub_aggs, segments, sec, ctx)
 }
 
 /// Value that limits how often similar documents are sampled. Documents without a value share
@@ -709,19 +710,24 @@ where
             segment.agg_doc_values(segment.field_id_by_name(field, sec)?, sec)
         })
         .collect();
-    let mut sample = DiverseSample {
-        size: shard_size,
-        max_per_key: spec
-            .max_docs_per_value
-            .unwrap_or(DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE),
-        best: BTreeMap::new(),
-        per_key: HashMap::new(),
-    };
+    let max_per_key = spec
+        .max_docs_per_value
+        .unwrap_or(DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE);
+    // Every index keeps a sample of its own.
+    let mut samples: BTreeMap<usize, DiverseSample> = BTreeMap::new();
     tracker.reserve((shard_size as u64).saturating_mul(4 * size_of::<SampledDoc>() as u64))?;
 
     // A field that no segment has cannot tell documents apart; the sample stays empty.
-    if sample.max_per_key > 0 && columns.iter().any(Option::is_some) {
+    if max_per_key > 0 && columns.iter().any(Option::is_some) {
         for_each_scored_doc(segments, sec, ctx, fill_mask, |doc| {
+            let sample = samples
+                .entry(ctx.owner(doc.segment))
+                .or_insert_with(|| DiverseSample {
+                    size: shard_size,
+                    max_per_key,
+                    best: BTreeMap::new(),
+                    per_key: HashMap::new(),
+                });
             if !sample.rejects(&doc) {
                 let key = sample_key(columns[doc.segment].as_ref(), doc.doc_id)?;
                 sample.insert(doc, key);
@@ -729,7 +735,15 @@ where
             Ok(())
         })?;
     }
-    sample_result(sample.best.into_keys(), sub_aggs, segments, sec, ctx)
+    sample_result(
+        samples
+            .into_values()
+            .flat_map(|sample| sample.best.into_keys()),
+        sub_aggs,
+        segments,
+        sec,
+        ctx,
+    )
 }
 
 #[cfg(test)]

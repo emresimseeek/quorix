@@ -9341,7 +9341,20 @@ impl PreparedShardPlan {
         analyzers: &AnalyzerRegistry,
         options: QueryExecOptions,
     ) -> QuorixResult<Self> {
-        let mut shard_stats = ShardStatsView::from_segments(segments, sec);
+        Self::prepare_with_stats(query, segments, segments, sec, analyzers, options)
+    }
+
+    /// Like [`Self::prepare`], with the statistics taken from `stats_segments`, which holds the
+    /// segments of all indices of a search when their statistics are shared.
+    pub fn prepare_with_stats(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        stats_segments: &[&dyn SegmentReader],
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        options: QueryExecOptions,
+    ) -> QuorixResult<Self> {
+        let mut shard_stats = ShardStatsView::from_segments(stats_segments, sec);
         let optimized = if options.enable_cbo {
             optimize_query(query.clone(), &shard_stats)
         } else {
@@ -10104,7 +10117,7 @@ fn plan_has_knn(query: &Query) -> bool {
 }
 
 /// Options for [`execute_top_k_on_shard`] / [`execute_top_k_on_segment`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct TopKSearchOptions<'a> {
     /// Number of leading hits to skip.
     pub from: usize,
@@ -10124,6 +10137,22 @@ pub struct TopKSearchOptions<'a> {
     pub analyzers: &'a AnalyzerRegistry,
     /// Caller security context (DLS/FLS/tombstones enforced fail-closed).
     pub security: &'a SecurityContext,
+    /// Segments whose statistics score the query, when they are not the searched ones.
+    pub stats_segments: Option<&'a [&'a dyn SegmentReader]>,
+}
+
+impl std::fmt::Debug for TopKSearchOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopKSearchOptions")
+            .field("from", &self.from)
+            .field("size", &self.size)
+            .field("track_total_hits", &self.track_total_hits)
+            .field("bm25", &self.bm25)
+            .field("enable_cbo", &self.enable_cbo)
+            .field("force_strategy", &self.force_strategy)
+            .field("stats_segments", &self.stats_segments.map(<[_]>::len))
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> TopKSearchOptions<'a> {
@@ -10140,6 +10169,7 @@ impl<'a> TopKSearchOptions<'a> {
             cancel: None,
             analyzers,
             security,
+            stats_segments: None,
         }
     }
 }
@@ -11093,7 +11123,8 @@ pub fn execute_top_k_on_shard(
     let (_in_flight_guard, in_flight) = InFlightSearchGuard::enter();
     let mut collector = TopKCollector::new(k, options.track_total_hits);
     let mut merged_result: Option<(Vec<TopKHit>, TotalHits, Option<f32>)> = None;
-    let mut shard_stats = ShardStatsView::from_segments(segments, sec);
+    let mut shard_stats =
+        ShardStatsView::from_segments(options.stats_segments.unwrap_or(segments), sec);
     let optimized_query = if options.enable_cbo {
         optimize_query(query.clone(), &shard_stats)
     } else {
