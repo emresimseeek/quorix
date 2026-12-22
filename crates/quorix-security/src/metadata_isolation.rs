@@ -63,24 +63,21 @@ pub fn is_index_authorized(index: &str, authorized_indices: &[String]) -> bool {
 #[must_use]
 pub fn is_fls_field_visible(field_path: &str, security: &SecurityContext) -> bool {
     match &security.fls {
-        FlsPolicy::Unrestricted => true,
-        FlsPolicy::Exclude(patterns) => !patterns
-            .iter()
-            .map(|p| p.strip_prefix('~').unwrap_or(p.as_str()))
-            .any(|p| security_wildcard_match(p, field_path)),
-        FlsPolicy::Include(patterns) => {
-            let mut included = false;
-            for pat in patterns {
-                if let Some(ex) = pat.strip_prefix('~') {
-                    if security_wildcard_match(ex, field_path) {
-                        return false;
-                    }
-                } else if security_wildcard_match(pat, field_path) {
-                    included = true;
-                }
-            }
-            included
+        FlsPolicy::Include(patterns) if patterns.iter().any(|p| p.starts_with('~')) => {
+            let (excluded, included): (Vec<_>, Vec<_>) =
+                patterns.iter().cloned().partition(|p| p.starts_with('~'));
+            let excluded = excluded.iter().map(|p| p[1..].to_owned()).collect();
+            FlsPolicy::Exclude(excluded).is_field_allowed(field_path)
+                && FlsPolicy::Include(included).is_field_allowed(field_path)
         }
+        FlsPolicy::Exclude(patterns) => FlsPolicy::Exclude(
+            patterns
+                .iter()
+                .map(|p| p.strip_prefix('~').unwrap_or(p.as_str()).to_owned())
+                .collect(),
+        )
+        .is_field_allowed(field_path),
+        policy => policy.is_field_allowed(field_path),
     }
 }
 

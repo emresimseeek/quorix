@@ -798,6 +798,7 @@ fn execute_reindex(
     engine: &Arc<SingleNodeEngine>,
     body: &Value,
     params: &BTreeMap<String, String>,
+    sec: &quorix_common::SecurityContext,
 ) -> QuorixResult<ByQueryOutcome> {
     let started = std::time::Instant::now();
     let root = body.as_object().ok_or_else(|| QuorixError::Parsing {
@@ -899,9 +900,7 @@ fn execute_reindex(
     request.size = max_docs.unwrap_or(10_000).max(1);
     request.from = 0;
     request.index_name = source_index.clone();
-    let sec = quorix_common::SecurityContext::unrestricted();
-    let result =
-        engine.search_with_security(std::slice::from_ref(&source_index), &request, &sec)?;
+    let result = engine.search_with_security(std::slice::from_ref(&source_index), &request, sec)?;
     let mut hits = result.response.hits;
     if let Some(limit) = max_docs {
         hits.truncate(limit);
@@ -967,6 +966,7 @@ fn execute_reindex(
         let mut opts = crate::engine::WriteOptions {
             create_only: op_type_create,
             refresh: crate::engine::RefreshPolicy::None,
+            user: Some(sec.clone()),
             ..Default::default()
         };
         if let Some(vt) = &dest_version_type {
@@ -1057,6 +1057,7 @@ fn execute_by_query(
     kind: &str,
     body: &Value,
     params: &BTreeMap<String, String>,
+    sec: &quorix_common::SecurityContext,
 ) -> QuorixResult<ByQueryOutcome> {
     let started = std::time::Instant::now();
     let root = body.as_object().cloned().unwrap_or_default();
@@ -1115,8 +1116,17 @@ fn execute_by_query(
     request.size = max_docs.unwrap_or(10_000).max(1);
     request.from = 0;
     request.index_name = index.clone();
-    let sec = quorix_common::SecurityContext::unrestricted();
-    let result = engine.search_with_security(std::slice::from_ref(&index), &request, &sec)?;
+    if kind == "update" && {
+        let sec = engine.index_security(sec, &index);
+        sec.has_fls() || sec.has_masking()
+    } {
+        // The new version would lose the hidden fields and store the masked values.
+        return Err(QuorixError::Forbidden {
+            reason: "Update by query is not supported when FLS or Fieldmasking is activated"
+                .to_owned(),
+        });
+    }
+    let result = engine.search_with_security(std::slice::from_ref(&index), &request, sec)?;
     let mut hits = result.response.hits;
     if let Some(limit) = max_docs {
         hits.truncate(limit);
@@ -1137,6 +1147,7 @@ fn execute_by_query(
         if kind == "delete" {
             let opts = crate::engine::WriteOptions {
                 refresh: crate::engine::RefreshPolicy::None,
+                user: Some(sec.clone()),
                 ..Default::default()
             };
             match engine.delete_doc(&index, &hit.id, &opts) {
@@ -1186,6 +1197,7 @@ fn execute_by_query(
                     quorix_query::CtxOp::Delete => {
                         let opts = crate::engine::WriteOptions {
                             refresh: crate::engine::RefreshPolicy::None,
+                            user: Some(sec.clone()),
                             ..Default::default()
                         };
                         match engine.delete_doc(&index, &hit.id, &opts) {
@@ -1225,6 +1237,7 @@ fn execute_by_query(
         };
         let opts = crate::engine::WriteOptions {
             refresh: crate::engine::RefreshPolicy::None,
+            user: Some(sec.clone()),
             ..Default::default()
         };
         match engine.index_doc(&index, Some(&hit.id), &next_source, &opts) {
@@ -1340,7 +1353,8 @@ async fn op_reindex(
     let params = ctx.query.extra.clone();
     let wait_for_completion = !param_is_false(&params, "wait_for_completion");
     let eng = Arc::clone(engine);
-    let outcome = blocking(move || execute_reindex(&eng, &body, &params)).await?;
+    let sec = ctx.security_context.clone();
+    let outcome = blocking(move || execute_reindex(&eng, &body, &params, &sec)).await?;
     if wait_for_completion {
         return json_ok(outcome.status, outcome.summary);
     }
@@ -1366,8 +1380,9 @@ async fn op_by_query(
     let wait_for_completion = !param_is_false(&params, "wait_for_completion");
     let kind_owned = kind.to_owned();
     let eng = Arc::clone(engine);
-    let outcome = match blocking(move || execute_by_query(&eng, &kind_owned, &body, &params)).await
-    {
+    let sec = ctx.security_context.clone();
+    let run = move || execute_by_query(&eng, &kind_owned, &body, &params, &sec);
+    let outcome = match blocking(run).await {
         Ok(o) => o,
         Err(err) => {
             if let QuorixError::IllegalArgument { ref reason } = err

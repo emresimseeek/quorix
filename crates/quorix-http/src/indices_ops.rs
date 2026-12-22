@@ -887,6 +887,7 @@ impl SingleNodeEngine {
         let mut out = BTreeMap::new();
         for name in targets {
             let meta = self.get_index_metadata(name)?;
+            let sec = self.index_security(sec, name);
             let mut flat = BTreeMap::new();
             collect_flat_fields("", &meta.mapping.fields, &mut flat);
             let mut index_fields = BTreeMap::new();
@@ -923,9 +924,10 @@ impl SingleNodeEngine {
         let mut merged: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
         let all_indices: Vec<String> = targets.to_vec();
 
-        // Metadata fields (present on every index, subject to FLS).
+        // Metadata fields (present on every index and visible to everyone).
         for (field, ftype, searchable, aggregatable) in build_metadata_fields() {
-            if !sec.is_field_allowed(field) || !matches_any_glob(field, field_patterns) {
+            let hidden = sec.access.is_none() && !sec.is_field_allowed(field);
+            if hidden || !matches_any_glob(field, field_patterns) {
                 continue;
             }
             let acc = merged
@@ -950,6 +952,7 @@ impl SingleNodeEngine {
 
         for name in targets {
             let meta = self.get_index_metadata(name)?;
+            let sec = self.index_security(sec, name);
             let mut flat = BTreeMap::new();
             collect_flat_fields("", &meta.mapping.fields, &mut flat);
             let mut nested_parents_to_add: BTreeMap<String, &'static str> = BTreeMap::new();
@@ -1151,18 +1154,17 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
     ) -> QuorixResult<ExplainDocResult> {
         let shard = self.shard(index)?;
-        self.prepare_shard_for_search(&shard)?;
-        let (readers, meta) = {
+        let meta = {
             let state = Self::lock(&shard);
             check_read_allowed(&state.metadata)?;
-            let r = shard.readers.snapshot();
-            (r, Arc::clone(&state.metadata))
+            Arc::clone(&state.metadata)
         };
+        let scope = Arc::new(self.open_targets(std::slice::from_ref(&shard.name))?);
+        let (scope, sec) = self.limit_scope(scope, sec)?;
+        let sec = &sec;
+        let readers = &scope.snapshot.segments;
         let query = parse_query_dsl(query_dsl)?;
-        let seg_refs: Vec<&dyn SegmentReader> = readers
-            .iter()
-            .map(|r| r.as_ref() as &dyn SegmentReader)
-            .collect();
+        let seg_refs: Vec<&dyn SegmentReader> = readers.iter().map(AsRef::as_ref).collect();
 
         // Find live `(segment_idx, doc_id)` matching `_id`.
         let mut found: Option<(usize, u32)> = None;
@@ -1213,6 +1215,20 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
     ) -> QuorixResult<TermVectorsResult> {
         let shard = self.shard(&req.index)?;
+        let sec = self.index_security(sec, &shard.name);
+        // Rules are applied to segments: a user with rules sees refreshed documents only.
+        let limited = if sec.access.is_some() && !sec.hides_nothing() {
+            let scope = Arc::new(self.open_targets(std::slice::from_ref(&shard.name))?);
+            Some(self.limit_scope(scope, &sec)?)
+        } else {
+            None
+        };
+        let limited_doc = match (&limited, &req.id) {
+            (Some(_), Some(id)) if req.inline_doc.is_none() => {
+                self.get_limited_doc(&shard.name, id, &sec)?
+            }
+            _ => None,
+        };
         let (index_name, doc_count, meta, doc_opt) = {
             let mut state = Self::lock(&shard);
             check_read_allowed(&state.metadata)?;
@@ -1221,6 +1237,8 @@ impl SingleNodeEngine {
             let meta = Arc::clone(&state.metadata);
             let doc_opt = if let Some(inline) = &req.inline_doc {
                 Some((None, inline.clone()))
+            } else if limited.is_some() {
+                limited_doc.map(|doc| (Some(doc.version), doc.source.to_vec()))
             } else if let Some(id) = &req.id {
                 let mut found = None;
                 if req.realtime
@@ -1352,7 +1370,16 @@ impl SingleNodeEngine {
                 let mut term_ttf: BTreeMap<String, u64> = BTreeMap::new();
                 let mut total_docs_with_field = 0u64;
                 let raw_sec = SecurityContext::unrestricted();
-                let all_sources: Vec<Vec<u8>> = {
+                let all_sources: Vec<Vec<u8>> = if let Some((scope, sec)) = &limited {
+                    let mut srcs = Vec::new();
+                    for seg in &scope.snapshot.segments {
+                        let ids: Vec<u32> = (0..seg.effective_live_docs(sec).max_doc()).collect();
+                        let fetched =
+                            futures_lite_block_on_stored_sources(seg.as_ref(), &ids, sec)?;
+                        srcs.extend(fetched.into_iter().flatten().map(|s| s.to_vec()));
+                    }
+                    srcs
+                } else {
                     let state = Self::lock(&shard);
                     let mut srcs = Vec::new();
                     for seg in &state.segments {

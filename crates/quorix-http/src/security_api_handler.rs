@@ -1812,34 +1812,44 @@ fn change_password(
     principal: &str,
 ) -> QuorixResult<Resp> {
     let body = parse_json_body(ctx)?;
-    let Some(new_password) = body.get("password").and_then(Value::as_str) else {
-        return Err(QuorixError::IllegalArgument {
-            reason: "request body is missing string [password]".to_owned(),
-        });
+    let text = |member: &str| body.get(member).and_then(Value::as_str);
+    let Some(current) = text("current_password") else {
+        return Ok(ok_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": "error",
+                "reason": "Invalid configuration",
+                "missing_mandatory_keys": {"keys": "current_password"}
+            }),
+        ));
     };
-    let existing = store.get_raw("internalusers").get(principal).cloned();
-    if let (Some(current), Some(hash)) = (
-        body.get("current_password").and_then(Value::as_str),
-        existing
-            .as_ref()
-            .and_then(|user| user.get("hash"))
-            .and_then(Value::as_str),
-    ) {
-        let valid = verify_password(current, hash).map_err(|err| QuorixError::IllegalArgument {
-            reason: format!("failed to verify current password: {err}"),
-        })?;
-        if !valid {
-            return Err(QuorixError::Unauthorized {
-                reason: "current password is incorrect".to_owned(),
-            });
-        }
+    let bad_request = |message: &str| {
+        Ok(ok_json(
+            StatusCode::BAD_REQUEST,
+            json!({"status": "BAD_REQUEST", "message": message}),
+        ))
+    };
+    let Some(mut user) = store.get_raw("internalusers").get(principal).cloned() else {
+        return Ok(ok_json(
+            StatusCode::NOT_FOUND,
+            json!({"status": "NOT_FOUND", "message": format!("Resource '{principal}' not found.")}),
+        ));
+    };
+    let valid = user
+        .get("hash")
+        .and_then(Value::as_str)
+        .is_some_and(|hash| verify_password(current, hash).unwrap_or(false));
+    if !valid {
+        return bad_request("Could not validate your current password.");
     }
-    let mut user = existing.unwrap_or_else(|| json!({}));
+    // A password takes precedence over a hash.
+    let (member, secret) = match (text("password"), text("hash")) {
+        (Some(password), _) if !password.is_empty() => ("password", password),
+        (_, Some(hash)) if !hash.is_empty() => ("hash", hash),
+        _ => return bad_request("Both provided password and hash cannot be null/empty."),
+    };
     if let Value::Object(map) = &mut user {
-        map.insert(
-            "password".to_owned(),
-            Value::String(new_password.to_owned()),
-        );
+        map.insert(member.to_owned(), Value::String(secret.to_owned()));
     }
     store.upsert_resource("internalusers", principal, user, principal)?;
     Ok(ok_json(

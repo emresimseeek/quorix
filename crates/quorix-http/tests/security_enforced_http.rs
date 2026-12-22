@@ -106,7 +106,7 @@ fn seed_user(store: &SecurityConfigStore, user: &str, password: &str, roles: &[&
 async fn enforced_security_requires_verified_basic_credentials_and_admin_rbac() {
     let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
     let store = Arc::clone(engine.security_config_store());
-    seed_user(&store, "admin", "admin-pass", &["admin"]);
+    seed_user(&store, "admin", "admin-pass", &["all_access"]);
     seed_user(&store, "alice", "alice-pass", &["read_user"]);
 
     let handshake = NodeHandshakeInfo::default();
@@ -127,13 +127,13 @@ async fn enforced_security_requires_verified_basic_credentials_and_admin_rbac() 
     .with_bearer_token(
         "static-bearer-token",
         "token-admin",
-        vec!["admin".to_owned()],
+        vec!["all_access".to_owned()],
     )
     .with_api_key(
         "key-id",
         "key-secret",
         "key-admin",
-        vec!["admin".to_owned()],
+        vec!["all_access".to_owned()],
     );
     let addr = server.local_addr();
     let handle = server.start(handler);
@@ -304,4 +304,472 @@ async fn enforced_security_requires_verified_basic_credentials_and_admin_rbac() 
     assert_eq!(status, 401);
 
     handle.shutdown_and_wait().await.expect("shutdown");
+}
+
+/// Server with enforced security that sends requests as one of its users.
+struct SecuredServer {
+    addr: SocketAddr,
+    handle: quorix_http::ServerHandle,
+    store: Arc<SecurityConfigStore>,
+}
+
+impl SecuredServer {
+    async fn start() -> Self {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let store = Arc::clone(engine.security_config_store());
+        seed_user(&store, "admin", "admin-pass", &["all_access"]);
+        let handler = Arc::new(UnifiedHttpHandler::new(
+            Arc::clone(&engine),
+            NodeHandshakeInfo::default(),
+        ));
+        let server = QuorixHttpServer::bind(
+            HttpServerConfig::default()
+                .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .with_security_mode(HttpSecurityMode::Enforced),
+            test_breakers(),
+        )
+        .await
+        .expect("bind")
+        .with_security_store(Arc::clone(&store))
+        .with_observability_engine(engine);
+        let addr = server.local_addr();
+        Self {
+            addr,
+            handle: server.start(handler),
+            store,
+        }
+    }
+
+    /// Creates `user` (password `<user>-pass`) with a role of the same name.
+    fn add_user(&self, user: &str, role: Value) {
+        self.store
+            .upsert_resource("roles", user, role, "system")
+            .expect("seed role");
+        seed_user(&self.store, user, &format!("{user}-pass"), &[user]);
+    }
+
+    async fn call(&self, user: &str, method: &str, target: &str, body: &str) -> (u16, Value) {
+        let auth = basic(user, &format!("{user}-pass"));
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let (status, _, body) =
+            send_http(self.addr, method, target, &headers, body.as_bytes()).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn admin(&self, method: &str, target: &str, body: &str) {
+        let (status, answer) = self.call("admin", method, target, body).await;
+        assert!(status < 300, "{method} {target}: {status} {answer}");
+    }
+
+    /// Two indices with documents of two departments.
+    async fn seed_documents(&self) {
+        for index in ["staff", "other"] {
+            self.admin(
+                "PUT",
+                &format!("/{index}"),
+                r#"{"mappings":{"properties":{"name":{"type":"keyword"},"dept":{"type":"keyword"},
+                    "salary":{"type":"long"},"mail":{"type":"keyword"}}}}"#,
+            )
+            .await;
+            for (id, name, dept, salary) in [(1, "ada", "eng", 10), (2, "bob", "ops", 20)] {
+                self.admin(
+                    "PUT",
+                    &format!("/{index}/_doc/{id}?refresh=true"),
+                    &json!({"name": name, "dept": dept, "salary": salary,
+                            "mail": format!("{name}@example.org")})
+                    .to_string(),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn stop(self) {
+        self.handle.shutdown_and_wait().await.expect("shutdown");
+    }
+}
+
+fn reader_of(index: &str) -> Value {
+    json!({
+        "cluster_permissions": ["cluster_composite_ops"],
+        "index_permissions": [{
+            "index_patterns": [index],
+            "allowed_actions": ["read"],
+        }],
+    })
+}
+
+#[tokio::test]
+async fn roles_limit_which_indices_a_user_reads_and_writes() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server.add_user("reader", reader_of("staff"));
+    server.add_user("nobody", json!({"cluster_permissions": []}));
+
+    // Reading works on the index of the role only.
+    let (status, answer) = server.call("reader", "GET", "/staff/_doc/1", "").await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = server.call("reader", "POST", "/staff/_search", "{}").await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["hits"]["total"]["value"], 2);
+    for (method, target) in [
+        ("GET", "/other/_doc/1"),
+        ("GET", "/other/_source/1"),
+        ("POST", "/other/_search"),
+        ("POST", "/staff,other/_search"),
+        ("POST", "/_search"),
+        ("POST", "/*/_count"),
+        ("GET", "/other/_mapping"),
+        ("GET", "/other"),
+        ("GET", "/_cat/indices"),
+        ("GET", "/_cluster/settings"),
+        ("GET", "/_plugins/_security/api/roles"),
+    ] {
+        let (status, answer) = server.call("reader", method, target, "").await;
+        assert_eq!(status, 403, "{method} {target}: {answer}");
+        assert_eq!(answer["error"]["type"], "security_exception", "{target}");
+    }
+
+    // Nothing is written or removed without a permission.
+    for (method, target, body) in [
+        ("PUT", "/staff/_doc/9", r#"{"name":"eve"}"#),
+        ("POST", "/staff/_update/1", r#"{"doc":{"name":"eve"}}"#),
+        ("DELETE", "/staff/_doc/1", ""),
+        ("DELETE", "/staff", ""),
+        ("PUT", "/fresh", "{}"),
+        (
+            "PUT",
+            "/staff/_mapping",
+            r#"{"properties":{"x":{"type":"long"}}}"#,
+        ),
+        (
+            "PUT",
+            "/staff/_settings",
+            r#"{"index":{"blocks.write":true}}"#,
+        ),
+        (
+            "POST",
+            "/staff/_delete_by_query",
+            r#"{"query":{"match_all":{}}}"#,
+        ),
+        (
+            "POST",
+            "/_reindex",
+            r#"{"source":{"index":"other"},"dest":{"index":"copy"}}"#,
+        ),
+        (
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"add":{"index":"other","alias":"staff"}}]}"#,
+        ),
+    ] {
+        let (status, answer) = server.call("reader", method, target, body).await;
+        assert_eq!(status, 403, "{method} {target}: {answer}");
+    }
+    let (status, _) = server.call("nobody", "GET", "/staff/_doc/1", "").await;
+    assert_eq!(status, 403);
+    let (_, answer) = server.call("admin", "GET", "/staff/_count", "").await;
+    assert_eq!(answer["count"], 2);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bulk_mget_and_msearch_check_every_item() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server.add_user(
+        "writer",
+        json!({
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{
+                "index_patterns": ["staff"],
+                "allowed_actions": ["crud"],
+            }],
+        }),
+    );
+
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"staff\",\"_id\":\"3\"}}\n{\"name\":\"cyd\"}\n",
+        "{\"index\":{\"_index\":\"other\",\"_id\":\"3\"}}\n{\"name\":\"cyd\"}\n",
+        "{\"delete\":{\"_index\":\"other\",\"_id\":\"1\"}}\n",
+        "{\"index\":{\"_index\":\"fresh\",\"_id\":\"1\"}}\n{\"name\":\"cyd\"}\n",
+    );
+    let (status, answer) = server
+        .call("writer", "POST", "/_bulk?refresh=true", bulk)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["errors"], true);
+    assert_eq!(answer["items"][0]["index"]["status"], 201, "{answer}");
+    for (item, action) in [(1, "index"), (2, "delete"), (3, "index")] {
+        let item = &answer["items"][item][action];
+        assert_eq!(item["status"], 403, "{answer}");
+        assert_eq!(item["error"]["type"], "security_exception");
+    }
+    let (_, answer) = server.call("admin", "GET", "/other/_count", "").await;
+    assert_eq!(answer["count"], 2);
+    let (status, _) = server.call("admin", "GET", "/fresh/_count", "").await;
+    assert_eq!(status, 404);
+
+    let mget = r#"{"docs":[{"_index":"staff","_id":"1"},{"_index":"other","_id":"1"}]}"#;
+    let (status, answer) = server.call("writer", "POST", "/_mget", mget).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["docs"][0]["found"], true);
+    assert_eq!(answer["docs"][1]["error"]["type"], "security_exception");
+    assert!(answer["docs"][1].get("_source").is_none());
+
+    let msearch = "{\"index\":\"staff\"}\n{}\n{\"index\":\"other\"}\n{}\n";
+    let (status, answer) = server.call("writer", "POST", "/_msearch", msearch).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["responses"][0]["hits"]["total"]["value"], 3);
+    assert_eq!(
+        answer["responses"][1]["error"]["type"],
+        "security_exception"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn document_field_and_masking_rules_apply_to_every_read() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server.add_user(
+        "limited",
+        json!({
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [
+                {
+                    "index_patterns": ["staff"],
+                    "dls": r#"{"term":{"dept":"eng"}}"#,
+                    "fls": ["~salary"],
+                    "masked_fields": ["mail"],
+                    "allowed_actions": ["crud"],
+                },
+                {"index_patterns": ["other"], "allowed_actions": ["read"]},
+            ],
+        }),
+    );
+    let user = "limited";
+
+    // Documents that the rule hides are not found, visible ones lack the hidden fields.
+    let (status, answer) = server.call(user, "GET", "/staff/_doc/2", "").await;
+    assert_eq!(status, 404, "{answer}");
+    let (status, answer) = server.call(user, "GET", "/staff/_doc/1", "").await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["_source"]["name"], "ada");
+    assert!(answer["_source"].get("salary").is_none(), "{answer}");
+    assert_ne!(answer["_source"]["mail"], "ada@example.org");
+
+    // Each index of a search follows its own rules.
+    let search = r#"{
+        "sort": ["_index", "name"],
+        "aggs": {
+            "names": {"terms": {"field": "name"}},
+            "mails": {"terms": {"field": "mail"}},
+            "salary": {"sum": {"field": "salary"}}
+        }
+    }"#;
+    let (status, answer) = server
+        .call(user, "POST", "/staff,other/_search", search)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["hits"]["total"]["value"], 3, "{answer}");
+    let hits = answer["hits"]["hits"].as_array().expect("hits");
+    for hit in hits {
+        let limited = hit["_index"] == "staff";
+        assert_eq!(hit["_source"].get("salary").is_none(), limited, "{hit}");
+        assert_eq!(
+            hit["_source"]["mail"].as_str().expect("mail").contains('@'),
+            !limited,
+            "{hit}"
+        );
+    }
+    assert_eq!(answer["aggregations"]["salary"]["value"], 30.0, "{answer}");
+    let (_, answer) = server.call(user, "POST", "/staff/_search", search).await;
+    assert_eq!(answer["hits"]["total"]["value"], 1, "{answer}");
+    assert_eq!(answer["aggregations"]["salary"]["value"], 0.0, "{answer}");
+    assert!(
+        !answer["aggregations"].to_string().contains("example.org"),
+        "{answer}"
+    );
+    assert!(!answer["aggregations"].to_string().contains("bob"));
+
+    // A query on a hidden field finds nothing, a count sees only visible documents.
+    let hidden = r#"{"query":{"range":{"salary":{"gte":1}}}}"#;
+    let (_, answer) = server.call(user, "POST", "/staff/_count", hidden).await;
+    assert_eq!(answer["count"], 0, "{answer}");
+    let (_, answer) = server.call(user, "GET", "/staff/_count", "").await;
+    assert_eq!(answer["count"], 1, "{answer}");
+
+    let (_, answer) = server
+        .call(user, "GET", "/_cat/count/staff?format=json", "")
+        .await;
+    assert_eq!(answer[0]["count"], "1", "{answer}");
+
+    // Neither the real value of a masked field nor its order can be found with queries.
+    for query in [
+        r#"{"query":{"term":{"mail":"ada@example.org"}}}"#,
+        r#"{"query":{"prefix":{"mail":"ada"}}}"#,
+        r#"{"query":{"wildcard":{"mail":"*@example.org"}}}"#,
+        r#"{"query":{"range":{"mail":{"gte":"a"}}}}"#,
+    ] {
+        let (status, answer) = server.call(user, "POST", "/staff/_count", query).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["count"], 0, "{query}: {answer}");
+    }
+
+    // The next pages of a scroll follow the rules as well.
+    let (status, answer) = server
+        .call(user, "POST", "/staff/_search?scroll=1m", r#"{"size":1}"#)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["hits"]["total"]["value"], 1);
+    let next = json!({"scroll": "1m", "scroll_id": answer["_scroll_id"]}).to_string();
+    let (status, answer) = server.call(user, "POST", "/_search/scroll", &next).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["hits"]["hits"], json!([]), "{answer}");
+
+    // Copies hold no more than the user sees.
+    server.add_user(
+        "copier",
+        json!({
+            "cluster_permissions": ["*"],
+            "index_permissions": [
+                {
+                    "index_patterns": ["staff"],
+                    "dls": r#"{"term":{"dept":"eng"}}"#,
+                    "allowed_actions": ["read"],
+                },
+                {"index_patterns": ["copy"], "allowed_actions": ["*"]},
+            ],
+        }),
+    );
+    let (status, answer) = server
+        .call(
+            "copier",
+            "POST",
+            "/_reindex?refresh=true",
+            r#"{"source":{"index":"staff"},"dest":{"index":"copy"}}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (_, answer) = server.call("admin", "GET", "/copy/_count", "").await;
+    assert_eq!(answer["count"], 1, "{answer}");
+
+    // Hidden fields do not show up in the mapping; an update would lose them.
+    let (_, answer) = server
+        .call(user, "GET", "/staff/_field_caps?fields=*", "")
+        .await;
+    assert!(answer["fields"].get("salary").is_none(), "{answer}");
+    let (status, answer) = server
+        .call(
+            user,
+            "POST",
+            "/staff/_update/1",
+            r#"{"doc":{"name":"eve"}}"#,
+        )
+        .await;
+    assert_eq!(status, 403, "{answer}");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn forbidden_indices_can_be_skipped() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server.add_user("reader", reader_of("staff"));
+    let (status, _) = server.call("reader", "POST", "/_search", "{}").await;
+    assert_eq!(status, 403);
+
+    server
+        .store
+        .upsert_resource(
+            "securityconfig",
+            "config",
+            json!({"dynamic": {"do_not_fail_on_forbidden": true}}),
+            "system",
+        )
+        .expect("security config");
+    let (status, answer) = server.call("reader", "POST", "/_search", "{}").await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["hits"]["total"]["value"], 2, "{answer}");
+    let (status, _) = server.call("reader", "POST", "/other/_search", "{}").await;
+    assert_eq!(status, 403);
+
+    // Lists of all indices hold the permitted ones.
+    let mut role = reader_of("staff");
+    role["index_permissions"][0]["allowed_actions"] = json!(["read", "indices_monitor"]);
+    server.add_user("lister", role);
+    let (status, answer) = server.call("lister", "GET", "/_settings", "").await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer.get("staff").is_some(), "{answer}");
+    assert!(answer.get("other").is_none(), "{answer}");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn names_in_the_path_that_are_no_indices_do_not_replace_the_check() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server.add_user(
+        "owner",
+        json!({
+            "cluster_permissions": ["cluster_monitor"],
+            "index_permissions": [{"index_patterns": ["mine*"], "allowed_actions": ["*"]}],
+        }),
+    );
+    let user = "owner";
+    let (status, answer) = server.call(user, "PUT", "/mine", "{}").await;
+    assert_eq!(status, 200, "{answer}");
+
+    // An alias cannot open indices of others.
+    for (target, body, expected) in [
+        ("/_alias/mine-a", "", 400),
+        ("/_alias/mine-a", r#"{"index":"staff"}"#, 403),
+        ("/mine/_alias/mine-a", r#"{"index":"staff"}"#, 403),
+        ("/staff/_alias/mine-a", "", 403),
+        ("/mine/_alias/staff-a", "", 403),
+        ("/_alias/mine-a", r#"{"index":"mine"}"#, 200),
+    ] {
+        let (status, answer) = server.call(user, "PUT", target, body).await;
+        assert_eq!(status, expected, "{target} {body}: {answer}");
+    }
+    let (_, answer) = server.call("admin", "GET", "/_alias/mine-a", "").await;
+    assert_eq!(
+        answer
+            .as_object()
+            .expect("indices")
+            .keys()
+            .collect::<Vec<_>>(),
+        ["mine"]
+    );
+
+    // The name of a setting is not an index.
+    for target in ["/_settings/index.*", "/staff/_settings/index.*"] {
+        let (status, answer) = server.call(user, "GET", target, "").await;
+        assert_eq!(status, 403, "{target}: {answer}");
+    }
+    let (status, answer) = server
+        .call(user, "GET", "/mine/_settings/index.*", "")
+        .await;
+    assert_eq!(status, 200, "{answer}");
+
+    // The cluster state names all indices, but shows only the fields of readable ones.
+    let (status, answer) = server
+        .call(user, "GET", "/_cluster/state/metadata", "")
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(!answer.to_string().contains("salary"), "{answer}");
+    let (status, answer) = server
+        .call(user, "GET", "/_plugins/_security/api/ssl/certs", "")
+        .await;
+    assert_eq!(status, 403, "{answer}");
+
+    server.stop().await;
 }

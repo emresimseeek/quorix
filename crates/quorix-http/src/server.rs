@@ -1340,10 +1340,10 @@ impl QuorixHttpServer {
                 },
             };
 
-            let stream = tokio::select! {
+            let (stream, client_ip) = tokio::select! {
                 _ = accept_shutdown.wait_for(|&stopped| stopped) => break,
                 res = self.listener.accept() => match res {
-                    Ok((stream, _peer_addr)) => stream,
+                    Ok((stream, peer)) => (stream, peer.ip().to_canonical()),
                     Err(_) => continue,
                 },
             };
@@ -1374,6 +1374,7 @@ impl QuorixHttpServer {
                     async move {
                         let resp = handle_request(
                             req,
+                            client_ip,
                             router,
                             req_config,
                             req_breakers,
@@ -1581,6 +1582,7 @@ fn finalize_response(
 #[allow(clippy::too_many_arguments)]
 async fn handle_request<H: HttpHandler + ?Sized>(
     req: Request<Incoming>,
+    client_ip: std::net::IpAddr,
     router: PriorityDfaRouter,
     config: Arc<HttpServerConfig>,
     breakers: CircuitBreakerRegistry,
@@ -1808,7 +1810,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
 
     // Global fail-closed authentication/RBAC gate before reading bodies or dispatching handlers.
     let security_context = match security
-        .authenticate_and_authorize(&parts.headers, matched.route.operation_group)
+        .authenticate_and_authorize(&parts.headers, matched.route.operation_group, client_ip)
         .await
     {
         Ok(context) => context,

@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::audit::{AuditError, AuditLogger};
 use crate::dls::compute_effective_dls;
 use crate::password::{PasswordAlgorithm, hash_password};
+use crate::policy::UserAccess;
 use crate::rbac::{
     ActionGroupRegistry, IndexPermission, RbacEvaluator, RoleDefinition, RoleMapping, UserIdentity,
 };
@@ -462,6 +463,8 @@ pub struct SecurityConfigStore {
     persistence_hook: RwLock<Option<SecurityConfigPersistenceHook>>,
     state_persister: RwLock<Option<SecurityStatePersister>>,
     metadata_store: RwLock<Option<Arc<dyn MetadataStore>>>,
+    /// Compiled permissions by user, valid for one `security_epoch`.
+    access_cache: Mutex<(u64, BTreeMap<String, Arc<UserAccess>>)>,
 }
 
 impl fmt::Debug for SecurityConfigStore {
@@ -492,6 +495,7 @@ impl SecurityConfigStore {
             persistence_hook: RwLock::new(None),
             state_persister: RwLock::new(None),
             metadata_store: RwLock::new(None),
+            access_cache: Mutex::new((0, BTreeMap::new())),
         }
     }
 
@@ -693,21 +697,7 @@ impl SecurityConfigStore {
         index: &str,
         action: &str,
     ) -> Value {
-        let mut evaluator = RbacEvaluator::new(ActionGroupRegistry::with_builtins());
-        if let Some(roles) = self.get_raw("roles").as_object() {
-            for (name, value) in roles {
-                if let Some(role) = parse_role_definition(name, value) {
-                    evaluator.add_role(role);
-                }
-            }
-        }
-        if let Some(mappings) = self.get_raw("rolesmapping").as_object() {
-            for (role_name, value) in mappings {
-                if let Some(mapping) = parse_role_mapping(role_name, value) {
-                    evaluator.add_role_mapping(mapping);
-                }
-            }
-        }
+        let evaluator = self.rbac_evaluator();
         let user = UserIdentity::new(username).with_backend_roles(backend_roles.iter().cloned());
         let resolved = evaluator.resolve_roles(&user);
         let role_names: Vec<String> = resolved.iter().map(|role| role.name.clone()).collect();
@@ -723,7 +713,7 @@ impl SecurityConfigStore {
                 }
             }
         }
-        let effective = compute_effective_dls(&matching, &user);
+        let effective = compute_effective_dls(&matching, &user, &role_names);
         json!({
             "roles": role_names,
             "authorized": !matching.is_empty(),
@@ -732,6 +722,72 @@ impl SecurityConfigStore {
             "dls_filter": effective.to_dls_filter(),
             "raw_union_json": effective.raw_union_json(),
         })
+    }
+
+    /// Evaluator over the built-in and stored roles, action groups and role mappings.
+    fn rbac_evaluator(&self) -> RbacEvaluator {
+        let mut action_groups = ActionGroupRegistry::with_builtins();
+        if let Some(groups) = self.get_raw("actiongroups").as_object() {
+            for (name, value) in groups {
+                let members = value
+                    .get("allowed_actions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|action| action.as_str().map(str::to_owned))
+                    .collect();
+                action_groups.register(name.clone(), members);
+            }
+        }
+        let mut evaluator = RbacEvaluator::new(action_groups);
+        let stored = self.get_raw("roles");
+        for roles in [&static_roles(), &stored] {
+            for (name, value) in roles.as_object().into_iter().flatten() {
+                if let Some(role) = parse_role_definition(name, value) {
+                    evaluator.add_role(role);
+                }
+            }
+        }
+        if let Some(mappings) = self.get_raw("rolesmapping").as_object() {
+            for (role_name, value) in mappings {
+                if let Some(mapping) = parse_role_mapping(role_name, value) {
+                    evaluator.add_role_mapping(mapping);
+                }
+            }
+        }
+        evaluator
+    }
+
+    /// Permissions of `user`: the roles in `assigned` plus those the role mappings give.
+    #[must_use]
+    pub fn access_for(&self, user: UserIdentity, assigned: &[String]) -> Arc<UserAccess> {
+        /// Users remembered per version of the configuration.
+        const MAX_USERS: usize = 1_000;
+        let epoch = self.current_security_epoch();
+        let key = format!("{user:?}{assigned:?}");
+        {
+            let cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.0 == epoch
+                && let Some(access) = cache.1.get(&key)
+            {
+                return Arc::clone(access);
+            }
+        }
+        let evaluator = self.rbac_evaluator();
+        let roles: BTreeMap<String, RoleDefinition> = evaluator
+            .resolve_roles(&user)
+            .into_iter()
+            .chain(assigned.iter().filter_map(|name| evaluator.role(name)))
+            .map(|role| (role.name.clone(), role.clone()))
+            .collect();
+        let roles: Vec<RoleDefinition> = roles.into_values().collect();
+        let access = Arc::new(UserAccess::new(user, &roles, evaluator.action_groups()));
+        let mut cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.0 != epoch || cache.1.len() >= MAX_USERS {
+            *cache = (epoch, BTreeMap::new());
+        }
+        cache.1.insert(key, Arc::clone(&access));
+        access
     }
 
     /// Returns a sanitized snapshot of every managed resource kind.
@@ -1283,7 +1339,11 @@ impl SecurityConfigStore {
 
 /// Parses a stored `roles/{name}` JSON object into a [`RoleDefinition`].
 fn parse_role_definition(name: &str, value: &Value) -> Option<RoleDefinition> {
-    let mut obj = value.as_object()?.clone();
+    let mut value = value.clone();
+    remove_nulls(&mut value);
+    let Value::Object(mut obj) = value else {
+        return None;
+    };
     obj.insert("name".to_owned(), Value::String(name.to_owned()));
     obj.entry("cluster_permissions".to_owned())
         .or_insert_with(|| json!([]));
@@ -1327,6 +1387,106 @@ fn parse_role_definition(name: &str, value: &Value) -> Option<RoleDefinition> {
     }
     let definition: RoleDefinition = serde_json::from_value(Value::Object(obj)).ok()?;
     Some(definition)
+}
+
+/// Roles that exist on every node. A stored role with the same name replaces the built-in one.
+fn static_roles() -> Value {
+    let dashboards = [
+        ".kibana",
+        ".kibana-6",
+        ".kibana_*",
+        ".opensearch_dashboards",
+        ".opensearch_dashboards-6",
+        ".opensearch_dashboards_*",
+    ];
+    json!({
+        "all_access": {
+            "cluster_permissions": ["*"],
+            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["*"]}],
+            "tenant_permissions": [{"tenant_patterns": ["*"], "allowed_actions": ["kibana_all_write"]}]
+        },
+        "readall": {
+            "cluster_permissions": ["cluster_composite_ops_ro"],
+            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["read"]}]
+        },
+        "readall_and_monitor": {
+            "cluster_permissions": ["cluster_monitor", "cluster_composite_ops_ro"],
+            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["read"]}]
+        },
+        "own_index": {
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{"index_patterns": ["${user_name}"], "allowed_actions": ["indices_all"]}]
+        },
+        "manage_snapshots": {
+            "cluster_permissions": ["manage_snapshots"],
+            "index_permissions": [{
+                "index_patterns": ["*"],
+                "allowed_actions": ["indices:data/write/index", "indices:admin/create"]
+            }]
+        },
+        "logstash": {
+            "cluster_permissions": [
+                "cluster_monitor",
+                "cluster_composite_ops",
+                "indices:admin/template/get",
+                "indices:admin/template/put",
+                "cluster:admin/ingest/pipeline/put",
+                "cluster:admin/ingest/pipeline/get"
+            ],
+            "index_permissions": [
+                {"index_patterns": ["logstash-*", "ecs-logstash-*"], "allowed_actions": ["crud", "create_index"]},
+                {"index_patterns": ["*beat*"], "allowed_actions": ["crud", "create_index"]}
+            ]
+        },
+        "base_dashboards_user": {
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{
+                "index_patterns": [".kibana", ".opensearch_dashboards"],
+                "allowed_actions": ["read", "delete", "manage", "index"]
+            }]
+        },
+        "base_dashboards_user_read_only": {
+            "cluster_permissions": ["cluster_composite_ops_ro"],
+            "index_permissions": [{
+                "index_patterns": [".kibana", ".opensearch_dashboards"],
+                "allowed_actions": ["read"]
+            }]
+        },
+        "kibana_user": {
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [
+                {"index_patterns": dashboards, "allowed_actions": ["read", "delete", "manage", "index"]},
+                {"index_patterns": [".tasks", ".management-beats"], "allowed_actions": ["indices_all"]}
+            ]
+        },
+        "kibana_server": {
+            "cluster_permissions": [
+                "cluster_monitor",
+                "cluster_composite_ops",
+                "indices:admin/template*",
+                "indices:admin/index_template*",
+                "indices:data/read/scroll*",
+                "manage_point_in_time"
+            ],
+            "index_permissions": [
+                {"index_patterns": dashboards, "allowed_actions": ["indices_all"]},
+                {"index_patterns": [".tasks", ".management-beats*"], "allowed_actions": ["indices_all"]},
+                {"index_patterns": ["*"], "allowed_actions": ["indices:admin/aliases*", "indices:admin/get"]}
+            ]
+        }
+    })
+}
+
+/// Drops members that are `null`: they mean the same as missing ones.
+fn remove_nulls(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, member| !member.is_null());
+            map.values_mut().for_each(remove_nulls);
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_nulls),
+        _ => {}
+    }
 }
 
 /// Parses a stored `rolesmapping/{role}` JSON object into a [`RoleMapping`].

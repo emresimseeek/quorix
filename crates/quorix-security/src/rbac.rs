@@ -53,6 +53,20 @@ pub fn security_wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Matches a pattern of a role: `/.../` is a regular expression over the whole text, anything else
+/// uses [`security_wildcard_match`]. An invalid expression matches nothing.
+#[must_use]
+pub fn security_pattern_match(pattern: &str, text: &str) -> bool {
+    match pattern
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+    {
+        Some(expression) => regex::Regex::new(&format!("^(?:{expression})$"))
+            .is_ok_and(|expression| expression.is_match(text)),
+        None => security_wildcard_match(pattern, text),
+    }
+}
+
 /// Authenticated user identity evaluated against [`RoleMapping`]s and DLS templates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserIdentity {
@@ -137,97 +151,111 @@ impl ActionGroupRegistry {
     pub fn with_builtins() -> Self {
         let mut reg = Self::empty();
         let builtins: &[(&str, &[&str])] = &[
+            ("cluster_all", &["cluster:*"]),
+            ("crud", &["read", "write"]),
             (
                 "search",
                 &[
                     "indices:data/read/search*",
                     "indices:data/read/msearch*",
-                    "indices:data/read/field_caps*",
-                    "indices:data/read/scroll*",
-                    "indices:data/read/point_in_time*",
+                    "indices:admin/resolve/index",
+                    "suggest",
+                ],
+            ),
+            ("data_access", &["indices:data/*", "crud"]),
+            (
+                "create_index",
+                &["indices:admin/create", "indices:admin/mapping/put"],
+            ),
+            (
+                "write",
+                &["indices:data/write*", "indices:admin/mapping/put"],
+            ),
+            ("manage_aliases", &["indices:admin/aliases*"]),
+            (
+                "read",
+                &[
+                    "indices:data/read*",
+                    "indices:admin/mappings/fields/get*",
+                    "indices:admin/resolve/index",
+                ],
+            ),
+            ("indices_all", &["indices:*"]),
+            ("delete", &["indices:data/write/delete*"]),
+            (
+                "cluster_composite_ops",
+                &[
+                    "indices:data/write/bulk",
+                    "indices:admin/aliases*",
+                    "indices:data/write/reindex",
+                    "cluster_composite_ops_ro",
+                ],
+            ),
+            (
+                "cluster_composite_ops_ro",
+                &[
+                    "indices:data/read/mget",
+                    "indices:data/read/msearch",
+                    "indices:data/read/mtv",
+                    "indices:admin/aliases/exists*",
+                    "indices:admin/aliases/get*",
+                    "indices:data/read/scroll",
+                    "indices:admin/resolve/index",
                 ],
             ),
             (
                 "get",
-                &[
-                    "indices:data/read/get*",
-                    "indices:data/read/mget*",
-                    "indices:data/read/explain*",
-                ],
+                &["indices:data/read/get*", "indices:data/read/mget*"],
             ),
+            ("manage", &["indices:monitor/*", "indices:admin/*"]),
+            ("cluster_monitor", &["cluster:monitor/*"]),
             (
-                "read",
-                &[
-                    "search",
-                    "get",
-                    "indices:data/read/*",
-                    "indices:admin/mappings/fields/get*",
-                    "indices:admin/mappings/get*",
-                    "indices:admin/get*",
-                    "indices:admin/exists*",
-                    "indices:admin/aliases/get*",
-                    "indices:admin/aliases/exists*",
-                    "indices:monitor/settings/get*",
-                ],
+                "manage_snapshots",
+                &["cluster:admin/snapshot/*", "cluster:admin/repository/*"],
             ),
             (
                 "index",
                 &[
                     "indices:data/write/index*",
-                    "indices:data/write/bulk*",
                     "indices:data/write/update*",
-                ],
-            ),
-            (
-                "delete",
-                &["indices:data/write/delete*", "indices:data/write/bulk*"],
-            ),
-            ("write", &["index", "delete", "indices:data/write/*"]),
-            ("crud", &["read", "write"]),
-            ("create_index", &["indices:admin/create"]),
-            ("delete_index", &["indices:admin/delete"]),
-            (
-                "indices_monitor",
-                &[
-                    "indices:monitor/*",
-                    "indices:admin/get*",
-                    "indices:admin/exists*",
-                ],
-            ),
-            (
-                "manage",
-                &[
-                    "indices_monitor",
-                    "indices:admin/*",
-                    "create_index",
-                    "delete_index",
-                ],
-            ),
-            ("indices_all", &["indices:*", "crud", "manage"]),
-            ("cluster_monitor", &["cluster:monitor/*"]),
-            (
-                "cluster_composite_ops_ro",
-                &[
-                    "indices:data/read/mget*",
-                    "indices:data/read/msearch*",
-                    "indices:data/read/mtv*",
-                    "indices:data/read/coordinate-msearch*",
-                    "indices:admin/aliases/exists*",
-                    "indices:admin/aliases/get*",
-                ],
-            ),
-            (
-                "cluster_composite_ops",
-                &[
-                    "cluster_composite_ops_ro",
+                    "indices:admin/mapping/put",
                     "indices:data/write/bulk*",
-                    "indices:admin/aliases*",
-                    "indices:data/write/reindex*",
                 ],
             ),
-            ("cluster_all", &["cluster:*", "cluster_composite_ops"]),
             ("unlimited", &["*"]),
-            ("all", &["*"]),
+            ("indices_monitor", &["indices:monitor/*"]),
+            ("suggest", &["indices:data/read/suggest*"]),
+            (
+                "cluster_manage_index_templates",
+                &[
+                    "indices:admin/template/*",
+                    "indices:admin/index_template/*",
+                    "cluster:admin/component_template/*",
+                ],
+            ),
+            (
+                "cluster_manage_pipelines",
+                &["cluster:admin/ingest/pipeline/*"],
+            ),
+            (
+                "manage_data_streams",
+                &[
+                    "indices:admin/data_stream/*",
+                    "indices:monitor/data_stream/stats",
+                ],
+            ),
+            (
+                "manage_point_in_time",
+                &[
+                    "indices:data/read/point_in_time/create",
+                    "indices:data/read/point_in_time/delete",
+                    "indices:data/read/point_in_time/readall",
+                    "indices:data/read/search",
+                    "indices:monitor/point_in_time/segments",
+                ],
+            ),
+            ("kibana_all_write", &["kibana:saved_objects/*/write"]),
+            ("kibana_all_read", &["kibana:saved_objects/*/read"]),
         ];
 
         for (name, members) in builtins {
@@ -286,7 +314,7 @@ impl ActionGroupRegistry {
         }
         for granted in granted_patterns {
             for pattern in self.expand(granted) {
-                if security_wildcard_match(&pattern, requested_action) {
+                if security_pattern_match(&pattern, requested_action) {
                     return true;
                 }
             }
@@ -325,7 +353,7 @@ impl IndexPermission {
     pub fn matches_index(&self, index: &str) -> bool {
         self.index_patterns
             .iter()
-            .any(|pattern| security_wildcard_match(pattern, index))
+            .any(|pattern| security_pattern_match(pattern, index))
     }
 }
 
@@ -347,11 +375,14 @@ pub struct RoleDefinition {
 pub struct RoleMapping {
     /// Target role name in [`RbacEvaluator`].
     pub role_name: String,
-    /// Wildcard patterns matching [`UserIdentity::backend_roles`].
+    /// Patterns for [`UserIdentity::backend_roles`]; one match is enough.
     pub backend_roles: Vec<String>,
-    /// Wildcard patterns matching [`UserIdentity::username`].
+    /// Patterns for [`UserIdentity::backend_roles`] that all have to match.
+    #[serde(default)]
+    pub and_backend_roles: Vec<String>,
+    /// Patterns for [`UserIdentity::username`].
     pub users: Vec<String>,
-    /// Wildcard patterns matching [`UserIdentity::host`].
+    /// Patterns for [`UserIdentity::host`].
     pub hosts: Vec<String>,
 }
 
@@ -361,26 +392,21 @@ impl RoleMapping {
     /// Empty mappings fail closed (`false`).
     #[must_use]
     pub fn matches_user(&self, user: &UserIdentity) -> bool {
-        if self
-            .users
-            .iter()
-            .any(|p| security_wildcard_match(p, &user.username))
-        {
-            return true;
-        }
-        if self.backend_roles.iter().any(|p| {
+        let has_role = |pattern: &String| {
             user.backend_roles
                 .iter()
-                .any(|role| security_wildcard_match(p, role))
-        }) {
-            return true;
-        }
-        if let Some(host) = user.host.as_deref()
-            && self.hosts.iter().any(|p| security_wildcard_match(p, host))
-        {
-            return true;
-        }
-        false
+                .any(|role| security_pattern_match(pattern, role))
+        };
+        self.users
+            .iter()
+            .any(|pattern| security_pattern_match(pattern, &user.username))
+            || self.backend_roles.iter().any(has_role)
+            || (!self.and_backend_roles.is_empty() && self.and_backend_roles.iter().all(has_role))
+            || user.host.as_deref().is_some_and(|host| {
+                self.hosts
+                    .iter()
+                    .any(|pattern| security_pattern_match(pattern, host))
+            })
     }
 }
 
@@ -521,6 +547,12 @@ impl RbacEvaluator {
     /// Returns a mutable reference to the underlying [`ActionGroupRegistry`].
     pub const fn action_groups_mut(&mut self) -> &mut ActionGroupRegistry {
         &mut self.action_groups
+    }
+
+    /// Returns the role with this `name`.
+    #[must_use]
+    pub fn role(&self, name: &str) -> Option<&RoleDefinition> {
+        self.roles.get(name)
     }
 
     /// Inserts or replaces a [`RoleDefinition`].

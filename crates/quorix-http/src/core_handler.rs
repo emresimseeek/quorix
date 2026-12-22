@@ -201,18 +201,19 @@ fn write_options(
         refresh: RefreshPolicy::parse(params.get("refresh").map(String::as_str))?,
         routing: params.get("routing").cloned(),
         pipeline: params.get("pipeline").cloned(),
+        user: None,
     })
 }
 
-fn project(
-    filter: &SourceFilter,
-    source: &Bytes,
-    sec: &SecurityContext,
-) -> QuorixResult<Option<Bytes>> {
+/// Applies the source filter of a request to a document of the engine, which holds only what the
+/// user may see.
+fn project(filter: &SourceFilter, source: &Bytes) -> QuorixResult<Option<Bytes>> {
     match filter {
         SourceFilter::All => Ok(Some(source.clone())),
         SourceFilter::None => Ok(None),
-        SourceFilter::Filtered { .. } => SourceProjector::compile(filter, sec)?.project(source),
+        SourceFilter::Filtered { .. } => {
+            SourceProjector::compile(filter, &SecurityContext::unrestricted())?.project(source)
+        }
     }
 }
 
@@ -297,7 +298,10 @@ impl<F> CoreHttpHandler<F> {
     async fn op_index(&self, ctx: &HttpRequestContext, force_create: bool) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
         let id = ctx.matched.param("id").map(str::to_owned);
-        let opts = write_options(&ctx.query.extra, force_create)?;
+        let opts = WriteOptions {
+            user: Some(ctx.security_context.clone()),
+            ..write_options(&ctx.query.extra, force_create)?
+        };
         if ctx.effective_body.trim_ascii().is_empty() {
             return Err(QuorixError::Parsing {
                 reason: "request body is required".to_owned(),
@@ -366,7 +370,7 @@ impl<F> CoreHttpHandler<F> {
                 let projected = if stored_fields_suppress_source(params) {
                     None
                 } else {
-                    project(&filter, &snap.source, &ctx.security_context)?
+                    project(&filter, &snap.source)?
                 };
                 let projected = match (&filter, projected) {
                     (SourceFilter::None, _) => None,
@@ -405,7 +409,7 @@ impl<F> CoreHttpHandler<F> {
             return Ok(empty(StatusCode::OK));
         }
         let filter = source_filter_from_params(params, SourceFilter::All);
-        let projected = project(&filter, &snap.source, &ctx.security_context)?;
+        let projected = project(&filter, &snap.source)?;
         Ok(json_response(
             StatusCode::OK,
             projected.unwrap_or_else(|| Bytes::from_static(b"{}")),
@@ -441,7 +445,7 @@ impl<F> CoreHttpHandler<F> {
         write_write_outcome(&mut out, &outcome);
         if !matches!(filter, SourceFilter::None)
             && let Some(snap) = snapshot
-            && let Some(source) = project(&filter, &snap.source, &ctx.security_context)?
+            && let Some(source) = project(&filter, &snap.source)?
         {
             out.pop();
             out.extend_from_slice(b",\"get\":{\"_seq_no\":");
@@ -470,6 +474,7 @@ impl<F> CoreHttpHandler<F> {
             });
         }
         let engine = Arc::clone(&self.engine);
+        let sec = ctx.security_context.clone();
         let body = blocking(move || {
             execute_bulk(
                 &engine,
@@ -478,6 +483,7 @@ impl<F> CoreHttpHandler<F> {
                 default_pipeline.as_deref(),
                 refresh,
                 require_alias,
+                &sec,
             )
         })
         .await?;
@@ -619,7 +625,8 @@ impl<F> CoreHttpHandler<F> {
             let resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
             let parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
-            let scope = engine.open_search_scope(resolved)?;
+            let scope = Arc::new(engine.open_search_scope(resolved)?);
+            let (scope, sec) = engine.scope_for_user(scope, &sec)?;
             let mut result = engine.count_scope(&scope, &parsed.request, &sec)?;
             if let Some(limit) = parsed.terminate_after
                 && limit > 0
@@ -1560,12 +1567,10 @@ fn validate_search_options(
             ));
         }
     }
-    if has_rescore {
-        if !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
-            return Err(QuorixError::IllegalArgument {
-                reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
-            });
-        }
+    if has_rescore && !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
+        });
     }
     Ok(())
 }
@@ -1973,12 +1978,13 @@ pub(crate) fn run_scroll(
     } else {
         let mut request = cursor.request;
         request.search_after = cursor.last_sort_values.clone();
+        let (scope, sec) = engine.scope_for_user(Arc::clone(&state.scope), sec)?;
         let run = SearchRun {
             engine,
-            scope: &state.scope,
+            scope: &scope,
             parsed: &state.parsed,
             named_queries: &state.named_queries,
-            sec,
+            sec: &sec,
         };
         let page = run.execute(&request, None, true, keep_result)?;
         let exhausted = page.result.response.hits.len() < request.size;
@@ -2036,7 +2042,7 @@ pub(crate) fn run_search(
 
     // A point in time brings its own indices and segments.
     let mut remote_cluster = None;
-    let scope = match &request.pit {
+    let open_scope = match &request.pit {
         Some(pit) => {
             let scope = engine.open_pit_scope(pit, sec)?;
             validate_search_fields(engine, &scope.indices, &parsed, &request)?;
@@ -2046,10 +2052,13 @@ pub(crate) fn run_search(
             let (local_expr, remote) = resolve_search_expression(engine, expr)?;
             remote_cluster = remote;
             let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
+            let resolved = engine.searchable_targets(resolved, sec)?;
             validate_search_fields(engine, &resolved.indices, &parsed, &request)?;
             Arc::new(engine.open_search_scope(resolved)?)
         }
     };
+    let (scope, limited_sec) = engine.scope_for_user(Arc::clone(&open_scope), sec)?;
+    let sec = &limited_sec;
     request.index_name = scope.indices.first().cloned().unwrap_or_default();
     apply_index_limits(
         engine,
@@ -2203,7 +2212,7 @@ pub(crate) fn run_search(
                 exhausted: result.response.hits.len() < request.size,
                 total_hits: Some(result.response.total_hits),
                 attachment: Some(Arc::new(ScrollState {
-                    scope: Arc::clone(&scope),
+                    scope: Arc::clone(&open_scope),
                     parsed: ParsedSearch {
                         aggs: None,
                         suggest: None,
@@ -2214,7 +2223,7 @@ pub(crate) fn run_search(
                 })),
                 request: request.clone(),
             };
-            Some(engine.register_scroll(&scope, keep_alive, cursor, sec)?)
+            Some(engine.register_scroll(&open_scope, keep_alive, cursor, sec)?)
         }
         None => None,
     };
@@ -2595,6 +2604,36 @@ fn bulk_item_concurrency(item: &OwnedBulkItem) -> QuorixResult<ConcurrencyCheck>
     }
 }
 
+/// Permissions of the user for the items of one `_bulk` request, checked once per index and
+/// operation.
+struct BulkPermissions<'a> {
+    engine: &'a SingleNodeEngine,
+    sec: &'a SecurityContext,
+    checked: hashbrown::HashMap<(String, &'static str), Option<QuorixError>>,
+}
+
+impl<'a> BulkPermissions<'a> {
+    fn new(engine: &'a SingleNodeEngine, sec: &'a SecurityContext) -> Self {
+        Self {
+            engine,
+            sec,
+            checked: hashbrown::HashMap::new(),
+        }
+    }
+
+    /// The error of an item that the user may not run on `index`.
+    fn check(&mut self, index: &str, op: BulkOp) -> Option<QuorixError> {
+        // Without roles there is nothing to look up for every document.
+        self.sec.access.as_ref()?;
+        self.checked
+            .entry((index.to_owned(), op.as_str()))
+            .or_insert_with(|| {
+                crate::access::check_bulk_item(self.engine, self.sec, index, op).err()
+            })
+            .clone()
+    }
+}
+
 fn execute_bulk(
     engine: &SingleNodeEngine,
     payload: &Bytes,
@@ -2602,6 +2641,7 @@ fn execute_bulk(
     default_pipeline: Option<&str>,
     refresh: RefreshPolicy,
     require_alias: bool,
+    sec: &SecurityContext,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
     // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
@@ -2682,10 +2722,20 @@ fn execute_bulk(
         });
     }
 
+    let mut permissions = BulkPermissions::new(engine, sec);
+    let denied: Vec<Option<QuorixError>> = items
+        .iter()
+        .map(|item| permissions.check(item.index.as_deref().or(default_index)?, item.op))
+        .collect();
+
     // Enforce index write/read_only blocks up-front so banned targets return a top-level 403.
     {
         let mut checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for item in &items {
+        for (item, _) in items
+            .iter()
+            .zip(&denied)
+            .filter(|(_, denied)| denied.is_none())
+        {
             if let Some(index) = item.index.as_deref().or(default_index)
                 && checked.insert(index.to_owned())
             {
@@ -2699,7 +2749,9 @@ fn execute_bulk(
     // across the entire `_bulk` request into batched `NeuralInferenceProvider` calls.
     type PreprocessedBulkItem =
         QuorixResult<(String, Option<String>, Option<String>, Vec<u8>, bool)>;
-    let mut preprocessed: Vec<Option<PreprocessedBulkItem>> = vec![None; items.len()];
+    // A denied item never reaches a pipeline or a write path: it already has its result.
+    let mut preprocessed: Vec<Option<PreprocessedBulkItem>> =
+        denied.into_iter().map(|denied| denied.map(Err)).collect();
     {
         let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<usize>> = BTreeMap::new();
         // Hoist pipeline resolution once per distinct `(index, override_pipeline)` per bulk.
@@ -2707,7 +2759,10 @@ fn execute_bulk(
             hashbrown::HashMap<(&'a str, Option<&'a str>), (Option<String>, Option<String>)>;
         let mut pipeline_cache: PipelineCache<'_> = hashbrown::HashMap::new();
         for (i, item) in items.iter().enumerate() {
-            if item.parse_error.is_some() || !matches!(item.op, BulkOp::Index | BulkOp::Create) {
+            if item.parse_error.is_some()
+                || preprocessed[i].is_some()
+                || !matches!(item.op, BulkOp::Index | BulkOp::Create)
+            {
                 continue;
             }
             let Some(index) = item.index.as_deref().or(default_index) else {
@@ -2761,6 +2816,9 @@ fn execute_bulk(
                 ) {
                     Ok(errs) => {
                         for ((idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
+                            // A pipeline may send the document to another index.
+                            let err_opt =
+                                err_opt.or_else(|| permissions.check(&doc.index, items[idx].op));
                             if let Some(err) = err_opt {
                                 preprocessed[idx] = Some(Err(err));
                             } else {
@@ -2999,6 +3057,7 @@ fn execute_bulk(
                                     refresh: RefreshPolicy::None,
                                     routing: eff_routing,
                                     pipeline: Some("_none".to_owned()),
+                                    user: None,
                                 };
                                 engine.index_doc_canonical_by_name_with_wal_batch(
                                     &eff_index,
@@ -3022,6 +3081,7 @@ fn execute_bulk(
                                 .pipeline
                                 .clone()
                                 .or_else(|| default_pipeline.map(str::to_owned)),
+                            user: sec.access.is_some().then(|| sec.clone()),
                         };
                         match item.op {
                             BulkOp::Index | BulkOp::Create => engine
@@ -3155,6 +3215,9 @@ fn execute_bulk(
 // ---------------------------------------------------------------------------------------------
 // _mget
 // ---------------------------------------------------------------------------------------------
+
+/// Permission for one document of an `_mget` request.
+const MGET_SHARD: &str = "indices:data/read/mget[shard]";
 
 struct MgetSpec {
     index: Option<String>,
@@ -3319,7 +3382,9 @@ fn execute_mget(
             out.push(b'}');
             continue;
         };
-        match engine.get_doc_with_security(index, &spec.id, realtime, refresh, sec) {
+        let found = crate::access::check_expression(engine, sec, index, &[MGET_SHARD])
+            .and_then(|()| engine.get_doc_with_security(index, &spec.id, realtime, refresh, sec));
+        match found {
             Ok(None) => write_missing_doc(&mut out, index, &spec.id),
             Ok(Some(snap)) => {
                 let filter = spec.filter.as_ref().unwrap_or(&default_filter);
@@ -3328,7 +3393,7 @@ fn execute_mget(
                 } else {
                     match filter {
                         SourceFilter::None => None,
-                        f => project(f, &snap.source, sec)?,
+                        f => project(f, &snap.source)?,
                     }
                 };
                 write_get_doc(&mut out, &snap, projected.as_ref());

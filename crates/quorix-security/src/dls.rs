@@ -128,7 +128,7 @@ impl EffectiveDls {
 /// Returns `true` if `template` references the high-cardinality `${user.name}` placeholder.
 #[must_use]
 pub fn uses_high_cardinality_user_template(template: &str) -> bool {
-    template.contains(HIGH_CARDINALITY_USER_TEMPLATE_MARKER)
+    template.contains(HIGH_CARDINALITY_USER_TEMPLATE_MARKER) || template.contains("${user_name}")
 }
 
 /// Escapes `raw` so it is safe to embed inside a JSON string literal without breaking out or
@@ -145,50 +145,53 @@ fn escape_json_string_content(raw: &str) -> String {
     }
 }
 
-/// Substitutes `${user.name}`, `${user.roles}`, and `${attr.<key>}` placeholders in a single pass
-/// using JSON-safe string escaping.
-///
-/// Single-pass evaluation ensures that substituted attribute values containing `${...}` are never
-/// recursively expanded.
+/// Value of the variable `name` for `user`, ready to stand inside a JSON string (`user.roles` and
+/// `user.securityRoles` are a list of quoted strings). Dots may be written as underscores.
+fn user_variable(name: &str, user: &UserIdentity, security_roles: &[String]) -> Option<String> {
+    let quoted = |roles: &[String]| {
+        roles
+            .iter()
+            .map(|role| format!("\"{}\"", escape_json_string_content(role)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    match name {
+        "user.name" | "user_name" => Some(escape_json_string_content(&user.username)),
+        "user.roles" | "user_roles" => Some(quoted(&user.backend_roles)),
+        "user.securityRoles" | "user_securityRoles" => Some(quoted(security_roles)),
+        _ => user
+            .attributes
+            .iter()
+            .find(|(key, _)| {
+                ["attr.internal.", "attr."].iter().any(|prefix| {
+                    let full = format!("{prefix}{key}");
+                    name == full || name == full.replace('.', "_")
+                })
+            })
+            .map(|(_, value)| escape_json_string_content(value)),
+    }
+}
+
+/// Replaces the `${...}` variables of an index pattern or document-level query with the values of
+/// `user`. Values are escaped for JSON and never expanded again. Returns `None` when a variable has
+/// no value for this user.
 #[must_use]
-pub fn substitute_dls_template(template: &str, user: &UserIdentity) -> String {
+pub fn substitute_user_variables(
+    template: &str,
+    user: &UserIdentity,
+    security_roles: &[String],
+) -> Option<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
-
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after_open = &rest[start + 2..];
-        let Some(end) = after_open.find('}') else {
-            // Unclosed placeholder: emit literally and stop scanning.
-            out.push_str(&rest[start..]);
-            return out;
-        };
-
-        let token = &after_open[..end];
-        if token == "user.name" {
-            out.push_str(&escape_json_string_content(&user.username));
-        } else if token == "user.roles" {
-            let joined = user.backend_roles.join(",");
-            out.push_str(&escape_json_string_content(&joined));
-        } else if let Some(attr_key) = token.strip_prefix("attr.") {
-            let value = user
-                .attributes
-                .get(attr_key)
-                .map(String::as_str)
-                .unwrap_or("");
-            out.push_str(&escape_json_string_content(value));
-        } else {
-            // Preserve unknown placeholders verbatim without panic or structure injection.
-            out.push_str("${");
-            out.push_str(token);
-            out.push('}');
-        }
-
+        let end = after_open.find('}')?;
+        out.push_str(&user_variable(&after_open[..end], user, security_roles)?);
         rest = &after_open[end + 1..];
     }
-
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// Computes an order-independent XXH3-64 canonical hash over a slice of DLS clause strings.
@@ -210,46 +213,38 @@ pub fn canonical_dls_hash(clauses: &[String]) -> u64 {
     xxh3_64(&framed)
 }
 
-/// Computes the effective multi-role DLS OR-union across all matching permissions for an index.
+/// Combines the document-level queries of all `matching_permissions`: a document is visible when one
+/// of the queries matches it.
 ///
-/// - If **any** matching permission has `dls: None`, returns [`EffectiveDls::Unrestricted`].
-/// - If `matching_permissions` is empty, fails closed with an empty `UnionQueries` (0 docs).
-/// - Otherwise substitutes each template, sorts/deduplicates non-empty clauses, computes
-///   `canonical_hash`, and sets `bypass_cache = true` if any contributing template contains
-///   `${user.name}`.
+/// - Permissions without a query do not lift the queries of the others. They only count when no
+///   permission carries a query; then the index is unrestricted.
+/// - Without any permission no document is visible.
+/// - A query with a variable that has no value for `user` matches nothing.
+/// - `bypass_cache` is set when a query depends on `${user.name}`.
 #[must_use]
 pub fn compute_effective_dls(
     matching_permissions: &[IndexPermission],
     user: &UserIdentity,
+    security_roles: &[String],
 ) -> EffectiveDls {
-    if matching_permissions.is_empty() {
-        return EffectiveDls::UnionQueries {
-            clauses: Vec::new(),
-            canonical_hash: 0,
-            bypass_cache: false,
-        };
+    let templates: Vec<&str> = matching_permissions
+        .iter()
+        .filter_map(|perm| perm.dls.as_deref())
+        .map(str::trim)
+        .filter(|template| !template.is_empty())
+        .collect();
+    if templates.is_empty() && !matching_permissions.is_empty() {
+        return EffectiveDls::Unrestricted;
     }
 
     let mut bypass_cache = false;
-    let mut clauses = Vec::with_capacity(matching_permissions.len());
-
-    for perm in matching_permissions {
-        let Some(template) = perm.dls.as_deref() else {
-            // OpenSearch semantics: unrestricted role takes precedence over any restricted role.
-            return EffectiveDls::Unrestricted;
-        };
-
-        if uses_high_cardinality_user_template(template) {
-            bypass_cache = true;
-        }
-
-        let substituted = substitute_dls_template(template, user);
-        let trimmed = substituted.trim();
-        if !trimmed.is_empty() {
-            clauses.push(trimmed.to_owned());
+    let mut clauses = Vec::with_capacity(templates.len());
+    for template in templates {
+        bypass_cache |= uses_high_cardinality_user_template(template);
+        if let Some(clause) = substitute_user_variables(template, user, security_roles) {
+            clauses.push(clause);
         }
     }
-
     clauses.sort_unstable();
     clauses.dedup();
     let canonical_hash = canonical_dls_hash(&clauses);

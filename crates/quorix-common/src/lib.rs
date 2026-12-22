@@ -53,8 +53,9 @@ pub use routing::{
     murmurhash3_x86_32, opensearch_routing_hash,
 };
 pub use security::{
-    DlsFilter, FieldMaskingRule, FlsPolicy, InternalSystemPrivilege, MaskingAlgorithm, Principal,
-    SecurityContext, Tenant,
+    AccessHandle, AccessPolicy, DlsFilter, FieldMaskingRule, FlsPolicy, IndexRules,
+    InternalSystemPrivilege, METADATA_FIELDS, MaskingAlgorithm, Principal, SecurityContext, Tenant,
+    is_open_field_pattern, is_valid_field_pattern,
 };
 pub use simd::{SimdCaps, SimdLevel};
 pub use thread_pool::{

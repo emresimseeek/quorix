@@ -9,6 +9,7 @@
 use bytes::Bytes;
 use quorix_common::{
     FieldMaskingRule, MaskingAlgorithm, QuorixError, QuorixResult, SecurityContext,
+    is_open_field_pattern,
 };
 use regex::Regex;
 use sonic_rs::Read;
@@ -183,16 +184,7 @@ impl<'a> SourceProjector<'a> {
     /// Returns `true` when `path` is explicitly allowed by FLS or an FLS allowlist could match a
     /// descendant field under `path`.
     fn could_fls_allow_descendant(&self, path: &str) -> bool {
-        match &self.sec.fls {
-            quorix_common::FlsPolicy::Unrestricted => true,
-            quorix_common::FlsPolicy::Include(patterns) => patterns
-                .iter()
-                .any(|pat| wildcard_match(pat, path) || pattern_can_match_descendant(pat, path)),
-            quorix_common::FlsPolicy::Exclude(patterns) => {
-                // An excluded parent denies its subtree; otherwise descendants may still be allowed.
-                !patterns.iter().any(|pat| wildcard_match(pat, path))
-            }
-        }
+        fls_could_allow_descendant(&self.sec.fls, path)
     }
 
     fn emit_object(
@@ -524,7 +516,7 @@ impl<'a> SourceProjector<'a> {
                 out.push(b'"');
             }
             CompiledMask::Blake2bHash => {
-                let digest = blake2b_256(input_bytes);
+                let digest = blake2b_256(input_bytes, masking_salt());
                 out.push(b'"');
                 write_hex(&digest, out);
                 out.push(b'"');
@@ -548,15 +540,34 @@ impl<'a> SourceProjector<'a> {
         };
         let fls_clean = match &self.sec.fls {
             quorix_common::FlsPolicy::Unrestricted => true,
-            quorix_common::FlsPolicy::Include(_) => false,
+            quorix_common::FlsPolicy::Include(_) | quorix_common::FlsPolicy::AllOf(_) => false,
             quorix_common::FlsPolicy::Exclude(pats) => !pats
                 .iter()
-                .any(|p| p.starts_with(&prefix) || p.contains('*')),
+                .any(|p| p.starts_with(&prefix) || is_open_field_pattern(p)),
         };
         let mask_clean = self.masking_rules.iter().all(|r| {
-            !r.rule.field_pattern.starts_with(&prefix) && !r.rule.field_pattern.contains('*')
+            !r.rule.field_pattern.starts_with(&prefix)
+                && !is_open_field_pattern(&r.rule.field_pattern)
         });
         excludes_clean && fls_clean && mask_clean
+    }
+}
+
+/// Whether `policy` permits `path` or could permit a field below it.
+fn fls_could_allow_descendant(policy: &quorix_common::FlsPolicy, path: &str) -> bool {
+    match policy {
+        quorix_common::FlsPolicy::Unrestricted | quorix_common::FlsPolicy::Exclude(_) => {
+            policy.is_field_allowed(path)
+        }
+        quorix_common::FlsPolicy::Include(patterns) => {
+            policy.is_field_allowed(path)
+                || patterns
+                    .iter()
+                    .any(|pat| role_pattern_can_match_descendant(pat, path))
+        }
+        quorix_common::FlsPolicy::AllOf(policies) => {
+            policies.iter().all(|p| fls_could_allow_descendant(p, path))
+        }
     }
 }
 
@@ -666,6 +677,13 @@ fn is_ancestor_match(pattern: &str, path: &str) -> bool {
         }
     }
     false
+}
+
+/// Like [`pattern_can_match_descendant`] for a pattern of a role, which can also hold `?` or a
+/// regular expression. Those may match below every object.
+fn role_pattern_can_match_descendant(pattern: &str, path: &str) -> bool {
+    pattern_can_match_descendant(pattern, path)
+        || (is_open_field_pattern(pattern) && (pattern.contains('?') || pattern.starts_with('/')))
 }
 
 /// Returns `true` if `pattern` could match a dot-separated descendant of `path`
@@ -915,9 +933,44 @@ fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
     }
 }
 
-fn blake2b_256(data: &[u8]) -> [u8; 32] {
+/// Salt of masked values unless [`set_masking_salt`] sets another one, the same as in OpenSearch.
+pub const DEFAULT_MASKING_SALT: &str = "e1ukloTsQlOgPquJ";
+
+static MASKING_SALT: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+
+/// The first 16 bytes of `salt`.
+fn salt_bytes(salt: &str) -> Option<[u8; 16]> {
+    salt.as_bytes().first_chunk().copied()
+}
+
+/// Sets the salt of values that a masking rule hashes. It is set once, before the node serves
+/// requests, and has to be the same on all nodes.
+pub fn set_masking_salt(salt: &str) -> QuorixResult<()> {
+    let Some(bytes) = salt_bytes(salt) else {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Provided compliance salt must at least contain 16 bytes".to_owned(),
+        });
+    };
+    if *MASKING_SALT.get_or_init(|| bytes) == bytes {
+        Ok(())
+    } else {
+        Err(QuorixError::IllegalArgument {
+            reason: "the compliance salt is already in use".to_owned(),
+        })
+    }
+}
+
+fn masking_salt() -> &'static [u8; 16] {
+    MASKING_SALT.get_or_init(|| salt_bytes(DEFAULT_MASKING_SALT).unwrap_or_default())
+}
+
+/// Salted BLAKE2b-256 (RFC 7693 with the salt in the parameter block).
+fn blake2b_256(data: &[u8], salt: &[u8; 16]) -> [u8; 32] {
     let mut h = BLAKE2B_IV;
     h[0] ^= 0x0101_0000 ^ 32; // fanout=1, depth=1, digest_len=32
+    let salt = u128::from_le_bytes(*salt);
+    h[4] ^= salt as u64;
+    h[5] ^= (salt >> 64) as u64;
 
     let mut pos = 0_usize;
     let mut t = 0_u128;
@@ -957,10 +1010,19 @@ mod tests {
         );
 
         hex.clear();
-        write_hex(&blake2b_256(b""), &mut hex);
+        write_hex(&blake2b_256(b"", &[0; 16]), &mut hex);
         assert_eq!(
             std::str::from_utf8(&hex).unwrap(),
             "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+        );
+
+        // Python: hashlib.blake2b(value, digest_size=32, salt=salt)
+        hex.clear();
+        let salt = salt_bytes(DEFAULT_MASKING_SALT).unwrap();
+        write_hex(&blake2b_256(b"ada@example.org", &salt), &mut hex);
+        assert_eq!(
+            std::str::from_utf8(&hex).unwrap(),
+            "78bbea4468be221a0197497741229b659ed3c93b2d0429612f45dd0ffddb0d9b"
         );
     }
 

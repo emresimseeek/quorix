@@ -4514,6 +4514,7 @@ dependencies = [
  "crossbeam-queue",
  "hashbrown 0.17.2",
  "pulp",
+ "regex",
  "serde",
  "serde_json",
  "xxhash-rust",

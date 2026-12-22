@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod pit;
 pub mod request;
 pub mod response;
+pub mod restricted;
 pub mod scroll;
 pub mod snapshot_registry;
 pub mod sort;
@@ -79,6 +80,7 @@ pub use request::{
 pub use response::{
     CountResponse, FieldValue, ScoreExplanation, SearchHitDocument, SearchResponse, SortValue,
 };
+pub use restricted::RestrictedSegment;
 pub use scroll::{
     ClearScrollRequest, ClearScrollResponse, ScrollNextRequest, ScrollSearchResponse,
     clear_all_scrolls, clear_scroll,
@@ -94,7 +96,7 @@ pub use sort::{
     effective_sort_specs_with_shard_doc, extract_docvalue_fields, extract_window_sort_keys,
     is_after_cursor, is_fast_score_only_sort, sort_needs_score, validate_search_after,
 };
-pub use source_filter::{SourceProjector, project_source};
+pub use source_filter::{DEFAULT_MASKING_SALT, SourceProjector, project_source, set_masking_salt};
 pub use suggest::{
     CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFuzzy, CompletionIndex,
     CompletionRegistry, CompletionSuggestSpec, ContextFilterValue, ContextQueryItem,

@@ -435,6 +435,8 @@ pub struct NodeConfig {
     /// Whether the security plugin is enabled (`plugins.security.disabled: false`) and HTTP
     /// authentication/RBAC must be enforced. Defaults to `false` (disabled) for dev/tests.
     pub security_enabled: bool,
+    /// `plugins.security.compliance.salt`: salt of the hashes that replace masked values.
+    pub masking_salt: Option<String>,
     /// `quorix.insecure.allow_remote`: explicit opt-in to listen on a non-loopback address while
     /// security is disabled.
     pub allow_insecure_remote: bool,
@@ -476,6 +478,7 @@ impl Default for NodeConfig {
             transport_tls: None,
             http_tls: None,
             security_enabled: false,
+            masking_salt: None,
             allow_insecure_remote: false,
             http_tls_opt_out: false,
             disk_watermarks: DiskWatermarks::default(),
@@ -1065,6 +1068,14 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
                 });
             }
         };
+        return Ok(());
+    }
+
+    if key == "plugins.security.compliance.salt" {
+        cfg.masking_salt = value
+            .as_str()
+            .filter(|salt| !salt.is_empty())
+            .map(str::to_owned);
         return Ok(());
     }
 

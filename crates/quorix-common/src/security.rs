@@ -4,9 +4,14 @@
 //! vector, and aggregation accessors accept `&SecurityContext` so DLS/FLS/masking invariants are
 //! enforced at the reader boundary without breaking refactors when full security evaluation lands.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+use crate::QuorixResult;
 
 /// Matches a glob pattern where `*` matches zero or more bytes.
 ///
@@ -42,6 +47,92 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
     }
 
     pi == pat.len()
+}
+
+/// Fields of the engine that every user sees and that are never masked.
+pub const METADATA_FIELDS: [&str; 10] = [
+    "_doc_count",
+    "_field_names",
+    "_id",
+    "_ignored",
+    "_index",
+    "_primary_term",
+    "_routing",
+    "_seq_no",
+    "_source",
+    "_version",
+];
+
+/// The regular expression in a pattern of the form `/.../`.
+fn field_expression(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix('/')?.strip_suffix('/')
+}
+
+/// Whether a field pattern of a role can be read. An invalid regular expression matches nothing.
+#[must_use]
+pub fn is_valid_field_pattern(pattern: &str) -> bool {
+    field_expression(pattern).is_none_or(|expression| whole_text_regex(expression).is_ok())
+}
+
+/// Whether a field pattern of a role can match more than one name.
+#[must_use]
+pub fn is_open_field_pattern(pattern: &str) -> bool {
+    pattern.contains(['*', '?']) || field_expression(pattern).is_some()
+}
+
+fn whole_text_regex(expression: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(&format!("^(?:{expression})$"))
+}
+
+/// Matches `/.../` patterns. The compiled expressions are kept, since every field of every
+/// document is matched.
+fn field_regex_match(expression: &str, field: &str) -> bool {
+    const MAX_KEPT: usize = 256;
+    thread_local! {
+        static COMPILED: std::cell::RefCell<hashbrown::HashMap<String, Option<regex::Regex>>> =
+            std::cell::RefCell::default();
+    }
+    COMPILED.with_borrow_mut(|compiled| {
+        if !compiled.contains_key(expression) {
+            if compiled.len() >= MAX_KEPT {
+                compiled.clear();
+            }
+            compiled.insert(expression.to_owned(), whole_text_regex(expression).ok());
+        }
+        compiled
+            .get(expression)
+            .and_then(Option::as_ref)
+            .is_some_and(|regex| regex.is_match(field))
+    })
+}
+
+/// Matches a field pattern of a role: `*` stands for any text, `?` for one character and `/.../`
+/// is a regular expression.
+fn field_pattern_match(pattern: &str, field: &str) -> bool {
+    if let Some(expression) = field_expression(pattern) {
+        return field_regex_match(expression, field);
+    }
+    if !pattern.contains('?') {
+        return wildcard_match(pattern, field);
+    }
+    let mut rest = pattern.chars();
+    match rest.next() {
+        None => field.is_empty(),
+        Some('*') => {
+            let rest = rest.as_str();
+            field_pattern_match(rest, field)
+                || field
+                    .char_indices()
+                    .any(|(at, c)| field_pattern_match(rest, &field[at + c.len_utf8()..]))
+        }
+        Some(expected) => {
+            let mut chars = field.chars();
+            chars
+                .next()
+                .is_some_and(|c| expected == '?' || expected == c)
+                && field_pattern_match(rest.as_str(), chars.as_str())
+        }
+    }
 }
 
 /// Authenticated (or anonymous) principal attached to a [`SecurityContext`].
@@ -147,6 +238,16 @@ impl DlsFilter {
         matches!(self, Self::Unrestricted)
     }
 
+    /// Filter that hides every document.
+    #[must_use]
+    pub fn deny_all() -> Self {
+        Self::Predicate {
+            expr_hash: 0,
+            raw_query_json: r#"{"match_none":{}}"#.to_owned(),
+            has_user_substitution: false,
+        }
+    }
+
     /// Returns `true` when a DLS predicate is active.
     #[must_use]
     pub const fn is_active(&self) -> bool {
@@ -188,6 +289,9 @@ pub enum FlsPolicy {
     Include(Vec<String>),
     /// Denylist: fields matching any pattern are denied.
     Exclude(Vec<String>),
+    /// Fields that every one of the policies permits. Used when one operation covers indices with
+    /// different rules.
+    AllOf(Vec<FlsPolicy>),
 }
 
 impl FlsPolicy {
@@ -205,15 +309,36 @@ impl FlsPolicy {
 
     /// Returns `true` if `field` is permitted under this FLS policy.
     ///
+    /// A pattern that matches an object covers everything below it, multi-fields included.
     /// An empty [`FlsPolicy::Include`] list fails closed and returns `false` for all fields.
     #[must_use]
     pub fn is_field_allowed(&self, field: &str) -> bool {
+        let covered = |patterns: &[String]| {
+            path_and_parents(field)
+                .any(|path| patterns.iter().any(|p| field_pattern_match(p, path)))
+        };
         match self {
             Self::Unrestricted => true,
-            Self::Include(patterns) => patterns.iter().any(|p| wildcard_match(p, field)),
-            Self::Exclude(patterns) => !patterns.iter().any(|p| wildcard_match(p, field)),
+            Self::Include(patterns) => covered(patterns),
+            Self::Exclude(patterns) => !covered(patterns),
+            Self::AllOf(policies) => policies.iter().all(|p| p.is_field_allowed(field)),
         }
     }
+
+    /// The policy that permits what both `self` and `other` permit.
+    #[must_use]
+    pub fn and(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Unrestricted, policy) | (policy, Self::Unrestricted) => policy.clone(),
+            (a, b) if a == b => a.clone(),
+            (a, b) => Self::AllOf(vec![a.clone(), b.clone()]),
+        }
+    }
+}
+
+/// `field` followed by the objects that contain it: `a.b.c`, `a.b`, `a`.
+fn path_and_parents(field: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(field), |path| path.rfind('.').map(|dot| &path[..dot]))
 }
 
 /// Supported field masking transformations.
@@ -253,12 +378,71 @@ impl FieldMaskingRule {
         }
     }
 
-    /// Returns `true` if this rule's pattern matches `field`.
+    /// Returns `true` if this rule's pattern matches `field` or an object or field it belongs to.
     #[must_use]
     pub fn matches_field(&self, field: &str) -> bool {
-        wildcard_match(&self.field_pattern, field)
+        path_and_parents(field).any(|path| field_pattern_match(&self.field_pattern, path))
     }
 }
+
+/// Document, field and masking rules of one user on one index.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexRules {
+    /// Documents the user may see.
+    pub dls: DlsFilter,
+    /// Fields the user may see.
+    pub fls: FlsPolicy,
+    /// Fields the user sees masked.
+    pub masking: Vec<FieldMaskingRule>,
+}
+
+impl IndexRules {
+    /// Rules that hide every document and every field.
+    #[must_use]
+    pub fn deny_all() -> Self {
+        Self {
+            dls: DlsFilter::deny_all(),
+            fls: FlsPolicy::Include(Vec::new()),
+            masking: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when the rules hide nothing.
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        self.dls.is_unrestricted() && self.fls.is_unrestricted() && self.masking.is_empty()
+    }
+}
+
+/// Permissions of one authenticated user.
+///
+/// An index is described by all of its names: its own name first, then its aliases and the data
+/// stream it belongs to. A role that names an alias covers the indices behind it.
+pub trait AccessPolicy: fmt::Debug + Send + Sync {
+    /// Returns `true` when a role grants the cluster-level `action`.
+    fn allows_cluster(&self, action: &str) -> bool;
+
+    /// Returns `true` when a role grants `action` on the index with these `names`.
+    fn allows_index(&self, action: &str, names: &[&str]) -> bool;
+
+    /// Document, field and masking rules for the index with these `names`.
+    fn index_rules(&self, names: &[&str]) -> IndexRules;
+
+    /// Returns `true` when any role of the user carries document, field or masking rules.
+    fn has_rules(&self) -> bool;
+}
+
+/// Shared [`AccessPolicy`] of a request. Two handles are equal when they are the same policy.
+#[derive(Debug, Clone)]
+pub struct AccessHandle(Arc<dyn AccessPolicy>);
+
+impl PartialEq for AccessHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AccessHandle {}
 
 /// Request-scoped security context passed to segment readers and execution operators.
 ///
@@ -280,6 +464,9 @@ pub struct SecurityContext {
     pub masking: Vec<FieldMaskingRule>,
     /// Optional strict-DLS BM25 IDF mode (`false` = OpenSearch-compatible default).
     pub strict_dls_idf: bool,
+    /// Permissions of the user; `None` when security is disabled or the work is internal.
+    #[serde(skip)]
+    pub access: Option<AccessHandle>,
 }
 
 impl SecurityContext {
@@ -294,6 +481,7 @@ impl SecurityContext {
             fls: FlsPolicy::Unrestricted,
             masking: Vec::new(),
             strict_dls_idf: false,
+            access: None,
         }
     }
 
@@ -308,6 +496,117 @@ impl SecurityContext {
             fls: FlsPolicy::Unrestricted,
             masking: Vec::new(),
             strict_dls_idf: false,
+            access: None,
+        }
+    }
+
+    /// Attaches the permissions of the user.
+    ///
+    /// When a role of the user carries document, field or masking rules, the context hides
+    /// everything until [`Self::for_index`] narrows it to one index. Code that forgets to do so
+    /// returns nothing instead of too much.
+    #[must_use]
+    pub fn with_access(mut self, policy: Arc<dyn AccessPolicy>) -> Self {
+        if policy.has_rules() {
+            let rules = IndexRules::deny_all();
+            self.dls = rules.dls;
+            self.fls = rules.fls;
+            self.masking = rules.masking;
+        }
+        self.access = Some(AccessHandle(policy));
+        self
+    }
+
+    /// The context for work on the index with these `names` (see [`AccessPolicy`]).
+    #[must_use]
+    pub fn for_index(&self, names: &[&str]) -> Cow<'_, Self> {
+        match &self.access {
+            Some(access) if access.0.has_rules() => {
+                let rules = access.0.index_rules(names);
+                let mut scoped = self.clone();
+                scoped.dls = rules.dls;
+                scoped.fls = rules.fls;
+                scoped.masking = rules.masking;
+                Cow::Owned(scoped)
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    /// Returns `true` when neither document, field nor masking rules are active.
+    #[must_use]
+    pub fn hides_nothing(&self) -> bool {
+        self.dls.is_unrestricted() && self.fls.is_unrestricted() && self.masking.is_empty()
+    }
+
+    /// This context without document, field and masking rules.
+    #[must_use]
+    pub fn without_rules(&self) -> Self {
+        Self {
+            dls: DlsFilter::Unrestricted,
+            fls: FlsPolicy::Unrestricted,
+            masking: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The context for readers of segments that apply the rules of their index themselves.
+    ///
+    /// It only says that documents are restricted, which keeps the readers away from shared caches
+    /// and from statistics over hidden documents. Segments without rules of their own show nothing
+    /// for it.
+    #[must_use]
+    pub fn enforced_by_segments(&self) -> Self {
+        Self {
+            dls: DlsFilter::deny_all(),
+            ..self.without_rules()
+        }
+    }
+
+    /// Returns `true` when the user may run the cluster-level `action`.
+    #[must_use]
+    pub fn allows_cluster(&self, action: &str) -> bool {
+        self.access
+            .as_ref()
+            .is_none_or(|access| access.0.allows_cluster(action))
+    }
+
+    /// Returns `true` when the user may run `action` on the index with these `names`.
+    #[must_use]
+    pub fn allows_index(&self, action: &str, names: &[&str]) -> bool {
+        self.access
+            .as_ref()
+            .is_none_or(|access| access.0.allows_index(action, names))
+    }
+
+    /// Fails with `403` unless the user may run the cluster-level `action`.
+    pub fn check_cluster(&self, action: &str) -> QuorixResult<()> {
+        if self.allows_cluster(action) {
+            Ok(())
+        } else {
+            Err(self.missing_permission(action))
+        }
+    }
+
+    /// Fails with `403` unless the user may run `action` on the index with these `names`.
+    pub fn check_index(&self, action: &str, names: &[&str]) -> QuorixResult<()> {
+        if self.allows_index(action, names) {
+            Ok(())
+        } else {
+            Err(self.missing_permission(action))
+        }
+    }
+
+    /// The error for a user without `action`.
+    #[must_use]
+    pub fn missing_permission(&self, action: &str) -> crate::QuorixError {
+        let list = |items: &[String]| items.join(", ");
+        crate::QuorixError::Forbidden {
+            reason: format!(
+                "no permissions for [{action}] and User [name={}, backend_roles=[{}], requestedTenant=null]",
+                self.principal.username,
+                list(&self.principal.backend_roles)
+            ),
         }
     }
 
@@ -755,5 +1054,24 @@ mod tests {
     #[should_panic(expected = "non-empty audit_reason")]
     fn internal_system_privilege_rejects_whitespace_reason_in_debug() {
         let _ = InternalSystemPrivilege::acquire_audited_internal("   ");
+    }
+
+    #[test]
+    fn field_patterns_can_be_regular_expressions() {
+        let fls = FlsPolicy::Include(vec!["/name_.*/".to_owned(), "title".to_owned()]);
+        assert!(fls.is_field_allowed("name_first"));
+        assert!(fls.is_field_allowed("title"));
+        assert!(!fls.is_field_allowed("my_name_first"));
+        assert!(!is_valid_field_pattern("/(/"));
+        assert!(is_valid_field_pattern("a*"));
+    }
+
+    #[test]
+    fn a_masking_rule_covers_multi_fields_and_members() {
+        let rule = FieldMaskingRule::new("address", MaskingAlgorithm::Redact);
+        assert!(rule.matches_field("address"));
+        assert!(rule.matches_field("address.city"));
+        assert!(rule.matches_field("address.city.raw"));
+        assert!(!rule.matches_field("addresses"));
     }
 }

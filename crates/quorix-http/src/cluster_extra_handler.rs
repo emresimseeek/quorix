@@ -516,8 +516,14 @@ fn op_cluster_state(
             out.extend_from_slice(b",\"uuid\":");
             write_json_str(&mut out, &meta.uuid.to_string());
             out.extend_from_slice(b"}},\"mappings\":");
-            let mapping_json = quorix_index::render_mapping_json(&meta.mapping)?;
-            out.extend_from_slice(mapping_json.as_bytes());
+            let sec = &ctx.security_context;
+            if engine.may_search(sec, name) {
+                let mapping = engine.visible_mapping(sec, meta);
+                let mapping_json = quorix_index::render_mapping_json(&mapping)?;
+                out.extend_from_slice(mapping_json.as_bytes());
+            } else {
+                out.extend_from_slice(b"{}");
+            }
             out.extend_from_slice(b",\"aliases\":[]}");
         }
         out.extend_from_slice(b"}}");

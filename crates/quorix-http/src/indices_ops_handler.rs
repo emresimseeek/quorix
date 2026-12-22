@@ -1103,6 +1103,12 @@ async fn op_mtermvectors(
     let results = blocking(move || {
         let mut list = Vec::with_capacity(reqs.len());
         for req in &reqs {
+            crate::access::check_expression(
+                &eng,
+                &sec,
+                &req.index,
+                &["indices:data/read/mtv[shard]"],
+            )?;
             list.push(eng.term_vectors(req, &sec)?);
         }
         Ok(list)

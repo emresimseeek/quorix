@@ -61,6 +61,22 @@ impl SegmentMatches {
         Self(Repr::Windows(windows.into()))
     }
 
+    /// The matches as a bitset of `max_doc` bits.
+    #[must_use]
+    pub fn to_bitset(&self, max_doc: u32) -> Arc<FixedBitset> {
+        match &self.0 {
+            Repr::Bitset(bits) if bits.len_bits() == max_doc => Arc::clone(bits),
+            Repr::All => Arc::new(FixedBitset::new_all_set(max_doc)),
+            _ => {
+                let mut bits = FixedBitset::new_empty(max_doc);
+                for &doc in self.doc_ids(max_doc).iter().filter(|&&doc| doc < max_doc) {
+                    bits.set(doc);
+                }
+                Arc::new(bits)
+            }
+        }
+    }
+
     /// Opens a cursor for reading windows in (mostly) ascending order.
     #[must_use]
     pub fn cursor(&self) -> MatchCursor<'_> {

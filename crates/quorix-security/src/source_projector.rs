@@ -277,6 +277,11 @@ impl<'a> StreamingSourceProjector<'a> {
                     .collect();
                 FlsMatchMode::Exclude { excludes }
             }
+            // Rules of several indices never reach the projection of one document.
+            quorix_common::FlsPolicy::AllOf(_) => FlsMatchMode::Include {
+                includes: Vec::new(),
+                excludes: Vec::new(),
+            },
         };
 
         let passthrough = security.fls.is_unrestricted() && masked_fields.is_empty();

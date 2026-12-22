@@ -969,19 +969,48 @@ fn expand_action_indices(
     Ok(resolved.indices)
 }
 
+/// Indices and alias of a `PUT _alias` request.
+pub(crate) struct AliasTarget {
+    /// Index expression.
+    pub(crate) indices: String,
+    /// Name of the alias.
+    pub(crate) alias: String,
+}
+
+impl AliasTarget {
+    /// Reads the target; `index` and `alias` in the body replace the names in the path.
+    pub(crate) fn of(ctx: &HttpRequestContext) -> QuorixResult<Self> {
+        let body = parse_body_object(&ctx.effective_body)?;
+        let name = |member: &str, param: &str| {
+            body.get(member)
+                .and_then(Value::as_str)
+                .or_else(|| ctx.matched.param(param))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        };
+        let missing = |what: &str| QuorixError::IllegalArgument {
+            reason: format!("[{what}] can't be empty"),
+        };
+        Ok(Self {
+            indices: name("index", "index").ok_or_else(|| missing("indices"))?,
+            alias: name("alias", "name").ok_or_else(|| missing("aliases"))?,
+        })
+    }
+}
+
 async fn op_put_alias(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
-    let index_expr = ctx.matched.param("index").map(str::to_owned);
-    let alias_name = required_param(ctx, "name")?;
+    let AliasTarget { indices, alias } = AliasTarget::of(ctx)?;
     let body = ctx.effective_body.clone();
     let engine = Arc::clone(engine);
     blocking(move || {
         let state = engine.metadata_store().current_state();
         let resolved = resolve_targets(
             &state,
-            index_expr.as_deref(),
+            Some(&indices),
             TargetOptions {
                 ignore_unavailable: false,
                 allow_no_indices: false,
@@ -998,7 +1027,7 @@ async fn op_put_alias(
             .into_iter()
             .map(|index| AliasAction::Add {
                 index,
-                alias: alias_name.clone(),
+                alias: alias.clone(),
                 definition: definition.clone(),
             })
             .collect();

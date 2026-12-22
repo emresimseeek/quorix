@@ -455,8 +455,9 @@ async fn op_sql_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
     };
 
     let executor = QuorixSqlExecutor::new();
-    let security = ctx.security_context.clone();
-    for (name, segments) in engine.all_index_segments(&query) {
+    let mut index_tables = engine.index_tables(&query, &ctx.security_context)?;
+    let security = index_tables.sec.clone();
+    for (name, segments) in std::mem::take(&mut index_tables.tables) {
         let reg_res = if let Some(ref fq) = filter_query {
             executor.register_index_with_query(
                 &name,
@@ -480,9 +481,10 @@ async fn op_sql_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
                 .sql_ppl_service
                 .sql_stats
                 .record(started.elapsed(), false);
-            return Err(QuorixError::IllegalArgument {
+            let error = QuorixError::IllegalArgument {
                 reason: e.to_string(),
-            });
+            };
+            return Err(index_tables.explain_error(&query, error));
         }
     };
 
@@ -695,8 +697,9 @@ async fn op_ppl_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
         script: 256 * 1024 * 1024,
     }));
     let mut executor = PplExecutor::new(breaker);
-    let security = ctx.security_context.clone();
-    for (name, segments) in engine.all_index_segments(query) {
+    let mut index_tables = engine.index_tables(query, &ctx.security_context)?;
+    let security = index_tables.sec.clone();
+    for (name, segments) in std::mem::take(&mut index_tables.tables) {
         executor.register_index(&name, segments, security.clone(), BTreeSet::new());
     }
 
@@ -707,7 +710,7 @@ async fn op_ppl_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
                 .sql_ppl_service
                 .ppl_stats
                 .record(started.elapsed(), false);
-            return Err(e);
+            return Err(index_tables.explain_error(query, e));
         }
     };
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();

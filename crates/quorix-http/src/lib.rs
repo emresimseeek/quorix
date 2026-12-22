@@ -5,6 +5,7 @@
 pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
+mod access;
 pub mod admin_handler;
 pub mod cat_list;
 pub mod cat_list_handler;
@@ -48,6 +49,7 @@ pub mod snapshot_handler;
 pub mod sql_ppl_handler;
 pub mod templates_handler;
 pub mod tls_handler;
+mod user_scope;
 pub mod xcontent;
 
 pub use admin_handler::{

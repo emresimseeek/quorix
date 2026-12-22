@@ -8,6 +8,8 @@ use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
 use hyper::{Response, StatusCode};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_query::{MatchAllQuery, Query};
+use quorix_search::CountRequest;
 
 use crate::cat_list::{
     CAT_HELP_PATHS, COLS_CAT_ALIASES, COLS_CAT_ALLOCATION, COLS_CAT_CLUSTER_MANAGER,
@@ -71,14 +73,19 @@ fn to_response(rendered: RenderedTable) -> Resp {
     resp
 }
 
-/// Dispatches any of the 24 `cat.*` or 3 `list.*` operation groups using an unrestricted
-/// [`SecurityContext`]. Returns `None` for all other operation groups.
+/// Dispatches any of the 24 `cat.*` or 3 `list.*` operation groups with the context of the
+/// request. Returns `None` for all other operation groups.
 pub async fn dispatch_cat_or_list(
     engine: &Arc<SingleNodeEngine>,
     info: &NodeHandshakeInfo,
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
-    let sec = ctx.security_context.clone();
+    // The permissions for the listed indices are checked already; a table shows no documents.
+    let sec = if ctx.security_context.access.is_some() {
+        ctx.security_context.without_rules()
+    } else {
+        ctx.security_context.clone()
+    };
     dispatch_cat_or_list_with_security(engine, info, ctx, &sec).await
 }
 
@@ -194,15 +201,26 @@ async fn op_cat_aliases(
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
     let filter = ctx.matched.param("name").map(str::to_owned);
+    let indices = ctx.matched.param("index").map(str::to_owned);
     let engine = Arc::clone(engine);
     let rows = blocking(move || {
         let state = engine.metadata_store().current_state();
+        let indices = match indices {
+            Some(expression) => Some(engine.resolve_indices(Some(&expression), true, true)?),
+            None => None,
+        };
         let mut out = Vec::new();
         for (alias_name, targets) in state.aliases.iter() {
             if !matches_any_pattern(alias_name, filter.as_deref()) {
                 continue;
             }
             for (index_name, def) in targets.iter() {
+                if indices
+                    .as_ref()
+                    .is_some_and(|all| !all.contains(index_name))
+                {
+                    continue;
+                }
                 let has_filter = if def.filter.is_some() { "*" } else { "-" };
                 let ri = def.index_routing.as_deref().unwrap_or("-");
                 let rs = def.search_routing.as_deref().unwrap_or("-");
@@ -286,23 +304,21 @@ async fn op_cat_count(
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
     let expr = ctx.matched.param("index").map(str::to_owned);
+    // The number of documents depends on the rules of the user, other than the rest of the tables.
+    let user = ctx.security_context.clone();
+    let listed = sec.clone();
     let engine = Arc::clone(engine);
-    let items = blocking(move || {
-        let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
-        let mut out = Vec::with_capacity(targets.len());
-        for name in targets {
-            let stats = engine.index_stats(&name)?;
-            out.push((name, stats.docs_count));
-        }
-        Ok(out)
+    let total_docs = blocking(move || {
+        let mut targets = engine.resolve_search_targets(expr.as_deref(), false, true)?;
+        targets
+            .indices
+            .retain(|name| crate::cat_list::is_index_allowed(&listed, name));
+        let scope = Arc::new(engine.open_search_scope(targets)?);
+        let (scope, user) = engine.scope_for_user(scope, &user)?;
+        let all = CountRequest::new(Query::MatchAll(MatchAllQuery { boost: 1.0 }));
+        Ok(engine.count_scope(&scope, &all, &user)?.response.count)
     })
     .await?;
-
-    let total_docs: u64 = items
-        .into_iter()
-        .filter(|(name, _)| crate::cat_list::is_index_allowed(sec, name))
-        .map(|(_, c)| c)
-        .sum();
     let epoch_secs = now_epoch_millis() / 1_000;
     let row = vec![
         epoch_secs.to_string(),
@@ -322,13 +338,17 @@ async fn op_cat_fielddata(
     let fields_filter = ctx.matched.param("fields").map(str::to_owned);
     let node_name = info.name.clone();
     let byte_unit = opts.bytes;
+    let user = ctx.security_context.clone();
     let engine = Arc::clone(engine);
     let rows = blocking(move || {
         let targets = engine.resolve_indices(None, false, true)?;
         let mut seen = std::collections::BTreeSet::new();
         for name in targets {
+            if !engine.may_search(&user, &name) {
+                continue;
+            }
             let meta = engine.get_index_metadata(&name)?;
-            for field_name in meta.mapping.fields.keys() {
+            for field_name in engine.visible_mapping(&user, &meta).fields.keys() {
                 if matches_any_pattern(field_name, fields_filter.as_deref()) {
                     seen.insert(field_name.clone());
                 }

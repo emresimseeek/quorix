@@ -14,6 +14,7 @@ pub mod freshness;
 pub mod metadata_isolation;
 pub mod multitenancy;
 pub mod password;
+pub mod policy;
 pub mod rate_limit;
 pub mod rbac;
 pub mod source_projector;
@@ -57,7 +58,7 @@ pub use config_store::{
 };
 pub use dls::{
     DlsError, EffectiveDls, HIGH_CARDINALITY_USER_TEMPLATE_MARKER, canonical_dls_hash,
-    compute_effective_dls, evaluate_effective_dls_bitmap, substitute_dls_template,
+    compute_effective_dls, evaluate_effective_dls_bitmap, substitute_user_variables,
     uses_high_cardinality_user_template,
 };
 pub use dls_cache::{
@@ -86,6 +87,7 @@ pub use password::{
     DEFAULT_PBKDF2_ITERATIONS, MAX_PBKDF2_ITERATIONS, PasswordAlgorithm, PasswordError,
     hash_password, verify_dummy_password, verify_password,
 };
+pub use policy::UserAccess;
 pub use rate_limit::{
     DEFAULT_LOCKOUT_MS, DEFAULT_MAX_ATTEMPTS_PER_WINDOW, DEFAULT_MAX_TRACKED_IPS,
     DEFAULT_WINDOW_MS, IpAuthRateLimiter, IpRateLimitConfig,
@@ -93,7 +95,7 @@ pub use rate_limit::{
 pub use rbac::{
     ActionGroupRegistry, AuthorizedIndexScope, IndexPermission, MatchedIndexPermission, RbacError,
     RbacEvaluator, RoleDefinition, RoleMapping, SECURITY_FORBIDDEN_STATUS, TenantPermission,
-    UserIdentity, security_wildcard_match,
+    UserIdentity, security_pattern_match, security_wildcard_match,
 };
 pub use source_projector::{
     FieldMaskSpec, MaskHashAlgorithm, SourceProjectorError, StreamingSourceProjector,

@@ -1082,12 +1082,26 @@ async fn misc_security_endpoints_and_mutations() {
     let reply = node.get("/_plugins/_security/api/account").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.json["user_name"], "admin");
+    let reply = node
+        .put(
+            "/_plugins/_security/api/internalusers/admin",
+            json!({"password": "first-account-pass"}),
+        )
+        .await;
+    assert!(reply.status.is_success(), "{}", reply.json);
+    for body in [
+        json!({"password": "account-pass"}),
+        json!({"password": "account-pass", "current_password": "wrong"}),
+    ] {
+        let reply = node.put("/_plugins/_security/api/account", body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json);
+    }
     let epoch = store.current_security_epoch();
     let events = store.audit_events().len();
     let reply = node
         .put(
             "/_plugins/_security/api/account",
-            json!({"password": "account-pass"}),
+            json!({"password": "account-pass", "current_password": "first-account-pass"}),
         )
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.json);

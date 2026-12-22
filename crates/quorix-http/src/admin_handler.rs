@@ -1246,7 +1246,8 @@ impl<F> AdminHttpHandler<F> {
                 write_json_str(&mut out, ds_name);
             }
             out.extend_from_slice(b",\"mappings\":");
-            let mapping_json = render_mapping_json(&meta.mapping)?;
+            let visible = self.engine.visible_mapping(&ctx.security_context, meta);
+            let mapping_json = render_mapping_json(&visible)?;
             if data_stream_of.contains_key(&meta.name) {
                 let mut mapping: serde_json::Value =
                     serde_json::from_str(&mapping_json).unwrap_or_else(|_| serde_json::json!({}));
@@ -1303,7 +1304,8 @@ impl<F> AdminHttpHandler<F> {
             }
             write_key(&mut out, &meta.name);
             out.extend_from_slice(b"{\"mappings\":");
-            let rendered = render_mapping_json(&meta.mapping)?;
+            let visible = self.engine.visible_mapping(&ctx.security_context, meta);
+            let rendered = render_mapping_json(&visible)?;
             if data_stream_backings.contains(&meta.name) {
                 let mut mapping: serde_json::Value =
                     serde_json::from_str(&rendered).unwrap_or_else(|_| serde_json::json!({}));
@@ -2345,8 +2347,11 @@ impl UnifiedHttpHandler {
 }
 
 impl HttpHandler for UnifiedHttpHandler {
-    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
+    fn handle(&self, mut ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
         Box::pin(async move {
+            if let Err(denied) = crate::access::authorize(self.engine(), &mut ctx) {
+                return crate::server::error_response(&denied);
+            }
             let resp = self.inner.handle(ctx).await;
             if resp.status() == StatusCode::BAD_REQUEST {
                 let body = resp.body().as_bytes();

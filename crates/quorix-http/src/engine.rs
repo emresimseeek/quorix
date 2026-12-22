@@ -452,6 +452,8 @@ pub struct WriteOptions {
     pub routing: Option<String>,
     /// Optional ingest pipeline ID (`?pipeline=`, or `"_none"` to bypass `default_pipeline`).
     pub pipeline: Option<String>,
+    /// User of the request: needs permission for the index that a pipeline sends a document to.
+    pub user: Option<SecurityContext>,
 }
 
 impl WriteOptions {
@@ -1360,23 +1362,77 @@ fn run_bulk_worker(
 
 /// Segments of all targets of one search. They are collected once, so that every step of the
 /// search (hits, aggregations, highlighting, later scroll pages) reads the same documents.
-struct TargetSnapshot {
-    segments: Vec<Arc<dyn SegmentReader>>,
+#[derive(Clone)]
+pub(crate) struct TargetSnapshot {
+    pub(crate) segments: Vec<Arc<dyn SegmentReader>>,
+    /// The same segments without the rules of a user.
+    pub(crate) readers: Vec<Arc<QsegSegmentReader>>,
     /// Position of the owning target for every segment.
-    owners: Vec<usize>,
+    pub(crate) owners: Vec<usize>,
     /// Shards of the targets, in target order.
-    shards: Vec<Arc<IndexShard>>,
+    pub(crate) shards: Vec<Arc<IndexShard>>,
     /// Deletion generation of every segment.
-    del_gens: Vec<u64>,
+    pub(crate) del_gens: Vec<u64>,
     /// Identity of every segment.
-    ulids: Vec<SegmentUlid>,
+    pub(crate) ulids: Vec<SegmentUlid>,
+    /// Rules of the user for every target; empty when nothing is hidden.
+    pub(crate) rules: Vec<Arc<SecurityContext>>,
+}
+
+/// Indices that a SQL or PPL query can read.
+pub(crate) struct IndexTables {
+    /// Name and segments of every index.
+    pub(crate) tables: Vec<(String, Vec<Arc<dyn SegmentReader>>)>,
+    /// Context to read the segments with.
+    pub(crate) sec: SecurityContext,
+    /// Indices that the user may not search.
+    hidden: Vec<String>,
+}
+
+impl IndexTables {
+    /// The error of a failed `query`: a missing permission when it names a hidden index.
+    pub(crate) fn explain_error(&self, query: &str, error: QuorixError) -> QuorixError {
+        let query = query.to_ascii_lowercase();
+        let tables = named_tables(&query);
+        if self
+            .hidden
+            .iter()
+            .any(|name| tables.contains(&name.to_ascii_lowercase().as_str()))
+        {
+            self.sec.missing_permission(crate::access::SEARCH)
+        } else {
+            error
+        }
+    }
+}
+
+/// The tables that a lower-case SQL or PPL query names: identifiers after `from`, `join`,
+/// `source =` and the like, up to the next clause. Table aliases are included.
+fn named_tables(query: &str) -> Vec<&str> {
+    let mut tables = Vec::new();
+    for command in query.split(['|', ';']) {
+        let mut in_tables = false;
+        let words = command
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .filter(|word| !word.is_empty());
+        for word in words {
+            match word {
+                "from" | "join" | "source" | "index" | "describe" | "show" => in_tables = true,
+                "where" | "on" | "using" | "group" | "having" | "order" | "limit" | "select"
+                | "union" | "and" | "or" | "by" => in_tables = false,
+                _ if in_tables => tables.push(word),
+                _ => {}
+            }
+        }
+    }
+    tables
 }
 
 /// Resolved targets of a search together with their pinned segments.
 #[derive(Clone)]
 pub struct SearchScope {
-    resolved: ResolvedTarget,
-    snapshot: Arc<TargetSnapshot>,
+    pub(crate) resolved: ResolvedTarget,
+    pub(crate) snapshot: Arc<TargetSnapshot>,
 }
 
 impl std::ops::Deref for SearchScope {
@@ -1819,7 +1875,7 @@ pub(crate) fn internal(reason: impl std::fmt::Display) -> QuorixError {
 }
 
 /// Polls an in-memory `BoxFuture` to completion without a runtime (never parks).
-fn block_on_ready<T>(mut fut: BoxFuture<'_, T>) -> T {
+pub(crate) fn block_on_ready<T>(mut fut: BoxFuture<'_, T>) -> T {
     let mut cx = Context::from_waker(Waker::noop());
     loop {
         match fut.as_mut().poll(&mut cx) {
@@ -6236,6 +6292,7 @@ impl SingleNodeEngine {
                         refresh: RefreshPolicy::None,
                         routing: None,
                         pipeline: Some("_none".to_owned()),
+                        user: None,
                     };
                     let result = self.index_doc_canonical_by_name_with_wal_batch(
                         &target.shard.name,
@@ -6590,6 +6647,14 @@ impl SingleNodeEngine {
                         (name.clone(), id.map(str::to_owned), Vec::new())
                     };
                 let target_shard = if eff_index != *name {
+                    if let Some(user) = &opts.user {
+                        crate::access::check_bulk_item(
+                            self,
+                            user,
+                            &eff_index,
+                            crate::sax::BulkOp::Index,
+                        )?;
+                    }
                     self.ensure_index(&eff_index)?
                 } else {
                     self.shard(name)?
@@ -7435,6 +7500,9 @@ impl SingleNodeEngine {
     }
 
     /// Real-time (or refreshed-only) document fetch scoped by request [`SecurityContext`].
+    ///
+    /// The source of the result holds only what the user may see. When a rule limits the index, a
+    /// document can be read after the next refresh only: rules are applied to segments.
     pub fn get_doc_with_security(
         &self,
         index: &str,
@@ -7444,6 +7512,8 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
     ) -> QuorixResult<Option<DocSnapshot>> {
         let shard = self.shard(index)?;
+        let sec = self.index_security(sec, &shard.name);
+        let limited = sec.access.is_some() && !sec.hides_nothing();
         let (doc, needs_compaction) = {
             let mut guard = Self::lock(&shard);
             crate::indices_ops::check_read_block_only(&guard.metadata)?;
@@ -7453,13 +7523,18 @@ impl SingleNodeEngine {
             } else {
                 false
             };
-            (
-                Self::read_locked(&shard, &mut guard, id, realtime, sec)?,
-                needs,
-            )
+            let doc = if limited {
+                None
+            } else {
+                Self::read_locked(&shard, &mut guard, id, realtime, &sec)?
+            };
+            (doc, needs)
         };
         if needs_compaction {
             self.maybe_spawn_background_compaction(&shard);
+        }
+        if limited {
+            return self.get_limited_doc(&shard.name, id, &sec);
         }
         Ok(doc)
     }
@@ -7608,63 +7683,89 @@ impl SingleNodeEngine {
         fresh_uuid().to_hyphenated_string()
     }
 
-    /// Returns a snapshot of the [`SegmentReader`]s of all live indices (for SQL/PPL).
+    /// The indices that the user of `sec` may search, as tables for SQL and PPL.
     ///
     /// Only the indices whose name occurs in `query` are brought up to date with their buffered
-    /// writes (see [`Self::prepare_shard_for_search`]); the other indices are registered with
-    /// their last published snapshot and are neither marked as searched nor refreshed. The
-    /// refresh runs on a blocking-capable thread when called from the multi-thread runtime.
-    pub(crate) fn all_index_segments(
+    /// writes (see [`Self::prepare_shard_for_search`]); the other indices keep their last
+    /// published snapshot and are neither marked as searched nor refreshed. The refresh runs on a
+    /// blocking-capable thread when called from the multi-thread runtime.
+    pub(crate) fn index_tables(
         &self,
         query: &str,
-    ) -> Vec<(String, Vec<Arc<dyn SegmentReader>>)> {
+        sec: &SecurityContext,
+    ) -> QuorixResult<IndexTables> {
+        let (names, hidden) = self
+            .list_index_names()
+            .into_iter()
+            .partition(|name| self.may_search(sec, name));
         let query = query.to_ascii_lowercase();
-        let names = self.list_index_names();
-        let snapshot = || {
-            let mut out = Vec::with_capacity(names.len());
-            for name in &names {
-                if let Ok(shard) = self.shard(name) {
-                    if query.contains(&name.to_ascii_lowercase()) {
-                        // A failed refresh leaves the previous snapshot in place; the error
-                        // resurfaces on the next refresh or search.
-                        let _ = self.prepare_shard_for_search(&shard);
-                    }
-                    let readers = shard.readers.snapshot();
-                    let segs: Vec<Arc<dyn SegmentReader>> = readers
-                        .iter()
-                        .map(|r| Arc::clone(r) as Arc<dyn SegmentReader>)
-                        .collect();
-                    out.push((name.clone(), segs));
+        let open = || {
+            let targets = ResolvedTarget {
+                indices: names,
+                index_filters: BTreeMap::new(),
+            };
+            let scope = self.pin_targets(targets, |name, shard| {
+                if query.contains(&name.to_ascii_lowercase()) {
+                    // A failed refresh leaves the previous snapshot in place; the error resurfaces
+                    // on the next refresh or search.
+                    let _ = self.prepare_shard_for_search(shard);
                 }
-            }
-            out
+                Ok(())
+            })?;
+            self.limit_scope(Arc::new(scope), sec)
         };
-        match tokio::runtime::Handle::try_current() {
+        let (scope, sec) = match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(snapshot)
+                tokio::task::block_in_place(open)
             }
-            _ => snapshot(),
-        }
+            _ => open(),
+        }?;
+        let tables = scope
+            .indices
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                let segments = &scope.snapshot.segments[scope.segment_range(position)];
+                (name.clone(), segments.to_vec())
+            })
+            .collect();
+        Ok(IndexTables {
+            tables,
+            sec,
+            hidden,
+        })
     }
 
     /// Pins the current segments of `resolved` for one search.
     pub fn open_search_scope(&self, resolved: ResolvedTarget) -> QuorixResult<SearchScope> {
+        self.pin_targets(resolved, |_, shard| self.prepare_shard_for_search(shard))
+    }
+
+    /// Pins the segments of `resolved` after `prepare` ran for every index.
+    fn pin_targets(
+        &self,
+        resolved: ResolvedTarget,
+        prepare: impl Fn(&str, &Arc<IndexShard>) -> QuorixResult<()>,
+    ) -> QuorixResult<SearchScope> {
         let mut snapshot = TargetSnapshot {
             segments: Vec::new(),
+            readers: Vec::new(),
             owners: Vec::new(),
             shards: Vec::with_capacity(resolved.indices.len()),
             del_gens: Vec::new(),
             ulids: Vec::new(),
+            rules: Vec::new(),
         };
         for (idx, name) in resolved.indices.iter().enumerate() {
             let shard = self.shard(name)?;
-            self.prepare_shard_for_search(&shard)?;
+            prepare(name, &shard)?;
             for reader in shard.readers.snapshot().iter() {
                 snapshot.del_gens.push(reader.del_gen());
                 snapshot.ulids.push(reader.segment_ulid());
                 snapshot
                     .segments
                     .push(Arc::clone(reader) as Arc<dyn SegmentReader>);
+                snapshot.readers.push(Arc::clone(reader));
                 snapshot.owners.push(idx);
             }
             snapshot.shards.push(shard);
@@ -7675,7 +7776,7 @@ impl SingleNodeEngine {
         })
     }
 
-    fn open_targets(&self, targets: &[String]) -> QuorixResult<SearchScope> {
+    pub(crate) fn open_targets(&self, targets: &[String]) -> QuorixResult<SearchScope> {
         self.open_search_scope(ResolvedTarget {
             indices: targets.to_vec(),
             index_filters: BTreeMap::new(),
@@ -7739,7 +7840,7 @@ impl SingleNodeEngine {
 
     #[allow(clippy::type_complexity)]
     #[allow(clippy::too_many_arguments)]
-    fn evaluate_filter_docs_per_segment(
+    pub(crate) fn evaluate_filter_docs_per_segment(
         &self,
         segments: &[Arc<dyn SegmentReader>],
         seg_del_gens: &[u64],
@@ -7880,7 +7981,8 @@ impl SingleNodeEngine {
         request: &SearchRequest,
         sec: &SecurityContext,
     ) -> QuorixResult<EngineSearchResult> {
-        self.search_scope(&self.open_targets(targets)?, request, sec, false)
+        let (scope, sec) = self.scope_for_user(Arc::new(self.open_targets(targets)?), sec)?;
+        self.search_scope(&scope, request, &sec, false)
     }
 
     /// Adapts `request` to the index at `position`: alias filters, derived fields, field aliases and
@@ -8759,9 +8861,14 @@ impl SingleNodeEngine {
             request,
             typed_keys,
             sec,
+            &|field| {
+                let mut rules = scope.snapshot.rules.iter();
+                rules.any(|rules| rules.masking_rule_for(field).is_some())
+            },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn suggest_over_segments(
         &self,
         targets: &[String],
@@ -8770,6 +8877,7 @@ impl SingleNodeEngine {
         request: &quorix_search::SuggestRequest,
         typed_keys: bool,
         sec: &SecurityContext,
+        is_masked: &dyn Fn(&str) -> bool,
     ) -> QuorixResult<String> {
         let analyzers = self.analyzers_for_targets(targets);
         let response = quorix_search::execute_search_suggest(
@@ -8778,7 +8886,7 @@ impl SingleNodeEngine {
             labels,
             &analyzers,
             sec,
-            &|field| self.field_type_for_targets(targets, field).is_some(),
+            &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
             &|field| self.completion_contexts_for_targets(targets, field),
         )?;
         let mut out = Vec::with_capacity(256);
@@ -9326,7 +9434,8 @@ impl SingleNodeEngine {
         request: &CountRequest,
         sec: &SecurityContext,
     ) -> QuorixResult<EngineCountResult> {
-        self.count_scope(&self.open_targets(targets)?, request, sec)
+        let (scope, sec) = self.scope_for_user(Arc::new(self.open_targets(targets)?), sec)?;
+        self.count_scope(&scope, request, &sec)
     }
 
     /// Executes `_count` over `scope`; every index counts with the query adapted to its mapping.
@@ -9688,6 +9797,7 @@ impl SingleNodeEngine {
         let mut successful = 0u64;
         for name in targets {
             total += 1;
+            let sec = self.index_security(sec, &name);
             let shard = self.shard(&name)?;
             let segments: Vec<(SegmentUlid, Arc<QsegSegmentReader>)> = {
                 let state = Self::lock(&shard);
@@ -9700,7 +9810,7 @@ impl SingleNodeEngine {
             for (ulid, reader) in segments {
                 let seg_id = ulid.to_string();
                 let start = Instant::now();
-                for (field, breakdown) in reader.vector_cache_entries(sec) {
+                for (field, breakdown) in reader.vector_cache_entries(&sec) {
                     let key = quorix_index::KnnCacheKey::new(name.as_str(), seg_id.as_str(), field);
                     let elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
                     self.knn_cache.insert_or_touch(key, breakdown, elapsed_ns)?;
@@ -11519,7 +11629,7 @@ fn rewrite_agg_tree_scaled(
     Ok(out)
 }
 
-fn rewrite_query_for_index(
+pub(crate) fn rewrite_query_for_index(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
 ) -> QuorixResult<quorix_query::Query> {
@@ -13719,5 +13829,26 @@ mod tests {
         let state = PERMITS.state.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(state.serving, state.next_ticket);
         assert_eq!(state.running, 1);
+    }
+}
+
+#[cfg(test)]
+mod named_tables_tests {
+    use super::named_tables;
+
+    #[test]
+    fn only_table_positions_count() {
+        assert_eq!(
+            named_tables("select user, a from logs l, \"other\" where user = 1 order by b"),
+            ["logs", "l", "other"]
+        );
+        assert_eq!(
+            named_tables("source = logs-1 | where user = 1 | fields a"),
+            ["logs-1"]
+        );
+        assert_eq!(
+            named_tables("select x from a join b on a.user = b.user"),
+            ["a", "b"]
+        );
     }
 }

@@ -223,11 +223,21 @@ async fn story_03_account(client: &ConformanceHttpClient) {
     assert_eq!(account["user_name"], "admin");
     assert_eq!(account["is_internal_user"], true);
 
+    send_json_ok(
+        client,
+        "PUT",
+        "/_plugins/_security/api/internalusers/admin",
+        Some(&json!({"password": "story-first-pass"})),
+    )
+    .await;
     let (status, body, raw) = send_json(
         client,
         "PUT",
         "/_plugins/_security/api/account",
-        Some(&json!({"password": "story-account-pass"})),
+        Some(&json!({
+            "password": "story-account-pass",
+            "current_password": "story-first-pass"
+        })),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -1424,7 +1434,7 @@ async fn story_29_rbac_multi_role_dls_or_union_and_user_name_bypass(
     assert!(raw_union.contains("a"));
     assert!(raw_union.contains("b"));
 
-    // Unrestricted role takes precedence over restricted roles.
+    // A role without a document rule does not lift the rules of the other roles.
     store
         .upsert_resource(
             "roles",
@@ -1454,8 +1464,7 @@ async fn story_29_rbac_multi_role_dls_or_union_and_user_name_bypass(
     );
     assert_eq!(unrestricted["authorized"], true);
     assert_eq!(unrestricted["bypass_cache"], false);
-    assert_eq!(unrestricted["effective_dls"], "Unrestricted");
-    assert_eq!(unrestricted["dls_filter"], "Unrestricted");
+    assert_eq!(unrestricted["raw_union_json"], eval["raw_union_json"]);
 
     // `${user.name}` template substitutes safely and enables cache bypass (0-thrash).
     store

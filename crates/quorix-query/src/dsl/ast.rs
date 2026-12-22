@@ -161,6 +161,7 @@ impl Query {
         match self {
             Self::MatchAll(q) => q.boost,
             Self::MatchNone(_) => 0.0,
+            Self::Slice(_) => 1.0,
             Self::Term(q) => q.boost,
             Self::Terms(q) => q.boost,
             Self::Ids(q) => q.boost,
@@ -216,7 +217,7 @@ impl Query {
     pub fn with_boost_multiplied(mut self, factor: f32) -> Self {
         match &mut self {
             Self::MatchAll(q) => q.boost *= factor,
-            Self::MatchNone(_) => {}
+            Self::MatchNone(_) | Self::Slice(_) => {}
             Self::Term(q) => q.boost *= factor,
             Self::Terms(q) => q.boost *= factor,
             Self::Ids(q) => q.boost *= factor,

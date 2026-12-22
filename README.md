@@ -49,6 +49,7 @@ are ignored; `--check-config` reports which keys of an `opensearch.yml` are supp
 | `network.host`, `http.port` | `127.0.0.1`, `9200` | REST listener (`http.host` overrides the host; the image sets `0.0.0.0`) |
 | `path.data`, `path.logs`, `path.repo` | `./data`, unset, unset | data, log and snapshot directories |
 | `plugins.security.disabled` | security off | set to `false` to enforce security (TLS keys: `http.tls.*`) |
+| `plugins.security.compliance.salt` | built-in salt | 16 characters that salt masked values, the same on all nodes |
 
 Docker: arguments after the image name replace the default ones (see `CMD` in `docker/Dockerfile`); environment
 variables such as `-e node.name=a` do not. A node without security refuses to listen beyond loopback unless

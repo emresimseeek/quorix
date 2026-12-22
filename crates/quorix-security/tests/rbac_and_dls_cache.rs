@@ -5,7 +5,7 @@ use quorix_security::{
     ActionGroupRegistry, DlsBitsetCache, DlsCacheConfig, DlsError, EffectiveDls, IndexPermission,
     RbacError, RbacEvaluator, RoleDefinition, RoleMapping, SECURITY_EXCEPTION_TYPE,
     SECURITY_FORBIDDEN_STATUS, UserIdentity, compute_effective_dls, evaluate_effective_dls_bitmap,
-    security_wildcard_match, substitute_dls_template, uses_high_cardinality_user_template,
+    security_wildcard_match, substitute_user_variables, uses_high_cardinality_user_template,
 };
 use roaring::RoaringBitmap;
 
@@ -41,6 +41,7 @@ fn make_mapping(
     RoleMapping {
         role_name: role_name.to_owned(),
         backend_roles: backend_roles.iter().map(|s| (*s).to_owned()).collect(),
+        and_backend_roles: Vec::new(),
         users: users.iter().map(|s| (*s).to_owned()).collect(),
         hosts: hosts.iter().map(|s| (*s).to_owned()).collect(),
     }
@@ -161,8 +162,8 @@ fn multi_role_dls_or_union_unrestricted_precedence_and_json_injection_safety() {
         );
 
     // Order-independent OR-union of Role A and Role B.
-    let union_ab = compute_effective_dls(&[role_a.clone(), role_b.clone()], &user);
-    let union_ba = compute_effective_dls(&[role_b.clone(), role_a.clone()], &user);
+    let union_ab = compute_effective_dls(&[role_a.clone(), role_b.clone()], &user, &[]);
+    let union_ba = compute_effective_dls(&[role_b.clone(), role_a.clone()], &user, &[]);
     assert_eq!(union_ab, union_ba);
     assert!(!union_ab.bypass_cache());
 
@@ -201,8 +202,13 @@ fn multi_role_dls_or_union_unrestricted_precedence_and_json_injection_safety() {
         DlsFilter::Unrestricted => panic!("expected active DLS filter"),
     }
 
-    // Adding unrestricted Role C overrides all restricted roles.
-    let unrestricted = compute_effective_dls(&[role_a, role_b, role_c_unrestricted], &user);
+    // A role without a rule does not lift the rules of the other roles.
+    let still_restricted =
+        compute_effective_dls(&[role_a, role_b, role_c_unrestricted.clone()], &user, &[]);
+    assert_eq!(still_restricted, union_ab);
+
+    // Without any rule every document is visible.
+    let unrestricted = compute_effective_dls(&[role_c_unrestricted], &user, &[]);
     assert_eq!(unrestricted, EffectiveDls::Unrestricted);
     assert!(!unrestricted.bypass_cache());
     assert!(
@@ -214,7 +220,8 @@ fn multi_role_dls_or_union_unrestricted_precedence_and_json_injection_safety() {
     // JSON-safe substitution prevents tenant attribute from breaking out of JSON string.
     let template = r#"{"term":{"tenant":"${attr.tenant}"}}"#;
     assert!(!uses_high_cardinality_user_template(template));
-    let rendered = substitute_dls_template(template, &user);
+    let rendered =
+        substitute_user_variables(template, &user, &[]).expect("every variable has a value");
     let parsed: serde_json::Value =
         serde_json::from_str(&rendered).expect("escaped substitution must remain valid JSON");
     assert_eq!(
@@ -228,13 +235,14 @@ fn multi_role_dls_or_union_unrestricted_precedence_and_json_injection_safety() {
     let effective_user = compute_effective_dls(
         &[make_perm(&["docs"], Some(user_template), &["read"])],
         &user,
+        &[],
     );
     assert!(effective_user.bypass_cache());
     let ctx_user = effective_user.inject_into_context(SecurityContext::unrestricted());
     assert!(!ctx_user.dls.allows_bitset_cache());
 
     // Empty permissions list fails closed (matches 0 docs).
-    let empty = compute_effective_dls(&[], &user);
+    let empty = compute_effective_dls(&[], &user, &[]);
     let empty_bm =
         evaluate_effective_dls_bitmap(&empty, 10, |_| Ok(RoaringBitmap::from([1, 2, 3])))
             .expect("empty evaluation succeeds")
@@ -261,7 +269,7 @@ fn ten_thousand_unique_user_name_dls_queries_cause_zero_cache_thrash() {
     for dept_idx in 0..64u32 {
         let user = UserIdentity::new(format!("role_user_{dept_idx}"))
             .with_attribute("dept", format!("dept_{dept_idx}"));
-        let effective = compute_effective_dls(std::slice::from_ref(&role_perm), &user);
+        let effective = compute_effective_dls(std::slice::from_ref(&role_perm), &user, &[]);
         assert!(!effective.bypass_cache());
 
         let bm = cache
@@ -294,7 +302,7 @@ fn ten_thousand_unique_user_name_dls_queries_cause_zero_cache_thrash() {
             attributes: BTreeMap::new(),
             host: None,
         };
-        let effective = compute_effective_dls(std::slice::from_ref(&user_perm), &user);
+        let effective = compute_effective_dls(std::slice::from_ref(&user_perm), &user, &[]);
         assert!(effective.bypass_cache());
 
         let bm = cache
@@ -346,7 +354,7 @@ fn dls_cache_isolates_security_epoch_and_segment_ulid() {
     let cache = DlsBitsetCache::new(DlsCacheConfig::default());
     let perm = make_perm(&["orders"], Some(r#"{"term":{"region":"eu"}}"#), &["read"]);
     let user = UserIdentity::new("carol");
-    let effective = compute_effective_dls(&[perm], &user);
+    let effective = compute_effective_dls(&[perm], &user, &[]);
 
     let seg_a = [0x01; 16];
     let seg_b = [0x02; 16];
@@ -395,4 +403,22 @@ fn dls_cache_isolates_security_epoch_and_segment_ulid() {
     assert_eq!(stats.misses, 3);
     assert_eq!(stats.inserts, 3);
     assert_eq!(stats.entry_count, 3);
+}
+
+#[test]
+fn role_mappings_match_expressions_hosts_and_role_sets() {
+    let user = UserIdentity::new("dev-1")
+        .with_backend_roles(["a", "b"])
+        .with_host("10.0.0.5");
+    assert!(make_mapping("r", &[], &["/dev-[0-9]+/"], &[]).matches_user(&user));
+    assert!(!make_mapping("r", &[], &["/dev/"], &[]).matches_user(&user));
+    assert!(make_mapping("r", &[], &[], &["10.0.*"]).matches_user(&user));
+    assert!(!make_mapping("r", &[], &[], &["10.1.*"]).matches_user(&user));
+
+    let mut all = make_mapping("r", &[], &[], &[]);
+    assert!(!all.matches_user(&user));
+    all.and_backend_roles = vec!["a".to_owned(), "b".to_owned()];
+    assert!(all.matches_user(&user));
+    all.and_backend_roles.push("c".to_owned());
+    assert!(!all.matches_user(&user));
 }

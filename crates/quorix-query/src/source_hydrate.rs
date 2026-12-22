@@ -305,9 +305,17 @@ fn hydrate_lazy_value(
 }
 
 fn could_have_allowed_descendant(sec: &SecurityContext, parent_path: &str) -> bool {
-    match &sec.fls {
+    fls_could_allow_descendant(&sec.fls, parent_path)
+}
+
+fn fls_could_allow_descendant(policy: &quorix_common::FlsPolicy, parent_path: &str) -> bool {
+    match policy {
         quorix_common::FlsPolicy::Unrestricted => true,
-        quorix_common::FlsPolicy::Exclude(_) => true,
+        // An excluded object hides everything below it.
+        quorix_common::FlsPolicy::Exclude(_) => policy.is_field_allowed(parent_path),
+        quorix_common::FlsPolicy::AllOf(policies) => policies
+            .iter()
+            .all(|p| fls_could_allow_descendant(p, parent_path)),
         quorix_common::FlsPolicy::Include(patterns) => {
             let prefix = format!("{parent_path}.");
             patterns.iter().any(|p| {

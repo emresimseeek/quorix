@@ -185,7 +185,9 @@ pub fn handle_security_ssl_route(
     if ctx.security_mode == crate::security_gate::HttpSecurityMode::Enforced
         && matches!(
             ctx.matched.route.operation_group,
-            "security.reload_http_certificates" | "security.reload_transport_certificates"
+            "security.get_certificates"
+                | "security.reload_http_certificates"
+                | "security.reload_transport_certificates"
         )
         && !crate::security_gate::is_cluster_admin(&ctx.security_context)
     {

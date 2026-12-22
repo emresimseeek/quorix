@@ -240,6 +240,17 @@ impl QuorixNode {
 
         if config.security_enabled {
             bootstrap_initial_admin(&engine, &logger)?;
+            match &config.masking_salt {
+                Some(salt) => quorix_search::set_masking_salt(salt)?,
+                None => logger.warn(
+                    "quorix-cli",
+                    "default_compliance_salt",
+                    &[(
+                        "reason",
+                        "masked fields use the default salt; set plugins.security.compliance.salt to 16 random characters, the same on all nodes",
+                    )],
+                ),
+            }
         }
 
         if !config.discovery_seed_hosts.is_empty() {

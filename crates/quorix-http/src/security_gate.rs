@@ -1,21 +1,22 @@
-//! Global HTTP authentication and RBAC gate for enforced security mode.
+//! Global HTTP authentication gate for enforced security mode. The permissions of the user are
+//! attached to the [`SecurityContext`]; `access` checks them before a handler runs.
 //!
 //! When [`HttpSecurityMode::Enforced`] is active, every routed REST request must present
 //! verifiable credentials (`Authorization: Basic`, `ApiKey`, or `Bearer`). Client-supplied
 //! identity headers such as `x-quorix-principal` are never trusted. Basic credentials are
 //! verified against `SecurityConfigStore` internal-user password hashes
 //! (`$2` bcrypt / PBKDF2 / Argon2id), and failures return `401 Unauthorized` with a
-//! `WWW-Authenticate: Basic realm="Quorix"` challenge. Authenticated principals that lack the
-//! required role receive `403 Forbidden`.
+//! `WWW-Authenticate: Basic realm="Quorix"` challenge.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use hyper::{Response, StatusCode};
-use quorix_common::{Principal, QuorixError, SecurityContext, Tenant};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext, Tenant};
 use quorix_security::{
-    SecurityConfigStore, base64_decode, sha256_hex, verify_dummy_password, verify_password,
+    SecurityConfigStore, UserIdentity, base64_decode, sha256_hex, verify_dummy_password,
+    verify_password,
 };
 use serde_json::Value;
 
@@ -133,11 +134,13 @@ impl HttpSecurityState {
     }
 
     /// Authenticates `headers` and authorizes `operation_group`, returning the verified
-    /// request-scoped [`SecurityContext`] or an HTTP `401`/`403` response.
+    /// request-scoped [`SecurityContext`] or an HTTP `401`/`403` response. Role mappings can refer
+    /// to `client_ip`.
     pub async fn authenticate_and_authorize(
         &self,
         headers: &HeaderMap,
         operation_group: &str,
+        client_ip: std::net::IpAddr,
     ) -> Result<SecurityContext, Response<FullBytesBody>> {
         if self.mode != HttpSecurityMode::Enforced {
             return Ok(SecurityContext::unrestricted());
@@ -154,22 +157,23 @@ impl HttpSecurityState {
             return Err(unauthorized_response("malformed Authorization header"));
         };
         let context = if scheme.eq_ignore_ascii_case("basic") {
-            self.authenticate_basic(payload.trim()).await?
+            self.authenticate_basic(payload.trim(), client_ip).await?
         } else if scheme.eq_ignore_ascii_case("bearer") {
-            self.authenticate_bearer(payload.trim())?
+            self.authenticate_bearer(payload.trim(), client_ip)?
         } else if scheme.eq_ignore_ascii_case("apikey") || scheme.eq_ignore_ascii_case("api-key") {
-            self.authenticate_api_key(payload.trim())?
+            self.authenticate_api_key(payload.trim(), client_ip)?
         } else {
             return Err(unauthorized_response("unsupported authentication scheme"));
         };
 
-        authorize_operation(operation_group, &context.principal).map_err(forbidden_response)?;
+        authorize_operation(operation_group, &context).map_err(forbidden_response)?;
         Ok(context)
     }
 
     async fn authenticate_basic(
         &self,
         payload: &str,
+        client_ip: std::net::IpAddr,
     ) -> Result<SecurityContext, Response<FullBytesBody>> {
         let decoded = base64_decode(payload)
             .map_err(|_| unauthorized_response("invalid Basic credentials encoding"))?;
@@ -206,45 +210,29 @@ impl HttpSecurityState {
             return Err(unauthorized_response("invalid username or password"));
         };
 
-        let direct_roles = string_list(user.get("roles"));
+        let mut assigned = string_list(user.get("roles"));
+        assigned.extend(string_list(user.get("opendistro_security_roles")));
         let backend_roles = string_list(user.get("backend_roles"));
-        let mut roles = direct_roles;
-        for role in &backend_roles {
-            if !roles.contains(role) {
-                roles.push(role.clone());
-            }
-        }
-        let evaluated = store.evaluate_rbac_dls_for_principal(
-            username,
-            &backend_roles,
-            "*",
-            "indices:data/read/search",
-        );
-        if let Some(mapped) = evaluated.get("roles").and_then(Value::as_array) {
-            for role in mapped.iter().filter_map(Value::as_str) {
-                if !roles.iter().any(|existing| existing == role) {
-                    roles.push(role.to_owned());
-                }
-            }
-        }
-
-        let mut principal = Principal::new(username)
-            .with_roles(roles)
-            .with_backend_roles(backend_roles);
+        let mut identity = UserIdentity::new(username)
+            .with_backend_roles(backend_roles)
+            .with_host(client_ip.to_string());
         if let Some(attrs) = user.get("attributes").and_then(Value::as_object) {
             for (key, value) in attrs {
                 let rendered = value
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| value.to_string());
-                principal.attributes.insert(key.clone(), rendered);
+                identity = identity.with_attribute(key.clone(), rendered);
             }
         }
-        let epoch = store.current_security_epoch();
-        Ok(SecurityContext::new(principal, Tenant::Global, epoch))
+        Ok(context_for(store, identity, &assigned))
     }
 
-    fn authenticate_bearer(&self, token: &str) -> Result<SecurityContext, Response<FullBytesBody>> {
+    fn authenticate_bearer(
+        &self,
+        token: &str,
+        client_ip: std::net::IpAddr,
+    ) -> Result<SecurityContext, Response<FullBytesBody>> {
         if token.is_empty() {
             return Err(unauthorized_response("missing bearer token"));
         }
@@ -252,12 +240,13 @@ impl HttpSecurityState {
         let Some(identity) = self.bearer_tokens.get(&hash) else {
             return Err(unauthorized_response("invalid bearer token"));
         };
-        Ok(self.context_from_identity(identity))
+        self.context_from_identity(identity, client_ip)
     }
 
     fn authenticate_api_key(
         &self,
         token: &str,
+        client_ip: std::net::IpAddr,
     ) -> Result<SecurityContext, Response<FullBytesBody>> {
         if token.is_empty() {
             return Err(unauthorized_response("missing API key"));
@@ -276,28 +265,46 @@ impl HttpSecurityState {
                 entry.secret_hash.as_bytes(),
                 sha256_hex(secret.as_bytes()).as_bytes(),
             ) {
-                return Ok(self.context_from_identity(&entry.identity));
+                return self.context_from_identity(&entry.identity, client_ip);
             }
             return Err(unauthorized_response("invalid API key secret"));
         }
         let hash = sha256_hex(token.as_bytes());
         if let Some(identity) = self.bearer_tokens.get(&hash) {
-            return Ok(self.context_from_identity(identity));
+            return self.context_from_identity(identity, client_ip);
         }
         Err(unauthorized_response("invalid API key"))
     }
 
-    fn context_from_identity(&self, identity: &TokenIdentity) -> SecurityContext {
-        let epoch = self
-            .store
-            .as_ref()
-            .map_or(0, |store| store.current_security_epoch());
-        SecurityContext::new(
-            Principal::new(identity.username.clone()).with_roles(identity.roles.clone()),
-            Tenant::Global,
-            epoch,
-        )
+    fn context_from_identity(
+        &self,
+        identity: &TokenIdentity,
+        client_ip: std::net::IpAddr,
+    ) -> Result<SecurityContext, Response<FullBytesBody>> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(unauthorized_response(
+                "security configuration store unavailable",
+            ));
+        };
+        Ok(context_for(
+            store,
+            UserIdentity::new(identity.username.clone()).with_host(client_ip.to_string()),
+            &identity.roles,
+        ))
     }
+}
+
+/// Context of an authenticated user with the permissions of the roles in `assigned` and of the
+/// roles that are mapped to the user.
+fn context_for(
+    store: &SecurityConfigStore,
+    user: UserIdentity,
+    assigned: &[String],
+) -> SecurityContext {
+    let epoch = store.current_security_epoch();
+    let access = store.access_for(user.clone(), assigned);
+    let principal = user.to_principal(access.roles().to_vec());
+    SecurityContext::new(principal, Tenant::Global, epoch).with_access(access)
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -324,95 +331,62 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn principal_roles_lower(principal: &Principal) -> Vec<String> {
-    principal
-        .roles
-        .iter()
-        .chain(principal.backend_roles.iter())
-        .map(|role| role.trim().to_ascii_lowercase())
-        .filter(|role| !role.is_empty())
-        .collect()
-}
+/// Roles whose users administer the cluster.
+const ADMIN_ROLES: [&str; 2] = ["all_access", "security_rest_api_access"];
 
 /// Returns `true` when the principal holds an administrative role.
 #[must_use]
 pub fn is_cluster_admin(security: &SecurityContext) -> bool {
-    principal_roles_lower(&security.principal)
+    security
+        .principal
+        .roles
         .iter()
-        .any(|role| {
-            matches!(
-                role.as_str(),
-                "admin" | "cluster_admin" | "all_access" | "cluster_admin_role"
-            )
-        })
+        .any(|role| ADMIN_ROLES.contains(&role.as_str()))
 }
 
-/// Authorizes one routed operation against the authenticated principal's roles.
-pub fn authorize_operation(operation_group: &str, principal: &Principal) -> Result<(), String> {
-    let roles = principal_roles_lower(principal);
-    let has_admin = roles
-        .iter()
-        .any(|role| matches!(role.as_str(), "admin" | "cluster_admin" | "all_access"));
-
-    if operation_group.starts_with("security.") {
-        let self_service = matches!(
-            operation_group,
-            "security.who_am_i"
-                | "security.who_am_i_protected"
-                | "security.get_account_details"
-                | "security.change_password"
-                | "security.authinfo"
-                | "security.get_permissions_info"
-                | "security.authtoken"
-                | "security.generate_user_token"
-                | "security.generate_user_token_legacy"
-                | "security.generate_obo_token"
-        );
-        if self_service || has_admin {
-            return Ok(());
-        }
-        return Err(format!(
-            "no permissions for [{}] and User [name={}]",
-            operation_group, principal.username
-        ));
+/// Authorizes an operation of the security API: users manage their own account, everything else is
+/// for administrators.
+pub(crate) fn authorize_security_api(
+    operation_group: &str,
+    security: &SecurityContext,
+) -> QuorixResult<()> {
+    let self_service = matches!(
+        operation_group,
+        "security.who_am_i"
+            | "security.who_am_i_protected"
+            | "security.get_account_details"
+            | "security.change_password"
+            | "security.authinfo"
+            | "security.get_permissions_info"
+            | "security.authtoken"
+            | "security.generate_user_token"
+            | "security.generate_user_token_legacy"
+            | "security.generate_obo_token"
+    );
+    if self_service || is_cluster_admin(security) {
+        Ok(())
+    } else {
+        Err(security.missing_permission(operation_group))
     }
+}
 
-    match operation_group {
+/// Authorizes the operations that the server answers without a handler; others are left to
+/// `access`.
+pub fn authorize_operation(
+    operation_group: &str,
+    security: &SecurityContext,
+) -> Result<(), String> {
+    let (action, role) = match operation_group {
         "observability.pprof_profile" | "observability.pprof_heap" => {
-            let allowed = has_admin
-                || roles.iter().any(|role| {
-                    matches!(
-                        role.as_str(),
-                        "cluster:admin/quorix/debug/pprof" | "pprof_admin"
-                    )
-                });
-            if allowed {
-                Ok(())
-            } else {
-                Err(format!(
-                    "no permissions for [cluster:admin/quorix/debug/pprof] and User [name={}]",
-                    principal.username
-                ))
-            }
+            ("cluster:admin/quorix/debug/pprof", "pprof_admin")
         }
-        "observability.prometheus_metrics" => {
-            let allowed = has_admin
-                || roles.iter().any(|role| {
-                    matches!(
-                        role.as_str(),
-                        "cluster_monitor" | "cluster:monitor/prometheus" | "monitoring_user"
-                    )
-                });
-            if allowed {
-                Ok(())
-            } else {
-                Err(format!(
-                    "no permissions for [cluster:monitor/prometheus] and User [name={}]",
-                    principal.username
-                ))
-            }
-        }
-        _ => Ok(()),
+        "observability.prometheus_metrics" => ("cluster:monitor/prometheus", "monitoring_user"),
+        _ => return Ok(()),
+    };
+    if security.allows_cluster(action) || security.principal.roles.iter().any(|r| r == role) {
+        Ok(())
+    } else {
+        Err(security.missing_permission(action).to_string())
     }
 }
 
