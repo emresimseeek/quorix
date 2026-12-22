@@ -43,6 +43,7 @@ use crate::ast::{
     TopHitsSpec, TopMetricsField, TopMetricsSpec, TopSortMissing, TopSortOrder, TopSortSpec,
     VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
 };
+use crate::field_names::{self as names, FORMAT, SCRIPT, TIME_ZONE, VALUES_SOURCE};
 
 /// Maximum JSON container nesting depth accepted by the aggregation DSL parser.
 pub const MAX_AGG_DEPTH: usize = 64;
@@ -95,6 +96,10 @@ struct AggParser<'a> {
     input: &'a [u8],
     parser: Parser<Read<'a>>,
     str_buf: Vec<u8>,
+    /// Name the request gave to the aggregation whose body is being read.
+    agg_name: String,
+    /// Type of that aggregation (the key that holds its body).
+    agg_type: String,
 }
 
 impl<'a> AggParser<'a> {
@@ -112,7 +117,77 @@ impl<'a> AggParser<'a> {
             input,
             parser,
             str_buf: Vec::with_capacity(64),
+            agg_name: String::new(),
+            agg_type: String::new(),
         })
+    }
+
+    /// Handles a parameter no arm of the parser took: the parameters that need no evaluation are
+    /// consumed, the ones OpenSearch declares but Quorix cannot apply fail, the rest are unknown.
+    fn other_param(&mut self, parser: &str, key: &str, groups: &[&[&str]]) -> QuorixResult<()> {
+        if !groups.iter().any(|group| group.contains(&key)) {
+            return Err(names::unknown_field(parser, key, groups));
+        }
+        match key {
+            "value_type" | "valueType" => {
+                self.read_string()?;
+                Ok(())
+            }
+            _ => Err(names::unsupported(parser, key)),
+        }
+    }
+
+    /// `Unexpected token` error of the bucket metrics pipelines for a parameter they do not know.
+    fn unexpected_token(&mut self, key: &str) -> QuorixError {
+        let token = self.next_token_name();
+        names::parsing(format!(
+            "Unexpected token {token} [{key}] in [{}]",
+            self.agg_name
+        ))
+    }
+
+    /// `Unknown key` error of the pipelines that read their own keys.
+    fn unknown_key(&mut self, key: &str) -> QuorixError {
+        let token = self.next_token_name();
+        names::unknown_key(token, &self.agg_name, key)
+    }
+
+    /// A key of a composite source that no arm of its parser took.
+    fn composite_other(&mut self, source: &str, key: &str, extra: &[&str]) -> QuorixResult<()> {
+        const COMMON: &[&str] = &[
+            "field",
+            "missing_bucket",
+            "missing_order",
+            "value_type",
+            "script",
+            "order",
+        ];
+        if key == "value_type" {
+            self.read_string()?;
+            return Ok(());
+        }
+        if COMMON.contains(&key) || extra.contains(&key) {
+            return Err(names::unsupported("composite", &format!("{source}.{key}")));
+        }
+        Err(names::nested_unknown_field(
+            "composite",
+            "sources",
+            source,
+            key,
+            &[COMMON, extra],
+        ))
+    }
+
+    /// Token type name of the value that comes next, as OpenSearch writes it in errors.
+    fn next_token_name(&mut self) -> &'static str {
+        match self.peek_ws() {
+            Some(b'"') => "VALUE_STRING",
+            Some(b'{') => "START_OBJECT",
+            Some(b'[') => "START_ARRAY",
+            Some(b't' | b'f') => "VALUE_BOOLEAN",
+            Some(b'n') => "VALUE_NULL",
+            _ => "VALUE_NUMBER",
+        }
     }
 
     #[inline]
@@ -329,6 +404,7 @@ impl<'a> AggParser<'a> {
         self.check_depth(depth)?;
         self.expect_byte(b'{', "`{` starting aggregation definition")?;
         let mut kind: Option<AggKind> = None;
+        let mut type_key: Option<String> = None;
         let mut sub_aggs = AggTree::new();
         let mut first = true;
         loop {
@@ -346,6 +422,17 @@ impl<'a> AggParser<'a> {
             first = false;
             let key = self.read_string()?;
             self.expect_colon()?;
+            if !matches!(key.as_str(), "aggs" | "aggregations" | "meta") {
+                if let Some(first) = &type_key {
+                    return Err(names::parsing(format!(
+                        "Found two aggregation type definitions in [{agg_name}]: [{first}] and [{key}]"
+                    )));
+                }
+                type_key = Some(key.clone());
+                self.agg_name.clear();
+                self.agg_name.push_str(agg_name);
+                self.agg_type.clone_from(&key);
+            }
             match key.as_str() {
                 "aggs" | "aggregations" => {
                     sub_aggs = self.parse_agg_map(depth + 1)?;
@@ -354,708 +441,295 @@ impl<'a> AggParser<'a> {
                     self.skip_json_value(depth + 1)?;
                 }
                 "avg" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Avg(
                         self.parse_field_metric_body("avg", depth + 1)?,
                     )));
                 }
                 "sum" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Sum(
                         self.parse_field_metric_body("sum", depth + 1)?,
                     )));
                 }
                 "min" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Min(
                         self.parse_field_metric_body("min", depth + 1)?,
                     )));
                 }
                 "max" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Max(
                         self.parse_field_metric_body("max", depth + 1)?,
                     )));
                 }
                 "value_count" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::ValueCount(
                         self.parse_field_metric_body("value_count", depth + 1)?,
                     )));
                 }
                 "stats" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Stats(
                         self.parse_field_metric_body("stats", depth + 1)?,
                     )));
                 }
                 "extended_stats" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::ExtendedStats(
                         self.parse_extended_stats_body(depth + 1)?,
                     )));
                 }
                 "weighted_avg" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::WeightedAvg(
                         self.parse_weighted_avg_body(depth + 1)?,
                     )));
                 }
                 "cardinality" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Cardinality(
                         self.parse_cardinality_body(depth + 1)?,
                     )));
                 }
                 "percentiles" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::Percentiles(
                         self.parse_percentiles_body(depth + 1)?,
                     )));
                 }
                 "percentile_ranks" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::PercentileRanks(
                         self.parse_percentile_ranks_body(depth + 1)?,
                     )));
                 }
                 "top_hits" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::TopHits(
                         self.parse_top_hits_body(depth + 1)?,
                     )));
                 }
                 "top_metrics" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::TopMetrics(
                         self.parse_top_metrics_body(depth + 1)?,
                     )));
                 }
                 "geo_bounds" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::GeoBounds(
                         self.parse_geo_bounds_body(depth + 1)?,
                     )));
                 }
                 "geo_centroid" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::GeoCentroid(
                         self.parse_geo_centroid_body(depth + 1)?,
                     )));
                 }
                 "matrix_stats" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::MatrixStats(
                         self.parse_matrix_stats_body(depth + 1)?,
                     )));
                 }
                 "median_absolute_deviation" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::MedianAbsoluteDeviation(
                         self.parse_median_absolute_deviation_body(depth + 1)?,
                     )));
                 }
                 "variable_width_histogram" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Metric(MetricAggSpec::VariableWidthHistogram(
                         self.parse_variable_width_histogram_body(depth + 1)?,
                     )));
                 }
                 "terms" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Terms(self.parse_terms_body(depth + 1)?));
                 }
                 "multi_terms" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::MultiTerms(self.parse_multi_terms_body(depth + 1)?));
                 }
                 "rare_terms" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::RareTerms(self.parse_rare_terms_body(depth + 1)?));
                 }
                 "significant_terms" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::SignificantTerms(
                         self.parse_significant_terms_body(depth + 1)?,
                     ));
                 }
                 "significant_text" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::SignificantText(
                         self.parse_significant_text_body(depth + 1)?,
                     ));
                 }
                 "adjacency_matrix" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::AdjacencyMatrix(
                         self.parse_adjacency_matrix_body(depth + 1)?,
                     ));
                 }
                 "histogram" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Histogram(self.parse_histogram_body(depth + 1)?));
                 }
                 "date_histogram" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::DateHistogram(
                         self.parse_date_histogram_body(depth + 1)?,
                     ));
                 }
                 "auto_date_histogram" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::AutoDateHistogram(
                         self.parse_auto_date_histogram_body(depth + 1)?,
                     ));
                 }
                 "range" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Range(self.parse_range_body(depth + 1)?));
                 }
                 "date_range" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::DateRange(self.parse_date_range_body(depth + 1)?));
                 }
                 "ip_range" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::IpRange(self.parse_ip_range_body(depth + 1)?));
                 }
                 "composite" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Composite(self.parse_composite_body(depth + 1)?));
                 }
                 "filter" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     let filter = self.capture_embedded_query(depth + 1)?;
                     kind = Some(AggKind::Filter(FilterSpec { filter }));
                 }
                 "filters" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Filters(self.parse_filters_body(depth + 1)?));
                 }
                 "missing" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Missing(self.parse_missing_body(depth + 1)?));
                 }
                 "global" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     self.skip_empty_object_body("global", depth + 1)?;
                     kind = Some(AggKind::Global(GlobalSpec {}));
                 }
                 "sampler" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Sampler(self.parse_sampler_body(depth + 1)?));
                 }
                 "diversified_sampler" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::DiversifiedSampler(
                         self.parse_diversified_sampler_body(depth + 1)?,
                     ));
                 }
                 "geo_distance" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::GeoDistance(
                         self.parse_geo_distance_body(depth + 1)?,
                     ));
                 }
                 "geohash_grid" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::GeohashGrid(
                         self.parse_geohash_grid_body(depth + 1)?,
                     ));
                 }
                 "geotile_grid" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::GeotileGrid(
                         self.parse_geotile_grid_body(depth + 1)?,
                     ));
                 }
                 "geohex_grid" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::GeohexGrid(self.parse_geohex_grid_body(depth + 1)?));
                 }
                 "nested" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Nested(self.parse_nested_agg_body(depth + 1)?));
                 }
                 "reverse_nested" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::ReverseNested(
                         self.parse_reverse_nested_body(depth + 1)?,
                     ));
                 }
                 "children" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Children(
                         self.parse_children_parent_body("children", depth + 1)?,
                     ));
                 }
                 "parent" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Parent(
                         self.parse_parent_agg_body("parent", depth + 1)?,
                     ));
                 }
                 "avg_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::AvgBucket(
                         self.parse_sibling_pipeline_body("avg_bucket", depth + 1)?,
                     )));
                 }
                 "sum_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::SumBucket(
                         self.parse_sibling_pipeline_body("sum_bucket", depth + 1)?,
                     )));
                 }
                 "min_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::MinBucket(
                         self.parse_sibling_pipeline_body("min_bucket", depth + 1)?,
                     )));
                 }
                 "max_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::MaxBucket(
                         self.parse_sibling_pipeline_body("max_bucket", depth + 1)?,
                     )));
                 }
                 "stats_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::StatsBucket(
                         self.parse_sibling_pipeline_body("stats_bucket", depth + 1)?,
                     )));
                 }
                 "extended_stats_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::ExtendedStatsBucket(
                         self.parse_extended_stats_bucket_body(depth + 1)?,
                     )));
                 }
                 "percentiles_bucket" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::PercentilesBucket(
                         self.parse_percentiles_bucket_body(depth + 1)?,
                     )));
                 }
                 "bucket_sort" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::BucketSort(
                         self.parse_bucket_sort_body(depth + 1)?,
                     )));
                 }
                 "cumulative_sum" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::CumulativeSum(
                         self.parse_cumulative_sum_body(depth + 1)?,
                     )));
                 }
                 "derivative" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::Derivative(
                         self.parse_derivative_body(depth + 1)?,
                     )));
                 }
                 "serial_diff" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::SerialDiff(
                         self.parse_serial_diff_body(depth + 1)?,
                     )));
                 }
                 "moving_fn" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::MovingFn(
                         self.parse_moving_fn_body(depth + 1)?,
                     )));
                 }
                 "bucket_script" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::BucketScript(
                         self.parse_bucket_script_body(depth + 1)?,
                     )));
                 }
                 "scripted_metric" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::ScriptedMetric(
                         self.parse_scripted_metric_body(depth + 1)?,
                     ));
                 }
                 "bucket_selector" => {
-                    ensure_single_agg_type(
-                        &kind,
-                        agg_name,
-                        &key,
-                        self.input,
-                        self.parser.offset(),
-                    )?;
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::BucketSelector(
                         self.parse_bucket_selector_body(depth + 1)?,
                     )));
                 }
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unsupported aggregation type [{other}] in [{agg_name}]"
-                    )));
+                    return Err(QuorixError::Parsing {
+                        reason: format!(
+                            "Unknown aggregation type [{other}]{}",
+                            names::suggest(other, names::AGGREGATION_TYPES)
+                        ),
+                        line: None,
+                        col: None,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "named_object_not_found_exception",
+                            format!("unknown field [{other}]"),
+                        ))),
+                    });
                 }
             }
         }
         let kind = kind.ok_or_else(|| {
-            self.error_at_prev(format!(
-                "Found two aggregation type definitions or missing type in [{agg_name}]"
-            ))
+            names::parsing(format!("Missing definition for aggregation [{agg_name}]"))
         })?;
         Ok(AggSpec { kind, sub_aggs })
     }
@@ -1089,16 +763,29 @@ impl<'a> AggParser<'a> {
             first = false;
             let key = self.read_string()?;
             self.expect_byte(b':', "`:`")?;
+            if self.peek_ws() != Some(b'"') {
+                let token = self.next_token_name();
+                return Err(names::parsing(format!(
+                    "Unexpected token {token} in [{}].",
+                    self.agg_name
+                )));
+            }
             if key == field_name {
                 value = Some(self.read_string()?);
             } else {
-                return Err(self.error_at_prev(format!(
-                    "[{agg_type}] aggregation does not support parameter [{key}]"
-                )));
+                return Err(self.unknown_key(&key));
             }
         }
         value.ok_or_else(|| {
-            self.error_at_prev(format!("[{agg_type}] aggregation requires [{field_name}]"))
+            let required = if matches!(agg_type, "children" | "parent") {
+                "child_type".to_owned()
+            } else {
+                field_name.to_owned()
+            };
+            names::parsing(format!(
+                "Missing [{required}] field for {agg_type} aggregation [{}]",
+                self.agg_name
+            ))
         })
     }
 
@@ -1131,12 +818,17 @@ impl<'a> AggParser<'a> {
             first = false;
             let key = self.read_string()?;
             self.expect_byte(b':', "`:`")?;
+            if self.peek_ws() != Some(b'"') {
+                let token = self.next_token_name();
+                return Err(names::parsing(format!(
+                    "Unexpected token {token} in [{}].",
+                    self.agg_name
+                )));
+            }
             if key == "path" {
                 path = Some(self.read_string()?);
             } else {
-                return Err(self.error_at_prev(format!(
-                    "[reverse_nested] aggregation does not support parameter [{key}]"
-                )));
+                return Err(self.unknown_key(&key));
             }
         }
         Ok(ReverseNestedSpec { path })
@@ -1225,10 +917,17 @@ impl<'a> AggParser<'a> {
                                 params.insert(pkey, pval);
                             }
                         }
+                        "options" => self.skip_json_value(depth + 1)?,
                         other => {
-                            return Err(self.error_at_prev(format!(
-                                "unknown field [{other}] in [{agg_type}.script]"
-                            )));
+                            return Err(names::nested_unknown_field(
+                                agg_type,
+                                "script",
+                                "script",
+                                other,
+                                &[&[
+                                    "source", "inline", "id", "stored", "lang", "options", "params",
+                                ]],
+                            ));
                         }
                     }
                 }
@@ -1362,10 +1061,9 @@ impl<'a> AggParser<'a> {
                 "format" => format = Some(self.read_string()?),
                 "value_type" => value_type = Some(self.read_string()?),
                 "script" => script = Some(self.parse_script_spec(agg_type, depth + 1)?),
+                "valueType" => value_type = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [{agg_type}] aggregation"
-                    )));
+                    self.other_param(agg_type, other, &[VALUES_SOURCE, FORMAT, SCRIPT])?;
                 }
             }
         }
@@ -1427,9 +1125,11 @@ impl<'a> AggParser<'a> {
                 "missing" => missing = Some(self.read_f64_value("missing")?),
                 "format" => format = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [median_absolute_deviation] aggregation"
-                    )));
+                    self.other_param(
+                        "median_absolute_deviation",
+                        other,
+                        &[VALUES_SOURCE, FORMAT, SCRIPT, &["compression"]],
+                    )?;
                 }
             }
         }
@@ -1492,9 +1192,17 @@ impl<'a> AggParser<'a> {
                 }
                 "missing" => missing = Some(self.read_f64_value("missing")?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [variable_width_histogram] aggregation"
-                    )));
+                    self.other_param(
+                        "variable_width_histogram",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            TIME_ZONE,
+                            &["buckets", "shard_size", "initial_buffer"],
+                        ],
+                    )?;
                 }
             }
         }
@@ -1547,9 +1255,11 @@ impl<'a> AggParser<'a> {
                     sigma = s;
                 }
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [extended_stats] aggregation"
-                    )));
+                    self.other_param(
+                        "extended_stats",
+                        other,
+                        &[VALUES_SOURCE, FORMAT, SCRIPT, &["sigma"]],
+                    )?;
                 }
             }
         }
@@ -1594,11 +1304,13 @@ impl<'a> AggParser<'a> {
                 "value" => value = Some(self.parse_weighted_avg_term("value", depth + 1)?),
                 "weight" => weight = Some(self.parse_weighted_avg_term("weight", depth + 1)?),
                 "format" => format = Some(self.read_string()?),
-                "value_type" => value_type = Some(self.read_string()?),
+                "value_type" | "valueType" => value_type = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [weighted_avg] aggregation"
-                    )));
+                    self.other_param(
+                        "weighted_avg",
+                        other,
+                        &[&["value", "weight", "format", "value_type", "valueType"]],
+                    )?;
                 }
             }
         }
@@ -1642,10 +1354,20 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "missing" => missing = Some(self.read_f64_value("missing")?),
+                "script" => {
+                    return Err(names::unsupported(
+                        "weighted_avg",
+                        &format!("{side}.script"),
+                    ));
+                }
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [weighted_avg.{side}]"
-                    )));
+                    return Err(names::nested_unknown_field(
+                        "weighted_avg",
+                        side,
+                        "field_config",
+                        other,
+                        &[&["field", "missing", "script"]],
+                    ));
                 }
             }
         }
@@ -1746,10 +1468,22 @@ impl<'a> AggParser<'a> {
                 }
                 "missing" => missing = Some(self.parse_terms_missing()?),
                 "script" => script = Some(self.parse_script_spec("cardinality", depth + 1)?),
+                "value_type" | "valueType" | "execution_hint" => {
+                    self.read_string()?;
+                }
+                "rehash" => {
+                    self.read_u64_value("rehash")?;
+                }
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [cardinality] aggregation"
-                    )));
+                    self.other_param(
+                        "cardinality",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            SCRIPT,
+                            &["precision_threshold", "execution_hint", "rehash"],
+                        ],
+                    )?;
                 }
             }
         }
@@ -1799,9 +1533,13 @@ impl<'a> AggParser<'a> {
                     compression = c;
                 }
                 other => {
-                    return Err(
-                        self.error_at_prev(format!("unknown field [{other}] in [tdigest] options"))
-                    );
+                    return Err(names::nested_unknown_field(
+                        &self.agg_type,
+                        "tdigest",
+                        "tdigest",
+                        other,
+                        &[&["compression"]],
+                    ));
                 }
             }
         }
@@ -1842,9 +1580,13 @@ impl<'a> AggParser<'a> {
                     digits = v as u8;
                 }
                 other => {
-                    return Err(
-                        self.error_at_prev(format!("unknown field [{other}] in [hdr] options"))
-                    );
+                    return Err(names::nested_unknown_field(
+                        &self.agg_type,
+                        "hdr",
+                        "hdr",
+                        other,
+                        &[&["number_of_significant_value_digits"]],
+                    ));
                 }
             }
         }
@@ -1894,24 +1636,35 @@ impl<'a> AggParser<'a> {
                 "missing" => missing = Some(self.read_f64_value("missing")?),
                 "tdigest" => {
                     if method.is_some() {
-                        return Err(self.error_at_prev(
-                            "cannot specify both [tdigest] and [hdr] in [percentiles]",
-                        ));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "Only one percentiles method should be declared.".to_owned(),
+                        });
                     }
                     method = Some(self.parse_tdigest_body(depth + 1)?);
                 }
                 "hdr" => {
                     if method.is_some() {
-                        return Err(self.error_at_prev(
-                            "cannot specify both [tdigest] and [hdr] in [percentiles]",
-                        ));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "Only one percentiles method should be declared.".to_owned(),
+                        });
                     }
                     method = Some(self.parse_hdr_body(depth + 1)?);
                 }
+                "value_type" | "valueType" => {
+                    self.read_string()?;
+                }
+                "format" | "script" => return Err(names::unsupported("percentiles", &key)),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [percentiles] aggregation"
-                    )));
+                    self.other_param(
+                        "percentiles",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            &["percents", "keyed", "tdigest", "hdr"],
+                        ],
+                    )?;
                 }
             }
         }
@@ -1957,24 +1710,35 @@ impl<'a> AggParser<'a> {
                 "missing" => missing = Some(self.read_f64_value("missing")?),
                 "tdigest" => {
                     if method.is_some() {
-                        return Err(self.error_at_prev(
-                            "cannot specify both [tdigest] and [hdr] in [percentile_ranks]",
-                        ));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "Only one percentiles method should be declared.".to_owned(),
+                        });
                     }
                     method = Some(self.parse_tdigest_body(depth + 1)?);
                 }
                 "hdr" => {
                     if method.is_some() {
-                        return Err(self.error_at_prev(
-                            "cannot specify both [tdigest] and [hdr] in [percentile_ranks]",
-                        ));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "Only one percentiles method should be declared.".to_owned(),
+                        });
                     }
                     method = Some(self.parse_hdr_body(depth + 1)?);
                 }
+                "value_type" | "valueType" => {
+                    self.read_string()?;
+                }
+                "format" | "script" => return Err(names::unsupported("percentile_ranks", &key)),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [percentile_ranks] aggregation"
-                    )));
+                    self.other_param(
+                        "percentile_ranks",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            &["values", "keyed", "tdigest", "hdr"],
+                        ],
+                    )?;
                 }
             }
         }
@@ -2064,8 +1828,27 @@ impl<'a> AggParser<'a> {
                     };
                 }
                 other => {
-                    return Err(self
-                        .error_at_prev(format!("unknown field [{other}] in [terms] aggregation")));
+                    self.other_param(
+                        "terms",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            &[
+                                "show_term_doc_count_error",
+                                "shard_size",
+                                "min_doc_count",
+                                "shard_min_doc_count",
+                                "size",
+                                "execution_hint",
+                                "collect_mode",
+                                "order",
+                                "include",
+                                "exclude",
+                            ],
+                        ],
+                    )?;
                 }
             }
         }
@@ -2389,9 +2172,13 @@ impl<'a> AggParser<'a> {
                 "min" => min = Some(self.read_f64_value("min")?),
                 "max" => max = Some(self.read_f64_value("max")?),
                 other => {
-                    return Err(
-                        self.error_at_prev(format!("unknown field [{other}] in [{field_name}]"))
-                    );
+                    return Err(names::nested_unknown_field(
+                        &self.agg_type,
+                        field_name,
+                        "double_bounds",
+                        other,
+                        &[&["min", "max"]],
+                    ));
                 }
             }
         }
@@ -2435,9 +2222,13 @@ impl<'a> AggParser<'a> {
                 "min" => min = Some(self.read_date_bound("min")?),
                 "max" => max = Some(self.read_date_bound("max")?),
                 other => {
-                    return Err(
-                        self.error_at_prev(format!("unknown field [{other}] in [{field_name}]"))
-                    );
+                    return Err(names::nested_unknown_field(
+                        &self.agg_type,
+                        field_name,
+                        "bounds",
+                        other,
+                        &[&["min", "max"]],
+                    ));
                 }
             }
         }
@@ -2459,6 +2250,7 @@ impl<'a> AggParser<'a> {
         let mut hard_bounds: Option<Bounds<f64>> = None;
         let mut keyed = false;
         let mut missing: Option<f64> = None;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
         let mut order: Vec<TermsOrderCriterion> = Vec::new();
         let mut first = true;
 
@@ -2497,10 +2289,30 @@ impl<'a> AggParser<'a> {
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.read_f64_value("missing")?),
                 "order" => order = self.parse_terms_order(depth + 1)?,
+                "script" => script = Some(self.parse_script_spec("histogram", depth + 1)?),
+                "value_type" | "valueType" => {
+                    self.read_string()?;
+                }
+                "format" => return Err(names::unsupported("histogram", &key)),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [histogram] aggregation"
-                    )));
+                    self.other_param(
+                        "histogram",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            &[
+                                "interval",
+                                "offset",
+                                "keyed",
+                                "min_doc_count",
+                                "extended_bounds",
+                                "hard_bounds",
+                                "order",
+                            ],
+                        ],
+                    )?;
                 }
             }
         }
@@ -2516,7 +2328,7 @@ impl<'a> AggParser<'a> {
             min_doc_count,
             extended_bounds,
             hard_bounds,
-            script: None,
+            script,
             keyed,
             missing,
             order,
@@ -2617,9 +2429,27 @@ impl<'a> AggParser<'a> {
                 "missing" => missing = Some(self.read_date_bound("missing")?),
                 "order" => order = self.parse_terms_order(depth + 1)?,
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [date_histogram] aggregation"
-                    )));
+                    self.other_param(
+                        "date_histogram",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            TIME_ZONE,
+                            &[
+                                "interval",
+                                "calendar_interval",
+                                "fixed_interval",
+                                "offset",
+                                "keyed",
+                                "min_doc_count",
+                                "extended_bounds",
+                                "hard_bounds",
+                                "order",
+                            ],
+                        ],
+                    )?;
                 }
             }
         }
@@ -2710,9 +2540,17 @@ impl<'a> AggParser<'a> {
                 "format" => format = Some(self.read_string()?),
                 "missing" => missing = Some(self.read_date_bound("missing")?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [auto_date_histogram] aggregation"
-                    )));
+                    self.other_param(
+                        "auto_date_histogram",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            TIME_ZONE,
+                            &["buckets", "minimum_interval"],
+                        ],
+                    )?;
                 }
             }
         }
@@ -2798,9 +2636,13 @@ impl<'a> AggParser<'a> {
                                 "from" => from = Some(self.read_f64_value("from")?),
                                 "to" => to = Some(self.read_f64_value("to")?),
                                 other => {
-                                    return Err(self.error_at_prev(format!(
-                                        "unknown field [{other}] in [range.ranges]"
-                                    )));
+                                    return Err(names::nested_unknown_field(
+                                        "range",
+                                        "ranges",
+                                        "range",
+                                        other,
+                                        &[&["key", "from", "to"]],
+                                    ));
                                 }
                             }
                         }
@@ -2815,8 +2657,11 @@ impl<'a> AggParser<'a> {
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.read_f64_value("missing")?),
                 other => {
-                    return Err(self
-                        .error_at_prev(format!("unknown field [{other}] in [range] aggregation")));
+                    self.other_param(
+                        "range",
+                        other,
+                        &[VALUES_SOURCE, FORMAT, SCRIPT, &["keyed", "ranges"]],
+                    )?;
                 }
             }
         }
@@ -2918,9 +2763,13 @@ impl<'a> AggParser<'a> {
                                 "from" => from = Some(self.read_date_bound("from")?),
                                 "to" => to = Some(self.read_date_bound("to")?),
                                 other => {
-                                    return Err(self.error_at_prev(format!(
-                                        "unknown field [{other}] in [date_range.ranges]"
-                                    )));
+                                    return Err(names::nested_unknown_field(
+                                        "date_range",
+                                        "ranges",
+                                        "range",
+                                        other,
+                                        &[&["key", "from", "to"]],
+                                    ));
                                 }
                             }
                         }
@@ -2937,9 +2786,17 @@ impl<'a> AggParser<'a> {
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.read_date_bound("missing")?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [date_range] aggregation"
-                    )));
+                    self.other_param(
+                        "date_range",
+                        other,
+                        &[
+                            VALUES_SOURCE,
+                            FORMAT,
+                            SCRIPT,
+                            TIME_ZONE,
+                            &["keyed", "ranges"],
+                        ],
+                    )?;
                 }
             }
         }
@@ -3031,8 +2888,8 @@ impl<'a> AggParser<'a> {
                                 "from" => from = Some(self.read_string()?),
                                 "to" => to = Some(self.read_string()?),
                                 other => {
-                                    return Err(self.error_at_prev(format!(
-                                        "unknown field [{other}] in [ip_range.ranges]"
+                                    return Err(names::parsing(format!(
+                                        "Unexpected ip range parameter: [{other}]"
                                     )));
                                 }
                             }
@@ -3059,9 +2916,7 @@ impl<'a> AggParser<'a> {
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [ip_range] aggregation"
-                    )));
+                    self.other_param("ip_range", other, &[VALUES_SOURCE, &["keyed", "ranges"]])?;
                 }
             }
         }
@@ -3128,14 +2983,15 @@ impl<'a> AggParser<'a> {
                 "gap_policy" => gap_policy = self.parse_gap_policy(agg_type)?,
                 "format" => format = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [{agg_type}] aggregation"
-                    )));
+                    return Err(self.unexpected_token(other));
                 }
             }
         }
         let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev(format!("[{agg_type}] aggregation requires [buckets_path]"))
+            names::parsing(format!(
+                "Missing required field [buckets_path] for aggregation [{}]",
+                self.agg_name
+            ))
         })?;
         Ok(SiblingPipelineSpec {
             buckets_path,
@@ -3182,14 +3038,15 @@ impl<'a> AggParser<'a> {
                     sigma = s;
                 }
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [extended_stats_bucket] aggregation"
-                    )));
+                    return Err(self.unexpected_token(other));
                 }
             }
         }
         let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev("[extended_stats_bucket] aggregation requires [buckets_path]")
+            names::parsing(format!(
+                "Missing required field [buckets_path] for aggregation [{}]",
+                self.agg_name
+            ))
         })?;
         Ok(ExtendedStatsBucketSpec {
             buckets_path,
@@ -3243,14 +3100,15 @@ impl<'a> AggParser<'a> {
                 }
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [percentiles_bucket] aggregation"
-                    )));
+                    return Err(self.unexpected_token(other));
                 }
             }
         }
         let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev("[percentiles_bucket] aggregation requires [buckets_path]")
+            names::parsing(format!(
+                "Missing required field [buckets_path] for aggregation [{}]",
+                self.agg_name
+            ))
         })?;
         Ok(PercentilesBucketSpec {
             buckets_path,
@@ -3312,9 +3170,16 @@ impl<'a> AggParser<'a> {
                             };
                         }
                         other => {
-                            return Err(self.error_at_prev(format!(
-                                "unknown field [{other}] in [bucket_sort.sort] entry"
-                            )));
+                            if names::FIELD_SORT.contains(&other) {
+                                return Err(names::unsupported("bucket_sort", other));
+                            }
+                            return Err(names::nested_unknown_field(
+                                "bucket_sort",
+                                "sort",
+                                "field_sort",
+                                other,
+                                &[names::FIELD_SORT],
+                            ));
                         }
                     }
                 }
@@ -3394,9 +3259,11 @@ impl<'a> AggParser<'a> {
                 "size" => size = Some(self.read_u64_value("size")? as usize),
                 "gap_policy" => gap_policy = self.parse_gap_policy("bucket_sort")?,
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [bucket_sort] aggregation"
-                    )));
+                    return Err(names::unknown_field(
+                        "bucket_sort",
+                        other,
+                        &[&["sort", "from", "size", "gap_policy"]],
+                    ));
                 }
             }
         }
@@ -3433,9 +3300,11 @@ impl<'a> AggParser<'a> {
                 "buckets_path" => buckets_path = Some(self.read_string()?),
                 "format" => format = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [cumulative_sum] aggregation"
-                    )));
+                    return Err(names::unknown_field(
+                        "cumulative_sum",
+                        other,
+                        &[&["buckets_path", "format"]],
+                    ));
                 }
             }
         }
@@ -3500,14 +3369,15 @@ impl<'a> AggParser<'a> {
                 "format" => format = Some(self.read_string()?),
                 "unit" => unit = Some(self.parse_derivative_unit()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [derivative] aggregation"
-                    )));
+                    return Err(self.unknown_key(other));
                 }
             }
         }
         let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev("[derivative] aggregation requires [buckets_path]")
+            names::parsing(format!(
+                "Missing required field [buckets_path] for derivative aggregation [{}]",
+                self.agg_name
+            ))
         })?;
         Ok(DerivativeSpec {
             buckets_path,
@@ -3552,14 +3422,15 @@ impl<'a> AggParser<'a> {
                     lag = v;
                 }
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [serial_diff] aggregation"
-                    )));
+                    return Err(self.unknown_key(other));
                 }
             }
         }
         let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev("[serial_diff] aggregation requires [buckets_path]")
+            names::parsing(format!(
+                "Missing required field [buckets_path] for derivative aggregation [{}]",
+                self.agg_name
+            ))
         })?;
         Ok(SerialDiffSpec {
             buckets_path,
@@ -3628,9 +3499,15 @@ impl<'a> AggParser<'a> {
                             }
                         }
                         other => {
-                            return Err(self.error_at_prev(format!(
-                                "unknown field [{other}] in [moving_fn.script]"
-                            )));
+                            return Err(names::nested_unknown_field(
+                                "moving_fn",
+                                "script",
+                                "script",
+                                other,
+                                &[&[
+                                    "source", "inline", "id", "stored", "lang", "options", "params",
+                                ]],
+                            ));
                         }
                     }
                 }
@@ -3690,9 +3567,18 @@ impl<'a> AggParser<'a> {
                 "script" => builtin = Some(self.parse_moving_fn_script(depth + 1)?),
                 "predict" => predict = Some(self.read_u64_value("predict")? as usize),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [moving_fn] aggregation"
-                    )));
+                    return Err(names::unknown_field(
+                        "moving_fn",
+                        other,
+                        &[&[
+                            "buckets_path",
+                            "script",
+                            "window",
+                            "shift",
+                            "format",
+                            "gap_policy",
+                        ]],
+                    ));
                 }
             }
         }
@@ -3815,9 +3701,17 @@ impl<'a> AggParser<'a> {
                     }
                 }
                 other => {
-                    return Err(
-                        self.error_at_prev(format!("[scripted_metric] unknown field [{other}]"))
-                    );
+                    return Err(names::unknown_field(
+                        "scripted_metric",
+                        other,
+                        &[&[
+                            "init_script",
+                            "map_script",
+                            "combine_script",
+                            "reduce_script",
+                            "params",
+                        ]],
+                    ));
                 }
             }
         }
@@ -3875,9 +3769,11 @@ impl<'a> AggParser<'a> {
                 "gap_policy" => gap_policy = self.parse_gap_policy("bucket_script")?,
                 "format" => format = Some(self.read_string()?),
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [bucket_script] aggregation"
-                    )));
+                    return Err(names::unknown_field(
+                        "bucket_script",
+                        other,
+                        &[&["buckets_path", "script", "format", "gap_policy"]],
+                    ));
                 }
             }
         }
@@ -3928,14 +3824,15 @@ impl<'a> AggParser<'a> {
                 }
                 "gap_policy" => gap_policy = self.parse_gap_policy("bucket_selector")?,
                 other => {
-                    return Err(self.error_at_prev(format!(
-                        "unknown field [{other}] in [bucket_selector] aggregation"
-                    )));
+                    return Err(self.unknown_key(other));
                 }
             }
         }
         let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev("[bucket_selector] aggregation requires [buckets_path]")
+            names::parsing(format!(
+                "Missing required field [buckets_path] for bucket_selector aggregation [{}]",
+                self.agg_name
+            ))
         })?;
         let script = script
             .ok_or_else(|| self.error_at_prev("[bucket_selector] aggregation requires [script]"))?;
@@ -4056,7 +3953,23 @@ impl<'a> AggParser<'a> {
                                     match opt_key.as_str() {
                                         "order" => order = self.parse_top_sort_order()?,
                                         "missing" => missing = Some(self.parse_top_sort_missing()?),
-                                        _ => self.skip_json_value(depth + 2)?,
+                                        other if field == "_score" => {
+                                            return Err(names::unknown_field(
+                                                "_score",
+                                                other,
+                                                &[&["order"]],
+                                            ));
+                                        }
+                                        other if names::FIELD_SORT.contains(&other) => {
+                                            return Err(names::unsupported("top_hits.sort", other));
+                                        }
+                                        other => {
+                                            return Err(names::unknown_field(
+                                                "field_sort",
+                                                other,
+                                                &[names::FIELD_SORT],
+                                            ));
+                                        }
                                     }
                                 }
                                 out.push(TopSortSpec {
@@ -4131,7 +4044,12 @@ impl<'a> AggParser<'a> {
                         "excludes" | "exclude" => {
                             excludes = self.read_string_or_string_array()?;
                         }
-                        _ => self.skip_json_value(depth + 1)?,
+                        _ => {
+                            let token = self.next_token_name();
+                            return Err(names::parsing(format!(
+                                "Unknown key for a {token} in [{k}]."
+                            )));
+                        }
                     }
                 }
                 Ok(TopHitsSourceSpec::Filter { includes, excludes })
@@ -4199,7 +4117,9 @@ impl<'a> AggParser<'a> {
                     spec.stored_fields = Some(self.read_string_or_string_array()?);
                 }
                 "docvalue_fields" => {
-                    spec.docvalue_fields = self.read_string_or_string_array()?;
+                    let raw = self.capture_raw(depth + 1)?;
+                    spec.docvalue_fields = docvalue_field_names(&raw);
+                    spec.docvalue_fields_raw = Some(raw);
                 }
                 "version" => spec.version = self.read_bool_value("top_hits.version")?,
                 "seq_no_primary_term" => {
@@ -4209,7 +4129,16 @@ impl<'a> AggParser<'a> {
                 "track_scores" => {
                     spec.track_scores = self.read_bool_value("top_hits.track_scores")?;
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                "explain" => spec.explain = self.read_bool_value("top_hits.explain")?,
+                "highlight" => spec.highlight = Some(self.capture_raw(depth + 1)?),
+                "script_fields" => spec.script_fields = Some(self.capture_raw(depth + 1)?),
+                "fields" => spec.fields = Some(self.capture_raw(depth + 1)?),
+                _ => {
+                    let token = self.next_token_name();
+                    return Err(names::parsing(format!(
+                        "Unknown key for a {token} in [{key}]."
+                    )));
+                }
             }
         }
         Ok(spec)
@@ -4273,7 +4202,13 @@ impl<'a> AggParser<'a> {
                         ));
                     }
                 },
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    return Err(names::unknown_field(
+                        "top_metrics",
+                        other,
+                        &[&["size", "sort", "metrics"]],
+                    ));
+                }
             }
         }
         if spec.metrics.is_empty() {
@@ -4306,7 +4241,13 @@ impl<'a> AggParser<'a> {
             if k == "field" {
                 field = Some(self.read_string()?);
             } else {
-                self.skip_json_value(depth + 1)?;
+                return Err(names::nested_unknown_field(
+                    "top_metrics",
+                    "metrics",
+                    "metrics",
+                    &k,
+                    &[&["field"]],
+                ));
             }
         }
         let field = field
@@ -4340,7 +4281,9 @@ impl<'a> AggParser<'a> {
                 "wrap_longitude" => {
                     wrap_longitude = self.read_bool_value("geo_bounds.wrap_longitude")?;
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    self.other_param("geo_bounds", other, &[VALUES_SOURCE, &["wrap_longitude"]])?;
+                }
             }
         }
         let field =
@@ -4374,7 +4317,7 @@ impl<'a> AggParser<'a> {
             if key == "field" {
                 field = Some(self.read_string()?);
             } else {
-                self.skip_json_value(depth + 1)?;
+                self.other_param("geo_centroid", &key, &[VALUES_SOURCE, SCRIPT])?;
             }
         }
         let field = field
@@ -4403,7 +4346,17 @@ impl<'a> AggParser<'a> {
             let key = self.read_string()?;
             self.expect_byte(b':', "':' in [matrix_stats]")?;
             match key.as_str() {
-                "fields" => spec.fields = self.read_string_array()?,
+                "fields" => spec.fields = self.read_string_or_string_array()?,
+                "format" => {
+                    self.read_string()?;
+                }
+                "value_type" | "script" => {
+                    let token = self.next_token_name();
+                    return Err(names::parsing(format!(
+                        "Unexpected token {token} [{key}] in [{}]. Multi-field aggregations do not support scripts.",
+                        self.agg_name
+                    )));
+                }
                 "mode" => {
                     let m = self.read_string()?;
                     spec.mode = match m.as_str() {
@@ -4443,7 +4396,13 @@ impl<'a> AggParser<'a> {
                         spec.missing.insert(fk, fv);
                     }
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    let token = self.next_token_name();
+                    return Err(names::parsing(format!(
+                        "Unexpected token {token} [{other}] in [{}].",
+                        self.agg_name
+                    )));
+                }
             }
         }
         if spec.fields.is_empty() {
@@ -4457,6 +4416,15 @@ impl<'a> AggParser<'a> {
         Ok(spec)
     }
 
+    /// Returns the JSON text of the next value and moves past it.
+    fn capture_raw(&mut self, depth: usize) -> QuorixResult<String> {
+        let _ = self.peek_ws();
+        let start = self.parser.offset();
+        self.skip_json_value(depth)?;
+        let end = self.parser.offset();
+        Ok(String::from_utf8_lossy(&self.input[start..end]).into_owned())
+    }
+
     fn capture_embedded_query(&mut self, depth: usize) -> QuorixResult<quorix_query::Query> {
         let _ = self.peek_ws();
         let start = self.parser.offset();
@@ -4465,82 +4433,80 @@ impl<'a> AggParser<'a> {
         quorix_query::parse_query_dsl_bytes(&self.input[start..end])
     }
 
-    fn parse_significance_heuristic(
-        &mut self,
-        field_label: &str,
-    ) -> QuorixResult<SignificanceHeuristic> {
-        let raw = self.read_string()?;
-        match raw.as_str() {
-            "jlh" => Ok(SignificanceHeuristic::Jlh),
-            "mutual_information" => Ok(SignificanceHeuristic::MutualInformation),
-            "chi_square" => Ok(SignificanceHeuristic::ChiSquare),
-            "gnd" => Ok(SignificanceHeuristic::Gnd),
-            "percentage" => Ok(SignificanceHeuristic::Percentage),
-            _ => Err(self.error_at_prev(format!(
-                "unsupported {field_label} heuristic [{raw}]; expected jlh, mutual_information, chi_square, gnd, or percentage"
-            ))),
-        }
-    }
-
-    fn parse_significance_heuristic_object(
-        &mut self,
-        field_label: &str,
-        depth: usize,
-    ) -> QuorixResult<SignificanceHeuristic> {
+    /// Reads the object of a significance heuristic, `name` being the key that holds it.
+    fn parse_heuristic(&mut self, name: &str, depth: usize) -> QuorixResult<SignificanceHeuristic> {
         self.check_depth(depth)?;
-        match self.peek_ws() {
-            Some(b'"') => self.parse_significance_heuristic(field_label),
-            Some(b'{') => {
-                self.parser.read.eat(1);
-                let mut found: Option<SignificanceHeuristic> = None;
-                let mut first = true;
-                loop {
-                    match self.peek_ws() {
-                        Some(b'}') => {
-                            self.parser.read.eat(1);
-                            break;
-                        }
-                        Some(b',') if !first => {
-                            self.parser.read.eat(1);
-                        }
-                        Some(b'"') if first => {}
-                        _ => return Err(self.error_at_prev(format!("invalid [{field_label}]"))),
-                    }
-                    first = false;
-                    let key = self.read_string()?;
-                    self.expect_byte(b':', "':' in heuristic object")?;
-                    match key.as_str() {
-                        "jlh" => {
-                            found = Some(SignificanceHeuristic::Jlh);
-                            self.skip_json_value(depth + 1)?;
-                        }
-                        "mutual_information" => {
-                            found = Some(SignificanceHeuristic::MutualInformation);
-                            self.skip_json_value(depth + 1)?;
-                        }
-                        "chi_square" => {
-                            found = Some(SignificanceHeuristic::ChiSquare);
-                            self.skip_json_value(depth + 1)?;
-                        }
-                        "gnd" => {
-                            found = Some(SignificanceHeuristic::Gnd);
-                            self.skip_json_value(depth + 1)?;
-                        }
-                        "percentage" => {
-                            found = Some(SignificanceHeuristic::Percentage);
-                            self.skip_json_value(depth + 1)?;
-                        }
-                        _ => {
-                            return Err(self.error_at_prev(format!(
-                                "unsupported {field_label} heuristic [{key}]"
-                            )));
-                        }
-                    }
-                }
-                Ok(found.unwrap_or(SignificanceHeuristic::Jlh))
-            }
-            _ => Err(self.error_at_prev(format!("expected string or object for [{field_label}]"))),
+        if self.peek_ws() != Some(b'{') {
+            let token = self.next_token_name();
+            return Err(names::unknown_field_text(&format!(
+                "[{name}] Expected START_OBJECT but was: {token}"
+            )));
         }
+        self.parser.read.eat(1);
+        let nxy = matches!(name, "mutual_information" | "chi_square");
+        let mut include_negatives = false;
+        let mut background_is_superset = true;
+        let mut script: Option<quorix_query::ScriptSpec> = None;
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error_at_prev(format!("invalid [{name}] object"))),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match (name, key.as_str()) {
+                ("mutual_information" | "chi_square", "include_negatives") => {
+                    include_negatives = self.read_bool_value("include_negatives")?;
+                }
+                ("mutual_information" | "chi_square" | "gnd", "background_is_superset") => {
+                    background_is_superset = self.read_bool_value("background_is_superset")?;
+                }
+                ("script_heuristic", "script") => {
+                    script = Some(self.parse_script_spec("script_heuristic", depth + 1)?);
+                }
+                _ => {
+                    let declared: &[&str] = match name {
+                        "mutual_information" | "chi_square" => {
+                            &["include_negatives", "background_is_superset"]
+                        }
+                        "gnd" => &["background_is_superset"],
+                        "script_heuristic" => &["script"],
+                        _ => &[],
+                    };
+                    return Err(names::unknown_field(name, &key, &[declared]));
+                }
+            }
+        }
+        let _ = nxy;
+        Ok(match name {
+            "mutual_information" => SignificanceHeuristic::MutualInformation {
+                include_negatives,
+                background_is_superset,
+            },
+            "chi_square" => SignificanceHeuristic::ChiSquare {
+                include_negatives,
+                background_is_superset,
+            },
+            "gnd" => SignificanceHeuristic::Gnd {
+                background_is_superset,
+            },
+            "percentage" => SignificanceHeuristic::Percentage,
+            "script_heuristic" => SignificanceHeuristic::Script(script.ok_or_else(|| {
+                QuorixError::IllegalArgument {
+                    reason: "Required [script]".to_owned(),
+                }
+            })?),
+            _ => SignificanceHeuristic::Jlh,
+        })
     }
 
     fn parse_multi_terms_body(&mut self, depth: usize) -> QuorixResult<MultiTermsSpec> {
@@ -4607,7 +4573,30 @@ impl<'a> AggParser<'a> {
                             match ik.as_str() {
                                 "field" => item.field = self.read_string()?,
                                 "missing" => item.missing = Some(self.parse_terms_missing()?),
-                                _ => self.skip_json_value(depth + 1)?,
+                                "value_type" => {
+                                    self.read_string()?;
+                                }
+                                other => {
+                                    const ITEM: &[&str] = &[
+                                        "field",
+                                        "missing",
+                                        "script",
+                                        "time_zone",
+                                        "value_type",
+                                        "format",
+                                        "exclude",
+                                    ];
+                                    if ITEM.contains(&other) {
+                                        return Err(names::unsupported("multi_terms", other));
+                                    }
+                                    return Err(names::nested_unknown_field(
+                                        "multi_terms",
+                                        "terms",
+                                        "field_config",
+                                        other,
+                                        &[ITEM],
+                                    ));
+                                }
                             }
                         }
                         if item.field.is_empty() {
@@ -4647,7 +4636,22 @@ impl<'a> AggParser<'a> {
                         }
                     };
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    return Err(names::unknown_field(
+                        "multi_terms",
+                        other,
+                        &[&[
+                            "terms",
+                            "show_term_doc_count_error",
+                            "shard_size",
+                            "min_doc_count",
+                            "shard_min_doc_count",
+                            "size",
+                            "order",
+                            "collect_mode",
+                        ]],
+                    ));
+                }
             }
         }
         if spec.terms.is_empty() {
@@ -4689,7 +4693,16 @@ impl<'a> AggParser<'a> {
                 "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "missing" => spec.missing = Some(self.parse_terms_missing()?),
-                _ => self.skip_json_value(depth + 1)?,
+                other => self.other_param(
+                    "rare_terms",
+                    other,
+                    &[
+                        VALUES_SOURCE,
+                        FORMAT,
+                        SCRIPT,
+                        &["max_doc_count", "include", "exclude", "precision"],
+                    ],
+                )?,
             }
         }
         if spec.field.is_empty() {
@@ -4749,27 +4762,38 @@ impl<'a> AggParser<'a> {
                     spec.shard_min_doc_count =
                         Some(self.read_u64_value("significant_terms.shard_min_doc_count")?)
                 }
-                "heuristic" => {
-                    spec.heuristic =
-                        self.parse_significance_heuristic_object("significant_terms", depth + 1)?
-                }
-                "jlh" | "mutual_information" | "chi_square" | "gnd" | "percentage" => {
-                    spec.heuristic = match key.as_str() {
-                        "jlh" => SignificanceHeuristic::Jlh,
-                        "mutual_information" => SignificanceHeuristic::MutualInformation,
-                        "chi_square" => SignificanceHeuristic::ChiSquare,
-                        "gnd" => SignificanceHeuristic::Gnd,
-                        "percentage" => SignificanceHeuristic::Percentage,
-                        _ => unreachable!(),
-                    };
-                    self.skip_json_value(depth + 1)?;
+                "jlh" | "mutual_information" | "chi_square" | "gnd" | "percentage"
+                | "script_heuristic" => {
+                    spec.heuristic = self.parse_heuristic(&key, depth + 1)?;
                 }
                 "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "background_filter" => {
                     spec.background_filter = Some(self.capture_embedded_query(depth + 1)?)
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                "execution_hint" => {
+                    self.read_string()?;
+                }
+                other => self.other_param(
+                    "significant_terms",
+                    other,
+                    &[
+                        VALUES_SOURCE,
+                        FORMAT,
+                        SCRIPT,
+                        names::HEURISTICS,
+                        &[
+                            "shard_size",
+                            "min_doc_count",
+                            "shard_min_doc_count",
+                            "size",
+                            "execution_hint",
+                            "background_filter",
+                            "include",
+                            "exclude",
+                        ],
+                    ],
+                )?,
             }
         }
         if spec.field.is_empty() {
@@ -4828,7 +4852,6 @@ impl<'a> AggParser<'a> {
                     spec.filter_duplicate_text =
                         self.read_bool_value("significant_text.filter_duplicate_text")?
                 }
-                "analyzer" => spec.analyzer = self.read_string()?,
                 "size" => spec.size = self.read_u64_value("significant_text.size")? as usize,
                 "shard_size" => {
                     spec.shard_size =
@@ -4841,27 +4864,36 @@ impl<'a> AggParser<'a> {
                     spec.shard_min_doc_count =
                         Some(self.read_u64_value("significant_text.shard_min_doc_count")?)
                 }
-                "heuristic" => {
-                    spec.heuristic =
-                        self.parse_significance_heuristic_object("significant_text", depth + 1)?
-                }
-                "jlh" | "mutual_information" | "chi_square" | "gnd" | "percentage" => {
-                    spec.heuristic = match key.as_str() {
-                        "jlh" => SignificanceHeuristic::Jlh,
-                        "mutual_information" => SignificanceHeuristic::MutualInformation,
-                        "chi_square" => SignificanceHeuristic::ChiSquare,
-                        "gnd" => SignificanceHeuristic::Gnd,
-                        "percentage" => SignificanceHeuristic::Percentage,
-                        _ => unreachable!(),
-                    };
-                    self.skip_json_value(depth + 1)?;
+                "jlh" | "mutual_information" | "chi_square" | "gnd" | "percentage"
+                | "script_heuristic" => {
+                    spec.heuristic = self.parse_heuristic(&key, depth + 1)?;
                 }
                 "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "background_filter" => {
                     spec.background_filter = Some(self.capture_embedded_query(depth + 1)?)
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    return Err(names::unknown_field(
+                        "significant_text",
+                        other,
+                        &[
+                            names::HEURISTICS,
+                            &[
+                                "shard_size",
+                                "min_doc_count",
+                                "shard_min_doc_count",
+                                "size",
+                                "field",
+                                "source_fields",
+                                "filter_duplicate_text",
+                                "background_filter",
+                                "include",
+                                "exclude",
+                            ],
+                        ],
+                    ));
+                }
             }
         }
         if spec.field.is_empty() {
@@ -4875,6 +4907,7 @@ impl<'a> AggParser<'a> {
         self.expect_byte(b'{', "object start '{' for adjacency_matrix")?;
         let mut filters = std::collections::BTreeMap::new();
         let mut separator = DEFAULT_ADJACENCY_MATRIX_SEPARATOR.to_owned();
+        let mut show_only_intersecting = false;
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -4919,7 +4952,16 @@ impl<'a> AggParser<'a> {
                     }
                 }
                 "separator" => separator = self.read_string()?,
-                _ => self.skip_json_value(depth + 1)?,
+                "show_only_intersecting" => {
+                    show_only_intersecting = self.read_bool_value("show_only_intersecting")?;
+                }
+                other => {
+                    return Err(names::unknown_field(
+                        "adjacency_matrix",
+                        other,
+                        &[&["separator", "filters", "show_only_intersecting"]],
+                    ));
+                }
             }
         }
         if filters.len() > MAX_ADJACENCY_MATRIX_FILTERS {
@@ -4930,7 +4972,11 @@ impl<'a> AggParser<'a> {
                 ),
             });
         }
-        Ok(AdjacencyMatrixSpec { filters, separator })
+        Ok(AdjacencyMatrixSpec {
+            filters,
+            separator,
+            show_only_intersecting,
+        })
     }
 
     fn skip_empty_object_body(&mut self, agg_type: &str, depth: usize) -> QuorixResult<()> {
@@ -5199,7 +5245,7 @@ impl<'a> AggParser<'a> {
                             "missing_bucket" => {
                                 missing_bucket = self.read_bool_value("missing_bucket")?;
                             }
-                            _ => self.skip_json_value(depth + 1)?,
+                            other => self.composite_other("terms", other, &[])?,
                         }
                     }
                     let field = field.ok_or_else(|| {
@@ -5244,7 +5290,7 @@ impl<'a> AggParser<'a> {
                             "missing_bucket" => {
                                 missing_bucket = self.read_bool_value("missing_bucket")?;
                             }
-                            _ => self.skip_json_value(depth + 1)?,
+                            other => self.composite_other("histogram", other, &["interval"])?,
                         }
                     }
                     let field = field.ok_or_else(|| {
@@ -5329,7 +5375,18 @@ impl<'a> AggParser<'a> {
                             "missing_bucket" => {
                                 missing_bucket = self.read_bool_value("missing_bucket")?;
                             }
-                            _ => self.skip_json_value(depth + 1)?,
+                            other => self.composite_other(
+                                "date_histogram",
+                                other,
+                                &[
+                                    "format",
+                                    "interval",
+                                    "calendar_interval",
+                                    "fixed_interval",
+                                    "offset",
+                                    "time_zone",
+                                ],
+                            )?,
                         }
                     }
                     let field = field.ok_or_else(|| {
@@ -5409,7 +5466,11 @@ impl<'a> AggParser<'a> {
                             "missing_bucket" => {
                                 missing_bucket = self.read_bool_value("missing_bucket")?;
                             }
-                            _ => self.skip_json_value(depth + 1)?,
+                            other => self.composite_other(
+                                "geotile_grid",
+                                other,
+                                &["precision", "bounds"],
+                            )?,
                         }
                     }
                     let field = field.ok_or_else(|| {
@@ -5526,7 +5587,13 @@ impl<'a> AggParser<'a> {
                     }
                     after_key = Some(map);
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    return Err(names::unknown_field(
+                        "composite",
+                        other,
+                        &[&["sources", "size", "after"]],
+                    ));
+                }
             }
         }
         if sources.is_empty() {
@@ -5621,7 +5688,7 @@ impl<'a> AggParser<'a> {
                         ));
                     }
                 },
-                _ => self.skip_json_value(depth + 1)?,
+                other => return Err(self.unknown_key(other)),
             }
         }
         // A custom `other_bucket_key` enables the other bucket on its own.
@@ -5655,7 +5722,7 @@ impl<'a> AggParser<'a> {
             self.expect_byte(b':', "missing")?;
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
-                _ => self.skip_json_value(depth + 1)?,
+                other => self.other_param("missing", other, &[VALUES_SOURCE, FORMAT, SCRIPT])?,
             }
         }
         let field = field.ok_or_else(|| self.error_at_prev("missing [field] in [missing] agg"))?;
@@ -5685,7 +5752,12 @@ impl<'a> AggParser<'a> {
                     let v = self.read_u64_value("shard_size")?;
                     shard_size = Some(v as usize);
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => {
+                    return Err(names::parsing(format!(
+                        "Unsupported property \"{other}\" for aggregation \"{}",
+                        self.agg_name
+                    )));
+                }
             }
         }
         if shard_size == Some(0) {
@@ -5733,7 +5805,15 @@ impl<'a> AggParser<'a> {
                     max_docs_per_value = Some(v as usize);
                 }
                 "execution_hint" => execution_hint = Some(self.read_string()?),
-                _ => self.skip_json_value(depth + 1)?,
+                other => self.other_param(
+                    "diversified_sampler",
+                    other,
+                    &[
+                        VALUES_SOURCE,
+                        SCRIPT,
+                        &["shard_size", "max_docs_per_value", "execution_hint"],
+                    ],
+                )?,
             }
         }
         if shard_size == Some(0) {
@@ -5779,7 +5859,7 @@ impl<'a> AggParser<'a> {
             self.expect_byte(b':', "geo_distance")?;
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
-                "origin" => {
+                "origin" | "center" | "point" | "por" => {
                     origin = Some(self.parse_geo_point_value("geo_distance.origin", depth + 1)?);
                 }
                 "unit" => {
@@ -5837,7 +5917,11 @@ impl<'a> AggParser<'a> {
                                 "key" => rkey = Some(self.read_string()?),
                                 "from" => from = Some(self.read_f64_value("from")?),
                                 "to" => to = Some(self.read_f64_value("to")?),
-                                _ => self.skip_json_value(depth + 1)?,
+                                other => {
+                                    return Err(names::parsing(format!(
+                                        "Failed to parse object: unknown field [{other}] found"
+                                    )));
+                                }
                             }
                         }
                         ranges.push(GeoDistanceRangeEntry {
@@ -5847,7 +5931,24 @@ impl<'a> AggParser<'a> {
                         });
                     }
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                other => self.other_param(
+                    "geo_distance",
+                    other,
+                    &[
+                        VALUES_SOURCE,
+                        SCRIPT,
+                        &[
+                            "keyed",
+                            "ranges",
+                            "origin",
+                            "center",
+                            "point",
+                            "por",
+                            "unit",
+                            "distance_type",
+                        ],
+                    ],
+                )?,
             }
         }
         let field =
@@ -5976,7 +6077,14 @@ impl<'a> AggParser<'a> {
                     shard_size = Some(ss);
                 }
                 "bounds" => bounds = Some(self.parse_geo_grid_bounds(depth + 1)?),
-                _ => self.skip_json_value(depth + 1)?,
+                other => self.other_param(
+                    agg_type,
+                    other,
+                    &[
+                        VALUES_SOURCE,
+                        &["precision", "size", "shard_size", "bounds"],
+                    ],
+                )?,
             }
         }
         let field =
@@ -5987,21 +6095,24 @@ impl<'a> AggParser<'a> {
 
 type ParsedGeoGridParams = (String, u8, usize, Option<i64>, Option<GeoGridBounds>);
 
-fn ensure_single_agg_type(
-    existing: &Option<AggKind>,
-    agg_name: &str,
-    new_type: &str,
-    input: &[u8],
-    offset: usize,
-) -> QuorixResult<()> {
-    if existing.is_some() {
-        return Err(parsing_error(
-            input,
-            offset.saturating_sub(1),
-            format!(
-                "Found two aggregation type definitions in [{agg_name}]: second was [{new_type}]"
-            ),
-        ));
-    }
-    Ok(())
+/// Field names of a `docvalue_fields` value: strings or `{field, format}` objects.
+fn docvalue_field_names(raw: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let entries = match value {
+        serde_json::Value::Array(items) => items,
+        other => vec![other],
+    };
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            serde_json::Value::String(name) => Some(name.clone()),
+            serde_json::Value::Object(obj) => obj
+                .get("field")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        })
+        .collect()
 }

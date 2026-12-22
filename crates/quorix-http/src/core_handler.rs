@@ -36,10 +36,10 @@ use crate::sax::{
     parse_document_dedup,
 };
 use crate::search_dsl::{
-    ParsedSearch, apply_typed_keys_to_aggregations, inject_top_hits_index_in_aggregations,
-    parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
-    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response, write_hits,
-    write_msearch_error, write_search_response,
+    ParsedSearch, TopHitsExtras, apply_typed_keys_to_aggregations, enrich_top_hits_in_aggregations,
+    inject_top_hits_index_in_aggregations, parse_count_request_with_limit, parse_msearch_items,
+    parse_search_request_with_limit, rewrite_stored_scripts_in_body, source_filter_from_params,
+    write_count_response, write_hits, write_msearch_error, write_search_response,
 };
 use crate::server::{
     FullBytesBody, HttpHandler, HttpRequestContext, error_envelope_response, error_response,
@@ -1850,6 +1850,110 @@ impl SearchRun<'_> {
         Ok(())
     }
 
+    /// Runs the normal search over the documents a `top_hits` aggregation returned, so its hits
+    /// get highlights, explanations, script fields, formatted fields and versions from the same
+    /// code as the hits of the search itself. The scope and security context are those of the
+    /// request.
+    fn top_hits_extras(
+        &self,
+        request: &SearchRequest,
+        spec: &quorix_agg::TopHitsSpec,
+        ids: &[String],
+    ) -> QuorixResult<TopHitsExtras> {
+        let raw = |text: &Option<String>| {
+            text.as_deref()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+        };
+        let mut found = TopHitsExtras::new();
+        let chunk = request.max_result_window.clamp(1, 1000);
+        let mut unique: Vec<&String> = ids.iter().collect();
+        unique.sort();
+        unique.dedup();
+        for part in unique.chunks(chunk) {
+            let mut body = serde_json::json!({
+                "size": part.len(),
+                "_source": false,
+                "track_total_hits": false,
+                "version": spec.version,
+                "seq_no_primary_term": spec.seq_no_primary_term,
+                "explain": spec.explain,
+            });
+            for (key, value) in [
+                ("highlight", raw(&spec.highlight)),
+                ("script_fields", raw(&spec.script_fields)),
+                ("fields", raw(&spec.fields)),
+                ("docvalue_fields", raw(&spec.docvalue_fields_raw)),
+            ] {
+                if let Some(value) = value {
+                    body[key] = value;
+                }
+            }
+            let parsed = parse_search_request_with_limit(
+                body.to_string().as_bytes(),
+                &BTreeMap::new(),
+                self.engine.bool_max_clause_count(),
+            )?;
+            let mut inner = hit_request(&parsed);
+            inner.index_name.clone_from(&request.index_name);
+            inner.derived.clone_from(&request.derived);
+            inner.max_result_window = request.max_result_window;
+            let in_ids = quorix_query::parse_query_dsl(
+                &serde_json::json!({"ids": {"values": part}}).to_string(),
+            )?;
+            // Highlights and explanations are computed for the query of the search.
+            let (must, filter) = if self.parsed.has_query {
+                (vec![request.query.clone()], vec![in_ids])
+            } else {
+                (Vec::new(), vec![request.query.clone(), in_ids])
+            };
+            inner.query = Query::Bool(quorix_query::BoolQuery {
+                must,
+                filter,
+                should: Vec::new(),
+                must_not: Vec::new(),
+                minimum_should_match: None,
+                boost: 1.0,
+            });
+            let run = SearchRun {
+                parsed: &parsed,
+                named_queries: &[],
+                ..*self
+            };
+            let page = run.execute(&inner, None, false, keep_result)?;
+            let mut bytes = Vec::with_capacity(256);
+            write_hits(&mut bytes, &page.result, true);
+            let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
+                QuorixError::Internal {
+                    reason: format!("failed to render top hits: {err}"),
+                    caused_by: None,
+                }
+            })?;
+            let Some(items) = hits.get("hits").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                let Some(id) = item.get("_id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let mut extra = serde_json::Map::new();
+                for key in [
+                    "highlight",
+                    "fields",
+                    "_explanation",
+                    "_version",
+                    "_seq_no",
+                    "_primary_term",
+                ] {
+                    if let Some(value) = item.get(key) {
+                        extra.insert(key.to_owned(), value.clone());
+                    }
+                }
+                found.insert(id.to_owned(), extra);
+            }
+        }
+        Ok(found)
+    }
+
     /// Limits a result to the first `limit` matching documents.
     fn terminate_after(
         &self,
@@ -2155,6 +2259,9 @@ pub(crate) fn run_search(
     }
     if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
         *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;
+        *json = enrich_top_hits_in_aggregations(json, tree, &mut |_, spec, ids| {
+            run.top_hits_extras(&request, spec, ids)
+        })?;
         if typed_keys {
             *json = apply_typed_keys_to_aggregations(json, tree)?;
         }

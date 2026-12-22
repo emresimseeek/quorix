@@ -396,17 +396,17 @@ fn significant_terms_all_five_heuristics_and_background_filter() {
     // Verify pure heuristic formulas across all 5 modes.
     for h in [
         SignificanceHeuristic::Jlh,
-        SignificanceHeuristic::MutualInformation,
-        SignificanceHeuristic::ChiSquare,
-        SignificanceHeuristic::Gnd,
+        SignificanceHeuristic::mutual_information(),
+        SignificanceHeuristic::chi_square(),
+        SignificanceHeuristic::gnd(),
         SignificanceHeuristic::Percentage,
     ] {
-        let score = compute_significance_score(h, 3, 4, 4, 100);
+        let score = compute_significance_score(&h, 3, 4, 4, 100).unwrap();
         assert!(
             score > 0.0 && score.is_finite(),
             "heuristic {h:?} => {score}"
         );
-        assert_eq!(compute_significance_score(h, 0, 4, 4, 100), 0.0);
+        assert!(compute_significance_score(&h, 0, 4, 4, 100).unwrap() <= 0.0);
     }
 
     let seg = build_segment(3, &sample_docs(), None);
@@ -426,7 +426,7 @@ fn significant_terms_all_five_heuristics_and_background_filter() {
                         "field": "category",
                         "min_doc_count": 1,
                         "size": 5,
-                        "heuristic": "{h_name}",
+                        "{h_name}": {{}},
                         "background_filter": {{
                             "term": {{ "region": "us" }}
                         }}
@@ -469,6 +469,61 @@ fn significant_terms_all_five_heuristics_and_background_filter() {
         );
         assert!(res.buckets[0].sub_aggs.contains_key("avg_price"));
     }
+}
+
+#[test]
+fn significance_heuristic_scores_follow_the_reference_formulas() {
+    // subset 3 of 4 documents, superset 4 of 100: JLH = (0.75 - 0.04) * (0.75 / 0.04).
+    let jlh = compute_significance_score(&SignificanceHeuristic::Jlh, 3, 4, 4, 100).expect("jlh");
+    assert!((jlh - (0.75 - 0.04) * (0.75 / 0.04)).abs() < 1e-9, "{jlh}");
+    // Percentage is the share of the superset that is in the subset.
+    let pct = compute_significance_score(&SignificanceHeuristic::Percentage, 3, 4, 4, 100)
+        .expect("percentage");
+    assert!((pct - 0.75).abs() < 1e-9, "{pct}");
+    // A subset that is larger than its superset is rejected unless the background is no superset.
+    let strict = SignificanceHeuristic::mutual_information();
+    let err = compute_significance_score(&strict, 5, 10, 3, 100).expect_err("not a superset");
+    assert!(
+        err.to_string().contains("subsetFreq > supersetFreq"),
+        "{err}"
+    );
+    let loose = SignificanceHeuristic::MutualInformation {
+        include_negatives: false,
+        background_is_superset: false,
+    };
+    assert!(compute_significance_score(&loose, 5, 10, 3, 100).is_ok());
+}
+
+#[test]
+fn aggregation_parameters_are_checked_like_opensearch() {
+    let err = parse_aggs(r#"{"a":{"terms":{"field":"f","sise":3}}}"#).expect_err("typo");
+    assert!(
+        err.to_string()
+            .contains("[terms] unknown field [sise] did you mean [size]?"),
+        "{err}"
+    );
+    let err = parse_aggs(r#"{"a":{"nope":{"field":"f"}}}"#).expect_err("unknown type");
+    assert!(
+        err.to_string().contains("Unknown aggregation type [nope]"),
+        "{err}"
+    );
+    let err =
+        parse_aggs(r#"{"a":{"terms":{"field":"f"},"max":{"field":"f"}}}"#).expect_err("two types");
+    assert!(
+        err.to_string()
+            .contains("Found two aggregation type definitions in [a]"),
+        "{err}"
+    );
+    let tree = parse_aggs(
+        r#"{"a":{"significant_terms":{"field":"f","mutual_information":{"include_negatives":true,"background_is_superset":false}}}}"#,
+    )
+    .expect("heuristic parameters");
+    assert!(tree.get("a").is_some());
+    let tree = parse_aggs(
+        r#"{"a":{"adjacency_matrix":{"filters":{"x":{"match_all":{}}},"show_only_intersecting":true}}}"#,
+    )
+    .expect("show_only_intersecting");
+    assert!(tree.get("a").is_some());
 }
 
 #[test]

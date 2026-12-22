@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use quorix_agg::{AggKind, AggTree, MetricAggSpec, PercentileMethod, parse_aggs_bytes};
+use quorix_agg::{
+    AggKind, AggTree, MetricAggSpec, PercentileMethod, TopHitsSpec, parse_aggs_bytes,
+};
 use quorix_common::{CausedBy, OpenSearchErrorEnvelope, QuorixError, QuorixResult};
 use quorix_query::{
     GeoDistanceType, GeoDistanceUnit, GeoPoint, Query, SliceQuery, TotalHitsRelation,
@@ -2222,6 +2224,155 @@ fn inject_top_hits_index_in_object(
             }
         }
     }
+}
+
+/// Calls `visit` with the value of every `top_hits` aggregation of `obj`, once per bucket.
+/// `path` names the aggregation by the names of its ancestors, like `by_tag>top`.
+fn visit_top_hits(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    tree: &AggTree,
+    path: &str,
+    visit: &mut dyn FnMut(&str, &TopHitsSpec, &mut serde_json::Value),
+) {
+    for (name, value) in obj.iter_mut() {
+        let Some(spec) = tree.get(name) else {
+            continue;
+        };
+        let here = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("{path}>{name}")
+        };
+        if let AggKind::Metric(MetricAggSpec::TopHits(top)) = &spec.kind {
+            visit(&here, top, value);
+            continue;
+        }
+        if spec.sub_aggs.is_empty() {
+            continue;
+        }
+        let serde_json::Value::Object(inner) = value else {
+            continue;
+        };
+        match inner.get_mut("buckets") {
+            Some(serde_json::Value::Array(items)) => {
+                for bucket in items
+                    .iter_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    visit_top_hits(bucket, &spec.sub_aggs, &here, visit);
+                }
+            }
+            Some(serde_json::Value::Object(map)) => {
+                for bucket in map
+                    .values_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    visit_top_hits(bucket, &spec.sub_aggs, &here, visit);
+                }
+            }
+            Some(_) => {}
+            None => visit_top_hits(inner, &spec.sub_aggs, &here, visit),
+        }
+    }
+}
+
+/// Hit data the search layer computed for one `top_hits` aggregation, by document id.
+pub type TopHitsExtras =
+    std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>;
+
+/// Looks up the extras of the hits of one `top_hits` aggregation.
+pub type TopHitsResolver<'a> =
+    dyn FnMut(&str, &TopHitsSpec, &[String]) -> QuorixResult<TopHitsExtras> + 'a;
+
+/// Adds what only the search layer can compute (highlights, explanations, script fields,
+/// formatted fields, versions) to the hits of every `top_hits` aggregation. `resolve` gets the
+/// aggregation path, its options and the ids of all its hits.
+pub fn enrich_top_hits_in_aggregations(
+    json: &str,
+    tree: &AggTree,
+    resolve: &mut TopHitsResolver<'_>,
+) -> QuorixResult<String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to parse aggregations JSON for top_hits: {err}"),
+            caused_by: None,
+        })?;
+    let serde_json::Value::Object(obj) = &mut value else {
+        return Ok(json.to_owned());
+    };
+    let mut wanted: std::collections::BTreeMap<String, (TopHitsSpec, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    visit_top_hits(obj, tree, "", &mut |path, spec, agg| {
+        if !spec.needs_search_layer() {
+            return;
+        }
+        let Some(hits) = agg
+            .get("hits")
+            .and_then(|h| h.get("hits"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            return;
+        };
+        let entry = wanted
+            .entry(path.to_owned())
+            .or_insert_with(|| (spec.clone(), Vec::new()));
+        entry.1.extend(
+            hits.iter()
+                .filter_map(|hit| hit.get("_id").and_then(serde_json::Value::as_str))
+                .map(str::to_owned),
+        );
+    });
+    if wanted.is_empty() {
+        return Ok(json.to_owned());
+    }
+    let mut extras: std::collections::BTreeMap<String, TopHitsExtras> =
+        std::collections::BTreeMap::new();
+    for (path, (spec, ids)) in &wanted {
+        extras.insert(path.clone(), resolve(path, spec, ids)?);
+    }
+    visit_top_hits(obj, tree, "", &mut |path, spec, agg| {
+        let Some(found) = extras.get(path) else {
+            return;
+        };
+        let Some(hits) = agg
+            .get_mut("hits")
+            .and_then(|h| h.get_mut("hits"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        for hit in hits.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            let Some(id) = hit.get("_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(extra) = found.get(id) else {
+                continue;
+            };
+            if !spec.version {
+                hit.remove("_version");
+            }
+            if !spec.seq_no_primary_term {
+                hit.remove("_seq_no");
+                hit.remove("_primary_term");
+            }
+            for (key, item) in extra {
+                if key == "fields"
+                    && let (Some(serde_json::Value::Object(have)), serde_json::Value::Object(add)) =
+                        (hit.get_mut("fields"), item)
+                {
+                    for (k, v) in add {
+                        have.insert(k.clone(), v.clone());
+                    }
+                    continue;
+                }
+                hit.insert(key.clone(), item.clone());
+            }
+        }
+    });
+    serde_json::to_string(&value).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to serialize top_hits aggregations JSON: {err}"),
+        caused_by: None,
+    })
 }
 
 /// Ensures every sub-hit emitted by a `top_hits` aggregation carries `"_index"`.

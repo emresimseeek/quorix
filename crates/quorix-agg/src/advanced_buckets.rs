@@ -325,79 +325,239 @@ where
     per_seg
 }
 
-/// Computes all 5 OpenSearch significance heuristics.
-#[must_use]
-pub fn compute_significance_score(
-    heuristic: SignificanceHeuristic,
-    fg_count: u64,
-    fg_size: u64,
-    bg_count: u64,
-    bg_size: u64,
-) -> f64 {
-    if fg_count == 0 || fg_size == 0 || bg_count == 0 || bg_size == 0 {
-        return 0.0;
+/// Why the frequencies of a significance score are not usable.
+fn check_frequencies(
+    subset_freq: u64,
+    subset_size: u64,
+    superset_freq: u64,
+    superset_size: u64,
+    name: &str,
+) -> QuorixResult<()> {
+    if subset_freq > subset_size {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("subsetFreq > subsetSize, in {name}"),
+        });
     }
-    let fg = fg_count as f64;
-    let fg_n = fg_size as f64;
-    let bg = bg_count as f64;
-    let bg_n = bg_size as f64;
-    let fg_pct = fg / fg_n;
-    let bg_pct = bg / bg_n;
+    if superset_freq > superset_size {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("supersetFreq > supersetSize, in {name}"),
+        });
+    }
+    Ok(())
+}
 
-    let raw = match heuristic {
-        SignificanceHeuristic::Jlh => (fg_pct - bg_pct) * (fg_pct / bg_pct),
-        SignificanceHeuristic::MutualInformation => {
-            if fg_pct <= bg_pct {
-                0.0
-            } else {
-                let p_fg = fg_n / bg_n;
-                let p_bg = bg / bg_n;
-                let p_joint = fg / bg_n;
-                if p_joint > 0.0 && p_fg > 0.0 && p_bg > 0.0 {
-                    (p_joint * (p_joint / (p_fg * p_bg)).log2()).max(0.0)
-                } else {
-                    0.0
-                }
-            }
-        }
-        SignificanceHeuristic::ChiSquare => {
-            if fg_pct <= bg_pct {
-                0.0
-            } else {
-                let a = fg;
-                let b = (bg - fg).max(0.0);
-                let c = (fg_n - fg).max(0.0);
-                let d = (bg_n - fg_n - bg + fg).max(0.0);
-                let denom = (a + b) * (c + d) * (a + c) * (b + d);
-                if denom <= 0.0 {
-                    0.0
-                } else {
-                    bg_n * (a * d - b * c).powi(2) / denom
-                }
-            }
-        }
-        SignificanceHeuristic::Gnd => {
-            if fg_pct <= bg_pct {
-                0.0
-            } else {
-                let log_fg = fg_n.ln();
-                let log_bg = bg.ln();
-                let log_n = bg_n.ln();
-                let log_both = fg.ln();
-                let max_ab = log_fg.max(log_bg);
-                let min_ab = log_fg.min(log_bg);
-                let denom = log_n - min_ab;
-                if denom <= 0.0 {
-                    0.0
-                } else {
-                    (1.0 - (max_ab - log_both) / denom).clamp(0.0, 1.0)
-                }
-            }
-        }
-        SignificanceHeuristic::Percentage => fg / bg,
-    };
+const BACKGROUND_NOT_SUPERSET_HINT: &str = ", does your background filter not include all documents in the bucket? If so and it is intentional, set \"background_is_superset\": false";
 
-    if raw.is_finite() { raw } else { 0.0 }
+/// Document counts of the classes a term and a subset split the documents into.
+struct Frequencies {
+    n00: f64,
+    n01: f64,
+    n10: f64,
+    n11: f64,
+    n0_: f64,
+    n1_: f64,
+    n_0: f64,
+    n_1: f64,
+    n: f64,
+}
+
+fn nxy_frequencies(
+    subset_freq: u64,
+    subset_size: u64,
+    superset_freq: u64,
+    superset_size: u64,
+    background_is_superset: bool,
+    name: &str,
+) -> QuorixResult<Frequencies> {
+    check_frequencies(subset_freq, subset_size, superset_freq, superset_size, name)?;
+    let to_i = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    let (sf, ss, pf, ps) = (
+        to_i(subset_freq),
+        to_i(subset_size),
+        to_i(superset_freq),
+        to_i(superset_size),
+    );
+    let f = |v: i64| v as f64;
+    if background_is_superset {
+        let hint = |what: &str| QuorixError::IllegalArgument {
+            reason: format!("{what}{BACKGROUND_NOT_SUPERSET_HINT}"),
+        };
+        if sf > pf {
+            return Err(hint("subsetFreq > supersetFreq"));
+        }
+        if ss > ps {
+            return Err(hint("subsetSize > supersetSize"));
+        }
+        if pf - sf > ps - ss {
+            return Err(hint(
+                "supersetFreq - subsetFreq > supersetSize - subsetSize",
+            ));
+        }
+        Ok(Frequencies {
+            n00: f(ps - pf - (ss - sf)),
+            n01: f(ss - sf),
+            n10: f(pf - sf),
+            n11: f(sf),
+            n0_: f(ps - pf),
+            n1_: f(pf),
+            n_0: f(ps - ss),
+            n_1: f(ss),
+            n: f(ps),
+        })
+    } else {
+        Ok(Frequencies {
+            n00: f(ps - pf),
+            n01: f(ss - sf),
+            n10: f(pf),
+            n11: f(sf),
+            n0_: f(ps - pf + ss - sf),
+            n1_: f(pf + sf),
+            n_0: f(ps),
+            n_1: f(ss),
+            n: f(ps + ss),
+        })
+    }
+}
+
+/// One cell of the mutual information sum, `0` where the counts are (nearly) zero.
+fn mutual_information_term(nxy: f64, nx_: f64, n_y: f64, n: f64) -> f64 {
+    let numerator = (n * nxy).abs();
+    let denominator = (nx_ * n_y).abs();
+    let factor = (nxy / n).abs();
+    if numerator < 1.0e-7 && factor < 1.0e-7 {
+        0.0
+    } else {
+        factor * (numerator / denominator).ln()
+    }
+}
+
+/// Scores a term with a significance heuristic, as OpenSearch does.
+///
+/// `subset_*` count the foreground, `superset_*` the background. A score that is not above
+/// zero (including `-inf`) means the term is not significant.
+pub fn compute_significance_score(
+    heuristic: &SignificanceHeuristic,
+    subset_freq: u64,
+    subset_size: u64,
+    superset_freq: u64,
+    superset_size: u64,
+) -> QuorixResult<f64> {
+    match heuristic {
+        SignificanceHeuristic::Jlh => {
+            check_frequencies(
+                subset_freq,
+                subset_size,
+                superset_freq,
+                superset_size,
+                "JLHScore",
+            )?;
+            if subset_size == 0 || superset_size == 0 {
+                return Ok(0.0);
+            }
+            let superset_freq = superset_freq.max(1);
+            let subset_probability = subset_freq as f64 / subset_size as f64;
+            let superset_probability = superset_freq as f64 / superset_size as f64;
+            let absolute_change = subset_probability - superset_probability;
+            if absolute_change <= 0.0 {
+                return Ok(0.0);
+            }
+            Ok(absolute_change * (subset_probability / superset_probability))
+        }
+        SignificanceHeuristic::Percentage => {
+            check_frequencies(
+                subset_freq,
+                subset_size,
+                superset_freq,
+                superset_size,
+                "PercentageScore",
+            )?;
+            if superset_freq == 0 {
+                return Ok(0.0);
+            }
+            Ok(subset_freq as f64 / superset_freq as f64)
+        }
+        SignificanceHeuristic::MutualInformation {
+            include_negatives,
+            background_is_superset,
+        } => {
+            let q = nxy_frequencies(
+                subset_freq,
+                subset_size,
+                superset_freq,
+                superset_size,
+                *background_is_superset,
+                "MutualInformation",
+            )?;
+            let mut score = (mutual_information_term(q.n00, q.n0_, q.n_0, q.n)
+                + mutual_information_term(q.n01, q.n0_, q.n_1, q.n)
+                + mutual_information_term(q.n10, q.n1_, q.n_0, q.n)
+                + mutual_information_term(q.n11, q.n1_, q.n_1, q.n))
+                / std::f64::consts::LN_2;
+            if score.is_nan() {
+                score = f64::NEG_INFINITY;
+            }
+            if !include_negatives && q.n11 / q.n_1 < q.n10 / q.n_0 {
+                score = f64::NEG_INFINITY;
+            }
+            Ok(score)
+        }
+        SignificanceHeuristic::ChiSquare {
+            include_negatives,
+            background_is_superset,
+        } => {
+            let q = nxy_frequencies(
+                subset_freq,
+                subset_size,
+                superset_freq,
+                superset_size,
+                *background_is_superset,
+                "ChiSquare",
+            )?;
+            if !include_negatives && q.n11 / q.n_1 < q.n10 / q.n_0 {
+                return Ok(f64::NEG_INFINITY);
+            }
+            Ok(q.n * (q.n11 * q.n00 - q.n01 * q.n10).powf(2.0) / (q.n_1 * q.n1_ * q.n0_ * q.n_0))
+        }
+        SignificanceHeuristic::Gnd {
+            background_is_superset,
+        } => {
+            let q = nxy_frequencies(
+                subset_freq,
+                subset_size,
+                superset_freq,
+                superset_size,
+                *background_is_superset,
+                "GND",
+            )?;
+            let (fx, fy, fxy, n) = (q.n1_, q.n_1, q.n11, q.n);
+            if fxy == 0.0 {
+                return Ok(0.0);
+            }
+            if fx == fy && fx == fxy {
+                return Ok(1.0);
+            }
+            let score = (fx.ln().max(fy.ln()) - fxy.ln()) / (n.ln() - fx.ln().min(fy.ln()));
+            Ok((-score).exp())
+        }
+        SignificanceHeuristic::Script(script) => {
+            let to_i =
+                |v: u64| quorix_query::ScriptParam::Int(i64::try_from(v).unwrap_or(i64::MAX));
+            let mut compiled = quorix_query::CompiledSearchScript::compile(
+                script,
+                quorix_painless::ScriptContext::Aggs,
+            )?;
+            let params = [
+                ("_subset_freq".to_owned(), to_i(subset_freq)),
+                ("_subset_size".to_owned(), to_i(subset_size)),
+                ("_superset_freq".to_owned(), to_i(superset_freq)),
+                ("_superset_size".to_owned(), to_i(superset_size)),
+            ];
+            let value = compiled.eval_with_params(&params, None)?;
+            value.as_f64().ok_or_else(|| QuorixError::IllegalArgument {
+                reason: "script_heuristic must return a number".to_owned(),
+            })
+        }
+    }
 }
 
 // ============================================================================
@@ -1072,9 +1232,8 @@ where
         if fg_c < min_doc {
             continue;
         }
-        let bg_c = bg_counts.get(&k).copied().unwrap_or(0).max(fg_c);
-        let eff_bg_total = bg_total.max(fg_total);
-        let score = compute_significance_score(spec.heuristic, fg_c, fg_total, bg_c, eff_bg_total);
+        let bg_c = bg_counts.get(&k).copied().unwrap_or(0);
+        let score = compute_significance_score(&spec.heuristic, fg_c, fg_total, bg_c, bg_total)?;
         // Terms that are not over-represented in the foreground score <= 0 and are dropped.
         if score > 0.0 {
             scored.push((k, fg_c, bg_c, score));
@@ -1503,15 +1662,14 @@ fn finalize_significant_text(
         }
     }
 
-    let eff_bg_total = prep.bg_total.max(prep.fg_total);
     let mut scored: Vec<(String, u64, u64, f64)> = Vec::new();
     for (term, fg_c) in fg_counts {
         if fg_c < min_doc {
             continue;
         }
-        let bg_c = bg_counts.get(&term).copied().unwrap_or(0).max(fg_c);
+        let bg_c = bg_counts.get(&term).copied().unwrap_or(0);
         let score =
-            compute_significance_score(spec.heuristic, fg_c, prep.fg_total, bg_c, eff_bg_total);
+            compute_significance_score(&spec.heuristic, fg_c, prep.fg_total, bg_c, prep.bg_total)?;
         if score > 0.0 {
             scored.push((term, fg_c, bg_c, score));
         }
@@ -1728,18 +1886,20 @@ where
             matched.dedup();
             for (pos, &i) in matched.iter().enumerate() {
                 // Single-filter bucket.
-                let single_key = filter_names[i].to_owned();
-                if let Some(c) = counts.get_mut(&single_key) {
-                    *c += 1;
-                } else {
-                    tracker.reserve((single_key.len() as u64).saturating_add(48))?;
-                    counts.insert(single_key.clone(), 1);
-                }
-                if !sub_aggs.is_empty() {
-                    bucket_docs
-                        .entry(single_key)
-                        .or_insert_with(|| vec![Vec::new(); segments.len()])[seg_idx]
-                        .push(doc_id);
+                if !spec.show_only_intersecting {
+                    let single_key = filter_names[i].to_owned();
+                    if let Some(c) = counts.get_mut(&single_key) {
+                        *c += 1;
+                    } else {
+                        tracker.reserve((single_key.len() as u64).saturating_add(48))?;
+                        counts.insert(single_key.clone(), 1);
+                    }
+                    if !sub_aggs.is_empty() {
+                        bucket_docs
+                            .entry(single_key)
+                            .or_insert_with(|| vec![Vec::new(); segments.len()])[seg_idx]
+                            .push(doc_id);
+                    }
                 }
 
                 // Pairwise intersection buckets (`i < j`).

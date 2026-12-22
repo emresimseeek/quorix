@@ -562,20 +562,63 @@ impl RareTermsSpec {
 }
 
 /// Statistical scoring heuristic for `significant_terms` and `significant_text`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignificanceHeuristic {
     /// JLH score `(fg_pct - bg_pct) * (fg_pct / bg_pct)` (OpenSearch default).
     #[default]
     Jlh,
     /// Mutual information heuristic.
-    MutualInformation,
+    MutualInformation {
+        /// Keep terms that are less frequent in the foreground than in the rest.
+        include_negatives: bool,
+        /// Whether the background contains the foreground (the default).
+        background_is_superset: bool,
+    },
     /// Pearson chi-square statistic.
-    ChiSquare,
+    ChiSquare {
+        /// Keep terms that are less frequent in the foreground than in the rest.
+        include_negatives: bool,
+        /// Whether the background contains the foreground (the default).
+        background_is_superset: bool,
+    },
     /// Google Normalized Distance (`GND`).
-    Gnd,
+    Gnd {
+        /// Whether the background contains the foreground (the default).
+        background_is_superset: bool,
+    },
     /// Simple foreground / background ratio (`fg_count / bg_count`).
     Percentage,
+    /// Painless script over `_subset_freq`, `_subset_size`, `_superset_freq` and `_superset_size`.
+    Script(quorix_query::ScriptSpec),
+}
+
+impl SignificanceHeuristic {
+    /// `mutual_information` with the defaults of OpenSearch.
+    #[must_use]
+    pub const fn mutual_information() -> Self {
+        Self::MutualInformation {
+            include_negatives: false,
+            background_is_superset: true,
+        }
+    }
+
+    /// `chi_square` with the defaults of OpenSearch.
+    #[must_use]
+    pub const fn chi_square() -> Self {
+        Self::ChiSquare {
+            include_negatives: false,
+            background_is_superset: true,
+        }
+    }
+
+    /// `gnd` with the defaults of OpenSearch.
+    #[must_use]
+    pub const fn gnd() -> Self {
+        Self::Gnd {
+            background_is_superset: true,
+        }
+    }
 }
 
 /// Specification for the `significant_terms` bucket aggregation.
@@ -735,6 +778,9 @@ pub struct AdjacencyMatrixSpec {
     /// Key separator joining pairs of matching filter names (default `"&"`).
     #[serde(default = "default_adjacency_separator")]
     pub separator: String,
+    /// Return only the buckets of intersecting filters, not those of single filters.
+    #[serde(default)]
+    pub show_only_intersecting: bool,
 }
 
 fn default_adjacency_separator() -> String {
@@ -748,6 +794,7 @@ impl AdjacencyMatrixSpec {
         Self {
             filters,
             separator: default_adjacency_separator(),
+            show_only_intersecting: false,
         }
     }
 }
@@ -1556,6 +1603,35 @@ pub struct TopHitsSpec {
     /// Track scores even when sorting on fields.
     #[serde(default)]
     pub track_scores: bool,
+    /// Explain the score of every hit.
+    #[serde(default)]
+    pub explain: bool,
+    /// Raw `highlight` object, applied by the search layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<String>,
+    /// Raw `script_fields` object, applied by the search layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_fields: Option<String>,
+    /// Raw `fields` array, applied by the search layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<String>,
+    /// Raw `docvalue_fields` array (entries may carry a `format`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docvalue_fields_raw: Option<String>,
+}
+
+impl TopHitsSpec {
+    /// The hits need data that only the search layer can compute.
+    #[must_use]
+    pub const fn needs_search_layer(&self) -> bool {
+        self.explain
+            || self.highlight.is_some()
+            || self.script_fields.is_some()
+            || self.fields.is_some()
+            || self.docvalue_fields_raw.is_some()
+            || self.version
+            || self.seq_no_primary_term
+    }
 }
 
 const fn default_top_hits_size() -> usize {
@@ -1574,6 +1650,11 @@ impl Default for TopHitsSpec {
             version: false,
             seq_no_primary_term: false,
             track_scores: false,
+            explain: false,
+            highlight: None,
+            script_fields: None,
+            fields: None,
+            docvalue_fields_raw: None,
         }
     }
 }

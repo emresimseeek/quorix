@@ -8,6 +8,7 @@ pub mod ast;
 pub mod cardinality;
 pub mod composite;
 pub mod executor;
+pub(crate) mod field_names;
 pub mod geo_buckets;
 pub mod geo_matrix;
 pub mod histogram;
