@@ -618,3 +618,22 @@ fn unknown_highlight_options_are_rejected() {
     assert!(parse_highlight_request(r#"{"fields":{"body":{"max_analyzed_offset":5}}}"#).is_err());
     assert!(parse_highlight_request(r#"{"encoder":"html","fields":{"body":{}}}"#).is_ok());
 }
+
+#[test]
+fn quoted_query_string_phrases_mark_only_phrase_matches() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let query = parse_query_dsl(
+        r#"{"query_string":{"query":"\"quick fox\" OR lazy","default_field":"body"}}"#,
+    )
+    .unwrap();
+    let request = parse_highlight_request(r#"{"fields":{"body":{"type":"plain"}}}"#).unwrap();
+    let frags =
+        quorix_query::highlight_field("body", "Quick FOX quick fox QUICK", &query, &request, &ctx)
+            .unwrap();
+    assert_eq!(
+        frags,
+        ["<em>Quick</em> <em>FOX</em> <em>quick</em> <em>fox</em> QUICK"]
+    );
+}

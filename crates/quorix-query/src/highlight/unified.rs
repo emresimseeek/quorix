@@ -55,6 +55,7 @@ fn following(b: &[i64], offset: i64) -> i64 {
 }
 
 struct Scanner<'a> {
+    bounded: bool,
     main: &'a [i64],
     inner: &'a [i64],
     /// Offsets right after a paragraph mark: a passage never grows across them.
@@ -68,6 +69,12 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     fn preceding(&mut self, offset: i64) -> i64 {
+        if !self.bounded {
+            self.inner_start = preceding(self.main, offset);
+            let end = following(self.main, offset - 1);
+            self.inner_end = if end == -1 { i64::MAX } else { end };
+            return self.inner_start;
+        }
         if offset > self.window_start && offset < self.window_end {
             self.inner_start = self.inner_end;
             self.inner_end = self.window_end;
@@ -160,12 +167,13 @@ fn score(
 pub(super) fn select_bounded(
     text: &str,
     spans: &[HighlightSpan],
+    scanner_kind: BoundaryScanner,
     fragment_size: usize,
     max_passages: usize,
     order: HighlightOrder,
 ) -> Vec<ScoredPassage> {
     let content_len = i64::from(utf16_len(text));
-    let main = boundaries_u16(text, BoundaryScanner::Sentence);
+    let main = boundaries_u16(text, scanner_kind);
     let inner = boundaries_u16(text, BoundaryScanner::Word);
     if main.is_empty() || inner.is_empty() {
         return Vec::new();
@@ -178,7 +186,10 @@ pub(super) fn select_bounded(
             hard_breaks.push(units);
         }
     }
+    // Words and sentences without a size limit are cut at the plain breaks.
+    let bounded = scanner_kind == BoundaryScanner::Sentence && fragment_size > 0;
     let mut scanner = Scanner {
+        bounded,
         main: &main,
         inner: &inner,
         hard_breaks,

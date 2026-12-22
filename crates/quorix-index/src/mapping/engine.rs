@@ -896,11 +896,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 match (existing.field_type, node) {
                     (
                         FieldType::RankFeatures,
-                        SaxNode::Number(_) | SaxNode::Str(_) | SaxNode::Bool(_),
+                        SaxNode::Number(_) | SaxNode::Str(_) | SaxNode::Bool(_) | SaxNode::Null,
                     ) => {
                         let got = match node {
                             SaxNode::Number(_) => "VALUE_NUMBER",
                             SaxNode::Str(_) => "VALUE_STRING",
+                            SaxNode::Null => "VALUE_NULL",
                             _ => "VALUE_BOOLEAN",
                         };
                         return Err(mapper_err(

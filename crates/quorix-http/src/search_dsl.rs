@@ -1514,7 +1514,7 @@ fn apply_body(
                                 return Err(illegal("Required [field]"));
                             }
                             for entry in obj.iter() {
-                                if !matches!(entry.key, "field" | "format" | "include_unmapped") {
+                                if !matches!(entry.key, "field" | "format") {
                                     return Err(parse_err(format!(
                                         "[fields] unknown field [{}]",
                                         entry.key

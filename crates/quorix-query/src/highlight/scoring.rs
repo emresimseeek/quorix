@@ -97,12 +97,12 @@ pub fn select_passages(
     }
 
     if highlight_type == HighlightType::Unified
-        && scanner == BoundaryScanner::Sentence
-        && fragment_size > 0
+        && matches!(scanner, BoundaryScanner::Sentence | BoundaryScanner::Word)
     {
         return super::unified::select_bounded(
             text,
             spans,
+            scanner,
             fragment_size,
             number_of_fragments,
             order,
