@@ -215,6 +215,7 @@ impl SingleNodeEngine {
             rec.primary_term,
             rec.global_checkpoint,
             rec.wal_records,
+            false,
         )
     }
 

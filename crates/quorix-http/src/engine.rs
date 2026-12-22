@@ -6499,6 +6499,8 @@ impl SingleNodeEngine {
         } else {
             self.run_bulk_chunks(target, inputs, workers)
         };
+        // Numbers that failed writes consumed become no-ops.
+        self.record_burned_seq_nos(&target.shard);
         // Join failure safety: ensure outcomes align 1:1 with inputs.
         if outcomes.len() != inputs.len() {
             outcomes.resize_with(inputs.len(), || {

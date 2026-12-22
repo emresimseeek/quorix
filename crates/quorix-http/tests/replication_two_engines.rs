@@ -314,3 +314,42 @@ fn global_checkpoint_only_rises_and_stays_below_local() {
         before
     );
 }
+
+/// Accepts every write and sends nothing: only makes an engine keep its operations.
+struct KeepOnly;
+
+impl ReplicationHook for KeepOnly {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait: Option<&str>,
+    ) -> QuorixResult<WritePermit> {
+        Ok(WritePermit {
+            term: 1,
+            guard: Box::new(()),
+        })
+    }
+
+    fn replicate(&self, _batch: OpBatch) -> QuorixResult<ShardAck> {
+        Ok(ShardAck::single())
+    }
+}
+
+#[test]
+fn copy_keeps_the_same_operations_as_the_primary_for_every_delivery() {
+    for (seed, delivery) in [Delivery::Plain, Delivery::Twice, Delivery::ReversedSingles]
+        .into_iter()
+        .enumerate()
+    {
+        let pair = pair(delivery);
+        pair.copy
+            .set_replication_hook(Arc::new(KeepOnly))
+            .expect("hook");
+        run_ops(&pair.primary, 21 + seed as u64, 200, 10);
+        let primary_ops = pair.primary.ops_above(&pair.primary_uuid, -1).expect("ops");
+        let copy_ops = pair.copy.ops_above(&pair.copy_uuid, -1).expect("ops");
+        assert!(!primary_ops.is_empty());
+        assert_eq!(primary_ops, copy_ops);
+    }
+}

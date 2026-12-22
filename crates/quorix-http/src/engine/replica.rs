@@ -479,16 +479,18 @@ impl SingleNodeEngine {
             let (items, nested) = self.prepare_replica_items(&shard, ops)?;
             let wal_ops: Vec<ReplicatedOp> = items.iter().map(|item| item.op.clone()).collect();
             self.append_wal_ops(&shard, term, &wal_ops)?;
-            if nested {
-                self.apply_nested_items(&shard, items)?;
-            } else {
-                self.apply_replica_items(&shard, items)?;
-            }
+            // The operations are in the log now, so a restart applies them even when this call
+            // fails halfway; a copy that is promoted later must hand them out in either case.
             if self.replication_hook.get().is_some() {
                 let mut retained = shard.repl.lock_retained();
                 for op in wal_ops {
                     retained.insert(op);
                 }
+            }
+            if nested {
+                self.apply_nested_items(&shard, items)?;
+            } else {
+                self.apply_replica_items(&shard, items)?;
             }
         }
         if refresh {
@@ -762,8 +764,9 @@ impl SingleNodeEngine {
     /// `ops` are the records of the WAL files that were kept, in the order of the log. Of
     /// several records with one sequence number the last wins (a no-op after the record of a
     /// write that failed). A record whose version is `0` comes from an older release: its
-    /// version is recomputed. On a node without a replication hook the holes that remain
-    /// (numbers taken and never logged before a crash) count as completed.
+    /// version is recomputed. With `complete_holes` the holes that remain (numbers taken and
+    /// never logged before a crash) count as completed; only a node that has no other copy may
+    /// ask for it, because on a copy a hole is an operation that has not arrived yet.
     pub fn finish_recovery(
         &self,
         index: &str,
@@ -771,6 +774,7 @@ impl SingleNodeEngine {
         primary_term: u64,
         global_checkpoint: Option<i64>,
         ops: Vec<ReplicatedOp>,
+        complete_holes: bool,
     ) -> QuorixResult<()> {
         let shard = self.shard(index)?;
         let vmap = shard.pool.live_version_map();
@@ -813,7 +817,7 @@ impl SingleNodeEngine {
                 self.replay_op(&shard, &op)?;
             }
         }
-        if self.replication_hook.get().is_none() {
+        if complete_holes {
             vmap.complete_holes();
         }
         Ok(())

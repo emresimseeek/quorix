@@ -1019,9 +1019,14 @@ impl DwptPool {
                     .mark_seq_no_completed(committed.seq_no);
             }
             Err(err) => {
-                // Mark seq_no completed so checkpoint cannot stall on a failed local append.
-                self.live_version_map
-                    .mark_seq_no_completed(committed.seq_no);
+                // The number is consumed without an operation: completing it keeps the
+                // checkpoint from stalling, and the caller records it as a no-op.
+                if forced.is_some() {
+                    self.live_version_map
+                        .mark_seq_no_completed(committed.seq_no);
+                } else {
+                    self.burn_seq_no(committed.seq_no);
+                }
                 drop(checkout);
                 drop(_doc_lock);
                 return Err(err);

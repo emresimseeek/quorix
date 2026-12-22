@@ -226,6 +226,7 @@ impl QuorixNode {
                 rec.primary_term,
                 rec.global_checkpoint,
                 rec.wal_records,
+                !clustered,
             )?;
             recovered_indices += 1;
         }
