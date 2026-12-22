@@ -43,9 +43,9 @@ impl WriteForwardService {
             .ok_or_else(|| QuorixError::IllegalArgument {
                 reason: "a write needs an index".to_owned(),
             })?;
-        let uuid = index.uuid().map_err(|err| QuorixError::IllegalArgument {
-            reason: err.reason,
-        })?;
+        let uuid = index
+            .uuid()
+            .map_err(|err| QuorixError::IllegalArgument { reason: err.reason })?;
         let name = index.name.clone();
         match self.trackers.get(&uuid) {
             Some(tracker) if tracker.phase() != Phase::Idle => {}

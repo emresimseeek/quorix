@@ -72,7 +72,10 @@ pub fn check_lease(core: &ClusterCore, lease: Duration) -> QuorixResult<()> {
     let metrics = core.metrics();
     let held = if metrics.current_leader == Some(core.raft_id) {
         metrics.membership_config.membership().voter_ids().count() <= 1
-            || lease_holds(metrics.last_quorum_acked.as_ref().map(|at| at.elapsed()), lease)
+            || lease_holds(
+                metrics.last_quorum_acked.as_ref().map(|at| at.elapsed()),
+                lease,
+            )
     } else {
         lease_holds(
             age_of_contact(core.raft.last_leader_contact_ms(), now_unix_ms()),

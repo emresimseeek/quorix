@@ -64,7 +64,11 @@ pub async fn send_frames(
     timeout: Duration,
 ) -> Result<ApplyReply, CopyCallError> {
     let empty: [Vec<Op>; 1] = [Vec::new()];
-    let frames = if frames.is_empty() { &empty[..] } else { frames };
+    let frames = if frames.is_empty() {
+        &empty[..]
+    } else {
+        frames
+    };
     let mut last = None;
     let mut buffered = false;
     for (position, frame) in frames.iter().enumerate() {
@@ -114,14 +118,21 @@ mod tests {
         assert_eq!(frames.len(), 4);
         let seqs: Vec<u64> = frames.iter().flatten().map(|op| op.seq_no).collect();
         assert_eq!(seqs, (0..10).collect::<Vec<u64>>());
-        assert!(frames.iter().all(|frame| !frame.is_empty() && frame.len() <= 3));
+        assert!(
+            frames
+                .iter()
+                .all(|frame| !frame.is_empty() && frame.len() <= 3)
+        );
     }
 
     #[test]
     fn a_single_large_operation_is_a_frame_of_its_own() {
         let ops = vec![op(0, 10), op(1, 10_000), op(2, 10)];
         let frames = split_frames(&ops, 1000);
-        assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1, 1]);
+        assert_eq!(
+            frames.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
     }
 
     #[test]

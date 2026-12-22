@@ -134,7 +134,10 @@ impl Replicator {
     ) -> QuorixResult<ShardAck> {
         let index = batch.index.clone();
         if tracker.phase() != Phase::Active {
-            return Err(unconfirmed(&index, "this node is no longer the active primary"));
+            return Err(unconfirmed(
+                &index,
+                "this node is no longer the active primary",
+            ));
         }
         // Read after the local write: a copy that starts its recovery from now on either is in
         // this set or finds the operation in the commit it copies.
@@ -345,7 +348,9 @@ impl ReplicationHook for Replicator {
         let Some(tracker) = self.trackers.get(uuid) else {
             return Err(not_primary(index));
         };
-        let wanted = wait_for_active_shards.map(ActiveShards::parse).transpose()?;
+        let wanted = wait_for_active_shards
+            .map(ActiveShards::parse)
+            .transpose()?;
         let guard = tracker
             .begin_write(self.settings.write_timeout)
             .map_err(|refusal| refusal.into_error(index))?;
@@ -364,7 +369,10 @@ impl ReplicationHook for Replicator {
         // A batch of no-ops for burned sequence numbers can come for an index that this request
         // did not write to; it needs no permit, only an active tracker.
         let Some(tracker) = self.trackers.get(&batch.uuid) else {
-            return Err(unconfirmed(&batch.index, "this node has no tracker for the index"));
+            return Err(unconfirmed(
+                &batch.index,
+                "this node has no tracker for the index",
+            ));
         };
         if let Ok(checkpoints) = self.engine.checkpoints(&batch.uuid) {
             tracker.record_primary_checkpoint(checkpoints.local);

@@ -10,7 +10,7 @@ use quorix_transport::{CallClass, NodeCallError};
 
 use super::calls::{CallSpec, call_collect};
 use super::repl_wire::{
-    ApplyReply, ApplyRequest, Answer, CheckpointsReply, CheckpointsRequest, Fault, FaultKind,
+    Answer, ApplyReply, ApplyRequest, CheckpointsReply, CheckpointsRequest, Fault, FaultKind,
     MAX_OPS_ANSWER_BYTES, MAX_SMALL_ANSWER_BYTES, METHOD_RECOVERY_FINALIZE, METHOD_RECOVERY_READ,
     METHOD_RECOVERY_RELEASE, METHOD_RECOVERY_START, METHOD_REPLICA_APPLY,
     METHOD_REPLICA_CHECKPOINTS, METHOD_REPLICA_OPS, METHOD_WRITE_OPS, OpsReply, OpsRequest,

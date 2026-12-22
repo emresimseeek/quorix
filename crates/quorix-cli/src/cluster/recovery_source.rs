@@ -215,10 +215,7 @@ impl<T: Clone> Sources<T> {
                 }
                 alive
             });
-            table
-                .values()
-                .map(|entry| entry.last_used + idle)
-                .min()
+            table.values().map(|entry| entry.last_used + idle).min()
         };
         for (tracker, target) in dropped {
             tracker.cancel_recovering_target(&target);
@@ -339,7 +336,8 @@ impl RecoveryService {
                 if sources.lock().get(&id).is_none() {
                     return;
                 }
-                let wait = earliest.map_or(SOURCE_IDLE_EXPIRY, |at| at.saturating_duration_since(now));
+                let wait =
+                    earliest.map_or(SOURCE_IDLE_EXPIRY, |at| at.saturating_duration_since(now));
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     changed = versions.changed() => {

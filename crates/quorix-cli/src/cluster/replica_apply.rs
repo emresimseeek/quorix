@@ -96,7 +96,9 @@ impl Applier for EngineApplier {
         } = job;
         let had_ops = !ops.is_empty();
         let empty_for_recovery = !had_ops && self.engine.is_recovering(&uuid);
-        let checkpoints = self.engine.apply_replicated_ops(&uuid, term, ops, refresh)?;
+        let checkpoints = self
+            .engine
+            .apply_replicated_ops(&uuid, term, ops, refresh)?;
         let buffered = empty_for_recovery || (had_ops && is_buffer_answer(&checkpoints));
         if buffered {
             return Ok(Applied {
@@ -314,9 +316,12 @@ mod tests {
     async fn a_newer_state_is_followed_again_before_the_next_try() {
         let (tx, mut rx) = watch::channel(5u64);
         // The first follow brings a newer state, as the leader does while a write waits.
-        let applier = scripted(vec![Err(missing()), Err(missing()), Ok(done())], move || {
-            tx.send_replace(6);
-        });
+        let applier = scripted(
+            vec![Err(missing()), Err(missing()), Ok(done())],
+            move || {
+                tx.send_replace(6);
+            },
+        );
         let applied = apply_with_state(&applier, &mut rx, None, job(), far())
             .await
             .expect("applied");

@@ -20,14 +20,16 @@ use quorix_storage::{AlignedBufPool, NativeStorageIo, ReactorConfig};
 
 use crate::cluster::boot;
 use crate::cluster::discovery::same_description;
-use crate::cluster::engine_port::{EnginePort, RealEngine, restore_local_index, without_other_copies};
+use crate::cluster::engine_port::{
+    EnginePort, RealEngine, restore_local_index, without_other_copies,
+};
 use crate::cluster::forward::ForwardingHandler;
 use crate::cluster::identity::{DataDirLock, load_or_create_node_id, write_atomic};
 use crate::cluster::loopback::LocalHttp;
 use crate::cluster::repl_rpc::Replication;
 use crate::cluster::runtime::ClusterRuntime;
-use crate::cluster::state_loop::StateListener;
 use crate::cluster::service::CoreClusterService;
+use crate::cluster::state_loop::StateListener;
 use crate::config::{HotReloadableTlsConfig, NodeConfig, format_bytes, metadata_state_dir};
 use crate::logging::NodeLogger;
 use crate::storage_backend::{DEFAULT_WAL_SEGMENT_BYTES, DiskNodePersistence};
@@ -364,8 +366,10 @@ impl QuorixNode {
                 .set(LocalHttp::new(internal.local_addr(), secret));
             internal_server = Some(internal.start(Arc::clone(&handler)));
             core.set_http_addr(local_addr);
-            let port: Arc<dyn EnginePort> =
-                Arc::new(RealEngine::new(Arc::clone(&engine), Arc::clone(&persistence)));
+            let port: Arc<dyn EnginePort> = Arc::new(RealEngine::new(
+                Arc::clone(&engine),
+                Arc::clone(&persistence),
+            ));
             let replication = Arc::new(Replication::build(
                 Arc::clone(core),
                 Arc::clone(&engine),

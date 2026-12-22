@@ -58,10 +58,7 @@ impl OperationPermits {
     pub(crate) fn acquire_shared(&self) -> SharedPermit<'_> {
         let mut state = self.lock();
         while state.exclusive || state.exclusive_waiting > 0 {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|p| p.into_inner());
+            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
         state.shared += 1;
         SharedPermit { permits: self }
@@ -195,7 +192,10 @@ mod tests {
         // The thread registers its wish under the lock; wait for that state, not for time.
         let guard = Instant::now();
         while permits.lock().exclusive_waiting == 0 {
-            assert!(guard.elapsed() < Duration::from_secs(60), "the thread never waited");
+            assert!(
+                guard.elapsed() < Duration::from_secs(60),
+                "the thread never waited"
+            );
             std::thread::yield_now();
         }
         assert!(permits.try_shared().is_none());

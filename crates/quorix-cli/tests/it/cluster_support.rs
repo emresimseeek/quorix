@@ -474,9 +474,8 @@ impl Cluster {
 
     /// Creates an index with one shard.
     pub async fn create(&self, via: &str, index: &str, replicas: u32) {
-        let body = format!(
-            r#"{{"settings":{{"number_of_shards":1,"number_of_replicas":{replicas}}}}}"#
-        );
+        let body =
+            format!(r#"{{"settings":{{"number_of_shards":1,"number_of_replicas":{replicas}}}}}"#);
         let reply = self.http(via, "PUT", &format!("/{index}"), &body).await;
         assert_eq!(reply.status, 200, "{}", reply.body);
     }
@@ -490,15 +489,15 @@ impl Cluster {
     }
 
     /// What the copy on `name` holds for `id`: version, sequence number, term and source.
-    pub fn doc_on(
-        &self,
-        name: &str,
-        index: &str,
-        id: &str,
-    ) -> Option<(u64, i64, u64, Vec<u8>)> {
+    pub fn doc_on(&self, name: &str, index: &str, id: &str) -> Option<(u64, i64, u64, Vec<u8>)> {
         let engine = self.node(name).engine().expect("engine");
         let snap = engine.get_doc(index, id, true, false).ok()??;
-        Some((snap.version, snap.seq_no, snap.primary_term, snap.source.to_vec()))
+        Some((
+            snap.version,
+            snap.seq_no,
+            snap.primary_term,
+            snap.source.to_vec(),
+        ))
     }
 
     /// Checks that every listed node holds the same version of each id, or none of them holds

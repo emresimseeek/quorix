@@ -143,6 +143,11 @@ struct Inner {
     recovering: BTreeMap<NodeId, RecoveringCopy>,
     /// Copies failed with `CopyFailed` whose state does not show it yet.
     failed: BTreeSet<NodeId>,
+    /// Copies whose recovery was cancelled after it had started: they may have missed an
+    /// operation that was acknowledged, so the state must not list them in sync.
+    lost: BTreeSet<NodeId>,
+    /// Copies the state lists in sync although they are in `lost`; `CopyFailed` is still due.
+    pending_failures: BTreeSet<NodeId>,
     primary_local: i64,
     global: i64,
     epoch: u64,
@@ -162,6 +167,8 @@ impl Inner {
             in_sync: BTreeMap::new(),
             recovering: BTreeMap::new(),
             failed: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            pending_failures: BTreeSet::new(),
             primary_local: NO_CHECKPOINT,
             global: NO_CHECKPOINT,
             epoch: 0,
@@ -192,11 +199,23 @@ impl Inner {
         self.in_sync.clear();
         self.recovering.clear();
         self.failed.clear();
+        self.lost.clear();
+        self.pending_failures.clear();
     }
 
     /// Takes the copies of `alloc` over, keeping what is known about the ones that stay.
     fn sync_copies(&mut self, alloc: &IndexAllocation, me: &NodeId) {
         self.failed.retain(|node| alloc.in_sync.contains(node));
+        // A copy that lost an operation while its recovery was committed must not count as in
+        // sync; it is failed again and recovers from files.
+        for node in &alloc.in_sync {
+            if self.lost.remove(node) {
+                self.failed.insert(node.clone());
+                self.pending_failures.insert(node.clone());
+            }
+        }
+        self.pending_failures
+            .retain(|node| alloc.in_sync.contains(node));
         let mut in_sync = BTreeMap::new();
         for node in &alloc.in_sync {
             if node == me || self.failed.contains(node) {
@@ -535,6 +554,8 @@ impl ShardTracker {
         if copy.phase == RecoveryPhase::Started {
             return Ok(copy.since_epoch);
         }
+        // The copy starts from files again, so nothing it missed before matters.
+        inner.lost.remove(node);
         inner.epoch += 1;
         let epoch = inner.epoch;
         if let Some(copy) = inner.recovering.get_mut(node) {
@@ -549,11 +570,25 @@ impl ShardTracker {
     /// It stays listed and starts again with [`Self::add_recovering_target`].
     pub fn cancel_recovering_target(&self, node: &NodeId) {
         let mut inner = self.lock();
+        let mut was_started = false;
         if let Some(copy) = inner.recovering.get_mut(node) {
+            was_started = copy.phase == RecoveryPhase::Started;
             copy.phase = RecoveryPhase::Listed;
             copy.local_checkpoint = NO_CHECKPOINT;
         }
+        if was_started {
+            inner.lost.insert(node.clone());
+        }
         self.touch(&mut inner);
+    }
+
+    /// Copies that the state lists in sync although they missed an operation: the caller commits
+    /// `CopyFailed` for each. Every copy is returned once.
+    #[must_use]
+    pub fn take_pending_failures(&self) -> Vec<NodeId> {
+        let mut inner = self.lock();
+        let taken = std::mem::take(&mut inner.pending_failures);
+        taken.into_iter().collect()
     }
 
     /// `true` when no write of an epoch below `epoch` is in flight.
@@ -788,6 +823,44 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_cancelled_after_its_start_is_failed_when_the_state_lists_it_in_sync() {
+        let tracker = active(&["a", "b"], &["c"]);
+        tracker.add_recovering_target(&node("c")).expect("target");
+        // A write did not reach the copy after finalize had judged it caught up.
+        tracker.cancel_recovering_target(&node("c"));
+        let listed = alloc(2, "a", &["a", "b", "c"], &[]);
+        assert!(matches!(
+            tracker.apply_state(&listed, 6),
+            StateEffect::Updated { .. }
+        ));
+        assert_eq!(tracker.take_pending_failures(), vec![node("c")]);
+        assert!(tracker.take_pending_failures().is_empty());
+        assert!(!tracker.targets().in_sync.contains(&node("c")));
+        // The next state still lists it until CopyFailed is applied; it stays out of the set.
+        tracker.apply_state(&listed, 7);
+        assert!(!tracker.targets().in_sync.contains(&node("c")));
+        assert!(tracker.take_pending_failures().is_empty());
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert!(tracker.take_pending_failures().is_empty());
+    }
+
+    #[test]
+    fn a_copy_cancelled_before_its_start_or_started_again_stays_in_sync() {
+        let tracker = active(&["a", "b"], &["c"]);
+        // Listed only: it never got an operation, so it missed none.
+        tracker.cancel_recovering_target(&node("c"));
+        tracker.add_recovering_target(&node("c")).expect("target");
+        tracker.cancel_recovering_target(&node("c"));
+        // A new start recovers from files and clears what the first one lost.
+        tracker
+            .add_recovering_target(&node("c"))
+            .expect("target again");
+        tracker.apply_state(&alloc(2, "a", &["a", "b", "c"], &[]), 6);
+        assert!(tracker.take_pending_failures().is_empty());
+        assert!(tracker.targets().in_sync.contains(&node("c")));
+    }
+
+    #[test]
     fn a_node_that_is_not_primary_refuses_writes_at_once() {
         let tracker = ShardTracker::new(uuid(), "logs", node("a"));
         assert_eq!(
@@ -905,7 +978,10 @@ mod tests {
         assert_eq!(tracker.targets().recovering, vec![node("b")]);
         assert!(tracker.writes_before_have_ended(epoch));
         // Adding it again keeps the epoch of the first time.
-        assert_eq!(tracker.add_recovering_target(&node("b")).expect("add"), epoch);
+        assert_eq!(
+            tracker.add_recovering_target(&node("b")).expect("add"),
+            epoch
+        );
         tracker.cancel_recovering_target(&node("b"));
         assert!(tracker.targets().recovering.is_empty());
         assert!(tracker.add_recovering_target(&node("c")).is_err());

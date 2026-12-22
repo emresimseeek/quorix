@@ -27,12 +27,10 @@ use tokio::time::Instant;
 
 use super::core::ClusterCore;
 use super::repl_wire::{
-    ApplyReply, ApplyRequest, CheckpointsReply, CheckpointsRequest, IndexRef, OpsReply,
-    OpsRequest, ops_from_wire, ops_to_wire,
+    ApplyReply, ApplyRequest, CheckpointsReply, CheckpointsRequest, IndexRef, OpsReply, OpsRequest,
+    ops_from_wire, ops_to_wire,
 };
-use super::replica_apply::{
-    ApplyJob, EngineApplier, apply_with_state, wait_for_version,
-};
+use super::replica_apply::{ApplyJob, EngineApplier, apply_with_state, wait_for_version};
 
 /// Largest page of `replica.ops` whatever the caller asks for.
 const MAX_OPS_PAGE_BYTES: u64 = 32 * 1024 * 1024;

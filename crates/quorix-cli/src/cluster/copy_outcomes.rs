@@ -49,8 +49,9 @@ pub fn settle(tracker: &ShardTracker, reports: Vec<CopyReport>) -> Verdict {
                     verdict.failed.push((
                         node,
                         QuorixError::ServiceUnavailable {
-                            reason: "the copy is still being recovered and did not apply the operations"
-                                .to_owned(),
+                            reason:
+                                "the copy is still being recovered and did not apply the operations"
+                                    .to_owned(),
                         },
                     ));
                 }

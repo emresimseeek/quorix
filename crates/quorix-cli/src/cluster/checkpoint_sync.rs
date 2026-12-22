@@ -125,7 +125,11 @@ impl Replicator {
         });
         let mut set = JoinSet::new();
         for node in &targets.in_sync {
-            let (network, head, node) = (Arc::clone(&self.core.network), Arc::clone(&head), node.clone());
+            let (network, head, node) = (
+                Arc::clone(&self.core.network),
+                Arc::clone(&head),
+                node.clone(),
+            );
             let timeout = self.settings.copy_call_timeout;
             set.spawn_on(
                 async move {
@@ -167,7 +171,8 @@ impl Replicator {
         }
         let engine = Arc::clone(&self.engine);
         let uuid = tracker.uuid();
-        let _ = tokio::task::spawn_blocking(move || engine.set_global_checkpoint(&uuid, global)).await;
+        let _ =
+            tokio::task::spawn_blocking(move || engine.set_global_checkpoint(&uuid, global)).await;
     }
 }
 

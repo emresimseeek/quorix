@@ -48,7 +48,8 @@ impl Writer {
                 while !stop.load(Ordering::Acquire) {
                     let id = format!("{tag}-{i}");
                     let body = format!(r#"{{"n":{i}}}"#);
-                    let reply = http_request(addr, "PUT", &format!("/orders/_doc/{id}"), &body).await;
+                    let reply =
+                        http_request(addr, "PUT", &format!("/orders/_doc/{id}"), &body).await;
                     if reply.is_ok_and(|r| r.status == 200 || r.status == 201) {
                         acked.lock().unwrap_or_else(|p| p.into_inner()).push(id);
                         count.fetch_add(1, Ordering::AcqRel);
@@ -128,9 +129,11 @@ async fn loss_of_the_primary_under_writers_loses_no_acknowledged_write() {
     let old_id = cluster.id(old);
     wait_for("a new primary with two copies in sync", || async {
         survivors.iter().all(|name| {
-            cluster.allocation(name, "orders").is_some_and(|(_, alloc)| {
-                alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
-            })
+            cluster
+                .allocation(name, "orders")
+                .is_some_and(|(_, alloc)| {
+                    alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
+                })
         })
     })
     .await;
@@ -176,9 +179,7 @@ async fn a_primary_cut_off_from_the_cluster_refuses_writes() {
         check_lease(core, lease).is_err()
     })
     .await;
-    let refused = cluster
-        .http(old, "PUT", "/ledger/_doc/refused", "{}")
-        .await;
+    let refused = cluster.http(old, "PUT", "/ledger/_doc/refused", "{}").await;
     assert!(
         refused.status >= 400,
         "the cut-off primary acknowledged a write: {} {}",
@@ -189,9 +190,11 @@ async fn a_primary_cut_off_from_the_cluster_refuses_writes() {
     let old_id = cluster.id(old);
     wait_for("a new primary among the others", || async {
         rest.iter().all(|name| {
-            cluster.allocation(name, "ledger").is_some_and(|(_, alloc)| {
-                alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
-            })
+            cluster
+                .allocation(name, "ledger")
+                .is_some_and(|(_, alloc)| {
+                    alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
+                })
         })
     })
     .await;
@@ -199,7 +202,11 @@ async fn a_primary_cut_off_from_the_cluster_refuses_writes() {
 
     cluster.net.lift_all();
     cluster.wait_in_sync("ledger", 3).await;
-    let all = ["before".to_owned(), "after".to_owned(), "refused".to_owned()];
+    let all = [
+        "before".to_owned(),
+        "after".to_owned(),
+        "refused".to_owned(),
+    ];
     assert_eq!(cluster.assert_copies_equal(&NAMES, "ledger", &all), 2);
     for name in NAMES {
         assert!(cluster.doc_on(name, "ledger", "refused").is_none());
@@ -216,14 +223,21 @@ async fn a_slow_copy_holds_the_acknowledgement_back() {
     let primary = cluster.wait_in_sync("orders", 3).await;
     let slow = others(&cluster, primary)[0];
 
+    cluster.net.set(
+        &cluster.id(primary),
+        &cluster.id(slow),
+        PREFIX_REPLICA,
+        Kind::Hold,
+    );
+    let addr = cluster.node(primary).local_addr();
+    let write =
+        tokio::spawn(
+            async move { http_request(addr, "PUT", "/orders/_doc/slow", r#"{"n":1}"#).await },
+        );
     cluster
         .net
-        .set(&cluster.id(primary), &cluster.id(slow), PREFIX_REPLICA, Kind::Hold);
-    let addr = cluster.node(primary).local_addr();
-    let write = tokio::spawn(async move {
-        http_request(addr, "PUT", "/orders/_doc/slow", r#"{"n":1}"#).await
-    });
-    cluster.net.wait_held(&cluster.id(slow), PREFIX_REPLICA).await;
+        .wait_held(&cluster.id(slow), PREFIX_REPLICA)
+        .await;
     assert!(!write.is_finished(), "acknowledged before the copy had it");
     assert!(
         cluster.doc_on(slow, "orders", "slow").is_none(),
@@ -263,11 +277,21 @@ async fn recovery_under_writes_with_updates_and_deletes_ends_equal() {
             while !stop.load(Ordering::Acquire) {
                 let id = i % 40;
                 let reply = if i % 7 == 6 {
-                    http_request(addr, "DELETE", &format!("/stream/_doc/k{}", (i * 3) % 40), "")
-                        .await
+                    http_request(
+                        addr,
+                        "DELETE",
+                        &format!("/stream/_doc/k{}", (i * 3) % 40),
+                        "",
+                    )
+                    .await
                 } else {
-                    http_request(addr, "PUT", &format!("/stream/_doc/k{id}"), &format!(r#"{{"n":{i}}}"#))
-                        .await
+                    http_request(
+                        addr,
+                        "PUT",
+                        &format!("/stream/_doc/k{id}"),
+                        &format!(r#"{{"n":{i}}}"#),
+                    )
+                    .await
                 };
                 assert!(reply.is_ok_and(|r| r.status < 500));
                 done.fetch_add(1, Ordering::AcqRel);
@@ -280,7 +304,12 @@ async fn recovery_under_writes_with_updates_and_deletes_ends_equal() {
     })
     .await;
     let settings = cluster
-        .http(primary, "PUT", "/stream/_settings", r#"{"index":{"number_of_replicas":2}}"#)
+        .http(
+            primary,
+            "PUT",
+            "/stream/_settings",
+            r#"{"index":{"number_of_replicas":2}}"#,
+        )
         .await;
     assert_eq!(settings.status, 200, "{}", settings.body);
     cluster.wait_in_sync("stream", 3).await;
@@ -307,15 +336,26 @@ async fn a_recreated_index_does_not_inherit_a_waiting_recovery() {
     assert!(cluster.put(primary, "ghost", "old", r#"{"v":"old"}"#).await);
 
     for name in others(&cluster, primary) {
-        cluster
-            .net
-            .set(&cluster.id(name), &cluster.id(primary), PREFIX_RECOVERY, Kind::Hold);
+        cluster.net.set(
+            &cluster.id(name),
+            &cluster.id(primary),
+            PREFIX_RECOVERY,
+            Kind::Hold,
+        );
     }
     let raised = cluster
-        .http(primary, "PUT", "/ghost/_settings", r#"{"index":{"number_of_replicas":1}}"#)
+        .http(
+            primary,
+            "PUT",
+            "/ghost/_settings",
+            r#"{"index":{"number_of_replicas":1}}"#,
+        )
         .await;
     assert_eq!(raised.status, 200, "{}", raised.body);
-    cluster.net.wait_held(&cluster.id(primary), PREFIX_RECOVERY).await;
+    cluster
+        .net
+        .wait_held(&cluster.id(primary), PREFIX_RECOVERY)
+        .await;
 
     let gone = cluster.http(primary, "DELETE", "/ghost", "").await;
     assert_eq!(gone.status, 200, "{}", gone.body);
@@ -325,7 +365,12 @@ async fn a_recreated_index_does_not_inherit_a_waiting_recovery() {
     cluster.net.lift_all();
 
     let raised = cluster
-        .http(fresh, "PUT", "/ghost/_settings", r#"{"index":{"number_of_replicas":1}}"#)
+        .http(
+            fresh,
+            "PUT",
+            "/ghost/_settings",
+            r#"{"index":{"number_of_replicas":1}}"#,
+        )
         .await;
     assert_eq!(raised.status, 200, "{}", raised.body);
     cluster.wait_in_sync("ghost", 2).await;
@@ -357,7 +402,11 @@ async fn a_full_restart_keeps_every_acknowledged_write() {
     let written = ids("w", 30);
     for (i, id) in written.iter().enumerate() {
         let via = NAMES[i % 3];
-        assert!(cluster.put(via, "orders", id, &format!(r#"{{"n":{i}}}"#)).await);
+        assert!(
+            cluster
+                .put(via, "orders", id, &format!(r#"{{"n":{i}}}"#))
+                .await
+        );
     }
     for name in NAMES.iter().rev() {
         cluster.stop(name).await;
@@ -387,7 +436,12 @@ async fn an_engine_write_on_a_node_that_is_not_the_primary_runs_on_the_primary()
     let put = {
         let engine = Arc::clone(&engine);
         tokio::task::spawn_blocking(move || {
-            engine.index_doc("orders", Some("r1"), br#"{"n":1}"#, &WriteOptions::default())
+            engine.index_doc(
+                "orders",
+                Some("r1"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+            )
         })
         .await
         .expect("join")
@@ -449,6 +503,9 @@ async fn health_follows_the_loss_and_the_return_of_a_node() {
     cluster.wait_health(survivor, "solo", "green").await;
     cluster.wait_health(survivor, "trio", "green").await;
     let one = ["x".to_owned()];
-    assert_eq!(cluster.assert_copies_equal(&[solo_primary], "solo", &one), 1);
+    assert_eq!(
+        cluster.assert_copies_equal(&[solo_primary], "solo", &one),
+        1
+    );
     cluster.shutdown().await;
 }

@@ -30,12 +30,10 @@ use super::repl_calls::{
     call_recovery_start,
 };
 use super::repl_wire::{
-    FaultKind, IndexRef, MAX_APPLY_BYTES, OpsRequest, RecoveryFinalizeRequest,
-    RecoveryReadRequest, RecoveryReleaseRequest, RecoveryStartRequest, ops_from_wire,
+    FaultKind, IndexRef, MAX_APPLY_BYTES, OpsRequest, RecoveryFinalizeRequest, RecoveryReadRequest,
+    RecoveryReleaseRequest, RecoveryStartRequest, ops_from_wire,
 };
-use super::replica_apply::{
-    ApplyJob, EngineApplier, Work, apply_with_state, blocking_with_state,
-};
+use super::replica_apply::{ApplyJob, EngineApplier, Work, apply_with_state, blocking_with_state};
 
 /// The primary needs time to commit: a start may take this long.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -277,7 +275,11 @@ impl RecoveryDriver {
         all
     }
 
-    async fn reconcile(self: &Arc<Self>, tasks: &mut JoinSet<()>, shutdown: &watch::Receiver<bool>) {
+    async fn reconcile(
+        self: &Arc<Self>,
+        tasks: &mut JoinSet<()>,
+        shutdown: &watch::Receiver<bool>,
+    ) {
         if *shutdown.borrow() {
             return;
         }
@@ -544,7 +546,10 @@ impl RecoveryDriver {
         {
             return Err(TryEnd::Failed(QuorixError::Replication {
                 fault: ReplicationFault::NotPrimary,
-                reason: format!("the primary of [{}] changed during its recovery", attempt.name),
+                reason: format!(
+                    "the primary of [{}] changed during its recovery",
+                    attempt.name
+                ),
             }));
         }
         Ok(())
@@ -558,11 +563,9 @@ impl RecoveryDriver {
     ) -> Result<(), TryEnd> {
         let existing = {
             let target = Arc::clone(target);
-            tokio::task::spawn_blocking(move || {
-                lock_target(&target).existing_files()
-            })
-            .await
-            .map_err(|err| blocking_failed(&err))??
+            tokio::task::spawn_blocking(move || lock_target(&target).existing_files())
+                .await
+                .map_err(|err| blocking_failed(&err))??
         };
         let request = RecoveryStartRequest {
             index: Some(IndexRef::new(&attempt.uuid, &attempt.name)),
@@ -631,15 +634,14 @@ impl RecoveryDriver {
                 above_seq_no: above,
                 max_bytes: MAX_APPLY_BYTES as u64,
             };
-            let reply = match call_ops(&self.core.network, &attempt.primary, &request, OPS_TIMEOUT)
-                .await
-            {
-                Ok(reply) => reply,
-                Err(err) if !strict && err.fault_kind() == Some(FaultKind::OpsNotRetained) => {
-                    return Ok(());
-                }
-                Err(err) => return Err(err.into()),
-            };
+            let reply =
+                match call_ops(&self.core.network, &attempt.primary, &request, OPS_TIMEOUT).await {
+                    Ok(reply) => reply,
+                    Err(err) if !strict && err.fault_kind() == Some(FaultKind::OpsNotRetained) => {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
             let ops = ops_from_wire(reply.ops).map_err(|err| QuorixError::IllegalState {
                 reason: format!("the primary sent operations that cannot be read: {err}"),
             })?;
@@ -870,11 +872,7 @@ impl RecoveryDriver {
     }
 
     /// All operations above `above` from the primary; fails when it no longer holds them.
-    async fn pull_ops(
-        &self,
-        attempt: &Attempt,
-        above: i64,
-    ) -> Result<Vec<ReplicatedOp>, TryEnd> {
+    async fn pull_ops(&self, attempt: &Attempt, above: i64) -> Result<Vec<ReplicatedOp>, TryEnd> {
         let mut all = Vec::new();
         let mut above = above;
         loop {

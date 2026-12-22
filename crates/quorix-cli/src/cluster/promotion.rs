@@ -131,6 +131,7 @@ impl Promoter {
                     if let Some(global) = global_checkpoint {
                         let _ = self.engine.set_global_checkpoint(&tracker.uuid(), global);
                     }
+                    self.replicator.spawn_stale_failures(&tracker);
                     self.replicator.spawn_checkpoint_sync(&tracker);
                 }
                 StateEffect::Unchanged => {}
@@ -229,7 +230,9 @@ impl Promoter {
         let mut failed: Vec<(NodeId, QuorixError)> = Vec::new();
 
         // 2. The other in-sync copies: checkpoints first, which also raises their term.
-        let own = self.with_engine(move |engine| engine.checkpoints(&uuid)).await?;
+        let own = self
+            .with_engine(move |engine| engine.checkpoints(&uuid))
+            .await?;
         let others: Vec<NodeId> = alloc
             .in_sync
             .iter()
@@ -240,13 +243,19 @@ impl Promoter {
             .ask_checkpoints(tracker, &others, term, version)
             .await?;
         failed.extend(unreachable);
-        let known: Vec<i64> = survivors.iter().map(|(_, reply)| reply.global_checkpoint).collect();
+        let known: Vec<i64> = survivors
+            .iter()
+            .map(|(_, reply)| reply.global_checkpoint)
+            .collect();
         let started_from = start_checkpoint(own.global, &known);
 
         // What the copies hold above that checkpoint is applied here.
         let mut broken: Vec<NodeId> = Vec::new();
         for (node, _) in &survivors {
-            match self.pull_operations(node, tracker, term, started_from).await {
+            match self
+                .pull_operations(node, tracker, term, started_from)
+                .await
+            {
                 Ok(()) => {}
                 Err(Pull::Local(err)) => return Err(err),
                 Err(Pull::Copy(err)) => {
@@ -260,7 +269,9 @@ impl Promoter {
         // 3. Close the holes, then give every copy what it lacks.
         self.with_engine(move |engine| engine.fill_gaps(&uuid, term))
             .await?;
-        let mine = self.with_engine(move |engine| engine.checkpoints(&uuid)).await?;
+        let mine = self
+            .with_engine(move |engine| engine.checkpoints(&uuid))
+            .await?;
         let (reached, resent, lagging) = self
             .resend(tracker, &survivors, term, version, started_from)
             .await?;
@@ -381,9 +392,8 @@ impl Promoter {
                     Pull::Copy(copy_error(&err))
                 }
             })?;
-            let ops = ops_from_wire(reply.ops).map_err(|err| {
-                Pull::Copy(QuorixError::IllegalState { reason: err.reason })
-            })?;
+            let ops = ops_from_wire(reply.ops)
+                .map_err(|err| Pull::Copy(QuorixError::IllegalState { reason: err.reason }))?;
             let next = next_page(cursor, &ops, reply.more).map_err(Pull::Copy)?;
             if !ops.is_empty() {
                 self.apply_here(&tracker.uuid(), term, ops)
@@ -409,10 +419,11 @@ impl Promoter {
         let deadline = Instant::now() + self.settings.copy_call_timeout;
         loop {
             let (engine, uuid, batch) = (Arc::clone(&self.engine), *uuid, ops.clone());
-            let applied =
-                tokio::task::spawn_blocking(move || engine.apply_replicated_ops(&uuid, term, batch, false))
-                    .await
-                    .map_err(join_error)?;
+            let applied = tokio::task::spawn_blocking(move || {
+                engine.apply_replicated_ops(&uuid, term, batch, false)
+            })
+            .await
+            .map_err(join_error)?;
             match applied {
                 Ok(_) => return Ok(()),
                 Err(QuorixError::Replication {
@@ -452,7 +463,9 @@ impl Promoter {
         });
         for (node, reply) in copies {
             let local = reply.local_checkpoint;
-            let ops = self.with_engine(move |engine| engine.ops_above(&uuid, local)).await;
+            let ops = self
+                .with_engine(move |engine| engine.ops_above(&uuid, local))
+                .await;
             let ops = match ops {
                 Ok(ops) => ops,
                 // The copy needs more than is kept: it recovers from files.
@@ -476,9 +489,11 @@ impl Promoter {
             set.spawn_on(
                 async move {
                     let sent = match send_frames(&network, &node, &head, &frames, timeout).await {
-                        Ok(reply) if reply.buffered => Sent::Failed(QuorixError::ServiceUnavailable {
-                            reason: "the copy is still being recovered".to_owned(),
-                        }),
+                        Ok(reply) if reply.buffered => {
+                            Sent::Failed(QuorixError::ServiceUnavailable {
+                                reason: "the copy is still being recovered".to_owned(),
+                            })
+                        }
                         Ok(reply) => Sent::Reached(reply.local_checkpoint),
                         Err(err) if err.is_higher_term() => Sent::HigherTerm,
                         Err(err) => Sent::Failed(copy_error(&err)),

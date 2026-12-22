@@ -33,7 +33,10 @@ fn is_stale(err: &QuorixError) -> bool {
 fn a_batch_of_the_old_term_is_refused_after_the_raise() {
     let engine = SingleNodeEngine::new().expect("engine");
     let uuid = engine
-        .create_index("idx", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .create_index(
+            "idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
         .expect("index")
         .uuid;
     engine
@@ -51,7 +54,10 @@ fn a_batch_of_the_old_term_is_refused_after_the_raise() {
 fn the_raise_waits_for_a_batch_that_passed_the_check() {
     let engine = SingleNodeEngine::new().expect("engine");
     let uuid = engine
-        .create_index("idx", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .create_index(
+            "idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
         .expect("index")
         .uuid;
     let shard = engine.shard_by_uuid(&uuid).expect("shard");
@@ -64,7 +70,10 @@ fn the_raise_waits_for_a_batch_that_passed_the_check() {
     // The raise is registered and blocked; the term has not changed.
     let guard = std::time::Instant::now();
     while !shard.repl.permits.exclusive_is_waiting() {
-        assert!(guard.elapsed() < std::time::Duration::from_secs(60), "no raise");
+        assert!(
+            guard.elapsed() < std::time::Duration::from_secs(60),
+            "no raise"
+        );
         std::thread::yield_now();
     }
     assert_eq!(shard.repl.term(), 1);

@@ -16,6 +16,7 @@ use super::core::{ClusterCore, NodeCallHandler};
 use super::engine_port::EnginePort;
 use super::promotion::Promoter;
 use super::recovery::{RecoveryDriver, RecoveryService, RecoverySettings};
+use super::remote_writes::RemoteWrites;
 use super::repl_wire::{
     Answer, Fault, MAX_REQUEST_BYTES, METHOD_RECOVERY_FINALIZE, METHOD_RECOVERY_READ,
     METHOD_RECOVERY_RELEASE, METHOD_RECOVERY_START, METHOD_REPLICA_APPLY,
@@ -23,7 +24,6 @@ use super::repl_wire::{
     PREFIX_REPLICA, PREFIX_WRITE, decode_message, encode_message, handler_failure,
 };
 use super::replica::{ReplicaLimits, ReplicaService};
-use super::remote_writes::RemoteWrites;
 use super::replicator::{ReplicationSettings, Replicator, WriteForwardService};
 use super::state_loop::StateListener;
 use super::tracker::Trackers;
@@ -88,9 +88,7 @@ impl NodeCallHandler for ReplicationRpc {
         Box::pin(async move {
             let limit = MAX_REQUEST_BYTES;
             match call.method.as_str() {
-                METHOD_REPLICA_APPLY => {
-                    serve(call, limit, |q, dl| self.replica.apply(q, dl)).await
-                }
+                METHOD_REPLICA_APPLY => serve(call, limit, |q, dl| self.replica.apply(q, dl)).await,
                 METHOD_REPLICA_CHECKPOINTS => {
                     serve(call, limit, |q, dl| self.replica.checkpoints(q, dl)).await
                 }
@@ -98,18 +96,14 @@ impl NodeCallHandler for ReplicationRpc {
                 METHOD_RECOVERY_START => {
                     serve(call, limit, |q, dl| self.recovery.start(q, dl)).await
                 }
-                METHOD_RECOVERY_READ => {
-                    serve(call, limit, |q, dl| self.recovery.read(q, dl)).await
-                }
+                METHOD_RECOVERY_READ => serve(call, limit, |q, dl| self.recovery.read(q, dl)).await,
                 METHOD_RECOVERY_FINALIZE => {
                     serve(call, limit, |q, dl| self.recovery.finalize(q, dl)).await
                 }
                 METHOD_RECOVERY_RELEASE => {
                     serve(call, limit, |q, dl| self.recovery.release(q, dl)).await
                 }
-                METHOD_WRITE_OPS => {
-                    serve(call, limit, |q, dl| self.writes.write_ops(q, dl)).await
-                }
+                METHOD_WRITE_OPS => serve(call, limit, |q, dl| self.writes.write_ops(q, dl)).await,
                 other => Err(NodeCallError::unsupported_method(other)),
             }
         })

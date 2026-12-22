@@ -772,10 +772,12 @@ mod tests {
             Fault::from_error(&missing).expect("fault").into_error(),
             missing
         );
-        assert!(Fault::from_error(&QuorixError::IllegalArgument {
-            reason: "x".to_owned()
-        })
-        .is_none());
+        assert!(
+            Fault::from_error(&QuorixError::IllegalArgument {
+                reason: "x".to_owned()
+            })
+            .is_none()
+        );
     }
 
     #[test]
