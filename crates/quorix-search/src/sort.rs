@@ -345,7 +345,7 @@ pub fn is_after_cursor(
 
 /// Reduces the values of one document to the sort key of `mode`, rounding like OpenSearch does
 /// for integer columns.
-fn reduce_i64(vals: &mut [i64], mode: SortMode) -> Option<i64> {
+fn reduce_i64(vals: &[i64], mode: SortMode) -> Option<i64> {
     if vals.is_empty() {
         return None;
     }
@@ -363,19 +363,20 @@ fn reduce_i64(vals: &mut [i64], mode: SortMode) -> Option<i64> {
             })
         }
         SortMode::Median => {
-            vals.sort_unstable();
-            let mid = vals.len() / 2;
-            Some(if vals.len() % 2 == 1 {
-                vals[mid]
+            let mut sorted = vals.to_vec();
+            sorted.sort_unstable();
+            let mid = sorted.len() / 2;
+            Some(if sorted.len() % 2 == 1 {
+                sorted[mid]
             } else {
-                round_half_up((vals[mid - 1] as f64 + vals[mid] as f64) / 2.0)
+                round_half_up((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0)
             })
         }
     }
 }
 
 /// [`reduce_i64`] for unsigned columns.
-fn reduce_u64(vals: &mut [u64], mode: SortMode) -> Option<u64> {
+fn reduce_u64(vals: &[u64], mode: SortMode) -> Option<u64> {
     if vals.is_empty() {
         return None;
     }
@@ -388,12 +389,13 @@ fn reduce_u64(vals: &mut [u64], mode: SortMode) -> Option<u64> {
             Some(((total as f64 / vals.len() as f64) + 0.5).floor() as u64)
         }
         SortMode::Median => {
-            vals.sort_unstable();
-            let mid = vals.len() / 2;
-            Some(if vals.len() % 2 == 1 {
-                vals[mid]
+            let mut sorted = vals.to_vec();
+            sorted.sort_unstable();
+            let mid = sorted.len() / 2;
+            Some(if sorted.len() % 2 == 1 {
+                sorted[mid]
             } else {
-                ((vals[mid - 1] as f64 + vals[mid] as f64) / 2.0 + 0.5).floor() as u64
+                ((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0 + 0.5).floor() as u64
             })
         }
     }
@@ -407,7 +409,7 @@ fn reduce_bool(vals: &[bool], mode: SortMode) -> Option<bool> {
     }
 }
 
-fn reduce_f64_distances(vals: &mut [f64], mode: SortMode) -> Option<f64> {
+fn reduce_f64_distances(vals: &[f64], mode: SortMode) -> Option<f64> {
     if vals.is_empty() {
         return None;
     }
@@ -417,12 +419,13 @@ fn reduce_f64_distances(vals: &mut [f64], mode: SortMode) -> Option<f64> {
         SortMode::Sum => Some(vals.iter().sum::<f64>()),
         SortMode::Avg => Some(vals.iter().sum::<f64>() / (vals.len() as f64)),
         SortMode::Median => {
-            vals.sort_unstable_by(|a, b| a.total_cmp(b));
-            let mid = vals.len() / 2;
-            if vals.len() % 2 == 1 {
-                Some(vals[mid])
+            let mut sorted = vals.to_vec();
+            sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+            let mid = sorted.len() / 2;
+            if sorted.len() % 2 == 1 {
+                Some(sorted[mid])
             } else {
-                Some((vals[mid - 1] + vals[mid]) * 0.5)
+                Some((sorted[mid - 1] + sorted[mid]) * 0.5)
             }
         }
     }
@@ -703,7 +706,7 @@ fn extract_window_sort_keys_inner(
                                 ));
                             }
                         }
-                        if let Some(meters) = reduce_f64_distances(&mut dist_scratch, spec.mode) {
+                        if let Some(meters) = reduce_f64_distances(&dist_scratch, spec.mode) {
                             col_buf[rel] = SortValue::F64(geo_spec.unit.from_meters(meters));
                         }
                     },
@@ -964,7 +967,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            let picked = reduce_i64(&mut vals, mode);
+            let picked = reduce_i64(&vals, mode);
             Ok(picked.map(SortValue::I64))
         }
         ColumnKind::NumericU64 => {
@@ -974,7 +977,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            let picked = reduce_u64(&mut vals, mode);
+            let picked = reduce_u64(&vals, mode);
             Ok(picked.map(SortValue::U64))
         }
         ColumnKind::NumericF64 => {
@@ -984,7 +987,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            Ok(reduce_f64_distances(&mut vals, mode).map(SortValue::F64))
+            Ok(reduce_f64_distances(&vals, mode).map(SortValue::F64))
         }
         ColumnKind::Boolean => {
             let mut vals = Vec::new();
@@ -1063,7 +1066,7 @@ fn extract_dv_column_window(
     match dv.raw_column_kind() {
         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
             dv.for_each_batch_1024_i64(base_doc, words, |doc_id, vals| {
-                let picked = reduce_i64(&mut vals.to_vec(), mode);
+                let picked = reduce_i64(vals, mode);
                 if let Some(v) = picked {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::I64(v);
@@ -1072,7 +1075,7 @@ fn extract_dv_column_window(
         }
         ColumnKind::NumericU64 => {
             dv.for_each_batch_1024_u64(base_doc, words, |doc_id, vals| {
-                let picked = reduce_u64(&mut vals.to_vec(), mode);
+                let picked = reduce_u64(vals, mode);
                 if let Some(v) = picked {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::U64(v);
@@ -1081,7 +1084,7 @@ fn extract_dv_column_window(
         }
         ColumnKind::NumericF64 => {
             dv.for_each_batch_1024_f64(base_doc, words, |doc_id, vals| {
-                let picked = reduce_f64_distances(&mut vals.to_vec(), mode);
+                let picked = reduce_f64_distances(vals, mode);
                 if let Some(v) = picked {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::F64(v);
@@ -1411,19 +1414,20 @@ mod reduce_tests {
 
     #[test]
     fn integer_modes_follow_opensearch() {
-        let mut vals = [1_i64, 2, 4, 10];
-        assert_eq!(reduce_i64(&mut vals, SortMode::Sum), Some(17));
-        assert_eq!(reduce_i64(&mut vals, SortMode::Avg), Some(5));
+        let vals = [1_i64, 2, 4, 10];
+        assert_eq!(reduce_i64(&vals, SortMode::Sum), Some(17));
+        // 17 / 4 = 4.25 rounds to 4.
+        assert_eq!(reduce_i64(&vals, SortMode::Avg), Some(4));
         // Even count: the average of the two middle values, rounded half up.
-        assert_eq!(reduce_i64(&mut vals, SortMode::Median), Some(3));
-        let mut odd = [7_i64, 1, 3];
-        assert_eq!(reduce_i64(&mut odd, SortMode::Median), Some(3));
-        assert_eq!(reduce_i64(&mut [], SortMode::Sum), None);
+        assert_eq!(reduce_i64(&vals, SortMode::Median), Some(3));
+        let odd = [7_i64, 1, 3];
+        assert_eq!(reduce_i64(&odd, SortMode::Median), Some(3));
+        assert_eq!(reduce_i64(&[], SortMode::Sum), None);
     }
 
     #[test]
     fn double_sum_adds_all_values() {
-        let mut vals = [0.5_f64, 1.25, 2.0];
-        assert_eq!(reduce_f64_distances(&mut vals, SortMode::Sum), Some(3.75));
+        let vals = [0.5_f64, 1.25, 2.0];
+        assert_eq!(reduce_f64_distances(&vals, SortMode::Sum), Some(3.75));
     }
 }

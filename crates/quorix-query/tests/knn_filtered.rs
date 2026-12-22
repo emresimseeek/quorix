@@ -401,8 +401,10 @@ fn nested_knn_parent_diversification_inner_hits_and_dls_fls() {
             .expect("inner hits");
     assert_eq!(defs[0].name, "chunks");
     for hit in &res.hits {
-        // The window of children per parent is `from + size` (3 by default).
-        assert_eq!(prepared.candidates(hit.doc_id).len(), 3);
+        // The candidates are the nearest chunks of this parent; `size` is applied later.
+        let candidates = prepared.candidates(hit.doc_id);
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|&(doc, _)| doc < hit.doc_id));
     }
 
     // Active DLS hiding Parent 0 still yields k distinct authorized parents (never Parent 0).
