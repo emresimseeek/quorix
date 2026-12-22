@@ -2967,6 +2967,16 @@ pub struct HasChildQuery {
     pub inner_hits: Option<InnerHitsSpec>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// The matches of the query over all segments of the index, set when the plan is prepared.
+    pub resolved: Option<std::sync::Arc<ResolvedJoin>>,
+}
+
+/// The documents a joining query matches, by segment, found over all segments of an index.
+#[derive(Debug, Default, PartialEq)]
+pub struct ResolvedJoin {
+    /// Matching documents of each segment with their score, in document order: the parents for
+    /// `has_child`, the children for `has_parent`.
+    pub per_segment: std::collections::HashMap<quorix_common::SegmentUlid, Vec<(u32, f32)>>,
 }
 
 impl HasChildQuery {
@@ -2982,6 +2992,7 @@ impl HasChildQuery {
             ignore_unmapped: false,
             inner_hits: None,
             boost: 1.0,
+            resolved: None,
         }
     }
 
@@ -3014,6 +3025,8 @@ pub struct HasParentQuery {
     pub inner_hits: Option<InnerHitsSpec>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// The matches of the query over all segments of the index, set when the plan is prepared.
+    pub resolved: Option<std::sync::Arc<ResolvedJoin>>,
 }
 
 impl HasParentQuery {
@@ -3027,6 +3040,7 @@ impl HasParentQuery {
             ignore_unmapped: false,
             inner_hits: None,
             boost: 1.0,
+            resolved: None,
         }
     }
 

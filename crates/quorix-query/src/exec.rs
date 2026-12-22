@@ -153,6 +153,8 @@ pub struct ShardStatsView<'a> {
     root_doc_count: u64,
     field_stats: FastHashMap<String, ShardFieldStats>,
     seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    /// Scoring parameters of the query that is being lowered, for the joins it resolves.
+    bm25: Bm25Params,
 }
 
 impl std::fmt::Debug for ShardStatsView<'_> {
@@ -195,6 +197,7 @@ impl<'a> ShardStatsView<'a> {
             root_doc_count,
             field_stats: FastHashMap::new(),
             seg_term_metas: FastHashMap::new(),
+            bm25: Bm25Params::default(),
         }
     }
 
@@ -417,6 +420,7 @@ pub fn execute_query_on_shard(
     } else {
         query.clone()
     };
+    shard_stats.bm25 = options.bm25;
     let plan = lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
 
     let mut result = QueryExecutionResult::default();
@@ -669,6 +673,7 @@ pub fn execute_query_to_bitset(
     } else {
         query.clone()
     };
+    shard_stats.bm25 = options.bm25;
     let plan = lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?;
     let prepared = if plan_is_stat_free(&plan) {
         PreparedShardPlan {
@@ -1227,10 +1232,12 @@ fn lower_multi_field_queries(
         }
         Query::HasChild(mut q) => {
             *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            crate::joining::resolve_has_child(&mut q, segments, sec, analyzers, shard_stats.bm25)?;
             Ok(Query::HasChild(q))
         }
         Query::HasParent(mut q) => {
             *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            crate::joining::resolve_has_parent(&mut q, segments, sec, analyzers, shard_stats.bm25)?;
             Ok(Query::HasParent(q))
         }
         other => Ok(other),
@@ -9391,6 +9398,7 @@ impl PreparedShardPlan {
         } else {
             query.clone()
         };
+        shard_stats.bm25 = options.bm25;
         let plan =
             lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
         Self::from_lowered(

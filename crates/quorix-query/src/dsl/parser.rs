@@ -1619,6 +1619,7 @@ impl<'de> QueryParser<'de> {
             ignore_unmapped,
             inner_hits,
             boost,
+            resolved: None,
         }))
     }
 
@@ -1676,6 +1677,7 @@ impl<'de> QueryParser<'de> {
             ignore_unmapped,
             inner_hits,
             boost,
+            resolved: None,
         }))
     }
 

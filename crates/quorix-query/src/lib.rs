@@ -73,7 +73,7 @@ pub use dsl::{
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
-    HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec,
+    HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, ResolvedJoin, HybridQuery, IdsQuery, InnerHitsSpec,
     IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
     IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters,
     KnnQuery, MAX_QUERY_DEPTH, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator,
@@ -131,7 +131,7 @@ pub use intervals::{
     accumulate_interval_freq, score_interval_freq,
 };
 pub use joining::{
-    InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinRelationMap,
+    InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinInnerHits, JoinFieldValue, JoinRelationMap,
     NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets, nested_path_bitset, parse_join_field_value,
     query_has_inner_hits, validate_join_document, validate_routing_co_location,
 };

@@ -315,3 +315,64 @@ async fn join_field_mapping_documents_and_queries() {
 
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parents_and_children_written_and_refreshed_one_by_one_still_join() {
+    let node = node().await;
+    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{
+"j":{"type":"join","relations":{"q":"a"}},"t":{"type":"text"}}}}"#;
+    let (status, _) = node.call("PUT", "/js", mapping).await;
+    assert_eq!(status, StatusCode::OK);
+    for id in ["q1", "q2", "q3"] {
+        let doc = r#"{"j":"q","t":"red question"}"#;
+        let (status, _) = node
+            .call("PUT", &format!("/js/_doc/{id}?refresh=true"), doc)
+            .await;
+        assert!(status.is_success(), "{id}");
+    }
+    for (id, parent) in [("a1", "q1"), ("a2", "q1"), ("a3", "q2")] {
+        let doc = format!(r#"{{"j":{{"name":"a","parent":"{parent}"}},"t":"red answer"}}"#);
+        let path = format!("/js/_doc/{id}?routing={parent}&refresh=true");
+        let (status, _) = node.call("PUT", &path, &doc).await;
+        assert!(status.is_success(), "{id}");
+    }
+    let ids = |value: &Value| -> Vec<String> {
+        value["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| h["_id"].as_str().expect("id").to_owned())
+            .collect()
+    };
+    let cases = [
+        (
+            r#"{"query":{"has_child":{"type":"a","query":{"match_all":{}},"min_children":2}}}"#,
+            vec!["q1"],
+        ),
+        (
+            r#"{"query":{"has_child":{"type":"a","query":{"match_all":{}},"max_children":1}}}"#,
+            vec!["q2"],
+        ),
+        (
+            r#"{"query":{"has_parent":{"parent_type":"q","query":{"ids":{"values":["q1"]}}}}}"#,
+            vec!["a1", "a2"],
+        ),
+    ];
+    for (body, expected) in cases {
+        let (_, value) = node.call("POST", "/js/_search", body).await;
+        assert_eq!(ids(&value), expected, "{body}");
+    }
+    // The hits keep the routing they were written with and carry their children.
+    let body = r#"{"query":{"has_child":{"type":"a","query":{"match_all":{}},"inner_hits":{"_source":false}}}}"#;
+    let (_, value) = node.call("POST", "/js/_search", body).await;
+    let inner: Vec<Vec<String>> = value["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|h| ids(&h["inner_hits"]["a"]))
+        .collect();
+    assert_eq!(inner, vec![vec!["a1", "a2"], vec!["a3"]]);
+    let (_, value) = node.call("GET", "/js/_doc/a3?routing=q2", "").await;
+    assert_eq!(value["_routing"], "q2");
+    node.shutdown().await;
+}

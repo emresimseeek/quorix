@@ -10,7 +10,7 @@ pub use ast::{
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
-    HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec,
+    HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, ResolvedJoin, HybridQuery, IdsQuery, InnerHitsSpec,
     IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
     IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters,
     KnnQuery, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator,

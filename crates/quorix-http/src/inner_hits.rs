@@ -138,6 +138,7 @@ struct Run<'a> {
     max_clause_count: usize,
     parsed: RefCell<HashMap<usize, Rc<ParsedSearch>>>,
     prepared: RefCell<HashMap<(usize, usize), Rc<PreparedInnerHit<'a>>>>,
+    joined: RefCell<HashMap<usize, Rc<quorix_query::JoinInnerHits>>>,
     plans: RefCell<HashMap<usize, Rc<PreparedShardPlan>>>,
 }
 
@@ -183,6 +184,29 @@ impl<'a> Run<'a> {
         Ok(prepared)
     }
 
+    /// The inner documents of a `has_child` or `has_parent` definition over all segments.
+    fn joined(&self, def: &InnerHitDef) -> QuorixResult<Rc<quorix_query::JoinInnerHits>> {
+        if let Some(found) = self.joined.borrow().get(&def.id) {
+            return Ok(Rc::clone(found));
+        }
+        let readers: Vec<&dyn SegmentReader> = self
+            .scope
+            .snapshot
+            .segments
+            .iter()
+            .map(|s| s.as_ref())
+            .collect();
+        let joined = Rc::new(quorix_query::JoinInnerHits::new(
+            def,
+            &readers,
+            self.sec,
+            self.analyzers,
+            Bm25Params::default(),
+        )?);
+        self.joined.borrow_mut().insert(def.id, Rc::clone(&joined));
+        Ok(joined)
+    }
+
     fn plan(&self, def: &InnerHitDef) -> QuorixResult<Rc<PreparedShardPlan>> {
         if let Some(found) = self.plans.borrow().get(&def.id) {
             return Ok(Rc::clone(found));
@@ -219,16 +243,32 @@ impl<'a> Run<'a> {
 
     fn group(&self, def: &InnerHitDef, owner: &Owner) -> QuorixResult<Value> {
         let parsed = self.parsed(def)?;
-        let prepared = self.prepared(def, owner.segment)?;
-        let docs: Vec<InnerDoc> = prepared
-            .candidates(owner.doc)
-            .iter()
-            .map(|&(doc_id, score)| InnerDoc {
-                segment_index: owner.segment,
-                doc_id,
-                score,
-            })
-            .collect();
+        let prepared = if matches!(def.kind, InnerHitKind::Nested { .. }) {
+            Some(self.prepared(def, owner.segment)?)
+        } else {
+            None
+        };
+        let docs: Vec<InnerDoc> = match &prepared {
+            Some(prepared) => prepared
+                .candidates(owner.doc)
+                .iter()
+                .map(|&(doc_id, score)| InnerDoc {
+                    segment_index: owner.segment,
+                    doc_id,
+                    score,
+                })
+                .collect(),
+            None => self
+                .joined(def)?
+                .candidates(owner.segment, owner.doc)
+                .iter()
+                .map(|&(segment_index, doc_id, score)| InnerDoc {
+                    segment_index,
+                    doc_id,
+                    score,
+                })
+                .collect(),
+        };
 
         let mut request = hit_request(&parsed);
         request.query = def.query.clone();
@@ -330,7 +370,10 @@ impl<'a> Run<'a> {
         for (hit, slot) in hits.iter().zip(&mut extras) {
             let map = slot.get_or_insert_with(Map::new);
             if let Some(levels) = &levels {
-                let offsets = prepared.nested_offsets(hit.doc_id);
+                let offsets = prepared
+                    .as_ref()
+                    .map(|p| p.nested_offsets(hit.doc_id))
+                    .unwrap_or_default();
                 map.insert("_nested".to_owned(), nested_identity(levels, &offsets));
                 if parsed.version {
                     map.insert("_version".to_owned(), serde_json::json!(1));
@@ -349,10 +392,7 @@ impl<'a> Run<'a> {
                         .and_then(|seg| {
                             crate::join_field::routing_of(seg.as_ref(), hit.doc_id, self.sec)
                         });
-                    let derived = matches!(def.kind, InnerHitKind::HasChild { .. })
-                        .then(|| prepared.routing(hit.doc_id).map(str::to_owned))
-                        .flatten();
-                    if let Some(routing) = stored.or(derived) {
+                    if let Some(routing) = stored {
                         map.insert("_routing".to_owned(), Value::String(routing));
                     }
                 }
@@ -487,6 +527,7 @@ impl SingleNodeEngine {
                 max_clause_count,
                 parsed: RefCell::default(),
                 prepared: RefCell::default(),
+                joined: RefCell::default(),
                 plans: RefCell::default(),
             };
             for (pos, segment, doc) in group {

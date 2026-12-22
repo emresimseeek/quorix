@@ -27,6 +27,10 @@ use crate::dsl::{
 };
 use crate::exec::{QueryExecOptions, QueryExecutionStats};
 
+mod resolve;
+pub(crate) use resolve::{resolve_has_child, resolve_has_parent};
+pub use resolve::JoinInnerHits;
+
 /// Separator between child relation name and parent document id in OpenSearch join field values.
 pub const JOIN_RELATION_SEPARATOR: char = '#';
 
@@ -1378,6 +1382,18 @@ pub(crate) fn eval_has_child_window(
     out_scores: &mut ScoreBuffer,
     stats: &mut QueryExecutionStats,
 ) -> QuorixResult<()> {
+    if let Some(resolved) = &q.resolved {
+        for (parent_doc, score) in resolve::resolved_in_window(resolved, segment, base_doc) {
+            let rel = (parent_doc - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                out_mask.set(rel);
+                if needs_score {
+                    out_scores.0[rel] += score * q.boost;
+                }
+            }
+        }
+        return Ok(());
+    }
     let groups = has_child_match_groups(q, segment, sec, analyzers, bm25, Some(stats))?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (parent_doc, children) in groups {
@@ -1416,6 +1432,19 @@ pub(crate) fn eval_has_parent_window(
     out_scores: &mut ScoreBuffer,
     stats: &mut QueryExecutionStats,
 ) -> QuorixResult<()> {
+    if let Some(resolved) = &q.resolved {
+        for (child_doc, parent_score) in resolve::resolved_in_window(resolved, segment, base_doc) {
+            let rel = (child_doc - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                out_mask.set(rel);
+                if needs_score {
+                    let score = if q.score { parent_score } else { 1.0 };
+                    out_scores.0[rel] += score * q.boost;
+                }
+            }
+        }
+        return Ok(());
+    }
     let matches = has_parent_matches(q, segment, sec, analyzers, bm25, Some(stats))?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (child_doc, _parent_doc, parent_score) in matches {
@@ -1611,8 +1640,6 @@ pub struct PreparedInnerHit<'a> {
     segment: &'a dyn SegmentReader,
     sec: &'a SecurityContext,
     by_hit: HashMap<u32, Vec<(u32, f32)>>,
-    /// Parent id of every child document (`has_child` only).
-    routing: HashMap<u32, String>,
     depth: usize,
     /// The documents of every nested path on the way to the inner hits path.
     path_sets: Vec<quorix_common::FixedBitset>,
@@ -1631,7 +1658,6 @@ impl<'a> PreparedInnerHit<'a> {
             segment,
             sec,
             by_hit: HashMap::new(),
-            routing: HashMap::new(),
             depth: 0,
             path_sets: Vec::new(),
         };
@@ -1685,49 +1711,7 @@ impl<'a> PreparedInnerHit<'a> {
                     children.sort_by_key(|(doc, _)| *doc);
                 }
             }
-            InnerHitKind::HasChild { relation } => {
-                let has_child = HasChildQuery {
-                    type_name: relation.clone(),
-                    query: Box::new(def.query.clone()),
-                    score_mode: NestedScoreMode::None,
-                    min_children: 0,
-                    max_children: None,
-                    ignore_unmapped: true,
-                    inner_hits: None,
-                    boost: 1.0,
-                };
-                prepared.by_hit =
-                    has_child_match_groups(&has_child, segment, sec, analyzers, bm25, None)?
-                        .into_iter()
-                        .collect();
-                let join_state = load_join_state(segment, sec)?;
-                for (doc, raw) in join_state.values {
-                    if let Some(JoinFieldValue::Child { parent_id, .. }) =
-                        parse_join_field_value(&raw)
-                    {
-                        prepared.routing.insert(doc, parent_id.to_owned());
-                    }
-                }
-            }
-            InnerHitKind::HasParent { relation } => {
-                let has_parent = HasParentQuery {
-                    parent_type: relation.clone(),
-                    query: Box::new(def.query.clone()),
-                    score: false,
-                    ignore_unmapped: true,
-                    inner_hits: None,
-                    boost: 1.0,
-                };
-                for (child, parent, score) in
-                    has_parent_matches(&has_parent, segment, sec, analyzers, bm25, None)?
-                {
-                    prepared
-                        .by_hit
-                        .entry(child)
-                        .or_default()
-                        .push((parent, score));
-                }
-            }
+            InnerHitKind::HasChild { .. } | InnerHitKind::HasParent { .. } => {}
         }
         Ok(prepared)
     }
@@ -1736,12 +1720,6 @@ impl<'a> PreparedInnerHit<'a> {
     #[must_use]
     pub fn candidates(&self, doc: u32) -> &[(u32, f32)] {
         self.by_hit.get(&doc).map_or(&[], Vec::as_slice)
-    }
-
-    /// `_routing` of a child document: the id of its parent.
-    #[must_use]
-    pub fn routing(&self, doc: u32) -> Option<&str> {
-        self.routing.get(&doc).map(String::as_str)
     }
 
     /// Position of the nested document `doc` at every nesting level, outermost first.
