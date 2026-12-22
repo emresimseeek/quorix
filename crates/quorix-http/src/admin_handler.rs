@@ -1522,7 +1522,9 @@ impl<F> AdminHttpHandler<F> {
                 None => std::collections::BTreeMap::new(),
             };
             crate::index_settings::validate_inline_analysis_limits(&req, &extra)?;
-            engine.analyze_text(index.as_deref(), &req)
+            let resp = engine.analyze_text(index.as_deref(), &req)?;
+            crate::index_settings::check_analyze_token_count(&resp, &extra)?;
+            Ok(resp)
         })
         .await
         .map_err(|err| match err {

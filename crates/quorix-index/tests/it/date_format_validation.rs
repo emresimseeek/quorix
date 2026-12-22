@@ -56,3 +56,34 @@ fn every_accepted_format_stays_accepted() {
         assert_eq!(reason_of(format, "date"), None, "{format}");
     }
 }
+
+#[test]
+fn multi_field_error_names_the_leaf_and_dynamic_templates_are_not_checked() {
+    let body =
+        br#"{"properties":{"t":{"type":"text","fields":{"d":{"type":"date","format":"bogus"}}}}}"#;
+    match parse_mapping_body("idx", body) {
+        Err(QuorixError::MapperParsing { reason, .. }) => assert_eq!(
+            reason,
+            "Failed to parse mapping [_doc]: Error parsing [format] on field [d]: Invalid \
+             format: [bogus]: Unknown pattern letter: b"
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    let body = br#"{"dynamic_templates":[{"x":{"match":"d*","mapping":{"type":"date","format":"bogus"}}}]}"#;
+    assert!(parse_mapping_body("idx", body).is_ok());
+}
+
+#[test]
+fn template_mappings_are_checked_for_date_formats() {
+    use quorix_index::mapping::validate_template_mapping_dates as check;
+    let bad = serde_json::json!({"properties":{"o":{"properties":{"f":{"type":"date","format":"bogus"}}}}});
+    assert!(matches!(
+        check(&bad),
+        Err(QuorixError::MapperParsing { .. })
+    ));
+    let bad = serde_json::json!({"dynamic_date_formats":["yyyy","bogus"]});
+    assert!(check(&bad).is_err());
+    let good =
+        serde_json::json!({"properties":{"f":{"type":"date","format":"yyyy||epoch_millis"}}});
+    assert!(check(&good).is_ok());
+}

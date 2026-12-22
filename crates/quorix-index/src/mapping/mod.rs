@@ -56,6 +56,7 @@ pub use schema::{
     field_search_analyzer, field_term_vector, mapping_with_normalizer_filters,
     normalize_keyword_query_value, parse_create_index_mapping, parse_mapping_body,
     parse_put_mapping_delta, render_index_mapping_response, render_mapping_json,
+    validate_template_mapping_dates,
 };
 pub use text_params::{
     FIELD_META_PARAMS, FieldParams, FreqFilter, IndexOptionsLevel, PrefixConfig, SimilarityKind,

@@ -1829,6 +1829,13 @@ fn build_field_mapping(
             if let Some(existing_value) = field.meta.as_ref().and_then(|m| m.get(meta_key))
                 && existing_value != value
             {
+                if param == "format" {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [format] from [{existing_value}] to [{value}]"
+                        ),
+                    });
+                }
                 return Err(mapper_err(
                     index_name,
                     format!(
@@ -2272,10 +2279,14 @@ fn validate_field_parameters(
                 ),
             ));
         }
-        if let Err(reason) = super::date_format_check::validate_date_format(format) {
+        // OpenSearch names the leaf of the field, and builds dynamic templates lazily.
+        let leaf = full_path.rsplit('.').next().unwrap_or(full_path);
+        if !full_path.starts_with("dynamic_templates.")
+            && let Err(reason) = super::date_format_check::validate_date_format(format)
+        {
             return Err(bad_date_format(
                 index_name,
-                &format!("Error parsing [format] on field [{full_path}]: "),
+                &format!("Error parsing [format] on field [{leaf}]: "),
                 &reason,
             ));
         }
@@ -2771,6 +2782,41 @@ fn put_mapping_date_format_error(err: QuorixError) -> QuorixError {
         }
         other => other,
     }
+}
+
+/// Checks the date formats of the mapping of a template, which is not parsed when it is stored.
+///
+/// # Errors
+/// The mapper error OpenSearch gives for the first refused format.
+pub fn validate_template_mapping_dates(mapping: &serde_json::Value) -> QuorixResult<()> {
+    fn walk(props: &serde_json::Value) -> QuorixResult<()> {
+        let Some(props) = props.as_object() else {
+            return Ok(());
+        };
+        for (name, def) in props {
+            let leaf = name.rsplit('.').next().unwrap_or(name);
+            if matches!(def["type"].as_str(), Some("date" | "date_nanos"))
+                && let Some(format) = def["format"].as_str()
+                && let Err(reason) = super::date_format_check::validate_date_format(format)
+            {
+                return Err(bad_date_format(
+                    "",
+                    &format!("Error parsing [format] on field [{leaf}]: "),
+                    &reason,
+                ));
+            }
+            walk(&def["properties"])?;
+            walk(&def["fields"])?;
+        }
+        Ok(())
+    }
+    if let Some(formats) = mapping["dynamic_date_formats"].as_array() {
+        for format in formats.iter().filter_map(serde_json::Value::as_str) {
+            super::date_format_check::validate_date_format(format)
+                .map_err(|reason| bad_date_format("", "", &reason))?;
+        }
+    }
+    walk(&mapping["properties"])
 }
 
 /// A refused date format, with the chain of causes of OpenSearch.

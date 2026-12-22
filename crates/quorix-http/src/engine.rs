@@ -4541,6 +4541,9 @@ impl SingleNodeEngine {
         let mut state = Self::lock(&shard);
         crate::indices_ops::check_metadata_write_allowed(&state.metadata)?;
         let mut delta = parse_put_mapping_delta(name, shard.uuid, &state.metadata.mapping, body)?;
+        for group in &delta.groups {
+            crate::mapping_limits::check_update(&group.fields, &state.metadata.settings)?;
+        }
         for group in &mut delta.groups {
             quorix_index::resolve_field_similarities(
                 name,
@@ -10572,13 +10575,25 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
         number_of_shards: Option<Count>,
         #[serde(default, alias = "index.number_of_replicas")]
         number_of_replicas: Option<Count>,
-        #[serde(default, alias = "index.mapping.total_fields.limit")]
+        #[serde(
+            default,
+            alias = "index.mapping.total_fields.limit",
+            alias = "mapping.total_fields.limit"
+        )]
         total_fields_limit: Option<Count>,
-        #[serde(default, alias = "index.mapping.depth.limit")]
+        #[serde(
+            default,
+            alias = "index.mapping.depth.limit",
+            alias = "mapping.depth.limit"
+        )]
         mapping_depth_limit: Option<Count>,
-        #[serde(default, alias = "index.mapping.ignore_malformed")]
+        #[serde(
+            default,
+            alias = "index.mapping.ignore_malformed",
+            alias = "mapping.ignore_malformed"
+        )]
         ignore_malformed: Option<Flag>,
-        #[serde(default, alias = "index.mapping.coerce")]
+        #[serde(default, alias = "index.mapping.coerce", alias = "mapping.coerce")]
         coerce: Option<Flag>,
         #[serde(default)]
         mapping: Option<MappingSettingsBlock>,
