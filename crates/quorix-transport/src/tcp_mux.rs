@@ -19,10 +19,10 @@
 //! 32-bit error code and cancels exactly one logical stream without closing the TLS
 //! connection.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +52,15 @@ pub const MUX_ERR_CANCELLED: u32 = 0x0051_0001;
 /// Stream cancellation error code: monotonic timeout budget expired.
 pub const MUX_ERR_TIMEOUT: u32 = 0x0051_0002;
 
+/// Stream cancellation error code: the receiver has too many open streams.
+pub const MUX_ERR_REFUSED: u32 = 0x0051_0003;
+
+/// Default number of streams a peer may have open on one connection.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 1024;
+
+/// Bytes of encoded frames that may wait for the TLS writer before senders wait.
+pub const MAX_OUTBOUND_QUEUE_BYTES: usize = 1024 * 1024;
+
 /// Mux flow-control tuning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxConfig {
@@ -59,6 +68,8 @@ pub struct MuxConfig {
     pub stream_window_bytes: u32,
     /// Maximum DATA payload per mux frame.
     pub max_data_frame_bytes: usize,
+    /// Streams the peer may have open on this connection at the same time.
+    pub max_concurrent_streams: usize,
 }
 
 impl Default for MuxConfig {
@@ -66,6 +77,7 @@ impl Default for MuxConfig {
         Self {
             stream_window_bytes: DEFAULT_STREAM_WINDOW_BYTES,
             max_data_frame_bytes: DEFAULT_MAX_DATA_FRAME_BYTES,
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
         }
     }
 }
@@ -310,6 +322,10 @@ fn cancel_error(code: u32) -> QuorixError {
         QuorixError::Timeout {
             reason: "TCP+TLS stream timed out".to_owned(),
         }
+    } else if code == MUX_ERR_REFUSED {
+        QuorixError::ServiceUnavailable {
+            reason: "TCP+TLS peer refused the stream: too many open streams".to_owned(),
+        }
     } else {
         QuorixError::TaskCancelled {
             reason: format!("TCP+TLS stream cancelled (code 0x{code:08x})"),
@@ -336,6 +352,7 @@ struct StreamInner {
     send_credit: u32,
     local_finished: bool,
     local_cancel_sent: bool,
+    local_started: bool,
 }
 
 struct StreamState {
@@ -354,6 +371,7 @@ impl StreamState {
                 send_credit: window_bytes.max(1),
                 local_finished: false,
                 local_cancel_sent: false,
+                local_started: false,
             }),
             notify: Notify::new(),
         })
@@ -366,9 +384,54 @@ impl StreamState {
     }
 }
 
+/// Ids of peer-opened streams that are finished, kept as ranges so that the memory depends on
+/// the number of long-lived streams and not on the number of streams ever opened.
+#[derive(Default)]
+struct ReleasedIds {
+    ranges: BTreeMap<u32, u32>,
+}
+
+impl ReleasedIds {
+    const fn index(stream_id: u32) -> u32 {
+        stream_id / 2
+    }
+
+    fn contains(&self, stream_id: u32) -> bool {
+        let index = Self::index(stream_id);
+        self.ranges
+            .range(..=index)
+            .next_back()
+            .is_some_and(|(_, end)| *end >= index)
+    }
+
+    fn insert(&mut self, stream_id: u32) {
+        if self.contains(stream_id) {
+            return;
+        }
+        let index = Self::index(stream_id);
+        let mut start = index;
+        let mut end = index;
+        if let Some((prev_start, prev_end)) = self
+            .ranges
+            .range(..index)
+            .next_back()
+            .map(|(start, end)| (*start, *end))
+            && prev_end + 1 == index
+        {
+            start = prev_start;
+            self.ranges.remove(&prev_start);
+        }
+        if let Some(next_end) = self.ranges.get(&(index + 1)).copied() {
+            end = next_end;
+            self.ranges.remove(&(index + 1));
+        }
+        self.ranges.insert(start, end);
+    }
+}
+
 struct SessionStreams {
     active: HashMap<u32, Arc<StreamState>>,
-    tombstones: HashSet<u32>,
+    released: ReleasedIds,
 }
 
 struct SessionCore {
@@ -377,6 +440,10 @@ struct SessionCore {
     next_stream_id: AtomicU32,
     streams: Mutex<SessionStreams>,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Encoded bytes queued for the TLS writer and not yet encrypted. Data senders wait while
+    /// this is above [`MAX_OUTBOUND_QUEUE_BYTES`], which bounds the queue.
+    out_pending: AtomicUsize,
+    out_space: Notify,
     incoming_tx: mpsc::UnboundedSender<MuxStream>,
     shutdown_tx: watch::Sender<bool>,
     closed: AtomicBool,
@@ -405,7 +472,10 @@ impl SessionCore {
             )));
         }
         let encoded = frame.encode()?;
+        let len = encoded.len();
+        self.out_pending.fetch_add(len, Ordering::AcqRel);
         self.out_tx.send(encoded).map_err(|_| {
+            self.out_pending.fetch_sub(len, Ordering::AcqRel);
             io_error(format!(
                 "TCP+TLS connection actor stopped: {}",
                 self.closed_reason()
@@ -425,6 +495,7 @@ impl SessionCore {
             }
         }
         self.closed.store(true, Ordering::Release);
+        self.out_space.notify_waiters();
         let states: Vec<Arc<StreamState>> = {
             let streams = self
                 .streams
@@ -450,7 +521,9 @@ impl SessionCore {
                 .streams
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            streams.tombstones.insert(stream_id);
+            if self.role == MuxRole::Server && is_client_stream(stream_id) {
+                streams.released.insert(stream_id);
+            }
             streams.active.remove(&stream_id)
         };
         if let Some(state) = state {
@@ -529,6 +602,7 @@ impl MuxStream {
             }
             let send = !inner.local_cancel_sent;
             inner.local_cancel_sent = true;
+            inner.local_started = true;
             send
         };
         self.state.notify.notify_waiters();
@@ -559,12 +633,14 @@ impl MuxStream {
                 return Ok(());
             }
             inner.local_finished = true;
+            inner.local_started = true;
         }
         self.core
             .send_frame(MuxFrame::new(MuxFrameKind::Fin, self.id, Vec::new()))
     }
 
-    /// Writes all of `data`, chunked and paced by the per-stream credit window.
+    /// Writes all of `data`, chunked and paced by the per-stream credit window and by the
+    /// bounded outbound queue of the connection.
     pub async fn write_all(&self, data: &[u8]) -> QuorixResult<()> {
         let max_frame = self.core.config.max_data_frame_bytes.max(1);
         let mut offset = 0usize;
@@ -572,6 +648,9 @@ impl MuxStream {
             let notified = self.state.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let space = self.core.out_space.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
 
             let available = {
                 let mut inner = self.state.lock();
@@ -581,19 +660,25 @@ impl MuxStream {
                 if let Some(reason) = &inner.closed {
                     return Err(io_error(format!("TCP+TLS stream closed: {reason}")));
                 }
-                if inner.send_credit == 0 {
+                if inner.send_credit == 0
+                    || self.core.out_pending.load(Ordering::Acquire) >= MAX_OUTBOUND_QUEUE_BYTES
+                {
                     None
                 } else {
                     let chunk = (data.len() - offset)
                         .min(max_frame)
                         .min(inner.send_credit as usize);
                     inner.send_credit -= chunk as u32;
+                    inner.local_started = true;
                     Some(chunk)
                 }
             };
 
             let Some(chunk_len) = available else {
-                notified.await;
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = &mut space => {}
+                }
                 continue;
             };
 
@@ -668,6 +753,13 @@ impl MuxStream {
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
+        // A stream that never sent a frame would stay unknown to the peer; closing it keeps the
+        // peer's bookkeeping of finished streams compact.
+        if self.core.role == MuxRole::Client && !self.state.lock().local_started {
+            let _ = self
+                .core
+                .send_frame(MuxFrame::new(MuxFrameKind::Fin, self.id, Vec::new()));
+        }
         self.core.release_stream(self.id);
     }
 }
@@ -711,9 +803,11 @@ impl MuxConnection {
             next_stream_id: AtomicU32::new(first_id),
             streams: Mutex::new(SessionStreams {
                 active: HashMap::new(),
-                tombstones: HashSet::new(),
+                released: ReleasedIds::default(),
             }),
             out_tx,
+            out_pending: AtomicUsize::new(0),
+            out_space: Notify::new(),
             incoming_tx,
             shutdown_tx,
             closed: AtomicBool::new(false),
@@ -740,6 +834,19 @@ impl MuxConnection {
     #[must_use]
     pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
         self.alpn.clone()
+    }
+
+    /// Completes when the connection has stopped.
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.core.closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.core.is_closed() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Returns `true` once the connection actor has stopped.
@@ -825,57 +932,75 @@ impl MuxConnection {
     }
 }
 
+/// Creates the state for a stream the peer just opened, or refuses it. Returns `None` for
+/// streams that are finished, refused or not allowed to be opened by the peer.
+fn open_peer_stream(
+    core: &Arc<SessionCore>,
+    streams: &mut SessionStreams,
+    stream_id: u32,
+) -> Option<(Arc<StreamState>, MuxStream)> {
+    if core.role != MuxRole::Server
+        || !is_client_stream(stream_id)
+        || streams.released.contains(stream_id)
+    {
+        return None;
+    }
+    if streams.active.len() >= core.config.max_concurrent_streams.max(1) {
+        streams.released.insert(stream_id);
+        let _ = core.send_frame(MuxFrame::cancel_stream(stream_id, MUX_ERR_REFUSED));
+        return None;
+    }
+    let state = StreamState::new(core.config.stream_window_bytes);
+    streams.active.insert(stream_id, Arc::clone(&state));
+    let stream = MuxStream::new(Arc::clone(core), stream_id, Arc::clone(&state));
+    Some((state, stream))
+}
+
 fn dispatch_frame(core: &Arc<SessionCore>, frame: MuxFrame) -> QuorixResult<()> {
     match frame.kind {
-        MuxFrameKind::Data => {
+        MuxFrameKind::Data | MuxFrameKind::Fin => {
+            let is_data = frame.kind == MuxFrameKind::Data;
             let mut newly_accepted = None;
+            let mut violation = false;
             {
                 let mut streams = core
                     .streams
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(state) = streams.active.get(&frame.stream_id) {
+                let state = match streams.active.get(&frame.stream_id) {
+                    Some(state) => Some(Arc::clone(state)),
+                    None => open_peer_stream(core, &mut streams, frame.stream_id).map(
+                        |(state, stream)| {
+                            newly_accepted = Some(stream);
+                            state
+                        },
+                    ),
+                };
+                if let Some(state) = state {
                     {
                         let mut inner = state.lock();
-                        inner.inbound.extend(frame.payload.iter().copied());
+                        if is_data {
+                            let window = core.config.stream_window_bytes as usize;
+                            if inner.inbound.len() + frame.payload.len() > window {
+                                // The peer sent more than the credit it was given.
+                                violation = true;
+                                if inner.cancelled.is_none() {
+                                    inner.cancelled = Some(MUX_ERR_CANCELLED);
+                                }
+                                inner.local_cancel_sent = true;
+                            } else {
+                                inner.inbound.extend(frame.payload.iter().copied());
+                            }
+                        } else {
+                            inner.inbound_finished = true;
+                        }
                     }
                     state.notify.notify_waiters();
-                } else if core.role == MuxRole::Server
-                    && is_client_stream(frame.stream_id)
-                    && !streams.tombstones.contains(&frame.stream_id)
-                {
-                    let state = StreamState::new(core.config.stream_window_bytes);
-                    {
-                        let mut inner = state.lock();
-                        inner.inbound.extend(frame.payload.iter().copied());
-                    }
-                    streams.active.insert(frame.stream_id, Arc::clone(&state));
-                    newly_accepted = Some(MuxStream::new(Arc::clone(core), frame.stream_id, state));
                 }
             }
-            if let Some(stream) = newly_accepted {
-                let _ = core.incoming_tx.send(stream);
-            }
-        }
-        MuxFrameKind::Fin => {
-            let mut newly_accepted = None;
-            {
-                let mut streams = core
-                    .streams
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(state) = streams.active.get(&frame.stream_id) {
-                    state.lock().inbound_finished = true;
-                    state.notify.notify_waiters();
-                } else if core.role == MuxRole::Server
-                    && is_client_stream(frame.stream_id)
-                    && !streams.tombstones.contains(&frame.stream_id)
-                {
-                    let state = StreamState::new(core.config.stream_window_bytes);
-                    state.lock().inbound_finished = true;
-                    streams.active.insert(frame.stream_id, Arc::clone(&state));
-                    newly_accepted = Some(MuxStream::new(Arc::clone(core), frame.stream_id, state));
-                }
+            if violation {
+                let _ =
+                    core.send_frame(MuxFrame::cancel_stream(frame.stream_id, MUX_ERR_CANCELLED));
             }
             if let Some(stream) = newly_accepted {
                 let _ = core.incoming_tx.send(stream);
@@ -915,7 +1040,10 @@ fn dispatch_frame(core: &Arc<SessionCore>, frame: MuxFrame) -> QuorixResult<()> 
             }
         }
         MuxFrameKind::Ping => {
-            core.send_frame(MuxFrame::new(MuxFrameKind::Pong, 0, frame.payload))?;
+            // A flood of pings must not grow the outbound queue.
+            if core.out_pending.load(Ordering::Acquire) < MAX_OUTBOUND_QUEUE_BYTES {
+                core.send_frame(MuxFrame::new(MuxFrameKind::Pong, 0, frame.payload))?;
+            }
         }
         MuxFrameKind::Pong => {}
     }
@@ -1190,6 +1318,8 @@ async fn run_mux_actor(
                 Ok(0) => {}
                 Ok(n) => {
                     out_plain.drain(..n);
+                    core.out_pending.fetch_sub(n, Ordering::AcqRel);
+                    core.out_space.notify_waiters();
                     progressed = true;
                 }
                 Err(err) => {
@@ -1328,9 +1458,13 @@ pub(crate) async fn connect_tls_client(
     client_config: Arc<rustls::ClientConfig>,
     server_name: &str,
     mux_config: MuxConfig,
+    connect_timeout: Duration,
 ) -> QuorixResult<Arc<MuxConnection>> {
-    let sock = TcpStream::connect(addr)
+    let sock = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
         .await
+        .map_err(|_| QuorixError::Timeout {
+            reason: format!("TCP connect to {addr} timed out after {connect_timeout:?}"),
+        })?
         .map_err(|err| io_error(format!("TCP connect to {addr} failed: {err}")))?;
     let _ = sock.set_nodelay(true);
     let mut tls = TlsStream::new_client(sock, client_config, server_name)?;
@@ -1393,6 +1527,7 @@ pub const fn default_mux_config() -> MuxConfig {
     MuxConfig {
         stream_window_bytes: DEFAULT_STREAM_WINDOW_BYTES,
         max_data_frame_bytes: DEFAULT_MAX_DATA_FRAME_BYTES,
+        max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
     }
 }
 
@@ -1438,6 +1573,22 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(decode_mux_frame(&trailing).is_err());
+    }
+
+    #[test]
+    fn released_ids_merge_into_ranges() {
+        let mut released = ReleasedIds::default();
+        for id in [1u32, 5, 3, 9, 11, 7] {
+            released.insert(id);
+        }
+        assert_eq!(released.ranges.len(), 1);
+        assert!(released.contains(1) && released.contains(11) && !released.contains(13));
+        released.insert(15);
+        assert_eq!(released.ranges.len(), 2);
+        released.insert(13);
+        assert_eq!(released.ranges.len(), 1);
+        released.insert(5);
+        assert_eq!(released.ranges.len(), 1);
     }
 
     #[test]
