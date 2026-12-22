@@ -902,6 +902,8 @@ pub(crate) async fn run_client_call(
     }
 
     let cancel = CallCancel::new();
+    // Dropping this future before the answer starts stops the body pump and the stream.
+    let mut drop_guard = CancelOnDrop(Some(cancel.clone()));
     let failure: Arc<Mutex<Option<NodeCallError>>> = Arc::new(Mutex::new(None));
     tokio::spawn(body_pump(
         write,
@@ -935,6 +937,12 @@ pub(crate) async fn run_client_call(
     };
 
     let (feed, chunks) = chunk_channel(CALL_QUEUE_CHUNKS);
+    let first_is_data =
+        first.header.opcode == RpcOpcode::NodeCallData && first.payload.len() <= CALL_CHUNK_BYTES;
+    if first_is_data {
+        // From here the response pump owns the cancellation.
+        drop_guard.0 = None;
+    }
     match first.header.opcode {
         RpcOpcode::NodeCallError => {
             cancel.cancel();
@@ -945,6 +953,11 @@ pub(crate) async fn run_client_call(
             cancel.cancel();
             drop(keepalive);
             Ok(NodeCallResponse { chunks })
+        }
+        RpcOpcode::NodeCallData if first.payload.len() > CALL_CHUNK_BYTES => {
+            cancel.cancel();
+            read.abort(CODE_CANCELLED);
+            Err(NodeCallError::cut("answer chunk is too large"))
         }
         RpcOpcode::NodeCallData => {
             feed.data(first.payload).await;
@@ -959,6 +972,16 @@ pub(crate) async fn run_client_call(
             Err(NodeCallError::cut(format!(
                 "unexpected frame {other:?} in answer"
             )))
+        }
+    }
+}
+
+struct CancelOnDrop(Option<CallCancel>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
         }
     }
 }
@@ -1088,6 +1111,13 @@ async fn response_pump(
         };
         match frame {
             Ok(Some(frame)) => match frame.header.opcode {
+                RpcOpcode::NodeCallData if frame.payload.len() > CALL_CHUNK_BYTES => {
+                    feed.fail(NodeCallError::cut("answer chunk is too large"))
+                        .await;
+                    read.abort(CODE_CANCELLED);
+                    cancel.cancel();
+                    return;
+                }
                 RpcOpcode::NodeCallData => {
                     let queued = tokio::select! {
                         biased;
@@ -1151,8 +1181,20 @@ async fn response_pump(
 pub(crate) struct PeerLimiter {
     max_control: usize,
     max_bulk: usize,
-    counts: Mutex<HashMap<(NodeId, CallClass), usize>>,
+    counts: Mutex<LimiterCounts>,
 }
+
+#[derive(Default)]
+struct LimiterCounts {
+    per_peer: HashMap<(NodeId, CallClass), usize>,
+    control_total: usize,
+    bulk_total: usize,
+}
+
+/// Calls of all peers together that one node serves at the same time. The node id of a call is
+/// a claim, so the per-peer limit alone would not bound the memory of the node.
+const MAX_TOTAL_CONTROL_CALLS: usize = 16 * 1024;
+const MAX_TOTAL_BULK_CALLS: usize = 2 * 1024;
 
 pub(crate) struct LimiterGuard {
     limiter: Arc<PeerLimiter>,
@@ -1164,7 +1206,7 @@ impl PeerLimiter {
         Arc::new(Self {
             max_control,
             max_bulk,
-            counts: Mutex::new(HashMap::new()),
+            counts: Mutex::new(LimiterCounts::default()),
         })
     }
 
@@ -1178,11 +1220,22 @@ impl PeerLimiter {
             .counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = counts.entry(key.clone()).or_insert(0);
+        let (total, total_max) = match class {
+            CallClass::Control => (counts.control_total, MAX_TOTAL_CONTROL_CALLS),
+            CallClass::Bulk => (counts.bulk_total, MAX_TOTAL_BULK_CALLS),
+        };
+        if total >= total_max {
+            return None;
+        }
+        let count = counts.per_peer.entry(key.clone()).or_insert(0);
         if *count >= max {
             return None;
         }
         *count += 1;
+        match class {
+            CallClass::Control => counts.control_total += 1,
+            CallClass::Bulk => counts.bulk_total += 1,
+        }
         Some(LimiterGuard {
             limiter: Arc::clone(self),
             key,
@@ -1194,6 +1247,7 @@ impl PeerLimiter {
         self.counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .per_peer
             .len()
     }
 }
@@ -1205,10 +1259,14 @@ impl Drop for LimiterGuard {
             .counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = counts.get_mut(&self.key) {
+        if let Some(count) = counts.per_peer.get_mut(&self.key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                counts.remove(&self.key);
+                counts.per_peer.remove(&self.key);
+            }
+            match self.key.1 {
+                CallClass::Control => counts.control_total = counts.control_total.saturating_sub(1),
+                CallClass::Bulk => counts.bulk_total = counts.bulk_total.saturating_sub(1),
             }
         }
     }
@@ -1290,6 +1348,19 @@ pub(crate) async fn serve_node_call(
     mut write: CallWrite,
     peer_addr: SocketAddr,
 ) {
+    if head_frame.payload.len() > MAX_CALL_HEADER_BYTES + 4096 {
+        reply_error(
+            &mut write,
+            &NodeCallError::new(
+                400,
+                "illegal_argument_exception",
+                "node call opening frame is too large".to_owned(),
+                false,
+            ),
+        )
+        .await;
+        return;
+    }
     let head: NodeCallHeadProto = match decode_message(&head_frame.payload) {
         Ok(head) => head,
         Err(err) => {
@@ -1386,10 +1457,21 @@ pub(crate) async fn serve_node_call(
                     read.abort(CODE_CANCELLED);
                     return;
                 }
+                () = tokio::time::sleep_until(deadline) => {
+                    read.abort(CODE_TIMEOUT);
+                    return;
+                }
                 frame = read.read_frame(MAX_CALL_FRAME_PAYLOAD) => frame,
             };
             match frame {
                 Ok(Some(frame)) => match frame.header.opcode {
+                    RpcOpcode::NodeCallData if frame.payload.len() > CALL_CHUNK_BYTES => {
+                        body_feed
+                            .fail(NodeCallError::cut("request body chunk is too large"))
+                            .await;
+                        reader_cancel.cancel();
+                        return;
+                    }
                     RpcOpcode::NodeCallData => {
                         let queued = tokio::select! {
                             biased;
@@ -1709,6 +1791,21 @@ mod tests {
         drop(first);
         assert!(limiter.try_acquire(&a, CallClass::Control).is_some());
         assert_eq!(limiter.tracked(), 0);
+    }
+
+    #[test]
+    fn limiter_bounds_all_peers_together() {
+        let limiter = PeerLimiter::new(usize::MAX, usize::MAX);
+        let mut guards = Vec::new();
+        for i in 0..MAX_TOTAL_BULK_CALLS {
+            let peer = NodeId::new(format!("n{i}")).expect("id");
+            guards.push(limiter.try_acquire(&peer, CallClass::Bulk).expect("slot"));
+        }
+        let extra = NodeId::new("extra").expect("id");
+        assert!(limiter.try_acquire(&extra, CallClass::Bulk).is_none());
+        assert!(limiter.try_acquire(&extra, CallClass::Control).is_some());
+        guards.pop();
+        assert!(limiter.try_acquire(&extra, CallClass::Bulk).is_some());
     }
 
     #[tokio::test]
