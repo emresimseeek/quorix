@@ -124,18 +124,7 @@ impl AdaptiveTransport {
                 }))
             }
             TransportMode::AutoFallback => {
-                let quic =
-                    QuicTransport::bind(config.clone(), tls.clone(), Arc::clone(&handler)).await?;
-                let tcp_config = config
-                    .with_control_port(quic.control_addr().port())
-                    .with_data_port(quic.data_addr().port());
-                let tcp = match TcpTransport::bind(tcp_config, tls, handler).await {
-                    Ok(tcp) => tcp,
-                    Err(err) => {
-                        quic.shutdown().await;
-                        return Err(err);
-                    }
-                };
+                let (quic, tcp) = bind_shared_ports(config, tls, handler).await?;
                 Ok(Arc::new(Self {
                     mode,
                     quic: Some(quic),
@@ -526,6 +515,35 @@ impl QuorixNetwork for AdaptiveTransport {
 
 /// Compile-time assertion that [`AdaptiveTransport`] satisfies the `dyn` boundary.
 const _: fn(Arc<dyn QuorixNetwork>) = |_| {};
+
+/// Binds QUIC and TCP to the same port numbers. A port number that the system picks for UDP can
+/// be in use for TCP, so with system-chosen ports other numbers are tried.
+async fn bind_shared_ports(
+    config: QuicConfig,
+    tls: QuicTlsConfig,
+    handler: Arc<dyn QuicServerHandler>,
+) -> QuorixResult<(Arc<QuicTransport>, Arc<TcpTransport>)> {
+    const ATTEMPTS: usize = 16;
+    let system_chosen = config.control_port == 0 || config.data_port == 0;
+    let mut attempt = 1;
+    loop {
+        let quic = QuicTransport::bind(config.clone(), tls.clone(), Arc::clone(&handler)).await?;
+        let tcp_config = config
+            .clone()
+            .with_control_port(quic.control_addr().port())
+            .with_data_port(quic.data_addr().port());
+        match TcpTransport::bind(tcp_config, tls.clone(), Arc::clone(&handler)).await {
+            Ok(tcp) => return Ok((quic, tcp)),
+            Err(err) => {
+                quic.shutdown().await;
+                if !system_chosen || attempt == ATTEMPTS {
+                    return Err(err);
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

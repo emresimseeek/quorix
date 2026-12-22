@@ -87,7 +87,7 @@ pub use dwpt::{
     STORED_FIELDS_LZ4_VERSION, STORED_FIELDS_SECTION_MAGIC, STORED_FIELDS_SECTION_VERSION,
     STORED_FIELDS_ZSTD_BLOCK_TARGET_BYTES, STORED_FIELDS_ZSTD_LEVEL, STORED_FIELDS_ZSTD_MAGIC,
     SegmentSwap, StoredFieldsSectionReader, StoredSourceArena, TermDictArena, TermEntry,
-    TextFieldOptions, TombstoneRef, VersionType, build_qseg_writer, byte4_to_int,
+    TextFieldOptions, TombstoneRef, VersionType, WriteScope, build_qseg_writer, byte4_to_int,
     decode_norms_bytes, encode_norms_section, encode_stored_fields_lz4, encode_stored_fields_qstf,
     encode_stored_fields_qstf_shared, encode_stored_fields_section, encode_stored_fields_zstd,
     int_to_byte4, maybe_compress_norms_zstd,

@@ -6300,6 +6300,7 @@ impl SingleNodeEngine {
             .min(inputs.len() / MIN_DOCS_PER_WORKER)
             .max(1);
         let mut outcomes: Vec<BulkIndexOutcome> = if workers <= 1 {
+            let _write = target.shard.pool.begin_write();
             run_bulk_worker(target, inputs, true)
         } else {
             self.run_bulk_chunks(target, inputs, workers)
@@ -7130,6 +7131,7 @@ impl SingleNodeEngine {
             fields: &fields,
             raw_source: canonical,
         };
+        let _write = pool.begin_write();
         let res = if !nested_slices.is_empty() {
             if let Some(seq_no) = forced_seq_no {
                 pool.replay_document_with_nested_children(&doc, &nested_slices, seq_no)?

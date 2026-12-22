@@ -423,6 +423,8 @@ pub struct DwptPool {
     flushing_bytes: AtomicUsize,
     /// `active + flushing` bytes this pool last reported to the node budget.
     node_reported_bytes: AtomicUsize,
+    /// Write requests that are running (see [`DwptPool::begin_write`]).
+    active_writes: AtomicUsize,
     peak_buffered_bytes: AtomicUsize,
     docs_indexed: AtomicU64,
     docs_deleted: AtomicU64,
@@ -528,6 +530,7 @@ impl DwptPool {
             active_buffered_bytes: AtomicUsize::new(0),
             flushing_bytes: AtomicUsize::new(0),
             node_reported_bytes: AtomicUsize::new(0),
+            active_writes: AtomicUsize::new(0),
             peak_buffered_bytes: AtomicUsize::new(0),
             docs_indexed: AtomicU64::new(0),
             docs_deleted: AtomicU64::new(0),
@@ -1616,6 +1619,32 @@ impl DwptPool {
         dwpt
     }
 
+    /// Marks the start of a write request on this thread. A request that runs alone continues in
+    /// the buffer that holds the most data, whichever thread serves it, so the documents of a
+    /// client that writes one request after the other stay in order and in one segment.
+    pub fn begin_write(&self) -> WriteScope<'_> {
+        if self.active_writes.fetch_add(1, Ordering::AcqRel) == 0 {
+            let state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fullest = state
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| match slot {
+                    DwptSlot::Idle(buf) if !buf.is_empty() => Some((buf.estimated_bytes(), idx)),
+                    _ => None,
+                })
+                .max_by_key(|&(bytes, idx)| (bytes, std::cmp::Reverse(idx)));
+            drop(state);
+            if let Some((_, idx)) = fullest {
+                THREAD_SLOT_HINT.with(|cell| cell.set((self.pool_id, idx)));
+            }
+        }
+        WriteScope { pool: self }
+    }
+
     fn preferred_slot(&self, slot_count: usize) -> usize {
         let cached = THREAD_SLOT_HINT.with(|cell| cell.get());
         if cached.0 == self.pool_id {
@@ -1784,6 +1813,18 @@ impl DwptPool {
 impl Drop for DwptPool {
     fn drop(&mut self) {
         self.report_to_node_budget(0);
+    }
+}
+
+/// Lasts for one write request (see [`DwptPool::begin_write`]).
+#[derive(Debug)]
+pub struct WriteScope<'a> {
+    pool: &'a DwptPool,
+}
+
+impl Drop for WriteScope<'_> {
+    fn drop(&mut self) {
+        self.pool.active_writes.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2214,6 +2255,28 @@ mod tests {
         );
         // The delete hides a flushed document: its tombstone stays pending for the refresh.
         assert_eq!(pool.settled_seq_no(), 0);
+    }
+
+    #[test]
+    fn a_lone_writer_fills_one_buffer_from_any_thread() {
+        let (pool, _sink) = test_pool(32 * 1024 * 1024, 4);
+        let write = |id: &str| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _scope = pool.begin_write();
+                        index_filler(&pool, id, 16);
+                        THREAD_SLOT_HINT.with(Cell::get).1
+                    })
+                    .join()
+                    .expect("writer")
+            })
+        };
+        let first = write("a");
+        assert_eq!([write("b"), write("c")], [first, first]);
+        // Next to another request a thread gets a buffer of its own.
+        let _other = pool.begin_write();
+        assert_ne!(write("d"), first);
     }
 
     #[test]
