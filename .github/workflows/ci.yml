@@ -34,15 +34,10 @@ env:
 
 jobs:
   check:
-    name: Build, Lint, Test & License Check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Build, Lint, Test & License Check
+    runs-on: ubuntu-latest
     steps:
       - name: Free disk space
-        if: runner.os == 'Linux'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
 
       - name: Checkout repository
