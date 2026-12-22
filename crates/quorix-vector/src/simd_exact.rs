@@ -1127,13 +1127,12 @@ unsafe fn cosine_accum_f32_avx512(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     }
     let (td, tna, tnb) = cosine_accum_f32_scalar(a_tail, b_tail);
     // SAFETY: `avx512f` enabled.
-    unsafe {
-        (
-            sum_m512_ps(dot) + td,
-            sum_m512_ps(na) + tna,
-            sum_m512_ps(nb) + tnb,
-        )
-    }
+    let dot = unsafe { sum_m512_ps(dot) };
+    // SAFETY: `avx512f` enabled.
+    let na = unsafe { sum_m512_ps(na) };
+    // SAFETY: `avx512f` enabled.
+    let nb = unsafe { sum_m512_ps(nb) };
+    (dot + td, na + tna, nb + tnb)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
@@ -1203,13 +1202,12 @@ unsafe fn cosine_accum_f32_f16_avx512(query: &[f32], vec_f16: &[u16]) -> (f32, f
     }
     let (td, tnq, tnv) = cosine_accum_f32_f16_scalar(q_tail, h_tail);
     // SAFETY: `avx512f` enabled.
-    unsafe {
-        (
-            sum_m512_ps(dot) + td,
-            sum_m512_ps(nq) + tnq,
-            sum_m512_ps(nv) + tnv,
-        )
-    }
+    let dot = unsafe { sum_m512_ps(dot) };
+    // SAFETY: `avx512f` enabled.
+    let nq = unsafe { sum_m512_ps(nq) };
+    // SAFETY: `avx512f` enabled.
+    let nv = unsafe { sum_m512_ps(nv) };
+    (dot + td, nq + tnq, nv + tnv)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
@@ -1311,13 +1309,12 @@ unsafe fn cosine_accum_f32_avx2_fma(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     }
     let (td, tna, tnb) = cosine_accum_f32_scalar(a_tail, b_tail);
     // SAFETY: `avx2,fma` enabled.
-    unsafe {
-        (
-            sum_m256_ps(dot) + td,
-            sum_m256_ps(na) + tna,
-            sum_m256_ps(nb) + tnb,
-        )
-    }
+    let dot = unsafe { sum_m256_ps(dot) };
+    // SAFETY: `avx2,fma` enabled.
+    let na = unsafe { sum_m256_ps(na) };
+    // SAFETY: `avx2,fma` enabled.
+    let nb = unsafe { sum_m256_ps(nb) };
+    (dot + td, na + tna, nb + tnb)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
@@ -1387,13 +1384,12 @@ unsafe fn cosine_accum_f32_f16_avx2_fma_f16c(query: &[f32], vec_f16: &[u16]) -> 
     }
     let (td, tnq, tnv) = cosine_accum_f32_f16_scalar(q_tail, h_tail);
     // SAFETY: `avx2,fma,f16c` enabled.
-    unsafe {
-        (
-            sum_m256_ps(dot) + td,
-            sum_m256_ps(nq) + tnq,
-            sum_m256_ps(nv) + tnv,
-        )
-    }
+    let dot = unsafe { sum_m256_ps(dot) };
+    // SAFETY: `avx2,fma,f16c` enabled.
+    let nq = unsafe { sum_m256_ps(nq) };
+    // SAFETY: `avx2,fma,f16c` enabled.
+    let nv = unsafe { sum_m256_ps(nv) };
+    (dot + td, nq + tnq, nv + tnv)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]

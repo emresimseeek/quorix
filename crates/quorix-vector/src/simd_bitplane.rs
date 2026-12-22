@@ -1109,8 +1109,9 @@ unsafe fn popcount_and_avx2(a: &[u8], b: &[u8]) -> u32 {
         let va = unsafe { _mm256_loadu_si256(a_chunks[i].as_ptr().cast::<__m256i>()) };
         // SAFETY: `b_chunks[i]` is a valid `&[u8; 32]` (`a.len() == b.len()`).
         let vb = unsafe { _mm256_loadu_si256(b_chunks[i].as_ptr().cast::<__m256i>()) };
+        let both = _mm256_and_si256(va, vb);
         // SAFETY: `avx2` is enabled on this function.
-        let popped = unsafe { popcnt256_nibble(_mm256_and_si256(va, vb)) };
+        let popped = unsafe { popcnt256_nibble(both) };
         extra = _mm256_add_epi64(extra, popped);
         i += 1;
     }
@@ -1205,14 +1206,18 @@ unsafe fn dot_4bitplane_with_popcount_avx2(code: &[u8], planes: [&[u8]; 4]) -> B
 
         // SAFETY: `avx2` is enabled on this function.
         ex_c = _mm256_add_epi64(ex_c, unsafe { popcnt256_nibble(vc) });
+        let both = _mm256_and_si256(vc, vp0);
         // SAFETY: `avx2` is enabled on this function.
-        ex_0 = _mm256_add_epi64(ex_0, unsafe { popcnt256_nibble(_mm256_and_si256(vc, vp0)) });
+        ex_0 = _mm256_add_epi64(ex_0, unsafe { popcnt256_nibble(both) });
+        let both = _mm256_and_si256(vc, vp1);
         // SAFETY: `avx2` is enabled on this function.
-        ex_1 = _mm256_add_epi64(ex_1, unsafe { popcnt256_nibble(_mm256_and_si256(vc, vp1)) });
+        ex_1 = _mm256_add_epi64(ex_1, unsafe { popcnt256_nibble(both) });
+        let both = _mm256_and_si256(vc, vp2);
         // SAFETY: `avx2` is enabled on this function.
-        ex_2 = _mm256_add_epi64(ex_2, unsafe { popcnt256_nibble(_mm256_and_si256(vc, vp2)) });
+        ex_2 = _mm256_add_epi64(ex_2, unsafe { popcnt256_nibble(both) });
+        let both = _mm256_and_si256(vc, vp3);
         // SAFETY: `avx2` is enabled on this function.
-        ex_3 = _mm256_add_epi64(ex_3, unsafe { popcnt256_nibble(_mm256_and_si256(vc, vp3)) });
+        ex_3 = _mm256_add_epi64(ex_3, unsafe { popcnt256_nibble(both) });
         i += 1;
     }
 
