@@ -1,120 +1,16 @@
 //! Integration and unit tests for Hayashibara Phi-Accrual node liveness detection.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::BTreeSet;
+use std::time::Duration;
 
-use openraft::Config;
 use openraft::type_config::async_runtime::WatchReceiver;
-use quorix_common::IndexUuid;
 use quorix_raft::{
-    ClusterLivenessTracker, DEFAULT_DELAYED_TIMEOUT_MS, LivenessConfig, LocalClusterRouter,
-    MonotonicLivenessTracker, NodeFailureAction, NodeLivenessState, NodeRoleSet,
-    OpenRaftMetadataStore, PhiAccrualConfig, PhiAccrualDetector, QuorixRaftNode,
+    ClusterLivenessTracker, DEFAULT_DELAYED_TIMEOUT_MS, LivenessConfig, MonotonicLivenessTracker,
+    NodeFailureAction, NodeLivenessState, NodeRoleSet, PhiAccrualConfig, PhiAccrualDetector,
     neg_log10_normal_upper_tail,
 };
-use quorix_storage::SimStorageIo;
 
-fn test_raft_config(cluster_name: &str) -> Arc<Config> {
-    Arc::new(
-        Config {
-            cluster_name: cluster_name.to_owned(),
-            heartbeat_interval: 50,
-            // No test here waits for an election, so a busy machine must not start one: the node that
-            // initializes the cluster is elected at once and stays the leader.
-            election_timeout_min: 30_000,
-            election_timeout_max: 60_000,
-            ..Default::default()
-        }
-        .validate()
-        .expect("valid raft config"),
-    )
-}
-
-fn uuid_from_u64(v: u64) -> IndexUuid {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&v.to_le_bytes());
-    IndexUuid::from_bytes(bytes)
-}
-
-type ClusterNode = (
-    Arc<OpenRaftMetadataStore<SimStorageIo>>,
-    Arc<SimStorageIo>,
-    PathBuf,
-);
-
-async fn boot_three_node_cluster(
-    cluster_uuid: IndexUuid,
-    cluster_name: &str,
-) -> (LocalClusterRouter<SimStorageIo>, Vec<ClusterNode>, usize) {
-    let router = LocalClusterRouter::new();
-    let config = test_raft_config(cluster_name);
-    let mut nodes = Vec::new();
-    let mut membership = BTreeMap::new();
-
-    for id in 1u64..=3 {
-        let storage = Arc::new(SimStorageIo::new());
-        let dir = PathBuf::from(format!("/raft-liveness-node-{id}"));
-        storage.create_dir_all(&dir).expect("create_dir_all");
-
-        let store = Arc::new(
-            OpenRaftMetadataStore::open(
-                Arc::clone(&storage),
-                dir.clone(),
-                id,
-                cluster_uuid,
-                cluster_name,
-                Arc::clone(&config),
-                router.factory(),
-            )
-            .await
-            .expect("open OpenRaftMetadataStore"),
-        );
-        router
-            .register(id, store.raft().clone(), store.leader_contact_handle())
-            .await;
-        membership.insert(
-            id,
-            QuorixRaftNode::new(
-                id,
-                format!("127.0.0.1:{}", 9600 + id),
-                format!("127.0.0.1:{}", 9700 + id),
-            ),
-        );
-        nodes.push((store, storage, dir));
-    }
-
-    nodes[0]
-        .0
-        .raft()
-        .initialize(membership)
-        .await
-        .expect("initialize 3-node cluster");
-
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
-    (router, nodes, leader_idx)
-}
-
-async fn wait_for_leader(nodes: &[ClusterNode], timeout: Duration) -> usize {
-    let deadline = Instant::now() + timeout;
-    loop {
-        for (idx, (store, _, _)) in nodes.iter().enumerate() {
-            let m = store.raft().metrics().borrow_watched().clone();
-            if m.state == openraft::ServerState::Leader
-                && m.current_leader == Some(store.node_id())
-                && m.last_applied.is_some()
-            {
-                return idx;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for leader election"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
+use crate::support::{boot_three_node_cluster, uuid_from_u64};
 
 #[test]
 fn crashed_data_node_triggers_primary_failover_and_delayed_reallocation() {
@@ -358,7 +254,7 @@ fn combined_voter_and_data_node_never_triggers_voter_eviction() {
     assert_eq!(tracker.voter_unreachable_count(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn isolated_cluster_manager_voter_in_live_raft_cluster_is_never_evicted() {
     let (router, nodes, leader_idx) =
         boot_three_node_cluster(uuid_from_u64(0x9085), "voter-safety").await;
@@ -391,7 +287,7 @@ async fn isolated_cluster_manager_voter_in_live_raft_cluster_is_never_evicted() 
     }
 
     // Isolate the non-leader Cluster Manager voter in the live OpenRaft cluster.
-    router.unregister(isolated_voter_id).await;
+    router.isolate(isolated_voter_id);
 
     // Keep voters != isolated_voter_id heartbeating while isolated voter stays silent for
     // 10x the failure detection duration (~20s+).
@@ -431,8 +327,8 @@ async fn isolated_cluster_manager_voter_in_live_raft_cluster_is_never_evicted() 
         })
     ));
 
-    // Allow a few live Raft ticks and verify the Raft voter membership is still {1, 2, 3}.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Let a few heartbeat rounds of the paused clock pass: the voter membership stays {1, 2, 3}.
+    tokio::time::advance(Duration::from_millis(250)).await;
     let voters: BTreeSet<u64> = nodes[leader_idx]
         .0
         .raft()

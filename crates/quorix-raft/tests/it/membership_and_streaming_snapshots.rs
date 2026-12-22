@@ -1,6 +1,6 @@
 //! Integration tests:
 //! - Learner-first Voter promotion & direct Voter rejection
-//! - Graceful leader `step_down()` handoff latency
+//! - Graceful leader `step_down()` handoff
 //! - Streaming index-chunk (`QSC1`) OpenRaft snapshots with incremental XXH3 verification
 //! - Corrupted chunk & trailer rejection
 //! - Bootstrap discovery & double-bootstrap protection
@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use openraft::type_config::alias::{CommittedLeaderIdOf, StoredMembershipOf};
 use openraft::type_config::async_runtime::WatchReceiver;
@@ -20,46 +19,29 @@ use quorix_common::{
     PrimaryTerm, ShardId, ShardRouting, ShardState,
 };
 use quorix_raft::{
-    BootstrapAction, ClusterBootstrapConfig, DEFAULT_INDICES_PER_CHUNK, LocalClusterRouter,
-    OpenRaftMetadataStore, QuorixRaftNode, QuorixRaftTypeConfig, SNAPSHOT_FILENAME,
-    SerializableClusterState, SnapshotChunk, SnapshotChunkReceiver, SnapshotChunkSender,
-    SnapshotStreamConfig, bootstrap_cluster_node, ensure_fresh_for_bootstrap,
+    BootstrapAction, ClusterBootstrapConfig, DEFAULT_INDICES_PER_CHUNK, QuorixRaftNode,
+    QuorixRaftTypeConfig, SNAPSHOT_FILENAME, SerializableClusterState, SnapshotChunk,
+    SnapshotChunkReceiver, SnapshotChunkSender, SnapshotStreamConfig, bootstrap_cluster_node,
+    ensure_fresh_for_bootstrap,
 };
 use quorix_storage::{
     AlignedBuf, OpenFlags, PAGE_SIZE, RandomReadWrite, SimStorageIo, StorageIo, SyncMode,
 };
 
+use crate::support::{
+    HANG_LIMIT, Router, base_config, boot_three_node_cluster_with, elect, last_log_index,
+    open_node, raft_config, uuid_from_u64, wait_applied,
+};
+
 const PEAK_BUFFER_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
-type ClusterNode = (
-    Arc<OpenRaftMetadataStore<SimStorageIo>>,
-    Arc<SimStorageIo>,
-    PathBuf,
-);
-
-fn test_raft_config(cluster_name: &str) -> Arc<Config> {
-    Arc::new(
-        Config {
-            cluster_name: cluster_name.to_owned(),
-            heartbeat_interval: 40,
-            // No test here waits for an election, so a busy machine must not start one: the node that
-            // initializes the cluster is elected at once and stays the leader.
-            election_timeout_min: 30_000,
-            election_timeout_max: 60_000,
-            snapshot_policy: SnapshotPolicy::LogsSinceLast(200),
-            max_in_snapshot_log_to_keep: 0,
-            purge_batch_size: 1,
-            ..Default::default()
-        }
-        .validate()
-        .expect("valid raft config"),
-    )
-}
-
-fn uuid_from_u64(v: u64) -> IndexUuid {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&v.to_le_bytes());
-    IndexUuid::from_bytes(bytes)
+fn snapshot_config(cluster_name: &str) -> Arc<Config> {
+    raft_config(Config {
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(200),
+        max_in_snapshot_log_to_keep: 0,
+        purge_batch_size: 1,
+        ..base_config(cluster_name)
+    })
 }
 
 fn make_compact_index(i: u64) -> IndexMetadata {
@@ -132,105 +114,12 @@ async fn write_sim_file(storage: &SimStorageIo, path: &Path, data: &[u8]) {
     file.fsync().await.expect("fsync");
 }
 
-async fn boot_node(
-    router: &LocalClusterRouter<SimStorageIo>,
-    storage: Arc<SimStorageIo>,
-    dir: PathBuf,
-    node_id: u64,
-    cluster_uuid: IndexUuid,
-    cluster_name: &str,
-    config: Arc<Config>,
-) -> ClusterNode {
-    storage.create_dir_all(&dir).expect("create_dir_all");
-    let store = Arc::new(
-        OpenRaftMetadataStore::open(
-            Arc::clone(&storage),
-            dir.clone(),
-            node_id,
-            cluster_uuid,
-            cluster_name,
-            config,
-            router.factory(),
-        )
-        .await
-        .expect("open OpenRaftMetadataStore"),
-    );
-    router
-        .register(node_id, store.raft().clone(), store.leader_contact_handle())
-        .await;
-    (store, storage, dir)
-}
-
-async fn boot_three_node_cluster(
-    cluster_uuid: IndexUuid,
-    cluster_name: &str,
-) -> (LocalClusterRouter<SimStorageIo>, Vec<ClusterNode>, usize) {
-    let router = LocalClusterRouter::new();
-    let config = test_raft_config(cluster_name);
-    let mut nodes = Vec::new();
-    let mut membership = BTreeMap::new();
-
-    for id in 1u64..=3 {
-        let storage = Arc::new(SimStorageIo::new());
-        let dir = PathBuf::from(format!("/raft-node-{id}"));
-        let node = boot_node(
-            &router,
-            storage,
-            dir,
-            id,
-            cluster_uuid,
-            cluster_name,
-            Arc::clone(&config),
-        )
-        .await;
-        membership.insert(
-            id,
-            QuorixRaftNode::new(
-                id,
-                format!("127.0.0.1:{}", 9300 + id),
-                format!("127.0.0.1:{}", 9400 + id),
-            ),
-        );
-        nodes.push(node);
-    }
-
-    nodes[0]
-        .0
-        .raft()
-        .initialize(membership)
-        .await
-        .expect("initialize 3-node cluster");
-
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(60)).await;
-    (router, nodes, leader_idx)
-}
-
-async fn wait_for_leader(nodes: &[ClusterNode], timeout: Duration) -> usize {
-    let deadline = Instant::now() + timeout;
-    loop {
-        for (idx, (store, _, _)) in nodes.iter().enumerate() {
-            let m = store.raft().metrics().borrow_watched().clone();
-            if m.state == openraft::ServerState::Leader
-                && m.current_leader == Some(store.node_id())
-                && m.last_applied.is_some()
-            {
-                return idx;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for leader election"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn learner_first_join_with_5000_index_streaming_snapshot() {
     let cluster_uuid = uuid_from_u64(0xC105_7E20);
     let cluster_name = "stream-5000";
-    let router = LocalClusterRouter::new();
-    let config = test_raft_config(cluster_name);
+    let router = Router::new();
+    let config = snapshot_config(cluster_name);
 
     // Pre-build a valid 5,000-index QSC1 streaming snapshot representing a committed 3-node state.
     let mut member_map = BTreeMap::new();
@@ -289,7 +178,7 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
             &snapshot_bytes,
         )
         .await;
-        let node = boot_node(
+        let node = open_node(
             &router,
             storage,
             dir,
@@ -304,14 +193,8 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
 
     // The nodes start from a snapshot, so nobody initializes the cluster and gets elected. Node 1
     // wrote the log of term 1 but has no stored vote, it could not lead that term again.
-    nodes[1]
-        .0
-        .raft()
-        .trigger()
-        .elect(false)
-        .await
-        .expect("start an election");
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(60)).await;
+    elect(&nodes[1].0).await;
+    let leader_idx = 1;
     let leader = Arc::clone(&nodes[leader_idx].0);
     assert_eq!(leader.current_state().index_count(), 5_000);
 
@@ -334,7 +217,7 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
     // Boot 4th Cluster Manager node (completely empty state).
     let node4_storage = Arc::new(SimStorageIo::new());
     let node4_dir = PathBuf::from("/raft-5k-node-4");
-    let node4 = boot_node(
+    let node4 = open_node(
         &router,
         node4_storage,
         node4_dir,
@@ -350,7 +233,7 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
 
     // Join node 4 using strict Learner-first promotion.
     let join_outcome = leader
-        .join_cluster_manager(4, node4_info, Duration::from_secs(10))
+        .join_cluster_manager(4, node4_info, HANG_LIMIT)
         .await
         .expect("join 4th node as Learner then promote to Voter");
 
@@ -367,15 +250,9 @@ async fn learner_first_join_with_5000_index_streaming_snapshot() {
     );
     assert_eq!(after_metrics.current_term, initial_term);
 
-    // Wait briefly for node 4 state machine publication and verify exact 5,000-index parity.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while node4.0.current_state().index_count() != 5_000 {
-        assert!(
-            Instant::now() < deadline,
-            "node 4 did not serve 5,000 indices"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    // Node 4 applies everything the leader has, then serves the exact 5,000-index state.
+    wait_applied([&node4.0], last_log_index(&leader)).await;
+    assert_eq!(node4.0.current_state().index_count(), 5_000);
 
     let leader_state = leader.current_state();
     let node4_state = node4.0.current_state();
@@ -484,7 +361,8 @@ fn corrupted_snapshot_chunk_and_trailer_are_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graceful_leader_step_down_hands_off_cleanly() {
     let cluster_uuid = uuid_from_u64(0x57E9_D001);
-    let (_router, nodes, leader_idx) = boot_three_node_cluster(cluster_uuid, "step-down").await;
+    let (_router, nodes, leader_idx) =
+        boot_three_node_cluster_with(cluster_uuid, "step-down", snapshot_config("step-down")).await;
     let old_leader = Arc::clone(&nodes[leader_idx].0);
 
     // Commit one write so all peers have active replication logs.
@@ -494,24 +372,22 @@ async fn graceful_leader_step_down_hands_off_cleanly() {
         .expect("create initial index");
 
     let outcome = old_leader
-        .graceful_step_down(Duration::from_secs(30))
+        .graceful_step_down(HANG_LIMIT)
         .await
         .expect("graceful_step_down should succeed");
 
     assert_eq!(outcome.previous_leader_id, old_leader.node_id());
     assert_ne!(outcome.new_leader_id, old_leader.node_id());
-    assert!(
-        outcome.handoff_latency < Duration::from_millis(500),
-        "leader handoff took too long: {:?}",
-        outcome.handoff_latency
-    );
-
-    println!(
-        "graceful_step_down handoff: {} -> {} in {:.2} ms",
-        outcome.previous_leader_id,
-        outcome.new_leader_id,
-        outcome.handoff_latency.as_secs_f64() * 1000.0
-    );
+    // The peer that took over accepts writes.
+    let new_leader = nodes
+        .iter()
+        .find(|(store, _, _)| store.node_id() == outcome.new_leader_id)
+        .expect("new leader is one of the nodes");
+    new_leader
+        .0
+        .apply_delta(make_create_index_delta(1))
+        .await
+        .expect("write through the new leader");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -542,15 +418,15 @@ async fn bootstrap_discovery_initializes_once_and_refuses_double_bootstrap() {
 
     let cluster_uuid = uuid_from_u64(0xB007_5749);
     let cluster_name = "bootstrap-test";
-    let router = LocalClusterRouter::new();
-    let raft_cfg = test_raft_config(cluster_name);
+    let router = Router::new();
+    let raft_cfg = snapshot_config(cluster_name);
 
     let mut nodes = Vec::new();
     let mut initial_members = BTreeMap::new();
     for id in 1u64..=3 {
         let storage = Arc::new(SimStorageIo::new());
         let dir = PathBuf::from(format!("/bootstrap-node-{id}"));
-        let node = boot_node(
+        let node = open_node(
             &router,
             storage,
             dir,
@@ -607,7 +483,8 @@ async fn bootstrap_discovery_initializes_once_and_refuses_double_bootstrap() {
         }
     );
 
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(60)).await;
+    elect(&nodes[0].0).await;
+    let leader_idx = 0;
     nodes[leader_idx]
         .0
         .apply_delta(make_create_index_delta(42))

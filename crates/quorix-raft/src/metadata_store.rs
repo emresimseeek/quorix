@@ -4,12 +4,12 @@
 //! Includes [`LocalClusterRouter`], an in-process [`RaftTransport`] used by multi-node tests: it
 //! carries the same encoded messages as a real network, without sockets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Cursor};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -725,17 +725,37 @@ fn epoch_timeout_error(target_epoch: u64, current_epoch: u64, timeout: Duration)
     }
 }
 
+/// Links that drop messages, see [`LocalClusterRouter::cut`].
+#[derive(Default)]
+struct LinkFaults {
+    /// Pairs `(low, high)` that cannot talk to each other.
+    cut: BTreeSet<(u64, u64)>,
+    isolated: BTreeSet<u64>,
+}
+
+impl LinkFaults {
+    fn blocks(&self, from: u64, to: u64) -> bool {
+        self.isolated.contains(&from)
+            || self.isolated.contains(&to)
+            || self.cut.contains(&(from.min(to), from.max(to)))
+    }
+}
+
 /// Shared in-process router connecting multiple [`OpenRaftMetadataStore`] nodes for tests.
 ///
 /// It is a [`RaftTransport`]: messages are encoded and decoded exactly as on a real network.
+/// Links can be cut with [`cut`](Self::cut) and [`isolate`](Self::isolate); this applies to
+/// the factories made by [`factory_for`](Self::factory_for), which know who sends.
 pub struct LocalClusterRouter<S: StorageIo> {
     peers: Arc<RwLock<BTreeMap<u64, Arc<RaftRpcServer<S>>>>>,
+    faults: Arc<std::sync::Mutex<LinkFaults>>,
 }
 
 impl<S: StorageIo> Clone for LocalClusterRouter<S> {
     fn clone(&self) -> Self {
         Self {
             peers: Arc::clone(&self.peers),
+            faults: Arc::clone(&self.faults),
         }
     }
 }
@@ -744,6 +764,7 @@ impl<S: StorageIo> Default for LocalClusterRouter<S> {
     fn default() -> Self {
         Self {
             peers: Arc::new(RwLock::new(BTreeMap::new())),
+            faults: Arc::default(),
         }
     }
 }
@@ -773,10 +794,74 @@ impl<S: StorageIo> LocalClusterRouter<S> {
         self.peers.write().await.remove(&node_id);
     }
 
-    /// Creates a network factory that sends through this router.
+    /// Creates a network factory that sends through this router. Its messages are not
+    /// subject to [`cut`](Self::cut) and [`isolate`](Self::isolate).
     #[must_use]
     pub fn factory(&self) -> TransportNetworkFactory {
         TransportNetworkFactory::new(Arc::new(self.clone()))
+    }
+
+    /// Creates the network factory of node `from`; the router drops its messages on cut links.
+    #[must_use]
+    pub fn factory_for(&self, from: u64) -> TransportNetworkFactory {
+        TransportNetworkFactory::new(Arc::new(NodeLink {
+            router: self.clone(),
+            from,
+        }))
+    }
+
+    /// Drops every message between `a` and `b`, in both directions.
+    pub fn cut(&self, a: u64, b: u64) {
+        self.faults().cut.insert((a.min(b), a.max(b)));
+    }
+
+    /// Drops every message to and from `node`.
+    pub fn isolate(&self, node: u64) {
+        self.faults().isolated.insert(node);
+    }
+
+    /// Heals every cut and isolation.
+    pub fn recover(&self) {
+        *self.faults() = LinkFaults::default();
+    }
+
+    fn faults(&self) -> std::sync::MutexGuard<'_, LinkFaults> {
+        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn deliver(
+        &self,
+        from: Option<u64>,
+        target: &QuorixRaftNode,
+        kind: RaftRpcKind,
+        body: Vec<u8>,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        if from.is_some_and(|from| self.faults().blocks(from, target.node_id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("link to peer {} is cut", target.node_id),
+            ));
+        }
+        let peer = self
+            .peers
+            .read()
+            .await
+            .get(&target.node_id)
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!(
+                        "peer {} not registered in LocalClusterRouter",
+                        target.node_id
+                    ),
+                )
+            })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::timeout(remaining, peer.handle(kind, &body))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "raft message timed out"))?
     }
 }
 
@@ -788,27 +873,28 @@ impl<S: StorageIo> RaftTransport for LocalClusterRouter<S> {
         body: Vec<u8>,
         deadline: Instant,
     ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
-        Box::pin(async move {
-            let peer = self
-                .peers
-                .read()
-                .await
-                .get(&target.node_id)
-                .cloned()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        format!(
-                            "peer {} not registered in LocalClusterRouter",
-                            target.node_id
-                        ),
-                    )
-                })?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            tokio::time::timeout(remaining, peer.handle(kind, &body))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "raft message timed out"))?
-        })
+        Box::pin(self.deliver(None, target, kind, body, deadline))
+    }
+}
+
+/// The sending side of one node on a [`LocalClusterRouter`].
+struct NodeLink<S: StorageIo> {
+    router: LocalClusterRouter<S>,
+    from: u64,
+}
+
+impl<S: StorageIo> RaftTransport for NodeLink<S> {
+    fn send<'a>(
+        &'a self,
+        target: &'a QuorixRaftNode,
+        kind: RaftRpcKind,
+        body: Vec<u8>,
+        deadline: Instant,
+    ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(
+            self.router
+                .deliver(Some(self.from), target, kind, body, deadline),
+        )
     }
 }
 
