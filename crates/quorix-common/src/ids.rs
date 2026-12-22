@@ -213,12 +213,26 @@ impl<'de> Deserialize<'de> for IndexUuid {
         D: Deserializer<'de>,
     {
         if deserializer.is_human_readable() {
-            let s = <&str>::deserialize(deserializer)?;
-            Self::from_str(s).map_err(de::Error::custom)
+            deserializer.deserialize_str(IndexUuidVisitor)
         } else {
             let bytes = <[u8; 16]>::deserialize(deserializer)?;
             Ok(Self(bytes))
         }
+    }
+}
+
+/// Reads the text form from borrowed and from owned strings alike.
+struct IndexUuidVisitor;
+
+impl de::Visitor<'_> for IndexUuidVisitor {
+    type Value = IndexUuid;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an index UUID")
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        IndexUuid::from_str(s).map_err(E::custom)
     }
 }
 

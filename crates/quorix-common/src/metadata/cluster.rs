@@ -303,18 +303,22 @@ pub(crate) fn derive_shards(
 ) -> Vec<ShardRouting> {
     let replicas = settings.number_of_replicas as usize;
     let term = PrimaryTerm::new(alloc.primary_term);
-    let mut sources: Vec<(&NodeId, ShardState)> = alloc
-        .in_sync
-        .iter()
-        .filter(|n| Some(*n) != alloc.primary.as_ref())
-        .map(|n| (n, ShardState::Started))
-        .chain(
-            alloc
-                .recovering
-                .iter()
-                .map(|n| (n, ShardState::Initializing)),
-        )
-        .collect();
+    // Without a primary the in-sync copies are on absent nodes and nothing can recover from them.
+    let mut sources: Vec<(&NodeId, ShardState)> = match &alloc.primary {
+        None => Vec::new(),
+        Some(primary) => alloc
+            .in_sync
+            .iter()
+            .filter(|n| *n != primary)
+            .map(|n| (n, ShardState::Started))
+            .chain(
+                alloc
+                    .recovering
+                    .iter()
+                    .map(|n| (n, ShardState::Initializing)),
+            )
+            .collect(),
+    };
     sources.truncate(replicas);
 
     let per_shard = replicas.saturating_add(1);

@@ -13,7 +13,7 @@ use quorix_common::{
     AliasAction, AliasDefinition, ClusterState, ClusterStateDelta, ComponentTemplate,
     DataStreamMetadata, DocMappingGroup, FieldMapping, FieldType, IndexMapping, IndexSettings,
     IndexSettingsUpdate, IndexTemplate, IndexUuid, IngestPipelineMetadata, LegacyIndexTemplate,
-    MetadataStore, PutMappingDelta, TemplateBody,
+    MetadataStore, PutMappingDelta, QuorixError, TemplateBody,
 };
 use quorix_raft::{LocalClusterRouter, OpenRaftMetadataStore, QuorixRaftNode};
 use quorix_storage::SimStorageIo;
@@ -167,7 +167,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
         .await
         .expect_err("follower must reject direct write");
     assert!(
-        err.to_string().contains("not Raft leader"),
+        matches!(err, QuorixError::NotLeader { .. }),
         "expected leader redirect error, got: {err}"
     );
 

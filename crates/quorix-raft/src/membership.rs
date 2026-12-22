@@ -21,6 +21,9 @@ pub const DEFAULT_MAX_CATCHUP_LAG_ENTRIES: u64 = 64;
 /// Default polling interval while waiting for Learner catch-up.
 pub const DEFAULT_CATCHUP_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
+/// Longest wait of a membership change for the first applied entry of a new leader.
+const OWN_TERM_WAIT: Duration = Duration::from_secs(5);
+
 /// Policy controlling Learner-first Voter promotion thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MembershipPolicy {
@@ -141,6 +144,8 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         let start = Instant::now();
         let deadline = start + catchup_timeout;
 
+        self.wait_for_own_term(catchup_timeout).await;
+
         // Step 1: Add as non-voting Learner with blocking catch-up enabled.
         self.raft()
             .add_learner(node_id, node_info, true)
@@ -220,6 +225,26 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         })
     }
 
+    /// Waits until this leader has applied the first entry of its own term. Raft refuses membership
+    /// changes before that, which is a matter of milliseconds after an election. When leadership is
+    /// lost or the time is over, the change itself reports the reason.
+    async fn wait_for_own_term(&self, timeout: Duration) {
+        let me = self.node_id();
+        let _ = self
+            .raft()
+            .wait(Some(timeout))
+            .metrics(
+                |m| {
+                    m.current_leader != Some(me)
+                        || m.last_applied
+                            .as_ref()
+                            .is_some_and(|id| id.committed_leader_id().term == m.current_term)
+                },
+                "the leader applied an entry of its own term",
+            )
+            .await;
+    }
+
     /// Adds `node_id` as a non-voting learner (a node that is not a cluster manager still needs
     /// the log to follow the cluster state). Safe to repeat.
     pub async fn add_learner_only(
@@ -227,6 +252,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         node_id: u64,
         node_info: QuorixRaftNode,
     ) -> QuorixResult<()> {
+        self.wait_for_own_term(OWN_TERM_WAIT).await;
         self.raft()
             .add_learner(node_id, node_info, true)
             .await
@@ -245,6 +271,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         if !membership.nodes().any(|(id, _)| *id == node_id) {
             return Ok(());
         }
+        self.wait_for_own_term(OWN_TERM_WAIT).await;
         self.raft()
             .change_membership(ChangeMembers::RemoveNodes(BTreeSet::from([node_id])), false)
             .await
@@ -337,6 +364,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             });
         }
 
+        self.wait_for_own_term(OWN_TERM_WAIT).await;
         self.raft()
             .change_membership(
                 ChangeMembers::RemoveVoters(BTreeSet::from([node_id])),

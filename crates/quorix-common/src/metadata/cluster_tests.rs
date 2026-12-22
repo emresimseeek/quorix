@@ -526,7 +526,12 @@ fn random_delta(rng: &mut Rng, state: &ClusterState, next_index: &mut u8) -> Clu
     }
 }
 
-fn check_step(before: &ClusterState, after: &ClusterState, had_primary: &mut BTreeSet<IndexUuid>) {
+fn check_step(
+    before: &ClusterState,
+    delta: &ClusterStateDelta,
+    after: &ClusterState,
+    had_primary: &mut BTreeSet<IndexUuid>,
+) {
     let present = |n: &NodeId| after.nodes.get(n).is_some_and(|c| c.present);
     let healthy = after.data_order.iter().all(present);
     for (uuid, meta) in after.indices.iter() {
@@ -558,12 +563,17 @@ fn check_step(before: &ClusterState, after: &ClusterState, had_primary: &mut BTr
                     old.primary_term + 1,
                     "term must rise on a new primary"
                 );
-                if !old.in_sync.is_empty() {
-                    assert!(
-                        old.in_sync.contains(a.primary.as_ref().expect("primary")),
-                        "new primary was not in sync"
-                    );
-                }
+                let new = a.primary.as_ref().expect("primary");
+                // The copy that this very step reports as complete may take over at once.
+                let completed = matches!(
+                    delta,
+                    ClusterStateDelta::CopyStarted { index_uuid, node_id, .. }
+                        if index_uuid == uuid && node_id == new
+                );
+                assert!(
+                    old.in_sync.is_empty() || old.in_sync.contains(new) || completed,
+                    "new primary was not in sync"
+                );
             } else {
                 assert_eq!(
                     a.primary_term, old.primary_term,
@@ -596,7 +606,12 @@ fn random_sequences_keep_the_placement_invariants() {
                 Ok(transition) => {
                     if transition.mutated {
                         assert_eq!(transition.next_state.state_version, state.state_version + 1);
-                        check_step(&state, &transition.next_state, &mut had_primary);
+                        check_step(
+                            &state,
+                            &transition.canonical_delta,
+                            &transition.next_state,
+                            &mut had_primary,
+                        );
                         replay.push(transition.canonical_delta);
                         state = transition.next_state;
                     } else {

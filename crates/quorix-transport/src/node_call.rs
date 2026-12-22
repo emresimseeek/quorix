@@ -1016,6 +1016,7 @@ async fn body_pump(
             write.finish().await;
         }
         Err(BodyStop::Cancelled) => write.abort(CODE_CANCELLED),
+        Err(BodyStop::PeerClosed) => {}
         Err(BodyStop::Failed(err)) => {
             set_failure(&failure, err);
             write.abort(CODE_CANCELLED);
@@ -1026,6 +1027,9 @@ async fn body_pump(
 
 enum BodyStop {
     Cancelled,
+    /// The other node takes no more of the body. It may have answered already, so the reading
+    /// side goes on and reports either the answer or the cut stream.
+    PeerClosed,
     Failed(NodeCallError),
 }
 
@@ -1040,7 +1044,7 @@ async fn send_frame_guarded(
         () = cancel.cancelled() => Err(BodyStop::Cancelled),
         () = tokio::time::sleep_until(deadline) => Err(BodyStop::Failed(NodeCallError::timed_out(true))),
         written = write.write_frame(frame) => written
-            .map_err(|err| BodyStop::Failed(NodeCallError::cut(format!("request body could not be sent: {err}")))),
+            .map_err(|_| BodyStop::PeerClosed),
     }
 }
 
