@@ -216,15 +216,53 @@ pub fn highlight_document<'a>(
     request: &HighlightRequest,
     ctx: &HighlightContext<'_>,
 ) -> QuorixResult<HighlightResult> {
+    highlight_document_values(
+        |field| field_values(field).map(|text| vec![text]),
+        query,
+        request,
+        ctx,
+    )
+}
+
+/// Like [`highlight_document`] for fields that hold several values: each value is highlighted
+/// on its own and the fragments follow the order of the values, up to `number_of_fragments`.
+pub fn highlight_document_values<'a>(
+    field_values: impl Fn(&str) -> Option<Vec<&'a str>>,
+    query: &Query,
+    request: &HighlightRequest,
+    ctx: &HighlightContext<'_>,
+) -> QuorixResult<HighlightResult> {
     let mut result = HighlightResult::new();
     for field in request.fields.keys() {
         if !ctx.sec.can_access_field_unmasked(field) {
             continue;
         }
-        let Some(text) = field_values(field) else {
+        let Some(values) = field_values(field) else {
             continue;
         };
-        let frags = highlight_field(field, text, query, request, ctx)?;
+        let frags = if let [text] = values.as_slice() {
+            highlight_field(field, text, query, request, ctx)?
+        } else {
+            // Stored offsets span the joined values, so re-analyze each value alone.
+            let single = HighlightContext {
+                analyzer_registry: ctx.analyzer_registry,
+                sec: ctx.sec,
+                segment: None,
+                doc_id: None,
+                default_analyzer: ctx.default_analyzer,
+                offset_term_vectors: ctx.offset_term_vectors,
+            };
+            let limit = request.resolve_for_field(field).number_of_fragments;
+            let mut all = Vec::new();
+            for text in values {
+                all.extend(highlight_field(field, text, query, request, &single)?);
+                if limit > 0 && all.len() >= limit {
+                    all.truncate(limit);
+                    break;
+                }
+            }
+            all
+        };
         result.insert(field.clone(), frags);
     }
     Ok(result)

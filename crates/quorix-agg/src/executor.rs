@@ -344,16 +344,28 @@ where
     )
 }
 
+/// Whether some aggregation of `tree` needs the names of the indices (`terms` on `_index`).
+#[must_use]
+pub fn needs_index_names(tree: &AggTree) -> bool {
+    tree.iter().any(|(_, spec)| {
+        matches!(&spec.kind, AggKind::Terms(terms) if terms.field == "_index")
+            || needs_index_names(&spec.sub_aggs)
+    })
+}
+
 /// Executes all aggregations in `tree` over `segments` that belong to several indices:
 /// `owners[segment]` is the position of the index of a segment, and the aggregations that keep
-/// a number of buckets or documents per shard keep them per index. All documents match when
+/// a number of buckets or documents per shard keep them per index; `index_names[position]` is
+/// the name of an index. All documents match when
 /// `matches` is `None`.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_aggs_per_index<S>(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
     owners: &[usize],
+    index_names: &[String],
     matches: Option<&MatchSource>,
     score_for_doc: S,
 ) -> QuorixResult<BTreeMap<String, AggResult>>
@@ -362,7 +374,8 @@ where
 {
     let ctx = AggContext::new(breaker)
         .with_scores(&score_for_doc)
-        .with_owners(owners);
+        .with_owners(owners)
+        .with_index_names(index_names);
     match matches {
         Some(matches) => {
             execute_aggs_inner(tree, segments, sec, ctx, Some(matches), matches.fill_fn())

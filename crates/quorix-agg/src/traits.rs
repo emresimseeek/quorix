@@ -19,6 +19,7 @@ pub struct AggContext<'a> {
     breaker: Option<&'a CircuitBreakerRegistry>,
     scores: Option<ScoreSource<'a>>,
     owners: Option<&'a [usize]>,
+    index_names: Option<&'a [String]>,
 }
 
 impl<'a> AggContext<'a> {
@@ -29,6 +30,7 @@ impl<'a> AggContext<'a> {
             breaker,
             scores: None,
             owners: None,
+            index_names: None,
         }
     }
 
@@ -41,6 +43,27 @@ impl<'a> AggContext<'a> {
             owners: Some(owners),
             ..self
         }
+    }
+
+    /// Names of the indices, by position.
+    #[must_use]
+    pub const fn with_index_names(self, names: &'a [String]) -> Self {
+        Self {
+            index_names: Some(names),
+            ..self
+        }
+    }
+
+    /// Whether the run knows the names of its indices.
+    #[must_use]
+    pub const fn has_index_names(&self) -> bool {
+        self.index_names.is_some()
+    }
+
+    /// Name of the index at `position`.
+    #[must_use]
+    pub fn index_name(&self, position: usize) -> Option<&'a str> {
+        self.index_names?.get(position).map(String::as_str)
     }
 
     /// Position of the index that owns `segment`; `0` when the run has a single index.

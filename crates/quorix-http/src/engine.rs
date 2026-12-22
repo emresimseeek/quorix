@@ -8522,19 +8522,21 @@ impl SingleNodeEngine {
                     ));
                 }
                 {
-                    let results = if resolved.indices.len() > 1 {
-                        quorix_agg::execute_aggs_per_index(
-                            tree,
-                            segments,
-                            sec,
-                            Some(&breakers),
-                            owners,
-                            None,
-                            |_, _| 1.0,
-                        )?
-                    } else {
-                        quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?
-                    };
+                    let results =
+                        if resolved.indices.len() > 1 || quorix_agg::needs_index_names(tree) {
+                            quorix_agg::execute_aggs_per_index(
+                                tree,
+                                segments,
+                                sec,
+                                Some(&breakers),
+                                owners,
+                                &resolved.indices,
+                                None,
+                                |_, _| 1.0,
+                            )?
+                        } else {
+                            quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?
+                        };
                     enforce_returned_bucket_limit(&results, max_buckets)?;
                     results
                 }
@@ -8566,13 +8568,14 @@ impl SingleNodeEngine {
                 };
                 // Aggregations that keep a number of buckets or documents per shard keep them
                 // per index.
-                let results = if resolved.indices.len() > 1 {
+                let results = if resolved.indices.len() > 1 || quorix_agg::needs_index_names(tree) {
                     quorix_agg::execute_aggs_per_index(
                         tree,
                         segments,
                         sec,
                         Some(&breakers),
                         owners,
+                        &resolved.indices,
                         Some(&match_source),
                         score_of,
                     )?
@@ -8718,19 +8721,21 @@ impl SingleNodeEngine {
             let mut derived_per_seg_docs: Option<Vec<Vec<u32>>> = None;
             let agg_results = if all_match_all && !resolved.has_any_filter() && !has_derived_agg {
                 {
-                    let results = if resolved.indices.len() > 1 {
-                        quorix_agg::execute_aggs_per_index(
-                            tree,
-                            segments,
-                            sec,
-                            Some(&breakers),
-                            owners,
-                            None,
-                            |_, _| 1.0,
-                        )?
-                    } else {
-                        quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?
-                    };
+                    let results =
+                        if resolved.indices.len() > 1 || quorix_agg::needs_index_names(tree) {
+                            quorix_agg::execute_aggs_per_index(
+                                tree,
+                                segments,
+                                sec,
+                                Some(&breakers),
+                                owners,
+                                &resolved.indices,
+                                None,
+                                |_, _| 1.0,
+                            )?
+                        } else {
+                            quorix_agg::execute_aggs(tree, segments, sec, Some(&breakers))?
+                        };
                     enforce_returned_bucket_limit(&results, max_buckets)?;
                     results
                 }
@@ -8770,13 +8775,14 @@ impl SingleNodeEngine {
                 };
                 // Aggregations that keep a number of buckets or documents per shard keep them
                 // per index.
-                let results = if resolved.indices.len() > 1 {
+                let results = if resolved.indices.len() > 1 || quorix_agg::needs_index_names(tree) {
                     quorix_agg::execute_aggs_per_index(
                         tree,
                         segments,
                         sec,
                         Some(&breakers),
                         owners,
+                        &resolved.indices,
                         Some(&match_source),
                         score_of,
                     )?

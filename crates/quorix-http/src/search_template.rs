@@ -436,12 +436,9 @@ pub(crate) fn op_render_search_template(
         Ok(rendered) => rendered,
         Err(err) => return err.into_response(),
     };
-    let output: Value = serde_json::from_str(&rendered).map_err(|err| QuorixError::Parsing {
-        reason: format!("Failed to parse the rendered template: {err}"),
-        line: None,
-        col: None,
-        caused_by: None,
-    })?;
+    // Output that is not JSON is returned as plain text.
+    let output: Value =
+        serde_json::from_str(&rendered).unwrap_or_else(|_| Value::String(rendered.clone()));
     let body = serde_json::to_vec(&json!({"template_output": output})).map_err(|err| {
         QuorixError::Internal {
             reason: format!("failed to serialize response JSON: {err}"),
@@ -503,6 +500,16 @@ pub(crate) fn op_msearch_template(
                 requests.len()
             ),
         });
+    }
+
+    for request in &requests {
+        if let Ok(rendered) = render_request(engine, request)
+            && serde_json::from_str::<Value>(&rendered).is_err()
+        {
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: no requests added;".to_owned(),
+            });
+        }
     }
 
     let started = std::time::Instant::now();

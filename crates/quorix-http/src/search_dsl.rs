@@ -591,8 +591,8 @@ fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>>
     for entry in obj.iter() {
         let number = || {
             scalar_number(&entry.value)
-                .filter(|n| n.fract() == 0.0 && n.abs() <= f64::from(i32::MAX))
-                .map(|n| n as i64)
+                .filter(|n| n.abs() <= f64::from(i32::MAX))
+                .map(|n| n.trunc() as i64)
                 .ok_or_else(|| parse_err(format!("[slice] failed to parse field [{}]", entry.key)))
         };
         match entry.key {
@@ -1498,6 +1498,9 @@ fn apply_body(
                             });
                         }
                         ArenaValue::Object(obj) => {
+                            if obj.get("field").is_none() {
+                                return Err(parse_err("Required [field]"));
+                            }
                             if let Some(ArenaValue::Str(field)) = obj.get("field") {
                                 request.fields.push((*field).to_owned());
                                 fetch_fields.push(crate::fetch_fields::FieldAndFormat {

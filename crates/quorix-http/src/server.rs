@@ -1431,6 +1431,7 @@ struct ResponseMeta<'a> {
     pretty: bool,
     error_trace: bool,
     filter: Option<&'a FilterPath>,
+    total_as_int: bool,
 }
 
 fn attach_common_headers(
@@ -1492,6 +1493,14 @@ fn finalize_response(
             && let Some(traced) = inject_error_trace(&bytes, meta.method, meta.path)
         {
             bytes = Bytes::from(traced);
+            parts.headers.remove(CONTENT_LENGTH);
+        }
+
+        if meta.total_as_int
+            && status.is_success()
+            && let Some(rewritten) = crate::total_hits::rewrite_total_hits(&bytes)
+        {
+            bytes = Bytes::from(rewritten);
             parts.headers.remove(CONTENT_LENGTH);
         }
 
@@ -1621,6 +1630,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                 pretty: false,
                 error_trace: false,
                 filter: None,
+                total_as_int: false,
             };
             return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
         }
@@ -1644,6 +1654,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                     pretty: params.pretty,
                     error_trace: params.error_trace,
                     filter: None,
+                    total_as_int: false,
                 };
                 return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
             }
@@ -1698,6 +1709,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                     pretty: params.pretty,
                     error_trace: params.error_trace,
                     filter: compiled_filter.as_ref(),
+                    total_as_int: false,
                 };
                 return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
             }
@@ -1718,6 +1730,11 @@ async fn handle_request<H: HttpHandler + ?Sized>(
         pretty: params.pretty,
         error_trace: params.error_trace,
         filter: compiled_filter.as_ref(),
+        total_as_int: params
+            .extra
+            .get("rest_total_hits_as_int")
+            .is_some_and(|v| v == "true")
+            && crate::total_hits::path_renders_hits(&path),
     };
 
     let Some(http_method) = HttpMethod::from_bytes(parts.method.as_str().as_bytes()) else {

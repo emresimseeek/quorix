@@ -1319,6 +1319,9 @@ pub(crate) fn execute_terms_agg_matched(
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     matches: Option<&MatchSource>,
 ) -> QuorixResult<TermsResult> {
+    if spec.field == "_index" && ctx.has_index_names() {
+        return execute_index_terms(spec, sub_aggs, segments, sec, ctx, fill_mask);
+    }
     let allow_zero = sec.can_use_min_doc_count_zero();
     let min_doc_count = effective_final_min_doc_count(spec, allow_zero);
     let filters = CompiledFilterPair::compile(spec)?;
@@ -2130,6 +2133,78 @@ fn execute_numeric_terms(
         evaluate_sub_aggs_for_doc_lists(&mut buckets, &lists, sub_aggs, segments, sec, ctx)?;
     }
 
+    Ok(TermsResult {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count,
+        buckets,
+    })
+}
+
+/// `terms` on `_index`: one bucket per index that has matching documents.
+fn execute_index_terms(
+    spec: &TermsAggSpec,
+    sub_aggs: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+) -> QuorixResult<TermsResult> {
+    let min_doc_count = effective_final_min_doc_count(spec, sec.can_use_min_doc_count_zero());
+    let filters = CompiledFilterPair::compile(spec)?;
+    let mut counts: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut mask = SelectionMask::new_empty();
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let max_doc = segment.effective_live_docs(sec).max_doc();
+        let mut base_doc = 0_u32;
+        while base_doc < max_doc {
+            mask.clear_all();
+            fill_mask(seg_idx, base_doc, &mut mask);
+            let remaining = (max_doc - base_doc) as usize;
+            if remaining < MICRO_BATCH_DOCS {
+                mask.mask_tail(remaining);
+            }
+            if !mask.is_empty() {
+                let (_, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+                *counts.entry(ctx.owner(seg_idx)).or_default() += u64::from(active);
+            }
+            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base_doc = next;
+        }
+    }
+    let mut buckets = Vec::new();
+    for (position, doc_count) in counts {
+        let Some(name) = ctx.index_name(position) else {
+            continue;
+        };
+        if doc_count < min_doc_count.max(1) || !filters.accepts(name) {
+            continue;
+        }
+        let mut bucket = TermsBucket {
+            key: BucketKey::String(name.to_owned()),
+            key_as_string: None,
+            doc_count,
+            doc_count_error_upper_bound: spec.show_term_doc_count_error.then_some(0),
+            sub_aggs: BTreeMap::new(),
+        };
+        if !sub_aggs.is_empty() {
+            let mut inner = |seg_idx: usize, base: u32, out: &mut SelectionMask| {
+                if ctx.owner(seg_idx) == position {
+                    fill_mask(seg_idx, base, out);
+                }
+            };
+            bucket.sub_aggs = execute_sub_aggs(sub_aggs, segments, sec, ctx, &mut inner)?;
+        }
+        buckets.push(bucket);
+    }
+    sort_terms_buckets(&mut buckets, &spec.order);
+    let mut sum_other_doc_count = 0_u64;
+    if buckets.len() > spec.size {
+        for dropped in buckets.split_off(spec.size) {
+            sum_other_doc_count += dropped.doc_count;
+        }
+    }
     Ok(TermsResult {
         doc_count_error_upper_bound: 0,
         sum_other_doc_count,
