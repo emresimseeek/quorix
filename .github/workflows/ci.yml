@@ -73,7 +73,8 @@ jobs:
 
   miri:
     name: Miri UB Check (quorix-common & quorix-storage)
-    runs-on: ubuntu-latest
+    # A cache dependency reads the CPU id at start-up on x86_64, which Miri cannot run.
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,7 +82,7 @@ jobs:
       - name: Install nightly toolchain with Miri
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-07
           components: miri, rust-src
 
       - name: Cache Cargo artifacts
@@ -93,7 +94,7 @@ jobs:
           tool: cargo-nextest
 
       - name: Run Miri on quorix-common and quorix-storage
-        run: cargo +nightly miri nextest run -p quorix-common -p quorix-storage
+        run: cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage
 
   benchmarks:
     name: Criterion Regression Gate

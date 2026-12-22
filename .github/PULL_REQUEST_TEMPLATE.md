@@ -18,7 +18,7 @@ Run the developer gates documented in [`CONTRIBUTING.md`](../CONTRIBUTING.md) (`
 
 If modifying foundational, storage, parsing, or low-level code:
 
-- [ ] `cargo +nightly miri nextest run -p quorix-common -p quorix-storage`
+- [ ] `cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage`
 
 ## Notes for Reviewers
 
