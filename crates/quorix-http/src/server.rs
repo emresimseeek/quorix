@@ -638,12 +638,16 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
         }
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
+    if let QuorixError::Search { .. } = err {
+        envelope.error.error_type = "search_phase_execution_exception".to_owned();
+    }
     if let QuorixError::IllegalArgument { reason } = err {
         if reason.starts_with("unknown setting [") {
             retype_envelope(&mut envelope, "settings_exception");
         } else if reason.starts_with("Text fields are not optimised")
             || reason.starts_with("No mapping found for [")
             || reason.starts_with("no mapping found for [")
+            || reason.starts_with("no mapping found for `")
             || reason.starts_with("failed to find geo_point field")
             || reason.starts_with("unknown type for collapse field")
             || reason.ends_with("does not support doc_value in root field")
@@ -658,6 +662,12 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || reason.starts_with("Failed to parse query [")
             || reason.starts_with("failed to parse date field")
             || reason.starts_with("Result window is too large,")
+            || reason.starts_with("Batch size is too large,")
+            || reason.starts_with("Rescore window [")
+            || reason.starts_with("Cannot use [sort] option in conjunction with [rescore]")
+            || reason.starts_with("The number of slices [")
+            || reason.starts_with("cannot load numeric doc values on ")
+            || (reason.starts_with("field ") && reason.ends_with(" not found"))
             || reason.starts_with("unsupported highlighter type [")
             || reason.contains("in regexp pattern")
             || reason.ends_with("is not knn_vector type.")
@@ -693,7 +703,11 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
             retype_envelope(&mut envelope, "illegal_argument_exception");
             return envelope;
         }
-        if reason.starts_with("[bool] query does not support parameter [") {
+        if reason.starts_with("[bool] query does not support parameter [")
+            || reason.starts_with("[field_sort] ")
+            || reason.starts_with("[_score] unknown field [")
+            || reason.starts_with("[slice] ")
+        {
             retype_envelope(&mut envelope, "x_content_parse_exception");
             return envelope;
         }

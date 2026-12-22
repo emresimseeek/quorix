@@ -1582,15 +1582,6 @@ async fn run_single_client_suite(
             if pit_search.status == 200 {
                 let search_json = expect_json_status(&pit_search, 200, "PIT search")?;
                 validator.validate_search_response(&format!("{prefix}.pit_search"), &search_json);
-            } else if pit_search.status == 400
-                && pit_search
-                    .body_text()
-                    .contains("[pit] is not supported by the _search endpoint")
-            {
-                let gap = "POST /_search with body.pit returns HTTP 400 ([pit] is not supported by the _search endpoint); PIT create/delete lifecycle verified via /_search/point_in_time".to_owned();
-                if !wire_gaps.contains(&gap) {
-                    wire_gaps.push(gap);
-                }
             } else {
                 return Err(format!(
                     "PIT search returned unexpected HTTP {}: {}",

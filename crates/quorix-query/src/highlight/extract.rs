@@ -242,6 +242,7 @@ fn extract_query_recursive(
         Query::MatchAll(_)
         | Query::MatchNone(_)
         | Query::Ids(_)
+        | Query::Slice(_)
         | Query::Exists(_)
         | Query::Range(_)
         | Query::GeoBoundingBox(_)

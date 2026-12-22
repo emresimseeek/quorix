@@ -430,6 +430,8 @@ pub struct SearchRequest {
     pub keep_full_source: bool,
     /// `rescore` clauses applied in order to the best hits of every index.
     pub rescore: Vec<RescoreClause>,
+    /// Field whose distinct values give one hit each (`collapse`).
+    pub collapse: Option<String>,
     /// Score multipliers of single indices, by index name.
     pub index_boosts: Vec<(String, f32)>,
 }
@@ -513,6 +515,7 @@ impl SearchRequest {
             index_name: index_name.into(),
             keep_full_source: false,
             rescore: Vec::new(),
+            collapse: None,
             index_boosts: Vec::new(),
         }
     }

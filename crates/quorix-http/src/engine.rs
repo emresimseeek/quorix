@@ -7959,6 +7959,9 @@ impl SingleNodeEngine {
             }
         }
         annotate_scaled_float_sorts(&mut req.sort, &mapping);
+        if let Some(field) = &mut req.collapse {
+            *field = resolve_field_alias(&mapping, field)?.to_owned();
+        }
         for field_pat in &mut req.fields {
             if !field_pat.contains('*')
                 && let Ok(target) = resolve_field_alias(&mapping, field_pat)
@@ -8959,31 +8962,34 @@ impl SingleNodeEngine {
         quorix_search::list_all_pits(&self.search_contexts).pits
     }
 
+    /// Type of `field` in one index, looking through field aliases.
+    fn resolved_field_type(&self, index: &str, field: &str) -> Option<FieldType> {
+        let mapping = self.shard(index).ok()?.mapping_snapshot.load();
+        let target = resolve_field_alias(&mapping, field).ok()?;
+        Some(mapping.get_field_path(target)?.field_type)
+    }
+
     /// Rejects a `collapse` field whose type OpenSearch cannot collapse on: only keywords and
     /// integral numbers are accepted, a `scaled_float` is not.
     pub fn validate_collapse_field(&self, targets: &[String], field: &str) -> QuorixResult<()> {
-        for idx in targets {
-            let Ok(shard) = self.shard(idx) else {
+        let mut mapped = targets.is_empty();
+        for target in targets {
+            let Some(field_type) = self.resolved_field_type(target, field) else {
                 continue;
             };
-            let state = Self::lock(&shard);
-            if state
-                .metadata
-                .mapping
-                .get_field_path(field)
-                .is_some_and(|f| {
-                    matches!(
-                        f.field_type,
-                        FieldType::ScaledFloat
-                            | FieldType::Boolean
-                            | FieldType::Ip
-                            | FieldType::Date
-                            | FieldType::DateNanos
-                            | FieldType::FlatObject
-                            | FieldType::Wildcard
-                    )
-                })
-            {
+            mapped = true;
+            if !matches!(
+                field_type,
+                FieldType::Keyword
+                    | FieldType::Long
+                    | FieldType::Integer
+                    | FieldType::Short
+                    | FieldType::Byte
+                    | FieldType::UnsignedLong
+                    | FieldType::Double
+                    | FieldType::Float
+                    | FieldType::HalfFloat
+            ) {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "unknown type for collapse field `{field}`, only keywords and numbers are accepted"
@@ -8991,7 +8997,13 @@ impl SingleNodeEngine {
                 });
             }
         }
-        Ok(())
+        if mapped {
+            Ok(())
+        } else {
+            Err(QuorixError::IllegalArgument {
+                reason: format!("no mapping found for `{field}` in order to collapse on"),
+            })
+        }
     }
 
     /// Validates sort clauses against target mappings (unmapped/text fields rejected with 400).
@@ -9124,6 +9136,59 @@ impl SingleNodeEngine {
                     return Err(flat_object_root_doc_values_error(&spec.field));
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowest value of the numeric index setting `index.<name>` among `targets`; `default` for
+    /// indices that do not set it.
+    pub(crate) fn index_limit(&self, targets: &[String], name: &str, default: usize) -> usize {
+        targets
+            .iter()
+            .filter_map(|index| self.shard(index).ok())
+            .map(|shard| {
+                let state = Self::lock(&shard);
+                let extra = &state.metadata.settings.extra;
+                extra
+                    .get(&format!("index.{name}"))
+                    .or_else(|| extra.get(name))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(default)
+            })
+            .min()
+            .unwrap_or(default)
+    }
+
+    /// Documents can be split into slices by `_id` and by numeric fields with doc values.
+    pub fn validate_slice_field(&self, targets: &[String], field: &str) -> QuorixResult<()> {
+        if field == "_id" {
+            return Ok(());
+        }
+        for target in targets {
+            let Some(field_type) = self.resolved_field_type(target, field) else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("field {field} not found"),
+                });
+            };
+            if !matches!(
+                field_type,
+                FieldType::Long
+                    | FieldType::Integer
+                    | FieldType::Short
+                    | FieldType::Byte
+                    | FieldType::UnsignedLong
+                    | FieldType::Double
+                    | FieldType::Float
+                    | FieldType::HalfFloat
+                    | FieldType::ScaledFloat
+                    | FieldType::Date
+                    | FieldType::DateNanos
+                    | FieldType::Boolean
+            ) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("cannot load numeric doc values on {field}"),
+                });
             }
         }
         Ok(())
@@ -11504,6 +11569,13 @@ fn rewrite_query_aliases(
     Ok(match query {
         Query::MatchAll(_) | Query::MatchNone(_) | Query::Ids(_) | Query::Script(_) => {
             query.clone()
+        }
+        Query::Slice(q) => {
+            let mut out = q.clone();
+            if out.field != "_id" {
+                out.field = resolve(&q.field)?;
+            }
+            Query::Slice(out)
         }
         Query::ScriptScore(q) => {
             let mut out = q.clone();

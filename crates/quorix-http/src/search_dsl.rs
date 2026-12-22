@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use quorix_agg::{AggKind, AggTree, MetricAggSpec, PercentileMethod, parse_aggs_bytes};
-use quorix_common::{OpenSearchErrorEnvelope, QuorixError, QuorixResult};
+use quorix_common::{CausedBy, OpenSearchErrorEnvelope, QuorixError, QuorixResult};
 use quorix_query::{
-    GeoDistanceType, GeoDistanceUnit, GeoPoint, Query, TotalHitsRelation, TrackTotalHits,
-    parse_query_dsl_bytes,
+    GeoDistanceType, GeoDistanceUnit, GeoPoint, Query, SliceQuery, TotalHitsRelation,
+    TrackTotalHits, parse_query_dsl_bytes,
 };
 use quorix_search::request::GeoDistanceSortSpec;
 use quorix_search::{
@@ -31,6 +31,8 @@ use crate::sax::{ArenaNumber, ArenaValue, DedupObject, DocArenaPool, parse_docum
 pub struct ParsedSearch {
     /// Coordinator request.
     pub request: SearchRequest,
+    /// Part of the documents a scroll or point in time search reads (`slice`).
+    pub slice: Option<SliceQuery>,
     /// `track_total_hits: false` — omit `hits.total` from the response.
     pub omit_total: bool,
     /// The request limits or disables total hit counting.
@@ -69,27 +71,12 @@ pub struct ParsedSearch {
 }
 
 /// Top-level `collapse` clause.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CollapseSpec {
     /// Collapse field name.
     pub field: String,
-    /// Optional `inner_hits` configuration.
-    pub inner_hits: Option<InnerHitsSpec>,
-}
-
-/// `collapse.inner_hits` configuration.
-#[derive(Debug, Clone, Default)]
-pub struct InnerHitsSpec {
-    /// Inner hit group name (default `"collapse"`).
-    pub name: Option<String>,
-    /// Starting offset (default 0).
-    pub from: usize,
-    /// Maximum inner hits per group (default 3).
-    pub size: usize,
-    /// Inner hit sort clauses.
-    pub sort: Vec<SortSpec>,
-    /// Optional `_source` filter.
-    pub source_filter: Option<SourceFilter>,
+    /// Searches that expand every group, by the name they get in the response.
+    pub inner_hits: Vec<(String, ParsedSearch)>,
 }
 
 /// Result of parsing a `_count` request.
@@ -432,6 +419,7 @@ fn parse_sort_value(
                 match &field.value {
                     ArenaValue::Str(order) => spec = spec.with_order(parse_order(order)?),
                     ArenaValue::Object(opts) => {
+                        check_sort_options(field.key, opts)?;
                         if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
                             spec = spec.with_order(parse_order(order)?);
                         }
@@ -500,60 +488,174 @@ fn parse_sort_value(
     Ok(())
 }
 
+/// Rejects unknown options of a field sort.
+fn check_sort_options(field: &str, options: &DedupObject<'_>) -> QuorixResult<()> {
+    const FIELD_OPTIONS: &[&str] = &[
+        "order",
+        "missing",
+        "mode",
+        "unmapped_type",
+        "nested",
+        "nested_path",
+        "nested_filter",
+        "numeric_type",
+    ];
+    let (name, known) = if field == "_score" {
+        ("_score", &["order"][..])
+    } else {
+        ("field_sort", FIELD_OPTIONS)
+    };
+    match options.iter().find(|o| !known.contains(&o.key)) {
+        Some(option) => Err(parse_err(format!(
+            "[{name}] unknown field [{}]",
+            option.key
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Parses `slice`. Without `max` the slice is the whole result, which is `None`.
+fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>> {
+    let ArenaValue::Object(obj) = value else {
+        return Err(parse_err("[slice] must be an object"));
+    };
+    let mut field = "_id".to_owned();
+    let (mut id, mut max) = (None, None);
+    for entry in obj.iter() {
+        let number = || {
+            scalar_number(&entry.value)
+                .filter(|n| n.fract() == 0.0 && n.abs() <= f64::from(i32::MAX))
+                .map(|n| n as i64)
+                .ok_or_else(|| parse_err(format!("[slice] failed to parse field [{}]", entry.key)))
+        };
+        match entry.key {
+            "field" => {
+                entry
+                    .value
+                    .as_str()
+                    .ok_or_else(|| parse_err("[slice] failed to parse field [field]"))?
+                    .clone_into(&mut field);
+            }
+            "id" => id = Some(number()?),
+            "max" => max = Some(number()?),
+            other => return Err(parse_err(format!("[slice] unknown field [{other}]"))),
+        }
+    }
+    let failed = |name: &str, reason: &str| QuorixError::Parsing {
+        reason: format!("[slice] failed to parse field [{name}]"),
+        line: None,
+        col: None,
+        caused_by: Some(Box::new(CausedBy::new(
+            "illegal_argument_exception",
+            reason,
+        ))),
+    };
+    let id = id.unwrap_or(-1);
+    if id < 0 && obj.get("id").is_some() {
+        return Err(failed("id", "id must be greater than or equal to 0"));
+    }
+    let Some(max) = max else {
+        return Ok(None);
+    };
+    if max <= 1 {
+        return Err(failed("max", "max must be greater than 1"));
+    }
+    if id >= max {
+        return Err(failed("max", "max must be greater than id"));
+    }
+    Ok(Some(SliceQuery {
+        field,
+        id: u32::try_from(id).unwrap_or(u32::MAX),
+        max: u32::try_from(max).unwrap_or(u32::MAX),
+    }))
+}
+
 fn parse_collapse_value(
     value: &ArenaValue<'_>,
-    unmapped_sort_fields: &mut std::collections::BTreeSet<String>,
+    max_clause_count: usize,
 ) -> QuorixResult<CollapseSpec> {
     let ArenaValue::Object(obj) = value else {
         return Err(parse_err("[collapse] must be an object"));
     };
-    let field = obj
-        .get("field")
-        .and_then(ArenaValue::as_str)
-        .ok_or_else(|| parse_err("[collapse] requires [field]"))?
-        .to_owned();
-    let mut spec = CollapseSpec {
-        field,
-        inner_hits: None,
-    };
-    if let Some(inner) = obj.get("inner_hits") {
-        let ArenaValue::Object(inner_obj) = inner else {
-            return Err(parse_err("[collapse.inner_hits] must be an object"));
-        };
-        let mut ih = InnerHitsSpec {
-            name: inner_obj
-                .get("name")
-                .and_then(ArenaValue::as_str)
-                .map(str::to_owned),
-            from: inner_obj
-                .get("from")
-                .and_then(ArenaValue::as_number)
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as usize,
-            size: inner_obj
-                .get("size")
-                .and_then(ArenaValue::as_number)
-                .and_then(|n| n.as_u64())
-                .unwrap_or(3) as usize,
-            sort: Vec::new(),
-            source_filter: None,
-        };
-        if let Some(sort_val) = inner_obj.get("sort") {
-            match sort_val {
-                ArenaValue::Array(items) => {
-                    for item in items.iter() {
-                        parse_sort_value(item, &mut ih.sort, unmapped_sort_fields)?;
-                    }
+    let mut field = None;
+    let mut inner_hits = Vec::new();
+    for entry in obj.iter() {
+        match (entry.key, &entry.value) {
+            ("field", ArenaValue::Str(name)) => field = Some((*name).to_owned()),
+            ("inner_hits", ArenaValue::Array(items)) => {
+                for item in items.iter() {
+                    inner_hits.push(parse_group_hits(item, max_clause_count)?);
                 }
-                other => parse_sort_value(other, &mut ih.sort, unmapped_sort_fields)?,
+            }
+            ("inner_hits", item) => inner_hits.push(parse_group_hits(item, max_clause_count)?),
+            ("max_concurrent_group_searches", ArenaValue::Number(_)) => {}
+            ("field" | "max_concurrent_group_searches", _) => {
+                return Err(parse_err(format!(
+                    "[collapse] {} doesn't support values of this type",
+                    entry.key
+                )));
+            }
+            (other, _) => {
+                return Err(parse_err(format!("[collapse] unknown field [{other}]")));
             }
         }
-        if let Some(src) = inner_obj.get("_source") {
-            ih.source_filter = Some(parse_source_value(src)?);
-        }
-        spec.inner_hits = Some(ih);
     }
-    Ok(spec)
+    Ok(CollapseSpec {
+        field: field.ok_or_else(|| parse_err("[collapse] requires [field]"))?,
+        inner_hits,
+    })
+}
+
+/// Parses one `collapse.inner_hits` entry: the options of a search without a query.
+fn parse_group_hits(
+    value: &ArenaValue<'_>,
+    max_clause_count: usize,
+) -> QuorixResult<(String, ParsedSearch)> {
+    const OPTIONS: &[&str] = &[
+        "from",
+        "size",
+        "explain",
+        "version",
+        "seq_no_primary_term",
+        "track_scores",
+        "stored_fields",
+        "docvalue_fields",
+        "fields",
+        "script_fields",
+        "sort",
+        "_source",
+        "highlight",
+        "collapse",
+    ];
+    let ArenaValue::Object(obj) = value else {
+        return Err(parse_err("[collapse.inner_hits] must be an object"));
+    };
+    let mut name = "collapse".to_owned();
+    let mut body = b"{".to_vec();
+    for entry in obj.iter() {
+        match entry.key {
+            "name" => {
+                if let Some(given) = entry.value.as_str() {
+                    given.clone_into(&mut name);
+                }
+            }
+            "ignore_unmapped" => {}
+            option if OPTIONS.contains(&option) => {
+                if body.len() > 1 {
+                    body.push(b',');
+                }
+                write_key(&mut body, option);
+                write_arena_value(&mut body, &entry.value);
+            }
+            other => return Err(parse_err(format!("[inner_hits] unknown field [{other}]"))),
+        }
+    }
+    body.push(b'}');
+    let mut parsed = parse_search_request_with_limit(&body, &BTreeMap::new(), max_clause_count)?;
+    if obj.get("size").is_none() {
+        parsed.request.size = 3;
+    }
+    Ok((name, parsed))
 }
 
 /// Parses `rescore`: one clause or an array of clauses that run one after the other.
@@ -913,8 +1015,6 @@ fn add_url_term_suggester(
     Ok(())
 }
 
-const UNSUPPORTED_KEYS: &[&str] = &["script_fields", "knn", "slice"];
-
 const IGNORED_KEYS: &[&str] = &[
     "ext",
     "profile",
@@ -1047,6 +1147,7 @@ pub fn parse_search_request_with_limit(
     let mut terminate_after: Option<u64> = None;
     let mut suggest: Option<quorix_search::SuggestRequest> = None;
     let mut total_in_body = false;
+    let mut slice = None;
     if !trimmed.is_empty() {
         let doc = parse_document_dedup(trimmed, &mut pool)?;
         source_explicit = doc.root.get("_source").is_some();
@@ -1103,10 +1204,13 @@ pub fn parse_search_request_with_limit(
             highlight = Some(quorix_query::parse_highlight_request_bytes(&bytes)?);
         }
         if let Some(value) = doc.root.get("collapse") {
-            collapse = Some(parse_collapse_value(value, &mut unmapped_sort_fields)?);
+            collapse = Some(parse_collapse_value(value, max_clause_count)?);
         }
         if let Some(value) = doc.root.get("rescore") {
             request.rescore = parse_rescore_value(value)?;
+        }
+        if let Some(value) = doc.root.get("slice") {
+            slice = parse_slice_value(value)?;
         }
         if let Some(value) = doc.root.get("suggest") {
             suggest = Some(parse_suggest_value(value)?);
@@ -1171,6 +1275,7 @@ pub fn parse_search_request_with_limit(
         && request.track_total_hits != TrackTotalHits::Accurate;
     Ok(ParsedSearch {
         request,
+        slice,
         omit_total,
         limited_total,
         aggs,
@@ -1434,16 +1539,11 @@ fn apply_body(
                     return Err(parse_err("[indices_boost] must be an array or object"));
                 }
             },
-            "highlight" | "collapse" | "rescore" | "pit" | "suggest" => {}
+            "highlight" | "collapse" | "rescore" | "pit" | "slice" | "suggest" => {}
             "runtime_mappings" => {
                 return Err(parse_err(
                     "Unknown key for a START_OBJECT in [runtime_mappings].",
                 ));
-            }
-            k if UNSUPPORTED_KEYS.contains(&k) => {
-                return Err(illegal(format!(
-                    "[{k}] is not supported by the _search endpoint"
-                )));
             }
             k if IGNORED_KEYS.contains(&k) => {}
             other => {
@@ -2282,31 +2382,10 @@ pub fn apply_typed_keys_to_aggregations(json: &str, tree: &AggTree) -> QuorixRes
     })
 }
 
-/// Serializes a `_search` response body (without the trailing `}` when `status` is requested).
-pub fn write_search_response(
-    out: &mut Vec<u8>,
-    result: &EngineSearchResult,
-    omit_total: bool,
-    status: Option<u16>,
-    scroll_id: Option<&str>,
-) {
+/// Writes the `hits` object of a search response.
+pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_total: bool) {
     let resp = &result.response;
     out.push(b'{');
-    if let Some(id) = scroll_id {
-        out.extend_from_slice(b"\"_scroll_id\":");
-        write_json_str(out, id);
-        out.push(b',');
-    }
-    out.extend_from_slice(b"\"took\":");
-    write_u64(out, resp.took_ms);
-    out.extend_from_slice(b",\"timed_out\":");
-    write_bool(out, resp.timed_out);
-    if result.terminated_early {
-        out.extend_from_slice(b",\"terminated_early\":true");
-    }
-    out.push(b',');
-    write_shards(out, result.shards_total);
-    out.extend_from_slice(b",\"hits\":{");
     if !omit_total {
         out.extend_from_slice(b"\"total\":{\"value\":");
         write_u64(out, resp.total_hits.value);
@@ -2371,6 +2450,34 @@ pub fn write_search_response(
         out.push(b'}');
     }
     out.extend_from_slice(b"]}");
+}
+
+/// Serializes a `_search` response body (without the trailing `}` when `status` is requested).
+pub fn write_search_response(
+    out: &mut Vec<u8>,
+    result: &EngineSearchResult,
+    omit_total: bool,
+    status: Option<u16>,
+    scroll_id: Option<&str>,
+) {
+    let resp = &result.response;
+    out.push(b'{');
+    if let Some(id) = scroll_id {
+        out.extend_from_slice(b"\"_scroll_id\":");
+        write_json_str(out, id);
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"took\":");
+    write_u64(out, resp.took_ms);
+    out.extend_from_slice(b",\"timed_out\":");
+    write_bool(out, resp.timed_out);
+    if result.terminated_early {
+        out.extend_from_slice(b",\"terminated_early\":true");
+    }
+    out.push(b',');
+    write_shards(out, result.shards_total);
+    out.extend_from_slice(b",\"hits\":");
+    write_hits(out, result, omit_total);
     if let Some(ref aggs_json) = result.aggregations_json {
         out.extend_from_slice(b",\"aggregations\":");
         out.extend_from_slice(aggs_json.as_bytes());

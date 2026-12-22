@@ -120,6 +120,7 @@ pub fn estimate_cost(query: &Query, stats: &dyn QueryCostStats) -> u64 {
     match query {
         Query::MatchNone(_) => 0,
         Query::MatchAll(_) => max_doc,
+        Query::Slice(q) => max_doc / u64::from(q.max.max(1)),
         Query::Ids(q) => stats
             .ids_doc_freq(q.values.len())
             .unwrap_or(q.values.len() as u64),

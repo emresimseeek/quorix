@@ -370,6 +370,11 @@ pub enum QuorixError {
         /// Unavailability explanation.
         reason: String,
     },
+    /// A search option is not allowed in this kind of search (`500`, `search_exception`).
+    Search {
+        /// What is wrong.
+        reason: String,
+    },
     /// In-flight request or task was cancelled (`400`, `task_cancelled_exception`).
     TaskCancelled {
         /// Cancellation reason.
@@ -436,7 +441,10 @@ impl QuorixError {
             Self::Timeout { .. } => 408,
             Self::VersionConflict { .. } | Self::StaleWriteIndex { .. } => 409,
             Self::CircuitBreaking { .. } | Self::RejectedExecution { .. } => 429,
-            Self::Internal { .. } | Self::StorageCorruption { .. } | Self::Io { .. } => 500,
+            Self::Internal { .. }
+            | Self::StorageCorruption { .. }
+            | Self::Io { .. }
+            | Self::Search { .. } => 500,
             Self::UnavailableShards { .. }
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::ServiceUnavailable { .. } => 503,
@@ -469,6 +477,7 @@ impl QuorixError {
             Self::UnavailableShards { .. } => "unavailable_shards_exception",
             Self::ClusterManagerNotDiscovered { .. } => "cluster_manager_not_discovered_exception",
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
+            Self::Search { .. } => "search_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
@@ -500,6 +509,7 @@ impl QuorixError {
             | Self::UnavailableShards { reason, .. }
             | Self::ClusterManagerNotDiscovered { reason }
             | Self::ServiceUnavailable { reason }
+            | Self::Search { reason }
             | Self::TaskCancelled { reason }
             | Self::Timeout { reason }
             | Self::AggregationExecution { reason }
@@ -535,6 +545,7 @@ impl QuorixError {
             | Self::RejectedExecution { .. }
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::ServiceUnavailable { .. }
+            | Self::Search { .. }
             | Self::TaskCancelled { .. }
             | Self::Timeout { .. }
             | Self::AggregationExecution { .. }

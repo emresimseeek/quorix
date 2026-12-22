@@ -1612,6 +1612,7 @@ fn collect_plan_stats(
         | Query::MatchNone(_)
         | Query::Terms(_)
         | Query::Ids(_)
+        | Query::Slice(_)
         | Query::Exists(_)
         | Query::Prefix(_)
         | Query::Range(_)
@@ -3632,6 +3633,14 @@ fn eval_query_window(
             out_mask,
             out_scores,
             ctx,
+        ),
+        Query::Slice(q) => crate::slice::eval_slice_window(
+            q,
+            base_doc,
+            active_mask,
+            out_mask,
+            ctx.segment,
+            ctx.sec,
         ),
         Query::Ids(q) => eval_ids_window(
             q,

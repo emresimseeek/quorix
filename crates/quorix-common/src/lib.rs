@@ -49,7 +49,8 @@ pub use metadata::{
     patterns_overlap, wildcard_match,
 };
 pub use routing::{
-    calculate_partitioned_shard_id, calculate_shard_id, murmurhash3_x86_32, opensearch_routing_hash,
+    bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id, double_to_sortable_long,
+    murmurhash3_x86_32, opensearch_routing_hash,
 };
 pub use security::{
     DlsFilter, FieldMaskingRule, FlsPolicy, InternalSystemPrivilege, MaskingAlgorithm, Principal,

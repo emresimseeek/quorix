@@ -21,7 +21,7 @@ pub use ast::{
     PinnedQuery, PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
     RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
     RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
-    SimpleQueryStringFlags, SimpleQueryStringQuery, TermQuery, TermValue, TermsQuery,
+    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, TermQuery, TermValue, TermsQuery,
     TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
 };
 pub use parser::{

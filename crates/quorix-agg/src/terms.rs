@@ -24,7 +24,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
-use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{
+    CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext, bit_mixer_mix64,
+    double_to_sortable_long,
+};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, SelectionMask, parallel_map_indices};
 use regex::Regex;
@@ -71,21 +74,6 @@ pub(crate) enum CompiledTermsFilter {
 
 /// Seed OpenSearch `IncludeExclude` uses to hash terms into partitions.
 const HASH_PARTITIONING_SEED: u32 = 31;
-
-/// Hppc/OpenSearch `BitMixer.mix64`.
-#[inline]
-fn bit_mixer_mix64(mut z: i64) -> i64 {
-    z = (z ^ ((z as u64) >> 32) as i64).wrapping_mul(0x4cd6_944c_5cc2_0b6d_u64 as i64);
-    z = (z ^ ((z as u64) >> 29) as i64).wrapping_mul(0xfc12_c5b1_9d32_59e9_u64 as i64);
-    z ^ ((z as u64) >> 32) as i64
-}
-
-/// Lucene `NumericUtils.doubleToSortableLong`.
-#[inline]
-fn double_to_sortable_long(v: f64) -> i64 {
-    let bits = v.to_bits() as i64;
-    bits ^ ((bits >> 63) & i64::MAX)
-}
 
 impl CompiledTermsFilter {
     pub(crate) fn compile(filter: &TermsFilter) -> QuorixResult<Self> {

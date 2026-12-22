@@ -28,6 +28,7 @@ pub mod query_string;
 pub mod scaled;
 pub mod scorer;
 pub mod script_exec;
+mod slice;
 pub mod source_hydrate;
 pub mod source_mutate;
 pub mod span;
@@ -82,7 +83,7 @@ pub use dsl::{
     ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query, QueryStringQuery,
     RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue, RankFeatureFunction,
     RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode,
-    ScriptQuery, ScriptScoreQuery, SimpleQueryStringFlags, SimpleQueryStringQuery,
+    ScriptQuery, ScriptScoreQuery, SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery,
     SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery,
     SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue,
     TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,

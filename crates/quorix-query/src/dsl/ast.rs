@@ -32,6 +32,8 @@ pub enum Query {
     Terms(TermsQuery),
     /// Document `_id` lookup query (constant score = `boost`).
     Ids(IdsQuery),
+    /// One slice of a scroll or point in time search; only used as a filter.
+    Slice(SliceQuery),
     /// Matches documents containing at least one non-null value for `field` (constant score = `boost`).
     Exists(ExistsQuery),
     /// Keyword / term prefix query (constant score = `boost`).
@@ -579,6 +581,17 @@ pub struct IdsQuery {
     pub values: Vec<String>,
     /// Constant score assigned to matching documents (default `1.0`).
     pub boost: f32,
+}
+
+/// One of `max` disjoint parts of all documents, split by the hash of `field`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceQuery {
+    /// `_id` or a numeric field.
+    pub field: String,
+    /// Number of this slice, below `max`.
+    pub id: u32,
+    /// Number of slices.
+    pub max: u32,
 }
 
 /// `exists` query.

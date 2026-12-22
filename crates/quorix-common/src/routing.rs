@@ -55,6 +55,23 @@ pub fn murmurhash3_x86_32(data: &[u8], seed: u32) -> i32 {
     fmix32(h1) as i32
 }
 
+/// Hppc/OpenSearch `BitMixer.mix64`.
+#[inline]
+#[must_use]
+pub fn bit_mixer_mix64(mut z: i64) -> i64 {
+    z = (z ^ ((z as u64) >> 32) as i64).wrapping_mul(0x4cd6_944c_5cc2_0b6d_u64 as i64);
+    z = (z ^ ((z as u64) >> 29) as i64).wrapping_mul(0xfc12_c5b1_9d32_59e9_u64 as i64);
+    z ^ ((z as u64) >> 32) as i64
+}
+
+/// Lucene `NumericUtils.doubleToSortableLong`.
+#[inline]
+#[must_use]
+pub fn double_to_sortable_long(v: f64) -> i64 {
+    let bits = v.to_bits() as i64;
+    bits ^ ((bits >> 63) & i64::MAX)
+}
+
 /// Computes OpenSearch's `Murmur3HashFunction.hash(String)` with zero heap allocations.
 ///
 /// Encodes `routing` as UTF-16 little-endian code units directly into 4-byte MurmurHash3 blocks

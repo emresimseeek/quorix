@@ -10,6 +10,7 @@ pub use quorix_query;
 
 pub mod async_search;
 pub mod by_query;
+mod collapse;
 pub mod coordinator;
 pub mod derived;
 pub mod explain;

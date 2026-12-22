@@ -189,6 +189,11 @@ fn explain_query(
                 details: Vec::new(),
             }
         }
+        Query::Slice(q) => ScoreExplanation {
+            value: 0.0,
+            description: format!("slice(field={}, id={}, max={})", q.field, q.id, q.max),
+            details: Vec::new(),
+        },
         Query::Ids(q) => ScoreExplanation {
             value: q.boost,
             description: format!("constant_score(ids) boost={}", q.boost),

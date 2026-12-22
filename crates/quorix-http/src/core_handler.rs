@@ -38,7 +38,7 @@ use crate::sax::{
 use crate::search_dsl::{
     ParsedSearch, apply_typed_keys_to_aggregations, inject_top_hits_index_in_aggregations,
     parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
-    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response,
+    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response, write_hits,
     write_msearch_error, write_search_response,
 };
 use crate::server::{
@@ -921,37 +921,6 @@ fn compute_highlights(
     Ok(out)
 }
 
-fn search_hit_to_json(hit: &quorix_search::SearchHitDocument) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("_index".to_owned(), serde_json::json!(hit.index));
-    obj.insert("_id".to_owned(), serde_json::json!(hit.id));
-    obj.insert(
-        "_score".to_owned(),
-        match hit.score {
-            Some(s) => serde_json::json!(s),
-            None => serde_json::Value::Null,
-        },
-    );
-    if let Some(source) = &hit.source {
-        let parsed = serde_json::from_slice::<serde_json::Value>(source)
-            .unwrap_or_else(|_| serde_json::json!({}));
-        obj.insert("_source".to_owned(), parsed);
-    }
-    if !hit.sort.is_empty() {
-        obj.insert(
-            "sort".to_owned(),
-            serde_json::to_value(&hit.sort).unwrap_or_else(|_| serde_json::json!([])),
-        );
-    }
-    if !hit.fields.is_empty() {
-        obj.insert(
-            "fields".to_owned(),
-            serde_json::to_value(&hit.fields).unwrap_or_else(|_| serde_json::json!({})),
-        );
-    }
-    serde_json::Value::Object(obj)
-}
-
 fn lookup_field_mapping<'a>(
     meta: &'a quorix_common::IndexMetadata,
     path: &str,
@@ -1110,222 +1079,6 @@ fn validate_query_field_types(
         }
     }
     Ok(())
-}
-
-fn compare_json_sort_values(
-    a: Option<&serde_json::Value>,
-    b: Option<&serde_json::Value>,
-    order: quorix_search::SortOrder,
-    missing: &quorix_search::SortMissing,
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => match missing {
-            quorix_search::SortMissing::First => Ordering::Less,
-            _ => Ordering::Greater,
-        },
-        (Some(_), None) => match missing {
-            quorix_search::SortMissing::First => Ordering::Greater,
-            _ => Ordering::Less,
-        },
-        (Some(x), Some(y)) => {
-            let raw = match (x, y) {
-                (serde_json::Value::Number(nx), serde_json::Value::Number(ny)) => nx
-                    .as_f64()
-                    .unwrap_or(0.0)
-                    .total_cmp(&ny.as_f64().unwrap_or(0.0)),
-                (serde_json::Value::Bool(bx), serde_json::Value::Bool(by)) => bx.cmp(by),
-                (serde_json::Value::String(sx), serde_json::Value::String(sy)) => sx.cmp(sy),
-                _ => x.to_string().cmp(&y.to_string()),
-            };
-            match order {
-                quorix_search::SortOrder::Asc => raw,
-                quorix_search::SortOrder::Desc => raw.reverse(),
-            }
-        }
-    }
-}
-
-fn apply_collapse(
-    result: &mut crate::engine::EngineSearchResult,
-    collapse: &crate::search_dsl::CollapseSpec,
-    original_from: usize,
-    original_size: usize,
-    sec: &SecurityContext,
-) {
-    let all_hits = std::mem::take(&mut result.response.hits);
-    let mut groups: Vec<(
-        Option<String>,
-        Option<serde_json::Value>,
-        Vec<quorix_search::SearchHitDocument>,
-    )> = Vec::new();
-    let mut group_index: hashbrown::HashMap<String, usize> = hashbrown::HashMap::new();
-    let mut null_group: Option<usize> = None;
-    for hit in all_hits {
-        let raw_val = hit
-            .fields
-            .get(&collapse.field)
-            .and_then(|values| values.first())
-            .and_then(|v| serde_json::to_value(v).ok());
-        let key = raw_val.as_ref().map(ToString::to_string);
-        match &key {
-            Some(k) => {
-                if let Some(&idx) = group_index.get(k) {
-                    groups[idx].2.push(hit);
-                } else {
-                    let idx = groups.len();
-                    group_index.insert(k.clone(), idx);
-                    groups.push((key, raw_val, vec![hit]));
-                }
-            }
-            // Documents without a value share one group (Lucene collapses the missing value
-            // like any other key).
-            None => match null_group {
-                Some(idx) => groups[idx].2.push(hit),
-                None => {
-                    null_group = Some(groups.len());
-                    groups.push((None, None, vec![hit]));
-                }
-            },
-        }
-    }
-    // Build inner hits for each group before slicing.
-    let mut collapsed: Vec<(
-        quorix_search::SearchHitDocument,
-        Option<serde_json::Value>,
-        Option<serde_json::Value>,
-    )> = Vec::with_capacity(groups.len());
-    for (_key, raw_val, mut group) in groups {
-        if group.is_empty() {
-            continue;
-        }
-        let top = group.remove(0);
-        let mut inner_value = None;
-        if let Some(ih) = &collapse.inner_hits {
-            let mut members = Vec::with_capacity(group.len() + 1);
-            members.push(top.clone());
-            members.extend(group.clone());
-            if !ih.sort.is_empty() {
-                members.sort_by(|a, b| {
-                    for spec in &ih.sort {
-                        let field = match &spec.field {
-                            quorix_search::SortField::Field(name) => name.as_str(),
-                            _ => continue,
-                        };
-                        let sa = a
-                            .source
-                            .as_ref()
-                            .and_then(|x| serde_json::from_slice::<serde_json::Value>(x).ok())
-                            .and_then(|v| source_field_value(&v, field).cloned());
-                        let sb = b
-                            .source
-                            .as_ref()
-                            .and_then(|x| serde_json::from_slice::<serde_json::Value>(x).ok())
-                            .and_then(|v| source_field_value(&v, field).cloned());
-                        let ord = compare_json_sort_values(
-                            sa.as_ref(),
-                            sb.as_ref(),
-                            spec.order,
-                            &spec.missing,
-                        );
-                        if ord != std::cmp::Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-            }
-            let total = members.len() as u64;
-            let selected: Vec<serde_json::Value> = members
-                .iter()
-                .skip(ih.from)
-                .take(ih.size)
-                .map(|hit| {
-                    let mut value = search_hit_to_json(hit);
-                    if !ih.sort.is_empty() {
-                        let mut sort_values = Vec::with_capacity(ih.sort.len());
-                        for spec in &ih.sort {
-                            let field = match &spec.field {
-                                quorix_search::SortField::Field(name) => name.as_str(),
-                                _ => continue,
-                            };
-                            let raw = hit
-                                .source
-                                .as_ref()
-                                .and_then(|x| serde_json::from_slice::<serde_json::Value>(x).ok())
-                                .and_then(|v| source_field_value(&v, field).cloned());
-                            let sort_val = match raw {
-                                Some(serde_json::Value::Number(n)) => {
-                                    let f = n.as_f64().unwrap_or(0.0);
-                                    serde_json::Number::from_f64(f)
-                                        .map(serde_json::Value::Number)
-                                        .unwrap_or(serde_json::Value::Null)
-                                }
-                                Some(other) => other,
-                                None => {
-                                    let missing_last =
-                                        matches!(&spec.missing, quorix_search::SortMissing::Last);
-                                    let is_neg_inf = matches!(
-                                        (spec.order, missing_last),
-                                        (quorix_search::SortOrder::Desc, true)
-                                            | (quorix_search::SortOrder::Asc, false)
-                                    );
-                                    serde_json::Value::String(
-                                        if is_neg_inf { "-Infinity" } else { "Infinity" }
-                                            .to_owned(),
-                                    )
-                                }
-                            };
-                            sort_values.push(sort_val);
-                        }
-                        if let Some(obj) = value.as_object_mut() {
-                            obj.insert("sort".to_owned(), serde_json::Value::Array(sort_values));
-                        }
-                    }
-                    value
-                })
-                .collect();
-            let name = ih.name.clone().unwrap_or_else(|| "collapse".to_owned());
-            let max_score = members
-                .iter()
-                .filter_map(|h| h.score)
-                .fold(None::<f32>, |acc, s| Some(acc.map_or(s, |a| a.max(s))));
-            let mut inner_obj = serde_json::Map::new();
-            inner_obj.insert(
-                "hits".to_owned(),
-                serde_json::json!({
-                    "total": { "value": total, "relation": "eq" },
-                    "max_score": max_score,
-                    "hits": selected,
-                }),
-            );
-            let mut wrapper = serde_json::Map::new();
-            wrapper.insert(name, serde_json::Value::Object(inner_obj));
-            inner_value = Some(serde_json::Value::Object(wrapper));
-        }
-        collapsed.push((top, raw_val, inner_value));
-    }
-    let page: Vec<_> = collapsed
-        .into_iter()
-        .skip(original_from)
-        .take(original_size)
-        .collect();
-    let _ = sec;
-    result.response.hits = Vec::with_capacity(page.len());
-    result.hit_indices = Vec::with_capacity(page.len());
-    result.hit_extras = Vec::with_capacity(page.len());
-    for (hit, _, inner) in page {
-        result.hit_indices.push(hit.index.clone());
-        result.response.hits.push(hit);
-        let mut extras = serde_json::Map::new();
-        if let Some(v) = inner {
-            extras.insert("inner_hits".to_owned(), v);
-        }
-        result
-            .hit_extras
-            .push((!extras.is_empty()).then_some(extras));
-    }
 }
 
 fn normalize_sort_values_and_order(
@@ -1697,7 +1450,7 @@ impl ValidationErrors {
 }
 
 fn search_exception(reason: &str) -> QuorixError {
-    QuorixError::IllegalArgument {
+    QuorixError::Search {
         reason: reason.to_owned(),
     }
 }
@@ -1779,6 +1532,11 @@ fn validate_search_options(
             "`search_after` cannot be used in a scroll context.",
         ));
     }
+    if parsed.slice.is_some() && !scroll && !pit {
+        return Err(search_exception(
+            "`slice` cannot be used outside of a scroll context or PIT context",
+        ));
+    }
     if parsed.collapse.is_some() {
         if scroll {
             return Err(search_exception(
@@ -1790,6 +1548,17 @@ fn validate_search_options(
                 "cannot use `collapse` in conjunction with `rescore`",
             ));
         }
+        let sorted_by_field = matches!(
+            (request.sort.as_slice(), &parsed.collapse),
+            ([spec], Some(collapse))
+                if spec.field == quorix_search::SortField::Field(collapse.field.clone())
+        );
+        if request.search_after.is_some() && !sorted_by_field {
+            return Err(search_exception(
+                "collapse field and sort field must be the same when use `collapse` in \
+                 conjunction with `search_after`",
+            ));
+        }
     }
     if has_rescore {
         if !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
@@ -1797,21 +1566,82 @@ fn validate_search_options(
                 reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
             });
         }
-        if let Some(clause) = request
-            .rescore
-            .iter()
-            .find(|c| c.window_size > request.max_result_window)
-        {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "Rescore window [{}] is too large. It must be less than [{}]. This prevents \
-                     allocating massive heaps for storing the results to be rescored. This limit \
-                     can be set by changing the [index.max_rescore_window] index level setting.",
-                    clause.window_size, request.max_result_window
-                ),
-            });
-        }
     }
+    Ok(())
+}
+
+/// Checks a request against the limits set on its indices and applies `slice`.
+fn apply_index_limits(
+    engine: &SingleNodeEngine,
+    indices: &[String],
+    parsed: &ParsedSearch,
+    scroll: bool,
+    request: &mut SearchRequest,
+) -> QuorixResult<()> {
+    let too_large = |what: String, setting: &str| QuorixError::IllegalArgument {
+        reason: format!(
+            "{what} This limit can be set by changing the [index.{setting}] index level setting."
+        ),
+    };
+    request.max_result_window =
+        engine.index_limit(indices, "max_result_window", request.max_result_window);
+    let window = request.from.saturating_add(request.size);
+    if scroll && window > request.max_result_window {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Batch size is too large, size must be less than or equal to: [{}] but was \
+                 [{window}]. Scroll batch sizes cost as much memory as result windows so they \
+                 are controlled by the [index.max_result_window] index level setting.",
+                request.max_result_window
+            ),
+        });
+    }
+    // The limit of the rescore window follows the result window unless it is set.
+    let max_rescore = engine.index_limit(indices, "max_rescore_window", request.max_result_window);
+    if let Some(clause) = request.rescore.iter().find(|c| c.window_size > max_rescore) {
+        return Err(too_large(
+            format!(
+                "Rescore window [{}] is too large. It must be less than [{max_rescore}]. This \
+                 prevents allocating massive heaps for storing the results to be rescored.",
+                clause.window_size
+            ),
+            "max_rescore_window",
+        ));
+    }
+    let Some(slice) = &parsed.slice else {
+        return Ok(());
+    };
+    let setting = if scroll {
+        "max_slices_per_scroll"
+    } else {
+        "max_slices_per_pit"
+    };
+    let max_slices = engine.index_limit(indices, setting, 1024);
+    if slice.max as usize > max_slices {
+        let error = too_large(
+            format!(
+                "The number of slices [{}] is too large. It must be less than [{max_slices}].",
+                slice.max
+            ),
+            setting,
+        );
+        return Err(match error {
+            QuorixError::IllegalArgument { reason } if !scroll => {
+                QuorixError::RejectedExecution { reason }
+            }
+            other => other,
+        });
+    }
+    engine.validate_slice_field(indices, &slice.field)?;
+    let query = std::mem::replace(&mut request.query, Query::match_none());
+    request.query = Query::Bool(quorix_query::BoolQuery {
+        must: vec![query],
+        filter: vec![Query::Slice(slice.clone())],
+        should: Vec::new(),
+        must_not: Vec::new(),
+        minimum_should_match: None,
+        boost: 1.0,
+    });
     Ok(())
 }
 
@@ -1829,11 +1659,6 @@ fn validate_search_fields(
     engine.validate_sort_specs(indices, &request.sort, &parsed.unmapped_sort_fields)?;
     if let Some(collapse) = &parsed.collapse {
         engine.validate_collapse_field(indices, &collapse.field)?;
-        engine.validate_sort_specs(
-            indices,
-            &[quorix_search::SortSpec::field(collapse.field.clone())],
-            &std::collections::BTreeSet::new(),
-        )?;
     }
     engine.validate_docvalue_fields(indices, &request.docvalue_fields)?;
     if request.derived.is_empty() {
@@ -1866,6 +1691,32 @@ fn active_search_pipeline(
         }
         _ => Ok(None),
     }
+}
+
+/// Request that reads the hits of `parsed`, with what highlighting and collapsing need.
+fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
+    let mut request = parsed.request.clone();
+    request.keep_full_source = parsed.highlight.is_some();
+    if let Some(collapse) = &parsed.collapse {
+        request.collapse = Some(collapse.field.clone());
+        if !request
+            .docvalue_fields
+            .iter()
+            .any(|d| d.field == collapse.field)
+        {
+            request
+                .docvalue_fields
+                .push(quorix_search::DocValueFieldSpec::new(
+                    collapse.field.clone(),
+                ));
+        }
+    }
+    request
+}
+
+/// Leaves the result of a query phase as it is.
+fn keep_result(_: &mut crate::engine::EngineSearchResult) -> QuorixResult<()> {
+    Ok(())
 }
 
 /// One search over a fixed set of segments. Plain, point in time and scroll searches all run
@@ -1902,21 +1753,9 @@ impl SearchRun<'_> {
             named_queries,
             sec,
         } = *self;
-        let widened;
-        let query_request = if parsed.collapse.is_some() {
-            // Groups are built from the best hits before the requested page is cut out.
-            widened = SearchRequest {
-                from: 0,
-                size: request.max_result_window,
-                ..request.clone()
-            };
-            &widened
-        } else {
-            request
-        };
         let mut result = engine.search_scope_with_aggs(
             scope,
-            query_request,
+            request,
             aggs,
             parsed.post_filter.as_ref(),
             sec,
@@ -1932,9 +1771,6 @@ impl SearchRun<'_> {
         after_query(&mut result)?;
 
         normalize_sort_values_and_order(engine, scope, &request.sort, &mut result);
-        if let Some(collapse) = &parsed.collapse {
-            apply_collapse(&mut result, collapse, request.from, request.size, sec);
-        }
         if quorix_query::joining::query_has_inner_hits(&request.query) {
             engine.populate_inner_hits(scope, &request.query, &mut result, sec)?;
         }
@@ -1943,6 +1779,9 @@ impl SearchRun<'_> {
         let hit_count = result.response.hits.len();
         if result.hit_extras.len() < hit_count {
             result.hit_extras.resize_with(hit_count, || None);
+        }
+        if let Some(collapse) = &parsed.collapse {
+            self.expand_groups(request, collapse, &mut result)?;
         }
         if let Some(highlight) = &parsed.highlight {
             let highlights = compute_highlights(
@@ -1991,6 +1830,67 @@ impl SearchRun<'_> {
             result,
             last_sort_values,
         })
+    }
+
+    /// Adds the `inner_hits` of a collapsed search: one search per hit and entry, limited to the
+    /// documents of the same group.
+    fn expand_groups(
+        &self,
+        request: &SearchRequest,
+        collapse: &crate::search_dsl::CollapseSpec,
+        result: &mut crate::engine::EngineSearchResult,
+    ) -> QuorixResult<()> {
+        for (name, parsed) in &collapse.inner_hits {
+            let parsed = ParsedSearch {
+                post_filter: self.parsed.post_filter.clone(),
+                ..parsed.clone()
+            };
+            let mut inner = hit_request(&parsed);
+            inner.index_name.clone_from(&request.index_name);
+            inner.derived.clone_from(&request.derived);
+            inner.max_result_window = request.max_result_window;
+            let run = SearchRun {
+                parsed: &parsed,
+                ..*self
+            };
+            for (hit, extras) in result.response.hits.iter().zip(&mut result.hit_extras) {
+                let value = hit
+                    .fields
+                    .get(&collapse.field)
+                    .and_then(|values| values.first())
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .filter(|v| !v.is_null());
+                let in_group = match value {
+                    Some(value) => serde_json::json!({"match": {&collapse.field: value}}),
+                    None => serde_json::json!({
+                        "bool": {"must_not": [{"exists": {"field": &collapse.field}}]}
+                    }),
+                };
+                inner.query = Query::Bool(quorix_query::BoolQuery {
+                    must: vec![request.query.clone()],
+                    filter: vec![quorix_query::parse_query_dsl(&in_group.to_string())?],
+                    should: Vec::new(),
+                    must_not: Vec::new(),
+                    minimum_should_match: None,
+                    boost: 1.0,
+                });
+                let page = run.execute(&inner, None, false, keep_result)?;
+                let mut bytes = Vec::with_capacity(256);
+                write_hits(&mut bytes, &page.result, parsed.omit_total);
+                let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
+                    QuorixError::Internal {
+                        reason: format!("failed to render inner hits: {err}"),
+                        caused_by: None,
+                    }
+                })?;
+                let groups = extras
+                    .get_or_insert_with(serde_json::Map::new)
+                    .entry("inner_hits")
+                    .or_insert_with(|| serde_json::json!({}));
+                groups[name] = serde_json::json!({ "hits": hits });
+            }
+        }
+        Ok(())
     }
 
     /// Limits a result to the first `limit` matching documents.
@@ -2080,7 +1980,7 @@ pub(crate) fn run_scroll(
             named_queries: &state.named_queries,
             sec,
         };
-        let page = run.execute(&request, None, true, |_| Ok(()))?;
+        let page = run.execute(&request, None, true, keep_result)?;
         let exhausted = page.result.response.hits.len() < request.size;
         contexts.update_scroll_cursor(
             scroll_id,
@@ -2120,20 +2020,7 @@ pub(crate) fn run_search(
     validate_search_options(&parsed, expr, params)?;
     let typed_keys = typed_keys_requested(params);
     let scroll = params.get("scroll");
-    let mut request: SearchRequest = parsed.request.clone();
-    request.keep_full_source = parsed.highlight.is_some();
-    if let Some(collapse) = &parsed.collapse
-        && !request
-            .docvalue_fields
-            .iter()
-            .any(|d| d.field == collapse.field)
-    {
-        request
-            .docvalue_fields
-            .push(quorix_search::DocValueFieldSpec::new(
-                collapse.field.clone(),
-            ));
-    }
+    let mut request = hit_request(&parsed);
     if scroll.is_some() {
         request.track_total_hits = quorix_query::TrackTotalHits::Accurate;
     }
@@ -2164,6 +2051,13 @@ pub(crate) fn run_search(
         }
     };
     request.index_name = scope.indices.first().cloned().unwrap_or_default();
+    apply_index_limits(
+        engine,
+        &scope.indices,
+        &parsed,
+        scroll.is_some(),
+        &mut request,
+    )?;
 
     // Suggest-only request: the suggesters run, no query phase does.
     if parsed.suggest_only

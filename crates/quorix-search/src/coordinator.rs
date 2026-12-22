@@ -23,6 +23,7 @@ use quorix_query::{
     execute_top_k_on_shard, fuse_subquery_hits, parallel_map_indices, parallel_worker_count,
 };
 
+use crate::collapse::{GroupedHits, keep_first_of_group};
 use crate::explain::explain_hit;
 use crate::request::{CountRequest, SearchRequest, SortField, SortMissing, SortOrder, SortSpec};
 use crate::response::{CountResponse, SearchHitDocument, SearchResponse, SortValue};
@@ -91,9 +92,45 @@ fn sum_total_hits(totals: impl Iterator<Item = TotalHits>, track: TrackTotalHits
 }
 
 /// Heap wrapper placing the *worst* candidate at the root of a `BinaryHeap` (bounded Top-K).
-struct WorstFirst<'a> {
-    cand: SortCandidate,
-    sort_specs: &'a [SortSpec],
+pub(crate) struct WorstFirst<'a> {
+    pub(crate) cand: SortCandidate,
+    pub(crate) sort_specs: &'a [SortSpec],
+}
+
+/// Best hits of one segment: all hits, or one hit per group of a collapse field.
+enum TopHits<'a> {
+    Plain(BinaryHeap<WorstFirst<'a>>),
+    Grouped(GroupedHits<'a>),
+}
+
+impl<'a> TopHits<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(heap) => heap.len(),
+            Self::Grouped(groups) => groups.len(),
+        }
+    }
+
+    fn worst(&self) -> Option<&SortCandidate> {
+        match self {
+            Self::Plain(heap) => heap.peek().map(|w| &w.cand),
+            Self::Grouped(groups) => groups.worst(),
+        }
+    }
+
+    fn push(&mut self, cand: SortCandidate, sort_specs: &'a [SortSpec], k: usize) {
+        match self {
+            Self::Plain(heap) => push_bounded(heap, cand, sort_specs, k),
+            Self::Grouped(groups) => groups.push(cand, sort_specs, k),
+        }
+    }
+
+    fn into_hits(self) -> QuorixResult<Vec<SortCandidate>> {
+        match self {
+            Self::Plain(heap) => Ok(heap.into_iter().map(|w| w.cand).collect()),
+            Self::Grouped(groups) => groups.into_hits(),
+        }
+    }
 }
 
 impl PartialEq for WorstFirst<'_> {
@@ -531,7 +568,7 @@ impl LocalSearchCoordinator {
             total_docs = total_docs.saturating_add(seg.doc_count_internal(&priv_token));
         }
 
-        let phase = if unwrap_hybrid_query(&request.query).is_some() {
+        let mut phase = if unwrap_hybrid_query(&request.query).is_some() {
             self.hybrid_query_phase(segments, shards, analyzers, sec, &eff_cancel)?
         } else {
             let run = |idx: usize| {
@@ -567,6 +604,18 @@ impl LocalSearchCoordinator {
         };
 
         eff_cancel.check()?;
+        if request.collapse.is_some() {
+            // The same value can be the best of a group in several indices.
+            phase.winners = keep_first_of_group(
+                phase.winners,
+                segments,
+                |segment| {
+                    let shard = shards.partition_point(|(r, _)| r.end <= segment);
+                    shards.get(shard)?.1.collapse.as_deref()
+                },
+                sec,
+            )?;
+        }
         let page: Vec<SortCandidate> = phase
             .winners
             .into_iter()
@@ -661,6 +710,7 @@ impl LocalSearchCoordinator {
 
         let fast_path = !force_shard_doc
             && is_fast_score_only_sort(&request.sort)
+            && request.collapse.is_none()
             && request.search_after.is_none()
             && request.min_score.is_none()
             && !request.explain;
@@ -762,6 +812,7 @@ impl LocalSearchCoordinator {
 
             let track_total_hits = request.track_total_hits;
             let shared_threshold = (sort_specs.len() == 1
+                && request.collapse.is_none()
                 && !needs_score
                 && search_after.is_none()
                 && min_score.is_none()
@@ -785,6 +836,7 @@ impl LocalSearchCoordinator {
                         seg.as_ref(),
                         &plan,
                         &sort_specs,
+                        request.collapse.as_deref(),
                         search_after.as_deref().map(Vec::as_slice),
                         min_score,
                         needs_score,
@@ -809,6 +861,7 @@ impl LocalSearchCoordinator {
                         segments[seg_idx].as_ref(),
                         &plan,
                         &sort_specs,
+                        request.collapse.as_deref(),
                         search_after.as_deref().map(Vec::as_slice),
                         min_score,
                         needs_score,
@@ -834,6 +887,7 @@ impl LocalSearchCoordinator {
                     let plan_arc = Arc::clone(&plan);
                     let sort_arc = Arc::clone(&sort_specs);
                     let cursor_arc = search_after.clone();
+                    let collapse = request.collapse.clone();
                     let shared_clone = shared_threshold.clone();
                     let sec_clone = sec.clone();
                     let analyzers_clone = analyzers.clone();
@@ -847,6 +901,7 @@ impl LocalSearchCoordinator {
                             seg_arc.as_ref(),
                             &plan_arc,
                             &sort_arc,
+                            collapse.as_deref(),
                             cursor_arc.as_deref().map(Vec::as_slice),
                             min_score,
                             needs_score,
@@ -905,20 +960,31 @@ impl LocalSearchCoordinator {
             let mut global_heap: BinaryHeap<WorstFirst<'_>> =
                 BinaryHeap::with_capacity(k.min(4096).saturating_add(1));
 
+            let mut grouped = Vec::new();
             for seg_res in per_seg_results {
                 total_matched = total_matched.saturating_add(seg_res.matched_count);
                 if let Some(ms) = seg_res.max_score {
                     global_max_score = Some(global_max_score.map_or(ms, |cur| cur.max(ms)));
                 }
-                if k > 0 {
+                if request.collapse.is_some() {
+                    grouped.extend(seg_res.hits);
+                } else if k > 0 {
                     for cand in seg_res.hits {
                         push_bounded(&mut global_heap, cand, &sort_specs, k);
                     }
                 }
             }
 
-            let mut sorted: Vec<SortCandidate> = global_heap.into_iter().map(|w| w.cand).collect();
+            let mut sorted: Vec<SortCandidate> = if request.collapse.is_some() {
+                grouped
+            } else {
+                global_heap.into_iter().map(|w| w.cand).collect()
+            };
             sorted.sort_by(|a, b| compare_candidates(a, b, &sort_specs));
+            if let Some(field) = request.collapse.as_deref() {
+                sorted = keep_first_of_group(sorted, segments, |_| Some(field), sec)?;
+                sorted.truncate(k);
+            }
 
             let total_matched = if let quorix_query::Query::Knn(knn) = &request.query
                 && let Some(knn_k) = knn.k
@@ -2357,12 +2423,13 @@ fn primitive_heap_result(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_single_segment_sorted(
+fn eval_single_segment_sorted<'a>(
     seg_idx: usize,
     seg_doc_offset: u32,
-    segment: &dyn SegmentReader,
+    segment: &'a dyn SegmentReader,
     plan: &PreparedShardPlan,
-    sort_specs: &[SortSpec],
+    sort_specs: &'a [SortSpec],
+    collapse: Option<&'a str>,
     search_after: Option<&[SortValue]>,
     min_score: Option<f32>,
     needs_score: bool,
@@ -2370,30 +2437,34 @@ fn eval_single_segment_sorted(
     track_total_hits: TrackTotalHits,
     shared_threshold: Option<&SharedSortThreshold>,
     single_segment: bool,
-    sec: &SecurityContext,
+    sec: &'a SecurityContext,
     analyzers: &AnalyzerRegistry,
     cancel: &CancellationToken,
 ) -> QuorixResult<SegmentHeapResult> {
-    if let Some(result) = eval_single_segment_sorted_primitive(
-        seg_idx,
-        segment,
-        plan,
-        sort_specs,
-        search_after,
-        min_score,
-        needs_score,
-        k,
-        track_total_hits,
-        shared_threshold,
-        single_segment,
-        sec,
-        analyzers,
-        cancel,
-    )? {
+    if collapse.is_none()
+        && let Some(result) = eval_single_segment_sorted_primitive(
+            seg_idx,
+            segment,
+            plan,
+            sort_specs,
+            search_after,
+            min_score,
+            needs_score,
+            k,
+            track_total_hits,
+            shared_threshold,
+            single_segment,
+            sec,
+            analyzers,
+            cancel,
+        )?
+    {
         return Ok(result);
     }
-    let mut heap: BinaryHeap<WorstFirst<'_>> =
-        BinaryHeap::with_capacity(k.min(4096).saturating_add(1));
+    let mut top = match collapse {
+        Some(field) => TopHits::Grouped(GroupedHits::new(segment, field, sec)),
+        None => TopHits::Plain(BinaryHeap::with_capacity(k.min(4096).saturating_add(1))),
+    };
     let mut matched_count = 0_u64;
     let mut max_score: Option<f32> = None;
     let mut col_scratch: Vec<[SortValue; MICRO_BATCH_DOCS]> = Vec::new();
@@ -2438,10 +2509,9 @@ fn eval_single_segment_sorted(
             }
 
             if let Some((dv, kind)) = &lead_dv
-                && heap.len() >= k
-                && let Some(worst) = heap.peek()
+                && top.len() >= k
+                && let Some(worst) = top.worst()
                 && let Some(bottom) = worst
-                    .cand
                     .sort_keys
                     .first()
                     .and_then(|v| lead_sortable(*kind, v))
@@ -2503,11 +2573,11 @@ fn eval_single_segment_sorted(
                         return;
                     }
                     let prefix_tie = cursor_prefix == Some(Ordering::Equal);
-                    let bottom_prefix = if heap.len() < k {
+                    let bottom_prefix = if top.len() < k {
                         None
                     } else {
-                        heap.peek().map(|worst| {
-                            compare_key_prefix(&key_buf, &worst.cand.sort_keys, sort_specs, ip)
+                        top.worst().map(|worst| {
+                            compare_key_prefix(&key_buf, &worst.sort_keys, sort_specs, ip)
                         })
                     };
                     let verdict = id_resolver.with_id(doc_id, |id| {
@@ -2522,8 +2592,8 @@ fn eval_single_segment_sorted(
                         let competitive = match bottom_prefix {
                             None | Some(Ordering::Less) => true,
                             Some(Ordering::Greater) => false,
-                            Some(Ordering::Equal) => heap.peek().is_none_or(|worst| {
-                                compare_id_to_key(id, worst.cand.sort_keys.get(ip), spec)
+                            Some(Ordering::Equal) => top.worst().is_none_or(|worst| {
+                                compare_id_to_key(id, worst.sort_keys.get(ip), spec)
                                     != Ordering::Greater
                             }),
                         };
@@ -2569,7 +2639,7 @@ fn eval_single_segment_sorted(
                     score,
                     sort_keys: key_buf.clone(),
                 };
-                push_bounded(&mut heap, cand, sort_specs, k);
+                top.push(cand, sort_specs, k);
             });
 
             Ok(())
@@ -2577,7 +2647,7 @@ fn eval_single_segment_sorted(
     )?;
 
     Ok(SegmentHeapResult {
-        hits: heap.into_iter().map(|w| w.cand).collect(),
+        hits: top.into_hits()?,
         matched_count,
         max_score,
     })
