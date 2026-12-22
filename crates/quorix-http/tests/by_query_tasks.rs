@@ -402,3 +402,53 @@ async fn cancelled_task_stops_and_reports_the_reason() {
     assert_eq!(body["completed"], true, "{body}");
     assert_eq!(body["response"]["canceled"], "by user request", "{body}");
 }
+
+#[tokio::test]
+async fn stored_scripts_and_unknown_fields() {
+    let node = start_node().await;
+    seed(&node, "src", 4).await;
+
+    let (status, body) = send(
+        &node,
+        Method::PUT,
+        "/_scripts/mark",
+        json!({"script": {"lang": "painless", "source": "ctx._source.mark = params.value"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/src/_update_by_query?refresh=true",
+        json!({"script": {"id": "mark", "params": {"value": 7}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"], 4, "{body}");
+    let (_, doc) = send(&node, Method::GET, "/src/_doc/1", json!({})).await;
+    assert_eq!(doc["_source"]["mark"], 7, "{doc}");
+
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/src/_update_by_query",
+        json!({"script": {"id": "missing"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"]["reason"], "unable to find script [missing] in cluster state",
+        "{body}"
+    );
+
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/_reindex",
+        json!({"source": {"index": "src"}, "dest": {"index": "dst"}, "bogus": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "x_content_parse_exception", "{body}");
+}

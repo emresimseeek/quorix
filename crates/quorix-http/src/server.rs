@@ -716,6 +716,7 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || reason.starts_with("[collapse] ")
             || reason.starts_with("[inner_hits] ")
             || reason.starts_with("[query] failed to parse field [")
+            || reason.starts_with("[reindex] unknown field [")
         {
             retype_envelope(&mut envelope, "x_content_parse_exception");
             return envelope;

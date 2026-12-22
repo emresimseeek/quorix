@@ -578,6 +578,30 @@ fn parse_conflicts(value: &Value) -> QuorixResult<bool> {
     }
 }
 
+/// Replaces a `{"id": ...}` script by the stored script it names, keeping the request params.
+fn resolve_stored_script(engine: &SingleNodeEngine, value: Value) -> QuorixResult<Value> {
+    let Value::Object(map) = &value else {
+        return Ok(value);
+    };
+    let Some(id) = map.get("id").and_then(Value::as_str) else {
+        return Ok(value);
+    };
+    let Some(record) = engine.get_stored_script(id) else {
+        return Err(QuorixError::ResourceNotFound {
+            resource_type: "script".to_owned(),
+            resource_id: id.to_owned(),
+            reason: format!("unable to find script [{id}] in cluster state"),
+        });
+    };
+    let mut resolved = Map::new();
+    resolved.insert("lang".to_owned(), json!(record.lang));
+    resolved.insert("source".to_owned(), json!(record.source));
+    if let Some(params) = map.get("params") {
+        resolved.insert("params".to_owned(), params.clone());
+    }
+    Ok(Value::Object(resolved))
+}
+
 fn body_object(ctx: &HttpRequestContext) -> QuorixResult<Option<Map<String, Value>>> {
     if ctx.effective_body.trim_ascii().is_empty() {
         return Ok(None);
@@ -712,7 +736,11 @@ fn finish_validation(
     errors
 }
 
-fn parse_by_query(kind: Kind, ctx: &HttpRequestContext) -> QuorixResult<Plan> {
+fn parse_by_query(
+    engine: &SingleNodeEngine,
+    kind: Kind,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Plan> {
     let params = &ctx.query.extra;
     let mut body = body_object(ctx)?.unwrap_or_default();
     let index_expr = ctx.matched.param("index").unwrap_or("_all").to_owned();
@@ -726,7 +754,9 @@ fn parse_by_query(kind: Kind, ctx: &HttpRequestContext) -> QuorixResult<Plan> {
     if kind == Kind::Update
         && let Some(value) = body.remove("script")
     {
-        script = Some(crate::core_extra_handler::parse_script_value(&value)?);
+        script = Some(crate::core_extra_handler::parse_script_value(
+            &resolve_stored_script(engine, value)?,
+        )?);
     }
     let mut max_docs: Option<i64> = None;
     if let Some(value) = body.remove("max_docs") {
@@ -842,7 +872,7 @@ fn check_remote(remote: &Value) -> QuorixResult<()> {
     )))
 }
 
-fn parse_reindex(ctx: &HttpRequestContext) -> QuorixResult<Plan> {
+fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Plan> {
     let params = &ctx.query.extra;
     if params.contains_key("pipeline") {
         return Err(illegal(
@@ -876,7 +906,9 @@ fn parse_reindex(ctx: &HttpRequestContext) -> QuorixResult<Plan> {
         }
     }
     if let Some(value) = root.remove("script") {
-        script = Some(crate::core_extra_handler::parse_script_value(&value)?);
+        script = Some(crate::core_extra_handler::parse_script_value(
+            &resolve_stored_script(engine, value)?,
+        )?);
     }
     if let Some(value) = root.remove("conflicts") {
         abort_on_conflict = parse_conflicts(&value)?;
@@ -1108,8 +1140,13 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
         }
     }
 
+    let rewritten = crate::search_dsl::rewrite_stored_scripts_in_body(&plan.search_body, &|id| {
+        engine
+            .get_stored_script(id)
+            .map(|record| (record.lang, record.source))
+    })?;
     let parsed = crate::search_dsl::parse_search_request_with_limit(
-        &plan.search_body,
+        rewritten.as_deref().unwrap_or(&plan.search_body),
         &plan.search_params,
         engine.bool_max_clause_count(),
     )?;
@@ -1331,7 +1368,9 @@ impl Writer<'_> {
             let mutation = mutator.apply_by_query(&quorix_query::ByQueryDoc {
                 index: &doc.index,
                 id: &doc.id,
-                version: -1,
+                version: doc
+                    .version
+                    .map_or(-1, |v| i64::try_from(v).unwrap_or(i64::MAX)),
                 routing: None,
                 source_json: &source,
             })?;
@@ -1496,7 +1535,7 @@ fn run_worker(
     slice: Option<(usize, usize)>,
     max_docs: Option<u64>,
 ) -> QuorixResult<WorkerOutcome> {
-    let request = match slice {
+    let mut request = match slice {
         Some((id, max)) => slice_request(&view.request, id, max),
         None => view.request.clone(),
     };
@@ -1535,6 +1574,9 @@ fn run_worker(
         let page = fetch_page(engine, view, &request, search_after.take())?;
         if first {
             first = false;
+            // Only the first page needs the exact total; counting again per page would make the
+            // whole run quadratic.
+            request.track_total_hits = quorix_query::TrackTotalHits::Count(1);
             let total = max_docs.map_or(page.total, |m| m.min(page.total));
             worker.counters.total.store(total, Ordering::Relaxed);
         }
@@ -1850,8 +1892,8 @@ pub(crate) async fn handle(
     kind: Kind,
 ) -> QuorixResult<(StatusCode, Value)> {
     let plan = match kind {
-        Kind::Reindex => parse_reindex(ctx)?,
-        Kind::Update | Kind::Delete => parse_by_query(kind, ctx)?,
+        Kind::Reindex => parse_reindex(engine, ctx)?,
+        Kind::Update | Kind::Delete => parse_by_query(engine, kind, ctx)?,
     };
     let wait = plan.wait_for_completion;
     let run = Run::register(engine, &ctx.security_context, plan);
