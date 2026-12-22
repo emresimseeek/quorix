@@ -486,6 +486,7 @@ fn adversarial_all_seven_fgac_channels_and_scripts_fail_closed() {
     // Channel 7: explain on secret doc & FLS-excluded field leaks 0 bits; metadata pushdown disabled.
     assert!(!sec.can_use_metadata_pushdown());
     let secret_query = Query::Term(TermQuery {
+        doc_freq: None,
         field: "secret".to_owned(),
         value: TermValue::String("nuclear-launch-code-999".to_owned()),
         boost: 1.0,

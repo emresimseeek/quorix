@@ -273,6 +273,8 @@ pub struct QueryStringParseOptions {
     pub quote_field_suffix: Option<String>,
     /// Multi-term rewrite mode.
     pub rewrite: RewriteMode,
+    /// Rewrite mode of fuzzy terms.
+    pub fuzzy_rewrite: Option<RewriteMode>,
 }
 
 impl QueryStringParseOptions {
@@ -312,6 +314,7 @@ impl Default for QueryStringParseOptions {
             quote_analyzer: None,
             quote_field_suffix: None,
             rewrite: RewriteMode::ConstantScore,
+            fuzzy_rewrite: None,
         }
     }
 }
@@ -339,6 +342,8 @@ pub struct SimpleQueryStringParseOptions {
     pub minimum_should_match: Option<MinimumShouldMatch>,
     /// Optional suffix appended to field names for phrase clauses.
     pub quote_field_suffix: Option<String>,
+    /// Skips fields that cannot take the text instead of failing.
+    pub lenient: bool,
     /// Outer boost multiplier.
     pub boost: f32,
 }
@@ -356,6 +361,7 @@ impl Default for SimpleQueryStringParseOptions {
             fuzzy_transpositions: true,
             minimum_should_match: None,
             quote_field_suffix: None,
+            lenient: false,
             boost: 1.0,
         }
     }
@@ -405,6 +411,7 @@ pub fn parse_query_string(
         quote_analyzer: q.quote_analyzer.clone(),
         quote_field_suffix: q.quote_field_suffix.clone(),
         rewrite: q.rewrite,
+        fuzzy_rewrite: q.fuzzy_rewrite,
     };
     let lowered = parse_query_string_expr(&q.query, &opts)?;
     crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.lenient)
@@ -430,6 +437,7 @@ pub fn parse_simple_query_string(
         fuzzy_transpositions: q.fuzzy_transpositions,
         minimum_should_match: q.minimum_should_match.clone(),
         quote_field_suffix: q.quote_field_suffix.clone(),
+        lenient: q.lenient,
         boost: q.boost,
     };
     crate::scaled::encode_scaled_leaves(
@@ -1237,14 +1245,11 @@ impl<'a> QsParser<'a> {
                                 prefix_length: self.opts.fuzzy_prefix_length,
                                 max_expansions: self.opts.fuzzy_max_expansions,
                                 transpositions: self.opts.fuzzy_transpositions,
-                                rewrite: if matches!(self.opts.rewrite, RewriteMode::ConstantScore)
-                                {
+                                rewrite: self.opts.fuzzy_rewrite.unwrap_or(
                                     RewriteMode::TopTermsBlendedFreqs(
                                         self.opts.fuzzy_max_expansions,
-                                    )
-                                } else {
-                                    self.opts.rewrite
-                                },
+                                    ),
+                                ),
                                 boost: fb,
                             })
                         },
@@ -1315,13 +1320,13 @@ impl<'a> QsParser<'a> {
             boost,
             |f, fb| match self.opts.query_type {
                 MultiMatchType::BoolPrefix => Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                    lenient: self.opts.lenient,
                     field: f.to_owned(),
                     query: text.to_owned(),
                     operator: self.opts.default_operator,
                     minimum_should_match: None,
-                    max_expansions: self.opts.fuzzy_max_expansions,
                     analyzer: self.opts.analyzer.clone(),
-                    fuzziness: None,
+                    fuzzy: None,
                     boost: fb,
                 }),
                 MultiMatchType::Phrase => Query::MatchPhrase(MatchPhraseQuery {
@@ -1342,6 +1347,8 @@ impl<'a> QsParser<'a> {
                     boost: fb,
                 }),
                 _ => Query::Match(MatchQuery {
+                    fuzzy: None,
+                    lenient: self.opts.lenient,
                     field: f.to_owned(),
                     query: text.to_owned(),
                     operator: self.opts.default_operator,
@@ -1865,6 +1872,7 @@ impl<'a> SqsParser<'a> {
                 1.0,
                 |f, fb| {
                     Query::Prefix(PrefixQuery {
+                        rewrite: RewriteMode::ConstantScore,
                         field: f.to_owned(),
                         value: pat.clone(),
                         boost: fb,
@@ -1901,6 +1909,8 @@ impl<'a> SqsParser<'a> {
             1.0,
             |f, fb| {
                 Query::Match(MatchQuery {
+                    fuzzy: None,
+                    lenient: self.opts.lenient,
                     field: f.to_owned(),
                     query: text.clone(),
                     operator: self.opts.default_operator,

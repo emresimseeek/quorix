@@ -302,6 +302,8 @@ async fn candle_local_bridge_dense_sparse_rerank_and_pipeline() {
     let req = SearchRequest::new(
         "docs",
         Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
             field: "title".to_owned(),
             query: "rust search engine".to_owned(),
             operator: MatchOperator::Or,
@@ -457,6 +459,8 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
     let req = SearchRequest::new(
         "docs",
         Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
             field: "title".to_owned(),
             query: "rust search".to_owned(),
             operator: MatchOperator::Or,

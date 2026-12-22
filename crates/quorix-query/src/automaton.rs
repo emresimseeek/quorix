@@ -16,7 +16,7 @@
 //!   fuzziness resolution and `prefix_length` / `max_expansions` bounds.
 //! - OpenSearch 3.10.1 multi-term `rewrite` modes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_index::{ScopedTermDict, TermMeta, extract_wildcard_trigrams};
@@ -1902,9 +1902,6 @@ pub fn expand_fuzzy_terms(
     max_expansions: usize,
     transpositions: bool,
 ) -> QuorixResult<Vec<FuzzyExpandedTerm>> {
-    if max_expansions == 0 {
-        return Ok(Vec::new());
-    }
     let query_chars: Vec<char> = value.chars().collect();
     let max_edits = fuzziness.resolve_max_edits(query_chars.len());
     if max_edits == 0 {
@@ -1930,8 +1927,8 @@ pub fn expand_fuzzy_terms(
         dict.prefix_iter(prefix_str.as_bytes())
     };
 
-    // Keep best matches up to `max_expansions`, ordered by (edit_distance ASC, term ASC).
-    let mut best: BTreeMap<(usize, Vec<u8>), (TermMeta, usize)> = BTreeMap::new();
+    let q_len = query_chars.len();
+    let mut best: Vec<FuzzyExpandedTerm> = Vec::new();
     let mut cand_chars: Vec<char> = Vec::with_capacity(query_chars.len() + max_edits + 2);
 
     while let Some((term_bytes, meta)) = iter.next_ref()? {
@@ -1950,29 +1947,33 @@ pub fn expand_fuzzy_terms(
             continue;
         };
 
-        let cand_len = cand_chars.len();
-        if best.len() < max_expansions {
-            best.insert((dist, term_bytes.to_vec()), (meta, cand_len));
-        } else if let Some(last_key) = best.keys().next_back()
-            && dist < last_key.0
-        {
-            best.pop_last();
-            best.insert((dist, term_bytes.to_vec()), (meta, cand_len));
+        best.push(FuzzyExpandedTerm {
+            term: term_bytes.to_vec(),
+            meta,
+            edit_distance: dist,
+            term_boost: fuzzy_term_boost(dist, q_len, cand_chars.len()),
+        });
+        // Trim now and then, so that a short text over a large dictionary stays small.
+        if best.len() >= max_expansions.saturating_mul(2).max(4_096) {
+            rank_expanded_terms(&mut best, max_expansions, |t| (t.term_boost, &t.term));
         }
     }
+    rank_expanded_terms(&mut best, max_expansions, |t| (t.term_boost, &t.term));
+    Ok(best)
+}
 
-    let q_len = query_chars.len();
-    Ok(best
-        .into_iter()
-        .map(
-            |((edit_distance, term), (meta, cand_len))| FuzzyExpandedTerm {
-                term,
-                meta,
-                edit_distance,
-                term_boost: fuzzy_term_boost(edit_distance, q_len, cand_len),
-            },
-        )
-        .collect())
+/// Sorts terms by boost, then by term, and keeps the first `size`: the terms Lucene chooses for
+/// its `top_terms` rewrites.
+pub(crate) fn rank_expanded_terms<T>(
+    terms: &mut Vec<T>,
+    size: usize,
+    key: impl Fn(&T) -> (f32, &Vec<u8>),
+) {
+    terms.sort_by(|a, b| {
+        let ((boost_a, term_a), (boost_b, term_b)) = (key(a), key(b));
+        boost_b.total_cmp(&boost_a).then_with(|| term_a.cmp(term_b))
+    });
+    terms.truncate(size);
 }
 
 #[cfg(test)]

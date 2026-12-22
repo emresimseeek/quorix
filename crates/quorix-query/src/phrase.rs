@@ -5,7 +5,7 @@
 //! (`.del`), DLS, and FLS are enforced fail-closed at the storage boundary.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap};
 
 use hashbrown::HashMap as FastHashMap;
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
@@ -17,10 +17,7 @@ use quorix_index::{
 
 use crate::batch::{Bm25NormLut, ScoreBuffer, SelectionMask};
 use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
-use crate::dsl::{
-    BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchOperator, MatchPhrasePrefixQuery,
-    MatchPhraseQuery, Query, TermQuery, TermValue, ZeroTermsQuery,
-};
+use crate::dsl::{MatchPhrasePrefixQuery, MatchPhraseQuery, ZeroTermsQuery};
 use crate::exec::{PersistentPostingCursor, QueryExecutionStats, ShardStatsView};
 
 /// Single analyzed phrase token carrying its relative position within the query.
@@ -39,6 +36,15 @@ pub fn analyze_phrase_tokens(
     analyzer_name: &str,
     text: &str,
 ) -> QuorixResult<Vec<PhraseToken>> {
+    analyze_phrase_text(analyzers, analyzer_name, text).map(|(tokens, _)| tokens)
+}
+
+/// Like [`analyze_phrase_tokens`]; also tells whether the last token ends where the text ends.
+pub(crate) fn analyze_phrase_text(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> QuorixResult<(Vec<PhraseToken>, bool)> {
     let analyzer = analyzers
         .resolve(analyzer_name)
         .map_err(|_| QuorixError::Parsing {
@@ -57,7 +63,9 @@ pub fn analyze_phrase_tokens(
     let mut tokens = Vec::new();
     let mut position = 0_i64;
     let mut first = true;
+    let mut end = 0;
     while let Some(tok) = stream.next_token() {
+        end = tok.end_utf16;
         if first {
             first = false;
             position = 0;
@@ -69,7 +77,8 @@ pub fn analyze_phrase_tokens(
             rel_pos: position.max(0) as u32,
         });
     }
-    Ok(tokens)
+    let ends_with_text = end as usize == text.encode_utf16().count();
+    Ok((tokens, ends_with_text))
 }
 
 /// Groups analyzed phrase tokens sharing the same relative position (query-side synonyms).
@@ -408,114 +417,6 @@ pub(crate) fn expand_prefix_terms(
         }
     }
     Ok(out)
-}
-
-/// Rewrites a `match_bool_prefix` query into an executable `bool` query using shard-level
-/// lexicographical prefix expansion capped at `max_expansions`.
-pub(crate) fn expand_match_bool_prefix(
-    q: &MatchBoolPrefixQuery,
-    segments: &[&dyn SegmentReader],
-    sec: &SecurityContext,
-    analyzers: &AnalyzerRegistry,
-) -> QuorixResult<Query> {
-    let analyzer_name = resolve_field_analyzer(q.analyzer.as_deref(), &q.field, segments, sec);
-    let tokens = analyze_phrase_tokens(analyzers, &analyzer_name, &q.query)?;
-    if tokens.is_empty() {
-        return Ok(Query::match_none());
-    }
-
-    let last_idx = tokens.len() - 1;
-    let prefix = &tokens[last_idx].term;
-
-    // Collect up to `max_expansions` lexicographically smallest visible terms matching `prefix`
-    // across all segments in the shard.
-    let mut expanded_set: BTreeSet<String> = BTreeSet::new();
-    for seg in segments {
-        let Some(fid) = seg.field_id_by_name(&q.field, sec) else {
-            continue;
-        };
-        let Some(dict) = seg.term_dict(fid, sec) else {
-            continue;
-        };
-        let mut iter = dict.prefix_iter(prefix.as_bytes());
-        while let Some((term, _)) = iter.next_ref()? {
-            if let Ok(s) = std::str::from_utf8(term) {
-                expanded_set.insert(s.to_owned());
-            }
-            if expanded_set.len() >= q.max_expansions && q.max_expansions > 0 {
-                // Continue briefly? No — `BTreeSet` only needs the smallest `max_expansions`.
-                // Trim excess entries beyond `max_expansions` below.
-                break;
-            }
-        }
-    }
-    let expanded_terms: Vec<String> = expanded_set.into_iter().take(q.max_expansions).collect();
-
-    let final_clause = if expanded_terms.is_empty() {
-        Query::match_none()
-    } else if expanded_terms.len() == 1 {
-        Query::ConstantScore(ConstantScoreQuery {
-            filter: Box::new(Query::Term(TermQuery {
-                field: q.field.clone(),
-                value: TermValue::String(expanded_terms[0].clone()),
-                boost: 1.0,
-            })),
-            boost: 1.0,
-        })
-    } else {
-        Query::ConstantScore(ConstantScoreQuery {
-            filter: Box::new(Query::Bool(BoolQuery {
-                should: expanded_terms
-                    .into_iter()
-                    .map(|t| {
-                        Query::Term(TermQuery {
-                            field: q.field.clone(),
-                            value: TermValue::String(t),
-                            boost: 1.0,
-                        })
-                    })
-                    .collect(),
-                minimum_should_match: Some(crate::dsl::MinimumShouldMatch::integer(1)),
-                boost: 1.0,
-                ..BoolQuery::default()
-            })),
-            boost: 1.0,
-        })
-    };
-
-    let mut bool_q = BoolQuery {
-        boost: q.boost,
-        ..BoolQuery::default()
-    };
-
-    match q.operator {
-        MatchOperator::And => {
-            for tok in &tokens[..last_idx] {
-                bool_q.must.push(Query::Term(TermQuery {
-                    field: q.field.clone(),
-                    value: TermValue::String(tok.term.clone()),
-                    boost: 1.0,
-                }));
-            }
-            bool_q.must.push(final_clause);
-        }
-        MatchOperator::Or => {
-            for tok in &tokens[..last_idx] {
-                bool_q.should.push(Query::Term(TermQuery {
-                    field: q.field.clone(),
-                    value: TermValue::String(tok.term.clone()),
-                    boost: 1.0,
-                }));
-            }
-            bool_q.should.push(final_clause);
-        }
-    }
-    // A single term is no boolean query, so `minimum_should_match` does not apply to it.
-    if last_idx > 0 {
-        bool_q.minimum_should_match = q.minimum_should_match.clone();
-    }
-
-    Ok(Query::Bool(bool_q))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2001,6 +1902,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::dsl::Query;
 
     #[test]
     fn norm_floor_is_suffix_minimum_of_lut() {

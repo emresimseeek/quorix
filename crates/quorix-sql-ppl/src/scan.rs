@@ -1301,6 +1301,7 @@ pub fn translate_expr_to_query(expr: &Expr) -> Option<Query> {
                 }
                 match op {
                     Operator::Eq => Some(Query::Term(TermQuery {
+                        doc_freq: None,
                         field,
                         value: scalar_to_term_value(value)?,
                         boost: 1.0,
@@ -1308,6 +1309,7 @@ pub fn translate_expr_to_query(expr: &Expr) -> Option<Query> {
                     Operator::NotEq => {
                         let mut b = BoolQuery::default();
                         b.must_not.push(Query::Term(TermQuery {
+                            doc_freq: None,
                             field,
                             value: scalar_to_term_value(value)?,
                             boost: 1.0,

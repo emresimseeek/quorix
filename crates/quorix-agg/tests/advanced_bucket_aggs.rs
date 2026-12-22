@@ -580,6 +580,7 @@ fn adjacency_matrix_intersections_separator_and_limit() {
         too_many.insert(
             format!("f_{i}"),
             Query::Term(TermQuery {
+                doc_freq: None,
                 field: "tags".to_owned(),
                 value: TermValue::String("rust".to_owned()),
                 boost: 1.0,

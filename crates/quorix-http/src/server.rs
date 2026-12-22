@@ -703,7 +703,6 @@ fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
         }
         if reason.starts_with("invalid boost [")
             || reason.as_str() == "[script_score] query requires [script]"
-            || reason.contains("does not support parameter [fuzziness]")
         {
             retype_envelope(&mut envelope, "illegal_argument_exception");
             return envelope;

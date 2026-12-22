@@ -348,6 +348,13 @@ pub fn analyze_token_counts(
 ///
 /// For [`MultiMatchType::CrossFields`], returns `None` so execution dispatches directly to the
 /// Lucene `BlendedTermQuery` evaluator.
+/// Whether fields that cannot take the text are skipped: as requested, by default when all fields
+/// are searched.
+fn is_lenient(q: &MultiMatchQuery) -> bool {
+    q.lenient
+        .unwrap_or_else(|| q.fields.is_empty() || q.fields.iter().any(|field| field == "*"))
+}
+
 /// Rejects a `multi_match` whose text cannot be parsed as a number for a numeric field among
 /// its explicit or pattern fields. The match-all pattern (and an empty field list) is lenient and
 /// skips such fields, like OpenSearch.
@@ -356,7 +363,8 @@ pub fn check_numeric_fields_accept_text(
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
 ) -> QuorixResult<()> {
-    if q.fields.is_empty() || q.fields.iter().any(|f| f.starts_with('*') && f.len() <= 1) {
+    // Fuzzy terms are rejected by every field that has no text, whatever the text is.
+    if is_lenient(q) || q.fuzzy.is_some() {
         return Ok(());
     }
     let text = q.query.trim();
@@ -397,7 +405,9 @@ pub fn rewrite_multi_match(
     sec: &SecurityContext,
 ) -> QuorixResult<Option<Query>> {
     rewrite_multi_match_leaves(q, segments, sec)?
-        .map(|rewritten| crate::scaled::encode_scaled_leaves(rewritten, segments, sec, false))
+        .map(|rewritten| {
+            crate::scaled::encode_scaled_leaves(rewritten, segments, sec, is_lenient(q))
+        })
         .transpose()
 }
 
@@ -415,12 +425,15 @@ fn rewrite_multi_match_leaves(
         return Ok(Some(Query::match_none()));
     }
 
+    let lenient = is_lenient(q);
     let rewritten = match q.query_type {
         MultiMatchType::BestFields => {
             let queries = fields
                 .into_iter()
                 .map(|f| {
                     Query::Match(MatchQuery {
+                        fuzzy: q.fuzzy.clone(),
+                        lenient,
                         field: f.name,
                         query: q.query.clone(),
                         operator: q.operator,
@@ -442,6 +455,8 @@ fn rewrite_multi_match_leaves(
                 .into_iter()
                 .map(|f| {
                     Query::Match(MatchQuery {
+                        fuzzy: q.fuzzy.clone(),
+                        lenient,
                         field: f.name,
                         query: q.query.clone(),
                         operator: q.operator,
@@ -504,13 +519,13 @@ fn rewrite_multi_match_leaves(
                 .into_iter()
                 .map(|f| {
                     Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                        lenient,
                         field: f.name,
                         query: q.query.clone(),
                         operator: q.operator,
                         minimum_should_match: q.minimum_should_match.clone(),
-                        max_expansions: q.max_expansions,
                         analyzer: q.analyzer.clone(),
-                        fuzziness: None,
+                        fuzzy: q.fuzzy.clone(),
                         boost: f.boost,
                     })
                 })
@@ -621,6 +636,7 @@ fn build_common_group(
         .into_iter()
         .map(|tok| {
             Query::Term(TermQuery {
+                doc_freq: None,
                 field: field.to_owned(),
                 value: TermValue::String(tok),
                 boost: 1.0,

@@ -230,6 +230,7 @@ fn derived_mapping_parser_and_evaluator_emit_and_match_queries() {
     assert!(emitted_values_match_query(
         &emitted,
         &Query::Term(TermQuery {
+            doc_freq: None,
             field: "price_tier".to_owned(),
             value: TermValue::String("premium".to_owned()),
             boost: 1.0,
@@ -249,6 +250,7 @@ fn derived_mapping_parser_and_evaluator_emit_and_match_queries() {
     assert!(emitted_values_match_query(
         &emitted,
         &Query::Prefix(PrefixQuery {
+            rewrite: quorix_query::RewriteMode::ConstantScore,
             field: "price_tier".to_owned(),
             value: "prem".to_owned(),
             boost: 1.0,
@@ -264,6 +266,8 @@ fn derived_mapping_parser_and_evaluator_emit_and_match_queries() {
     assert!(emitted_values_match_query(
         &emitted,
         &Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
             field: "price_tier".to_owned(),
             query: "PREMIUM".to_owned(),
             operator: quorix_query::MatchOperator::Or,

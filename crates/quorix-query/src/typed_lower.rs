@@ -14,6 +14,7 @@ use std::net::IpAddr;
 use quorix_common::{QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
 
+use crate::automaton::RewriteMode;
 use crate::dsl::{
     BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchPhraseQuery, MatchQuery, PrefixQuery,
     Query, RangeBound, RangeQuery, RangeRelation, RangeValue, TermQuery, TermValue, TermsQuery,
@@ -23,7 +24,7 @@ const NS_PER_MS: i128 = 1_000_000;
 const MS_PER_DAY: i64 = 86_400_000;
 
 /// Field type name of `field` in the first segment that maps it.
-fn field_type_of(
+pub(crate) fn field_type_of(
     field: &str,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
@@ -161,7 +162,7 @@ fn normalizer_of(
 
 /// Literal `text` read the way the normalizer of `field` indexes values, borrowed when the
 /// field has no normalizer or the text is already normal.
-fn normalized_text<'a>(
+pub(crate) fn normalized_text<'a>(
     field: &str,
     text: &'a str,
     segments: &[&dyn SegmentReader],
@@ -201,6 +202,34 @@ fn resolve_leaf_field(
     query
 }
 
+/// Whether `text` is a value of the field. Fields that take any text accept everything.
+pub(crate) fn text_fits_field(
+    field: &str,
+    text: &str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> bool {
+    let Some(kind) = field_type_of(field, segments, sec) else {
+        return true;
+    };
+    let text = text.trim();
+    if is_numeric_type(&kind) {
+        return text.parse::<f64>().is_ok();
+    }
+    if is_date_type(&kind) {
+        let format = mapped_format(field, &kind, segments, sec);
+        return exact_leaf(field, &kind, text, format.as_deref(), 1.0).is_some();
+    }
+    match kind.as_str() {
+        "boolean" => matches!(text, "true" | "false" | ""),
+        "ip" => {
+            text.parse::<std::net::IpAddr>().is_ok()
+                || quorix_index::IpRange::parse_cidr(text).is_ok()
+        }
+        _ => true,
+    }
+}
+
 fn is_date_type(field_type: &str) -> bool {
     matches!(field_type, "date" | "date_nanos")
 }
@@ -222,7 +251,7 @@ fn is_numeric_type(field_type: &str) -> bool {
 }
 
 /// Keyword-like types whose whole literal is the single term.
-fn is_keyword_like(field_type: &str) -> bool {
+pub(crate) fn is_keyword_like(field_type: &str) -> bool {
     matches!(
         field_type,
         "keyword" | "constant_keyword" | "wildcard" | "flat_object"
@@ -230,12 +259,13 @@ fn is_keyword_like(field_type: &str) -> bool {
 }
 
 /// `true` when the analyzer override does not change the single-keyword reading of the literal.
-fn keyword_reading(analyzer: Option<&String>) -> bool {
+pub(crate) fn keyword_reading(analyzer: Option<&String>) -> bool {
     analyzer.is_none_or(|a| a == "keyword")
 }
 
 fn term_leaf(field: &str, text: &str, boost: f32) -> Query {
     Query::Term(TermQuery {
+        doc_freq: None,
         field: field.to_owned(),
         value: TermValue::String(text.to_owned()),
         boost,
@@ -469,6 +499,7 @@ pub(crate) fn lower_typed_leaf(
                     .iter()
                     .map(|v| {
                         Query::Term(TermQuery {
+                            doc_freq: None,
                             field: q.field.clone(),
                             value: v.clone(),
                             boost: 1.0,
@@ -533,6 +564,7 @@ fn lower_date_terms(q: &TermsQuery, nanos: bool, format: Option<&str>) -> Option
                 leaf
             }
             None => Query::Term(TermQuery {
+                doc_freq: None,
                 field: q.field.clone(),
                 value: value.clone(),
                 boost: 1.0,
@@ -655,6 +687,7 @@ fn lower_bool_prefix(
         // The keyword analyzer makes the whole value one term, and that term is the prefix.
         let text = normalized_text(&q.field, &q.query, segments, sec);
         return Query::Prefix(PrefixQuery {
+            rewrite: RewriteMode::ConstantScore,
             field: q.field.clone(),
             value: text.into_owned(),
             boost: q.boost,

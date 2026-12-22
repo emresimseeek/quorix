@@ -547,6 +547,7 @@ fn sort_f64_date_bool_keyword_and_score() {
     let mut sreq = SearchRequest::new(
         "test",
         Query::Term(TermQuery {
+            doc_freq: None,
             field: "title".into(),
             value: TermValue::String("rust".into()),
             boost: 1.0,
@@ -650,6 +651,8 @@ fn source_filtering_fls_dls_masking_docvalue_fields_and_count() {
     let mreq = SearchRequest::new(
         "test",
         Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
             field: "title".into(),
             query: "rust vector".into(),
             operator: MatchOperator::And,

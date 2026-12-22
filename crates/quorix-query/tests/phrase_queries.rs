@@ -298,8 +298,9 @@ fn dsl_parses_phrase_queries_shorthand_and_expanded() {
             assert_eq!(mbp.field, "body");
             assert_eq!(mbp.query, "quick br");
             assert_eq!(mbp.operator, MatchOperator::And);
-            assert_eq!(mbp.max_expansions, 15);
-            assert_eq!(mbp.fuzziness.as_deref(), Some("AUTO"));
+            let fuzzy = mbp.fuzzy.expect("fuzzy options");
+            assert_eq!(fuzzy.max_expansions, 15);
+            assert_eq!(fuzzy.fuzziness, quorix_query::Fuzziness::default());
             assert_eq!(mbp.boost, 3.0);
             assert!(mbp.minimum_should_match.is_some());
         }
@@ -529,11 +530,11 @@ fn match_phrase_prefix_and_max_expansions_cap() {
 }
 
 // ============================================================================
-// 6. match_bool_prefix (or / and / minimum_should_match / max_expansions)
+// 6. match_bool_prefix (or / and / minimum_should_match / fuzziness), match with fuzziness
 // ============================================================================
 
 #[test]
-fn match_bool_prefix_or_and_msm_and_cap() {
+fn match_bool_prefix_or_and_msm_and_fuzzy() {
     let docs = vec![
         PhraseDoc::from_words(&["quick", "brown", "fox"], "a"),
         PhraseDoc::from_words(&["quick", "lazy", "dog"], "a"),
@@ -572,15 +573,50 @@ fn match_bool_prefix_or_and_msm_and_cap() {
         vec![0]
     );
 
-    // max_expansions: 1 with "f" -> lexicographically smallest term starting with "f" is "feline" (doc 2).
-    let q_cap =
-        parse_query_dsl(r#"{"match_bool_prefix":{"body":{"query":"f","max_expansions":1}}}"#)
-            .expect("p");
-    let res_cap = execute_query_on_segment(&q_cap, &seg, &sec, &analyzers, opts).expect("exec");
+    let ids = |dsl: &str| {
+        let query = parse_query_dsl(dsl).expect("parse");
+        let mut ids: Vec<u32> = execute_query_on_segment(&query, &seg, &sec, &analyzers, opts)
+            .expect("exec")
+            .hits
+            .iter()
+            .map(|hit| hit.doc_id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    // `max_expansions` limits fuzzy terms only, not the prefix.
     assert_eq!(
-        res_cap.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
-        vec![2]
+        ids(r#"{"match_bool_prefix":{"body":{"query":"f","max_expansions":1}}}"#),
+        vec![0, 2, 3]
     );
+    // The last word is complete when something follows it.
+    assert_eq!(
+        ids(r#"{"match_bool_prefix":{"body":"f "}}"#),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        ids(r#"{"match_bool_prefix":{"body":{"query":"quikc f","fuzziness":1,"operator":"and"}}}"#),
+        vec![0]
+    );
+    // Fuzzy words of `match` are analyzed like any other text.
+    assert_eq!(
+        ids(r#"{"match":{"body":{"query":"QUIKC, Lazi!","fuzziness":"AUTO","operator":"and"}}}"#),
+        vec![1]
+    );
+    assert_eq!(
+        ids(r#"{"match":{"body":{"query":"quikc","fuzziness":1,"fuzzy_transpositions":false}}}"#),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        ids(r#"{"multi_match":{"query":"Quikc lazi","fields":["body"],"fuzziness":1}}"#),
+        vec![0, 1]
+    );
+    for refused in [
+        r#"{"multi_match":{"query":"a","fields":["body"],"type":"phrase","fuzziness":1}}"#,
+        r#"{"match":{"body":{"query":"a","fuzziness":1,"max_expansions":0}}}"#,
+    ] {
+        assert!(parse_query_dsl(refused).is_err(), "{refused}");
+    }
 }
 
 // ============================================================================

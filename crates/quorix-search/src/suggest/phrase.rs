@@ -471,6 +471,8 @@ fn check_collate(
         })
     } else {
         Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
             field: field.to_owned(),
             query: phrase.to_owned(),
             operator: MatchOperator::And,

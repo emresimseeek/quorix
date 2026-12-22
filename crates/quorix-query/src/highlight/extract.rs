@@ -8,7 +8,7 @@ use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
 use quorix_index::{PositionOccurrence, SegmentReader};
 
 use crate::automaton::{Dfa, Fuzziness, bounded_edit_distance, compile_regexp, compile_wildcard};
-use crate::dsl::{IntervalRule, Query, SpanQuery};
+use crate::dsl::{FuzzyOptions, FuzzyQuery, IntervalRule, Query, SpanQuery};
 use crate::multi_field::parse_field_boost_spec;
 
 use super::utf16::utf16_span_to_byte_range;
@@ -72,6 +72,27 @@ pub(super) struct PhraseSpec {
 }
 
 impl ExtractedQueryTerms {
+    /// Adds an analyzed term of a text query, which matches exactly or with fuzziness.
+    fn push_term(&mut self, term: String, fuzzy: Option<&FuzzyOptions>) {
+        match fuzzy {
+            Some(options) => self.push_fuzzy(&options.term("", &term)),
+            None => {
+                self.intern_exact(term);
+            }
+        }
+    }
+
+    fn push_fuzzy(&mut self, q: &FuzzyQuery) {
+        let term_id = self.alloc_id();
+        self.fuzzies.push(FuzzySpec {
+            target: q.value.clone(),
+            max_edits: resolve_max_edits(q.fuzziness, &q.value),
+            prefix_length: q.prefix_length,
+            transpositions: q.transpositions,
+            term_id,
+        });
+    }
+
     /// Returns `true` if no highlightable terms or patterns were extracted.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -275,7 +296,7 @@ fn extract_query_recursive(
             if field_matches(&q.field, field, require_field_match) {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
                 for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
-                    out.intern_exact(tok);
+                    out.push_term(tok, q.fuzzy.as_ref());
                 }
             }
         }
@@ -287,7 +308,7 @@ fn extract_query_recursive(
             if matches_any {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
                 for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
-                    out.intern_exact(tok);
+                    out.push_term(tok, q.fuzzy.as_ref());
                 }
             }
         }
@@ -360,7 +381,7 @@ fn extract_query_recursive(
                         let id = out.alloc_id();
                         out.prefixes.push((t.clone(), id));
                     } else {
-                        out.intern_exact(t.clone());
+                        out.push_term(t.clone(), q.fuzzy.as_ref());
                     }
                 }
             }
@@ -395,15 +416,7 @@ fn extract_query_recursive(
         }
         Query::Fuzzy(q) => {
             if field_matches(&q.field, field, require_field_match) {
-                let max_edits = resolve_max_edits(q.fuzziness, &q.value);
-                let id = out.alloc_id();
-                out.fuzzies.push(FuzzySpec {
-                    target: q.value.clone(),
-                    max_edits,
-                    prefix_length: q.prefix_length,
-                    transpositions: q.transpositions,
-                    term_id: id,
-                });
+                out.push_fuzzy(q);
             }
         }
         Query::QueryString(q) => {

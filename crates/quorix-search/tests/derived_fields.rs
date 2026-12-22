@@ -282,6 +282,7 @@ fn derived_two_phase_prefilter_skips_non_matching_docs() {
     // Only docs 2 and 3 have tag == "electronics".
     // Phase-1 prefilter MUST prune docs 1 and 4 so script runs ONLY 2 times (not 4)!
     let query = Query::Term(TermQuery {
+        doc_freq: None,
         field: "elec_tag".to_owned(),
         value: TermValue::String("electronics".to_owned()),
         boost: 1.0,

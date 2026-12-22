@@ -454,6 +454,7 @@ fn term_and_range_filter(lower: i64, upper: i64) -> Query {
         must: Vec::new(),
         filter: vec![
             Query::Term(TermQuery {
+                doc_freq: None,
                 field: "region".to_owned(),
                 value: TermValue::String("tr-istanbul".to_owned()),
                 boost: 1.0,
@@ -628,6 +629,7 @@ fn pruned_matches_exhaustive_single_segment_with_deletions_and_dls() {
 
     let match_all = Query::MatchAll(MatchAllQuery { boost: 1.0 });
     let term_filter = Query::Term(TermQuery {
+        doc_freq: None,
         field: "region".to_owned(),
         value: TermValue::String("tr-istanbul".to_owned()),
         boost: 1.0,
@@ -662,6 +664,7 @@ fn pruned_matches_exhaustive_multi_segment_with_ties() {
     let segments = [seg0, seg1];
 
     let term_filter = Query::Term(TermQuery {
+        doc_freq: None,
         field: "region".to_owned(),
         value: TermValue::String("tr-istanbul".to_owned()),
         boost: 1.0,

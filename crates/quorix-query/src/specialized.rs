@@ -1136,6 +1136,7 @@ pub fn rewrite_more_like_this(
         .into_iter()
         .map(|(field, term, _selection_weight, term_boost)| {
             Query::Term(TermQuery {
+                doc_freq: None,
                 field,
                 value: TermValue::String(term),
                 boost: term_boost,

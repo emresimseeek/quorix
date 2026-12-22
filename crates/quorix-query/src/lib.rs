@@ -20,6 +20,7 @@ pub mod intervals;
 pub mod joining;
 pub mod max_score;
 pub mod multi_field;
+mod multi_term;
 pub mod neural;
 pub mod neural_sparse;
 pub mod parallel;
@@ -71,7 +72,7 @@ pub use dsl::{
     BoolQuery, BoostMode, BoostingQuery, CombinedFieldsQuery, CommonMinimumShouldMatch,
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
-    FieldValueFactorModifier, FunctionScoreQuery, FuzzyQuery, HYBRID_MAX_QUERIES,
+    FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
     HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitSort,
     InnerHitSortOrder, InnerHitSourceFilter, InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule,
     IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRule,

@@ -576,6 +576,8 @@ async fn dls_fls_fail_closed_and_disables_statistics_pushdown() {
 async fn full_text_match_pushdown_populates_score_column() {
     let seg = build_http_logs_segment(&sample_logs());
     let match_query = Query::Match(MatchQuery {
+        fuzzy: None,
+        lenient: false,
         field: "message".to_owned(),
         query: "timeout error".to_owned(),
         operator: quorix_query::MatchOperator::Or,

@@ -513,6 +513,7 @@ fn percolator_parity_against_brute_force_across_query_types() {
         (
             "q_term_kw",
             Query::Term(TermQuery {
+                doc_freq: None,
                 field: "category".to_owned(),
                 value: TermValue::String("electronics".to_owned()),
                 boost: 1.0,
@@ -521,6 +522,8 @@ fn percolator_parity_against_brute_force_across_query_types() {
         (
             "q_match_and",
             Query::Match(MatchQuery {
+                fuzzy: None,
+                lenient: false,
                 field: "title".to_owned(),
                 query: "wireless headphones".to_owned(),
                 operator: MatchOperator::And,
@@ -533,6 +536,8 @@ fn percolator_parity_against_brute_force_across_query_types() {
         (
             "q_match_or",
             Query::Match(MatchQuery {
+                fuzzy: None,
+                lenient: false,
                 field: "title".to_owned(),
                 query: "bluetooth laptop".to_owned(),
                 operator: MatchOperator::Or,
@@ -576,6 +581,7 @@ fn percolator_parity_against_brute_force_across_query_types() {
         (
             "q_prefix",
             Query::Prefix(PrefixQuery {
+                rewrite: quorix_query::RewriteMode::ConstantScore,
                 field: "category".to_owned(),
                 value: "elec".to_owned(),
                 boost: 1.0,
@@ -592,17 +598,20 @@ fn percolator_parity_against_brute_force_across_query_types() {
             "q_bool",
             Query::Bool(BoolQuery {
                 must: vec![Query::Term(TermQuery {
+                    doc_freq: None,
                     field: "category".to_owned(),
                     value: TermValue::String("electronics".to_owned()),
                     boost: 1.0,
                 })],
                 filter: vec![Query::Term(TermQuery {
+                    doc_freq: None,
                     field: "in_stock".to_owned(),
                     value: TermValue::Bool(true),
                     boost: 1.0,
                 })],
                 should: vec![],
                 must_not: vec![Query::Term(TermQuery {
+                    doc_freq: None,
                     field: "title".to_owned(),
                     value: TermValue::String("refurbished".to_owned()),
                     boost: 1.0,
@@ -673,6 +682,8 @@ fn percolator_10k_stored_queries_parity_and_sub_5ms() {
             &format!("token_{i}")
         };
         let q = Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
             field: "message".to_owned(),
             query: format!("{term} alert"),
             operator: MatchOperator::And,

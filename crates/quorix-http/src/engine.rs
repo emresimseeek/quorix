@@ -11031,6 +11031,7 @@ fn single_token_term_on_exact_field(
         token.to_owned()
     };
     Some(quorix_query::Query::Term(quorix_query::TermQuery {
+        doc_freq: None,
         field: path.to_owned(),
         value: quorix_query::TermValue::String(value),
         boost,
@@ -11105,6 +11106,7 @@ fn rewrite_scaled_and_root_nested(
                     .is_some_and(|f| f.field_type == FieldType::Boolean)
             {
                 return Ok(Query::Term(quorix_query::TermQuery {
+                    doc_freq: None,
                     field: q.field.clone(),
                     value: q.values[0].clone(),
                     boost: q.boost,
@@ -11165,16 +11167,21 @@ fn rewrite_scaled_and_root_nested(
             if !in_nested && is_under_nested_path(mapping, &q.field) {
                 return Ok(match_none());
             }
-            if let Some(f) = lookup_mapping_field(mapping, &q.field)
+            if q.fuzzy.is_none()
+                && let Some(f) = lookup_mapping_field(mapping, &q.field)
                 && f.field_type == FieldType::ScaledFloat
-                && let Some(term) = quorix_query::scaled::single_token_term(
+            {
+                match quorix_query::scaled::single_token_term(
                     &q.field,
                     &q.query,
                     q.boost,
                     f.scaling_factor.unwrap_or(1.0),
-                )?
-            {
-                return Ok(term);
+                ) {
+                    Ok(Some(term)) => return Ok(term),
+                    Ok(None) => {}
+                    Err(_) if q.lenient => return Ok(match_none()),
+                    Err(err) => return Err(err),
+                }
             }
             if let Some(f) = normalized_keyword_field(mapping, &q.field) {
                 let mut out = q.clone();
@@ -11485,6 +11492,7 @@ fn evaluate_derived_query_ids(
         let matching_docs: Vec<u32> = if has_nested {
             let mut eval = quorix_query::DerivedFieldEvaluator::compile(field_name, spec.clone())?;
             let root_q = Query::Term(quorix_query::TermQuery {
+                doc_freq: None,
                 field: QUORIX_ROOT_FIELD.to_owned(),
                 value: quorix_query::TermValue::String("1".to_owned()),
                 boost: 1.0,
@@ -11656,6 +11664,7 @@ pub(crate) fn rewrite_query_for_index(
     let rewritten = rewrite_scaled_and_root_nested(&aliased, mapping, false)?;
     if mapping_has_nested_fields(mapping) {
         let root_filter = quorix_query::Query::Term(quorix_query::TermQuery {
+            doc_freq: None,
             field: QUORIX_ROOT_FIELD.to_owned(),
             value: quorix_query::TermValue::String("1".to_owned()),
             boost: 1.0,

@@ -9,7 +9,7 @@ pub use ast::{
     BoolQuery, BoostMode, BoostingQuery, CombinedFieldsQuery, CommonMinimumShouldMatch,
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
-    FieldValueFactorModifier, FunctionScoreQuery, FuzzyQuery, HYBRID_MAX_QUERIES,
+    FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
     HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitSort,
     InnerHitSortOrder, InnerHitSourceFilter, InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule,
     IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRule,

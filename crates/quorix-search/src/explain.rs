@@ -100,6 +100,16 @@ fn explain_query(
                 },
             )
         }
+        Query::Match(q) if q.fuzzy.is_some() => {
+            if !field_visible(sec, &q.field) {
+                return suppressed_field_explanation();
+            }
+            ScoreExplanation {
+                value: fallback_score,
+                description: format!("match({}:{} fuzzy boost={})", q.field, q.query, q.boost),
+                details: Vec::new(),
+            }
+        }
         Query::Match(q) => {
             if !field_visible(sec, &q.field) {
                 return suppressed_field_explanation();
@@ -321,8 +331,8 @@ fn explain_query(
             ScoreExplanation {
                 value: fallback_score,
                 description: format!(
-                    "match_bool_prefix({}:{} max_expansions={} boost={})",
-                    q.field, q.query, q.max_expansions, q.boost
+                    "match_bool_prefix({}:{} boost={})",
+                    q.field, q.query, q.boost
                 ),
                 details: Vec::new(),
             }

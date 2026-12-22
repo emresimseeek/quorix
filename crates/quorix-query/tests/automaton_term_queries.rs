@@ -351,12 +351,12 @@ fn hit_doc_ids(res: &quorix_query::QueryExecutionResult) -> Vec<u32> {
 }
 
 #[test]
-fn terms_set_with_minimum_should_match_field_and_dedup() {
+fn terms_set_with_minimum_should_match_field() {
     let seg = build_test_segment(&sample_docs());
     let sec = SecurityContext::unrestricted();
     let analyzers = AnalyzerRegistry::with_builtins();
 
-    // Note duplicate "rust" in terms list — must NOT double count for doc 1!
+    // Note duplicate "rust" in terms list — it counts twice, as in Lucene's CoveringQuery.
     let dsl = r#"{
         "terms_set": {
             "tags": {
@@ -372,32 +372,104 @@ fn terms_set_with_minimum_should_match_field_and_dedup() {
         .expect("exec terms_set");
 
     // Doc 0: matches {rust, search} (2 >= 2) -> HIT
-    // Doc 1: matches {rust} (1 < 2, duplicate rust ignored) -> MISS
+    // Doc 1: matches {rust} twice (2 >= 2) -> HIT
     // Doc 2: matches {search, vector} (2 >= 1) -> HIT
     // Doc 3: matches {} (0 < 1) -> MISS
     // Doc 4: required_matches = None -> MISS
     // Doc 5: matches {rust, search} (2 >= 2) -> HIT
     // Doc 6: matches {rust, search, vector} (3 >= 3) -> HIT
-    // Doc 7: matches {rust} (1 < 2) -> MISS
-    assert_eq!(hit_doc_ids(&res), vec![0, 2, 5, 6]);
+    // Doc 7: matches {rust} twice (2 >= 2) -> HIT
+    assert_eq!(hit_doc_ids(&res), vec![0, 1, 2, 5, 6, 7]);
     // Doc 6 matched 3 terms, should outscore doc 0/5 which matched 2 terms.
     assert_eq!(res.hits[0].doc_id, 6);
     assert!(res.hits[0].score > res.hits[1].score);
 }
 
 #[test]
-fn terms_set_rejects_script_until_painless() {
-    let dsl = r#"{
-        "terms_set": {
-            "tags": {
-                "terms": ["rust"],
-                "minimum_should_match_script": { "source": "1" }
-            }
-        }
-    }"#;
-    let err = parse_query_dsl(dsl).unwrap_err();
-    assert!(matches!(err, QuorixError::IllegalArgument { .. }));
-    assert!(err.to_string().contains("minimum_should_match_script"));
+fn terms_set_runs_the_script_for_every_document() {
+    let seg = build_test_segment(&sample_docs());
+    let ids = |script: &str| {
+        let query = parse_query_dsl(&format!(
+            r#"{{"terms_set":{{"tags":{{"terms":["rust","search","vector"],"minimum_should_match_script":{{"source":"{script}"}}}}}}}}"#
+        ))
+        .expect("parse terms_set");
+        let res = execute_query_on_segment(
+            &query,
+            &seg,
+            &SecurityContext::unrestricted(),
+            &AnalyzerRegistry::with_builtins(),
+            QueryExecOptions::default(),
+        )
+        .expect("exec terms_set");
+        hit_doc_ids(&res)
+    };
+    assert_eq!(ids("params.num_terms"), vec![6]);
+    assert_eq!(ids("params.num_terms - 1"), vec![0, 2, 4, 5, 6]);
+    // A count below one still needs one match.
+    assert_eq!(ids("0"), vec![0, 1, 2, 4, 5, 6, 7]);
+}
+
+fn one_code(code: &'static str) -> TestDoc {
+    TestDoc {
+        tags: Vec::new(),
+        required_matches: None,
+        code,
+        raw_path: "/",
+    }
+}
+
+#[test]
+fn best_terms_are_chosen_over_all_segments() {
+    // The first segment alone would keep "abd" and "abe".
+    let first = build_test_segment(&[one_code("abd"), one_code("abe"), one_code("zz")]);
+    let second = build_test_segment(&[one_code("abc"), one_code("abd"), one_code("zz")]);
+    let run = |dsl: &str| {
+        execute_query_on_shard(
+            &parse_query_dsl(dsl).expect("parse"),
+            &[&first, &second],
+            &SecurityContext::unrestricted(),
+            &AnalyzerRegistry::with_builtins(),
+            QueryExecOptions::default(),
+        )
+        .expect("exec")
+        .hits
+    };
+    let hits = run(r#"{"prefix":{"code":{"value":"ab","rewrite":"top_terms_2"}}}"#);
+    assert_eq!(hits.len(), 3, "abc once and abd twice");
+    // "abc" is in one document of the shard and "abd" in two.
+    assert!(hits[0].score > hits[1].score);
+    assert_eq!(hits[1].score, hits[2].score);
+
+    // Blended frequencies score both terms alike.
+    let hits = run(r#"{"prefix":{"code":{"value":"ab","rewrite":"top_terms_blended_freqs_2"}}}"#);
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].score, hits[2].score);
+
+    assert_eq!(run(r#"{"prefix":{"code":"ab"}}"#).len(), 4);
+    assert!(parse_query_dsl(r#"{"prefix":{"code":{"value":"ab","rewrite":"nope"}}}"#).is_err());
+}
+
+#[test]
+fn only_excluding_clauses_match_nothing_without_adjust_pure_negative() {
+    let seg = build_test_segment(&sample_docs());
+    let count = |adjust: bool| {
+        let query = parse_query_dsl(&format!(
+            r#"{{"bool":{{"must_not":[{{"term":{{"tags":"rust"}}}}],"adjust_pure_negative":{adjust}}}}}"#
+        ))
+        .expect("parse");
+        execute_query_on_segment(
+            &query,
+            &seg,
+            &SecurityContext::unrestricted(),
+            &AnalyzerRegistry::with_builtins(),
+            QueryExecOptions::default(),
+        )
+        .expect("exec")
+        .hits
+        .len()
+    };
+    assert_eq!(count(true), 2);
+    assert_eq!(count(false), 0);
 }
 
 #[test]
@@ -644,6 +716,7 @@ fn cbo_folds_empty_terms_set_and_orders_automaton_after_term() {
     assert!(optimize_query(empty_ts, &stats).is_match_none());
 
     let cheap = Query::Term(quorix_query::TermQuery {
+        doc_freq: None,
         field: "code".to_owned(),
         value: TermValue::String("item-10".to_owned()),
         boost: 1.0,

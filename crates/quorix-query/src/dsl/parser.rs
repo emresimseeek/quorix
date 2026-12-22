@@ -19,19 +19,20 @@ use super::ast::{
     BoolQuery, BoostMode, BoostingQuery, CombinedFieldsQuery, CommonMinimumShouldMatch,
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
-    FieldValueFactorModifier, FunctionScoreQuery, FuzzyQuery, HasChildQuery, HasParentQuery,
-    HybridQuery, IdsQuery, InnerHitSort, InnerHitSortOrder, InnerHitSourceFilter, InnerHitsSpec,
-    IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
-    IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters,
-    KnnQuery, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator,
-    MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch, MltDocRef,
-    MoreLikeThisLike, MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery, MultiMatchType,
-    MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams,
-    NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query,
-    QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
-    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction,
-    ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery, SimpleQueryStringQuery, TermQuery,
-    TermValue, TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery,
+    FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HasChildQuery,
+    HasParentQuery, HybridQuery, IdsQuery, InnerHitSort, InnerHitSortOrder, InnerHitSourceFilter,
+    InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule,
+    IntervalMatchRule, IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery,
+    KnnMethodParameters, KnnQuery, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery,
+    MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch,
+    MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery,
+    MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery,
+    NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery,
+    PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
+    RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
+    RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
+    SimpleQueryStringQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
+    ZeroTermsQuery,
 };
 use super::span_ast::{
     SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery,
@@ -646,6 +647,7 @@ impl<'de> QueryParser<'de> {
                     }));
                 }
                 Ok(Query::Term(TermQuery {
+                    doc_freq: None,
                     field,
                     value: val,
                     boost,
@@ -653,6 +655,7 @@ impl<'de> QueryParser<'de> {
             } else {
                 let val = this.parse_term_value()?;
                 Ok(Query::Term(TermQuery {
+                    doc_freq: None,
                     field,
                     value: val,
                     boost: 1.0,
@@ -781,6 +784,7 @@ impl<'de> QueryParser<'de> {
             if this.peek_ws() == Some(b'{') {
                 let mut value: Option<String> = None;
                 let mut boost = 1.0_f32;
+                let mut rewrite = RewriteMode::ConstantScore;
                 let mut case_insensitive = false;
                 this.for_each_object_field(|p, key| match key {
                     "value" => {
@@ -796,7 +800,7 @@ impl<'de> QueryParser<'de> {
                         Ok(())
                     }
                     "rewrite" => {
-                        p.skip_json_value(1)?;
+                        rewrite = p.parse_rewrite_mode_value()?;
                         Ok(())
                     }
                     "_name" => {
@@ -817,12 +821,13 @@ impl<'de> QueryParser<'de> {
                         field,
                         value: pat,
                         case_insensitive: true,
-                        rewrite: RewriteMode::ConstantScore,
+                        rewrite,
                         max_determinized_states: DEFAULT_MAX_DETERMINIZED_STATES,
                         boost,
                     }));
                 }
                 Ok(Query::Prefix(PrefixQuery {
+                    rewrite,
                     field,
                     value: val,
                     boost,
@@ -830,6 +835,7 @@ impl<'de> QueryParser<'de> {
             } else {
                 let val = this.read_string()?;
                 Ok(Query::Prefix(PrefixQuery {
+                    rewrite: RewriteMode::ConstantScore,
                     field,
                     value: val,
                     boost: 1.0,
@@ -1020,6 +1026,8 @@ impl<'de> QueryParser<'de> {
                 let mut minimum_should_match = None;
                 let mut analyzer = None;
                 let mut zero_terms_query = ZeroTermsQuery::None;
+                let mut fuzzy = FuzzyParams::default();
+                let mut lenient = false;
                 let mut boost = 1.0_f32;
 
                 this.for_each_object_field(|p, key| match key {
@@ -1027,6 +1035,11 @@ impl<'de> QueryParser<'de> {
                         query_text = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
+                    "lenient" => {
+                        lenient = p.parse_bool_value()?;
+                        Ok(())
+                    }
+                    "auto_generate_synonyms_phrase_query" => p.parse_bool_value().map(drop),
                     "operator" => {
                         let op = p.read_string()?;
                         operator = match op.as_str() {
@@ -1069,15 +1082,21 @@ impl<'de> QueryParser<'de> {
                         let _ = p.read_string()?;
                         Ok(())
                     }
-                    other => Err(p.error(format!(
-                        "[match] query does not support parameter [{other}]"
-                    ))),
+                    other => {
+                        if p.parse_fuzzy_param("match", other, &mut fuzzy)? {
+                            Ok(())
+                        } else {
+                            Err(p.error(format!("[match] query does not support [{other}]")))
+                        }
+                    }
                 })?;
 
                 let query = query_text.ok_or_else(|| {
                     this.error_at_prev("[match] query requires [query] parameter")
                 })?;
                 Ok(Query::Match(MatchQuery {
+                    fuzzy: fuzzy.options(),
+                    lenient,
                     field,
                     query,
                     operator,
@@ -1089,6 +1108,8 @@ impl<'de> QueryParser<'de> {
             } else {
                 let query = this.parse_string_or_scalar_as_string()?;
                 Ok(Query::Match(MatchQuery {
+                    fuzzy: None,
+                    lenient: false,
                     field,
                     query,
                     operator: MatchOperator::Or,
@@ -1304,9 +1325,8 @@ impl<'de> QueryParser<'de> {
                 let mut query_text: Option<String> = None;
                 let mut operator = MatchOperator::Or;
                 let mut minimum_should_match = None;
-                let mut max_expansions = DEFAULT_MAX_EXPANSIONS;
                 let mut analyzer = None;
-                let mut fuzziness = None;
+                let mut fuzzy = FuzzyParams::default();
                 let mut boost = 1.0_f32;
 
                 this.for_each_object_field(|p, key| match key {
@@ -1322,16 +1342,8 @@ impl<'de> QueryParser<'de> {
                         minimum_should_match = Some(p.parse_msm_value()?);
                         Ok(())
                     }
-                    "max_expansions" => {
-                        max_expansions = p.parse_usize_value("max_expansions")?;
-                        Ok(())
-                    }
                     "analyzer" => {
                         analyzer = Some(p.read_string()?);
-                        Ok(())
-                    }
-                    "fuzziness" => {
-                        fuzziness = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
                     "boost" => {
@@ -1342,34 +1354,40 @@ impl<'de> QueryParser<'de> {
                         let _ = p.read_string()?;
                         Ok(())
                     }
-                    other => Err(p.error(format!(
-                        "[match_bool_prefix] query does not support parameter [{other}]"
-                    ))),
+                    other => {
+                        if p.parse_fuzzy_param("match_bool_prefix", other, &mut fuzzy)? {
+                            Ok(())
+                        } else {
+                            Err(p.error(format!(
+                                "[match_bool_prefix] query does not support [{other}]"
+                            )))
+                        }
+                    }
                 })?;
 
                 let query = query_text.ok_or_else(|| {
                     this.error_at_prev("[match_bool_prefix] query requires [query] parameter")
                 })?;
                 Ok(Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                    lenient: false,
                     field,
                     query,
                     operator,
                     minimum_should_match,
-                    max_expansions,
                     analyzer,
-                    fuzziness,
+                    fuzzy: fuzzy.options(),
                     boost,
                 }))
             } else {
                 let query = this.parse_string_or_scalar_as_string()?;
                 Ok(Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                    lenient: false,
                     field,
                     query,
                     operator: MatchOperator::Or,
                     minimum_should_match: None,
-                    max_expansions: DEFAULT_MAX_EXPANSIONS,
                     analyzer: None,
-                    fuzziness: None,
+                    fuzzy: None,
                     boost: 1.0,
                 }))
             }
@@ -2898,6 +2916,7 @@ impl<'de> QueryParser<'de> {
     }
 
     fn parse_bool(&mut self, depth: usize) -> QuorixResult<Query> {
+        let mut adjust_pure_negative = true;
         let mut bool_q = BoolQuery::default();
         self.for_each_object_field(|this, key| match key {
             "must" => this.parse_clause_or_array(depth, &mut bool_q.must),
@@ -2913,7 +2932,7 @@ impl<'de> QueryParser<'de> {
                 Ok(())
             }
             "adjust_pure_negative" => {
-                this.skip_json_value(depth)?;
+                adjust_pure_negative = this.parse_bool_value()?;
                 Ok(())
             }
             "_name" => {
@@ -2922,6 +2941,15 @@ impl<'de> QueryParser<'de> {
             }
             other => Err(this.error(format!("[bool] query does not support parameter [{other}]"))),
         })?;
+        // Without the implicit `match_all`, clauses that only exclude match nothing.
+        if !adjust_pure_negative
+            && !bool_q.must_not.is_empty()
+            && bool_q.must.is_empty()
+            && bool_q.filter.is_empty()
+            && bool_q.should.is_empty()
+        {
+            return Ok(Query::match_none());
+        }
         Ok(Query::Bool(bool_q))
     }
 
@@ -3775,7 +3803,8 @@ impl<'de> QueryParser<'de> {
         let mut operator = MatchOperator::Or;
         let mut minimum_should_match: Option<MinimumShouldMatch> = None;
         let mut slop = 0_u32;
-        let mut max_expansions = DEFAULT_MAX_EXPANSIONS;
+        let mut fuzzy = FuzzyParams::default();
+        let mut lenient = None;
         let mut analyzer: Option<String> = None;
         let mut zero_terms_query = ZeroTermsQuery::None;
         let mut boost = 1.0_f32;
@@ -3822,16 +3851,11 @@ impl<'de> QueryParser<'de> {
                 slop = this.parse_u32_value("slop")?;
                 Ok(())
             }
-            "max_expansions" => {
-                let me = this.parse_usize_value("max_expansions")?;
-                if me == 0 {
-                    return Err(
-                        this.error_at_prev("[multi_match] max_expansions must be greater than 0")
-                    );
-                }
-                max_expansions = me;
+            "lenient" => {
+                lenient = Some(this.parse_bool_value()?);
                 Ok(())
             }
+            "auto_generate_synonyms_phrase_query" => this.parse_bool_value().map(drop),
             "analyzer" => {
                 analyzer = Some(this.read_string()?);
                 Ok(())
@@ -3848,15 +3872,37 @@ impl<'de> QueryParser<'de> {
                 let _ = this.read_string()?;
                 Ok(())
             }
-            other => Err(this.error(format!(
-                "[multi_match] query does not support parameter [{other}]"
-            ))),
+            other => {
+                if this.parse_fuzzy_param("multi_match", other, &mut fuzzy)? {
+                    Ok(())
+                } else {
+                    Err(this.error(format!("[multi_match] query does not support [{other}]")))
+                }
+            }
         })?;
 
         let query = query
             .ok_or_else(|| self.error_at_prev("[multi_match] query requires [query] parameter"))?;
 
+        let type_name = match query_type {
+            MultiMatchType::CrossFields => Some("cross_fields"),
+            MultiMatchType::Phrase => Some("phrase"),
+            MultiMatchType::PhrasePrefix => Some("phrase_prefix"),
+            _ => None,
+        };
+        if let Some(name) = type_name
+            && fuzzy.fuzziness.is_some()
+        {
+            return Err(self.error_at_prev(format!("Fuzziness not allowed for type [{name}]")));
+        }
+        if slop != 0 && query_type == MultiMatchType::BoolPrefix {
+            return Err(self.error_at_prev("[slop] not allowed for type [bool_prefix]"));
+        }
+
         Ok(Query::MultiMatch(MultiMatchQuery {
+            max_expansions: fuzzy.max_expansions,
+            fuzzy: fuzzy.options(),
+            lenient,
             query,
             fields,
             query_type,
@@ -3864,7 +3910,6 @@ impl<'de> QueryParser<'de> {
             operator,
             minimum_should_match,
             slop,
-            max_expansions,
             analyzer,
             zero_terms_query,
             boost,
@@ -4049,8 +4094,37 @@ impl<'de> QueryParser<'de> {
 
     fn parse_rewrite_mode_value(&mut self) -> QuorixResult<RewriteMode> {
         let spec = self.read_string()?;
-        RewriteMode::parse(&spec)
-            .ok_or_else(|| self.error_at_prev(format!("unknown rewrite mode [{spec}]")))
+        RewriteMode::parse(&spec).ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!("Failed to parse rewrite_method [{spec}]"),
+        })
+    }
+
+    /// Reads the value of `key` if it is one of the parameters in [`FuzzyParams`].
+    fn parse_fuzzy_param(
+        &mut self,
+        query: &str,
+        key: &str,
+        params: &mut FuzzyParams,
+    ) -> QuorixResult<bool> {
+        match key {
+            "fuzziness" => params.fuzziness = Some(self.parse_fuzziness_value()?),
+            "prefix_length" => params.prefix_length = self.parse_usize_value("prefix_length")?,
+            "max_expansions" => {
+                params.max_expansions = self.parse_usize_value("max_expansions")?;
+                if params.max_expansions == 0 {
+                    let reason = if query == "multi_match" {
+                        "Max expansions must be strictly great than zero.".to_owned()
+                    } else {
+                        format!("[{query}] requires maxExpansions to be positive.")
+                    };
+                    return Err(QuorixError::IllegalArgument { reason });
+                }
+            }
+            "fuzzy_transpositions" => params.transpositions = self.parse_bool_value()?,
+            "fuzzy_rewrite" => params.rewrite = Some(self.parse_rewrite_mode_value()?),
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn parse_fuzziness_value(&mut self) -> QuorixResult<Fuzziness> {
@@ -4081,6 +4155,7 @@ impl<'de> QueryParser<'de> {
         self.expect_single_field_object("terms_set", |this, field| {
             let mut terms: Option<Vec<String>> = None;
             let mut minimum_should_match_field: Option<String> = None;
+            let mut minimum_should_match_script = None;
             let mut boost = 1.0_f32;
             this.for_each_object_field(|p, key| match key {
                 "terms" => {
@@ -4115,10 +4190,8 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "minimum_should_match_script" => {
-                    p.skip_json_value(1)?;
-                    Err(QuorixError::IllegalArgument {
-                        reason: "[terms_set] parameter [minimum_should_match_script] is not supported without Painless script support".to_owned(),
-                    })
+                    minimum_should_match_script = Some(p.parse_script_spec()?);
+                    Ok(())
                 }
                 "boost" => {
                     boost = p.parse_boost_value()?;
@@ -4136,6 +4209,11 @@ impl<'de> QueryParser<'de> {
                 this.error_at_prev("[terms_set] query requires [terms] parameter")
             })?;
             Ok(Query::TermsSet(TermsSetQuery {
+                minimum_should_match_script: minimum_should_match_script.map(
+                    |script: ScriptSpec| {
+                        script.with_param("num_terms", ScriptParam::Int(terms.len() as i64))
+                    },
+                ),
                 field,
                 terms,
                 minimum_should_match_field,
@@ -4333,6 +4411,7 @@ impl<'de> QueryParser<'de> {
     fn parse_query_string(&mut self, _depth: usize) -> QuorixResult<Query> {
         self.expect_byte(b'{', "query_string object `{`")?;
         let mut q = QueryStringQuery::new("");
+        let mut escape = false;
         let mut has_query = false;
         let mut first = true;
         loop {
@@ -4442,6 +4521,10 @@ impl<'de> QueryParser<'de> {
                 "rewrite" => {
                     q.rewrite = self.parse_rewrite_mode_value()?;
                 }
+                "fuzzy_rewrite" => {
+                    q.fuzzy_rewrite = Some(self.parse_rewrite_mode_value()?);
+                }
+                "escape" => escape = self.parse_bool_value()?,
                 "time_zone" => {
                     q.time_zone = Some(self.read_string()?);
                 }
@@ -4449,14 +4532,17 @@ impl<'de> QueryParser<'de> {
                     q.name = Some(self.read_string()?);
                 }
                 other => {
-                    return Err(
-                        self.error_at_prev(format!("[query_string] unknown field [{other}]"))
-                    );
+                    return Err(self.error_at_prev(format!(
+                        "[query_string] query does not support [{other}]"
+                    )));
                 }
             }
         }
         if !has_query {
             return Err(self.error_at_prev("query_string requires a [query] field"));
+        }
+        if escape {
+            q.query = escape_query_string(&q.query);
         }
         Ok(Query::QueryString(q))
     }
@@ -4633,6 +4719,52 @@ fn parse_number_to_range_value(raw: &str) -> Option<RangeValue> {
     } else {
         raw.parse::<f64>().ok().map(RangeValue::Float)
     }
+}
+
+/// Parameters of fuzzy terms that several text queries accept.
+struct FuzzyParams {
+    fuzziness: Option<Fuzziness>,
+    prefix_length: usize,
+    max_expansions: usize,
+    transpositions: bool,
+    rewrite: Option<RewriteMode>,
+}
+
+impl Default for FuzzyParams {
+    fn default() -> Self {
+        Self {
+            fuzziness: None,
+            prefix_length: 0,
+            max_expansions: DEFAULT_MAX_EXPANSIONS,
+            transpositions: true,
+            rewrite: None,
+        }
+    }
+}
+
+impl FuzzyParams {
+    /// The options of the fuzzy terms, or `None` when no fuzziness is requested.
+    fn options(self) -> Option<FuzzyOptions> {
+        Some(FuzzyOptions {
+            fuzziness: self.fuzziness?,
+            prefix_length: self.prefix_length,
+            max_expansions: self.max_expansions,
+            transpositions: self.transpositions,
+            rewrite: self.rewrite,
+        })
+    }
+}
+
+/// Puts a backslash in front of every operator character of the query string syntax.
+fn escape_query_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if r#"\+-!():^[]"{}~*?|&/"#.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn escape_wildcard_literal(raw: &str) -> String {

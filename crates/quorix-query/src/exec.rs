@@ -56,8 +56,7 @@ use crate::parallel::{
 };
 use crate::phrase::{
     PhraseCursorCache, ResolvedPhraseEntry, collect_phrase_stats, eval_match_phrase_prefix_window,
-    eval_match_phrase_window, expand_match_bool_prefix, resolve_match_phrase_entry,
-    resolve_match_phrase_prefix_entry,
+    eval_match_phrase_window, resolve_match_phrase_entry, resolve_match_phrase_prefix_entry,
 };
 use crate::scorer::{valid_docs_in_window, valid_tail_mask};
 use crate::top_k::{
@@ -1141,6 +1140,22 @@ fn lower_multi_field_queries(
             }
             Ok(Query::FunctionScore(q))
         }
+        Query::Match(ref q)
+            if q.lenient
+                && !crate::typed_lower::text_fits_field(&q.field, &q.query, segments, sec) =>
+        {
+            Ok(Query::match_none())
+        }
+        Query::MatchBoolPrefix(ref q)
+            if q.lenient
+                && !crate::typed_lower::text_fits_field(&q.field, &q.query, segments, sec) =>
+        {
+            Ok(Query::match_none())
+        }
+        Query::Match(ref q) if q.fuzzy.is_some() => {
+            let expanded = crate::multi_term::expand_fuzzy_match(q, segments, sec, analyzers)?;
+            lower_multi_field_queries(expanded, shard_stats, segments, sec, analyzers)
+        }
         Query::Term(_)
         | Query::Terms(_)
         | Query::Match(_)
@@ -1149,7 +1164,18 @@ fn lower_multi_field_queries(
         | Query::Prefix(_)
         | Query::Wildcard(_)
         | Query::Exists(_)
-        | Query::Range(_) => crate::typed_lower::lower_typed_leaf(query, segments, sec),
+        | Query::Range(_) => {
+            let lowered = crate::typed_lower::lower_typed_leaf(query, segments, sec)?;
+            if let Query::MatchBoolPrefix(q) = &lowered {
+                let expanded =
+                    crate::multi_term::expand_match_bool_prefix(q, segments, sec, analyzers)?;
+                return lower_multi_field_queries(expanded, shard_stats, segments, sec, analyzers);
+            }
+            crate::multi_term::rewrite_to_terms(lowered, segments, sec)
+        }
+        Query::Regexp(_) | Query::Fuzzy(_) => {
+            crate::multi_term::rewrite_to_terms(query, segments, sec)
+        }
         Query::MoreLikeThis(ref q) => {
             let rewritten = crate::specialized::rewrite_more_like_this(
                 q,
@@ -1379,7 +1405,8 @@ fn collect_plan_stats(
             crate::span::collect_span_stats(q, shard_stats, segments, sec, cache)?;
         }
         Query::MatchBoolPrefix(q) => {
-            let expanded = expand_match_bool_prefix(q, segments, sec, analyzers)?;
+            let expanded =
+                crate::multi_term::expand_match_bool_prefix(q, segments, sec, analyzers)?;
             collect_plan_stats(
                 &expanded,
                 shard_stats,
@@ -2529,7 +2556,8 @@ fn resolve_plan_node<'seg>(
                     .map(|fi| fi.field_type.as_str())
                     .unwrap_or("");
                 if !matches!(field_type, "date" | "date_nanos") {
-                    let is_const_score = is_constant_score_field_type(field_type);
+                    let is_const_score =
+                        q.doc_freq.is_none() && is_constant_score_field_type(field_type);
                     let term_str = q.value.as_term_string();
                     let is_cidr = field_type == "ip" && term_str.contains('/');
                     if !is_cidr {
@@ -2550,13 +2578,7 @@ fn resolve_plan_node<'seg>(
                             None
                         };
                         let scorer = if needs_score && !is_const_score && resolved.is_some() {
-                            Some(bm25_scorer_from_cache(
-                                &q.field,
-                                term_str.as_bytes(),
-                                q.boost,
-                                term_stat_cache,
-                                bm25,
-                            )?)
+                            Some(term_scorer(q, term_stat_cache, bm25)?)
                         } else {
                             None
                         };
@@ -3759,6 +3781,7 @@ fn eval_query_window(
                 && is_numeric_field_type(&fi.field_type)
             {
                 let term_q = TermQuery {
+                    doc_freq: None,
                     field: q.field.clone(),
                     value: TermValue::String(trimmed.to_owned()),
                     boost: q.boost,
@@ -3988,7 +4011,12 @@ fn eval_query_window(
             ctx.stats,
         ),
         Query::MatchBoolPrefix(q) => {
-            let expanded = expand_match_bool_prefix(q, &[ctx.segment], ctx.sec, ctx.analyzers)?;
+            let expanded = crate::multi_term::expand_match_bool_prefix(
+                q,
+                &[ctx.segment],
+                ctx.sec,
+                ctx.analyzers,
+            )?;
             eval_query_window(
                 &expanded,
                 base_doc,
@@ -4572,11 +4600,10 @@ fn clause_max_score(clause: &Query, ctx: &ExecCtx<'_, '_>) -> Option<f32> {
                 .field_info(fid, ctx.sec)
                 .map(|fi| fi.field_type.as_str())
                 .unwrap_or("");
-            if is_constant_score_field_type(field_type) {
+            if t.doc_freq.is_none() && is_constant_score_field_type(field_type) {
                 return Some(t.boost.max(0.0));
             }
-            let term_str = t.value.as_term_string();
-            let scorer = make_bm25_scorer(&t.field, term_str.as_bytes(), t.boost, ctx).ok()?;
+            let scorer = term_scorer(t, ctx.term_stat_cache, ctx.bm25).ok()?;
             Some(scorer.score_cap().max(0.0))
         }
         Query::Match(m) => {
@@ -5311,12 +5338,12 @@ fn is_constant_score_field_type(field_type: &str) -> bool {
 
 /// Field types that answer no prefix, wildcard, regexp or fuzzy query: only string fields do.
 #[inline]
-fn rejects_term_pattern_queries(field_type: &str) -> bool {
+pub(crate) fn rejects_term_pattern_queries(field_type: &str) -> bool {
     is_numeric_field_type(field_type)
         || matches!(field_type, "date" | "date_nanos" | "ip" | "boolean")
 }
 
-fn term_pattern_type_error(kind: &str, field: &str, field_type: &str) -> QuorixError {
+pub(crate) fn term_pattern_type_error(kind: &str, field: &str, field_type: &str) -> QuorixError {
     QuorixError::IllegalArgument {
         reason: format!(
             "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{field_type}]"
@@ -5431,14 +5458,7 @@ fn eval_term_window(
         } else if let Some(s) = entry.scorer.as_ref() {
             Some(s)
         } else {
-            let term_str = q.value.as_term_string();
-            fallback_scorer = bm25_scorer_from_cache(
-                &q.field,
-                term_str.as_bytes(),
-                q.boost,
-                ctx.term_stat_cache,
-                ctx.bm25,
-            )?;
+            fallback_scorer = term_scorer(q, ctx.term_stat_cache, ctx.bm25)?;
             Some(&fallback_scorer)
         };
         let norms = if needs_score { entry.norms } else { None };
@@ -5519,7 +5539,7 @@ fn eval_term_window(
             ctx,
         );
     }
-    let is_const_score = is_constant_score_field_type(field_type);
+    let is_const_score = q.doc_freq.is_none() && is_constant_score_field_type(field_type);
 
     // CIDR subnet matching for `term` queries on `ip` fields (e.g. `10.0.0.0/8`).
     if field_type == "ip"
@@ -6226,6 +6246,7 @@ fn eval_terms_window(
             break;
         }
         let sub = TermQuery {
+            doc_freq: None,
             field: q.field.clone(),
             value: val.clone(),
             boost: 1.0,
@@ -6437,8 +6458,9 @@ fn eval_prefix_window(
     Ok(())
 }
 
-/// Evaluates `terms_set` requiring per-document matched distinct term count `>= required`,
-/// reading `required` from numeric Doc Values (`minimum_should_match_field`).
+/// Evaluates `terms_set` requiring per-document matched term count `>= required`, reading
+/// `required` from numeric Doc Values (`minimum_should_match_field`) or a script. A term that is
+/// listed twice counts twice.
 /// Fails closed if `minimum_should_match_field` is restricted by FLS.
 fn eval_terms_set_window(
     q: &TermsSetQuery,
@@ -6502,6 +6524,38 @@ fn eval_terms_set_window(
             return Ok(());
         }
         required_counts = Some(req);
+    } else if let Some(script) = &q.minimum_should_match_script {
+        let field_refs = crate::script_exec::extract_doc_field_refs(&script.source);
+        let mut bridge =
+            crate::script_exec::SegmentDocValuesBridge::new(ctx.segment, ctx.sec, &field_refs);
+        let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(
+            script,
+            quorix_painless::ScriptContext::Score,
+            bridge.live_doc_count(),
+        )?;
+        let mut req = vec![0_i64; MICRO_BATCH_DOCS];
+        let mut failure = None;
+        active_mask.for_each_active(|rel| {
+            if failure.is_some() || !bridge.load_doc(base_doc + u32::from(rel)) {
+                return;
+            }
+            match compiled.eval_value_on_bridge(&bridge, ctx.sec, 0.0, None) {
+                Ok(value) => {
+                    if let Some(count) = value.as_f64() {
+                        req[usize::from(rel)] = count as i64;
+                        has_required_mask.set(usize::from(rel));
+                    }
+                }
+                Err(err) => failure = Some(err),
+            }
+        });
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        if has_required_mask.is_empty() {
+            return Ok(());
+        }
+        required_counts = Some(req);
     }
 
     let eff_active = if required_counts.is_some() {
@@ -6510,16 +6564,12 @@ fn eval_terms_set_window(
         *active_mask
     };
 
-    // Deduplicate terms so duplicate entries in `terms` are not double-counted.
-    let mut seen: FastHashSet<&str> = FastHashSet::with_capacity(q.terms.len());
     let mut match_counts = vec![0_u32; MICRO_BATCH_DOCS];
     let mut acc_scores = ScoreBuffer::new();
 
     for term in &q.terms {
-        if !seen.insert(term.as_str()) {
-            continue;
-        }
         let sub = TermQuery {
+            doc_freq: None,
             field: q.field.clone(),
             value: TermValue::String(term.clone()),
             boost: q.boost,
@@ -6548,11 +6598,8 @@ fn eval_terms_set_window(
     eff_active.for_each_active(|rel| {
         let idx = rel as usize;
         let matched = i64::from(match_counts[idx]);
-        let req = match &required_counts {
-            Some(counts) => counts[idx],
-            None => 1,
-        };
-        if req > 0 && matched >= req {
+        let required = required_counts.as_ref().map_or(1, |counts| counts[idx]);
+        if matched >= required.max(1) {
             out_mask.set(idx);
             if needs_score {
                 out_scores.0[idx] += acc_scores.0[idx];
@@ -6588,7 +6635,7 @@ fn eval_expanded_terms_window(
         return Ok(());
     }
 
-    // Apply `top_terms_*` truncation sorted by (live_df DESC, term_bytes ASC).
+    // Only queries that were not rewritten for the whole shard get here.
     let top_limit = match rewrite {
         RewriteMode::TopTerms(n)
         | RewriteMode::TopTermsBoost(n)
@@ -6597,15 +6644,10 @@ fn eval_expanded_terms_window(
         | RewriteMode::ConstantScoreBoolean
         | RewriteMode::ScoringBoolean => None,
     };
-    if let Some(n) = top_limit
-        && candidates.len() > n
-    {
-        candidates.sort_by(|a, b| {
-            b.live_df
-                .cmp(&a.live_df)
-                .then_with(|| a.term_bytes.cmp(&b.term_bytes))
+    if let Some(n) = top_limit {
+        crate::automaton::rank_expanded_terms(&mut candidates, n, |c| {
+            (c.term_boost, &c.term_bytes)
         });
-        candidates.truncate(n);
     }
 
     match rewrite {
@@ -7233,6 +7275,7 @@ fn eval_resolved_match_window<'seg>(
     let Some(postings) = entry.postings else {
         if entry.constant_score {
             let sub = TermQuery {
+                doc_freq: None,
                 field: q.field.clone(),
                 value: TermValue::String(q.query.clone()),
                 boost: q.boost,
@@ -7648,6 +7691,7 @@ fn eval_match_window(
         // BKD or Doc Values. Fall back to exact `term` lookup with constant score `q.boost`.
         if state.constant_score {
             let sub = TermQuery {
+                doc_freq: None,
                 field: q.field.clone(),
                 value: TermValue::String(q.query.clone()),
                 boost: q.boost,
@@ -8485,9 +8529,37 @@ fn make_bm25_scorer(
     bm25_scorer_from_cache(field, term, boost, ctx.term_stat_cache, ctx.bm25)
 }
 
+/// Scorer of a `term` query, with the document frequency the query carries, if any.
+fn term_scorer(
+    q: &TermQuery,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    bm25: Bm25Params,
+) -> QuorixResult<Bm25Scorer> {
+    let term = q.value.as_term_string();
+    bm25_scorer(
+        &q.field,
+        term.as_bytes(),
+        q.doc_freq,
+        q.boost,
+        term_stat_cache,
+        bm25,
+    )
+}
+
 fn bm25_scorer_from_cache(
     field: &str,
     term: &[u8],
+    boost: f32,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    bm25: Bm25Params,
+) -> QuorixResult<Bm25Scorer> {
+    bm25_scorer(field, term, None, boost, term_stat_cache, bm25)
+}
+
+fn bm25_scorer(
+    field: &str,
+    term: &[u8],
+    own_doc_freq: Option<u64>,
     boost: f32,
     term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
     bm25: Bm25Params,
@@ -8502,7 +8574,7 @@ fn bm25_scorer_from_cache(
     } else {
         field_stats
     };
-    let safe_df = doc_freq.min(safe_field.doc_count);
+    let safe_df = own_doc_freq.unwrap_or(doc_freq).min(safe_field.doc_count);
     let stats = TermBm25Stats::new(safe_field, safe_df, boost);
     Bm25Scorer::new(bm25, stats)
 }
@@ -9568,6 +9640,8 @@ fn collect_shared_filter_caches(
                 precompute_range_filter_bitset(q, segment, sec, max_doc, caches)?;
             }
         }
+        // Scored with BM25, so a bitset does not help.
+        Query::Term(q) if q.doc_freq.is_some() && !in_filter_context => {}
         Query::Term(q) => {
             precompute_term_filter_bitset(
                 &q.field,
@@ -9900,6 +9974,7 @@ pub struct TopKSearchResult {
 struct DisjClause {
     field: String,
     term: String,
+    doc_freq: Option<u64>,
     boost: f32,
 }
 
@@ -9979,6 +10054,7 @@ fn plan_disjunction(
             clauses: vec![DisjClause {
                 field: q.field.clone(),
                 term: q.value.as_term_string().into_owned(),
+                doc_freq: q.doc_freq,
                 boost: q.boost,
             }],
             msm: 1,
@@ -10045,6 +10121,7 @@ fn plan_disjunction(
                     .map(|(term, mult)| DisjClause {
                         field: q.field.clone(),
                         term,
+                        doc_freq: None,
                         boost: weighted_boost(q.boost, mult),
                     })
                     .collect(),
@@ -10070,6 +10147,7 @@ fn plan_disjunction(
                     Query::Term(t) => clauses.push(DisjClause {
                         field: t.field.clone(),
                         term: t.value.as_term_string().into_owned(),
+                        doc_freq: t.doc_freq,
                         boost: t.boost,
                     }),
                     Query::Match(m) => {
@@ -10079,6 +10157,7 @@ fn plan_disjunction(
                         clauses.push(DisjClause {
                             field: m.field.clone(),
                             term: tok,
+                            doc_freq: None,
                             boost: weighted_boost(m.boost, mult),
                         });
                     }
@@ -10102,9 +10181,10 @@ fn plan_disjunction(
     for seg in segments {
         for c in &plan.clauses {
             if let Some(fid) = seg.field_id_by_name(&c.field, sec) {
-                if seg
-                    .field_info(fid, sec)
-                    .is_some_and(|fi| is_constant_score_field_type(&fi.field_type))
+                if c.doc_freq.is_none()
+                    && seg
+                        .field_info(fid, sec)
+                        .is_some_and(|fi| is_constant_score_field_type(&fi.field_type))
                 {
                     return Ok(None);
                 }
@@ -10190,7 +10270,14 @@ fn open_disj_parts<'seg>(
             }
         };
         let cursor = postings.open_cursor(meta.to_term_posting_meta())?;
-        let scorer = bm25_scorer_from_cache(&c.field, c.term.as_bytes(), c.boost, cache, bm25)?;
+        let scorer = bm25_scorer(
+            &c.field,
+            c.term.as_bytes(),
+            c.doc_freq,
+            c.boost,
+            cache,
+            bm25,
+        )?;
         let key = ClauseBoundsKey::new(seg_ulid, &c.field, c.term.as_bytes(), &scorer);
         parts.push((cursor, scorer, segment.norms(fid, sec), key));
     }

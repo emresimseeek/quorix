@@ -98,6 +98,7 @@ pub fn single_token_term(
     }
     let value = encode_term_value(&TermValue::String(text.to_owned()), sf)?;
     Ok(Some(Query::Term(TermQuery {
+        doc_freq: None,
         field: field.to_owned(),
         value,
         boost,
@@ -178,7 +179,7 @@ fn rewrite(
             )?,
             None => None,
         },
-        Query::Match(q) => match factor(&q.field, segments, sec) {
+        Query::Match(q) if q.fuzzy.is_none() => match factor(&q.field, segments, sec) {
             Some(sf) => lenient_leaf(single_token_term(&q.field, &q.query, q.boost, sf), lenient)?,
             None => None,
         },
@@ -290,6 +291,7 @@ mod tests {
         assert_eq!(
             q,
             Query::Term(TermQuery {
+                doc_freq: None,
                 field: "sf".to_owned(),
                 value: TermValue::Int(123),
                 boost: 2.0,

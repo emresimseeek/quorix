@@ -278,6 +278,7 @@ impl Query {
             (Self::Term(a), Self::Term(b)) => {
                 a.field == b.field
                     && a.value.canonical_eq(&b.value)
+                    && a.doc_freq == b.doc_freq
                     && a.boost.to_bits() == b.boost.to_bits()
             }
             (Self::Terms(a), Self::Terms(b)) => {
@@ -296,7 +297,10 @@ impl Query {
                 a.field == b.field && a.boost.to_bits() == b.boost.to_bits()
             }
             (Self::Prefix(a), Self::Prefix(b)) => {
-                a.field == b.field && a.value == b.value && a.boost.to_bits() == b.boost.to_bits()
+                a.field == b.field
+                    && a.value == b.value
+                    && a.rewrite == b.rewrite
+                    && a.boost.to_bits() == b.boost.to_bits()
             }
             (Self::Range(a), Self::Range(b)) => {
                 a.field == b.field
@@ -312,6 +316,8 @@ impl Query {
                     && a.minimum_should_match == b.minimum_should_match
                     && a.analyzer == b.analyzer
                     && a.zero_terms_query == b.zero_terms_query
+                    && a.fuzzy == b.fuzzy
+                    && a.lenient == b.lenient
                     && a.boost.to_bits() == b.boost.to_bits()
             }
             (Self::Bool(a), Self::Bool(b)) => {
@@ -371,9 +377,9 @@ impl Query {
                     && a.query == b.query
                     && a.operator == b.operator
                     && a.minimum_should_match == b.minimum_should_match
-                    && a.max_expansions == b.max_expansions
+                    && a.lenient == b.lenient
                     && a.analyzer == b.analyzer
-                    && a.fuzziness == b.fuzziness
+                    && a.fuzzy == b.fuzzy
                     && a.boost.to_bits() == b.boost.to_bits()
             }
             (Self::MultiMatch(a), Self::MultiMatch(b)) => {
@@ -383,6 +389,8 @@ impl Query {
                     && a.tie_breaker.to_bits() == b.tie_breaker.to_bits()
                     && a.operator == b.operator
                     && a.minimum_should_match == b.minimum_should_match
+                    && a.fuzzy == b.fuzzy
+                    && a.lenient == b.lenient
                     && a.slop == b.slop
                     && a.max_expansions == b.max_expansions
                     && a.analyzer == b.analyzer
@@ -414,6 +422,7 @@ impl Query {
                 a.field == b.field
                     && a.terms == b.terms
                     && a.minimum_should_match_field == b.minimum_should_match_field
+                    && a.minimum_should_match_script == b.minimum_should_match_script
                     && a.boost.to_bits() == b.boost.to_bits()
             }
             (Self::Wildcard(a), Self::Wildcard(b)) => {
@@ -560,6 +569,9 @@ pub struct TermQuery {
     pub field: String,
     /// Exact value to match.
     pub value: TermValue,
+    /// Document frequency to score with. It is set on the terms that a fuzzy, prefix, wildcard
+    /// or regexp query was rewritten to; such terms are scored with BM25 on every field type.
+    pub doc_freq: Option<u64>,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -611,6 +623,8 @@ pub struct PrefixQuery {
     pub field: String,
     /// Byte prefix to match against terms.
     pub value: String,
+    /// Multi-term rewrite mode (default [`RewriteMode::ConstantScore`]).
+    pub rewrite: RewriteMode,
     /// Constant score assigned to matching documents (default `1.0`).
     pub boost: f32,
 }
@@ -963,6 +977,10 @@ pub struct MatchQuery {
     pub analyzer: Option<String>,
     /// Behavior when analysis produces zero terms (default `None`).
     pub zero_terms_query: ZeroTermsQuery,
+    /// Matches every term with the given fuzziness.
+    pub fuzzy: Option<FuzzyOptions>,
+    /// Matches nothing instead of failing when the text is no value of the field type.
+    pub lenient: bool,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -1398,12 +1416,12 @@ pub struct MatchBoolPrefixQuery {
     pub operator: MatchOperator,
     /// Optional `minimum_should_match` constraint when `operator == Or`.
     pub minimum_should_match: Option<MinimumShouldMatch>,
-    /// Maximum number of prefix term expansions for the final token (default `50`).
-    pub max_expansions: usize,
     /// Optional analyzer override (falls back to field mapping analyzer, then `"standard"`).
     pub analyzer: Option<String>,
-    /// Optional fuzziness specification carried from the DSL.
-    pub fuzziness: Option<String>,
+    /// Matches every term but the last with the given fuzziness.
+    pub fuzzy: Option<FuzzyOptions>,
+    /// Matches nothing instead of failing when the text is no value of the field type.
+    pub lenient: bool,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -1417,9 +1435,9 @@ impl MatchBoolPrefixQuery {
             query: query.into(),
             operator: MatchOperator::Or,
             minimum_should_match: None,
-            max_expansions: DEFAULT_MAX_EXPANSIONS,
             analyzer: None,
-            fuzziness: None,
+            fuzzy: None,
+            lenient: false,
             boost: 1.0,
         }
     }
@@ -1470,6 +1488,11 @@ pub struct MultiMatchQuery {
     pub analyzer: Option<String>,
     /// Behavior when analysis produces zero terms (default `None`).
     pub zero_terms_query: ZeroTermsQuery,
+    /// Matches every term with the given fuzziness.
+    pub fuzzy: Option<FuzzyOptions>,
+    /// Whether text that is no value of a field type is an error for that field; by default only
+    /// when the fields are named.
+    pub lenient: Option<bool>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -1489,6 +1512,8 @@ impl MultiMatchQuery {
             max_expansions: DEFAULT_MAX_EXPANSIONS,
             analyzer: None,
             zero_terms_query: ZeroTermsQuery::None,
+            fuzzy: None,
+            lenient: None,
             boost: 1.0,
         }
     }
@@ -1589,6 +1614,9 @@ pub struct TermsSetQuery {
     pub terms: Vec<String>,
     /// Numeric Doc Values field supplying per-document required match count.
     pub minimum_should_match_field: Option<String>,
+    /// Script that returns the required match count of a document (`params.num_terms` holds the
+    /// number of terms).
+    pub minimum_should_match_script: Option<crate::script_exec::ScriptSpec>,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -1605,6 +1633,7 @@ impl TermsSetQuery {
             field: field.into(),
             terms,
             minimum_should_match_field,
+            minimum_should_match_script: None,
             boost: 1.0,
         }
     }
@@ -1672,6 +1701,40 @@ impl RegexpQuery {
             case_insensitive: false,
             max_determinized_states: DEFAULT_MAX_DETERMINIZED_STATES,
             rewrite: RewriteMode::ConstantScore,
+            boost: 1.0,
+        }
+    }
+}
+
+/// Options of the fuzzy terms that a text query builds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuzzyOptions {
+    /// Maximum allowed edit distance.
+    pub fuzziness: Fuzziness,
+    /// Number of leading characters that must match exactly (default `0`).
+    pub prefix_length: usize,
+    /// Maximum number of expanded matching terms (default `50`).
+    pub max_expansions: usize,
+    /// Whether adjacent character transpositions count as 1 edit (default `true`).
+    pub transpositions: bool,
+    /// Rewrite mode; by default the best `max_expansions` terms with blended frequencies.
+    pub rewrite: Option<RewriteMode>,
+}
+
+impl FuzzyOptions {
+    /// Builds the fuzzy query of one analyzed term.
+    #[must_use]
+    pub fn term(&self, field: &str, term: &str) -> FuzzyQuery {
+        FuzzyQuery {
+            field: field.to_owned(),
+            value: term.to_owned(),
+            fuzziness: self.fuzziness,
+            prefix_length: self.prefix_length,
+            max_expansions: self.max_expansions,
+            transpositions: self.transpositions,
+            rewrite: self
+                .rewrite
+                .unwrap_or(RewriteMode::TopTermsBlendedFreqs(self.max_expansions)),
             boost: 1.0,
         }
     }
@@ -1845,6 +1908,8 @@ pub struct QueryStringQuery {
     pub quote_field_suffix: Option<String>,
     /// Multi-term rewrite mode (default `ConstantScore`).
     pub rewrite: RewriteMode,
+    /// Rewrite mode of fuzzy terms; by default the best terms with blended frequencies.
+    pub fuzzy_rewrite: Option<RewriteMode>,
     /// Optional ISO/IANA time zone hint for date ranges.
     pub time_zone: Option<String>,
     /// Optional query name tag (`_name`).
@@ -1879,6 +1944,7 @@ impl QueryStringQuery {
             quote_analyzer: None,
             quote_field_suffix: None,
             rewrite: RewriteMode::ConstantScore,
+            fuzzy_rewrite: None,
             time_zone: None,
             name: None,
         }
@@ -1909,6 +1975,7 @@ impl QueryStringQuery {
             && self.phrase_slop == other.phrase_slop
             && self.quote_analyzer == other.quote_analyzer
             && self.quote_field_suffix == other.quote_field_suffix
+            && self.fuzzy_rewrite == other.fuzzy_rewrite
             && self.rewrite == other.rewrite
             && self.time_zone == other.time_zone
             && self.name == other.name
