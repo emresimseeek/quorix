@@ -63,7 +63,7 @@ async fn bootstrap(
     (manager, handle)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replicas_zero_request_durability_achieves_rpo_zero_cold_failover() {
     let clock = Arc::new(SimClock::new(1_700_000_000_000));
     let sim = Arc::new(SimObjectStore::with_seed(clock, 150));
@@ -375,7 +375,7 @@ async fn replicas_ge_one_request_durability_archives_in_background_batches() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn async_durability_periodic_and_size_threshold_batches_upload_cleanly() {
     let clock = Arc::new(SimClock::new(1_700_000_000_000));
     let sim = Arc::new(SimObjectStore::with_seed(clock, 152));

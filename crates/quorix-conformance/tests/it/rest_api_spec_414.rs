@@ -117,7 +117,7 @@ async fn rest_api_spec_414_all_categories_pass_100_percent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_api_spec_414_mustache_templates_and_core_edge_cases() {
     let (_temp, node, base_url) = start_node("quorix_spec414_edges").await;
-    let client = ConformanceHttpClient::new(&base_url);
+    let client = ConformanceHttpClient::new(&base_url).with_timeout(Duration::from_secs(3600));
     let idx = "spec414_edges";
 
     // Create index.

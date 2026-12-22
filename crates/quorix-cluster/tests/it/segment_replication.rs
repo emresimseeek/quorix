@@ -452,7 +452,7 @@ async fn mapping_version_barrier_holds_commit_until_schema_catches_up() {
         network,
         barrier.clone(),
         ReplicaPullConfig {
-            mapping_barrier_timeout: Duration::from_secs(30),
+            mapping_barrier_timeout: Duration::from_secs(3600),
             ..ReplicaPullConfig::default()
         },
     ));

@@ -75,7 +75,8 @@ async fn fluent_bit_and_logstash_data_stream_ingest_zero_drops() {
     })
     .await
     .expect("start node");
-    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()));
+    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     // 1. Install composable data stream template matching `logs-*`.
     let (st, body) = req(

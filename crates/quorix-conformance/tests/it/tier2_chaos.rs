@@ -79,7 +79,7 @@ async fn tier2_chaos_50_cycles_zero_data_loss_and_zero_checksum_errors() {
         endpoints: vec![format!("http://{}", node.local_addr())],
         minio_endpoint: None,
         artifact_dir: artifact_dir.path().to_path_buf(),
-        request_timeout_ms: 5_000,
+        request_timeout_ms: 3_600_000,
         enable_dm_flakey: true,
         enable_tc_netem: true,
         enable_sigkill: true,

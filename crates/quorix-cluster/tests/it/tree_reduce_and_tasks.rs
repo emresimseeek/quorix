@@ -229,7 +229,7 @@ impl ShardSearchExecutor for SyntheticShardExecutor {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tree_reduce_200_shards_matches_flat_bit_exact_with_5x_less_coordinator_ram() {
     const NUM_SHARDS: u32 = 200;
     const NODE_COUNT: usize = 10;
@@ -321,7 +321,7 @@ async fn tree_reduce_200_shards_matches_flat_bit_exact_with_5x_less_coordinator_
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hop_context_propagates_timeout_epoch_and_w3c_trace_and_rejects_expired() {
     let (state, nodes) = build_cluster_state("logs-100", 100, 5);
     let clock = Arc::new(SimClock::new(1_700_000_000_000_000_000));
@@ -468,7 +468,7 @@ async fn yield_until(cond: impl Fn() -> bool, max_yields: usize) -> bool {
     cond()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn distributed_tasks_list_and_cancel_resets_all_3_remote_plane1_streams() {
     let clock = Arc::new(SimClock::new(1_700_000_000_000_000_000));
     let hub = SimNetworkHub::new(42);

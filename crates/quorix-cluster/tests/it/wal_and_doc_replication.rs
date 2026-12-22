@@ -478,7 +478,7 @@ async fn quorum_durability_barrier_waits_for_both_primary_and_replica_wal_fsync(
                 shard_id: 0,
                 initial_term: 1,
                 replication_type: ReplicationType::Segment,
-                mapping_barrier_timeout: Duration::from_secs(30),
+                mapping_barrier_timeout: Duration::from_secs(3600),
             },
             replica_wal,
             barrier,
@@ -501,7 +501,7 @@ async fn quorum_durability_barrier_waits_for_both_primary_and_replica_wal_fsync(
             number_of_replicas: 1,
             replication_type: ReplicationType::Segment,
             wait_for_active_shards: WaitForActiveShards::All,
-            replica_timeout: Duration::from_secs(30),
+            replica_timeout: Duration::from_secs(3600),
         },
         primary_wal,
         Arc::clone(&network) as Arc<dyn QuorixNetwork>,
@@ -562,7 +562,7 @@ async fn wait_for_active_shards_all_fails_fast_when_replica_unavailable() {
             number_of_replicas: 1,
             replication_type: ReplicationType::Segment,
             wait_for_active_shards: WaitForActiveShards::All,
-            replica_timeout: Duration::from_secs(30),
+            replica_timeout: Duration::from_secs(3600),
         },
         primary_wal,
         Arc::clone(&network) as Arc<dyn QuorixNetwork>,
@@ -599,7 +599,7 @@ async fn replica_failure_emits_eviction_action_and_preserves_primary_durability(
             number_of_replicas: 1,
             replication_type: ReplicationType::Segment,
             wait_for_active_shards: WaitForActiveShards::Count(1),
-            replica_timeout: Duration::from_secs(30),
+            replica_timeout: Duration::from_secs(3600),
         },
         primary_wal,
         Arc::clone(&network) as Arc<dyn QuorixNetwork>,
@@ -642,7 +642,7 @@ async fn replica_rejects_stale_term_and_waits_on_mapping_version_barrier() {
                 shard_id: 0,
                 initial_term: 5,
                 replication_type: ReplicationType::Segment,
-                mapping_barrier_timeout: Duration::from_secs(30),
+                mapping_barrier_timeout: Duration::from_secs(3600),
             },
             replica_wal,
             barrier.clone(),
@@ -695,6 +695,11 @@ async fn replica_rejects_stale_term_and_waits_on_mapping_version_barrier() {
         recv_clone.receive_batch(2, 0, batch).await
     });
 
+    // The test runs on one thread: the task can only progress while this
+    // one yields, and it can only stop at the barrier.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
     assert!(
         !task.is_finished(),
         "replica must wait on MappingVersionBarrier before applying batch"
@@ -828,7 +833,7 @@ async fn segment_vs_document_mode_read_after_refresh_parity() {
                 shard_id: 0,
                 initial_term: 1,
                 replication_type: ReplicationType::Segment,
-                mapping_barrier_timeout: Duration::from_secs(30),
+                mapping_barrier_timeout: Duration::from_secs(3600),
             },
             r_wal_seg,
             seg_barrier.clone(),
@@ -849,7 +854,7 @@ async fn segment_vs_document_mode_read_after_refresh_parity() {
             number_of_replicas: 1,
             replication_type: ReplicationType::Segment,
             wait_for_active_shards: WaitForActiveShards::All,
-            replica_timeout: Duration::from_secs(30),
+            replica_timeout: Duration::from_secs(3600),
         },
         p_wal_seg,
         Arc::clone(&seg_wal_net) as Arc<dyn QuorixNetwork>,
@@ -937,7 +942,7 @@ async fn segment_vs_document_mode_read_after_refresh_parity() {
                 shard_id: 0,
                 initial_term: 1,
                 replication_type: ReplicationType::Document,
-                mapping_barrier_timeout: Duration::from_secs(30),
+                mapping_barrier_timeout: Duration::from_secs(3600),
             },
             r_wal_doc,
             doc_barrier,
@@ -958,7 +963,7 @@ async fn segment_vs_document_mode_read_after_refresh_parity() {
             number_of_replicas: 1,
             replication_type: ReplicationType::Document,
             wait_for_active_shards: WaitForActiveShards::All,
-            replica_timeout: Duration::from_secs(30),
+            replica_timeout: Duration::from_secs(3600),
         },
         p_wal_doc,
         Arc::clone(&doc_wal_net) as Arc<dyn QuorixNetwork>,

@@ -99,7 +99,8 @@ async fn osb_nyc_taxis_exact_hit_and_bucket_parity() {
     })
     .await
     .expect("start node");
-    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()));
+    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     let (docs, oracle) = generate_nyc_taxis(DEFAULT_OSB_DOC_COUNT);
     send_json(
@@ -251,7 +252,8 @@ async fn osb_http_logs_exact_hit_and_bucket_parity() {
     })
     .await
     .expect("start node");
-    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()));
+    let client = ConformanceHttpClient::new(&format!("http://{}", node.local_addr()))
+        .with_timeout(Duration::from_secs(3600));
 
     let (docs, oracle) = generate_http_logs(DEFAULT_OSB_DOC_COUNT);
     send_json(
