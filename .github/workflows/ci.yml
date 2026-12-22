@@ -29,6 +29,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Debug info of the whole test suite does not fit on the disk of a hosted runner.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   check:
@@ -39,6 +41,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
