@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -19,10 +19,10 @@ use quorix_common::QuorixError;
 use quorix_ml::{
     ActionType, AeadAlgorithm, BertConfig, BertWeights, CandleBertBackend, Connector,
     ConnectorAction, ConnectorConfig, ConnectorCredentials, ConnectorProtocol, ExecutionProvider,
-    HttpMethod, LocalBackendKind, LocalInferenceBackend, MicroBatchConfig, MockKmsProvider,
-    ModelTaskType, NodeRoleSet, PoolingStrategy, QuorixMlNeuralProvider, RemoteClientConfig,
-    RemoteConnectorClient, SecretRoleScope, SsrfPolicy, TokenizerConfig, WordPieceTokenizer,
-    cosine_similarity,
+    HttpMethod, LocalBackendKind, LocalInferenceBackend, MicroBatchConfig, MicroBatchScheduler,
+    MockKmsProvider, ModelTaskType, NodeRoleSet, PoolingStrategy, QuorixMlNeuralProvider,
+    RemoteClientConfig, RemoteConnectorClient, SecretRoleScope, SsrfPolicy, TokenizerConfig,
+    WordPieceTokenizer, cosine_similarity,
 };
 use quorix_search::quorix_query::{
     EmbeddingProvider, MatchOperator, MatchQuery, NeuralSparseQuery, Query, TotalHits,
@@ -489,11 +489,13 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
     );
 }
 
-struct CountingBackend {
-    batch_calls: Arc<AtomicUsize>,
+/// Answers no batch before `expected` requests are in the queue.
+struct WaitingBackend {
+    scheduler: OnceLock<Arc<MicroBatchScheduler>>,
+    expected: u64,
 }
 
-impl LocalInferenceBackend for CountingBackend {
+impl LocalInferenceBackend for WaitingBackend {
     fn task_type(&self) -> ModelTaskType {
         ModelTaskType::TextEmbedding
     }
@@ -507,7 +509,16 @@ impl LocalInferenceBackend for CountingBackend {
     }
 
     fn embed_dense(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, QuorixError> {
-        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        let guard = Instant::now() + Duration::from_secs(60);
+        while self.scheduler.wait().stats().total_requests < self.expected {
+            if Instant::now() > guard {
+                return Err(QuorixError::Internal {
+                    reason: "the documents are sent one after the other".to_owned(),
+                    caused_by: None,
+                });
+            }
+            std::thread::yield_now();
+        }
         Ok(texts
             .iter()
             .map(|t| vec![t.len() as f32, 1.0, 0.5, 0.25])
@@ -524,39 +535,26 @@ impl LocalInferenceBackend for CountingBackend {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn microbatched_64_doc_embed_coalesces_calls() {
+async fn documents_of_one_call_are_queued_together() {
     const N_DOCS: usize = 64;
-    let batch_calls = Arc::new(AtomicUsize::new(0));
-    let backend = Arc::new(CountingBackend {
-        batch_calls: Arc::clone(&batch_calls),
+    let backend = Arc::new(WaitingBackend {
+        scheduler: OnceLock::new(),
+        expected: N_DOCS as u64,
     });
-
-    let client = RemoteConnectorClient::new(RemoteClientConfig::default());
-    let bridge = Arc::new(QuorixMlNeuralProvider::new(client));
-    bridge
+    let bridge =
+        QuorixMlNeuralProvider::new(RemoteConnectorClient::new(RemoteClientConfig::default()));
+    let scheduler = bridge
         .register_local_model(
             "sim-dense",
-            backend,
-            MicroBatchConfig::default()
-                .with_max_batch_size(32)
-                .with_max_wait_ms(50)
-                .with_length_sort_enabled(false),
+            backend.clone(),
+            MicroBatchConfig::default().with_max_batch_size(32),
         )
         .expect("register sim model");
+    assert!(backend.scheduler.set(scheduler).is_ok());
 
-    let docs: Vec<String> = (0..N_DOCS)
-        .map(|i| format!("document number {i} about distributed search"))
-        .collect();
-
-    // Micro-batched 64-doc call (all submitted concurrently into MicroBatchScheduler).
-    let batched_out = bridge
-        .embed_dense("sim-dense", &docs)
-        .expect("batched embed");
-    let batched_calls = batch_calls.load(Ordering::Relaxed);
-
-    assert_eq!(batched_out.len(), N_DOCS);
-    assert!(
-        batched_calls < N_DOCS,
-        "expected coalesced micro-batches for {N_DOCS} docs, got {batched_calls} calls"
-    );
+    let docs: Vec<String> = (0..N_DOCS).map(|i| "x".repeat(i + 1)).collect();
+    let vectors = bridge.embed_dense("sim-dense", &docs).expect("embed");
+    let lengths: Vec<f32> = vectors.iter().map(|vector| vector[0]).collect();
+    let expected: Vec<f32> = docs.iter().map(|doc| doc.len() as f32).collect();
+    assert_eq!(lengths, expected, "every document gets its own vector");
 }

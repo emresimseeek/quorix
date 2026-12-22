@@ -269,7 +269,7 @@ impl QuorixObjectStore for DelayedPutStore {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replicas_ge_one_request_durability_archives_in_background_batches() {
     let clock = Arc::new(SimClock::new(1_700_000_000_000));
     let sim = Arc::new(SimObjectStore::with_seed(clock, 151));
