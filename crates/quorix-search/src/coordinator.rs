@@ -30,10 +30,10 @@ use crate::response::{CountResponse, SearchHitDocument, SearchResponse, SortValu
 use crate::sort::{
     SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels, compare_candidates,
     compare_id_to_key, compare_key_prefix, effective_sort_specs,
-    effective_sort_specs_with_shard_doc, extract_docvalue_fields, extract_requested_fields,
-    extract_script_fields, extract_window_sort_keys_deferring_ids, is_after_cursor,
-    is_fast_score_only_sort, is_id_sort_spec, normalize_search_after_missing_sentinels,
-    sort_needs_score, validate_search_after,
+    effective_sort_specs_with_shard_doc, extract_docvalue_fields, extract_script_fields,
+    extract_window_sort_keys_deferring_ids, is_after_cursor, is_fast_score_only_sort,
+    is_id_sort_spec, normalize_search_after_missing_sentinels, sort_needs_score,
+    validate_search_after,
 };
 use crate::source_filter::SourceProjector;
 use crate::tasks::{ACTION_SEARCH, TASK_TYPE_TRANSPORT, TaskRegistry, TaskSpec};
@@ -1400,12 +1400,11 @@ fn fetch_hits(
     let projector = SourceProjector::compile(&request.source_filter, sec)?;
 
     // Group winning doc_ids by segment for single batched `fetch_stored_sources` per segment.
-    let need_raw_source = !request.fields.is_empty()
-        || (!request.script_fields.is_empty()
-            && request
-                .script_fields
-                .values()
-                .any(|s| s.source.contains("_source")));
+    let need_raw_source = !request.script_fields.is_empty()
+        && request
+            .script_fields
+            .values()
+            .any(|s| s.source.contains("_source"));
     let mut fetched_sources: Vec<Option<Bytes>> = vec![None; winners.len()];
     let mut raw_sources_buf: Vec<Option<Bytes>> = vec![None; winners.len()];
     let hl_projector = if request.keep_full_source {
@@ -1477,21 +1476,22 @@ fn fetch_hits(
             )?;
         }
         if !request.derived.is_empty() && !request.fields.is_empty() {
+            let wanted: Vec<String> = request
+                .derived
+                .keys()
+                .filter(|name| {
+                    request
+                        .fields
+                        .iter()
+                        .any(|pattern| crate::sort::wildcard_field_match(pattern, name))
+                })
+                .cloned()
+                .collect();
             crate::derived::extract_derived_fields(
                 seg,
                 w.doc_id,
                 &request.derived,
-                &request.fields,
-                sec,
-                &mut fields,
-            )?;
-        }
-        if !request.fields.is_empty() {
-            extract_requested_fields(
-                seg,
-                w.doc_id,
-                &request.fields,
-                raw_sources_buf[pos].as_deref(),
+                &wanted,
                 sec,
                 &mut fields,
             )?;

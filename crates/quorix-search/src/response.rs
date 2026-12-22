@@ -96,6 +96,8 @@ pub enum FieldValue {
     Array(Vec<FieldValue>),
     /// Structured object value (e.g., `date_range`, `integer_range`, `geo_shape`).
     Object(BTreeMap<String, FieldValue>),
+    /// Structured object value that keeps the order of its entries.
+    Map(Vec<(String, FieldValue)>),
 }
 
 impl Serialize for FieldValue {
@@ -131,6 +133,14 @@ impl Serialize for FieldValue {
             }
             Self::Array(items) => items.serialize(serializer),
             Self::Object(map) => map.serialize(serializer),
+            Self::Map(entries) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
         }
     }
 }

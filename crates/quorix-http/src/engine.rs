@@ -7986,8 +7986,7 @@ impl SingleNodeEngine {
     }
 
     /// Adapts `request` to the index at `position`: alias filters, derived fields, field aliases and
-    /// the query rules of its mapping. The second value lists renamed `fields` entries as
-    /// (requested name, name in the mapping).
+    /// the query rules of its mapping.
     fn request_for_target(
         &self,
         scope: &SearchScope,
@@ -7995,14 +7994,13 @@ impl SingleNodeEngine {
         request: &SearchRequest,
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
-    ) -> QuorixResult<(SearchRequest, Vec<(String, String)>)> {
+    ) -> QuorixResult<SearchRequest> {
         let mut req = request.clone();
-        let mut renames = Vec::new();
         let (Some(name), Some(shard)) = (
             scope.indices.get(position),
             scope.snapshot.shards.get(position),
         ) else {
-            return Ok((req, renames));
+            return Ok(req);
         };
         req.index_name.clone_from(name);
         let filters = scope.filters_for(name);
@@ -8064,16 +8062,7 @@ impl SingleNodeEngine {
         if let Some(field) = &mut req.collapse {
             *field = resolve_field_alias(&mapping, field)?.to_owned();
         }
-        for field_pat in &mut req.fields {
-            if !field_pat.contains('*')
-                && let Ok(target) = resolve_field_alias(&mapping, field_pat)
-                && target != field_pat.as_str()
-            {
-                renames.push((field_pat.clone(), target.to_owned()));
-                *field_pat = target.to_owned();
-            }
-        }
-        Ok((req, renames))
+        Ok(req)
     }
 
     /// Executes a search over the pinned segments of `scope`. Every index runs the query adapted to
@@ -8091,10 +8080,8 @@ impl SingleNodeEngine {
         }
         let analyzers = self.analyzers_for_targets(&scope.indices);
         let mut groups = Vec::with_capacity(scope.indices.len().max(1));
-        let mut renames = Vec::with_capacity(scope.indices.len().max(1));
         for position in 0..scope.indices.len().max(1) {
-            let (mut req, fields) =
-                self.request_for_target(scope, position, request, &analyzers, sec)?;
+            let mut req = self.request_for_target(scope, position, request, &analyzers, sec)?;
             req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
             for clause in &mut req.rescore {
                 clause.query = self.rewrite_neural_for_search(&clause.query, false)?;
@@ -8103,7 +8090,6 @@ impl SingleNodeEngine {
                 segments: scope.segment_range(position),
                 request: req,
             });
-            renames.push(fields);
         }
         let mut response = self.coordinator.search_groups(
             &scope.snapshot.segments,
@@ -8115,18 +8101,6 @@ impl SingleNodeEngine {
         )?;
         let mut hit_indices = Vec::with_capacity(response.hits.len());
         for hit in &mut response.hits {
-            let owner = scope.snapshot.owners.get(hit.segment_index).copied();
-            for (alias_name, target_name) in
-                owner.and_then(|o| renames.get(o)).into_iter().flatten()
-            {
-                if request.fields.contains(target_name) {
-                    if let Some(vals) = hit.fields.get(target_name).cloned() {
-                        hit.fields.insert(alias_name.clone(), vals);
-                    }
-                } else if let Some(vals) = hit.fields.remove(target_name) {
-                    hit.fields.insert(alias_name.clone(), vals);
-                }
-            }
             let name = scope.index_of_segment(hit.segment_index);
             name.clone_into(&mut hit.index);
             hit_indices.push(name.to_owned());

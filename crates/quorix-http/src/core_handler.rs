@@ -1190,216 +1190,6 @@ fn validate_search_params(params: &BTreeMap<String, String>) -> QuorixResult<()>
     Ok(())
 }
 
-fn apply_field_formats(
-    hits: &mut [quorix_search::SearchHitDocument],
-    formats: &[(String, String)],
-) {
-    for hit in hits {
-        for (field, pattern) in formats {
-            if let Some(values) = hit.fields.get_mut(field) {
-                for val in values {
-                    if let quorix_search::FieldValue::Keyword(s) = val
-                        && let Some(formatted) = format_iso_date_with_pattern(s, pattern)
-                    {
-                        *s = formatted;
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct IsoDateParts {
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-    millis: u32,
-}
-
-fn parse_iso_date_parts(input: &str) -> Option<IsoDateParts> {
-    let s = input.trim();
-    let (neg, rest) = if let Some(stripped) = s.strip_prefix('-') {
-        (true, stripped)
-    } else if let Some(stripped) = s.strip_prefix('+') {
-        (false, stripped)
-    } else {
-        (false, s)
-    };
-    let (date_part, time_part) = rest.split_once('T').unwrap_or((rest, "00:00:00.000Z"));
-    let mut date_it = date_part.split('-');
-    let year_abs: i64 = date_it.next()?.parse().ok()?;
-    let month: u32 = date_it.next()?.parse().ok()?;
-    let day: u32 = date_it.next()?.parse().ok()?;
-    if date_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let year = if neg { -year_abs } else { year_abs };
-
-    // Strip trailing timezone indicator (`Z`, `+HH:MM`, `-HH:MM`).
-    let time_clean = time_part
-        .strip_suffix('Z')
-        .or_else(|| time_part.strip_suffix('z'))
-        .or_else(|| {
-            let bytes = time_part.as_bytes();
-            if bytes.len() >= 6
-                && (bytes[bytes.len() - 6] == b'+' || bytes[bytes.len() - 6] == b'-')
-            {
-                Some(&time_part[..bytes.len() - 6])
-            } else {
-                None
-            }
-        })
-        .unwrap_or(time_part);
-
-    let (hms, frac) = time_clean.split_once('.').unwrap_or((time_clean, ""));
-    let mut hms_it = hms.split(':');
-    let hour: u32 = hms_it.next()?.parse().ok()?;
-    let minute: u32 = hms_it.next().unwrap_or("0").parse().ok()?;
-    let second: u32 = hms_it.next().unwrap_or("0").parse().ok()?;
-    if hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let millis: u32 = if frac.is_empty() {
-        0
-    } else {
-        let mut digits = [b'0'; 3];
-        for (i, b) in frac.bytes().take(3).enumerate() {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            digits[i] = b;
-        }
-        std::str::from_utf8(&digits).ok()?.parse().ok()?
-    };
-
-    Some(IsoDateParts {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        millis,
-    })
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn format_iso_date_with_pattern(input: &str, pattern: &str) -> Option<String> {
-    use std::fmt::Write as _;
-    let p = parse_iso_date_parts(input)?;
-    if pattern == "epoch_millis" {
-        let days = days_from_civil(p.year, p.month, p.day);
-        let secs = days * 86_400
-            + i64::from(p.hour) * 3_600
-            + i64::from(p.minute) * 60
-            + i64::from(p.second);
-        let ms = secs * 1_000 + i64::from(p.millis);
-        return Some(ms.to_string());
-    }
-    if pattern == "epoch_second" {
-        let days = days_from_civil(p.year, p.month, p.day);
-        let secs = days * 86_400
-            + i64::from(p.hour) * 3_600
-            + i64::from(p.minute) * 60
-            + i64::from(p.second);
-        return Some(secs.to_string());
-    }
-
-    // Java `yyyy` prints year-of-era (`1 - year` for astronomical years <= 0).
-    let era_year = if p.year >= 1 { p.year } else { 1 - p.year };
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::with_capacity(pattern.len() + 4);
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' {
-            i += 1;
-            if i < chars.len() && chars[i] == '\'' {
-                out.push('\'');
-                i += 1;
-            } else {
-                while i < chars.len() {
-                    if chars[i] == '\'' {
-                        i += 1;
-                        if i < chars.len() && chars[i] == '\'' {
-                            out.push('\'');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                }
-            }
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && chars[i] == c {
-            i += 1;
-        }
-        let count = i - start;
-        match c {
-            'y' | 'u' => {
-                let y = if c == 'u' { p.year } else { era_year };
-                if count == 2 {
-                    let _ = write!(out, "{:02}", y.abs() % 100);
-                } else {
-                    let _ = write!(out, "{y:0count$}");
-                }
-            }
-            'M' => {
-                let _ = write!(out, "{:0count$}", p.month);
-            }
-            'd' => {
-                let _ = write!(out, "{:0count$}", p.day);
-            }
-            'H' => {
-                let _ = write!(out, "{:0count$}", p.hour);
-            }
-            'm' => {
-                let _ = write!(out, "{:0count$}", p.minute);
-            }
-            's' => {
-                let _ = write!(out, "{:0count$}", p.second);
-            }
-            'S' => match count {
-                1 => {
-                    let _ = write!(out, "{}", p.millis / 100);
-                }
-                2 => {
-                    let _ = write!(out, "{:02}", p.millis / 10);
-                }
-                _ => {
-                    let _ = write!(out, "{:03}", p.millis);
-                }
-            },
-            'Z' => out.push_str("+0000"),
-            'X' => out.push('Z'),
-            _ => {
-                for _ in 0..count {
-                    out.push(c);
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
 /// Whether `typed_keys` was requested (`?typed_keys` or `?typed_keys=true`).
 fn typed_keys_requested(params: &BTreeMap<String, String>) -> bool {
     params
@@ -1701,7 +1491,7 @@ fn active_search_pipeline(
 /// Request that reads the hits of `parsed`, with what highlighting and collapsing need.
 fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
     let mut request = parsed.request.clone();
-    request.keep_full_source = parsed.highlight.is_some();
+    request.keep_full_source = parsed.highlight.is_some() || !parsed.fetch_fields.is_empty();
     if let Some(collapse) = &parsed.collapse {
         request.collapse = Some(collapse.field.clone());
         if !request
@@ -1780,6 +1570,10 @@ impl SearchRun<'_> {
             engine.populate_inner_hits(scope, &request.query, &mut result, sec)?;
         }
         engine.populate_ignored_metadata(scope, &mut result, sec);
+        if !parsed.fetch_fields.is_empty() {
+            let skip = request.derived.keys().map(String::as_str).collect();
+            crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)?;
+        }
         engine.populate_matched_queries(scope, named_queries, &mut result, sec)?;
         let hit_count = result.response.hits.len();
         if result.hit_extras.len() < hit_count {
@@ -1837,9 +1631,6 @@ impl SearchRun<'_> {
                     );
                 }
             }
-        }
-        if !parsed.field_formats.is_empty() {
-            apply_field_formats(&mut result.response.hits, &parsed.field_formats);
         }
         result.omit_hit_id = request
             .stored_fields

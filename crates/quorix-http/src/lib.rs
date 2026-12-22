@@ -17,6 +17,7 @@ pub mod core_handler;
 pub mod data_stream_handler;
 mod durable_state;
 pub mod engine;
+mod fetch_fields;
 pub mod filter_path;
 pub mod handshake;
 pub mod indices_ops;

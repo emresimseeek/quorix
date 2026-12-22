@@ -61,8 +61,8 @@ pub struct ParsedSearch {
     pub seq_no_primary_term: bool,
     /// Per-index score boost multipliers (`indices_boost`).
     pub indices_boost: Vec<(String, f32)>,
-    /// Per-field format overrides from `fields: [{"field": ..., "format": ...}]`.
-    pub field_formats: Vec<(String, String)>,
+    /// Entries of the `fields` option with their optional formats.
+    pub(crate) fetch_fields: Vec<crate::fetch_fields::FieldAndFormat>,
     /// Optional `terminate_after` cap from body or URL parameter.
     pub terminate_after: Option<u64>,
     /// Parsed `suggest` section (body `suggest` plus the `suggest_*` URL parameters).
@@ -1153,7 +1153,7 @@ pub fn parse_search_request_with_limit(
     let mut version = false;
     let mut seq_no_primary_term = false;
     let mut indices_boost: Vec<(String, f32)> = Vec::new();
-    let mut field_formats: Vec<(String, String)> = Vec::new();
+    let mut fetch_fields: Vec<crate::fetch_fields::FieldAndFormat> = Vec::new();
     let mut terminate_after: Option<u64> = None;
     let mut suggest: Option<quorix_search::SuggestRequest> = None;
     let mut total_in_body = false;
@@ -1176,7 +1176,7 @@ pub fn parse_search_request_with_limit(
             &mut version,
             &mut seq_no_primary_term,
             &mut indices_boost,
-            &mut field_formats,
+            &mut fetch_fields,
             &mut terminate_after,
         )?;
         // `search_after` needs final `sort` specs; reparse its slot with the resolved sort.
@@ -1301,7 +1301,7 @@ pub fn parse_search_request_with_limit(
         version,
         seq_no_primary_term,
         indices_boost,
-        field_formats,
+        fetch_fields,
         terminate_after,
         suggest,
         suggest_only,
@@ -1323,7 +1323,7 @@ fn apply_body(
     version: &mut bool,
     seq_no_primary_term: &mut bool,
     indices_boost: &mut Vec<(String, f32)>,
-    field_formats: &mut Vec<(String, String)>,
+    fetch_fields: &mut Vec<crate::fetch_fields::FieldAndFormat>,
     terminate_after: &mut Option<u64>,
 ) -> QuorixResult<()> {
     for field in root.iter() {
@@ -1423,13 +1423,23 @@ fn apply_body(
                 };
                 for item in items.iter() {
                     match item {
-                        ArenaValue::Str(s) => request.fields.push((*s).to_owned()),
+                        ArenaValue::Str(s) => {
+                            request.fields.push((*s).to_owned());
+                            fetch_fields.push(crate::fetch_fields::FieldAndFormat {
+                                field: (*s).to_owned(),
+                                format: None,
+                            });
+                        }
                         ArenaValue::Object(obj) => {
                             if let Some(ArenaValue::Str(field)) = obj.get("field") {
                                 request.fields.push((*field).to_owned());
-                                if let Some(ArenaValue::Str(fmt)) = obj.get("format") {
-                                    field_formats.push(((*field).to_owned(), (*fmt).to_owned()));
-                                }
+                                fetch_fields.push(crate::fetch_fields::FieldAndFormat {
+                                    field: (*field).to_owned(),
+                                    format: match obj.get("format") {
+                                        Some(ArenaValue::Str(fmt)) => Some((*fmt).to_owned()),
+                                        _ => None,
+                                    },
+                                });
                             }
                         }
                         _ => return Err(parse_err("[fields] entries must be strings or objects")),

@@ -247,6 +247,12 @@ impl From<&FieldValue> for AsyncFieldValue {
                     .map(|(k, v)| (k.clone(), Self::from(v)))
                     .collect(),
             ),
+            FieldValue::Map(entries) => Self::Object(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Self::from(v)))
+                    .collect(),
+            ),
         }
     }
 }

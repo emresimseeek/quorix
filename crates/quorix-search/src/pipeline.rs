@@ -1379,7 +1379,7 @@ fn extract_collapse_key(hit: &SearchHitDocument, field: &str) -> Option<String> 
             FieldValue::Keyword(v) => v.clone(),
             FieldValue::GeoPoint { lat, lon } => format!("{lat},{lon}"),
             FieldValue::XyPoint { x, y } => format!("{x},{y}"),
-            FieldValue::Array(_) | FieldValue::Object(_) => {
+            FieldValue::Array(_) | FieldValue::Object(_) | FieldValue::Map(_) => {
                 sonic_rs::to_string(first).unwrap_or_default()
             }
         });
