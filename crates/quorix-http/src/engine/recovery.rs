@@ -65,6 +65,22 @@ impl SingleNodeEngine {
         ))
     }
 
+    /// Whether the copy of `uuid` is being recovered here: operations for it are only kept.
+    #[must_use]
+    pub fn is_recovering(&self, uuid: &IndexUuid) -> bool {
+        self.recoveries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(uuid)
+    }
+
+    /// The circuit breakers of the node, for callers that hold memory on behalf of requests
+    /// that come from other nodes.
+    #[must_use]
+    pub fn shared_breakers(&self) -> quorix_common::CircuitBreakerRegistry {
+        self.breaker_registry()
+    }
+
     // ----- target ---------------------------------------------------------------------------
 
     /// Starts the recovery of the copy of `metadata`. The copy that exists now (if any) is no
