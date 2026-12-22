@@ -313,6 +313,10 @@ impl FlsPolicy {
     /// An empty [`FlsPolicy::Include`] list fails closed and returns `false` for all fields.
     #[must_use]
     pub fn is_field_allowed(&self, field: &str) -> bool {
+        // Hidden bookkeeping fields (routing, nested paths) are no data of the user.
+        if field.starts_with("_quorix_") {
+            return true;
+        }
         let covered = |patterns: &[String]| {
             path_and_parents(field)
                 .any(|path| patterns.iter().any(|p| field_pattern_match(p, path)))
@@ -905,6 +909,9 @@ mod tests {
         assert!(empty_include.is_active());
         assert!(!empty_include.is_field_allowed("id"));
         assert!(!empty_include.is_field_allowed(""));
+        // The hidden fields of the engine stay readable so that nested and join queries work.
+        assert!(empty_include.is_field_allowed("_quorix_nested_path"));
+        assert!(!empty_include.is_field_allowed("quorix"));
 
         let include = FlsPolicy::Include(vec![
             "public.*".to_owned(),

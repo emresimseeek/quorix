@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{BitsetView, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, ScopedIdIndex, SegmentReader};
 use quorix_vector::{FilteredSearchParams, RadialConstraint};
 use roaring::RoaringBitmap;
@@ -26,6 +26,10 @@ use crate::dsl::{
     Query,
 };
 use crate::exec::{QueryExecOptions, QueryExecutionStats};
+
+mod resolve;
+pub use resolve::JoinInnerHits;
+pub(crate) use resolve::{resolve_has_child, resolve_has_parent};
 
 /// Separator between child relation name and parent document id in OpenSearch join field values.
 pub const JOIN_RELATION_SEPARATOR: char = '#';
@@ -475,7 +479,10 @@ fn parse_relations_json(input: &[u8]) -> QuorixResult<BTreeMap<String, Vec<Strin
 /// Per-segment join field values for live, DLS-permitted documents.
 struct SegmentJoinState {
     join_field: Option<String>,
+    /// `relation` of a document without a parent and `relation#parent id` of a document with one.
     values: HashMap<u32, String>,
+    /// Relation of the parent that the `#` part of a value belongs to.
+    parent_relation: HashMap<u32, String>,
 }
 
 fn resolve_join_field(
@@ -500,20 +507,15 @@ fn resolve_join_field(
     None
 }
 
-fn load_join_state(
+/// First keyword of every live document that has one in the field `fid`.
+fn read_keyword_column(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
-) -> QuorixResult<SegmentJoinState> {
-    let Some((name, fid)) = resolve_join_field(segment, sec) else {
-        return Ok(SegmentJoinState {
-            join_field: None,
-            values: HashMap::new(),
-        });
-    };
+    fid: quorix_common::FieldId,
+) -> QuorixResult<HashMap<u32, String>> {
     let live = segment.effective_live_docs(sec);
     let max_doc = live.max_doc();
     let mut values = HashMap::new();
-
     if let Some(dv) = segment.doc_values(fid, sec)
         && dv.raw_column_kind() == ColumnKind::SortedKeyword
     {
@@ -537,10 +539,7 @@ fn load_join_state(
             };
             doc = next;
         }
-        return Ok(SegmentJoinState {
-            join_field: Some(name),
-            values,
-        });
+        return Ok(values);
     }
 
     // Fallback: decode keyword terms from the inverted index postings.
@@ -568,11 +567,76 @@ fn load_join_state(
             }
         }
     }
+    Ok(values)
+}
+
+fn load_join_state(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> QuorixResult<SegmentJoinState> {
+    let Some((name, fid)) = resolve_join_field(segment, sec) else {
+        return Ok(SegmentJoinState {
+            join_field: None,
+            values: HashMap::new(),
+            parent_relation: HashMap::new(),
+        });
+    };
+    let relations = read_keyword_column(segment, sec, fid)?;
+    let mut values = HashMap::with_capacity(relations.len());
+    let mut parent_relation = HashMap::new();
+
+    // Link fields `<join field>#<parent relation>`: the parent id of a child, the own id of a parent.
+    let prefix = format!("{name}#");
+    let mut link_names: Vec<String> = segment
+        .scoped_field_names(sec)
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    link_names.sort();
+    let mut parent_link: HashMap<u32, (String, String)> = HashMap::new();
+    for link in &link_names {
+        let Some(link_fid) = segment.field_id_by_name(link, sec) else {
+            continue;
+        };
+        let owner = &link[prefix.len()..];
+        for (doc, id) in read_keyword_column(segment, sec, link_fid)? {
+            if relations.get(&doc).is_some_and(|r| r != owner) {
+                parent_link.insert(doc, (owner.to_owned(), id));
+            }
+        }
+    }
+    for (doc, relation) in relations {
+        // A value that already carries its parent (`answer#1`) is kept as it is.
+        if relation.contains(JOIN_RELATION_SEPARATOR) {
+            values.insert(doc, relation);
+        } else if let Some((owner, id)) = parent_link.remove(&doc) {
+            values.insert(doc, format!("{relation}{JOIN_RELATION_SEPARATOR}{id}"));
+            parent_relation.insert(doc, owner);
+        } else {
+            values.insert(doc, relation);
+        }
+    }
 
     Ok(SegmentJoinState {
         join_field: Some(name),
         values,
+        parent_relation,
     })
+}
+
+/// Relation name of a join value (`answer` and `answer#1` are both `answer`).
+fn relation_of(raw: &str) -> &str {
+    raw.split_once(JOIN_RELATION_SEPARATOR)
+        .map_or(raw, |(r, _)| r)
+}
+
+/// `true` when `doc` has the relation `wanted` (or when nothing is wanted).
+fn is_relation_of(state: &SegmentJoinState, doc: u32, wanted: Option<&String>) -> bool {
+    match (wanted, state.values.get(&doc)) {
+        (Some(wanted), Some(raw)) => relation_of(raw) == wanted,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
 fn id_lookup(segment: &dyn SegmentReader, sec: &SecurityContext, id: &str) -> Option<u32> {
@@ -600,6 +664,22 @@ fn owning_parent_doc(
     };
     let parent = id_lookup(segment, sec, parent_id)?;
     (parent != doc_id && live.is_live(parent)).then_some(parent)
+}
+
+/// Parent score of a `nested` query: Lucene adds and averages the child scores in `f64` and
+/// narrows once.
+fn aggregate_nested_scores(mode: NestedScoreMode, children: &[(u32, f32)]) -> f32 {
+    match mode {
+        NestedScoreMode::Sum | NestedScoreMode::Avg if !children.is_empty() => {
+            let sum: f64 = children.iter().map(|(_, s)| f64::from(*s)).sum();
+            if matches!(mode, NestedScoreMode::Avg) {
+                (sum / children.len() as f64) as f32
+            } else {
+                sum as f32
+            }
+        }
+        _ => aggregate_child_scores(mode, children),
+    }
 }
 
 fn aggregate_child_scores(mode: NestedScoreMode, children: &[(u32, f32)]) -> f32 {
@@ -661,6 +741,33 @@ fn eval_inner_query(
 
 type ParentChildGroups = Vec<(u32, Vec<(u32, f32)>)>;
 
+/// Hidden keyword field that names the nested path of every nested document.
+pub const NESTED_PATH_FIELD: &str = "_quorix_nested_path";
+
+/// The documents of the nested path `path` in `segment`; `None` for a segment written before the
+/// documents carried their path, which tells the nesting depth only.
+///
+/// # Errors
+/// Returns an error when the posting list cannot be read.
+pub fn nested_path_bitset(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    path: &str,
+) -> QuorixResult<Option<quorix_common::FixedBitset>> {
+    let Some(fid) = segment.field_id_by_name(NESTED_PATH_FIELD, sec) else {
+        return Ok(None);
+    };
+    let max_doc = segment.effective_live_docs(sec).max_doc();
+    let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(match dict.seek_exact(path.as_bytes())? {
+        Some(meta) => postings.term_bitset(meta.to_term_posting_meta(), max_doc)?,
+        None => quorix_common::FixedBitset::new_empty(max_doc),
+    }))
+}
+
 fn nested_level_for_path(path: &str) -> usize {
     path.split('.').count().saturating_sub(1)
 }
@@ -678,7 +785,7 @@ fn eval_nested_query_scores(
     let mut out: Vec<(u32, f32)> = groups
         .into_iter()
         .map(|(parent, children)| {
-            let score = aggregate_child_scores(q.score_mode, &children) * q.boost;
+            let score = aggregate_nested_scores(q.score_mode, &children) * q.boost;
             (parent, score)
         })
         .collect();
@@ -798,26 +905,14 @@ fn nested_match_groups_mode(
     climb_to_root: bool,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<ParentChildGroups> {
+    // The mapping has been checked before the search runs: a segment without nested documents,
+    // or with fewer levels than the mapping, has no document under the path.
     let Some(bj) = segment.block_join(sec) else {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("failed to find nested object under path [{}]", q.path),
-        });
+        return Ok(Vec::new());
     };
     let depth = nested_level_for_path(&q.path);
     if depth >= bj.level_count() {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "failed to find nested object under path [{}] (available levels={})",
-                q.path,
-                bj.level_count()
-            ),
-        });
+        return Ok(Vec::new());
     }
     let Some(parent_bits) = bj.parent_bitset(depth) else {
         return Ok(Vec::new());
@@ -894,6 +989,9 @@ fn nested_match_groups_mode(
         return Ok(groups);
     }
     let inner = eval_inner_query_contextual(&q.query, segment, sec, analyzers, bm25, stats)?;
+    // Documents one level deeper than `path` sit in the same block and are not its children.
+    let deeper = bj.parent_bitset(depth + 1);
+    let on_path = nested_path_bitset(segment, sec, &q.path)?;
     let root_bits = if climb_to_root {
         bj.parent_bitset(0)
     } else {
@@ -901,7 +999,10 @@ fn nested_match_groups_mode(
     };
     let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
     for (child_doc, score) in inner {
-        if !live.is_live(child_doc) {
+        if !live.is_live(child_doc)
+            || deeper.as_ref().is_some_and(|d| !d.is_parent(child_doc))
+            || on_path.as_ref().is_some_and(|p| !p.contains(child_doc))
+        {
             continue;
         }
         let Some(mut parent_doc) = parent_bits.next_set_bit(child_doc) else {
@@ -1004,6 +1105,13 @@ fn has_child_match_groups(
             if parent_doc == child_doc || !live.is_live(parent_doc) {
                 continue;
             }
+            if !is_relation_of(
+                &join_state,
+                parent_doc,
+                join_state.parent_relation.get(&child_doc),
+            ) {
+                continue;
+            }
             groups
                 .entry(parent_doc)
                 .or_default()
@@ -1083,9 +1191,7 @@ fn has_parent_matches(
             let Some(raw) = join_state.values.get(&doc) else {
                 continue;
             };
-            if let Some(JoinFieldValue::Parent { relation }) = parse_join_field_value(raw)
-                && relation == q.parent_type
-            {
+            if relation_of(raw) == q.parent_type {
                 matched_parents.insert(doc, score);
             }
         }
@@ -1123,6 +1229,13 @@ fn has_parent_matches(
             } else {
                 continue;
             };
+            if join_state
+                .parent_relation
+                .get(&child_doc)
+                .is_some_and(|r| *r != q.parent_type)
+            {
+                continue;
+            }
             if let Some(&parent_score) = matched_parents.get(&parent_doc) {
                 out.push((child_doc, parent_doc, parent_score));
             }
@@ -1263,7 +1376,7 @@ pub(crate) fn eval_nested_window(
         }
         out_mask.set(rel);
         if needs_score {
-            let agg = aggregate_child_scores(q.score_mode, &children);
+            let agg = aggregate_nested_scores(q.score_mode, &children);
             out_scores.0[rel] += agg * q.boost;
         }
     }
@@ -1285,6 +1398,18 @@ pub(crate) fn eval_has_child_window(
     out_scores: &mut ScoreBuffer,
     stats: &mut QueryExecutionStats,
 ) -> QuorixResult<()> {
+    if let Some(resolved) = &q.resolved {
+        for (parent_doc, score) in resolve::resolved_in_window(resolved, segment, base_doc) {
+            let rel = (parent_doc - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                out_mask.set(rel);
+                if needs_score {
+                    out_scores.0[rel] += score * q.boost;
+                }
+            }
+        }
+        return Ok(());
+    }
     let groups = has_child_match_groups(q, segment, sec, analyzers, bm25, Some(stats))?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (parent_doc, children) in groups {
@@ -1297,7 +1422,11 @@ pub(crate) fn eval_has_child_window(
         }
         out_mask.set(rel);
         if needs_score {
-            let agg = aggregate_child_scores(q.score_mode, &children);
+            let agg = if matches!(q.score_mode, NestedScoreMode::None) {
+                1.0
+            } else {
+                aggregate_child_scores(q.score_mode, &children)
+            };
             out_scores.0[rel] += agg * q.boost;
         }
     }
@@ -1319,6 +1448,19 @@ pub(crate) fn eval_has_parent_window(
     out_scores: &mut ScoreBuffer,
     stats: &mut QueryExecutionStats,
 ) -> QuorixResult<()> {
+    if let Some(resolved) = &q.resolved {
+        for (child_doc, parent_score) in resolve::resolved_in_window(resolved, segment, base_doc) {
+            let rel = (child_doc - base_doc) as usize;
+            if active_mask.is_set(rel) {
+                out_mask.set(rel);
+                if needs_score {
+                    let score = if q.score { parent_score } else { 1.0 };
+                    out_scores.0[rel] += score * q.boost;
+                }
+            }
+        }
+        return Ok(());
+    }
     let matches = has_parent_matches(q, segment, sec, analyzers, bm25, Some(stats))?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (child_doc, _parent_doc, parent_score) in matches {
@@ -1514,9 +1656,9 @@ pub struct PreparedInnerHit<'a> {
     segment: &'a dyn SegmentReader,
     sec: &'a SecurityContext,
     by_hit: HashMap<u32, Vec<(u32, f32)>>,
-    /// Parent id of every child document (`has_child` only).
-    routing: HashMap<u32, String>,
     depth: usize,
+    /// The documents of every nested path on the way to the inner hits path.
+    path_sets: Vec<quorix_common::FixedBitset>,
 }
 
 impl<'a> PreparedInnerHit<'a> {
@@ -1532,8 +1674,8 @@ impl<'a> PreparedInnerHit<'a> {
             segment,
             sec,
             by_hit: HashMap::new(),
-            routing: HashMap::new(),
             depth: 0,
+            path_sets: Vec::new(),
         };
         match &def.kind {
             InnerHitKind::Nested { path } => {
@@ -1546,81 +1688,46 @@ impl<'a> PreparedInnerHit<'a> {
                     boost: 1.0,
                 };
                 prepared.depth = nested_level_for_path(path);
-                // Documents of other nested paths sit in the same blocks; the documents that have
-                // fields under `path` are the ones of this path.
-                let on_path: HashSet<u32> = if matches!(def.query, Query::Knn(_)) {
-                    HashSet::new()
-                } else {
-                    eval_inner_query(
-                        segment,
-                        &Query::Exists(crate::dsl::ExistsQuery {
-                            field: path.clone(),
-                            boost: 1.0,
-                        }),
-                        sec,
-                        analyzers,
-                        bm25,
-                        None,
-                    )?
-                    .into_iter()
-                    .map(|(doc, _)| doc)
-                    .collect()
-                };
+                let mut prefix = String::new();
+                for part in path.split('.') {
+                    if !prefix.is_empty() {
+                        prefix.push('.');
+                    }
+                    prefix.push_str(part);
+                    if let Some(set) = nested_path_bitset(segment, sec, &prefix)? {
+                        prepared.path_sets.push(set);
+                    }
+                }
+                let bj = segment.block_join(sec);
                 for (parent, children) in
                     nested_match_groups_mode(&nested, segment, sec, analyzers, bm25, false, None)?
                 {
-                    let children: Vec<(u32, f32)> = children
-                        .into_iter()
-                        .filter(|(doc, _)| on_path.is_empty() || on_path.contains(doc))
-                        .collect();
-                    if !children.is_empty() {
-                        prepared.by_hit.insert(parent, children);
+                    if children.is_empty() {
+                        continue;
                     }
-                }
-            }
-            InnerHitKind::HasChild { relation } => {
-                let has_child = HasChildQuery {
-                    type_name: relation.clone(),
-                    query: Box::new(def.query.clone()),
-                    score_mode: NestedScoreMode::None,
-                    min_children: 0,
-                    max_children: None,
-                    ignore_unmapped: true,
-                    inner_hits: None,
-                    boost: 1.0,
-                };
-                prepared.by_hit =
-                    has_child_match_groups(&has_child, segment, sec, analyzers, bm25, None)?
-                        .into_iter()
-                        .collect();
-                let join_state = load_join_state(segment, sec)?;
-                for (doc, raw) in join_state.values {
-                    if let Some(JoinFieldValue::Child { parent_id, .. }) =
-                        parse_join_field_value(&raw)
-                    {
-                        prepared.routing.insert(doc, parent_id.to_owned());
+                    // A hit that sits above `parent` owns the documents below it as well.
+                    if let Some(bj) = bj.as_ref() {
+                        for level in 0..prepared.depth {
+                            if let Some(owner) = bj
+                                .parent_bitset(level)
+                                .and_then(|pb| pb.next_set_bit(parent))
+                                .filter(|&owner| owner != parent)
+                            {
+                                prepared
+                                    .by_hit
+                                    .entry(owner)
+                                    .or_default()
+                                    .extend(children.iter().copied());
+                            }
+                        }
                     }
+                    prepared.by_hit.insert(parent, children);
+                }
+                for children in prepared.by_hit.values_mut() {
+                    children.sort_by_key(|(doc, _)| *doc);
                 }
             }
-            InnerHitKind::HasParent { relation } => {
-                let has_parent = HasParentQuery {
-                    parent_type: relation.clone(),
-                    query: Box::new(def.query.clone()),
-                    score: false,
-                    ignore_unmapped: true,
-                    inner_hits: None,
-                    boost: 1.0,
-                };
-                for (child, parent, score) in
-                    has_parent_matches(&has_parent, segment, sec, analyzers, bm25, None)?
-                {
-                    prepared
-                        .by_hit
-                        .entry(child)
-                        .or_default()
-                        .push((parent, score));
-                }
-            }
+            InnerHitKind::HasChild { .. } | InnerHitKind::HasParent { .. } => {}
         }
         Ok(prepared)
     }
@@ -1631,16 +1738,10 @@ impl<'a> PreparedInnerHit<'a> {
         self.by_hit.get(&doc).map_or(&[], Vec::as_slice)
     }
 
-    /// `_routing` of a child document: the id of its parent.
-    #[must_use]
-    pub fn routing(&self, doc: u32) -> Option<&str> {
-        self.routing.get(&doc).map(String::as_str)
-    }
-
     /// Position of the nested document `doc` at every nesting level, outermost first.
     #[must_use]
     pub fn nested_offsets(&self, doc: u32) -> Vec<u32> {
-        nested_offsets(self.segment, self.sec, doc, self.depth)
+        nested_offsets_in(self.segment, self.sec, doc, self.depth, &self.path_sets)
     }
 }
 
@@ -1652,6 +1753,18 @@ pub fn nested_offsets(
     sec: &SecurityContext,
     doc: u32,
     depth: usize,
+) -> Vec<u32> {
+    nested_offsets_in(segment, sec, doc, depth, &[])
+}
+
+/// As [`nested_offsets`], counting only the siblings of the same nested path; `path_sets` holds
+/// the documents of each path on the way to `doc`.
+fn nested_offsets_in(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    doc: u32,
+    depth: usize,
+    path_sets: &[quorix_common::FixedBitset],
 ) -> Vec<u32> {
     let mut offsets = vec![0_u32; depth + 1];
     let Some(bj) = segment.block_join(sec) else {
@@ -1688,7 +1801,10 @@ pub fn nested_offsets(
             .checked_sub(1)
             .and_then(|d| pb.prev_set_bit(d))
             .map_or(root_start, |prev| (prev + 1).max(root_start));
-        offsets[level] = (start..current).filter(|&d| depth_of(d) == level).count() as u32;
+        let same_path = path_sets.iter().find(|set| set.contains(current));
+        offsets[level] = (start..current)
+            .filter(|&d| depth_of(d) == level && same_path.is_none_or(|set| set.contains(d)))
+            .count() as u32;
         let Some(parent) = pb.next_set_bit(current) else {
             break;
         };

@@ -880,6 +880,45 @@ impl KnnVectorConfig {
     }
 }
 
+/// Relations of a `join` field: `(parent, children)` in the order of the mapping, the children of
+/// a parent in the order OpenSearch lists them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct JoinConfig {
+    /// `eager_global_ordinals` of the field (default `true`).
+    pub eager_global_ordinals: bool,
+    /// `parent -> children`.
+    pub relations: Vec<(String, Vec<String>)>,
+}
+
+impl Default for JoinConfig {
+    fn default() -> Self {
+        Self {
+            eager_global_ordinals: true,
+            relations: Vec::new(),
+        }
+    }
+}
+
+impl JoinConfig {
+    /// Children of `parent`, if it is a parent relation.
+    #[must_use]
+    pub fn children_of(&self, parent: &str) -> Option<&[String]> {
+        self.relations
+            .iter()
+            .find(|(p, _)| p == parent)
+            .map(|(_, c)| c.as_slice())
+    }
+
+    /// Parent relation of `child`, if it is a child relation.
+    #[must_use]
+    pub fn parent_of(&self, child: &str) -> Option<&str> {
+        self.relations
+            .iter()
+            .find(|(_, c)| c.iter().any(|n| n == child))
+            .map(|(p, _)| p.as_str())
+    }
+}
+
 /// Mapping definition for a single field and its canonical alphabetically ordered sub-fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldMapping {
@@ -941,6 +980,9 @@ pub struct FieldMapping {
     /// Optional `knn_vector` mapping configuration (engine, space type, data type, mode, method).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knn: Option<KnnVectorConfig>,
+    /// Relations of a `join` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<JoinConfig>,
     /// Multi-fields or nested child fields in canonical alphabetical order.
     #[serde(default)]
     pub sub_fields: BTreeMap<String, FieldMapping>,
@@ -978,7 +1020,6 @@ impl FieldMapping {
                     | FieldType::IpRange
                     | FieldType::GeoShape
                     | FieldType::XyShape
-                    | FieldType::Join
                     | FieldType::RankFeature
                     | FieldType::RankFeatures
             ),
@@ -998,6 +1039,7 @@ impl FieldMapping {
             null_value: None,
             copy_to: Vec::new(),
             knn: None,
+            join: None,
             sub_fields: BTreeMap::new(),
         }
     }
@@ -1168,6 +1210,7 @@ impl PartialEq for FieldMapping {
             && self.null_value == other.null_value
             && self.copy_to == other.copy_to
             && self.knn == other.knn
+            && self.join == other.join
             && self.sub_fields == other.sub_fields
     }
 }
@@ -1205,6 +1248,7 @@ impl Ord for FieldMapping {
             .then_with(|| self.null_value.cmp(&other.null_value))
             .then_with(|| self.copy_to.cmp(&other.copy_to))
             .then_with(|| self.knn.cmp(&other.knn))
+            .then_with(|| self.join.cmp(&other.join))
             .then_with(|| self.sub_fields.cmp(&other.sub_fields))
     }
 }
@@ -4130,6 +4174,13 @@ fn merge_field_mapping(
                 mutated = true;
             }
         }
+    }
+
+    if let Some(join) = incoming.join.as_ref()
+        && merged.join.as_ref() != Some(join)
+    {
+        merged.join = Some(join.clone());
+        mutated = true;
     }
 
     for (sub_name, sub_incoming) in &incoming.sub_fields {

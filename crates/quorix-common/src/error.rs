@@ -516,6 +516,11 @@ pub enum QuorixError {
         /// What is wrong.
         reason: String,
     },
+    /// An operation that the target does not support (`500`, `unsupported_operation_exception`).
+    UnsupportedOperation {
+        /// What is wrong.
+        reason: String,
+    },
     /// In-flight request or task was cancelled (`400`, `task_cancelled_exception`).
     TaskCancelled {
         /// Cancellation reason.
@@ -616,7 +621,8 @@ impl QuorixError {
             | Self::Io { .. }
             | Self::Search { .. }
             | Self::Generic { .. }
-            | Self::IllegalState { .. } => 500,
+            | Self::IllegalState { .. }
+            | Self::UnsupportedOperation { .. } => 500,
             Self::UnavailableShards { .. }
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::NotLeader { .. }
@@ -655,6 +661,7 @@ impl QuorixError {
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
             Self::IllegalState { .. } => "illegal_state_exception",
+            Self::UnsupportedOperation { .. } => "unsupported_operation_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
@@ -694,6 +701,7 @@ impl QuorixError {
             | Self::Search { reason }
             | Self::Generic { reason }
             | Self::IllegalState { reason }
+            | Self::UnsupportedOperation { reason }
             | Self::TaskCancelled { reason }
             | Self::Timeout { reason }
             | Self::AggregationExecution { reason }
@@ -834,6 +842,7 @@ impl QuorixError {
             | Self::Search { .. }
             | Self::Generic { .. }
             | Self::IllegalState { .. }
+            | Self::UnsupportedOperation { .. }
             | Self::TaskCancelled { .. }
             | Self::Timeout { .. }
             | Self::AggregationExecution { .. }

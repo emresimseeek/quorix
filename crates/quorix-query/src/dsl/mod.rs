@@ -19,10 +19,10 @@ pub use ast::{
     MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams,
     NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query,
     QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
-    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction,
-    ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery, SimpleQueryStringFlags,
-    SimpleQueryStringQuery, SliceQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery,
-    WildcardQuery, ZeroTermsQuery, contains_hybrid,
+    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin,
+    ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
+    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, TermQuery, TermValue, TermsQuery,
+    TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
 };
 pub use parser::{
     MAX_QUERY_DEPTH, parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,

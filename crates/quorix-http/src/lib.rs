@@ -33,12 +33,14 @@ pub mod ingestion_handler;
 mod inner_hits;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub mod ism_live_backend;
+mod join_field;
 pub mod json_out;
 pub mod knn_handler;
 mod lucene_string;
 pub mod metrics_handler;
 pub mod ml_handler;
 pub mod mustache;
+mod nested_split;
 pub mod neural_handler;
 pub mod otlp_tracer;
 pub mod params;

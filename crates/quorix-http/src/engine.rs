@@ -577,6 +577,8 @@ pub struct DocSnapshot {
     pub primary_term: u64,
     /// Raw canonical UTF-8 JSON `_source`.
     pub source: Bytes,
+    /// `_routing` a document of a join index was written with.
+    pub routing: Option<String>,
 }
 
 /// `POST /{index}/_update/{id}` request payload (raw JSON sub-objects).
@@ -902,6 +904,7 @@ const LIVE_DOCS_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) struct PendingDoc {
     pub(crate) source: Bytes,
+    pub(crate) routing: Option<String>,
 }
 
 pub(crate) struct SegmentEntry {
@@ -1143,6 +1146,8 @@ pub(crate) struct ShardState {
     pub(crate) commit_pending: bool,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
+    /// Routing of the write that holds the shard lock; join indices keep it with the document.
+    pub(crate) routing_hint: Option<String>,
 }
 
 pub(crate) struct IndexShard {
@@ -3806,6 +3811,7 @@ impl SingleNodeEngine {
                 durable_seq_floor: -1,
                 commit_pending: false,
                 last_live_docs_commit: Instant::now(),
+                routing_hint: None,
             }),
             readers,
             has_unrefreshed_writes: std::sync::atomic::AtomicBool::new(false),
@@ -6412,6 +6418,9 @@ impl SingleNodeEngine {
             Arc::clone(&state.metadata)
         };
         let mapping = shard.mapping_snapshot.load_full();
+        if crate::join_field::join_field(&mapping).is_some() {
+            return Ok(None);
+        }
         let registry = shard
             .registry
             .read()
@@ -6515,6 +6524,7 @@ impl SingleNodeEngine {
                             out.id.clone(),
                             PendingDoc {
                                 source: shared.slice(range),
+                                routing: None,
                             },
                         );
                     }
@@ -6927,7 +6937,13 @@ impl SingleNodeEngine {
                 };
                 let mut guard = Self::lock(&target_shard);
                 self.check_write_allowed(&guard.metadata)?;
+                crate::join_field::check_routing(
+                    &guard.metadata.mapping,
+                    write_bytes,
+                    opts.routing.as_deref(),
+                )?;
                 let defer_wal = wal_batch.is_some();
+                guard.routing_hint.clone_from(&opts.routing);
                 let outcome = self.write_locked_inner(
                     &target_shard,
                     &mut guard,
@@ -7153,10 +7169,11 @@ impl SingleNodeEngine {
         persist_wal: bool,
         forced_seq_no: Option<SeqNo>,
     ) -> QuorixResult<WriteOutcome> {
+        let routing = state.routing_hint.take();
         // 1. Dynamic / strict mapping preparation.
         let has_nested = mapping_has_nested_fields(&state.metadata.mapping);
         let (parent_canonical_owned, extracted_nested_children) = if has_nested {
-            split_nested_document_json(canonical, &state.metadata.mapping)
+            crate::nested_split::split_nested_document(canonical, &state.metadata.mapping)
         } else {
             (None, Vec::new())
         };
@@ -7171,15 +7188,13 @@ impl SingleNodeEngine {
                 &mut state.scratch,
             )
             .map_err(normalize_mapping_limit_error)?;
-        let mut prepared_nested: Vec<(Vec<u8>, PreparedDocument<'static>)> =
+        let mut prepared_nested: Vec<(Vec<u8>, u8, String, PreparedDocument<'static>)> =
             Vec::with_capacity(extracted_nested_children.len());
-        for (nested_path, child_raw) in extracted_nested_children {
-            let mut wrapped = Vec::with_capacity(nested_path.len() + child_raw.len() + 6);
-            wrapped.extend_from_slice(b"{\"");
-            wrapped.extend_from_slice(nested_path.as_bytes());
-            wrapped.extend_from_slice(b"\":");
-            wrapped.extend_from_slice(&child_raw);
-            wrapped.push(b'}');
+        for part in extracted_nested_children {
+            let wrapped = crate::nested_split::wrap_in_path(
+                &part.path,
+                part.own.as_deref().unwrap_or(&part.source),
+            );
             let child_prep = MappingEngine::new()
                 .prepare_document_with_scratch_and_settings(
                     &shard.name,
@@ -7190,7 +7205,7 @@ impl SingleNodeEngine {
                     &mut state.scratch,
                 )
                 .map_err(normalize_mapping_limit_error)?;
-            prepared_nested.push((child_raw, child_prep.into_owned()));
+            prepared_nested.push((part.source, part.depth, part.path, child_prep.into_owned()));
         }
         if let Some(group) = prepared.discovered_delta.clone() {
             let delta = PutMappingDelta::new(shard.uuid, vec![group]);
@@ -7255,7 +7270,32 @@ impl SingleNodeEngine {
         };
         let doc_id_string = doc_id.to_id_string();
         let pool = Arc::clone(&shard.pool);
+        let join_values =
+            crate::join_field::join_values(&state.metadata.mapping, canonical, &doc_id_string)?;
         let mut fields = resolve_dwpt_fields(&shard.registry, &prepared);
+        if let Some(join) = &join_values {
+            fields.retain(|(_, name, _)| *name != join.field.as_str());
+            let mut registry = shard.registry.write().unwrap_or_else(|p| p.into_inner());
+            fields.push((
+                registry.get_or_assign(&join.field),
+                join.field.as_str(),
+                DwptFieldValue::Keyword(join.relation.as_str()),
+            ));
+            for (link, value) in &join.links {
+                fields.push((
+                    registry.get_or_assign(link),
+                    link.as_str(),
+                    DwptFieldValue::Keyword(value.as_str()),
+                ));
+            }
+            if let Some(routing) = routing.as_deref() {
+                fields.push((
+                    registry.get_or_assign(crate::join_field::ROUTING_FIELD),
+                    crate::join_field::ROUTING_FIELD,
+                    DwptFieldValue::Keyword(routing),
+                ));
+            }
+        }
         if has_nested {
             let root_fid = shard
                 .registry
@@ -7264,15 +7304,31 @@ impl SingleNodeEngine {
                 .get_or_assign(QUORIX_ROOT_FIELD);
             fields.push((root_fid, QUORIX_ROOT_FIELD, DwptFieldValue::Keyword("1")));
         }
+        let path_fid = (!prepared_nested.is_empty()).then(|| {
+            shard
+                .registry
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_assign(quorix_query::NESTED_PATH_FIELD)
+        });
         let nested_field_vecs: Vec<Vec<(FieldId, &str, DwptFieldValue<'_>)>> = prepared_nested
             .iter()
-            .map(|(_, child_prep)| resolve_dwpt_fields(&shard.registry, child_prep))
+            .map(|(_, _, path, child_prep)| {
+                let mut fields = resolve_dwpt_fields(&shard.registry, child_prep);
+                if let Some(fid) = path_fid {
+                    fields.push((
+                        fid,
+                        quorix_query::NESTED_PATH_FIELD,
+                        DwptFieldValue::Keyword(path.as_str()),
+                    ));
+                }
+                fields
+            })
             .collect();
-        #[allow(clippy::type_complexity)]
-        let nested_slices: Vec<(&[u8], &[(FieldId, &str, DwptFieldValue<'_>)])> = prepared_nested
+        let nested_slices: Vec<quorix_index::dwpt::NestedChild<'_>> = prepared_nested
             .iter()
             .zip(nested_field_vecs.iter())
-            .map(|((raw, _), fvec)| (raw.as_slice(), fvec.as_slice()))
+            .map(|((raw, depth, _, _), fvec)| (raw.as_slice(), *depth, fvec.as_slice()))
             .collect();
         let doc = DwptDocument {
             id: doc_id,
@@ -7349,6 +7405,7 @@ impl SingleNodeEngine {
             res.id.clone(),
             PendingDoc {
                 source: Bytes::copy_from_slice(canonical),
+                routing: routing.clone(),
             },
         );
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
@@ -7525,6 +7582,11 @@ impl SingleNodeEngine {
 
         let unrestricted = SecurityContext::unrestricted();
         let existing = Self::read_locked(&shard, state, id, true, &unrestricted)?;
+        // An update keeps the routing of the document unless the request names one.
+        let update_routing = opts
+            .routing
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()));
         let (outcome, snapshot_source): (WriteOutcome, Vec<u8>) = match existing {
             None => {
                 let upsert_source: Vec<u8> = if request.scripted_upsert
@@ -7580,6 +7642,7 @@ impl SingleNodeEngine {
                         doc_id: id.to_owned(),
                     });
                 };
+                state.routing_hint.clone_from(&update_routing);
                 let out = self.write_locked(
                     &shard,
                     state,
@@ -7664,6 +7727,7 @@ impl SingleNodeEngine {
                                 let updated = mutation
                                     .updated_source
                                     .unwrap_or_else(|| current.source.to_vec());
+                                state.routing_hint.clone_from(&update_routing);
                                 let out = self.write_locked(
                                     &shard,
                                     state,
@@ -7712,6 +7776,7 @@ impl SingleNodeEngine {
                             if_seq_no: current.seq_no,
                             if_primary_term: current.primary_term,
                         };
+                        state.routing_hint.clone_from(&update_routing);
                         let out = self.write_locked(
                             &shard,
                             state,
@@ -7737,6 +7802,7 @@ impl SingleNodeEngine {
             seq_no: outcome.seq_no,
             primary_term: outcome.primary_term,
             source: Bytes::from(snapshot_source),
+            routing: update_routing,
         };
         Ok((
             WriteOutcome {
@@ -7813,16 +7879,19 @@ impl SingleNodeEngine {
             if entry.deleted {
                 return Ok(None);
             }
-            let snapshot = |source: Bytes| DocSnapshot {
+            let snapshot = |source: Bytes, routing: Option<String>| DocSnapshot {
                 index: shard.name.clone(),
                 id: id.to_owned(),
                 version: entry.version,
                 seq_no: entry.seq_no.as_i64(),
                 primary_term: entry.primary_term.as_u64(),
                 source,
+                routing,
             };
             if let Some(pending) = state.pending.get(id) {
-                return Ok(realtime.then(|| snapshot(pending.source.clone())));
+                return Ok(
+                    realtime.then(|| snapshot(pending.source.clone(), pending.routing.clone()))
+                );
             }
             let (Some(ulid), Some(doc_id)) = (entry.segment_ulid, entry.doc_id) else {
                 return Ok(None);
@@ -7842,7 +7911,12 @@ impl SingleNodeEngine {
             };
             let ids = [doc_id];
             let fetched = block_on_ready(reader.fetch_stored_sources(&ids, sec))?;
-            return Ok(fetched.into_iter().next().flatten().map(snapshot));
+            let routing = crate::join_field::routing_of(&*reader, doc_id, sec);
+            return Ok(fetched
+                .into_iter()
+                .next()
+                .flatten()
+                .map(|source| snapshot(source, routing)));
         }
 
         // Fallback for segments recovered from disk before LiveVersionMap contains this _id.
@@ -7863,6 +7937,7 @@ impl SingleNodeEngine {
         };
         let ids = [found.doc_id];
         let fetched = block_on_ready(reader.fetch_stored_sources(&ids, sec))?;
+        let routing = crate::join_field::routing_of(&*reader, found.doc_id, sec);
         Ok(fetched
             .into_iter()
             .next()
@@ -7874,6 +7949,7 @@ impl SingleNodeEngine {
                 seq_no: found.seq_no.as_i64(),
                 primary_term: found.primary_term.as_u64(),
                 source,
+                routing,
             }))
     }
 
@@ -9324,8 +9400,17 @@ impl SingleNodeEngine {
     /// integral numbers are accepted, a `scaled_float` is not.
     pub fn validate_collapse_field(&self, targets: &[String], field: &str) -> QuorixResult<()> {
         let mut mapped = targets.is_empty();
+        let metadata = matches!(
+            field,
+            "_id" | "_index" | "_routing" | "_seq_no" | "_version" | "_ignored" | "_field_names"
+        );
         for target in targets {
-            let Some(field_type) = self.resolved_field_type(target, field) else {
+            let resolved = self.resolved_field_type(target, field);
+            // An object has no type of its own to collapse on, a metadata field a wrong one.
+            let Some(field_type) = resolved
+                .filter(|t| !matches!(t, FieldType::Object | FieldType::Nested))
+                .or_else(|| metadata.then_some(FieldType::Binary))
+            else {
                 continue;
             };
             mapped = true;
@@ -10887,60 +10972,6 @@ fn mapping_has_join_or_nested_fields(mapping: &IndexMapping) -> bool {
     walk(&mapping.fields)
 }
 
-#[allow(clippy::type_complexity)]
-fn split_nested_document_json(
-    canonical: &[u8],
-    mapping: &IndexMapping,
-) -> (Option<Vec<u8>>, Vec<(String, Vec<u8>)>) {
-    let Ok(serde_json::Value::Object(mut root)) = serde_json::from_slice(canonical) else {
-        return (None, Vec::new());
-    };
-    let mut children = Vec::new();
-    let mut modified = false;
-    for (name, field) in &mapping.fields {
-        if field.field_type != FieldType::Nested {
-            continue;
-        }
-        if let Some(val) = root.get(name) {
-            if !matches!(
-                val,
-                serde_json::Value::Array(_)
-                    | serde_json::Value::Object(_)
-                    | serde_json::Value::Null
-            ) {
-                // Leave scalar values in root so MappingEngine rejects with HTTP 400.
-                continue;
-            }
-            if let Some(val) = root.remove(name) {
-                modified = true;
-                match val {
-                    serde_json::Value::Array(items) => {
-                        for item in items {
-                            if item.is_object()
-                                && let Ok(bytes) = serde_json::to_vec(&item)
-                            {
-                                children.push((name.clone(), bytes));
-                            }
-                        }
-                    }
-                    serde_json::Value::Object(_) => {
-                        if let Ok(bytes) = serde_json::to_vec(&val) {
-                            children.push((name.clone(), bytes));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let parent_json = if modified {
-        serde_json::to_vec(&serde_json::Value::Object(root)).ok()
-    } else {
-        None
-    };
-    (parent_json, children)
-}
-
 pub(crate) fn lookup_mapping_field<'a>(
     mapping: &'a IndexMapping,
     path: &str,
@@ -12177,15 +12208,15 @@ fn rewrite_query_aliases(
         }
         Query::HasChild(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
-            Query::HasChild(out)
+            *out.query = rewrite_query_aliases(&q.query, mapping)?;
+            crate::join_field::resolve_has_child(mapping, &out)?
         }
         Query::HasParent(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
-            Query::HasParent(out)
+            *out.query = rewrite_query_aliases(&q.query, mapping)?;
+            crate::join_field::resolve_has_parent(mapping, &out)?
         }
-        Query::ParentId(q) => Query::ParentId(q.clone()),
+        Query::ParentId(q) => crate::join_field::resolve_parent_id(mapping, q)?,
         Query::Knn(q) => {
             let mut out = q.clone();
             out.field = resolve(&q.field)?;

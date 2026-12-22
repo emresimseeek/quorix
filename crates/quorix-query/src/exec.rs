@@ -155,6 +155,8 @@ pub struct ShardStatsView<'a> {
     seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
     /// Tokens of analyzed query texts, which constant-scored segments do not look up.
     text_tokens: std::collections::HashSet<(String, Vec<u8>)>,
+    /// Scoring parameters of the query that is being lowered, for the joins it resolves.
+    bm25: Bm25Params,
 }
 
 impl std::fmt::Debug for ShardStatsView<'_> {
@@ -198,6 +200,7 @@ impl<'a> ShardStatsView<'a> {
             field_stats: FastHashMap::new(),
             seg_term_metas: FastHashMap::new(),
             text_tokens: std::collections::HashSet::new(),
+            bm25: Bm25Params::default(),
         }
     }
 
@@ -375,6 +378,28 @@ impl<'a> ShardStatsView<'a> {
         Ok(is_boolean.then_some(total))
     }
 
+    /// Documents that carry a hidden join link field: each holds exactly one term of it, so the
+    /// document frequencies of all terms add up to the count. `None` for any other field.
+    pub fn join_link_doc_count(&self, field: &str) -> QuorixResult<Option<u64>> {
+        if !is_join_link_field(field) {
+            return Ok(None);
+        }
+        let mut total = 0_u64;
+        for seg in &self.segments {
+            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+                continue;
+            };
+            let Some(dict) = seg.term_dict(fid, self.sec) else {
+                continue;
+            };
+            let mut iter = dict.iter_all();
+            while let Some((_, meta)) = iter.next_ref()? {
+                total = total.saturating_add(u64::from(meta.doc_freq));
+            }
+        }
+        Ok(Some(total))
+    }
+
     /// Returns the total document count across all segments in this shard view.
     #[must_use]
     pub const fn max_doc(&self) -> u64 {
@@ -448,6 +473,7 @@ pub fn execute_query_on_shard(
     } else {
         query.clone()
     };
+    shard_stats.bm25 = options.bm25;
     let plan = fold_plan_boosts(
         lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
         &mut shard_stats,
@@ -706,6 +732,7 @@ pub fn execute_query_to_bitset(
     } else {
         query.clone()
     };
+    shard_stats.bm25 = options.bm25;
     let plan = fold_plan_boosts(
         lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?,
         &mut shard_stats,
@@ -1270,10 +1297,12 @@ fn lower_multi_field_queries(
         }
         Query::HasChild(mut q) => {
             *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            crate::joining::resolve_has_child(&mut q, segments, sec, analyzers, shard_stats.bm25)?;
             Ok(Query::HasChild(q))
         }
         Query::HasParent(mut q) => {
             *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
+            crate::joining::resolve_has_parent(&mut q, segments, sec, analyzers, shard_stats.bm25)?;
             Ok(Query::HasParent(q))
         }
         other => Ok(other),
@@ -1749,6 +1778,7 @@ pub(crate) fn cache_term_stat_of(
     let (eff_field, clamped_df) = if fs.doc_count == 0 {
         let fallback_n = shard_stats
             .boolean_field_doc_count(field)?
+            .or(shard_stats.join_link_doc_count(field)?)
             .unwrap_or_else(|| shard_stats.root_doc_count())
             .max(df);
         if fallback_n > 0 {
@@ -2630,8 +2660,9 @@ fn resolve_plan_node<'seg>(
                     .map(|fi| fi.field_type.as_str())
                     .unwrap_or("");
                 if !matches!(field_type, "date" | "date_nanos") {
-                    let is_const_score =
-                        q.doc_freq.is_none() && is_constant_score_field_type(field_type);
+                    let is_const_score = q.doc_freq.is_none()
+                        && is_constant_score_field_type(field_type)
+                        && !is_join_link_field(&q.field);
                     let term_str = q.value.as_term_string();
                     let is_cidr = field_type == "ip" && term_str.contains('/');
                     if !is_cidr {
@@ -5456,6 +5487,11 @@ fn is_numeric_field_type(field_type: &str) -> bool {
     )
 }
 
+/// The hidden `<join field>#<parent relation>` fields score by BM25 like text, not by constant.
+fn is_join_link_field(field: &str) -> bool {
+    field.contains('#')
+}
+
 #[inline]
 fn is_constant_score_field_type(field_type: &str) -> bool {
     matches!(
@@ -5683,7 +5719,9 @@ fn eval_term_window(
             ctx,
         );
     }
-    let is_const_score = q.doc_freq.is_none() && is_constant_score_field_type(field_type);
+    let is_const_score = q.doc_freq.is_none()
+        && is_constant_score_field_type(field_type)
+        && !is_join_link_field(&q.field);
 
     // CIDR subnet matching for `term` queries on `ip` fields (e.g. `10.0.0.0/8`).
     if field_type == "ip"
@@ -9482,6 +9520,7 @@ impl PreparedShardPlan {
         } else {
             query.clone()
         };
+        shard_stats.bm25 = options.bm25;
         let plan = fold_plan_boosts(
             lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
             &mut shard_stats,

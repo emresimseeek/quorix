@@ -194,6 +194,7 @@ impl SingleNodeEngine {
                     seq_no: entry.seq_no.as_i64(),
                     primary_term: entry.primary_term.as_u64(),
                     source,
+                    routing: crate::join_field::routing_of(segment.as_ref(), entry.doc_id, &sec),
                 }));
             }
         }

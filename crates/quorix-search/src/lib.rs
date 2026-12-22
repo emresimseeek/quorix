@@ -49,6 +49,7 @@ pub use by_query::{
     UNLIMITED_RPS, UpdateByQueryRequest, doc_in_slice, normalize_rps, plan_slices,
     resolve_slice_count,
 };
+pub use collapse::keep_first_per_value;
 pub use coordinator::{
     InnerDoc, LocalSearchCoordinator, SearchGroup, fetch_inner_hits, rank_inner_docs,
 };

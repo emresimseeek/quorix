@@ -1133,6 +1133,11 @@ impl<'de> QueryParser<'de> {
                 raw.parse::<u32>()
                     .map_err(|_| self.error_at_prev(format!("invalid {what} integer [{raw}]")))?
             }
+            Some(b'-') if what.ends_with("_children") => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("[has_child] requires non-negative '{what}' field"),
+                });
+            }
             Some(_) => {
                 return Err(self.error_at_prev(format!("expected non-negative integer {what}")));
             }
@@ -1543,6 +1548,7 @@ impl<'de> QueryParser<'de> {
         let mut query: Option<Query> = None;
         let mut score_mode = NestedScoreMode::None;
         let mut min_children = 0_u32;
+        let mut min_given = false;
         let mut max_children: Option<u32> = None;
         let mut ignore_unmapped = false;
         let mut inner_hits: Option<InnerHitsSpec> = None;
@@ -1562,16 +1568,11 @@ impl<'de> QueryParser<'de> {
             }
             "min_children" => {
                 min_children = this.parse_u32_value("min_children")?;
+                min_given = true;
                 Ok(())
             }
             "max_children" => {
-                let v = this.parse_u32_value("max_children")?;
-                if v < min_children {
-                    return Err(this.error_at_prev(
-                        "[max_children] must be greater than or equal to [min_children]",
-                    ));
-                }
-                max_children = Some(v);
+                max_children = Some(this.parse_u32_value("max_children")?);
                 Ok(())
             }
             "ignore_unmapped" => {
@@ -1598,11 +1599,13 @@ impl<'de> QueryParser<'de> {
             type_name.ok_or_else(|| self.error_at_prev("[has_child] query requires [type]"))?;
         let query =
             query.ok_or_else(|| self.error_at_prev("[has_child] query requires [query]"))?;
+        // The default minimum is one child.
         if let Some(max) = max_children
-            && max < min_children
+            && max < if min_given { min_children } else { 1 }
         {
-            return Err(self
-                .error_at_prev("[max_children] must be greater than or equal to [min_children]"));
+            return Err(QuorixError::IllegalArgument {
+                reason: "[has_child] 'max_children' is less than 'min_children'".to_owned(),
+            });
         }
         if let Some(spec) = &mut inner_hits {
             spec.ignore_unmapped = ignore_unmapped;
@@ -1616,6 +1619,7 @@ impl<'de> QueryParser<'de> {
             ignore_unmapped,
             inner_hits,
             boost,
+            resolved: None,
         }))
     }
 
@@ -1673,6 +1677,7 @@ impl<'de> QueryParser<'de> {
             ignore_unmapped,
             inner_hits,
             boost,
+            resolved: None,
         }))
     }
 
