@@ -20,9 +20,9 @@ use quorix_index::{
 };
 use quorix_query::{
     BoundaryScanner, HighlightContext, HighlightFieldConfig, HighlightOrder, HighlightRequest,
-    HighlightResult, HighlightType, Query, compute_boundaries, highlight_document, highlight_field,
-    parse_highlight_request, parse_query_dsl, truncate_utf16_safe, utf16_len,
-    utf16_span_to_byte_range,
+    HighlightResult, HighlightType, Query, compute_boundaries, highlight_document,
+    highlight_document_values, highlight_field, parse_highlight_request, parse_query_dsl,
+    truncate_utf16_safe, utf16_len, utf16_span_to_byte_range,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -213,6 +213,7 @@ fn all_three_highlighters_ascii_turkish_cjk_emoji() {
         doc_id: None,
         default_analyzer: "turkish",
         offset_term_vectors: None,
+        field_analyzer: None,
     };
     let tr_fvh_ctx = HighlightContext {
         analyzer_registry: &registry,
@@ -221,6 +222,7 @@ fn all_three_highlighters_ascii_turkish_cjk_emoji() {
         doc_id: Some(0),
         default_analyzer: "turkish",
         offset_term_vectors: None,
+        field_analyzer: None,
     };
 
     for htype in [
@@ -542,5 +544,96 @@ fn fail_closed_fls_and_masking_suppress_highlights() {
         )
         .unwrap()
         .is_empty()
+    );
+}
+
+#[test]
+fn every_value_of_a_multi_valued_field_is_highlighted() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let query = parse_query_dsl(r#"{"match":{"body":"fox"}}"#).unwrap();
+    let request = parse_highlight_request(r#"{"fields":{"body":{}}}"#).unwrap();
+    let values = vec!["one quick fox", "no match here", "another fox"];
+    let res = highlight_document_values(
+        |f| (f == "body").then(|| values.clone()),
+        &query,
+        &request,
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        res.get("body").unwrap(),
+        &["one quick <em>fox</em>", "another <em>fox</em>"]
+    );
+}
+
+#[test]
+fn unified_phrase_keeps_to_matches_and_bounds_passages_like_opensearch() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let text = "a quick, brown fox. Another quick fox! And the lazy dog? Quick brown dogs run.";
+    let query = parse_query_dsl(r#"{"match_phrase":{"body":"quick fox"}}"#).unwrap();
+    let request = parse_highlight_request(
+        r#"{"fields":{"body":{"type":"unified","fragment_size":40,"number_of_fragments":1}}}"#,
+    )
+    .unwrap();
+    let frags = quorix_query::highlight_field("body", text, &query, &request, &ctx).unwrap();
+    assert_eq!(
+        frags,
+        ["Another <em>quick</em> <em>fox</em>! And the lazy dog?"]
+    );
+
+    let long = "the quick brown fox jumps over the lazy dog and the quick fox runs away from the lazy brown dog again and again";
+    let query = parse_query_dsl(r#"{"match":{"body":"fox"}}"#).unwrap();
+    let request = parse_highlight_request(r#"{"fields":{"body":{"type":"unified"}}}"#).unwrap();
+    let frags = quorix_query::highlight_field("body", long, &query, &request, &ctx).unwrap();
+    assert_eq!(
+        frags,
+        [
+            "the quick brown <em>fox</em> jumps over the lazy dog and the quick <em>fox</em> runs away from the lazy brown dog again"
+        ]
+    );
+}
+
+#[test]
+fn plain_phrase_on_a_stemmed_field_uses_the_mapped_analyzer() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let lookup = |field: &str| (field == "body").then(|| ("english".to_owned(), None));
+    let mut ctx = HighlightContext::without_segment(&registry, &sec);
+    ctx.field_analyzer = Some(&lookup);
+    let query = parse_query_dsl(r#"{"match_phrase":{"body":"fox quick"}}"#).unwrap();
+    let request = parse_highlight_request(r#"{"fields":{"body":{"type":"plain"}}}"#).unwrap();
+    let frags =
+        quorix_query::highlight_field("body", "The foxes quick jumped", &query, &request, &ctx)
+            .unwrap();
+    assert_eq!(frags, ["The <em>foxes</em> <em>quick</em> jumped"]);
+}
+
+#[test]
+fn unknown_highlight_options_are_rejected() {
+    assert!(parse_highlight_request(r#"{"fields":{"body":{"encoder":"html"}}}"#).is_err());
+    assert!(parse_highlight_request(r#"{"fields":{"body":{"max_analyzed_offset":5}}}"#).is_err());
+    assert!(parse_highlight_request(r#"{"encoder":"html","fields":{"body":{}}}"#).is_ok());
+}
+
+#[test]
+fn quoted_query_string_phrases_mark_only_phrase_matches() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+    let query = parse_query_dsl(
+        r#"{"query_string":{"query":"\"quick fox\" OR lazy","default_field":"body"}}"#,
+    )
+    .unwrap();
+    let request = parse_highlight_request(r#"{"fields":{"body":{"type":"plain"}}}"#).unwrap();
+    let frags =
+        quorix_query::highlight_field("body", "Quick FOX quick fox QUICK", &query, &request, &ctx)
+            .unwrap();
+    assert_eq!(
+        frags,
+        ["<em>Quick</em> <em>FOX</em> <em>quick</em> <em>fox</em> QUICK"]
     );
 }

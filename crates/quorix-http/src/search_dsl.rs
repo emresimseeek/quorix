@@ -592,8 +592,8 @@ fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>>
     for entry in obj.iter() {
         let number = || {
             scalar_number(&entry.value)
-                .filter(|n| n.fract() == 0.0 && n.abs() <= f64::from(i32::MAX))
-                .map(|n| n as i64)
+                .filter(|n| n.abs() <= f64::from(i32::MAX))
+                .map(|n| n.trunc() as i64)
                 .ok_or_else(|| parse_err(format!("[slice] failed to parse field [{}]", entry.key)))
         };
         match entry.key {
@@ -1441,6 +1441,18 @@ pub fn parse_search_request_with_limit(
     if let Some(v) = params.get("terminate_after") {
         terminate_after = Some(parse_usize_param("terminate_after", v)? as u64);
     }
+    if let Some(v) = params.get("rest_total_hits_as_int")
+        && parse_bool_param("rest_total_hits_as_int", v)?
+        && !omit_total
+        && let TrackTotalHits::Count(n) = request.track_total_hits
+    {
+        if total_in_body || params.contains_key("track_total_hits") {
+            return Err(illegal(format!(
+                "[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got {n}"
+            )));
+        }
+        request.track_total_hits = TrackTotalHits::Accurate;
+    }
     let limited_total = (total_in_body || params.contains_key("track_total_hits"))
         && request.track_total_hits != TrackTotalHits::Accurate;
     Ok(ParsedSearch {
@@ -1575,6 +1587,17 @@ fn apply_body(
                             });
                         }
                         ArenaValue::Object(obj) => {
+                            if obj.get("field").is_none() {
+                                return Err(illegal("Required [field]"));
+                            }
+                            for entry in obj.iter() {
+                                if !matches!(entry.key, "field" | "format") {
+                                    return Err(parse_err(format!(
+                                        "[fields] unknown field [{}]",
+                                        entry.key
+                                    )));
+                                }
+                            }
                             if let Some(ArenaValue::Str(field)) = obj.get("field") {
                                 request.fields.push((*field).to_owned());
                                 fetch_fields.push(crate::fetch_fields::FieldAndFormat {
@@ -1586,6 +1609,7 @@ fn apply_body(
                                 });
                             }
                         }
+                        ArenaValue::Number(_) | ArenaValue::Bool(_) => {}
                         _ => return Err(parse_err("[fields] entries must be strings or objects")),
                     }
                 }

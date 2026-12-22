@@ -892,6 +892,39 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     continue;
                 }
             }
+            if let Some(existing) = found.as_deref() {
+                match (existing.field_type, node) {
+                    (
+                        FieldType::RankFeatures,
+                        SaxNode::Number(_) | SaxNode::Str(_) | SaxNode::Bool(_) | SaxNode::Null,
+                    ) => {
+                        let got = match node {
+                            SaxNode::Number(_) => "VALUE_NUMBER",
+                            SaxNode::Str(_) => "VALUE_STRING",
+                            SaxNode::Null => "VALUE_NULL",
+                            _ => "VALUE_BOOLEAN",
+                        };
+                        return Err(mapper_err(
+                            self.index_name,
+                            format!(
+                                "[rank_features] fields must be json objects, expected a START_OBJECT but got: {got}"
+                            ),
+                        ));
+                    }
+                    (FieldType::RankFeature, SaxNode::Array { head, .. })
+                        if head != NONE_IDX
+                            && self.scratch.arr_items[head as usize].next != NONE_IDX =>
+                    {
+                        return Err(mapper_err(
+                            self.index_name,
+                            format!(
+                                "[rank_feature] fields do not support indexing multiple values for the same field [{full_path}] in the same document"
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             match node {
                 SaxNode::Null => {
                     if let Some(existing) = found.as_deref()
@@ -2107,6 +2140,13 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     ),
                 }
             })?;
+            let weight = if field.field_type == FieldType::RankFeatures
+                && !field_positive_score_impact(field)
+            {
+                (1.0 / weight).max(f32::MIN_POSITIVE)
+            } else {
+                weight
+            };
             features.push((Cow::Owned(key.to_owned()), weight));
         }
         if (field.indexed || field.doc_values) && !features.is_empty() {

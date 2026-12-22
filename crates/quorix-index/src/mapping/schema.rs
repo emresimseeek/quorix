@@ -2282,11 +2282,13 @@ fn validate_field_parameters(
         }
     }
 
-    if raw.positive_score_impact.is_some() && field_type != FieldType::RankFeature {
+    if raw.positive_score_impact.is_some()
+        && !matches!(field_type, FieldType::RankFeature | FieldType::RankFeatures)
+    {
         return Err(mapper_err(
             index_name,
             format!(
-                "mapping parameter [positive_score_impact] is only allowed on rank_feature fields, not [{field_type}] field [{full_path}]"
+                "mapping parameter [positive_score_impact] is only allowed on rank_feature and rank_features fields, not [{field_type}] field [{full_path}]"
             ),
         ));
     }

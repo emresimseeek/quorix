@@ -619,7 +619,9 @@ impl<'a> HighlightParser<'a> {
                 "fragmenter" => req.fragmenter = Fragmenter::parse(&self.parse_string()?)?,
                 "max_analyzer_offset" => req.max_analyzer_offset = Some(self.parse_usize()?),
                 "fields" => self.parse_fields_map(&mut req.fields)?,
-                _ => self.skip_json_value()?,
+                "encoder" => self.skip_json_value()?,
+                other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
+                other => return Err(self.err(format!("unknown field [{other}]"))),
             }
             match self.skip_ws() {
                 Some(b',') => self.pos += 1,
@@ -687,7 +689,9 @@ impl<'a> HighlightParser<'a> {
                 "analyzer" => cfg.analyzer = Some(self.parse_string()?),
                 "matched_fields" => cfg.matched_fields = Some(self.parse_string_array()?),
                 "max_analyzer_offset" => cfg.max_analyzer_offset = Some(self.parse_usize()?),
-                _ => self.skip_json_value()?,
+                "fragment_offset" => self.skip_json_value()?,
+                other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
+                other => return Err(self.err(format!("unknown field [{other}]"))),
             }
             match self.skip_ws() {
                 Some(b',') => self.pos += 1,
@@ -700,3 +704,14 @@ impl<'a> HighlightParser<'a> {
         }
     }
 }
+
+/// Options OpenSearch accepts that have no effect here.
+const IGNORED_OPTIONS: &[&str] = &[
+    "highlight_filter",
+    "boundary_max_scan",
+    "boundary_chars",
+    "boundary_scanner_locale",
+    "force_source",
+    "phrase_limit",
+    "options",
+];

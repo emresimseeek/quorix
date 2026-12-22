@@ -436,12 +436,9 @@ pub(crate) fn op_render_search_template(
         Ok(rendered) => rendered,
         Err(err) => return err.into_response(),
     };
-    let output: Value = serde_json::from_str(&rendered).map_err(|err| QuorixError::Parsing {
-        reason: format!("Failed to parse the rendered template: {err}"),
-        line: None,
-        col: None,
-        caused_by: None,
-    })?;
+    // Output that is not JSON is returned as plain text.
+    let output: Value =
+        serde_json::from_str(&rendered).unwrap_or_else(|_| Value::String(rendered.clone()));
     let body = serde_json::to_vec(&json!({"template_output": output})).map_err(|err| {
         QuorixError::Internal {
             reason: format!("failed to serialize response JSON: {err}"),
@@ -452,6 +449,30 @@ pub(crate) fn op_render_search_template(
 }
 
 /// `GET|POST [/{index}]/_msearch/template`.
+/// The answer for a template that rendered to text that is not JSON.
+fn invalid_json_error(rendered: &str) -> serde_json::Value {
+    let token: String = rendered
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|word| {
+            !word.is_empty()
+                && !matches!(*word, "true" | "false" | "null")
+                && word.parse::<f64>().is_err()
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let reason = format!(
+        "Unrecognized token '{token}': was expecting (JSON String, Number, Array, Object or token 'null', 'true' or 'false')\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); byte offset: #UNKNOWN]"
+    );
+    json!({
+        "error": {
+            "root_cause": [{"type": "json_parse_exception", "reason": reason}],
+            "type": "json_parse_exception",
+            "reason": reason
+        },
+        "status": 400
+    })
+}
+
 pub(crate) fn op_msearch_template(
     engine: &Arc<SingleNodeEngine>,
     input: &SearchInput,
@@ -505,9 +526,34 @@ pub(crate) fn op_msearch_template(
         });
     }
 
+    // Items whose template cannot be rendered into JSON fail on their own; when every item
+    // fails nothing is left to run.
+    let mut broken: Vec<Option<serde_json::Value>> = Vec::with_capacity(requests.len());
+    for request in &requests {
+        broken.push(match render_request(engine, request) {
+            Ok(rendered) if serde_json::from_str::<Value>(&rendered).is_err() => {
+                Some(invalid_json_error(&rendered))
+            }
+            Err(err) => {
+                let (error, status) = err.error_value();
+                Some(json!({"error": error, "status": status}))
+            }
+            Ok(_) => None,
+        });
+    }
+    if broken.iter().all(Option::is_some) {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no requests added;".to_owned(),
+        });
+    }
+
     let started = std::time::Instant::now();
     let mut responses: Vec<Vec<u8>> = Vec::with_capacity(requests.len());
-    for (item, request) in items.iter().zip(&requests) {
+    for ((item, request), broken) in items.iter().zip(&requests).zip(broken) {
+        if let Some(failure) = broken {
+            responses.push(serde_json::to_vec(&failure).unwrap_or_default());
+            continue;
+        }
         let mut item_params = input.extra.clone();
         item_params.extend(item.params.iter().map(|(k, v)| (k.clone(), v.clone())));
         let params = request_params(&item_params, request);

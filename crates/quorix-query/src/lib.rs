@@ -116,9 +116,10 @@ pub use highlight::{
     PASSAGE_BM25_B, PASSAGE_BM25_K1, PASSAGE_BM25_PIVOT, ResolvedHighlightConfig, STYLED_POST_TAGS,
     STYLED_PRE_TAGS, ScoredPassage, byte_to_utf16_offset, compute_boundaries, extract_query_terms,
     extract_spans_by_reanalysis, extract_spans_from_positions_offsets, highlight_document,
-    highlight_field, parse_highlight_request, parse_highlight_request_bytes, render_passage,
-    score_passage, select_passages, snap_byte_ceil, snap_byte_floor, truncate_utf16_safe,
-    utf16_len, utf16_offset_to_byte_ceil, utf16_offset_to_byte_floor, utf16_span_to_byte_range,
+    highlight_document_values, highlight_field, parse_highlight_request,
+    parse_highlight_request_bytes, render_passage, score_passage, select_passages, snap_byte_ceil,
+    snap_byte_floor, truncate_utf16_safe, utf16_len, utf16_offset_to_byte_ceil,
+    utf16_offset_to_byte_floor, utf16_span_to_byte_range,
 };
 pub use hybrid::{
     CombinationTechnique, DEFAULT_RRF_RANK_CONSTANT, HYBRID_MIN_POSITIVE_SCORE, HybridDocHit,

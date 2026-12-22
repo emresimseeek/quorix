@@ -63,6 +63,7 @@ pub mod sql_ppl_handler;
 mod tasks_api;
 pub mod templates_handler;
 pub mod tls_handler;
+mod total_hits;
 mod user_scope;
 pub mod xcontent;
 

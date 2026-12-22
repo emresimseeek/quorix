@@ -399,6 +399,10 @@ fn parse_rated_request(value: &Value) -> Parsed<RatedRequest> {
     }
     if let Some(request) = &request {
         validate_evaluated_query(request).map_err(|message| build(&message))?;
+        if let Some(query) = request.get("query") {
+            quorix_query::parse_query_dsl_bytes(query.to_string().as_bytes())
+                .map_err(|err| ParseFailure::parsing(err.to_string()))?;
+        }
     }
     let mut seen = std::collections::HashSet::new();
     for doc in &ratings {
