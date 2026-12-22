@@ -2119,7 +2119,9 @@ pub(crate) fn run_scroll(
         result.response.total_hits = total;
     }
     result.shards_total = state.shards_total;
+    let page_failures = std::mem::take(&mut result.failures);
     result.failures.clone_from(&state.failures);
+    result.failures.extend(page_failures);
     result.response.max_score = state.max_score;
     result.suggest_json.clone_from(&state.suggest_json);
     write_search_response(out, &result, false, None, Some(scroll_id));
@@ -2473,7 +2475,9 @@ pub(crate) fn run_search(
         status,
         scroll_id.as_deref(),
     );
-    if let Some(key) = request_cache_key {
+    if let Some(key) = request_cache_key
+        && result.failures.is_empty()
+    {
         engine.put_request_cache(
             key,
             hyper::body::Bytes::copy_from_slice(&out[response_start..]),

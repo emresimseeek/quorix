@@ -1696,6 +1696,14 @@ fn merge_per_index<S: SortedTermStream>(
     // Every index returns its best `shard_size` terms.
     let mut per_index_spec = spec.clone();
     per_index_spec.size = spec.effective_shard_size();
+    // Only the shard minimum prunes an index; `min_doc_count` applies to the summed counts.
+    let shard_min = spec
+        .shard_min_doc_count
+        .unwrap_or(0)
+        .min(spec.min_doc_count);
+    per_index_spec.min_doc_count = shard_min;
+    per_index_spec.shard_min_doc_count = Some(shard_min);
+    let final_min = effective_final_min_doc_count(spec, allow_zero);
     let by_count_desc = spec.order.first().is_some_and(|criterion| {
         criterion.key == TermsOrderKey::Count && criterion.dir == TermsOrderDir::Desc
     });
@@ -1739,6 +1747,7 @@ fn merge_per_index<S: SortedTermStream>(
             }
         })
         .collect();
+    buckets.retain(|bucket| bucket.doc_count >= final_min);
     sort_terms_buckets(&mut buckets, &spec.order);
     if buckets.len() > spec.size {
         for dropped in buckets.split_off(spec.size) {

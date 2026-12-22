@@ -706,3 +706,34 @@ async fn samplers_keep_their_documents_per_index() {
     assert_eq!(v["aggregations"]["d"]["doc_count"], 2, "{v}");
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn min_doc_count_of_terms_applies_to_the_counts_of_all_indices() {
+    let n = node().await;
+    let mapping = r#"{"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
+    for (index, keys) in [("ma", vec!["x", "y"]), ("mb", vec!["x", "z", "z"])] {
+        let (st, v) = n.call("PUT", &format!("/{index}"), mapping).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        for (i, key) in keys.iter().enumerate() {
+            let path = format!("/{index}/_doc/{i}?refresh=true");
+            let (st, v) = n.call("PUT", &path, &format!(r#"{{"k":"{key}"}}"#)).await;
+            assert_eq!(st, StatusCode::CREATED, "{v}");
+        }
+    }
+    let body = r#"{"size":0,"aggs":{"t":{"terms":{"field":"k","min_doc_count":2}}}}"#;
+    let (st, v) = n.call("POST", "/ma,mb/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let buckets: Vec<(String, i64)> = v["aggregations"]["t"]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .map(|b| {
+            (
+                b["key"].as_str().expect("key").to_owned(),
+                b["doc_count"].as_i64().expect("count"),
+            )
+        })
+        .collect();
+    assert_eq!(buckets, [("x".to_owned(), 2), ("z".to_owned(), 2)], "{v}");
+    n.shutdown().await;
+}

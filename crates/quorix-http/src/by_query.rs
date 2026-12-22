@@ -1208,7 +1208,20 @@ fn fetch_page(
 ) -> QuorixResult<Page> {
     let mut request = request.clone();
     request.search_after = search_after;
-    let result = engine.search_scope(&view.scope, &request, &view.sec, true)?;
+    let result = engine
+        .search_scope(&view.scope, &request, &view.sec, true)
+        .map_err(|err| {
+            if !crate::engine::is_shard_error(&err) {
+                return err;
+            }
+            let failures = view
+                .scope
+                .indices
+                .iter()
+                .map(|index| engine.shard_failure(index, err.clone()))
+                .collect();
+            crate::engine::failed_phase(view.scope.indices.len(), failures)
+        })?;
     let total = result.response.total_hits.value;
     let last_sort = result.response.hits.last().map(|h| h.sort.clone());
     let mut docs = Vec::with_capacity(result.response.hits.len());
