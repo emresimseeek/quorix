@@ -710,6 +710,10 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }
+        if reason.starts_with("failed to parse [percentage] significance heuristic.") {
+            retype_envelope(&mut envelope, "parse_exception");
+            return envelope;
+        }
         if reason == "empty String" || reason.starts_with("For input string:") {
             retype_envelope(&mut envelope, "number_format_exception");
             return envelope;

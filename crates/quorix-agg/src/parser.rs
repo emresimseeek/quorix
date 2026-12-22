@@ -394,7 +394,18 @@ impl<'a> AggParser<'a> {
             }
             first = false;
             let agg_name = self.read_string()?;
+            if agg_name.is_empty() || agg_name.contains(['[', ']', '>']) {
+                return Err(names::parsing(format!(
+                    "Invalid aggregation name [{agg_name}]. Aggregation names can contain any character except '[', ']', and '>'"
+                )));
+            }
             self.expect_colon()?;
+            if self.peek_ws() != Some(b'{') {
+                let token = self.next_token_name();
+                return Err(names::parsing(format!(
+                    "Aggregation definition for [{agg_name} starts with a [{token}], expected a [START_OBJECT]."
+                )));
+            }
             let spec = self.parse_agg_spec(&agg_name, depth + 1)?;
             tree.insert(agg_name, spec);
         }
@@ -405,6 +416,7 @@ impl<'a> AggParser<'a> {
         self.expect_byte(b'{', "`{` starting aggregation definition")?;
         let mut kind: Option<AggKind> = None;
         let mut type_key: Option<String> = None;
+        let mut has_sub_aggs = false;
         let mut sub_aggs = AggTree::new();
         let mut first = true;
         loop {
@@ -422,6 +434,20 @@ impl<'a> AggParser<'a> {
             first = false;
             let key = self.read_string()?;
             self.expect_colon()?;
+            if self.peek_ws() != Some(b'{') {
+                let token = self.next_token_name();
+                return Err(names::parsing(format!(
+                    "Expected [START_OBJECT] under [{key}], but got a [{token}] in [{agg_name}]"
+                )));
+            }
+            if matches!(key.as_str(), "aggs" | "aggregations") {
+                if has_sub_aggs {
+                    return Err(names::parsing(format!(
+                        "Found two sub aggregation definitions under [{agg_name}]"
+                    )));
+                }
+                has_sub_aggs = true;
+            }
             if !matches!(key.as_str(), "aggs" | "aggregations" | "meta") {
                 if let Some(first) = &type_key {
                     return Err(names::parsing(format!(
@@ -1814,6 +1840,16 @@ impl<'a> AggParser<'a> {
                 "exclude" => exclude = Some(self.parse_terms_filter("exclude", depth + 1)?),
                 "missing" => missing = Some(self.parse_terms_missing()?),
                 "script" => script = Some(self.parse_script_spec("terms", depth + 1)?),
+                "execution_hint" => {
+                    let hint = self.read_string()?;
+                    if !matches!(hint.as_str(), "map" | "global_ordinals") {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Unknown `execution_hint`: [{hint}], expected any of [map, global_ordinals]"
+                            ),
+                        });
+                    }
+                }
                 "collect_mode" => {
                     let s = self.read_string()?;
                     collect_mode = match s.as_str() {
@@ -3865,10 +3901,15 @@ impl<'a> AggParser<'a> {
         }
     }
 
+    /// A `sort` value of `top_hits`: one string or object, or an array of them.
     fn parse_top_sort_array(&mut self, depth: usize) -> QuorixResult<Vec<TopSortSpec>> {
         self.check_depth(depth)?;
-        self.expect_byte(b'[', "sort array")?;
         let mut out = Vec::new();
+        if self.peek_ws() != Some(b'[') {
+            self.parse_top_sort_item(&mut out)?;
+            return Ok(out);
+        }
+        self.parser.read.eat(1);
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -3889,107 +3930,113 @@ impl<'a> AggParser<'a> {
                 None => return Err(self.error_at_prev("unterminated sort array")),
             }
             first = false;
-            match self.peek_ws() {
-                Some(b'"') => {
-                    let field = self.read_string()?;
-                    let default_order = if field == "_score" {
-                        TopSortOrder::Desc
-                    } else {
-                        TopSortOrder::Asc
-                    };
-                    out.push(TopSortSpec::new(field, default_order));
-                }
-                Some(b'{') => {
-                    self.parser.read.eat(1);
-                    let mut first_entry = true;
-                    loop {
-                        match self.peek_ws() {
-                            Some(b'}') => {
-                                self.parser.read.eat(1);
-                                break;
-                            }
-                            Some(b',') if !first_entry => {
-                                self.parser.read.eat(1);
-                            }
-                            Some(b'"') if first_entry => {}
-                            _ => return Err(self.error_at_prev("invalid sort object entry")),
+            self.parse_top_sort_item(&mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn parse_top_sort_item(&mut self, out: &mut Vec<TopSortSpec>) -> QuorixResult<()> {
+        match self.peek_ws() {
+            Some(b'"') => {
+                let field = self.read_string()?;
+                let default_order = if field == "_score" {
+                    TopSortOrder::Desc
+                } else {
+                    TopSortOrder::Asc
+                };
+                out.push(TopSortSpec::new(field, default_order));
+            }
+            Some(b'{') => {
+                self.parser.read.eat(1);
+                let mut first_entry = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
                         }
-                        first_entry = false;
-                        let field = self.read_string()?;
-                        self.expect_byte(b':', "':' after sort field name")?;
-                        match self.peek_ws() {
-                            Some(b'"') => {
-                                let order = self.parse_top_sort_order()?;
-                                out.push(TopSortSpec::new(field, order));
-                            }
-                            Some(b'{') => {
-                                self.parser.read.eat(1);
-                                let mut order = if field == "_score" {
-                                    TopSortOrder::Desc
-                                } else {
-                                    TopSortOrder::Asc
-                                };
-                                let mut missing = None;
-                                let mut first_opt = true;
-                                loop {
-                                    match self.peek_ws() {
-                                        Some(b'}') => {
-                                            self.parser.read.eat(1);
-                                            break;
-                                        }
-                                        Some(b',') if !first_opt => {
-                                            self.parser.read.eat(1);
-                                        }
-                                        Some(b'"') if first_opt => {}
-                                        _ => {
-                                            return Err(
-                                                self.error_at_prev("invalid sort option object")
-                                            );
-                                        }
+                        Some(b',') if !first_entry => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') if first_entry => {}
+                        _ => return Err(self.error_at_prev("invalid sort object entry")),
+                    }
+                    first_entry = false;
+                    let field = self.read_string()?;
+                    self.expect_byte(b':', "':' after sort field name")?;
+                    match self.peek_ws() {
+                        Some(b'"') => {
+                            let order = self.parse_top_sort_order()?;
+                            out.push(TopSortSpec::new(field, order));
+                        }
+                        Some(b'{') => {
+                            self.parser.read.eat(1);
+                            let mut order = if field == "_score" {
+                                TopSortOrder::Desc
+                            } else {
+                                TopSortOrder::Asc
+                            };
+                            let mut missing = None;
+                            let mut first_opt = true;
+                            loop {
+                                match self.peek_ws() {
+                                    Some(b'}') => {
+                                        self.parser.read.eat(1);
+                                        break;
                                     }
-                                    first_opt = false;
-                                    let opt_key = self.read_string()?;
-                                    self.expect_byte(b':', "':' in sort options")?;
-                                    match opt_key.as_str() {
-                                        "order" => order = self.parse_top_sort_order()?,
-                                        "missing" => missing = Some(self.parse_top_sort_missing()?),
-                                        other if field == "_score" => {
-                                            return Err(names::unknown_field(
-                                                "_score",
-                                                other,
-                                                &[&["order"]],
-                                            ));
-                                        }
-                                        other if names::FIELD_SORT.contains(&other) => {
-                                            return Err(names::unsupported("top_hits.sort", other));
-                                        }
-                                        other => {
-                                            return Err(names::unknown_field(
-                                                "field_sort",
-                                                other,
-                                                &[names::FIELD_SORT],
-                                            ));
-                                        }
+                                    Some(b',') if !first_opt => {
+                                        self.parser.read.eat(1);
+                                    }
+                                    Some(b'"') if first_opt => {}
+                                    _ => {
+                                        return Err(
+                                            self.error_at_prev("invalid sort option object")
+                                        );
                                     }
                                 }
-                                out.push(TopSortSpec {
-                                    field,
-                                    order,
-                                    missing,
-                                });
+                                first_opt = false;
+                                let opt_key = self.read_string()?;
+                                self.expect_byte(b':', "':' in sort options")?;
+                                match opt_key.as_str() {
+                                    "order" => order = self.parse_top_sort_order()?,
+                                    "missing" => missing = Some(self.parse_top_sort_missing()?),
+                                    other if field == "_score" => {
+                                        return Err(names::unknown_field(
+                                            "_score",
+                                            other,
+                                            &[&["order"]],
+                                        ));
+                                    }
+                                    other if names::FIELD_SORT.contains(&other) => {
+                                        return Err(names::unsupported("top_hits.sort", other));
+                                    }
+                                    other => {
+                                        return Err(names::unknown_field(
+                                            "field_sort",
+                                            other,
+                                            &[names::FIELD_SORT],
+                                        ));
+                                    }
+                                }
                             }
-                            _ => {
-                                return Err(self.error_at_prev(
-                                    "expected sort order string or object for sort field",
-                                ));
-                            }
+                            out.push(TopSortSpec {
+                                field,
+                                order,
+                                missing,
+                            });
+                        }
+                        _ => {
+                            return Err(self.error_at_prev(
+                                "expected sort order string or object for sort field",
+                            ));
                         }
                     }
                 }
-                _ => return Err(self.error_at_prev("expected string or object in sort array")),
             }
+            _ => return Err(self.error_at_prev("expected string or object in sort array")),
         }
-        Ok(out)
+
+        Ok(())
     }
 
     fn parse_top_hits_source(&mut self, depth: usize) -> QuorixResult<TopHitsSourceSpec> {
@@ -4088,6 +4135,17 @@ impl<'a> AggParser<'a> {
         Ok(out)
     }
 
+    /// `top_hits` reads these keys only as an object or only as an array.
+    fn expect_top_hits_token(&mut self, key: &str, open: u8) -> QuorixResult<()> {
+        if self.peek_ws() == Some(open) {
+            return Ok(());
+        }
+        let token = self.next_token_name();
+        Err(names::parsing(format!(
+            "Unknown key for a {token} in [{key}]."
+        )))
+    }
+
     fn parse_top_hits_body(&mut self, depth: usize) -> QuorixResult<TopHitsSpec> {
         self.check_depth(depth)?;
         self.expect_byte(b'{', "top_hits body")?;
@@ -4117,6 +4175,7 @@ impl<'a> AggParser<'a> {
                     spec.stored_fields = Some(self.read_string_or_string_array()?);
                 }
                 "docvalue_fields" => {
+                    self.expect_top_hits_token(&key, b'[')?;
                     let raw = self.capture_raw(depth + 1)?;
                     spec.docvalue_fields = docvalue_field_names(&raw);
                     spec.docvalue_fields_raw = Some(raw);
@@ -4130,9 +4189,18 @@ impl<'a> AggParser<'a> {
                     spec.track_scores = self.read_bool_value("top_hits.track_scores")?;
                 }
                 "explain" => spec.explain = self.read_bool_value("top_hits.explain")?,
-                "highlight" => spec.highlight = Some(self.capture_raw(depth + 1)?),
-                "script_fields" => spec.script_fields = Some(self.capture_raw(depth + 1)?),
-                "fields" => spec.fields = Some(self.capture_raw(depth + 1)?),
+                "highlight" => {
+                    self.expect_top_hits_token(&key, b'{')?;
+                    spec.highlight = Some(self.capture_raw(depth + 1)?);
+                }
+                "script_fields" => {
+                    self.expect_top_hits_token(&key, b'{')?;
+                    spec.script_fields = Some(self.capture_raw(depth + 1)?);
+                }
+                "fields" => {
+                    self.expect_top_hits_token(&key, b'[')?;
+                    spec.fields = Some(self.capture_raw(depth + 1)?);
+                }
                 _ => {
                     let token = self.next_token_name();
                     return Err(names::parsing(format!(
@@ -4443,7 +4511,6 @@ impl<'a> AggParser<'a> {
             )));
         }
         self.parser.read.eat(1);
-        let nxy = matches!(name, "mutual_information" | "chi_square");
         let mut include_negatives = false;
         let mut background_is_superset = true;
         let mut script: Option<quorix_query::ScriptSpec> = None;
@@ -4473,6 +4540,12 @@ impl<'a> AggParser<'a> {
                 ("script_heuristic", "script") => {
                     script = Some(self.parse_script_spec("script_heuristic", depth + 1)?);
                 }
+                _ if name == "percentage" => {
+                    return Err(names::parsing(
+                        "failed to parse [percentage] significance heuristic. expected an empty object, but got [FIELD_NAME] instead"
+                            .to_owned(),
+                    ));
+                }
                 _ => {
                     let declared: &[&str] = match name {
                         "mutual_information" | "chi_square" => {
@@ -4486,7 +4559,6 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let _ = nxy;
         Ok(match name {
             "mutual_information" => SignificanceHeuristic::MutualInformation {
                 include_negatives,
@@ -4687,9 +4759,40 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => spec.field = self.read_string()?,
                 "max_doc_count" => {
-                    spec.max_doc_count = self.read_u64_value("rare_terms.max_doc_count")?
+                    let value = self.read_i64_value("rare_terms.max_doc_count")?;
+                    let name = &self.agg_name;
+                    let reason = if value <= 0 {
+                        Some(format!(
+                            "[max_doc_count] must be greater than 0. Found [{value}] in [{name}]"
+                        ))
+                    } else if value as u64 > MAX_RARE_TERMS_MAX_DOC_COUNT {
+                        Some(format!(
+                            "[max_doc_count] must be smallerthan {MAX_RARE_TERMS_MAX_DOC_COUNT}in [{name}]"
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        return Err(names::failed_field(
+                            "rare_terms",
+                            "max_doc_count",
+                            "illegal_argument_exception",
+                            reason,
+                        ));
+                    }
+                    spec.max_doc_count = value as u64;
                 }
-                "precision" => spec.precision = self.read_f64_value("rare_terms.precision")?,
+                "precision" => {
+                    spec.precision = self.read_f64_value("rare_terms.precision")?;
+                    if spec.precision < 0.00001 {
+                        return Err(names::failed_field(
+                            "rare_terms",
+                            "precision",
+                            "illegal_argument_exception",
+                            "[precision] must be greater than 0.00001".to_owned(),
+                        ));
+                    }
+                }
                 "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "missing" => spec.missing = Some(self.parse_terms_missing()?),
@@ -5612,7 +5715,7 @@ impl<'a> AggParser<'a> {
         self.check_depth(depth)?;
         self.expect_byte(b'{', "filters")?;
         let mut filters: Option<FiltersInput> = None;
-        let mut other_bucket = false;
+        let mut other_bucket: Option<bool> = None;
         let mut other_bucket_key: Option<String> = None;
         let mut first = true;
         loop {
@@ -5629,7 +5732,7 @@ impl<'a> AggParser<'a> {
             let key = self.read_string()?;
             self.expect_byte(b':', "filters")?;
             match key.as_str() {
-                "other_bucket" => other_bucket = self.read_bool_value("other_bucket")?,
+                "other_bucket" => other_bucket = Some(self.read_bool_value("other_bucket")?),
                 "other_bucket_key" => other_bucket_key = Some(self.read_string()?),
                 "filters" => match self.peek_ws() {
                     Some(b'{') => {
@@ -5691,10 +5794,18 @@ impl<'a> AggParser<'a> {
                 other => return Err(self.unknown_key(other)),
             }
         }
-        // A custom `other_bucket_key` enables the other bucket on its own.
-        other_bucket |= other_bucket_key.is_some();
-        let filters =
-            filters.ok_or_else(|| self.error_at_prev("missing [filters] inside [filters] agg"))?;
+        let empty = match &filters {
+            None => true,
+            Some(FiltersInput::Keyed(map)) => map.is_empty(),
+            Some(FiltersInput::Anonymous(list)) => list.is_empty(),
+        };
+        let Some(filters) = filters.filter(|_| !empty) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[filters] cannot be empty.".to_owned(),
+            });
+        };
+        // A custom `other_bucket_key` enables the other bucket unless it is set explicitly.
+        let other_bucket = other_bucket.unwrap_or(other_bucket_key.is_some());
         Ok(FiltersSpec {
             filters,
             other_bucket,
@@ -5796,13 +5907,29 @@ impl<'a> AggParser<'a> {
             self.expect_byte(b':', "diversified_sampler")?;
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
-                "shard_size" => {
-                    let v = self.read_u64_value("shard_size")?;
-                    shard_size = Some(v as usize);
-                }
-                "max_docs_per_value" => {
-                    let v = self.read_u64_value("max_docs_per_value")?;
-                    max_docs_per_value = Some(v as usize);
+                "shard_size" | "max_docs_per_value" => {
+                    let v = self.read_i64_value(&key)?;
+                    if v < 0 {
+                        let (what, field) = if key == "shard_size" {
+                            ("shardSize", "shard_size")
+                        } else {
+                            ("maxDocsPerValue", "max_docs_per_value")
+                        };
+                        return Err(names::failed_field(
+                            "diversified_sampler",
+                            field,
+                            "illegal_argument_exception",
+                            format!(
+                                "[{what}] must be greater than or equal to 0. Found [{v}] in [{}]",
+                                self.agg_name
+                            ),
+                        ));
+                    }
+                    if key == "shard_size" {
+                        shard_size = Some(v as usize);
+                    } else {
+                        max_docs_per_value = Some(v as usize);
+                    }
                 }
                 "execution_hint" => execution_hint = Some(self.read_string()?),
                 other => self.other_param(

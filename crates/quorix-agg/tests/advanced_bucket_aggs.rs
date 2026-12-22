@@ -527,6 +527,46 @@ fn aggregation_parameters_are_checked_like_opensearch() {
 }
 
 #[test]
+fn aggregation_structure_and_value_errors_follow_opensearch() {
+    let reason = |json: &str| parse_aggs(json).expect_err(json).to_string();
+    assert!(
+        reason(r#"{"a>b":{"terms":{"field":"f"}}}"#)
+            .contains("Invalid aggregation name [a>b]. Aggregation names can contain any character except '[', ']', and '>'")
+    );
+    assert!(reason(r#"{"a":5}"#).contains(
+        "Aggregation definition for [a starts with a [VALUE_NUMBER], expected a [START_OBJECT]."
+    ));
+    assert!(
+        reason(r#"{"a":{"terms":{"field":"f"},"aggs":{},"aggregations":{}}}"#)
+            .contains("Found two sub aggregation definitions under [a]")
+    );
+    assert!(
+        reason(r#"{"a":{"filters":{"other_bucket":true}}}"#).contains("[filters] cannot be empty.")
+    );
+    assert!(
+        reason(r#"{"a":{"significant_terms":{"field":"f","percentage":{"x":1}}}}"#)
+            .contains("expected an empty object")
+    );
+    assert!(
+        reason(r#"{"a":{"rare_terms":{"field":"f","max_doc_count":0}}}"#)
+            .contains("[rare_terms] failed to parse field [max_doc_count]")
+    );
+    assert!(parse_aggs(r#"{"a":{"terms":{"field":"f","execution_hint":"map"}}}"#).is_ok());
+    assert!(
+        reason(r#"{"a":{"terms":{"field":"f","execution_hint":"x"}}}"#)
+            .contains("Unknown `execution_hint`: [x], expected any of [map, global_ordinals]")
+    );
+    assert!(
+        parse_aggs(r#"{"a":{"top_hits":{"sort":{"price":"desc"},"fields":[{"field":"p"}]}}}"#)
+            .is_ok()
+    );
+    assert!(
+        reason(r#"{"a":{"top_hits":{"highlight":[]}}}"#)
+            .contains("Unknown key for a START_ARRAY in [highlight].")
+    );
+}
+
+#[test]
 fn significant_text_reanalysis_duplicate_filter_and_async() {
     let seg = build_segment(4, &sample_docs(), None);
     let sec = SecurityContext::unrestricted();

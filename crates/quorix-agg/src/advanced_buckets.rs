@@ -442,6 +442,50 @@ pub fn compute_significance_score(
     superset_freq: u64,
     superset_size: u64,
 ) -> QuorixResult<f64> {
+    SignificanceScorer::new(heuristic).score(subset_freq, subset_size, superset_freq, superset_size)
+}
+
+/// Scores many terms with one heuristic; a `script_heuristic` is compiled once.
+pub struct SignificanceScorer<'a> {
+    heuristic: &'a SignificanceHeuristic,
+    script: Option<quorix_query::CompiledSearchScript>,
+}
+
+impl<'a> SignificanceScorer<'a> {
+    pub fn new(heuristic: &'a SignificanceHeuristic) -> Self {
+        Self {
+            heuristic,
+            script: None,
+        }
+    }
+
+    pub fn score(
+        &mut self,
+        subset_freq: u64,
+        subset_size: u64,
+        superset_freq: u64,
+        superset_size: u64,
+    ) -> QuorixResult<f64> {
+        let heuristic = self.heuristic;
+        score_term(
+            heuristic,
+            &mut self.script,
+            subset_freq,
+            subset_size,
+            superset_freq,
+            superset_size,
+        )
+    }
+}
+
+fn score_term(
+    heuristic: &SignificanceHeuristic,
+    script_cache: &mut Option<quorix_query::CompiledSearchScript>,
+    subset_freq: u64,
+    subset_size: u64,
+    superset_freq: u64,
+    superset_size: u64,
+) -> QuorixResult<f64> {
     match heuristic {
         SignificanceHeuristic::Jlh => {
             check_frequencies(
@@ -542,10 +586,13 @@ pub fn compute_significance_score(
         SignificanceHeuristic::Script(script) => {
             let to_i =
                 |v: u64| quorix_query::ScriptParam::Int(i64::try_from(v).unwrap_or(i64::MAX));
-            let mut compiled = quorix_query::CompiledSearchScript::compile(
-                script,
-                quorix_painless::ScriptContext::Aggs,
-            )?;
+            let compiled = match script_cache {
+                Some(compiled) => compiled,
+                None => script_cache.insert(quorix_query::CompiledSearchScript::compile(
+                    script,
+                    quorix_painless::ScriptContext::Aggs,
+                )?),
+            };
             let params = [
                 ("_subset_freq".to_owned(), to_i(subset_freq)),
                 ("_subset_size".to_owned(), to_i(subset_size)),
@@ -1227,13 +1274,14 @@ where
         tracker,
     )?;
 
+    let mut scorer = SignificanceScorer::new(&spec.heuristic);
     let mut scored: Vec<(HashBucketKey, u64, u64, f64)> = Vec::new();
     for (k, fg_c) in fg_counts {
         if fg_c < min_doc {
             continue;
         }
         let bg_c = bg_counts.get(&k).copied().unwrap_or(0);
-        let score = compute_significance_score(&spec.heuristic, fg_c, fg_total, bg_c, bg_total)?;
+        let score = scorer.score(fg_c, fg_total, bg_c, bg_total)?;
         // Terms that are not over-represented in the foreground score <= 0 and are dropped.
         if score > 0.0 {
             scored.push((k, fg_c, bg_c, score));
@@ -1662,14 +1710,14 @@ fn finalize_significant_text(
         }
     }
 
+    let mut scorer = SignificanceScorer::new(&spec.heuristic);
     let mut scored: Vec<(String, u64, u64, f64)> = Vec::new();
     for (term, fg_c) in fg_counts {
         if fg_c < min_doc {
             continue;
         }
         let bg_c = bg_counts.get(&term).copied().unwrap_or(0);
-        let score =
-            compute_significance_score(&spec.heuristic, fg_c, prep.fg_total, bg_c, prep.bg_total)?;
+        let score = scorer.score(fg_c, prep.fg_total, bg_c, prep.bg_total)?;
         if score > 0.0 {
             scored.push((term, fg_c, bg_c, score));
         }

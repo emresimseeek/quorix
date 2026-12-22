@@ -181,6 +181,21 @@ pub(crate) fn nested_unknown_field(
     }
 }
 
+/// A field consumer of an object parser threw `cause_type`; the parser wraps it.
+pub(crate) fn failed_field(
+    parser: &str,
+    field: &str,
+    cause_type: &str,
+    cause_reason: String,
+) -> QuorixError {
+    QuorixError::Parsing {
+        reason: format!("{X_CONTENT_PARSE_PREFIX}[{parser}] failed to parse field [{field}]"),
+        line: None,
+        col: None,
+        caused_by: Some(Box::new(CausedBy::new(cause_type, cause_reason))),
+    }
+}
+
 /// An object parser failure whose whole text is known.
 pub(crate) fn unknown_field_text(reason: &str) -> QuorixError {
     QuorixError::Parsing {
