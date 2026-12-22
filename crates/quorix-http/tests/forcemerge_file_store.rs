@@ -355,6 +355,12 @@ fn forcemerge_applies_deletes_and_updates_that_race_with_it() {
         600 - deleted - updated,
         "superseded versions must not resurface"
     );
+    // The last refresh may have started a background merge that is still writing its file.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !persistence.files_with_suffix(".tmp").is_empty() && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(persistence.files_with_suffix(".tmp").is_empty());
     assert_eq!(persistence.byte_flushes.load(Ordering::SeqCst), 0);
 }

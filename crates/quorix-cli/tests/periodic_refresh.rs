@@ -122,7 +122,9 @@ async fn checkpoint_index_compacts_tiny_segments() {
         let stats = engine
             .index_stats("meta_checkpoint")
             .expect("checkpoint stats");
-        if stats.segments_count < 8 || std::time::Instant::now() >= deadline {
+        if stats.segments_count <= quorix_index::BACKGROUND_SEGMENTS_PER_TIER as u64
+            || std::time::Instant::now() >= deadline
+        {
             break stats;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -130,8 +132,8 @@ async fn checkpoint_index_compacts_tiny_segments() {
     };
     assert_eq!(stats.docs_count, 3);
     assert!(
-        stats.segments_count < 8,
-        "expected tiny checkpoint index to stay compact (< 8 segments), got {}",
+        stats.segments_count <= quorix_index::BACKGROUND_SEGMENTS_PER_TIER as u64,
+        "expected tiny checkpoint index to stay within one tier (8 segments), got {}",
         stats.segments_count
     );
 
