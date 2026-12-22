@@ -4660,12 +4660,16 @@ fn eval_boosting_window(
         );
         ctx.competitive_pruning = outer_pruning;
         neg_res?;
-        if !neg_mask.is_empty() {
-            local_scores.scale_masked(&neg_mask, q.negative_boost);
-        }
-        if (q.boost - 1.0).abs() > f32::EPSILON {
-            local_scores.scale_masked(out_mask, q.boost);
-        }
+        // Lucene multiplies both factors in double and narrows once.
+        let (neg, boost) = (f64::from(q.negative_boost), f64::from(q.boost));
+        out_mask.for_each_active(|rel| {
+            let slot = &mut local_scores.0[rel as usize];
+            let mut v = f64::from(*slot);
+            if neg_mask.is_set(rel as usize) {
+                v *= neg;
+            }
+            *slot = (v * boost) as f32;
+        });
         out_scores.add_assign_masked(out_mask, &local_scores);
     }
     Ok(())
@@ -8479,6 +8483,12 @@ struct BoolSums {
     should_written: SelectionMask,
 }
 
+/// Whether the clause scores of a bool group need [`WideSums`]: three or more clauses, or a
+/// `match` after another clause, which adds its terms one by one where Lucene adds its sum once.
+fn needs_wide_sum(clauses: &[Query]) -> bool {
+    clauses.len() >= 3 || (clauses.len() == 2 && matches!(clauses[1], Query::Match(_)))
+}
+
 fn eval_bool_window<'seg>(
     q: &BoolQuery,
     base_doc: u32,
@@ -8517,8 +8527,8 @@ fn eval_bool_window<'seg>(
     let mut sums = BoolSums {
         should: (scoring && !q.must.is_empty() && !q.should.is_empty())
             .then(|| ctx.scratch.take_clean_box()),
-        must_wide: (scoring && q.must.len() >= 3).then(|| ctx.scratch.take_wide()),
-        should_wide: (scoring && q.should.len() >= 3).then(|| ctx.scratch.take_wide()),
+        must_wide: (scoring && needs_wide_sum(&q.must)).then(|| ctx.scratch.take_wide()),
+        should_wide: (scoring && needs_wide_sum(&q.should)).then(|| ctx.scratch.take_wide()),
         must_written: SelectionMask::new_empty(),
         should_written: SelectionMask::new_empty(),
     };
@@ -10412,12 +10422,16 @@ fn flatten_match_tokens(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
 ) -> Option<Vec<(String, u32)>> {
-    if q.operator != MatchOperator::Or || q.minimum_should_match.is_some() || q.fuzzy.is_some() {
+    if q.fuzzy.is_some() {
         return None;
     }
     let name = resolve_analyzer_name(q, segments, sec);
     let toks = analyze_query_tokens_with_pos(analyzers, &name, &q.query).ok()?;
     if toks.is_empty() || toks.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0) {
+        return None;
+    }
+    // Only a disjunction (one clause is enough) is inlined into the bool around it.
+    if required_text_clauses(q.minimum_should_match.as_ref(), q.operator, toks.len())? > 1 {
         return None;
     }
     let mut uniq: Vec<(String, u32)> = Vec::with_capacity(toks.len());

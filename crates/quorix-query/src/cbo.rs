@@ -534,14 +534,7 @@ fn optimize_dis_max(raw: DisMaxQuery, stats: &dyn QueryCostStats) -> Query {
     }
     match queries.len() {
         0 => Query::match_none(),
-        1 => {
-            let only = queries.pop().expect("len == 1");
-            if (raw.boost - 1.0).abs() > f32::EPSILON {
-                only.with_boost_multiplied(raw.boost)
-            } else {
-                only
-            }
-        }
+        1 if (raw.boost - 1.0).abs() <= f32::EPSILON => queries.pop().expect("len == 1"),
         _ => Query::DisMax(DisMaxQuery {
             queries,
             tie_breaker: raw.tie_breaker,
@@ -604,16 +597,12 @@ fn optimize_bool(raw: BoolQuery, stats: &dyn QueryCostStats) -> Query {
         let opt = optimize_query(clause, stats);
         match opt {
             Query::MatchNone(_) => return Query::match_none(),
-            Query::Bool(child) if can_flatten_must_child(&child) => {
-                let child_boost = child.boost;
-                for m in child.must {
-                    let adjusted = if (child_boost - 1.0).abs() > f32::EPSILON {
-                        m.with_boost_multiplied(child_boost)
-                    } else {
-                        m
-                    };
-                    must.push(adjusted);
-                }
+            // Only an unboosted bool is inlined, as in Lucene; a boosted one keeps its own sum.
+            Query::Bool(child)
+                if can_flatten_must_child(&child)
+                    && (child.must.is_empty() || (child.boost - 1.0).abs() <= f32::EPSILON) =>
+            {
+                must.extend(child.must);
                 filter.extend(child.filter);
                 must_not.extend(child.must_not);
             }
@@ -693,13 +682,15 @@ fn optimize_bool(raw: BoolQuery, stats: &dyn QueryCostStats) -> Query {
     }
 
     // Single scoring `must` with nothing else -> unwrap directly (combining boosts).
-    if must.len() == 1 && filter.is_empty() && should.is_empty() && must_not.is_empty() {
-        let only = must.pop().expect("len == 1");
-        return if (boost - 1.0).abs() > f32::EPSILON {
-            only.with_boost_multiplied(boost)
-        } else {
-            only
-        };
+    // A boosted one stays a bool: the boosts of nested single-clause bools are merged from the
+    // outside in when the boost is folded into the clauses.
+    if must.len() == 1
+        && filter.is_empty()
+        && should.is_empty()
+        && must_not.is_empty()
+        && (boost - 1.0).abs() <= f32::EPSILON
+    {
+        return must.pop().expect("len == 1");
     }
 
     // 5. Lowest-`doc_freq` leader ordering for conjunctions (`must`, `filter`) and cheapest-first

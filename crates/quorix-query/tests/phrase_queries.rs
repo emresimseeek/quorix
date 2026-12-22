@@ -357,6 +357,54 @@ fn phrase_freq_exact_and_sloppy_edge_cases() {
     assert_eq!(sloppy_phrase_freq(&rep_offsets, &rep_tids, &rep, 0), 1.0);
 }
 
+/// Frequencies of phrases with repeated terms, as OpenSearch 3.10.1 explains them.
+#[test]
+fn sloppy_phrase_freq_with_repeated_terms_matches_lucene() {
+    let f = |v: f32| f64::from(v);
+    let aba = ([0, 1, 2], [0, 1, 0]);
+    // "a b a b a"
+    let d0 = vec![vec![0, 2, 4], vec![1, 3], vec![0, 2, 4]];
+    assert_eq!(sloppy_phrase_freq(&aba.0, &aba.1, &d0, 2), 2.0);
+    // "a a b"
+    let d1 = vec![vec![0, 1], vec![2], vec![0, 1]];
+    assert_eq!(sloppy_phrase_freq(&aba.0, &aba.1, &d1, 2), f(1.0 / 3.0));
+    // "x a b a a b a x"
+    let d4 = vec![vec![1, 3, 4, 6], vec![2, 5], vec![1, 3, 4, 6]];
+    assert_eq!(sloppy_phrase_freq(&aba.0, &aba.1, &d4, 2), f(2.666_666_7));
+
+    let abab = ([0, 1, 2, 3], [0, 1, 0, 1]);
+    let abab_d0 = vec![vec![0, 2, 4], vec![1, 3], vec![0, 2, 4], vec![1, 3]];
+    assert_eq!(
+        sloppy_phrase_freq(&abab.0, &abab.1, &abab_d0, 2),
+        f(1.333_333_4)
+    );
+    let abab_d4 = vec![vec![1, 3, 4, 6], vec![2, 5], vec![1, 3, 4, 6], vec![2, 5]];
+    assert_eq!(
+        sloppy_phrase_freq(&abab.0, &abab.1, &abab_d4, 2),
+        f(0.833_333_4)
+    );
+
+    let aaa = ([0, 1, 2], [0, 0, 0]);
+    let three = |p: &[u32]| vec![p.to_vec(), p.to_vec(), p.to_vec()];
+    assert_eq!(
+        sloppy_phrase_freq(&aaa.0, &aaa.1, &three(&[0, 2, 4]), 2),
+        f(1.0 / 3.0)
+    );
+    assert_eq!(
+        sloppy_phrase_freq(&aaa.0, &aaa.1, &three(&[0, 2, 4, 6]), 2),
+        f(2.0 / 3.0)
+    );
+    assert_eq!(
+        sloppy_phrase_freq(&aaa.0, &aaa.1, &three(&[1, 3, 4, 6]), 2),
+        1.0
+    );
+
+    // "a x a" against "a x a x a x a"
+    let axa = ([0, 1, 2], [0, 1, 0]);
+    let d3 = vec![vec![0, 2, 4, 6], vec![1, 3, 5], vec![0, 2, 4, 6]];
+    assert_eq!(sloppy_phrase_freq(&axa.0, &axa.1, &d3, 2), f(3.333_333_3));
+}
+
 // ============================================================================
 // 3. Exact phrase, repeated terms, synonyms, and sloppy phrase integration tests
 // ============================================================================
