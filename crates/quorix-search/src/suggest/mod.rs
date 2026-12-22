@@ -4,6 +4,7 @@
 //! parsing (`sonic_rs::from_slice` / `serde::Deserialize` directly into typed structs).
 
 pub mod completion;
+pub mod completion_lookup;
 mod noisy_channel;
 pub mod phrase;
 mod spell;
@@ -13,14 +14,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
-use quorix_index::{CompletionContextDef, SegmentReader};
+use quorix_index::SegmentReader;
 use quorix_query::AnalyzerRegistry;
 use serde::{Deserialize, Serialize};
 
 pub use completion::{
     CategoryContextFilter, CompletionEntry, CompletionFuzzy, CompletionIndex, CompletionRegistry,
     CompletionSuggestSpec, ContextFilterValue, ContextQueryItem, ContextQueryValue,
-    DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM, GeoContextFilter, GeoPoint,
+    DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM, FUZZINESS_AUTO, GeoContextFilter, GeoPoint,
+};
+pub use completion_lookup::{
+    CompletionFieldInfo, CompletionFieldLookup, CompletionLookupParams, LookupHit, RawContext,
 };
 pub use phrase::{
     CollateOptions, DEFAULT_PHRASE_SIZE, DirectGeneratorSpec, PhraseSuggestSpec, SmoothingModel,
@@ -57,7 +61,7 @@ pub struct SuggestOption {
     pub payload: Option<String>,
     /// Contexts of the suggested input (`completion` suggester on a context-enabled field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contexts: Option<BTreeMap<String, Vec<String>>>,
+    pub contexts: Option<Vec<(String, Vec<String>)>>,
 }
 
 /// Single entry inside a suggester response array (one per input token for `term`, one for
@@ -79,6 +83,9 @@ pub struct SuggestResultEntry {
 pub struct SuggestResponse {
     /// Named suggestion entries mirroring the request keys.
     pub suggest: BTreeMap<String, Vec<SuggestResultEntry>>,
+    /// Indices whose shard failed a suggester while others answered (`index`, cause).
+    #[serde(skip)]
+    pub shard_failures: Vec<(String, QuorixError)>,
 }
 
 /// A single named suggester clause in an OpenSearch `suggest` request.
@@ -190,7 +197,10 @@ pub fn execute_suggest(
         suggest.insert(name.clone(), entries);
     }
 
-    Ok(SuggestResponse { suggest })
+    Ok(SuggestResponse {
+        suggest,
+        shard_failures: Vec::new(),
+    })
 }
 
 /// Which suggester a clause of a `_search` body `suggest` section runs.
@@ -225,10 +235,11 @@ pub fn execute_search_suggest(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
     field_is_mapped: &dyn Fn(&str) -> bool,
-    completion_contexts: &dyn Fn(&str) -> Vec<CompletionContextDef>,
+    completion_field: &dyn Fn(&str, &str) -> CompletionFieldLookup,
     field_analyzer: &dyn Fn(&str) -> Option<String>,
 ) -> QuorixResult<SuggestResponse> {
     let mut suggest = BTreeMap::new();
+    let mut shard_failures: Vec<(String, QuorixError)> = Vec::new();
     for (name, clause) in &request.suggest {
         let input_text = clause
             .regex
@@ -236,8 +247,13 @@ pub fn execute_search_suggest(
             .or(clause.prefix.as_deref())
             .or(clause.text.as_deref())
             .or(request.text.as_deref())
-            .ok_or_else(|| QuorixError::IllegalArgument {
-                reason: format!("suggester [{name}] requires [text] or [prefix]"),
+            .ok_or_else(|| {
+                shard_failure(
+                    segment_indices.first().map_or("", String::as_str),
+                    QuorixError::IllegalArgument {
+                        reason: "The required text option is missing".to_owned(),
+                    },
+                )
             })?;
         let visible = |field: &str| field_is_mapped(field) && sec.can_access_field_unmasked(field);
         let no_mapping = |field: &str| QuorixError::IllegalArgument {
@@ -279,19 +295,19 @@ pub fn execute_search_suggest(
                 field_analyzer,
             )?]
         } else if let Some(ref spec) = clause.completion {
-            if !visible(&spec.field) {
-                return Err(no_mapping(&spec.field));
-            }
-            let mut spec = spec.clone();
-            spec.context_defs = completion_contexts(&spec.field);
-            vec![execute_completion_clause(
+            let (entry, failed) = execute_completion_clause(
                 clause,
-                &spec,
-                input_text,
+                request.text.as_deref(),
+                spec,
                 segments,
                 segment_indices,
+                analyzers,
                 sec,
-            )?]
+                completion_field,
+                &visible,
+            )?;
+            shard_failures.extend(failed);
+            vec![entry]
         } else {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
@@ -301,7 +317,11 @@ pub fn execute_search_suggest(
         };
         suggest.insert(name.clone(), entries);
     }
-    Ok(SuggestResponse { suggest })
+    shard_failures.dedup();
+    Ok(SuggestResponse {
+        suggest,
+        shard_failures,
+    })
 }
 
 /// A failure of the shard of `index` while it ran a suggester.
@@ -352,45 +372,103 @@ fn execute_phrase_clause(
     Ok(phrase::reduce_phrase(outcomes, spec.size))
 }
 
+/// Runs a completion suggester on every index of `segments` and merges the answers.
+#[allow(clippy::too_many_arguments)]
 fn execute_completion_clause(
     clause: &SuggestClause,
+    request_text: Option<&str>,
     spec: &CompletionSuggestSpec,
-    input_text: &str,
     segments: &[Arc<dyn SegmentReader>],
     segment_indices: &[String],
+    analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
-) -> QuorixResult<SuggestResultEntry> {
-    let (index, lookup_text) = if let Some(pattern) = clause.regex.as_deref() {
-        // A regex completion matches every input that starts with a string the pattern accepts.
-        let compiled = regex::Regex::new(&format!("^(?:{pattern})")).map_err(|e| {
-            QuorixError::IllegalArgument {
-                reason: format!("invalid regular expression [{pattern}] for completion: {e}"),
-            }
-        })?;
-        let index =
-            CompletionIndex::from_segments(&spec.field, segments, segment_indices, sec, &|term| {
-                compiled.is_match(term)
-            })?;
-        (index, "")
-    } else {
-        // Only inputs that can still match the lookup are collected: the whole prefix, or the
-        // leading characters that fuzzy matching keeps exact.
-        let lowered = input_text.to_lowercase();
-        let fixed_len = match &spec.fuzzy {
-            Some(fuzzy) if fuzzy.fuzziness > 0 => fuzzy.prefix_length,
-            _ => usize::MAX,
-        };
-        let fixed: String = lowered.chars().take(fixed_len).collect();
-        let index =
-            CompletionIndex::from_segments(&spec.field, segments, segment_indices, sec, &|term| {
-                term.to_lowercase().starts_with(&fixed)
-            })?;
-        (index, input_text)
-    };
-    let mut entry = index.suggest(lookup_text, spec, segments, sec)?;
-    if clause.regex.is_some() {
-        entry.text = input_text.to_owned();
-        entry.length = input_text.encode_utf16().count();
+    completion_field: &dyn Fn(&str, &str) -> CompletionFieldLookup,
+    visible: &dyn Fn(&str) -> bool,
+) -> QuorixResult<(SuggestResultEntry, Vec<(String, QuorixError)>)> {
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (segment, label) in segment_indices.iter().enumerate().take(segments.len()) {
+        match groups.iter_mut().find(|(name, _)| *name == label.as_str()) {
+            Some((_, members)) => members.push(segment),
+            None => groups.push((label.as_str(), vec![segment])),
+        }
     }
-    Ok(entry)
+    let first_index = groups.first().map_or("", |(label, _)| *label);
+    let text = clause
+        .text
+        .as_deref()
+        .or(clause.prefix.as_deref())
+        .or(clause.regex.as_deref())
+        .or(request_text)
+        .unwrap_or_default();
+    let no_mapping = || QuorixError::IllegalArgument {
+        reason: format!("no mapping found for field [{}]", spec.field),
+    };
+    if !visible(&spec.field) {
+        return Err(shard_failure(first_index, no_mapping()));
+    }
+    let params = CompletionLookupParams {
+        prefix: clause.prefix.as_deref(),
+        regex: clause.regex.as_deref(),
+        text: clause.text.as_deref().or(request_text),
+    };
+    let mut lists = Vec::new();
+    let mut labels = Vec::new();
+    let mut failures: Vec<(String, QuorixError)> = Vec::new();
+    for (label, members) in &groups {
+        let outcome = match completion_field(label, &spec.field) {
+            CompletionFieldLookup::Unmapped => Err(no_mapping()),
+            CompletionFieldLookup::NotCompletion => Err(QuorixError::IllegalArgument {
+                reason: format!("Field [{}] is not a completion suggest field", spec.field),
+            }),
+            CompletionFieldLookup::Completion(info) => completion_lookup::lookup_index(
+                spec, &info, &params, segments, members, analyzers, sec,
+            ),
+        };
+        match outcome {
+            Ok(hits) => {
+                lists.push(hits);
+                labels.push((*label).to_owned());
+            }
+            Err(error) => failures.push(((*label).to_owned(), error)),
+        }
+    }
+    if lists.is_empty()
+        && let Some((label, error)) = failures.first()
+    {
+        return Err(shard_failure(label, error.clone()));
+    }
+    let merged: Vec<(usize, LookupHit)> = if lists.len() == 1 {
+        lists
+            .pop()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|hit| (0, hit))
+            .collect()
+    } else {
+        completion_lookup::merge_lookups(lists, spec.size, spec.skip_duplicates)
+    };
+    let ids = completion_lookup::resolve_ids(&merged, segments, sec);
+    let options = merged
+        .into_iter()
+        .map(|(list, hit)| SuggestOption {
+            id: ids.get(&(hit.segment, hit.doc)).cloned(),
+            index: labels.get(list).cloned(),
+            text: hit.text,
+            score: hit.score,
+            freq: None,
+            collate_match: None,
+            highlighted: None,
+            payload: None,
+            contexts: (!hit.contexts.is_empty()).then_some(hit.contexts),
+        })
+        .collect();
+    Ok((
+        SuggestResultEntry {
+            text: text.to_owned(),
+            offset: 0,
+            length: text.encode_utf16().count(),
+            options,
+        },
+        failures,
+    ))
 }

@@ -979,6 +979,7 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                 write_arena_value(&mut bytes, &entry.value);
                 let mut json: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
+                let mut completion = None;
                 let phrase = match json.as_object_mut() {
                     Some(map) => {
                         for (key, value) in map.iter() {
@@ -989,6 +990,10 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                                 )));
                             }
                         }
+                        completion = map
+                            .remove("completion")
+                            .map(|v| crate::suggest_parse::parse_completion_suggester(&v))
+                            .transpose()?;
                         map.remove("phrase")
                             .map(|v| crate::suggest_parse::parse_phrase_suggester(&v))
                             .transpose()?
@@ -998,6 +1003,7 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                 let mut clause: quorix_search::SuggestClause = serde_json::from_value(json)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
                 clause.phrase = phrase;
+                clause.completion = completion;
                 if quorix_search::suggester_kind(&clause).is_none() {
                     return Err(illegal(format!(
                         "suggester [{name}] must specify one of [completion], [term], or [phrase]"

@@ -1162,13 +1162,14 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             return match node {
                 SaxNode::Str(_) => {
                     let input = self.scalar_as_cow(node).into_owned();
-                    self.add_completion_input(full_path, field, input, 1, Vec::new());
-                    Ok(())
+                    self.add_completion_input(full_path, field, input, 1, Vec::new())
                 }
-                _ => Err(mapper_err(
+                other => Err(completion_failed(
                     self.index_name,
+                    "parsing_exception",
                     format!(
-                        "failed to parse field [{full_path}] of type [completion]: expected text or object"
+                        "failed to parse [{full_path}]: expected text or object, but got {}",
+                        sax_token_name(other)
                     ),
                 )),
             };
@@ -2323,6 +2324,79 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         }
     }
 
+    /// Geohash contexts of one geo value of a completion document. A string is cut to the
+    /// precision as it is and coordinates outside the valid range are clamped, like OpenSearch.
+    fn collect_completion_geo(
+        &self,
+        node_idx: u32,
+        precision: usize,
+        top: bool,
+        out: &mut Vec<String>,
+    ) -> QuorixResult<()> {
+        let node = self.scratch.nodes[node_idx as usize];
+        let encode = |lat: f64, lon: f64| {
+            geohash_encode(lat.clamp(-90.0, 90.0), lon.clamp(-180.0, 180.0), precision)
+        };
+        let invalid = || {
+            completion_failed(
+                self.index_name,
+                "parse_exception",
+                "field must be either [lat], [lon] or [geohash]",
+            )
+        };
+        match node {
+            SaxNode::Str(span) => {
+                let text = self.scratch.resolve_str(span, self.raw_str);
+                out.push(text.chars().take(precision).collect());
+            }
+            SaxNode::Object { head } => {
+                let (mut lat, mut lon) = (None, None);
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let entry = self.scratch.obj_entries[cursor as usize];
+                    cursor = entry.next;
+                    match self.scratch.resolve_str(entry.key, self.raw_str) {
+                        "lat" => lat = self.node_as_f64(entry.value),
+                        "lon" => lon = self.node_as_f64(entry.value),
+                        _ => {}
+                    }
+                }
+                let (Some(lat), Some(lon)) = (lat, lon) else {
+                    return Err(invalid());
+                };
+                out.push(encode(lat, lon));
+            }
+            SaxNode::Array { head } => {
+                let mut items = Vec::new();
+                let mut item = head;
+                while item != NONE_IDX {
+                    let it = self.scratch.arr_items[item as usize];
+                    items.push(it.value);
+                    item = it.next;
+                }
+                items.reverse();
+                let numbers: Vec<Option<f64>> =
+                    items.iter().map(|i| self.node_as_f64(*i)).collect();
+                let is_pair = top
+                    && items.len() == 2
+                    && items
+                        .iter()
+                        .all(|i| matches!(self.scratch.nodes[*i as usize], SaxNode::Number(_)));
+                if is_pair {
+                    if let (Some(lon), Some(lat)) = (numbers[0], numbers[1]) {
+                        out.push(encode(lat, lon));
+                    }
+                } else {
+                    for value in items {
+                        self.collect_completion_geo(value, precision, false, out)?;
+                    }
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    }
+
     fn node_as_f64(&self, node_idx: u32) -> Option<f64> {
         let node = self.scratch.nodes[node_idx as usize];
         match node {
@@ -2407,9 +2481,21 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         input: String,
         weight: u32,
         inline: Vec<(String, String)>,
-    ) {
+    ) -> QuorixResult<()> {
+        if let Some((position, unit)) = input
+            .encode_utf16()
+            .enumerate()
+            .find(|(_, unit)| matches!(unit, 0x00 | 0x1E | 0x1F))
+        {
+            return Err(completion_illegal(
+                self.index_name,
+                format!(
+                    "Illegal input [{input}] UTF-16 codepoint [0x{unit:x}] at position {position} is a reserved character"
+                ),
+            ));
+        }
         if !(field.indexed || field.doc_values) {
-            return;
+            return Ok(());
         }
         let slot = match self.completions.iter().position(|c| c.path == full_path) {
             Some(slot) => slot,
@@ -2424,6 +2510,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             }
         };
         self.completions[slot].entries.push((input, weight, inline));
+        Ok(())
     }
 
     /// Parses `{"input": .., "weight": .., "contexts": {..}}` of a completion field.
@@ -2455,17 +2542,22 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             if let SaxNode::Str(_) = value {
                                 inputs.push(self.scalar_as_cow(value).into_owned());
                             } else {
-                                return Err(mapper_err(
+                                return Err(completion_failed(
                                     self.index_name,
-                                    "input array must have string values",
+                                    "parsing_exception",
+                                    format!(
+                                        "unexpected token [{}] in [input] array",
+                                        sax_token_name(value)
+                                    ),
                                 ));
                             }
                         }
                     }
                     _ => {
-                        return Err(mapper_err(
+                        return Err(completion_failed(
                             self.index_name,
-                            "input must be a string or array",
+                            "parsing_exception",
+                            format!("unexpected token [{}] for [input]", sax_token_name(node)),
                         ));
                     }
                 },
@@ -2476,7 +2568,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                         _ => None,
                     };
                     let Some(value) = parsed else {
-                        return Err(mapper_err(
+                        return Err(completion_illegal(
                             self.index_name,
                             format!("weight must be an integer, but was [{text}]"),
                         ));
@@ -2485,7 +2577,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                         .ok()
                         .filter(|w| *w <= i32::MAX as u32)
                         .ok_or_else(|| {
-                            mapper_err(
+                            completion_illegal(
                                 self.index_name,
                                 format!(
                                     "weight must be in the interval [0..2147483647], but was [{value}]"
@@ -2495,21 +2587,25 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 "contexts" => {
                     if defs.is_empty() {
-                        return Err(mapper_err(
+                        return Err(completion_illegal(
                             self.index_name,
                             format!("contexts field is not supported for field: [{full_path}]"),
                         ));
                     }
                     let SaxNode::Object { head } = node else {
-                        return Err(mapper_err(
+                        return Err(completion_failed(
                             self.index_name,
-                            "contexts must be an object or an array",
+                            "parse_exception",
+                            format!(
+                                "contexts must be an object, but was [{}]",
+                                sax_token_name(node)
+                            ),
                         ));
                     };
-                    inline = self.parse_inline_completion_contexts(full_path, &defs, head)?;
+                    inline = self.parse_inline_completion_contexts(&defs, head)?;
                 }
                 other => {
-                    return Err(mapper_err(
+                    return Err(completion_illegal(
                         self.index_name,
                         format!(
                             "unknown field name [{other}], must be one of [input, weight, contexts]"
@@ -2519,14 +2615,13 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             }
         }
         for input in inputs {
-            self.add_completion_input(full_path, field, input, weight, inline.clone());
+            self.add_completion_input(full_path, field, input, weight, inline.clone())?;
         }
         Ok(())
     }
 
     fn parse_inline_completion_contexts(
         &self,
-        full_path: &str,
         defs: &[CompletionContextDef],
         head: u32,
     ) -> QuorixResult<Vec<(String, String)>> {
@@ -2539,9 +2634,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             let Some(def) = defs.iter().find(|d| d.name == name) else {
                 let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
                 names.sort_unstable();
-                return Err(mapper_err(
+                return Err(completion_illegal(
                     self.index_name,
-                    format!("Unknown context name [{name}], must be one of {names:?}"),
+                    format!(
+                        "Unknown context name [{name}], must be one of [{}]",
+                        names.join(", ")
+                    ),
                 ));
             };
             match def.kind {
@@ -2566,10 +2664,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 stack.extend(items);
                             }
                             _ => {
-                                return Err(mapper_err(
+                                return Err(completion_failed(
                                     self.index_name,
+                                    "parse_exception",
                                     format!(
-                                        "contexts of [{full_path}] must be a string, number or boolean or a list of them"
+                                        "contexts must be a string, number or boolean or a list of string, number or boolean, but was [{}]",
+                                        sax_token_name(node)
                                     ),
                                 ));
                             }
@@ -2578,12 +2678,14 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     }
                 }
                 CompletionContextKind::Geo => {
-                    for (lat, lon) in self.parse_geo_points_node(full_path, entry.value)? {
-                        out.push((
-                            name.to_owned(),
-                            geohash_encode(lat, lon, usize::from(def.precision)),
-                        ));
-                    }
+                    let mut hashes = Vec::new();
+                    self.collect_completion_geo(
+                        entry.value,
+                        usize::from(def.precision),
+                        true,
+                        &mut hashes,
+                    )?;
+                    out.extend(hashes.into_iter().map(|hash| (name.to_owned(), hash)));
                 }
             }
         }
@@ -2644,13 +2746,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 contexts.sort();
                 contexts.dedup();
                 if !field.defs.is_empty() && contexts.is_empty() {
-                    return Err(mapper_err(
-                        self.index_name,
-                        format!(
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
                             "Contexts are mandatory in context enabled completion field [{}]",
                             field.path
                         ),
-                    ));
+                    });
                 }
                 let term = encode_completion_term(&input, weight, &contexts);
                 self.record_emitted(&field.path, MappedValue::Keyword(Cow::Owned(term)));
@@ -3752,6 +3853,30 @@ fn mapper_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
         reason: reason.into(),
         index: Some(index_name.to_owned()),
         caused_by: None,
+    }
+}
+
+/// A completion field value the mapper rejects; the reason sits in the cause like in OpenSearch.
+fn completion_failed(index_name: &str, cause_type: &str, cause: impl Into<String>) -> QuorixError {
+    QuorixError::MapperParsing {
+        reason: "failed to parse".to_owned(),
+        index: Some(index_name.to_owned()),
+        caused_by: Some(Box::new(quorix_common::CausedBy::new(cause_type, cause))),
+    }
+}
+
+fn completion_illegal(index_name: &str, cause: impl Into<String>) -> QuorixError {
+    completion_failed(index_name, "illegal_argument_exception", cause)
+}
+
+fn sax_token_name(node: SaxNode) -> &'static str {
+    match node {
+        SaxNode::Null => "VALUE_NULL",
+        SaxNode::Bool(_) => "VALUE_BOOLEAN",
+        SaxNode::Number(_) => "VALUE_NUMBER",
+        SaxNode::Str(_) => "VALUE_STRING",
+        SaxNode::Array { .. } => "START_ARRAY",
+        SaxNode::Object { .. } => "START_OBJECT",
     }
 }
 

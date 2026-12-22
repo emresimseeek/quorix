@@ -64,6 +64,26 @@ pub fn completion_contexts(field: &FieldMapping) -> Vec<CompletionContextDef> {
         .unwrap_or_default()
 }
 
+/// Whether the analyzed form of a completion field keeps a separator between tokens.
+#[must_use]
+pub fn completion_preserve_separators(field: &FieldMapping) -> bool {
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(FIELD_META_PRESERVE_SEPARATORS))
+        .is_none_or(|v| v != "false")
+}
+
+/// Whether position gaps of a completion field keep a separator.
+#[must_use]
+pub fn completion_preserve_position_increments(field: &FieldMapping) -> bool {
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(FIELD_META_PRESERVE_POSITION_INCREMENTS))
+        .is_none_or(|v| v != "false")
+}
+
 /// Returns the `max_input_length` of a completion field.
 #[must_use]
 pub fn completion_max_input_length(field: &FieldMapping) -> usize {

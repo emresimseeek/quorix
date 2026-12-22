@@ -820,6 +820,7 @@ impl QuorixError {
         let mut root_cause =
             RootCause::new(self.error_type(), self.formatted_reason().into_owned());
         let mut outer_cause: Option<Box<CausedBy>> = None;
+        let mut parser_root: Option<RootCause> = None;
 
         match self {
             Self::IllegalArgument { .. }
@@ -853,6 +854,17 @@ impl QuorixError {
             } => {
                 root_cause.index = index.clone();
                 outer_cause = caused_by.clone();
+                // A parser exception below the mapper is the root cause, like in OpenSearch.
+                if let Some(cause) = caused_by
+                    && matches!(
+                        cause.error_type.as_str(),
+                        "parsing_exception" | "parse_exception" | "x_content_parse_exception"
+                    )
+                {
+                    let mut inner = RootCause::new(cause.error_type.clone(), cause.reason.clone());
+                    inner.index = index.clone();
+                    parser_root = Some(inner);
+                }
             }
             Self::StrictDynamicMapping { index, .. } => {
                 root_cause.index = index.clone();
@@ -958,8 +970,12 @@ impl QuorixError {
             }
         }
 
+        let mut error = OpenSearchErrorBody::from_root_cause(root_cause, outer_cause);
+        if let Some(inner) = parser_root {
+            error.root_cause = vec![inner];
+        }
         OpenSearchErrorEnvelope {
-            error: OpenSearchErrorBody::from_root_cause(root_cause, outer_cause),
+            error,
             status: self.status_code(),
         }
     }

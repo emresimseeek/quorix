@@ -23,11 +23,12 @@ use quorix_query::{
     ZeroTermsQuery,
 };
 use quorix_search::{
-    CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFuzzy, CompletionIndex,
-    CompletionRegistry, CompletionSuggestSpec, GeoContextFilter, GeoPoint, PercolatedQuery,
-    PercolatorDocument, PercolatorFieldType, PercolatorIndex, PhraseSuggestSpec, SuggestHighlight,
-    SuggestMode, SuggestRequest, SuggestSort, TermSuggestSpec, execute_phrase_suggest,
-    execute_search_suggest, execute_suggest, execute_term_suggest,
+    CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFieldInfo,
+    CompletionFieldLookup, CompletionFuzzy, CompletionIndex, CompletionRegistry,
+    CompletionSuggestSpec, GeoContextFilter, GeoPoint, PercolatedQuery, PercolatorDocument,
+    PercolatorFieldType, PercolatorIndex, PhraseSuggestSpec, SuggestHighlight, SuggestMode,
+    SuggestRequest, SuggestSort, TermSuggestSpec, execute_phrase_suggest, execute_search_suggest,
+    execute_suggest, execute_term_suggest,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -748,6 +749,20 @@ fn percolator_10k_stored_queries_parity_and_sub_5ms() {
     );
 }
 
+fn plain_completion_field_info() -> CompletionFieldInfo {
+    CompletionFieldInfo {
+        contexts: Vec::new(),
+        analyzer: "simple".to_owned(),
+        search_analyzer: "simple".to_owned(),
+        preserve_separators: true,
+        preserve_position_increments: true,
+    }
+}
+
+fn plain_completion_field() -> CompletionFieldLookup {
+    CompletionFieldLookup::Completion(plain_completion_field_info())
+}
+
 fn search_suggest_request(json: &str) -> SuggestRequest {
     SuggestRequest {
         text: None,
@@ -770,7 +785,7 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
     let labels = vec!["idx".to_owned()];
     let analyzers = AnalyzerRegistry::with_builtins();
     let mapped = |field: &str| field == "body";
-    let no_contexts = |_: &str| Vec::new();
+    let no_contexts = |_: &str, _: &str| plain_completion_field();
     let request = search_suggest_request(
         r#"{
             "by_prefix": {"prefix": "pu", "completion": {"field": "body"}},
@@ -891,13 +906,15 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
     let labels = vec!["idx".to_owned()];
     let analyzers = AnalyzerRegistry::with_builtins();
     let mapped = |field: &str| field == "body";
-    let defs = |_: &str| {
-        vec![CompletionContextDef {
+    let defs = |_: &str, _: &str| {
+        let mut field = plain_completion_field_info();
+        field.contexts = vec![CompletionContextDef {
             name: "p".to_owned(),
             kind: CompletionContextKind::Category,
             path: None,
             precision: 0,
-        }]
+        }];
+        CompletionFieldLookup::Completion(field)
     };
     let sec = SecurityContext::unrestricted();
 
@@ -921,8 +938,8 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
     assert_eq!(texts, vec!["fox 2", "fox 0"]);
     assert_eq!(options[0].score, 2.0);
     assert_eq!(
-        options[0].contexts.as_ref().expect("contexts")["p"],
-        vec!["a"]
+        options[0].contexts,
+        Some(vec![("p".to_owned(), vec!["a".to_owned()])])
     );
 
     // Boosts multiply the weight.
@@ -941,7 +958,7 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
             ("fox 3".to_owned(), 9.0),
             ("fox 1".to_owned(), 3.0),
             ("fox 2".to_owned(), 2.0),
-            ("fox 0".to_owned(), 0.0)
+            ("fox 0".to_owned(), 1.0)
         ]
     );
 

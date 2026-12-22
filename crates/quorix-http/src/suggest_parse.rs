@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use quorix_common::{CausedBy, QuorixError, QuorixResult};
 use quorix_search::{
-    CollateOptions, DirectGeneratorSpec, PhraseSuggestSpec, SmoothingModel, SpellDistance,
-    SpellMode, SpellSort, SuggestHighlight,
+    CollateOptions, CompletionFuzzy, CompletionSuggestSpec, DirectGeneratorSpec, PhraseSuggestSpec,
+    RawContext, SmoothingModel, SpellDistance, SpellMode, SpellSort, SuggestHighlight,
 };
 use serde_json::{Map, Value};
 
@@ -403,4 +403,216 @@ fn parse_collate(object: &Map<String, Value>) -> QuorixResult<Option<CollateOpti
         }
     }
     Ok(has_query.then_some(collate))
+}
+
+fn raw_context(value: &Value) -> RawContext {
+    match value {
+        Value::Null => RawContext::Null,
+        Value::Bool(b) => RawContext::Bool(*b),
+        Value::Number(n) => n.as_i64().map_or_else(
+            || RawContext::Float(n.as_f64().unwrap_or(0.0)),
+            RawContext::Int,
+        ),
+        Value::String(s) => RawContext::Text(s.clone()),
+        Value::Array(items) => RawContext::Array(items.iter().map(raw_context).collect()),
+        Value::Object(map) => RawContext::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), raw_context(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn parse_fuzziness(value: &Value) -> Option<usize> {
+    match value {
+        Value::Number(n) => n.as_i64().and_then(|v| usize::try_from(v).ok()),
+        Value::String(s) if s.to_ascii_uppercase().starts_with("AUTO") => {
+            Some(quorix_search::FUZZINESS_AUTO)
+        }
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn parse_completion_fuzzy(value: &Value) -> QuorixResult<Option<CompletionFuzzy>> {
+    let nested =
+        |cause: QuorixError| x_content("[completion] failed to parse field [fuzzy]", Some(cause));
+    let bad = |field: &str| x_content(&format!("[fuzzy] failed to parse field [{field}]"), None);
+    let object = match value {
+        Value::Bool(true) => return Ok(Some(CompletionFuzzy::default())),
+        Value::Bool(false) => return Ok(None),
+        Value::Object(object) => object,
+        other => {
+            return Err(x_content(
+                &format!(
+                    "[completion] fuzzy doesn't support values of type: {}",
+                    token_name(other)
+                ),
+                None,
+            ));
+        }
+    };
+    let mut fuzzy = CompletionFuzzy::default();
+    for (key, value) in object {
+        match key.as_str() {
+            "fuzziness" => {
+                fuzzy.fuzziness = parse_fuzziness(value).ok_or_else(|| nested(bad("fuzziness")))?;
+            }
+            "transpositions" => {
+                fuzzy.transpositions = as_bool(value).map_err(|_| nested(bad("transpositions")))?;
+            }
+            "unicode_aware" => {
+                fuzzy.unicode_aware = as_bool(value).map_err(|_| nested(bad("unicode_aware")))?;
+            }
+            "min_length" => {
+                fuzzy.min_length = as_int(value)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| nested(bad("min_length")))?;
+            }
+            "prefix_length" => {
+                fuzzy.prefix_length = as_int(value)
+                    .ok()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| nested(bad("prefix_length")))?;
+            }
+            "max_determinized_states" => {
+                as_int(value).map_err(|_| nested(bad("max_determinized_states")))?;
+            }
+            other => {
+                return Err(nested(x_content(
+                    &format!("[fuzzy] unknown field [{other}]"),
+                    None,
+                )));
+            }
+        }
+    }
+    Ok(Some(fuzzy))
+}
+
+fn check_regex_options(value: &Value) -> QuorixResult<()> {
+    let nested =
+        |cause: QuorixError| x_content("[completion] failed to parse field [regex]", Some(cause));
+    let Value::Object(object) = value else {
+        return Err(x_content(
+            &format!(
+                "[completion] regex doesn't support values of type: {}",
+                token_name(value)
+            ),
+            None,
+        ));
+    };
+    for (key, value) in object {
+        match key.as_str() {
+            "flags" => {
+                let valid = match value {
+                    Value::Number(_) => true,
+                    Value::String(flags) => flags.split('|').all(|flag| {
+                        matches!(
+                            flag.trim(),
+                            "ALL"
+                                | "ANYSTRING"
+                                | "COMPLEMENT"
+                                | "EMPTY"
+                                | "INTERSECTION"
+                                | "INTERVAL"
+                                | "NONE"
+                        )
+                    }),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(nested(x_content(
+                        "[regex] failed to parse field [flags]",
+                        None,
+                    )));
+                }
+            }
+            "max_determinized_states" => {
+                as_int(value).map_err(|_| {
+                    nested(x_content(
+                        "[regex] failed to parse field [max_determinized_states]",
+                        None,
+                    ))
+                })?;
+            }
+            other => {
+                return Err(nested(x_content(
+                    &format!("[regex] unknown field [{other}]"),
+                    None,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses the `completion` object of a suggest clause.
+pub(crate) fn parse_completion_suggester(value: &Value) -> QuorixResult<CompletionSuggestSpec> {
+    let Value::Object(object) = value else {
+        return Err(x_content(
+            &format!(
+                "[completion] completion doesn't support values of type: {}",
+                token_name(value)
+            ),
+            None,
+        ));
+    };
+    let mut field: Option<String> = None;
+    let mut spec = CompletionSuggestSpec::new("");
+    let failed = |name: &str, cause: Option<QuorixError>| {
+        x_content(
+            &format!("[completion] failed to parse field [{name}]"),
+            cause,
+        )
+    };
+    for (key, value) in object {
+        match key.as_str() {
+            "field" => field = Some(as_text(value)),
+            "analyzer" => {}
+            "size" => {
+                let size = as_int(value).map_err(|e| failed("size", Some(e)))?;
+                if size <= 0 {
+                    return Err(failed("size", Some(illegal("size must be positive"))));
+                }
+                spec.size = usize::try_from(size).unwrap_or(usize::MAX);
+            }
+            "shard_size" => {
+                let size = as_int(value).map_err(|e| failed("shard_size", Some(e)))?;
+                if size <= 0 {
+                    return Err(failed(
+                        "shard_size",
+                        Some(illegal("shardSize must be positive")),
+                    ));
+                }
+                spec.shard_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
+            }
+            "skip_duplicates" => {
+                spec.skip_duplicates =
+                    as_bool(value).map_err(|e| failed("skip_duplicates", Some(e)))?;
+            }
+            "fuzzy" => spec.fuzzy = parse_completion_fuzzy(value)?,
+            "regex" => check_regex_options(value)?,
+            "contexts" | "context" => {
+                if !value.is_object() {
+                    return Err(x_content(
+                        &format!(
+                            "[completion] {key} doesn't support values of type: {}",
+                            token_name(value)
+                        ),
+                        None,
+                    ));
+                }
+                spec.raw_contexts = Some(raw_context(value));
+            }
+            other => {
+                return Err(x_content(
+                    &format!("[completion] unknown field [{other}]"),
+                    None,
+                ));
+            }
+        }
+    }
+    spec.field = field.ok_or_else(|| parsing("the required field option [field] is missing"))?;
+    Ok(spec)
 }

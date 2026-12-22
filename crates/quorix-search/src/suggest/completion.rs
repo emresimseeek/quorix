@@ -22,6 +22,7 @@ use quorix_index::{
 use quorix_query::bounded_edit_distance;
 use serde::{Deserialize, Serialize};
 
+use crate::suggest::completion_lookup::RawContext;
 use crate::suggest::{SuggestOption, SuggestResultEntry};
 
 /// Default maximum suggestions returned when `size` is omitted.
@@ -406,6 +407,12 @@ pub struct CompletionSuggestSpec {
     /// Context definitions of the field mapping, filled in by the caller before the lookup.
     #[serde(skip)]
     pub context_defs: Vec<CompletionContextDef>,
+    /// Number of options each index collects before the merge (defaults to `size`).
+    #[serde(default, skip)]
+    pub shard_size: Option<usize>,
+    /// The `contexts` object of the request as written; it is read once the mapping is known.
+    #[serde(skip)]
+    pub raw_contexts: Option<RawContext>,
 }
 
 const fn default_completion_size() -> usize {
@@ -423,6 +430,8 @@ impl CompletionSuggestSpec {
             fuzzy: None,
             contexts: BTreeMap::new(),
             context_defs: Vec::new(),
+            shard_size: None,
+            raw_contexts: None,
         }
     }
 
@@ -846,7 +855,7 @@ impl CompletionIndex {
                             values.sort();
                             (name.clone(), values)
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 }),
             });
             if options.len() >= spec.size {
@@ -1046,7 +1055,7 @@ struct ContextMatcher {
     values: Vec<(String, f32, bool)>,
 }
 
-fn resolve_context_item(
+pub(crate) fn resolve_context_item(
     def: &CompletionContextDef,
     item: &ContextQueryItem,
     out: &mut Vec<(String, f32, bool)>,
