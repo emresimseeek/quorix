@@ -638,7 +638,10 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
         }
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
-    if let QuorixError::Search { .. } = err {
+    if let QuorixError::Search { reason } = err {
+        if reason.starts_with("failed to collapse ") {
+            retype_envelope(&mut envelope, "illegal_state_exception");
+        }
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
     }
     if let QuorixError::RejectedExecution { reason } = err
@@ -702,11 +705,12 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }
-        if reason.as_str() == "[size] must be an integer"
-            || reason.as_str() == "[from] must be an integer"
-            || reason.starts_with("For input string:")
-        {
+        if reason == "empty String" || reason.starts_with("For input string:") {
             retype_envelope(&mut envelope, "number_format_exception");
+            return envelope;
+        }
+        if reason.starts_with("Numeric value (") || reason.starts_with("Current token (") {
+            retype_envelope(&mut envelope, "input_coercion_exception");
             return envelope;
         }
         if reason.starts_with("invalid boost [")

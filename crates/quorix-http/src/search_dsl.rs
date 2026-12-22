@@ -24,7 +24,7 @@ use crate::engine::{DEFAULT_BOOL_MAX_CLAUSE_COUNT, EngineCountResult, EngineSear
 use crate::json_out::{
     write_arena_value, write_bool, write_f32, write_i64, write_json_str, write_key, write_u64,
 };
-use crate::sax::{ArenaNumber, ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
+use crate::sax::{ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
 
 /// Result of parsing a `_search` request.
 #[derive(Debug, Clone)]
@@ -158,14 +158,61 @@ fn parse_usize_param(name: &str, raw: &str) -> QuorixResult<usize> {
     })
 }
 
-fn number_as_usize(n: &ArenaNumber<'_>, name: &str) -> QuorixResult<usize> {
-    n.as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            illegal(format!(
-                "[{name}] parameter cannot be negative or non-integer"
-            ))
-        })
+/// Reads an integer option the way the request parsers of OpenSearch do: numbers lose their
+/// fraction, and text holds any Java double.
+fn int_value(value: &ArenaValue<'_>, name: &str) -> QuorixResult<i32> {
+    let from_double = |number: f64, text: &str| {
+        if number < f64::from(i32::MIN) || number > f64::from(i32::MAX) {
+            return Err(illegal(format!(
+                "Value [{text}] is out of range for an integer"
+            )));
+        }
+        // Truncates; NaN is 0.
+        Ok(number as i32)
+    };
+    let token = match value {
+        ArenaValue::Str(text) => {
+            let number = crate::fetch_fields::java_parse_double(text).map_err(parse_err)?;
+            return from_double(number, text);
+        }
+        ArenaValue::Bool(b) => {
+            let token = if *b { "VALUE_TRUE" } else { "VALUE_FALSE" };
+            return Err(parse_err(format!(
+                "Current token ({token}) not numeric, cannot use numeric value accessors"
+            )));
+        }
+        ArenaValue::Null => "VALUE_NULL",
+        ArenaValue::Array(_) => "START_ARRAY",
+        ArenaValue::Object(_) => "START_OBJECT",
+        other => {
+            let Some(number) = other.as_number() else {
+                return Err(parse_err(format!("[{name}] must be an integer")));
+            };
+            if let Some(exact) = number.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                return Ok(exact);
+            }
+            let raw = number.as_raw_str();
+            return number
+                .as_f64()
+                .filter(|_| number.is_float())
+                .and_then(|v| from_double(v, raw).ok())
+                .ok_or_else(|| {
+                    parse_err(format!(
+                        "Numeric value ({raw}) out of range of `int` (-2147483648 - 2147483647)"
+                    ))
+                });
+        }
+    };
+    Err(parse_err(format!("Unknown key for a {token} in [{name}].")))
+}
+
+fn non_negative_int(value: &ArenaValue<'_>, name: &str) -> QuorixResult<usize> {
+    let number = int_value(value, name)?;
+    usize::try_from(number).map_err(|_| {
+        illegal(format!(
+            "[{name}] parameter cannot be negative, found [{number}]"
+        ))
+    })
 }
 
 fn csv(raw: &str) -> Vec<String> {
@@ -1358,20 +1405,10 @@ fn apply_body(
                 *post_filter_bytes = Some(query_bytes_from_value(value)?);
             }
             "from" => {
-                request.from = number_as_usize(
-                    &value
-                        .as_number()
-                        .ok_or_else(|| parse_err("[from] must be an integer"))?,
-                    "from",
-                )?;
+                request.from = non_negative_int(value, "from")?;
             }
             "size" => {
-                request.size = number_as_usize(
-                    &value
-                        .as_number()
-                        .ok_or_else(|| parse_err("[size] must be an integer"))?,
-                    "size",
-                )?;
+                request.size = non_negative_int(value, "size")?;
             }
             "sort" => {
                 let mut specs = Vec::new();
@@ -1409,12 +1446,7 @@ fn apply_body(
             "stored_fields" => request.stored_fields = Some(string_list(value, "stored_fields")?),
             "docvalue_fields" => request.docvalue_fields = docvalue_fields(value)?,
             "terminate_after" => {
-                let n = number_as_usize(
-                    &value
-                        .as_number()
-                        .ok_or_else(|| parse_err("[terminate_after] must be an integer"))?,
-                    "terminate_after",
-                )?;
+                let n = non_negative_int(value, "terminate_after")?;
                 *terminate_after = Some(n as u64);
             }
             "fields" => {
@@ -1702,13 +1734,7 @@ pub fn parse_count_request_with_limit(
                     query_bytes = Some(query_bytes_from_value(&field.value)?);
                 }
                 "terminate_after" => {
-                    let n = number_as_usize(
-                        &field
-                            .value
-                            .as_number()
-                            .ok_or_else(|| parse_err("[terminate_after] must be an integer"))?,
-                        "terminate_after",
-                    )?;
+                    let n = non_negative_int(&field.value, "terminate_after")?;
                     terminate_after = Some(n as u64);
                 }
                 other => {

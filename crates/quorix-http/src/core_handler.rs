@@ -1902,6 +1902,8 @@ struct ScrollState {
     named_queries: Vec<(String, Query)>,
     /// Best score of the whole result, repeated on every page.
     max_score: Option<f32>,
+    /// Suggestions of the first page, repeated on every page.
+    suggest_json: Option<String>,
 }
 
 /// Returns the next page of a scroll search.
@@ -1951,6 +1953,7 @@ pub(crate) fn run_scroll(
         result.response.total_hits = total;
     }
     result.response.max_score = state.max_score;
+    result.suggest_json.clone_from(&state.suggest_json);
     write_search_response(out, &result, false, None, Some(scroll_id));
     Ok(())
 }
@@ -2172,6 +2175,7 @@ pub(crate) fn run_search(
                     },
                     named_queries,
                     max_score: result.response.max_score,
+                    suggest_json: result.suggest_json.clone(),
                 })),
                 request: request.clone(),
             };

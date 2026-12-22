@@ -59,12 +59,27 @@ pub fn write_i64(out: &mut Vec<u8>, v: i64) {
 }
 
 /// Appends an `f32` as a JSON number (`null` when not finite).
+///
+/// The text is the one of Java's `Float.toString`: always a fraction (`1.0`), and an exponent
+/// below `0.001` and from ten million on.
 pub fn write_f32(out: &mut Vec<u8>, v: f32) {
-    if v.is_finite() {
-        out.extend_from_slice(v.to_string().as_bytes());
-    } else {
+    if !v.is_finite() {
         out.extend_from_slice(b"null");
+        return;
     }
+    let abs = v.abs();
+    if abs == 0.0 || (1e-3..1e7).contains(&abs) {
+        out.extend_from_slice(format!("{v:?}").as_bytes());
+        return;
+    }
+    let text = format!("{v:e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    out.extend_from_slice(mantissa.as_bytes());
+    if !mantissa.contains('.') {
+        out.extend_from_slice(b".0");
+    }
+    out.push(b'E');
+    out.extend_from_slice(exponent.as_bytes());
 }
 
 /// Appends an `f64` as a JSON number (`null` when not finite).
@@ -180,5 +195,24 @@ mod tests {
         out.push(b',');
         write_bool(&mut out, true);
         assert_eq!(out, b"7,-2,null,true");
+    }
+
+    #[test]
+    fn floats_look_like_java_floats() {
+        for (value, text) in [
+            (1.0_f32, "1.0"),
+            (0.0, "0.0"),
+            (-2.5, "-2.5"),
+            (0.287_682_1, "0.2876821"),
+            (0.001, "0.001"),
+            (0.000_25, "2.5E-4"),
+            (9_999_999.0, "9999999.0"),
+            (1e7, "1.0E7"),
+            (3.402_823_5e38, "3.4028235E38"),
+        ] {
+            let mut out = Vec::new();
+            write_f32(&mut out, value);
+            assert_eq!(String::from_utf8(out).unwrap(), text);
+        }
     }
 }

@@ -1214,11 +1214,7 @@ impl AsyncSearchService {
         let k = req.search.from.saturating_add(req.search.size);
         if k > req.search.max_result_window {
             return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "Result window is too large, from + size must be less than or equal to: [{}] \
-                     but was [{k}].",
-                    req.search.max_result_window
-                ),
+                reason: crate::coordinator::result_window_message(req.search.max_result_window, k),
             });
         }
         if req.batched_reduce_size == 0 {

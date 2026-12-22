@@ -4385,7 +4385,7 @@ impl SingleNodeEngine {
                 let rendered = static_keys.join(", ");
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
-                        "Can't update non dynamic settings [{rendered}] for open indices [[{}/{}]]",
+                        "Can't update non dynamic settings [[{rendered}]] for open indices [[{}/{}]]",
                         state.metadata.name,
                         state.metadata.uuid.to_hyphenated_string()
                     ),

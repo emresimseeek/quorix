@@ -70,6 +70,15 @@ fn compare_by_score(a: &SortCandidate, b: &SortCandidate) -> Ordering {
         .then_with(|| a.doc_id.cmp(&b.doc_id))
 }
 
+/// Error text for a page that ends behind `index.max_result_window`.
+pub(crate) fn result_window_message(limit: usize, end: usize) -> String {
+    format!(
+        "Result window is too large, from + size must be less than or equal to: [{limit}] but was \
+         [{end}]. See the scroll api for a more efficient way to request large data sets. This \
+         limit can be set by changing the [index.max_result_window] index level setting."
+    )
+}
+
 /// Adds up the totals of several indices under one `track_total_hits` limit.
 fn sum_total_hits(totals: impl Iterator<Item = TotalHits>, track: TrackTotalHits) -> TotalHits {
     let mut out = TotalHits {
@@ -540,12 +549,7 @@ impl LocalSearchCoordinator {
         let k = request.from.saturating_add(request.size);
         if k > request.max_result_window {
             return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "Result window is too large, from + size must be less than or equal to: [{}] \
-                     but was [{k}]. See the scroll api or search_after for a more efficient way \
-                     to request large data sets.",
-                    request.max_result_window
-                ),
+                reason: result_window_message(request.max_result_window, k),
             });
         }
 

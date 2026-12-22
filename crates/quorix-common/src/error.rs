@@ -323,7 +323,7 @@ pub enum QuorixError {
         /// Optional durability (`"TRANSIENT"` or `"PERMANENT"`).
         durability: Option<String>,
     },
-    /// Execution queue saturated (`429`, `es_rejected_execution_exception`).
+    /// Execution queue saturated (`429`, `rejected_execution_exception`).
     RejectedExecution {
         /// Saturation explanation.
         reason: String,
@@ -470,7 +470,7 @@ impl QuorixError {
             Self::NotAcceptable { .. } => "not_acceptable_exception",
             Self::VersionConflict { .. } => "version_conflict_engine_exception",
             Self::CircuitBreaking { .. } => "circuit_breaking_exception",
-            Self::RejectedExecution { .. } => "es_rejected_execution_exception",
+            Self::RejectedExecution { .. } => "rejected_execution_exception",
             Self::Internal { .. } => "internal_server_error",
             Self::StorageCorruption { .. } => "corrupt_index_exception",
             Self::Io { .. } => "io_exception",
@@ -858,7 +858,7 @@ mod tests {
                 .to_envelope()
                 .to_json_string()
                 .expect("serialize 429 rejected"),
-            r#"{"error":{"root_cause":[{"type":"es_rejected_execution_exception","reason":"rejected execution of coordinating operation"}],"type":"es_rejected_execution_exception","reason":"rejected execution of coordinating operation"},"status":429}"#
+            r#"{"error":{"root_cause":[{"type":"rejected_execution_exception","reason":"rejected execution of coordinating operation"}],"type":"rejected_execution_exception","reason":"rejected execution of coordinating operation"},"status":429}"#
         );
     }
 

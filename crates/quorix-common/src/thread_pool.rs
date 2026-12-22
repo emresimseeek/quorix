@@ -3,7 +3,7 @@
 //! Quorix isolates CPU-heavy work into six OpenSearch-compatible pools (`search`, `write`, `merge`,
 //! `get`, `auth`, `wasm`). Each pool uses a bounded `crossbeam_queue::ArrayQueue` with `Mutex`/`Condvar`
 //! idle parking (0% CPU when idle), rejects excess tasks immediately without blocking the caller
-//! with HTTP `429 es_rejected_execution_exception`, and exposes `_cat/thread_pool` telemetry.
+//! with HTTP `429 rejected_execution_exception`, and exposes `_cat/thread_pool` telemetry.
 //!
 //! This module is 100% safe Rust (zero `unsafe`).
 
@@ -282,7 +282,7 @@ pub struct PoolStats {
     pub queue: usize,
     /// Maximum bounded queue capacity.
     pub queue_capacity: usize,
-    /// Cumulative number of tasks rejected with `429 es_rejected_execution_exception`.
+    /// Cumulative number of tasks rejected with `429 rejected_execution_exception`.
     pub rejected: u64,
     /// Cumulative number of tasks that finished executing (including panicked tasks).
     pub completed: u64,
@@ -580,7 +580,7 @@ impl BoundedCpuPool {
 
     /// Attempts to enqueue a fire-and-forget task without blocking the caller.
     ///
-    /// Immediately rejects with HTTP `429 es_rejected_execution_exception` if the bounded queue
+    /// Immediately rejects with HTTP `429 rejected_execution_exception` if the bounded queue
     /// is full.
     pub fn try_spawn<F>(&self, task: F) -> QuorixResult<()>
     where
@@ -908,7 +908,7 @@ mod tests {
             .try_spawn(|| {})
             .expect_err("saturated write try_spawn must reject");
         assert_eq!(err_spawn.status_code(), 429);
-        assert_eq!(err_spawn.error_type(), "es_rejected_execution_exception");
+        assert_eq!(err_spawn.error_type(), "rejected_execution_exception");
         let spawn_msg = err_spawn.to_string();
         assert!(
             spawn_msg.contains("write"),
@@ -931,7 +931,7 @@ mod tests {
             .try_execute(|| 999usize)
             .expect_err("saturated write try_execute must reject");
         assert_eq!(err_exec.status_code(), 429);
-        assert_eq!(err_exec.error_type(), "es_rejected_execution_exception");
+        assert_eq!(err_exec.error_type(), "rejected_execution_exception");
         assert!(err_exec.to_string().contains("rejected = 2"));
 
         release.wait();
@@ -989,7 +989,7 @@ mod tests {
             .try_execute(|| 8usize)
             .expect_err("reject excess search");
         assert_eq!(rejected.status_code(), 429);
-        assert_eq!(rejected.error_type(), "es_rejected_execution_exception");
+        assert_eq!(rejected.error_type(), "rejected_execution_exception");
         assert!(rejected.to_string().contains("search"));
 
         // `write` and `get` pools remain completely unaffected by `search` saturation.

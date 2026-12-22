@@ -666,7 +666,7 @@ fn plain(value: &Value) -> Option<FieldValue> {
 
 // ---- numbers ----
 
-fn java_parse_double(text: &str) -> Result<f64, String> {
+pub(crate) fn java_parse_double(text: &str) -> Result<f64, String> {
     let trimmed = text.trim();
     let bad = || {
         if trimmed.is_empty() {
@@ -848,7 +848,6 @@ fn date_text(
     }
     let digits = match first {
         Some(f) if f.contains("nanos") => 3,
-        None if nanos => 3,
         _ => 0,
     };
     Ok(civil_text(ns, digits))
