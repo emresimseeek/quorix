@@ -2476,13 +2476,17 @@ impl DistanceFeatureQuery {
 }
 
 /// Scoring curve for `rank_feature` / `rank_features` queries.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum RankFeatureFunction {
     /// `S / (S + pivot)`.
     Saturation {
         /// Pivot value (`> 0`).
         pivot: f64,
     },
+    /// Saturation whose pivot was not given: resolved from the indexed values of the feature
+    /// (average stored value over the shard) before scoring.
+    #[default]
+    SaturationAuto,
     /// `ln(scaling_factor + S)`.
     Log {
         /// Scaling factor (`> 0`).
@@ -2497,12 +2501,6 @@ pub enum RankFeatureFunction {
     },
     /// `S`.
     Linear,
-}
-
-impl Default for RankFeatureFunction {
-    fn default() -> Self {
-        Self::Saturation { pivot: 1.0 }
-    }
 }
 
 impl RankFeatureFunction {
@@ -2529,7 +2527,7 @@ impl RankFeatureFunction {
                 canonical_f64_bits(ap) == canonical_f64_bits(bp)
                     && canonical_f64_bits(ae) == canonical_f64_bits(be)
             }
-            (Self::Linear, Self::Linear) => true,
+            (Self::SaturationAuto, Self::SaturationAuto) | (Self::Linear, Self::Linear) => true,
             _ => false,
         }
     }
@@ -2540,7 +2538,7 @@ impl RankFeatureFunction {
 pub struct RankFeatureQuery {
     /// Target `rank_feature` field name.
     pub field: String,
-    /// Scoring curve (default [`RankFeatureFunction::Saturation`] with pivot `1.0`).
+    /// Scoring curve (default [`RankFeatureFunction::SaturationAuto`]).
     pub function: RankFeatureFunction,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
@@ -2563,7 +2561,7 @@ pub struct RankFeaturesQuery {
     pub field: String,
     /// Optional explicit sparse feature name when `field` names the base field.
     pub feature: Option<String>,
-    /// Scoring curve (default [`RankFeatureFunction::Saturation`] with pivot `1.0`).
+    /// Scoring curve (default [`RankFeatureFunction::SaturationAuto`]).
     pub function: RankFeatureFunction,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,

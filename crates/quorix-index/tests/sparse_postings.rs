@@ -2,6 +2,7 @@
 //! round-trip, `rank_features` / `sparse_vector` mapping & DWPT validation, and fail-closed
 //! FLS/DLS enforcement.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use quorix_common::{
@@ -9,11 +10,11 @@ use quorix_common::{
 };
 use quorix_index::{
     CONTAINER_MODE_POSTINGS, ConcurrencyCheck, DocOpType, DocumentId, DwptBuffer, DwptDocument,
-    DwptFieldValue, FieldInfoEntry, FieldInfosProto, MappingEngine, NO_MORE_DOCS, PostingInput,
-    PostingsSectionReader, PostingsSectionWriter, QsegReader, QsegSegmentReader, QsegWriter,
-    SectionKind, SegmentReader, SparsePostingInput, SparseWeightQuant, TermDictSectionWriter,
-    dequantize_weight_f16, dequantize_weight_u8, parse_mapping_body, quantize_weight_f16,
-    quantize_weight_u8,
+    DwptFieldValue, FieldInfoEntry, FieldInfosProto, MappedValue, MappingEngine, NO_MORE_DOCS,
+    PostingInput, PostingsSectionReader, PostingsSectionWriter, QsegReader, QsegSegmentReader,
+    QsegWriter, SectionKind, SegmentReader, SparsePostingInput, SparseWeightQuant,
+    TermDictSectionWriter, decode_feature_code, dequantize_weight_f16, dequantize_weight_u8,
+    encode_feature_code, parse_mapping_body, quantize_weight_f16, quantize_weight_u8,
 };
 
 fn build_sparse_qseg(
@@ -227,8 +228,14 @@ fn mapping_and_dwpt_validate_rank_features_and_sparse_vector() {
 
     // DWPT accepts valid RankFeatures & SparseVector and rejects invalid weights atomically.
     let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([0x12; 16]));
-    let valid_feats = [("rust", 2.0_f32), ("search", 1.5_f32)];
-    let valid_vec = [("tok_a", 0.75_f32), ("tok_b", 3.25_f32)];
+    let valid_feats = [
+        (Cow::Borrowed("rust"), 2.0_f32),
+        (Cow::Borrowed("search"), 1.5_f32),
+    ];
+    let valid_vec = [
+        (Cow::Borrowed("tok_a"), 0.75_f32),
+        (Cow::Borrowed("tok_b"), 3.25_f32),
+    ];
     let doc = DwptDocument {
         id: DocumentId::UserProvided("d1".to_owned()),
         op_type: DocOpType::Index,
@@ -255,7 +262,7 @@ fn mapping_and_dwpt_validate_rank_features_and_sparse_vector() {
     );
 
     for bad_w in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let bad_vec = [("tok_a", bad_w)];
+        let bad_vec = [(Cow::Borrowed("tok_a"), bad_w)];
         let bad_doc = DwptDocument {
             id: DocumentId::UserProvided("d2".to_owned()),
             op_type: DocOpType::Index,
@@ -337,4 +344,78 @@ fn scoped_sparse_reader_enforces_fls_and_dls_fail_closed() {
         docs.push(cur.doc());
     }
     assert_eq!(docs, (0..10_u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn sparse_objects_and_rank_feature_scalars_are_emitted_as_features() {
+    let mapping = parse_mapping_body(
+        "idx",
+        br#"{
+            "properties": {
+                "rf": { "type": "rank_feature" },
+                "neg": { "type": "rank_feature", "positive_score_impact": false },
+                "rfs": { "type": "rank_features" }
+            }
+        }"#,
+    )
+    .expect("parse mapping");
+    let rendered = quorix_index::render_mapping_json(&mapping).expect("render");
+    assert!(rendered.contains("\"positive_score_impact\":false"));
+    assert!(!rendered.contains("doc_values"));
+
+    let engine = MappingEngine::new();
+    let prepared = engine
+        .prepare_document(
+            "idx",
+            &mapping,
+            0,
+            br#"{"rf":3,"neg":4,"rfs":{"x":2.5,"y":1}}"#,
+        )
+        .expect("prepare");
+    let sparse = |name: &str| {
+        prepared
+            .fields
+            .iter()
+            .find_map(|f| match (&f.value, f.field_name == name) {
+                (MappedValue::Sparse(entries), true) => Some(entries.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no sparse value for [{name}]"))
+    };
+    assert_eq!(sparse("rf"), vec![(Cow::Borrowed("rf"), 3.0)]);
+    assert_eq!(sparse("neg"), vec![(Cow::Borrowed("neg"), 0.25)]);
+    let mut feats = sparse("rfs");
+    feats.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        feats,
+        vec![(Cow::Borrowed("x"), 2.5), (Cow::Borrowed("y"), 1.0)]
+    );
+
+    assert!(
+        engine
+            .prepare_document("idx", &mapping, 0, br#"{"rf":0}"#)
+            .is_err()
+    );
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"k":{"type":"keyword","positive_score_impact":false}}}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn feature_codes_keep_the_lucene_precision() {
+    for v in 1..=10 {
+        let v = v as f32;
+        assert_eq!(decode_feature_code(encode_feature_code(v)), v);
+    }
+    assert_eq!(encode_feature_code(1.0), 0x7F00);
+    // Only eight mantissa bits survive and the value is truncated, never rounded up.
+    let v = 1.0_f32 + 1.0 / 512.0;
+    assert_eq!(decode_feature_code(encode_feature_code(v)), 1.0);
+    assert!(encode_feature_code(f32::MAX) <= quorix_index::FEATURE_MAX_CODE);
+    assert!(encode_feature_code(1e-45) >= 1);
+    assert!(encode_feature_code(2.0) > encode_feature_code(1.9999));
 }

@@ -13,8 +13,8 @@ use std::task::{Context, Poll, Waker};
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use quorix_common::{BoxFuture, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{
-    BkdKeyKind, BkdRangeQuery, ColumnKind, NO_MORE_DOCS, ScopedDocValues, SegmentReader,
-    decode_date_millis_key, decode_f64_key, decode_i64_key, decode_u64_key,
+    BkdKeyKind, BkdRangeQuery, ColumnKind, NO_MORE_DOCS, ScopedDocValues, SegmentReader, TermMeta,
+    decode_date_millis_key, decode_f64_key, decode_feature_code, decode_i64_key, decode_u64_key,
 };
 use sonic_rs::{
     Read,
@@ -84,6 +84,7 @@ pub fn eval_rank_feature_function(function: RankFeatureFunction, s: f64) -> Opti
             }
             s / (s + pivot)
         }
+        RankFeatureFunction::SaturationAuto => s / (s + 1.0),
         RankFeatureFunction::Log { scaling_factor } => {
             if !scaling_factor.is_finite() || scaling_factor <= 0.0 {
                 return None;
@@ -127,11 +128,125 @@ pub fn rank_feature_score(function: RankFeatureFunction, s: f64, boost: f32) -> 
     }
 }
 
+/// Scores a stored feature code exactly like Lucene's `FeatureField`: the code is decoded to the
+/// reduced precision float and the curve is evaluated in the same float/double steps.
+///
+/// Returns `None` for an unresolved [`RankFeatureFunction::SaturationAuto`], invalid curve
+/// parameters or a non-finite result.
+#[must_use]
+pub fn feature_code_score(function: RankFeatureFunction, code: u32, boost: f32) -> Option<f32> {
+    let f = decode_feature_code(code);
+    let score = match function {
+        RankFeatureFunction::Saturation { pivot } => {
+            let pivot = pivot as f32;
+            if !pivot.is_finite() || pivot <= 0.0 {
+                return None;
+            }
+            boost * (1.0 - pivot / (f + pivot))
+        }
+        RankFeatureFunction::SaturationAuto => return None,
+        RankFeatureFunction::Log { scaling_factor } => {
+            let sf = scaling_factor as f32;
+            if !sf.is_finite() || sf <= 0.0 {
+                return None;
+            }
+            (f64::from(boost) * f64::from(sf + f).ln()) as f32
+        }
+        RankFeatureFunction::Sigmoid { pivot, exponent } => {
+            let (pivot, exponent) = (f64::from(pivot as f32), f64::from(exponent as f32));
+            if !pivot.is_finite() || pivot <= 0.0 || !exponent.is_finite() || exponent <= 0.0 {
+                return None;
+            }
+            let pivot_pa = pivot.powf(exponent);
+            (f64::from(boost) * (1.0 - pivot_pa / (f64::from(f).powf(exponent) + pivot_pa))) as f32
+        }
+        RankFeatureFunction::Linear => boost * f,
+    };
+    score.is_finite().then_some(score)
+}
+
+/// Default saturation pivot of a feature: the average stored code of the documents holding it,
+/// truncated to an integer code and decoded (`total_term_freq / doc_freq`).
+#[must_use]
+pub fn default_feature_pivot(doc_freq: u64, total_term_freq: u64) -> f64 {
+    if doc_freq == 0 {
+        return 1.0;
+    }
+    let avg = (total_term_freq as f64 / doc_freq as f64) as f32;
+    f64::from(decode_feature_code(avg as u32))
+}
+
+/// Candidate `(field holding the terms, feature term)` pairs for a feature reference: an explicit
+/// `feature` on the field, or the mapped single-feature field itself, or the `field.feature` path.
+fn feature_term_candidates(field: &str, feature: Option<&str>) -> Vec<(String, String)> {
+    if let Some(feature) = feature {
+        return vec![(field.to_owned(), feature.to_owned())];
+    }
+    let mut out = vec![(field.to_owned(), field.to_owned())];
+    if let Some(idx) = field.rfind('.') {
+        out.push((field[..idx].to_owned(), field[idx + 1..].to_owned()));
+    }
+    out
+}
+
+/// Finds the term of a feature in `segment`, returning its field id and metadata.
+fn find_feature_term(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    field: &str,
+    feature: Option<&str>,
+) -> QuorixResult<Option<(quorix_common::FieldId, TermMeta)>> {
+    for (base_field, term) in feature_term_candidates(field, feature) {
+        let Some(fid) = segment.field_id_by_name(&base_field, sec) else {
+            continue;
+        };
+        let Some(dict) = segment.term_dict(fid, sec) else {
+            continue;
+        };
+        if let Some(meta) = dict.seek_exact(term.as_bytes())? {
+            return Ok(Some((fid, meta)));
+        }
+    }
+    Ok(None)
+}
+
+/// Replaces an unresolved default-pivot saturation with the pivot of the whole shard, computed
+/// from the document and term frequency totals of the feature across `segments`.
+pub fn resolve_rank_feature_function(
+    function: RankFeatureFunction,
+    field: &str,
+    feature: Option<&str>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<RankFeatureFunction> {
+    if function != RankFeatureFunction::SaturationAuto {
+        return Ok(function);
+    }
+    let (mut df, mut ttf) = (0_u64, 0_u64);
+    for segment in segments {
+        if let Some((_, meta)) = find_feature_term(*segment, sec, field, feature)? {
+            df += u64::from(meta.doc_freq);
+            ttf += meta.total_term_freq;
+        }
+    }
+    Ok(RankFeatureFunction::Saturation {
+        pivot: default_feature_pivot(df, ttf),
+    })
+}
+
 /// Sound block-max upper bound on `rank_feature` / `rank_features` score for any feature value
 /// `S <= max_value` (all four curves are monotonically non-decreasing in `S > 0`).
 #[must_use]
 #[inline]
 pub fn rank_feature_upper_bound(function: RankFeatureFunction, max_value: f64, boost: f32) -> f32 {
+    if function == RankFeatureFunction::SaturationAuto {
+        // Saturation stays below `1` whatever the pivot is.
+        return if boost.is_finite() && boost > 0.0 {
+            boost
+        } else {
+            0.0
+        };
+    }
     if !max_value.is_finite() || max_value <= 0.0 {
         return match function {
             RankFeatureFunction::Log { .. } => {
@@ -536,26 +651,18 @@ fn eval_rank_feature_common(
         return Ok(());
     }
 
-    // 2. Sparse feature representation via postings (`term` = feature name, `tf` = weight).
-    let (base_field, feature_term): (String, Option<String>) = if let Some(f) = feature {
-        (field.to_owned(), Some(f.to_owned()))
-    } else if let Some(idx) = field.rfind('.') {
-        (field[..idx].to_owned(), Some(field[idx + 1..].to_owned()))
-    } else {
-        (field.to_owned(), None)
-    };
-    let Some(feature_term) = feature_term else {
+    // 2. Feature postings: term = feature name, term frequency = stored feature code.
+    let Some((fid, meta)) = find_feature_term(segment, sec, field, feature)? else {
         return Ok(());
     };
-    let Some(fid) = segment.field_id_by_name(&base_field, sec) else {
+    let Some(postings) = segment.postings(fid, sec) else {
         return Ok(());
     };
-    let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
-    else {
-        return Ok(());
-    };
-    let Some(meta) = dict.seek_exact(feature_term.as_bytes())? else {
-        return Ok(());
+    let function = match function {
+        RankFeatureFunction::SaturationAuto => RankFeatureFunction::Saturation {
+            pivot: default_feature_pivot(u64::from(meta.doc_freq), meta.total_term_freq),
+        },
+        other => other,
     };
     let mut cursor = postings.open_cursor(meta.to_term_posting_meta())?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
@@ -564,8 +671,7 @@ fn eval_rank_feature_common(
         let rel = (doc - base_doc) as usize;
         if rel < MICRO_BATCH_DOCS && active_mask.is_set(rel) {
             stats.visited_postings = stats.visited_postings.saturating_add(1);
-            let weight = f64::from(cursor.freq());
-            if let Some(score) = rank_feature_score(function, weight, boost) {
+            if let Some(score) = feature_code_score(function, cursor.freq(), boost) {
                 out_mask.set(rel);
                 if needs_score {
                     out_scores.0[rel] += score;

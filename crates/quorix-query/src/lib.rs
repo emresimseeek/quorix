@@ -186,10 +186,11 @@ pub use span::{
     term_spans, within_spans,
 };
 pub use specialized::{
-    distance_feature_score, distance_feature_upper_bound, eval_rank_feature_function,
-    execute_pinned_on_shard, mlt_tf_idf, next_up_f32, parse_source_fields, pinned_rank_score,
-    pinned_scores_above, rank_feature_bkd_upper_bound, rank_feature_score,
-    rank_feature_upper_bound, rewrite_more_like_this,
+    default_feature_pivot, distance_feature_score, distance_feature_upper_bound,
+    eval_rank_feature_function, execute_pinned_on_shard, feature_code_score, mlt_tf_idf,
+    next_up_f32, parse_source_fields, pinned_rank_score, pinned_scores_above,
+    rank_feature_bkd_upper_bound, rank_feature_score, rank_feature_upper_bound,
+    resolve_rank_feature_function, rewrite_more_like_this,
 };
 pub use top_k::{
     SUM_BOUND_SLACK, TopKCollector, TopKHit, TopKResult, TopKThreshold, TotalHits,

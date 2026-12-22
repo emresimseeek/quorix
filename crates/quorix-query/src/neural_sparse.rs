@@ -533,6 +533,28 @@ pub fn eval_neural_sparse_window(
         };
         let posting_meta = term_meta.to_term_posting_meta();
         if !posting_meta.is_sparse_weight() {
+            // Feature fields keep the stored feature code as the term frequency.
+            let mut cursor = postings.open_cursor(posting_meta)?;
+            let mut doc = cursor.advance(base_doc);
+            while doc != NO_MORE_DOCS && doc < win_end {
+                let rel = (doc - base_doc) as usize;
+                if rel < MICRO_BATCH_DOCS && active_mask.is_set(rel) {
+                    stats.visited_postings = stats.visited_postings.saturating_add(1);
+                    out_mask.set(rel);
+                    if needs_score {
+                        let weight = quorix_index::decode_feature_code(cursor.freq());
+                        let contrib = cap_token_score(weight * *qw, q.max_token_score);
+                        out_scores.0[rel] += contrib * q.boost;
+                    }
+                }
+                doc = cursor.next_doc();
+            }
+            if let Some(err) = cursor.error() {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!("neural_sparse postings decode error: {err}"),
+                    caused_by: None,
+                });
+            }
             continue;
         }
         let mut cursor = postings.open_sparse_cursor(posting_meta)?;

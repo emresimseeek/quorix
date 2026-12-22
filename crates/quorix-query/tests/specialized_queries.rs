@@ -20,10 +20,10 @@ use quorix_index::{
 };
 use quorix_query::{
     DistanceFeatureQuery, DistanceOrigin, GeoPoint, QueryExecOptions, RankFeatureFunction,
-    TopKSearchOptions, distance_feature_score, distance_feature_upper_bound,
-    eval_rank_feature_function, execute_query_on_segment, execute_top_k_on_segment, mlt_tf_idf,
-    parse_query_dsl, parse_source_fields, pinned_scores_above, rank_feature_bkd_upper_bound,
-    rank_feature_score, rank_feature_upper_bound,
+    TopKSearchOptions, default_feature_pivot, distance_feature_score, distance_feature_upper_bound,
+    eval_rank_feature_function, execute_query_on_segment, execute_top_k_on_segment,
+    feature_code_score, mlt_tf_idf, parse_query_dsl, parse_source_fields, pinned_scores_above,
+    rank_feature_bkd_upper_bound, rank_feature_score, rank_feature_upper_bound,
 };
 
 const BASE_TS: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
@@ -148,7 +148,9 @@ fn build_segment(docs: &[TestDoc], deleted: &[u32], dls_hidden: &[u32]) -> QsegS
     if !features_map.is_empty() {
         let postings: Vec<PostingInput> = features_map
             .iter()
-            .map(|(&doc_id, &weight)| PostingInput::new(doc_id, weight, 0))
+            .map(|(&doc_id, &weight)| {
+                PostingInput::new(doc_id, quorix_index::encode_feature_code(weight as f32), 0)
+            })
             .collect();
         let pmeta = postings_writer
             .write_term(&postings, true)
@@ -1081,4 +1083,83 @@ fn distance_feature_and_rank_feature_fail_closed_on_fls() {
         &sec,
     );
     assert!(rf.is_empty());
+}
+
+// ============================================================================
+// Lucene `FeatureField` parity
+// ============================================================================
+
+fn codes_1_to_10() -> Vec<u32> {
+    (1..=10)
+        .map(|v| quorix_index::encode_feature_code(v as f32))
+        .collect()
+}
+
+#[test]
+fn feature_scores_match_lucene_for_default_and_explicit_pivots() {
+    let codes = codes_1_to_10();
+    let pivot = default_feature_pivot(10, codes.iter().map(|c| u64::from(*c)).sum());
+    assert_eq!(pivot, 4.546875);
+
+    let default = RankFeatureFunction::Saturation { pivot };
+    assert_eq!(feature_code_score(default, codes[9], 1.0), Some(0.6874329));
+    assert_eq!(feature_code_score(default, codes[0], 1.0), Some(0.1802817));
+
+    let pivot4 = RankFeatureFunction::Saturation { pivot: 4.0 };
+    assert_eq!(feature_code_score(pivot4, codes[0], 1.0), Some(0.19999999));
+    assert_eq!(feature_code_score(pivot4, codes[3], 1.0), Some(0.5));
+    assert_eq!(feature_code_score(pivot4, codes[9], 1.0), Some(0.71428573));
+
+    let log = RankFeatureFunction::Log {
+        scaling_factor: 4.0,
+    };
+    assert_eq!(feature_code_score(log, codes[9], 1.0), Some(2.6390574));
+    assert_eq!(feature_code_score(log, codes[0], 1.0), Some(1.609438));
+
+    assert_eq!(
+        feature_code_score(RankFeatureFunction::Linear, codes[9], 2.0),
+        Some(20.0)
+    );
+    assert_eq!(
+        feature_code_score(RankFeatureFunction::SaturationAuto, codes[9], 1.0),
+        None
+    );
+    let sigmoid = RankFeatureFunction::Sigmoid {
+        pivot: 4.0,
+        exponent: 2.0,
+    };
+    let s = feature_code_score(sigmoid, codes[3], 1.0).expect("sigmoid");
+    assert!((s - 0.5).abs() < 1e-6);
+    // The bound of the unresolved default curve never undercuts a resolved score.
+    assert!(rank_feature_upper_bound(RankFeatureFunction::SaturationAuto, 10.0, 1.5) >= 1.5);
+}
+
+#[test]
+fn rank_features_without_pivot_use_the_stored_average_as_pivot() {
+    let seg = build_segment(&mlt_docs(), &[], &[]);
+    let sec = SecurityContext::unrestricted();
+    let hits = exec_docs(
+        &seg,
+        r#"{"rank_features": {"field": "features.tech"}}"#,
+        &sec,
+    );
+    let by_doc: BTreeMap<u32, f32> = hits.iter().copied().collect();
+    assert_eq!(by_doc.len(), 3);
+
+    let codes: Vec<u32> = [4.0_f32, 9.0, 2.0]
+        .iter()
+        .map(|w| quorix_index::encode_feature_code(*w))
+        .collect();
+    let pivot = default_feature_pivot(3, codes.iter().map(|c| u64::from(*c)).sum()) as f32;
+    for (doc, weight) in [(1_u32, 4.0_f32), (2, 9.0), (6, 2.0)] {
+        let expected = 1.0 - pivot / (weight + pivot);
+        assert_eq!(by_doc[&doc], expected, "doc {doc}");
+    }
+
+    let explicit = exec_docs(
+        &seg,
+        r#"{"rank_features": {"field": "features", "feature": "tech", "saturation": {}}}"#,
+        &sec,
+    );
+    assert_eq!(explicit.len(), 3);
 }

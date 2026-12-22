@@ -1160,6 +1160,22 @@ fn lower_multi_field_queries(
             )?;
             lower_multi_field_queries(rewritten, shard_stats, segments, sec, analyzers)
         }
+        Query::RankFeature(mut q) => {
+            q.function = crate::specialized::resolve_rank_feature_function(
+                q.function, &q.field, None, segments, sec,
+            )?;
+            Ok(Query::RankFeature(q))
+        }
+        Query::RankFeatures(mut q) => {
+            q.function = crate::specialized::resolve_rank_feature_function(
+                q.function,
+                &q.field,
+                q.feature.as_deref(),
+                segments,
+                sec,
+            )?;
+            Ok(Query::RankFeatures(q))
+        }
         Query::Pinned(mut q) => {
             *q.organic =
                 lower_multi_field_queries(*q.organic, shard_stats, segments, sec, analyzers)?;

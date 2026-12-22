@@ -2677,11 +2677,10 @@ impl<'de> QueryParser<'de> {
             ))),
         })?;
         match name {
-            "saturation" => {
-                let pivot = pivot
-                    .ok_or_else(|| self.error_at_prev("[saturation] requires positive [pivot]"))?;
-                Ok(RankFeatureFunction::Saturation { pivot })
-            }
+            "saturation" => Ok(match pivot {
+                Some(pivot) => RankFeatureFunction::Saturation { pivot },
+                None => RankFeatureFunction::SaturationAuto,
+            }),
             "log" => {
                 let scaling_factor = scaling_factor.ok_or_else(|| {
                     self.error_at_prev("[log] requires positive [scaling_factor]")

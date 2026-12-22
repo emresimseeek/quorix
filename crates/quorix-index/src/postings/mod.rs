@@ -39,10 +39,10 @@ pub use skip_list::{
 };
 pub use sparse_weight::{
     BLOCK_TAG_SPARSE_WEIGHT, BYTE1_LOG2_MAX, BYTE1_LOG2_MIN, CONTAINER_MODE_SPARSE_WEIGHT_1B,
-    CONTAINER_MODE_SPARSE_WEIGHT_2B, FP16_MAX_FINITE_CODE, FP16_MIN_POS_CODE,
+    CONTAINER_MODE_SPARSE_WEIGHT_2B, FEATURE_MAX_CODE, FP16_MAX_FINITE_CODE, FP16_MIN_POS_CODE,
     SPARSE_WEIGHT_FLAG_BYTE1, SPARSE_WEIGHT_FLAG_BYTE2, SparseWeightError, SparseWeightQuant,
-    dequantize_weight_f16, dequantize_weight_u8, quantize_weight_f16, quantize_weight_u8,
-    validate_sparse_weight,
+    decode_feature_code, dequantize_weight_f16, dequantize_weight_u8, encode_feature_code,
+    quantize_weight_f16, quantize_weight_u8, validate_sparse_weight,
 };
 pub use varint::{
     BLOCK_FLAG_ALL_TF_ONE, BLOCK_FLAG_HAS_FREQS, BLOCK_TAG_MASK, MAX_VARINT_U32_LEN,

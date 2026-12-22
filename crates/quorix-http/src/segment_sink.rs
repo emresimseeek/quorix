@@ -27,7 +27,7 @@ use quorix_index::dwpt::{
 };
 use quorix_index::id_index::{IdEntry, IdPrimaryIndexWriter};
 use quorix_index::norms_positions::{IndexOptions, PositionOccurrence, PositionsSectionWriter};
-use quorix_index::postings::{PostingInput, PostingsSectionWriter};
+use quorix_index::postings::{PostingInput, PostingsSectionWriter, encode_feature_code};
 use quorix_index::qseg::{QsegReader, QsegWriteSummary, QsegWriter, SectionKind};
 use quorix_index::stored_fields::StoredDictCache;
 use quorix_index::term_dict::{TermDictSectionWriter, TermMeta};
@@ -390,6 +390,44 @@ fn add_inverted_sections(
     let mut doc_spans: Vec<(u32, usize, usize)> = Vec::new();
     let mut inputs: Vec<PostingInput> = Vec::new();
     for field in dwpt.fields() {
+        if matches!(
+            field.kind(),
+            DwptFieldKind::RankFeatures | DwptFieldKind::SparseVector
+        ) {
+            // Feature fields store the Lucene feature code as the term frequency.
+            let Some(map) = field.sparse_postings() else {
+                continue;
+            };
+            let mut tokens: Vec<&str> = map.keys().map(String::as_str).collect();
+            tokens.sort_unstable();
+            let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::with_capacity(tokens.len());
+            for token in tokens {
+                let Some(list) = map.get(token) else {
+                    continue;
+                };
+                inputs.clear();
+                inputs.extend(list.iter().map(|p| {
+                    PostingInput::new(p.doc_id, encode_feature_code(p.weight), OMITTED_NORM_BYTE)
+                }));
+                if inputs.is_empty() {
+                    continue;
+                }
+                let posting_meta = postings.write_term(&inputs, true).map_err(internal)?;
+                entries.push((token.as_bytes().to_vec(), TermMeta::from(&posting_meta)));
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            term_dict
+                .write_field(
+                    field.field_id().as_u32(),
+                    u64::from(doc_count),
+                    entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+                )
+                .map_err(internal)?;
+            any = true;
+            continue;
+        }
         if !matches!(
             field.kind(),
             DwptFieldKind::Text | DwptFieldKind::Keyword | DwptFieldKind::Boolean

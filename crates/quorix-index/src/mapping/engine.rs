@@ -45,7 +45,7 @@ use crate::mapping::date::{
     parse_strict_iso_date,
 };
 use crate::mapping::date_pattern::parse_date_format_bounds;
-use crate::mapping::schema::field_date_format;
+use crate::mapping::schema::{field_date_format, field_positive_score_impact};
 
 /// Maximum JSON container nesting depth accepted before returning `400 parsing_exception`.
 pub const MAX_JSON_DEPTH: usize = 128;
@@ -73,6 +73,9 @@ pub enum MappedValue<'a> {
     Boolean(bool),
     /// Timestamp encoded as Unix epoch milliseconds (`date`).
     DateEpochMillis(i64),
+    /// Feature name to positive weight entries (`rank_feature`, `rank_features`,
+    /// `sparse_vector`).
+    Sparse(Vec<(Cow<'a, str>, f32)>),
 }
 
 impl MappedValue<'_> {
@@ -88,6 +91,7 @@ impl MappedValue<'_> {
             Self::Double(v) => DwptFieldValue::Double(*v),
             Self::Boolean(v) => DwptFieldValue::Boolean(*v),
             Self::DateEpochMillis(v) => DwptFieldValue::DateEpochMillis(*v),
+            Self::Sparse(entries) => DwptFieldValue::RankFeatures(entries.as_slice()),
         }
     }
 
@@ -102,6 +106,12 @@ impl MappedValue<'_> {
             Self::Double(v) => MappedValue::Double(v),
             Self::Boolean(v) => MappedValue::Boolean(v),
             Self::DateEpochMillis(v) => MappedValue::DateEpochMillis(v),
+            Self::Sparse(entries) => MappedValue::Sparse(
+                entries
+                    .into_iter()
+                    .map(|(k, w)| (Cow::Owned(k.into_owned()), w))
+                    .collect(),
+            ),
         }
     }
 }
@@ -1695,7 +1705,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
                     match raw.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         Some(v) => match finish_half_or_rank(field.field_type, v) {
-                            Some(d) => Ok(Some(MappedValue::Double(d))),
+                            Some(d) => Ok(Some(rank_or_half_value(full_path, field, v, d))),
                             None => fail_or_skip(format!(
                                 "failed to parse field [{full_path}] of type [{}]: value out of range",
                                 field.field_type
@@ -1711,7 +1721,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     let s = self.scratch.resolve_str(span, self.raw_str);
                     match parse_finite_f32_str(s) {
                         Some(v) => match finish_half_or_rank(field.field_type, v) {
-                            Some(d) => Ok(Some(MappedValue::Double(d))),
+                            Some(d) => Ok(Some(rank_or_half_value(full_path, field, v, d))),
                             None => fail_or_skip(format!(
                                 "failed to parse field [{full_path}] of type [{}]: value out of range",
                                 field.field_type
@@ -2062,6 +2072,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         head_entry: u32,
     ) -> QuorixResult<()> {
         let mut entry_idx = head_entry;
+        let mut features: Vec<(Cow<'r, str>, f32)> = Vec::new();
         while entry_idx != NONE_IDX {
             let entry = self.scratch.obj_entries[entry_idx as usize];
             entry_idx = entry.next;
@@ -2096,9 +2107,10 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     ),
                 }
             })?;
+            features.push((Cow::Owned(key.to_owned()), weight));
         }
-        if field.indexed || field.doc_values {
-            self.record_emitted(full_path, MappedValue::Keyword(Cow::Borrowed("{}")));
+        if (field.indexed || field.doc_values) && !features.is_empty() {
+            self.record_emitted(full_path, MappedValue::Sparse(features));
         }
         Ok(())
     }
@@ -3885,7 +3897,30 @@ fn finish_half_or_rank(field_type: FieldType, v: f32) -> Option<f64> {
         let q = quantize_half_float(v);
         return q.is_finite().then(|| f64::from(q));
     }
+    if field_type == FieldType::RankFeature && v < f32::MIN_POSITIVE {
+        return None;
+    }
     Some(f64::from(v))
+}
+
+/// Builds the emitted value of a `half_float` / `rank_feature` scalar. A `rank_feature` becomes
+/// a one-entry sparse feature keyed by its own path, with the reciprocal stored when the field
+/// has `positive_score_impact: false`.
+fn rank_or_half_value<'a>(
+    full_path: &str,
+    field: &FieldMapping,
+    v: f32,
+    widened: f64,
+) -> MappedValue<'a> {
+    if field.field_type != FieldType::RankFeature {
+        return MappedValue::Double(widened);
+    }
+    let stored = if field_positive_score_impact(field) {
+        v
+    } else {
+        (1.0 / v).max(f32::MIN_POSITIVE)
+    };
+    MappedValue::Sparse(vec![(Cow::Owned(full_path.to_owned()), stored)])
 }
 
 fn parse_finite_f32_str(s: &str) -> Option<f32> {

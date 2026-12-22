@@ -1,6 +1,7 @@
 //! Lock-free per-thread DWPT (`DocumentsWriterPerThread`) in-memory indexing buffer and
 //! compact arena structures.
 
+use std::borrow::Cow;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -87,9 +88,9 @@ pub enum DwptFieldValue<'a> {
     /// Timestamp encoded as epoch milliseconds.
     DateEpochMillis(i64),
     /// Sparse feature map (`token -> positive f32 weight`) for `rank_features` fields.
-    RankFeatures(&'a [(&'a str, f32)]),
+    RankFeatures(&'a [(Cow<'a, str>, f32)]),
     /// Sparse vector (`token -> positive f32 weight`) for `sparse_vector` / `neural_sparse` fields.
-    SparseVector(&'a [(&'a str, f32)]),
+    SparseVector(&'a [(Cow<'a, str>, f32)]),
 }
 
 impl DwptFieldValue<'_> {
@@ -1171,7 +1172,8 @@ impl DwptBuffer {
             if let DwptFieldValue::RankFeatures(entries) | DwptFieldValue::SparseVector(entries) =
                 value
             {
-                for &(token, weight) in entries {
+                for (token, weight) in entries {
+                    let (token, weight) = (token.as_ref(), *weight);
                     if token.is_empty() {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
@@ -1736,11 +1738,12 @@ fn index_f64_value(field: &mut FieldBuffer, doc_id: u32, value: f64) -> usize {
 fn index_sparse_value(
     field: &mut FieldBuffer,
     doc_id: u32,
-    entries: &[(&str, f32)],
+    entries: &[(Cow<'_, str>, f32)],
 ) -> QuorixResult<usize> {
     let map = field.sparse_postings.get_or_insert_with(CoarseMap::new);
     let mut bytes_delta = 0usize;
-    for &(token, weight) in entries {
+    for (token, weight) in entries {
+        let (token, weight) = (token.as_ref(), *weight);
         validate_sparse_weight(weight)?;
         if let Some(list) = map.get_mut(token) {
             if let Some(last) = list.last_mut()

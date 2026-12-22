@@ -35,6 +35,8 @@ pub const FIELD_META_NORMALIZER: &str = "__quorix_normalizer";
 pub const FIELD_META_DATE_FORMAT: &str = "__quorix_date_format";
 /// Reserved meta key for the text `term_vector` parameter (only non-default values are stored).
 pub const FIELD_META_TERM_VECTOR: &str = "__quorix_term_vector";
+/// Reserved meta key for the `rank_feature` `positive_score_impact` parameter.
+pub const FIELD_META_POSITIVE_SCORE_IMPACT: &str = "__quorix_positive_score_impact";
 /// Valid `term_vector` values of a text field.
 pub const TERM_VECTOR_VALUES: [&str; 7] = [
     "no",
@@ -190,6 +192,16 @@ pub fn field_term_vector(field: &FieldMapping) -> Option<&str> {
         .as_ref()
         .and_then(|m| m.get(FIELD_META_TERM_VECTOR))
         .map(String::as_str)
+}
+
+/// Returns `false` when a `rank_feature` field was mapped with `positive_score_impact: false`.
+#[must_use]
+pub fn field_positive_score_impact(field: &FieldMapping) -> bool {
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(FIELD_META_POSITIVE_SCORE_IMPACT))
+        .is_none_or(|v| v != "false")
 }
 
 /// Returns the configured `search_analyzer` name for `field`, if any.
@@ -643,6 +655,8 @@ struct RawFieldDef {
     #[serde(default)]
     scaling_factor: Option<f64>,
     #[serde(default)]
+    positive_score_impact: Option<bool>,
+    #[serde(default)]
     value: Option<String>,
     #[serde(default)]
     path: Option<String>,
@@ -811,6 +825,8 @@ struct RenderedFieldDef<'a> {
     ignore_malformed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scaling_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    positive_score_impact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1208,6 +1224,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             coerce: None,
             ignore_malformed: None,
             scaling_factor: None,
+            positive_score_impact: None,
             value: None,
             path: None,
             meta: filtered_meta(field),
@@ -1314,6 +1331,9 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         coerce: field.coerce,
         ignore_malformed: field.ignore_malformed,
         scaling_factor: field.scaling_factor,
+        positive_score_impact: (field.field_type == FieldType::RankFeature
+            && !field_positive_score_impact(field))
+        .then_some(false),
         value: field.constant_value.as_deref(),
         path: field.alias_path.as_deref(),
         meta: filtered_meta(field),
@@ -1748,6 +1768,12 @@ fn build_field_mapping(
             raw.search_analyzer.as_deref(),
             FIELD_META_SEARCH_ANALYZER,
         ),
+        (
+            "positive_score_impact",
+            raw.positive_score_impact
+                .map(|v| if v { "true" } else { "false" }),
+            FIELD_META_POSITIVE_SCORE_IMPACT,
+        ),
     ] {
         if let Some(value) = raw_value {
             if let Some(existing_value) = field.meta.as_ref().and_then(|m| m.get(meta_key))
@@ -2122,6 +2148,15 @@ fn validate_field_parameters(
                 format!("normalizer name on field [{full_path}] must not be empty"),
             ));
         }
+    }
+
+    if raw.positive_score_impact.is_some() && field_type != FieldType::RankFeature {
+        return Err(mapper_err(
+            index_name,
+            format!(
+                "mapping parameter [positive_score_impact] is only allowed on rank_feature fields, not [{field_type}] field [{full_path}]"
+            ),
+        ));
     }
 
     if let Some(term_vector) = raw.term_vector.as_deref() {

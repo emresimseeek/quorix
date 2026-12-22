@@ -284,6 +284,29 @@ pub fn validate_sparse_weight(weight: f32) -> QuorixResult<f32> {
     Ok(weight)
 }
 
+/// Largest feature code: the code of `f32::MAX`.
+pub const FEATURE_MAX_CODE: u32 = 0x7F7F_FFFF >> 15;
+
+/// Encodes a positive feature value as stored by a Lucene `FeatureField`: the float bits shifted
+/// right by 15, which keeps the exponent and eight mantissa bits. The code is at least `1` and is
+/// monotonic in `weight`.
+#[must_use]
+#[inline]
+pub fn encode_feature_code(weight: f32) -> u32 {
+    (weight.to_bits() >> 15).clamp(1, FEATURE_MAX_CODE)
+}
+
+/// Decodes a feature code back to the (reduced precision) value it stands for.
+#[must_use]
+#[inline]
+pub fn decode_feature_code(code: u32) -> f32 {
+    if code > FEATURE_MAX_CODE {
+        f32::MAX
+    } else {
+        f32::from_bits(code << 15)
+    }
+}
+
 /// Quantizes a strictly positive finite `f32` into an unsigned 8-bit log2 code (`0..=255`).
 ///
 /// Strictly monotonic non-decreasing in `weight`. Values below `2^-12` clamp to `0`; values above
