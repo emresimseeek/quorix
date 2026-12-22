@@ -18,7 +18,7 @@
 //!   after validating the previous state; records a tombstone for the replaced document location.
 //! - `commit_auto_generated*`: inserts a live entry without a location, no lookup (the id is
 //!   unique by construction).
-//! - `delete*` and `apply_replay_delete`: replace the entry with a delete tombstone entry
+//! - `delete*` and `apply_replicated_delete`: replace the entry with a delete tombstone entry
 //!   (`deleted == true`) and record a tombstone for the deleted document location.
 //! - `attach_flushed_location` and `attach_flushed_segment`: set the location of the entry whose
 //!   `seq_no` matches the flushed document; a flushed document that is no longer current gets a
@@ -27,7 +27,7 @@
 //! - [`SegmentSwap::relocate_entries`]: moves entries from merged-away segments to the merged one.
 //!
 //! Readers of the previous state: `validate_write`, `commit_write*`, `delete*`,
-//! `delete_needs_seq_no`, `apply_replay_delete` and [`LiveVersionMap::get_or_published`] (map entry
+//! `delete_version_if_sequenced`, `apply_replicated_delete` and [`LiveVersionMap::get_or_published`] (map entry
 //! first, published lookup on a miss), and the plain [`LiveVersionMap::get`] (map only, the
 //! unpublished window).
 //!
@@ -256,6 +256,23 @@ impl CheckpointState {
             checkpoint: SeqNo::NO_OPS_PERFORMED.as_i64(),
             pending: BTreeSet::new(),
         }
+    }
+
+    /// Declares every sequence number up to `seq_no` complete (recovery from a commit).
+    fn advance_to(&mut self, seq_no: i64) -> i64 {
+        if seq_no > self.checkpoint {
+            self.checkpoint = seq_no;
+            self.pending = self.pending.split_off(&(seq_no + 1));
+            while let Some(&next) = self.pending.first() {
+                if next == self.checkpoint + 1 {
+                    self.pending.pop_first();
+                    self.checkpoint = next;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.checkpoint
     }
 
     fn mark_completed(&mut self, seq_no: i64) -> i64 {
@@ -597,8 +614,53 @@ impl LiveVersionMap {
         if next > 0 {
             let completed = next - 1;
             self.max_seq_no.fetch_max(completed, Ordering::AcqRel);
-            self.local_checkpoint.fetch_max(completed, Ordering::AcqRel);
+            let mut tracker = self
+                .checkpoint_tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let advanced = tracker.advance_to(completed);
+            self.local_checkpoint.fetch_max(advanced, Ordering::AcqRel);
         }
+    }
+
+    /// Lets every sequence number up to the highest one that was seen count as completed, so
+    /// holes that no operation will ever fill (a crash between taking a number and logging it)
+    /// do not hold the checkpoint back. Only a node that is not replicated may do this.
+    pub fn complete_holes(&self) {
+        let max = self.max_seq_no.load(Ordering::Acquire);
+        let mut tracker = self
+            .checkpoint_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let advanced = tracker.advance_to(max);
+        self.local_checkpoint.fetch_max(advanced, Ordering::AcqRel);
+    }
+
+    /// The sequence numbers between the local checkpoint and the highest one seen that are not
+    /// completed, up to `limit` of them.
+    pub fn missing_seq_nos(&self, limit: usize) -> Vec<SeqNo> {
+        let tracker = self
+            .checkpoint_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let max = self.max_seq_no.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        let mut seq = tracker.checkpoint + 1;
+        while seq <= max && out.len() < limit {
+            if !tracker.pending.contains(&seq)
+                && let Ok(seq_no) = SeqNo::from_raw(seq)
+            {
+                out.push(seq_no);
+            }
+            seq += 1;
+        }
+        out
+    }
+
+    /// Records a sequence number that recovery or a copy takes over, so the next local number
+    /// lies above it. It is not completed here.
+    pub fn note_seq_no(&self, seq_no: SeqNo) {
+        self.note_external_seq_no(seq_no);
     }
 
     /// Returns the highest contiguous completed shard sequence number (`-1` before completion).
@@ -843,7 +905,8 @@ impl LiveVersionMap {
         self.commit_write_internal(id, op_type, concurrency, primary_term, None, presence)
     }
 
-    /// Commits a write using a previously reserved sequence number (WAL-before-memory and replay).
+    /// Commits a write whose sequence number was reserved before its WAL append; the version is
+    /// the one the caller validated under the same `docIdLock`.
     pub(crate) fn commit_write_with_seq_no(
         &self,
         id: &str,
@@ -861,6 +924,72 @@ impl LiveVersionMap {
             Some(seq_no),
             presence,
         )
+    }
+
+    /// Commits an operation of another copy or of the WAL with exactly its sequence number and,
+    /// when known, its version (`None`: the version that follows the current one). An operation
+    /// whose sequence number is not above the one stored for the id changes nothing and gives
+    /// `None`; its sequence number still counts as completed.
+    pub(crate) fn commit_replicated_write(
+        &self,
+        id: &str,
+        primary_term: PrimaryTerm,
+        seq_no: SeqNo,
+        version: Option<u64>,
+        presence: Presence,
+    ) -> QuorixResult<Option<CommittedWrite>> {
+        if id.is_empty() {
+            return Err(QuorixError::from(IdIndexError::EmptyDocumentId));
+        }
+        let hash = hash_doc_id(id);
+        let idx = self.stripe_for_hash(hash);
+        let committed = {
+            let mut guard = self.shards[idx]
+                .0
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existing = self.previous_state(&guard, id, hash, presence);
+            if existing.is_some_and(|e| e.seq_no >= seq_no) {
+                None
+            } else {
+                let live = existing.filter(|e| !e.deleted);
+                let version =
+                    version.unwrap_or_else(|| existing.map_or(1, |e| e.version.saturating_add(1)));
+                let tombstoned = live.and_then(|e| match (e.segment_ulid, e.doc_id) {
+                    (Some(ulid), Some(doc_id)) => Some((ulid, doc_id)),
+                    _ => None,
+                });
+                guard.insert(
+                    id.into(),
+                    LiveVersionEntry {
+                        seq_no,
+                        primary_term,
+                        version,
+                        deleted: false,
+                        segment_ulid: None,
+                        doc_id: None,
+                    },
+                );
+                if let Some((segment_ulid, doc_id)) = tombstoned {
+                    self.record_tombstone(segment_ulid, doc_id, seq_no);
+                } else if let Some(e) = existing {
+                    self.note_superseded(&mut guard, e, seq_no);
+                }
+                Some(CommittedWrite {
+                    seq_no,
+                    primary_term,
+                    version,
+                    result: if live.is_some() {
+                        IndexResultKind::Updated
+                    } else {
+                        IndexResultKind::Created
+                    },
+                    tombstoned,
+                })
+            }
+        };
+        self.note_external_seq_no(seq_no);
+        Ok(committed)
     }
 
     fn commit_write_internal(
@@ -1035,12 +1164,13 @@ impl LiveVersionMap {
         self.delete_internal(id, primary_term, concurrency, reserved_seq_no)
     }
 
-    /// Returns `true` when executing this delete will allocate a sequence number.
-    pub(crate) fn delete_needs_seq_no(
+    /// Validates a delete and returns the version it will get when it allocates a sequence
+    /// number, or `None` when it will not (the document is missing).
+    pub(crate) fn delete_version_if_sequenced(
         &self,
         id: &str,
         concurrency: ConcurrencyCheck,
-    ) -> QuorixResult<bool> {
+    ) -> QuorixResult<Option<u64>> {
         if id.is_empty() {
             return Err(QuorixError::from(IdIndexError::EmptyDocumentId));
         }
@@ -1050,80 +1180,88 @@ impl LiveVersionMap {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing = self.previous_state(&guard, id, hash, Presence::Unknown);
-        let (_, result) = self.validate_delete_entry(id, concurrency, existing.as_ref())?;
-        Ok(result == DeleteResultKind::Deleted
+        let (version, result) = self.validate_delete_entry(id, concurrency, existing.as_ref())?;
+        let sequenced = result == DeleteResultKind::Deleted
             || matches!(
                 concurrency,
                 ConcurrencyCheck::Version {
                     version_type: VersionType::External | VersionType::ExternalGte,
                     ..
                 }
-            ))
+            );
+        Ok(sequenced.then_some(version))
     }
 
-    /// Applies a WAL-replayed delete under its original `seq_no`, tombstoning any recovered
-    /// segment-resident copy of the document.
-    pub fn apply_replay_delete(
+    /// Applies a delete of another copy or of the WAL with exactly its sequence number and,
+    /// when known, its version (`None`: the version that follows the current one). A delete
+    /// whose sequence number is not above the one stored for the id changes nothing and gives
+    /// `None`. The sequence number counts as completed either way.
+    pub fn apply_replicated_delete(
         &self,
         id: &str,
         primary_term: PrimaryTerm,
         seq_no: SeqNo,
+        version: Option<u64>,
         previous_version: u64,
         segment_location: Option<(SegmentUlid, u32)>,
-    ) -> QuorixResult<DeleteOpResult> {
+    ) -> QuorixResult<Option<DeleteOpResult>> {
         if id.is_empty() {
             return Err(QuorixError::from(IdIndexError::EmptyDocumentId));
         }
         let hash = hash_doc_id(id);
         let idx = self.stripe_for_hash(hash);
-        let (version, tombstoned) = {
+        let applied = {
             let mut guard = self.shards[idx]
                 .0
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let existing = self.previous_state(&guard, id, hash, Presence::Unknown);
-            let tombstoned = existing
-                .filter(|e| !e.deleted)
-                .and_then(|e| match (e.segment_ulid, e.doc_id) {
-                    (Some(ulid), Some(doc_id)) => Some((ulid, doc_id)),
-                    _ => None,
-                })
-                .or(segment_location);
-            let version = match existing {
-                Some(entry) if entry.deleted => entry.version,
-                Some(entry) => entry.version.saturating_add(1),
-                None => previous_version.saturating_add(1).max(1),
-            };
-            let now_ms = self.now_ms();
-            guard.insert_deleted(
-                id.into(),
-                LiveVersionEntry {
+            if existing.is_some_and(|e| e.seq_no >= seq_no) {
+                None
+            } else {
+                let tombstoned = existing
+                    .filter(|e| !e.deleted)
+                    .and_then(|e| match (e.segment_ulid, e.doc_id) {
+                        (Some(ulid), Some(doc_id)) => Some((ulid, doc_id)),
+                        _ => None,
+                    })
+                    .or(segment_location);
+                let version = version.unwrap_or_else(|| match existing {
+                    Some(entry) if entry.deleted => entry.version,
+                    Some(entry) => entry.version.saturating_add(1),
+                    None => previous_version.saturating_add(1).max(1),
+                });
+                let now_ms = self.now_ms();
+                guard.insert_deleted(
+                    id.into(),
+                    LiveVersionEntry {
+                        seq_no,
+                        primary_term,
+                        version,
+                        deleted: true,
+                        segment_ulid: None,
+                        doc_id: None,
+                    },
+                    now_ms,
+                );
+                if let Some((segment_ulid, doc_id)) = tombstoned {
+                    self.record_tombstone(segment_ulid, doc_id, seq_no);
+                }
+                if let Some(e) = existing {
+                    self.note_superseded(&mut guard, e, seq_no);
+                }
+                Some(DeleteOpResult {
                     seq_no,
                     primary_term,
                     version,
-                    deleted: true,
-                    segment_ulid: None,
-                    doc_id: None,
-                },
-                now_ms,
-            );
-            if let Some((segment_ulid, doc_id)) = tombstoned {
-                self.record_tombstone(segment_ulid, doc_id, seq_no);
+                    result: DeleteResultKind::Deleted,
+                    tombstoned,
+                })
             }
-            if let Some(e) = existing {
-                self.note_superseded(&mut guard, e, seq_no);
-            }
-            (version, tombstoned)
         };
         self.note_external_seq_no(seq_no);
         self.mark_seq_no_completed(seq_no);
-        Ok(DeleteOpResult {
-            seq_no,
-            primary_term,
-            version,
-            result: DeleteResultKind::Deleted,
-            tombstoned,
-        })
+        Ok(applied)
     }
 
     fn delete_internal(
@@ -1522,7 +1660,6 @@ impl LiveVersionMap {
         self.next_seq_no
             .fetch_max(raw.saturating_add(1), Ordering::AcqRel);
         self.max_seq_no.fetch_max(raw, Ordering::AcqRel);
-        self.local_checkpoint.fetch_max(raw, Ordering::AcqRel);
     }
 
     fn record_tombstone(&self, segment_ulid: SegmentUlid, doc_id: u32, seq_no: SeqNo) {

@@ -326,6 +326,10 @@ pub struct CommitMetaProto {
     /// Schema format version (currently [`COMMIT_META_FORMAT_VERSION`]).
     #[prost(uint32, tag = "8")]
     pub format_version: u32,
+    /// Global checkpoint of a replicated index when the commit was written; absent for an index
+    /// that is not replicated.
+    #[prost(sint64, optional, tag = "9")]
+    pub global_checkpoint: Option<i64>,
 }
 
 /// Validated domain representation of an atomic shard commit snapshot.
@@ -347,6 +351,9 @@ pub struct CommitMeta {
     pub segments: Vec<SegmentFileRef>,
     /// On-disk schema version (must equal [`COMMIT_META_FORMAT_VERSION`]).
     pub format_version: u32,
+    /// Global checkpoint of a replicated index at commit time; `None` when not replicated.
+    /// WAL files that hold operations above it stay.
+    pub global_checkpoint: Option<SeqNo>,
 }
 
 impl CommitMeta {
@@ -370,7 +377,15 @@ impl CommitMeta {
             min_wal_gen,
             segments,
             format_version: COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
         }
+    }
+
+    /// Records the global checkpoint of a replicated index in this commit.
+    #[must_use]
+    pub fn with_global_checkpoint(mut self, global_checkpoint: SeqNo) -> Self {
+        self.global_checkpoint = Some(global_checkpoint);
+        self
     }
 
     /// Validates all domain and segment-reference invariants.
@@ -396,6 +411,7 @@ impl CommitMeta {
             min_wal_gen: self.min_wal_gen,
             segments: self.segments.clone(),
             format_version: self.format_version,
+            global_checkpoint: self.global_checkpoint.map(SeqNo::as_i64),
         }
     }
 
@@ -427,6 +443,16 @@ impl CommitMeta {
             }
         })?;
         validate_segments(&proto.segments)?;
+        let global_checkpoint = match proto.global_checkpoint {
+            Some(raw) => Some(SeqNo::from_raw(raw).map_err(|err| {
+                CommitDecodeError::InvalidSequenceNumbers {
+                    local_checkpoint: proto.local_checkpoint,
+                    max_seq_no: proto.max_seq_no,
+                    reason: err.to_string(),
+                }
+            })?),
+            None => None,
+        };
         Ok(Self {
             commit_gen: proto.commit_gen,
             shard_uuid,
@@ -436,6 +462,7 @@ impl CommitMeta {
             min_wal_gen: proto.min_wal_gen,
             segments: proto.segments,
             format_version: proto.format_version,
+            global_checkpoint,
         })
     }
 
