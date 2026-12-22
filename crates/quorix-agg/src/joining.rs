@@ -17,43 +17,10 @@ use crate::ast::{
 use crate::geo_buckets::run_doc_list_sub_aggs;
 use crate::traits::{AggContext, AggMemoryTracker};
 
-const JOIN_RELATION_SEPARATOR: char = '#';
-
 fn agg_err(reason: impl Into<String>) -> QuorixError {
     QuorixError::AggregationExecution {
         reason: reason.into(),
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JoinValue<'a> {
-    Parent(&'a str),
-    Child {
-        relation: &'a str,
-        parent_id: &'a str,
-    },
-}
-
-fn parse_join_value(value: &str) -> Option<JoinValue<'_>> {
-    if value.is_empty() {
-        return None;
-    }
-    if let Some((relation, parent_id)) = value.split_once(JOIN_RELATION_SEPARATOR) {
-        if relation.is_empty() || parent_id.is_empty() {
-            return None;
-        }
-        Some(JoinValue::Child {
-            relation,
-            parent_id,
-        })
-    } else {
-        Some(JoinValue::Parent(value))
-    }
-}
-
-struct SegmentJoinValues {
-    join_field: Option<String>,
-    values: HashMap<u32, String>,
 }
 
 fn resolve_join_field(
@@ -78,20 +45,46 @@ fn resolve_join_field(
     None
 }
 
-fn load_join_values(
+/// Relation and link values of the documents of one segment.
+struct JoinDocs {
+    relation: HashMap<u32, String>,
+    /// `(parent relation, id)` of the link fields of a document.
+    links: HashMap<u32, Vec<(String, String)>>,
+}
+
+impl JoinDocs {
+    /// The relation that `child` documents hang under.
+    fn parent_relation_of(&self, child: &str) -> Option<&str> {
+        self.relation
+            .iter()
+            .filter(|(_, r)| r.as_str() == child)
+            .find_map(|(doc, _)| {
+                self.links
+                    .get(doc)?
+                    .iter()
+                    .find(|(owner, _)| owner != child)
+                    .map(|(owner, _)| owner.as_str())
+            })
+    }
+
+    fn link_id(&self, doc: u32, owner: &str) -> Option<&str> {
+        self.links
+            .get(&doc)?
+            .iter()
+            .find(|(o, _)| o == owner)
+            .map(|(_, id)| id.as_str())
+    }
+}
+
+/// First keyword of every live document that has one in the field `fid`.
+fn read_keyword_column(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
-) -> QuorixResult<SegmentJoinValues> {
-    let Some((name, fid)) = resolve_join_field(segment, sec) else {
-        return Ok(SegmentJoinValues {
-            join_field: None,
-            values: HashMap::new(),
-        });
-    };
+    fid: quorix_common::FieldId,
+) -> QuorixResult<HashMap<u32, String>> {
     let live = segment.effective_live_docs(sec);
     let max_doc = live.max_doc();
     let mut values = HashMap::new();
-
     if let Some(dv) = segment.doc_values(fid, sec)
         && dv.column_kind() == ColumnKind::SortedKeyword
     {
@@ -113,12 +106,8 @@ fn load_join_values(
             };
             doc = next;
         }
-        return Ok(SegmentJoinValues {
-            join_field: Some(name),
-            values,
-        });
+        return Ok(values);
     }
-
     if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
     {
         let mut iter = dict.iter_all();
@@ -141,14 +130,36 @@ fn load_join_values(
             }
         }
     }
-    Ok(SegmentJoinValues {
-        join_field: Some(name),
-        values,
-    })
+    Ok(values)
 }
 
-fn id_lookup(segment: &dyn SegmentReader, sec: &SecurityContext, id: &str) -> Option<u32> {
-    segment.id_primary_index(sec).lookup(id).map(|e| e.doc_id)
+/// The join documents of `segment`; `None` when it has no join field.
+fn load_join_docs(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> QuorixResult<Option<JoinDocs>> {
+    let Some((name, fid)) = resolve_join_field(segment, sec) else {
+        return Ok(None);
+    };
+    let relation = read_keyword_column(segment, sec, fid)?;
+    let prefix = format!("{name}#");
+    let mut link_names: Vec<String> = segment
+        .scoped_field_names(sec)
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    link_names.sort();
+    let mut links: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+    for link in &link_names {
+        let Some(link_fid) = segment.field_id_by_name(link, sec) else {
+            continue;
+        };
+        let owner = &link[prefix.len()..];
+        for (doc, id) in read_keyword_column(segment, sec, link_fid)? {
+            links.entry(doc).or_default().push((owner.to_owned(), id));
+        }
+    }
+    Ok(Some(JoinDocs { relation, links }))
 }
 
 fn collect_selected_docs<F>(
@@ -357,7 +368,82 @@ where
     })
 }
 
-/// Executes a `children` single-bucket aggregation.
+fn load_all(
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<Option<JoinDocs>>> {
+    segments
+        .iter()
+        .map(|segment| load_join_docs(segment.as_ref(), sec))
+        .collect()
+}
+
+fn sub_result(
+    sub_aggs: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    per_seg: &[Vec<u32>],
+    doc_count: u64,
+) -> QuorixResult<SingleBucketResult> {
+    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, per_seg)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(SingleBucketResult {
+        doc_count,
+        sub_aggs: sub_res,
+    })
+}
+
+/// Joins across all segments: the ids that the `from` documents (relation `from_relation`, link
+/// field of `link_owner`) carry, and the documents of `to_relation` that carry one of them.
+#[allow(clippy::too_many_arguments)]
+fn join_documents(
+    states: &[Option<JoinDocs>],
+    selected: &[Vec<u32>],
+    from_relation: &str,
+    to_relation: &str,
+    link_owner: &str,
+    reserve: &mut dyn FnMut(usize) -> QuorixResult<()>,
+) -> QuorixResult<(Vec<Vec<u32>>, u64)> {
+    let mut ids: HashSet<&str> = HashSet::new();
+    for (state, docs) in states.iter().zip(selected) {
+        let Some(state) = state else { continue };
+        for &doc in docs {
+            if state.relation.get(&doc).is_some_and(|r| r == from_relation)
+                && let Some(id) = state.link_id(doc, link_owner)
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    let mut per_seg = vec![Vec::new(); states.len()];
+    let mut total = 0_u64;
+    for (seg_idx, state) in states.iter().enumerate() {
+        let Some(state) = state else { continue };
+        let mut out: Vec<u32> = state
+            .relation
+            .iter()
+            .filter(|(doc, r)| {
+                r.as_str() == to_relation
+                    && state
+                        .link_id(**doc, link_owner)
+                        .is_some_and(|id| ids.contains(id))
+            })
+            .map(|(doc, _)| *doc)
+            .collect();
+        out.sort_unstable();
+        reserve(out.len())?;
+        total = total.saturating_add(out.len() as u64);
+        per_seg[seg_idx] = out;
+    }
+    Ok((per_seg, total))
+}
+
+/// Executes a `children` single-bucket aggregation: the child documents of `type` that hang
+/// under the selected parent documents.
 pub fn execute_children_agg<F>(
     spec: &ChildrenAggSpec,
     sub_aggs: &AggTree,
@@ -371,89 +457,35 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let selected = collect_selected_docs(segments, sec, fill_mask, tracker)?;
-    let mut per_seg = vec![Vec::new(); segments.len()];
-    let mut doc_count = 0_u64;
-
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let join_state = load_join_values(segment.as_ref(), sec)?;
-        let live = segment.effective_live_docs(sec);
-        let selected_set: HashSet<u32> = selected[seg_idx].iter().copied().collect();
-        let mut children = Vec::new();
-
-        if join_state.join_field.is_some() {
-            let bj = segment.block_join(sec);
-            for (&child_doc, raw) in &join_state.values {
-                if !live.is_live(child_doc) {
-                    continue;
-                }
-                let Some(JoinValue::Child {
-                    relation,
-                    parent_id,
-                }) = parse_join_value(raw)
-                else {
-                    continue;
-                };
-                if relation != spec.type_name {
-                    continue;
-                }
-                let parent_doc = if let Some(seg_bj) = &bj
-                    && let Some(pb) = seg_bj.parent_bitset(0)
-                    && let Some(p) = pb.next_set_bit(child_doc)
-                    && p != child_doc
-                {
-                    p
-                } else if let Some(p) = id_lookup(segment.as_ref(), sec, parent_id) {
-                    p
-                } else {
-                    continue;
-                };
-                if parent_doc != child_doc
-                    && live.is_live(parent_doc)
-                    && selected_set.contains(&parent_doc)
-                {
-                    children.push(child_doc);
-                }
-            }
-        } else if let Some(bj) = segment.block_join(sec)
-            && let Some(pb) = bj.parent_bitset(0)
-        {
-            let max_doc = live.max_doc();
-            let mut doc = 0_u32;
-            while doc < max_doc {
-                if live.is_live(doc)
-                    && let Some(parent) = pb.next_set_bit(doc)
-                    && parent != doc
-                    && live.is_live(parent)
-                    && selected_set.contains(&parent)
-                {
-                    children.push(doc);
-                }
-                let Some(next) = doc.checked_add(1) else {
-                    break;
-                };
-                doc = next;
-            }
-        }
-
-        children.sort_unstable();
-        children.dedup();
-        reserve_docs(tracker, children.len())?;
-        doc_count = doc_count.saturating_add(children.len() as u64);
-        per_seg[seg_idx] = children;
-    }
-
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
-    } else {
-        BTreeMap::new()
+    let states = load_all(segments, sec)?;
+    let Some(parent) = states
+        .iter()
+        .flatten()
+        .find_map(|st| st.parent_relation_of(&spec.type_name))
+        .map(str::to_owned)
+    else {
+        return sub_result(
+            sub_aggs,
+            segments,
+            sec,
+            ctx,
+            &vec![Vec::new(); segments.len()],
+            0,
+        );
     };
-    Ok(SingleBucketResult {
-        doc_count,
-        sub_aggs: sub_res,
-    })
+    let (per_seg, doc_count) = join_documents(
+        &states,
+        &selected,
+        &parent,
+        &spec.type_name,
+        &parent,
+        &mut |n| reserve_docs(tracker, n),
+    )?;
+    sub_result(sub_aggs, segments, sec, ctx, &per_seg, doc_count)
 }
 
-/// Executes a `parent` single-bucket aggregation.
+/// Executes a `parent` single-bucket aggregation: the parent documents of the selected
+/// documents of the child relation `type`.
 pub fn execute_parent_agg<F>(
     spec: &ParentAggSpec,
     sub_aggs: &AggTree,
@@ -467,79 +499,29 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let selected = collect_selected_docs(segments, sec, fill_mask, tracker)?;
-    let mut per_seg = vec![Vec::new(); segments.len()];
-    let mut doc_count = 0_u64;
-
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let join_state = load_join_values(segment.as_ref(), sec)?;
-        let live = segment.effective_live_docs(sec);
-        let mut parents = Vec::new();
-
-        if join_state.join_field.is_some() {
-            let bj = segment.block_join(sec);
-            for &child_doc in &selected[seg_idx] {
-                if !live.is_live(child_doc) {
-                    continue;
-                }
-                let Some(raw) = join_state.values.get(&child_doc) else {
-                    continue;
-                };
-                let Some(JoinValue::Child { parent_id, .. }) = parse_join_value(raw) else {
-                    continue;
-                };
-                let parent_doc = if let Some(seg_bj) = &bj
-                    && let Some(pb) = seg_bj.parent_bitset(0)
-                    && let Some(p) = pb.next_set_bit(child_doc)
-                    && p != child_doc
-                {
-                    p
-                } else if let Some(p) = id_lookup(segment.as_ref(), sec, parent_id) {
-                    p
-                } else {
-                    continue;
-                };
-                if parent_doc == child_doc || !live.is_live(parent_doc) {
-                    continue;
-                }
-                let Some(parent_raw) = join_state.values.get(&parent_doc) else {
-                    continue;
-                };
-                if let Some(JoinValue::Parent(relation)) = parse_join_value(parent_raw)
-                    && relation == spec.type_name
-                {
-                    parents.push(parent_doc);
-                }
-            }
-        } else if let Some(bj) = segment.block_join(sec)
-            && let Some(pb) = bj.parent_bitset(0)
-        {
-            for &doc in &selected[seg_idx] {
-                if !live.is_live(doc) {
-                    continue;
-                }
-                if let Some(parent) = pb.next_set_bit(doc)
-                    && parent != doc
-                    && live.is_live(parent)
-                {
-                    parents.push(parent);
-                }
-            }
-        }
-
-        parents.sort_unstable();
-        parents.dedup();
-        reserve_docs(tracker, parents.len())?;
-        doc_count = doc_count.saturating_add(parents.len() as u64);
-        per_seg[seg_idx] = parents;
-    }
-
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
-    } else {
-        BTreeMap::new()
+    let states = load_all(segments, sec)?;
+    let Some(parent) = states
+        .iter()
+        .flatten()
+        .find_map(|st| st.parent_relation_of(&spec.type_name))
+        .map(str::to_owned)
+    else {
+        return sub_result(
+            sub_aggs,
+            segments,
+            sec,
+            ctx,
+            &vec![Vec::new(); segments.len()],
+            0,
+        );
     };
-    Ok(SingleBucketResult {
-        doc_count,
-        sub_aggs: sub_res,
-    })
+    let (per_seg, doc_count) = join_documents(
+        &states,
+        &selected,
+        &spec.type_name,
+        &parent,
+        &parent,
+        &mut |n| reserve_docs(tracker, n),
+    )?;
+    sub_result(sub_aggs, segments, sec, ctx, &per_seg, doc_count)
 }

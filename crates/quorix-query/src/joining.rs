@@ -475,7 +475,10 @@ fn parse_relations_json(input: &[u8]) -> QuorixResult<BTreeMap<String, Vec<Strin
 /// Per-segment join field values for live, DLS-permitted documents.
 struct SegmentJoinState {
     join_field: Option<String>,
+    /// `relation` of a document without a parent and `relation#parent id` of a document with one.
     values: HashMap<u32, String>,
+    /// Relation of the parent that the `#` part of a value belongs to.
+    parent_relation: HashMap<u32, String>,
 }
 
 fn resolve_join_field(
@@ -500,20 +503,15 @@ fn resolve_join_field(
     None
 }
 
-fn load_join_state(
+/// First keyword of every live document that has one in the field `fid`.
+fn read_keyword_column(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
-) -> QuorixResult<SegmentJoinState> {
-    let Some((name, fid)) = resolve_join_field(segment, sec) else {
-        return Ok(SegmentJoinState {
-            join_field: None,
-            values: HashMap::new(),
-        });
-    };
+    fid: quorix_common::FieldId,
+) -> QuorixResult<HashMap<u32, String>> {
     let live = segment.effective_live_docs(sec);
     let max_doc = live.max_doc();
     let mut values = HashMap::new();
-
     if let Some(dv) = segment.doc_values(fid, sec)
         && dv.raw_column_kind() == ColumnKind::SortedKeyword
     {
@@ -537,10 +535,7 @@ fn load_join_state(
             };
             doc = next;
         }
-        return Ok(SegmentJoinState {
-            join_field: Some(name),
-            values,
-        });
+        return Ok(values);
     }
 
     // Fallback: decode keyword terms from the inverted index postings.
@@ -568,11 +563,76 @@ fn load_join_state(
             }
         }
     }
+    Ok(values)
+}
+
+fn load_join_state(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> QuorixResult<SegmentJoinState> {
+    let Some((name, fid)) = resolve_join_field(segment, sec) else {
+        return Ok(SegmentJoinState {
+            join_field: None,
+            values: HashMap::new(),
+            parent_relation: HashMap::new(),
+        });
+    };
+    let relations = read_keyword_column(segment, sec, fid)?;
+    let mut values = HashMap::with_capacity(relations.len());
+    let mut parent_relation = HashMap::new();
+
+    // Link fields `<join field>#<parent relation>`: the parent id of a child, the own id of a parent.
+    let prefix = format!("{name}#");
+    let mut link_names: Vec<String> = segment
+        .scoped_field_names(sec)
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    link_names.sort();
+    let mut parent_link: HashMap<u32, (String, String)> = HashMap::new();
+    for link in &link_names {
+        let Some(link_fid) = segment.field_id_by_name(link, sec) else {
+            continue;
+        };
+        let owner = &link[prefix.len()..];
+        for (doc, id) in read_keyword_column(segment, sec, link_fid)? {
+            if relations.get(&doc).is_some_and(|r| r != owner) {
+                parent_link.insert(doc, (owner.to_owned(), id));
+            }
+        }
+    }
+    for (doc, relation) in relations {
+        // A value that already carries its parent (`answer#1`) is kept as it is.
+        if relation.contains(JOIN_RELATION_SEPARATOR) {
+            values.insert(doc, relation);
+        } else if let Some((owner, id)) = parent_link.remove(&doc) {
+            values.insert(doc, format!("{relation}{JOIN_RELATION_SEPARATOR}{id}"));
+            parent_relation.insert(doc, owner);
+        } else {
+            values.insert(doc, relation);
+        }
+    }
 
     Ok(SegmentJoinState {
         join_field: Some(name),
         values,
+        parent_relation,
     })
+}
+
+/// Relation name of a join value (`answer` and `answer#1` are both `answer`).
+fn relation_of(raw: &str) -> &str {
+    raw.split_once(JOIN_RELATION_SEPARATOR)
+        .map_or(raw, |(r, _)| r)
+}
+
+/// `true` when `doc` has the relation `wanted` (or when nothing is wanted).
+fn is_relation_of(state: &SegmentJoinState, doc: u32, wanted: Option<&String>) -> bool {
+    match (wanted, state.values.get(&doc)) {
+        (Some(wanted), Some(raw)) => relation_of(raw) == wanted,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
 fn id_lookup(segment: &dyn SegmentReader, sec: &SecurityContext, id: &str) -> Option<u32> {
@@ -798,26 +858,14 @@ fn nested_match_groups_mode(
     climb_to_root: bool,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<ParentChildGroups> {
+    // The mapping has been checked before the search runs: a segment without nested documents,
+    // or with fewer levels than the mapping, has no document under the path.
     let Some(bj) = segment.block_join(sec) else {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("failed to find nested object under path [{}]", q.path),
-        });
+        return Ok(Vec::new());
     };
     let depth = nested_level_for_path(&q.path);
     if depth >= bj.level_count() {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "failed to find nested object under path [{}] (available levels={})",
-                q.path,
-                bj.level_count()
-            ),
-        });
+        return Ok(Vec::new());
     }
     let Some(parent_bits) = bj.parent_bitset(depth) else {
         return Ok(Vec::new());
@@ -1004,6 +1052,13 @@ fn has_child_match_groups(
             if parent_doc == child_doc || !live.is_live(parent_doc) {
                 continue;
             }
+            if !is_relation_of(
+                &join_state,
+                parent_doc,
+                join_state.parent_relation.get(&child_doc),
+            ) {
+                continue;
+            }
             groups
                 .entry(parent_doc)
                 .or_default()
@@ -1083,9 +1138,7 @@ fn has_parent_matches(
             let Some(raw) = join_state.values.get(&doc) else {
                 continue;
             };
-            if let Some(JoinFieldValue::Parent { relation }) = parse_join_field_value(raw)
-                && relation == q.parent_type
-            {
+            if relation_of(raw) == q.parent_type {
                 matched_parents.insert(doc, score);
             }
         }
@@ -1123,6 +1176,13 @@ fn has_parent_matches(
             } else {
                 continue;
             };
+            if join_state
+                .parent_relation
+                .get(&child_doc)
+                .is_some_and(|r| *r != q.parent_type)
+            {
+                continue;
+            }
             if let Some(&parent_score) = matched_parents.get(&parent_doc) {
                 out.push((child_doc, parent_doc, parent_score));
             }
@@ -1297,7 +1357,11 @@ pub(crate) fn eval_has_child_window(
         }
         out_mask.set(rel);
         if needs_score {
-            let agg = aggregate_child_scores(q.score_mode, &children);
+            let agg = if matches!(q.score_mode, NestedScoreMode::None) {
+                1.0
+            } else {
+                aggregate_child_scores(q.score_mode, &children)
+            };
             out_scores.0[rel] += agg * q.boost;
         }
     }

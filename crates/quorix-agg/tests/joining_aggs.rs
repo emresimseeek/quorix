@@ -41,6 +41,8 @@ struct Doc {
     a_name: Option<&'static str>,
     a_b_x: Option<&'static str>,
     join: Option<&'static str>,
+    /// Value of `join_field#question`: the parent id of a child, the own id of a parent.
+    link: Option<&'static str>,
     price: Option<i64>,
 }
 
@@ -79,6 +81,7 @@ fn build_segment(
             field(3, "a.b.x", "keyword"),
             field(4, "join_field", "join"),
             field(5, "price", "long"),
+            field(6, "join_field#question", "keyword"),
         ],
     })
     .expect("field infos");
@@ -103,6 +106,11 @@ fn build_segment(
     if !joins.iter().all(Option::is_none) {
         dv.add_sorted_keyword_column(FieldId::new(4), &joins)
             .expect("join dv");
+    }
+    let links: Vec<Option<&[u8]>> = docs.iter().map(|d| d.link.map(str::as_bytes)).collect();
+    if !links.iter().all(Option::is_none) {
+        dv.add_sorted_keyword_column(FieldId::new(6), &links)
+            .expect("link dv");
     }
     let prices: Vec<Option<i64>> = docs.iter().map(|d| d.price).collect();
     if !prices.iter().all(Option::is_none) {
@@ -211,7 +219,7 @@ fn parser_supports_joining_bucket_aggs_and_serializes_json() {
                 "children": { "type": "answer" },
                 "aggs": {
                     "parents": {
-                        "parent": { "type": "question" },
+                        "parent": { "type": "answer" },
                         "aggs": { "avg_parent_price": { "avg": { "field": "price" } } }
                     }
                 }
@@ -360,35 +368,41 @@ fn multilevel_nested_and_reverse_nested_path_aggs() {
 fn join_docs() -> Vec<Doc> {
     vec![
         Doc {
-            join: Some("answer#q1"),
+            join: Some("answer"),
+            link: Some("q1"),
             tag: Some("yes"),
             price: Some(5),
             ..Doc::default()
         },
         Doc {
-            join: Some("answer#q1"),
+            join: Some("answer"),
+            link: Some("q1"),
             tag: Some("yes"),
             price: Some(15),
             ..Doc::default()
         },
         Doc {
             join: Some("question"),
+            link: Some("q1"),
             price: Some(100),
             ..Doc::default()
         },
         Doc {
-            join: Some("answer#q2"),
+            join: Some("answer"),
+            link: Some("q2"),
             tag: Some("yes"),
             price: Some(20),
             ..Doc::default()
         },
         Doc {
             join: Some("question"),
+            link: Some("q2"),
             price: Some(200),
             ..Doc::default()
         },
         Doc {
             join: Some("question"),
+            link: Some("q3"),
             price: Some(300),
             ..Doc::default()
         },
@@ -407,13 +421,13 @@ fn children_and_parent_aggs_with_recursive_sub_aggs() {
                 "aggs": {
                     "avg_price": { "avg": { "field": "price" } },
                     "parents": {
-                        "parent": { "type": "question" },
+                        "parent": { "type": "answer" },
                         "aggs": { "max_parent_price": { "max": { "field": "price" } } }
                     }
                 }
             },
             "parents": {
-                "parent": { "type": "question" },
+                "parent": { "type": "answer" },
                 "aggs": { "min_parent_price": { "min": { "field": "price" } } }
             }
         }"#,
@@ -487,7 +501,7 @@ fn joining_aggs_fail_closed_under_dls_and_tombstones() {
         execute_aggs(&tree, std::slice::from_ref(&seg_dls), &dls_sec, None).expect("dls children");
     assert_eq!(nested_single(res_dls.get("kids").unwrap()).doc_count, 1);
 
-    let tree_parent = parse_aggs(r#"{"p":{"parent":{"type":"question"}}}"#).expect("parse");
+    let tree_parent = parse_aggs(r#"{"p":{"parent":{"type":"answer"}}}"#).expect("parse");
     let res_p = execute_aggs(&tree_parent, &[seg_dls], &dls_sec, None).expect("dls parent");
     // Only parent 4 remains visible with children.
     assert_eq!(nested_single(res_p.get("p").unwrap()).doc_count, 1);
@@ -528,7 +542,7 @@ fn joining_agg_result_shapes_and_empty_subaggs() {
             "c": { "nested": { "path": "comments" } },
             "r": { "reverse_nested": {} },
             "k": { "children": { "type": "answer" } },
-            "p": { "parent": { "type": "question" } }
+            "p": { "parent": { "type": "answer" } }
         }"#,
     )
     .expect("parse");
