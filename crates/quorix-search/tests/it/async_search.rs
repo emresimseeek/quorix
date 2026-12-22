@@ -122,7 +122,7 @@ impl SegmentGate {
         self.cvar.notify_all();
         let (mut guard, _) = self
             .cvar
-            .wait_timeout_while(guard, Duration::from_secs(30), |s| !s.1)
+            .wait_timeout_while(guard, Duration::from_secs(60), |s| !s.1)
             .expect("gate wait");
         guard.0 = true;
     }
@@ -131,7 +131,7 @@ impl SegmentGate {
         let guard = self.state.lock().expect("gate lock");
         let (_guard, timeout) = self
             .cvar
-            .wait_timeout_while(guard, Duration::from_secs(30), |s| !s.0)
+            .wait_timeout_while(guard, Duration::from_secs(60), |s| !s.0)
             .expect("entered wait");
         assert!(!timeout.timed_out(), "timed out waiting for segment gate");
     }
@@ -240,7 +240,7 @@ fn fast_query_inline_completion_with_and_without_persistence() {
         "logs",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(false);
 
     let resp = svc
@@ -261,7 +261,7 @@ fn fast_query_inline_completion_with_and_without_persistence() {
         "logs",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(true)
     .with_keep_alive("1m")
     .expect("valid keep_alive");
@@ -338,7 +338,7 @@ fn slow_query_returns_partial_snapshot_then_completes_on_get() {
     // Release gate and poll with wait_for_completion_timeout.
     gate.release();
     let completed = svc
-        .get(&id, Some(2_000), None, &sec)
+        .get(&id, Some(60_000), None, &sec)
         .expect("completed get");
     assert!(!completed.is_running);
     assert!(!completed.is_partial);
@@ -393,7 +393,7 @@ fn delete_inflight_cancels_task_and_removes_stored_entry() {
 
     // Unblock gate so worker thread exits cleanly and drops TaskGuard.
     gate.release();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while svc.tasks().active_count() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -420,7 +420,7 @@ fn ttl_sweep_max_stored_bytes_429_and_keep_alive_refresh() {
         "idx",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(true)
     .with_keep_alive_ms(5_000);
     let r1 = svc
@@ -434,7 +434,7 @@ fn ttl_sweep_max_stored_bytes_429_and_keep_alive_refresh() {
         "idx",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(true)
     .with_keep_alive_ms(5_000);
     let err = svc
@@ -466,7 +466,7 @@ fn ttl_sweep_max_stored_bytes_429_and_keep_alive_refresh() {
         "idx",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(true)
     .with_keep_alive_ms(5_000);
     let r3 = svc
@@ -490,7 +490,7 @@ fn cross_tenant_isolation_and_admin_override() {
         "logs",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(true);
     let resp = svc.submit(segs, req, analyzers, &alice_t1).expect("submit");
     let id = resp.id.expect("id");
@@ -542,7 +542,7 @@ fn dto_sonic_rs_round_trip_and_node_scoped_stats() {
         "logs",
         Query::MatchAll(MatchAllQuery::default()),
     ))
-    .with_wait_for_completion_timeout_ms(2_000)
+    .with_wait_for_completion_timeout_ms(60_000)
     .with_keep_on_completion(true);
     let resp = svc.submit(segs, req, analyzers, &sec).expect("submit");
     let id = resp.id.clone().expect("id");

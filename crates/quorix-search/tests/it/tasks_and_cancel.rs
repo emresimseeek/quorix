@@ -5,11 +5,25 @@
 
 use std::sync::Arc;
 #[cfg(not(miri))]
+use std::sync::{Condvar, Mutex};
+#[cfg(not(miri))]
 use std::thread;
+#[cfg(not(miri))]
+use std::time::Duration;
 
+#[cfg(not(miri))]
+use bytes::Bytes;
+
+#[cfg(not(miri))]
+use quorix_common::{BoxFuture, EffectiveLiveDocs, FieldId, InternalSystemPrivilege, QuorixResult};
 use quorix_common::{
     BreakerKind, BreakerLimits, CircuitBreakerRegistry, PoolConfig, Principal, QuorixError,
     SecurityContext, SegmentUlid, Tenant, ThreadPoolRegistry, ThreadPoolRegistryConfig,
+};
+#[cfg(not(miri))]
+use quorix_index::{
+    FieldBm25Stats, ScopedBkdReader, ScopedDocValues, ScopedIdIndex, ScopedPositions,
+    ScopedPostings, ScopedTermDict, ScopedVectorReader,
 };
 use quorix_index::{
     FieldInfoEntry, FieldInfosProto, QsegReader, QsegSegmentReader, QsegWriter, SegmentReader,
@@ -75,6 +89,135 @@ fn build_large_empty_segment(seed: u64, doc_count: u32) -> Arc<dyn SegmentReader
         QsegSegmentReader::from_qseg(Arc::new(reader), None, None)
             .expect("QsegSegmentReader::from_qseg"),
     )
+}
+
+/// Holds a segment in flight until the test lets go, so a cancel always lands mid-search.
+#[cfg(not(miri))]
+struct SegmentGate {
+    state: Mutex<(bool, bool)>, // (entered, released)
+    cvar: Condvar,
+}
+
+#[cfg(not(miri))]
+impl SegmentGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, false)),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn enter_and_wait(&self) {
+        let mut guard = self.state.lock().expect("gate lock");
+        guard.0 = true;
+        self.cvar.notify_all();
+        // The guard only protects against a hang.
+        let _ = self
+            .cvar
+            .wait_timeout_while(guard, Duration::from_secs(60), |s| !s.1)
+            .expect("gate wait");
+    }
+
+    fn wait_until_entered(&self) {
+        let guard = self.state.lock().expect("gate lock");
+        let (_guard, timeout) = self
+            .cvar
+            .wait_timeout_while(guard, Duration::from_secs(60), |s| !s.0)
+            .expect("entered wait");
+        assert!(!timeout.timed_out(), "timed out waiting for segment gate");
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().expect("gate lock");
+        guard.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
+#[cfg(not(miri))]
+struct GatedSegmentReader {
+    inner: Arc<dyn SegmentReader>,
+    gate: Arc<SegmentGate>,
+}
+
+#[cfg(not(miri))]
+impl SegmentReader for GatedSegmentReader {
+    fn segment_ulid(&self) -> SegmentUlid {
+        self.inner.segment_ulid()
+    }
+
+    fn effective_live_docs(&self, sec: &SecurityContext) -> EffectiveLiveDocs<'_> {
+        self.gate.enter_and_wait();
+        self.inner.effective_live_docs(sec)
+    }
+
+    fn doc_count_internal(&self, priv_tok: &InternalSystemPrivilege) -> u32 {
+        self.inner.doc_count_internal(priv_tok)
+    }
+
+    fn id_primary_index(&self, sec: &SecurityContext) -> ScopedIdIndex<'_> {
+        self.inner.id_primary_index(sec)
+    }
+
+    fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>> {
+        self.inner.term_dict(field_id, sec)
+    }
+
+    fn postings(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedPostings<'_>> {
+        self.inner.postings(field_id, sec)
+    }
+
+    fn positions_offsets(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<ScopedPositions<'_>> {
+        self.inner.positions_offsets(field_id, sec)
+    }
+
+    fn doc_values(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedDocValues<'_>> {
+        self.inner.doc_values(field_id, sec)
+    }
+
+    fn bkd_tree(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedBkdReader<'_>> {
+        self.inner.bkd_tree(field_id, sec)
+    }
+
+    fn vector_index(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<ScopedVectorReader<'_>> {
+        self.inner.vector_index(field_id, sec)
+    }
+
+    fn norms(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&[u8]> {
+        self.inner.norms(field_id, sec)
+    }
+
+    fn fetch_stored_sources<'a>(
+        &'a self,
+        doc_ids: &'a [u32],
+        sec: &'a SecurityContext,
+    ) -> BoxFuture<'a, QuorixResult<Vec<Option<Bytes>>>> {
+        self.inner.fetch_stored_sources(doc_ids, sec)
+    }
+
+    fn field_info(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&FieldInfoEntry> {
+        self.inner.field_info(field_id, sec)
+    }
+
+    fn field_id_by_name(&self, field_name: &str, sec: &SecurityContext) -> Option<FieldId> {
+        self.inner.field_id_by_name(field_name, sec)
+    }
+
+    fn field_bm25_stats(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<&FieldBm25Stats> {
+        self.inner.field_bm25_stats(field_id, sec)
+    }
 }
 
 #[cfg(not(miri))]
@@ -479,7 +622,11 @@ fn raii_guard_releases_circuit_breaker_memory_on_drop() {
 fn live_concurrent_search_tracked_cancels_and_releases_memory() {
     // A per-document Painless predicate cannot be answered from segment metadata, so the search
     // really scans every 1024-doc micro-batch (a bare `match_all` is a constant-time count).
-    let seg = build_large_empty_segment(0xCACE_1100, 8_000_000);
+    let gate = SegmentGate::new();
+    let seg: Arc<dyn SegmentReader> = Arc::new(GatedSegmentReader {
+        inner: build_large_empty_segment(0xCACE_1100, 8_000_000),
+        gate: Arc::clone(&gate),
+    });
     let pools = make_pools(2);
     let coordinator = LocalSearchCoordinator::new(pools);
     let analyzers = AnalyzerRegistry::with_builtins();
@@ -524,30 +671,26 @@ fn live_concurrent_search_tracked_cancels_and_releases_memory() {
         )
     });
 
-    // Wait until the worker registers its active search task.
-    let task_id = loop {
-        let listed = tasks
-            .list_tasks(
-                &ListTasksRequest {
-                    actions: vec![ACTION_SEARCH.to_owned()],
-                    group_by: TaskGroupBy::None,
-                    ..Default::default()
-                },
-                &sec,
-            )
-            .expect("list_tasks");
-        if let Some(first) = listed.tasks.and_then(|m| m.into_keys().next()) {
-            break first;
-        }
-        assert!(
-            !worker.is_finished(),
-            "the scanning search ended before it was observed in flight"
-        );
-        thread::yield_now();
-    };
+    // The search is held inside the segment, so it is registered and cannot have ended.
+    gate.wait_until_entered();
+    let listed = tasks
+        .list_tasks(
+            &ListTasksRequest {
+                actions: vec![ACTION_SEARCH.to_owned()],
+                group_by: TaskGroupBy::None,
+                ..Default::default()
+            },
+            &sec,
+        )
+        .expect("list_tasks");
+    let task_id = listed
+        .tasks
+        .and_then(|m| m.into_keys().next())
+        .expect("registered search task");
 
     let cancel_res = tasks.cancel_task(&task_id, &sec).expect("cancel_task");
     assert_eq!(cancel_res.cancelled_count(), 1);
+    gate.release();
 
     let search_res = worker.join().expect("worker join");
 

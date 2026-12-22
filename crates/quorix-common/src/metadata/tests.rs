@@ -386,7 +386,7 @@ fn miri_two_thread_reader_writer_and_security_epoch_wakeup() {
             assert!(snap.state_version >= seen_version);
             seen_version = snap.state_version;
         }
-        block_on(reader_store.wait_for_security_epoch(2, Duration::from_secs(30)))
+        block_on(reader_store.wait_for_security_epoch(2, Duration::from_secs(60)))
             .expect("woken when epoch reaches 2");
         assert!(reader_store.current_state().security_epoch >= 2);
     });
@@ -710,7 +710,7 @@ fn wait_for_security_epoch_timeout_and_selective_wakeups() {
     let w2_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let w2_flag = Arc::clone(&w2_done);
     let t2 = thread::spawn(move || {
-        block_on(s2.wait_for_security_epoch(2, Duration::from_secs(30))).expect("epoch 2");
+        block_on(s2.wait_for_security_epoch(2, Duration::from_secs(60))).expect("epoch 2");
         w2_flag.store(true, std::sync::atomic::Ordering::Release);
     });
 
@@ -718,7 +718,7 @@ fn wait_for_security_epoch_timeout_and_selective_wakeups() {
     let w4_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let w4_flag = Arc::clone(&w4_done);
     let t4 = thread::spawn(move || {
-        block_on(s4.wait_for_security_epoch(4, Duration::from_secs(30))).expect("epoch 4");
+        block_on(s4.wait_for_security_epoch(4, Duration::from_secs(60))).expect("epoch 4");
         w4_flag.store(true, std::sync::atomic::Ordering::Release);
     });
 

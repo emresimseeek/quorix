@@ -1077,7 +1077,7 @@ mod tests {
         assert!(!delayed.is_finished());
         release.wait();
         let delayed = delayed
-            .wait_timeout(Duration::from_secs(5))
+            .wait_timeout(Duration::from_secs(60))
             .expect("should finish after barrier release");
         assert_eq!(delayed, Ok(55));
 
@@ -1157,9 +1157,19 @@ mod tests {
 
     #[test]
     fn idle_workers_serve_a_trim_request_once_each() {
-        static COLLECTS: AtomicUsize = AtomicUsize::new(0);
+        use std::collections::HashMap;
+        use std::thread::ThreadId;
+
+        // Other tests share the process: count only the threads of this pool.
+        static SERVED: Mutex<Option<HashMap<ThreadId, usize>>> = Mutex::new(None);
+        static SERVED_CV: Condvar = Condvar::new();
         fn count_collect() {
-            COLLECTS.fetch_add(1, Ordering::SeqCst);
+            let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+            *served
+                .get_or_insert_with(HashMap::new)
+                .entry(thread::current().id())
+                .or_insert(0) += 1;
+            SERVED_CV.notify_all();
         }
         if !crate::memory_trim::install_collector(count_collect) {
             // Another test in this binary owns the process-wide collector.
@@ -1174,21 +1184,37 @@ mod tests {
                 let all_running = Arc::clone(&all_running);
                 pool.try_execute(move || {
                     all_running.wait();
-                    crate::memory_trim::collect_requested()
+                    (
+                        thread::current().id(),
+                        crate::memory_trim::collect_requested(),
+                    )
                 })
                 .expect("enqueue")
             })
             .collect();
+        let mut workers = Vec::new();
         for look in looks {
-            assert_eq!(look.wait(), Ok(false));
+            let (id, requested) = look.wait().expect("look task");
+            assert!(!requested);
+            workers.push(id);
         }
-        let before = COLLECTS.load(Ordering::SeqCst);
         crate::memory_trim::request_collect().expect("collector installed");
         pool.wake_for_trim();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while COLLECTS.load(Ordering::SeqCst) < before + 3 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+
+        // The guard only protects against a hang.
+        let served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+        let (served, wait) = SERVED_CV
+            .wait_timeout_while(served, Duration::from_secs(60), |served| {
+                let served = served.as_ref();
+                !workers
+                    .iter()
+                    .all(|id| served.is_some_and(|m| m.contains_key(id)))
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!wait.timed_out());
+        let served = served.as_ref().expect("recorded");
+        for id in &workers {
+            assert_eq!(served[id], 1);
         }
-        assert_eq!(COLLECTS.load(Ordering::SeqCst), before + 3);
     }
 }

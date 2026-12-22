@@ -33,6 +33,7 @@ libc = "0.2"
 io-uring.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

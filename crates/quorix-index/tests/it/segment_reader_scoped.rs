@@ -1629,7 +1629,8 @@ fn snapshot_manager_concurrent_nrt_refresh_and_merge_pin_isolation() {
             let reader_rt = new_rt();
             let reader_sec = SecurityContext::unrestricted();
             reader_rt.block_on(async move {
-                while !stop_reader.load(Ordering::Acquire) {
+                // At least one pass runs even when the merges end before this thread starts.
+                loop {
                     let snap = manager.acquire_snapshot();
                     let mut live_s2 = 0usize;
                     for seg in snap.readers() {
@@ -1649,6 +1650,9 @@ fn snapshot_manager_concurrent_nrt_refresh_and_merge_pin_isolation() {
                     reader_ok_iters.fetch_add(1, Ordering::Relaxed);
                     #[cfg(miri)]
                     if reader_ok_iters.load(Ordering::Relaxed) >= 4 {
+                        break;
+                    }
+                    if stop_reader.load(Ordering::Acquire) {
                         break;
                     }
                     std::thread::yield_now();

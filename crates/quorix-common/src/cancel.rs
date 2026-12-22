@@ -127,13 +127,13 @@ mod tests {
     #[test]
     fn child_with_deadline_picks_earlier_and_times_out() {
         let now = Instant::now();
-        let parent = CancellationToken::with_deadline(now + Duration::from_secs(60));
-        let earlier = now + Duration::from_secs(5);
+        let parent = CancellationToken::with_deadline(now + Duration::from_secs(3 * 3600));
+        let earlier = now + Duration::from_secs(3600);
         let child = parent.child_with_deadline(earlier);
         assert_eq!(child.deadline(), Some(earlier));
         assert!(child.check().is_ok());
 
-        let later_child = child.child_with_deadline(now + Duration::from_secs(120));
+        let later_child = child.child_with_deadline(now + Duration::from_secs(2 * 3600));
         assert_eq!(later_child.deadline(), Some(earlier));
 
         let expired = CancellationToken::with_deadline(now - Duration::from_millis(1));

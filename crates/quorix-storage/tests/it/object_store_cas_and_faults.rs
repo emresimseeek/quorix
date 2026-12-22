@@ -312,7 +312,7 @@ async fn persistent_503_respects_total_deadline() {
     assert!(retry_stats.retries >= 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn cancellation_aborts_without_further_retries() {
     // Cancelled before call: store is never touched.
     let clock = Arc::new(SimClock::new(1_700_000_000_000));
@@ -358,15 +358,13 @@ async fn cancellation_aborts_without_further_retries() {
             .put_bytes("cancel/mid", b"data".to_vec(), PutCasMode::Overwrite)
             .await
     });
-    for i in 0..30_000 {
+    // The clock is paused and this task never idles, so the 200 ms backoff
+    // cannot expire before the cancel below.
+    for _ in 0..30_000 {
         if sim.stats().puts >= 1 {
             break;
         }
-        if i < 32 {
-            tokio::task::yield_now().await;
-        } else {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        tokio::task::yield_now().await;
     }
     assert_eq!(sim.stats().puts, 1, "first attempt must have run");
     token.cancel();

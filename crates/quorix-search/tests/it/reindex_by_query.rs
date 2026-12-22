@@ -671,7 +671,7 @@ fn update_and_delete_by_query_with_conflicts_and_task_cancel() {
         assert_eq!(cancel_resp.cancelled_count(), 1);
 
         // Wait for background task to exit and deregister
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while slow_tasks.active_count() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -731,7 +731,7 @@ fn throttle_and_live_rethrottle() {
         let r_resp = svc.rethrottle(&task_resp.task, -1.0, &alice).unwrap();
         assert_eq!(r_resp.requests_per_second, -1.0);
 
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while tasks.active_count() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

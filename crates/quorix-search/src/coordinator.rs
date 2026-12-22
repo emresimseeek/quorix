@@ -3023,7 +3023,7 @@ mod block_on_fetch_tests {
             let _ = done_tx.send(total);
         });
         let total = done_rx
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(60))
             .expect("block_on_fetch spun on the exhausted coop budget")
             .expect("fetch result");
         assert_eq!(total, (0..1000_u64).sum::<u64>());

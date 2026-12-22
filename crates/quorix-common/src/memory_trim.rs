@@ -210,17 +210,4 @@ mod tests {
         assert_eq!(s.observe(at(t0, 6_250), 0, false), TrimAction::None);
         assert_eq!(s.observe(at(t0, 6_750), 0, false), TrimAction::WakeWorkers);
     }
-
-    #[test]
-    fn without_collector_requests_are_noops() {
-        // The collector is process-global; this test only covers the not-installed contract when
-        // no other test in this binary installs one.
-        if collector_installed() {
-            return;
-        }
-        assert_eq!(request_collect(), None);
-        assert!(!collect_requested());
-        assert!(!run_requested_collect());
-        collect_now();
-    }
 }

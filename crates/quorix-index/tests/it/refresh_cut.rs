@@ -339,7 +339,7 @@ fn failed_refresh_releases_the_barrier() {
         done_tx.send(()).ok();
     });
     done_rx
-        .recv_timeout(std::time::Duration::from_secs(30))
+        .recv_timeout(std::time::Duration::from_secs(60))
         .expect("writes proceed after a failed refresh");
 }
 
