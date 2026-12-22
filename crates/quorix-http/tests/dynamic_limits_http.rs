@@ -115,6 +115,14 @@ impl Node {
         Reply { status, body }
     }
 
+    async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
+        let reply = self.send(method, path, body).await;
+        (
+            reply.status,
+            serde_json::from_slice(&reply.body).unwrap_or(Value::Null),
+        )
+    }
+
     async fn get(&self, path: &str) -> Reply {
         self.send("GET", path, "").await
     }
@@ -444,5 +452,77 @@ async fn search_max_buckets_is_enforced_and_dynamically_updatable() {
         Some(1)
     );
 
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_index_sort_keeps_every_part_of_a_document_together() {
+    let n = node().await;
+    let settings = r#"{"settings":{"index":{"sort.field":["n"],"sort.order":["desc"]}},
+        "mappings":{"properties":{"n":{"type":"integer"},"k":{"type":"keyword"},
+        "t":{"type":"text"}}}}"#;
+    let (st, v) = n.call("PUT", "/sorted", settings).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Three segments, each written out of the order of the sort, with terms shared by documents.
+    for part in 0..3u32 {
+        let mut body = String::new();
+        for i in 0..40u32 {
+            let value = (i * 7) % 40 * 3 + part;
+            body.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"d{value}\"}}}}\n{{\"n\":{value},\"k\":\"k{}\",\"t\":\"common word{} text {}\"}}\n",
+                value % 4,
+                value % 5,
+                "filler ".repeat((value % 9) as usize)
+            ));
+        }
+        let (st, v) = n.call("POST", "/sorted/_bulk?refresh=true", &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["errors"], false, "{v}");
+    }
+    let (st, v) = n.call("DELETE", "/sorted/_doc/d50?refresh=true", "").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for step in ["segments", "merged"] {
+        if step == "merged" {
+            let (st, v) = n
+                .call("POST", "/sorted/_forcemerge?max_num_segments=1", "")
+                .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+        }
+        for (query, expected) in [
+            (r#"{"match_all":{}}"#, 119),
+            (r#"{"term":{"k":"k1"}}"#, 30),
+            (r#"{"match_phrase":{"t":"common word3 text"}}"#, 24),
+            (r#"{"range":{"n":{"gte":100}}}"#, 20),
+        ] {
+            let body = format!(r#"{{"size":200,"docvalue_fields":["n","k"],"query":{query}}}"#);
+            let (st, v) = n.call("POST", "/sorted/_search", &body).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            let hits = v["hits"]["hits"].as_array().expect("hits");
+            assert_eq!(hits.len(), expected, "{step} {query}");
+            for hit in hits {
+                let value = hit["_source"]["n"].as_u64().expect("n");
+                assert_eq!(hit["_id"], format!("d{value}"), "{step} {query}");
+                assert_eq!(hit["fields"]["n"][0], value, "{step} {query}");
+                assert_eq!(hit["fields"]["k"][0], hit["_source"]["k"], "{step} {query}");
+            }
+        }
+        let (st, v) = n.call("GET", "/sorted/_doc/d33", "").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["_source"]["n"], 33, "{step}");
+    }
+    let (_, v) = n
+        .call(
+            "POST",
+            "/sorted/_search",
+            r#"{"size":200,"query":{"match_all":{}}}"#,
+        )
+        .await;
+    let order: Vec<u64> = v["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| hit["_source"]["n"].as_u64().expect("n"))
+        .collect();
+    assert!(order.is_sorted_by(|a, b| a > b), "{order:?}");
     n.shutdown().await;
 }

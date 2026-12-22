@@ -1051,6 +1051,7 @@ fn compact_segments_with_remaps(
                     let produced = merge_stored_fields_section(
                         inputs,
                         per_seg_remaps,
+                        live_doc_count,
                         options,
                         &budget,
                         &mut writer,
@@ -1595,6 +1596,12 @@ fn merge_inverted_sections(
         })
         .collect();
 
+    // An index sort interleaves the inputs: postings are then collected out of order.
+    let reordered = matches!(
+        DocOrder::build(per_seg_remaps, live_doc_count)?,
+        DocOrder::Explicit(_)
+    );
+
     // Per-input term heads and the merge heap are reused by every field: the term bytes of a
     // head live in one buffer per input instead of one allocation per advanced term.
     let mut heads: Vec<TermHead> = (0..inputs.len()).map(|_| TermHead::default()).collect();
@@ -1752,6 +1759,11 @@ fn merge_inverted_sections(
 
             if merged_postings.is_empty() {
                 continue;
+            }
+
+            if reordered {
+                merged_postings.sort_unstable_by_key(|posting| posting.doc_id);
+                doc_occ_spans.sort_unstable_by_key(|&(doc_id, _, _)| doc_id);
             }
 
             let posting_meta = postings_writer.write_term_auto(
@@ -2623,7 +2635,8 @@ fn train_merge_dictionary(
 
 /// Merges Section 7 into `qseg_writer`; returns the codec of the written section, if any.
 ///
-/// Live documents are appended in input order. Whole decoded blocks are appended as record
+/// Live documents are appended in the order of their new ids. When that is the input order, whole
+/// decoded blocks are appended as record
 /// runs and blocks whose documents are all deleted are skipped without decompression. A
 /// `ZstdDict` output uses the dictionary shared by at least half of the raw bytes when the
 /// config allows it (see [`StoredFieldsConfig::zstd_dict_reuse_source`]), otherwise a
@@ -2636,6 +2649,7 @@ fn train_merge_dictionary(
 fn merge_stored_fields_section(
     inputs: &[MergeSegmentInput],
     per_seg_remaps: &[Vec<u32>],
+    live_doc_count: u32,
     options: &CompactionOptions,
     budget: &Arc<ThreadBudget>,
     qseg_writer: &mut QsegWriter,
@@ -2732,6 +2746,19 @@ fn merge_stored_fields_section(
             None
         };
 
+    if let DocOrder::Explicit(order) = DocOrder::build(per_seg_remaps, live_doc_count)? {
+        append_docs_in_order(
+            &order,
+            inputs,
+            &sources,
+            per_seg_remaps,
+            options,
+            &mut writer,
+        )?;
+        writer.finish_into_qseg(qseg_writer)?;
+        return Ok(Some(config.compression));
+    }
+
     for (seg_idx, (input, source)) in inputs.iter().zip(sources.iter()).enumerate() {
         options.check_cancelled()?;
         let remap = &per_seg_remaps[seg_idx];
@@ -2776,6 +2803,197 @@ fn merge_stored_fields_section(
     Ok(Some(config.compression))
 }
 
+/// One decoded stored-fields block: record `i` is `records[offsets[i]..offsets[i + 1]]` and
+/// belongs to old document `first_doc + i`.
+struct RecordBlock {
+    first_doc: u32,
+    records: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+/// Stored-fields section of one input, read by document.
+struct RecordSource<'a> {
+    section: RecordSection<'a>,
+    /// Whether the documents of this input keep their relative order.
+    ascending: bool,
+    /// Decoded blocks. An ascending input needs only its current block. Any other input is a
+    /// segment being flushed, whose size the indexing buffer bounds.
+    blocks: BTreeMap<u32, RecordBlock>,
+}
+
+enum RecordSection<'a> {
+    Missing,
+    Qstf(
+        &'a QstfView<'a>,
+        &'a [u8],
+        Option<zstd::bulk::Decompressor<'static>>,
+    ),
+    Qsfz(DwptQsfzSectionReader<'a>),
+    DwptRaw(DwptStoredFieldsSectionReader<'a>),
+}
+
+impl<'a> RecordSource<'a> {
+    fn open(
+        source: &'a StoredSource<'a>,
+        input: &MergeSegmentInput,
+        remap: &[u32],
+    ) -> QuorixResult<Self> {
+        let expected = input.qseg.doc_count();
+        let check = |found: u32| {
+            if found == expected {
+                return Ok(());
+            }
+            Err(QuorixError::StorageCorruption {
+                reason: format!(
+                    "STORED_FIELDS doc_count ({found}) does not match segment doc_count ({expected})"
+                ),
+                caused_by: None,
+            })
+        };
+        let section = match source {
+            StoredSource::Missing => RecordSection::Missing,
+            StoredSource::Qstf(view, payload) => RecordSection::Qstf(view, payload, None),
+            StoredSource::Qsfz(payload) => {
+                let reader = DwptQsfzSectionReader::open(payload)?;
+                check(reader.doc_count())?;
+                RecordSection::Qsfz(reader)
+            }
+            StoredSource::DwptRaw(payload) => {
+                let reader = DwptStoredFieldsSectionReader::open(payload)?;
+                check(reader.doc_count())?;
+                RecordSection::DwptRaw(reader)
+            }
+        };
+        let live = remap.iter().filter(|&&d| d != DELETED_DOC_ID);
+        let ascending = live.is_sorted();
+        Ok(Self {
+            section,
+            ascending,
+            blocks: BTreeMap::new(),
+        })
+    }
+
+    /// Decoded block holding `doc`, or `None` when the section has no blocks.
+    fn block(
+        &mut self,
+        doc: u32,
+        segment_ulid: SegmentUlid,
+        lz4: &mut Lz4Scratch,
+    ) -> QuorixResult<Option<&RecordBlock>> {
+        let missing = || QuorixError::StorageCorruption {
+            reason: format!("missing STORED_FIELDS block for doc {doc} in segment {segment_ulid}"),
+            caused_by: None,
+        };
+        let block_idx = match &self.section {
+            RecordSection::Missing | RecordSection::DwptRaw(_) => return Ok(None),
+            RecordSection::Qstf(view, ..) => view
+                .entries
+                .partition_point(|entry| entry.first_doc_id <= doc)
+                .checked_sub(1)
+                .and_then(|idx| u32::try_from(idx).ok())
+                .ok_or_else(missing)?,
+            RecordSection::Qsfz(reader) => reader.find_block_for_doc(doc).ok_or_else(missing)?,
+        };
+        if !self.blocks.contains_key(&block_idx) {
+            let block = match &mut self.section {
+                RecordSection::Qstf(view, payload, zstd_dec) => {
+                    let idx = block_idx as usize;
+                    let entry = &view.entries[idx];
+                    let raw = decompress_qstf_block_owned(view, payload, idx, zstd_dec, lz4)?;
+                    let decoded =
+                        DecodedBlock::parse_for_codec(&raw, entry.doc_count, idx, view.codec)?;
+                    let (records, offsets) = decoded.encoded_records(idx)?;
+                    RecordBlock {
+                        first_doc: entry.first_doc_id,
+                        records: records.to_vec(),
+                        offsets: offsets.to_vec(),
+                    }
+                }
+                RecordSection::Qsfz(reader) => {
+                    let (first_doc, end_doc, raw) = reader.decompress_block(block_idx)?;
+                    let (records, offsets) = qsfz_block_records(
+                        &raw,
+                        (end_doc - first_doc) as usize,
+                        segment_ulid,
+                        first_doc as usize,
+                    )?;
+                    RecordBlock {
+                        first_doc,
+                        records: records.to_vec(),
+                        offsets,
+                    }
+                }
+                RecordSection::Missing | RecordSection::DwptRaw(_) => return Ok(None),
+            };
+            if self.ascending {
+                self.blocks.clear();
+            }
+            self.blocks.insert(block_idx, block);
+        }
+        Ok(self.blocks.get(&block_idx))
+    }
+}
+
+/// Appends the stored fields of `order` (`(input, old doc)` of every new document), for merges
+/// that interleave or reorder documents.
+fn append_docs_in_order(
+    order: &[(u32, u32)],
+    inputs: &[MergeSegmentInput],
+    sources: &[StoredSource<'_>],
+    per_seg_remaps: &[Vec<u32>],
+    options: &CompactionOptions,
+    writer: &mut StoredFieldsWriter,
+) -> QuorixResult<()> {
+    const CANCEL_CHECK_DOCS: usize = 4096;
+    let mut records = inputs
+        .iter()
+        .zip(sources)
+        .zip(per_seg_remaps)
+        .map(|((input, source), remap)| RecordSource::open(source, input, remap))
+        .collect::<QuorixResult<Vec<_>>>()?;
+    let mut lz4 = Lz4Scratch::take();
+    let mut next = 0usize;
+    let mut next_check = 0usize;
+    while let Some(&(seg, doc)) = order.get(next) {
+        if next >= next_check {
+            options.check_cancelled()?;
+            next_check = next + CANCEL_CHECK_DOCS;
+        }
+        let segment_ulid = inputs[seg as usize].qseg.segment_ulid();
+        let source = &mut records[seg as usize];
+        if let RecordSection::DwptRaw(reader) = &source.section {
+            append_dwpt_record(reader, doc, segment_ulid, writer)?;
+            next += 1;
+            continue;
+        }
+        let Some(block) = source.block(doc, segment_ulid, &mut lz4)? else {
+            let _ = writer.append_missing()?;
+            next += 1;
+            continue;
+        };
+        let local = (doc - block.first_doc) as usize;
+        let in_block = (block.offsets.len() - 1).saturating_sub(local);
+        if in_block == 0 {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!(
+                    "missing STORED_FIELDS record for doc {doc} in segment {segment_ulid}"
+                ),
+                caused_by: None,
+            });
+        }
+        // Neighbours that stay neighbours are copied in one run.
+        let run = order[next..]
+            .iter()
+            .take(in_block)
+            .zip(doc..)
+            .take_while(|&(&entry, old)| entry == (seg, old))
+            .count();
+        writer.append_encoded_records(&block.records, &block.offsets[local..=local + run])?;
+        next += run;
+    }
+    Ok(())
+}
+
 /// Appends the live documents of an uncompressed DWPT stored-fields section one by one.
 fn append_dwpt_live_docs(
     payload: &[u8],
@@ -2798,35 +3016,46 @@ fn append_dwpt_live_docs(
         if new_doc == DELETED_DOC_ID {
             continue;
         }
-        let Some((codec_tag, body)) = reader.source_record(old_doc as u32) else {
-            return Err(QuorixError::StorageCorruption {
-                reason: format!(
-                    "missing DWPT STORED_FIELDS record for doc {old_doc} in segment {segment_ulid}"
-                ),
-                caused_by: None,
-            });
-        };
-        match codec_tag {
-            SOURCE_CODEC_RAW_UTF8 => {
-                let _ = writer.append_raw_utf8(body)?;
-            }
-            SOURCE_CODEC_ABSENT => {
-                if !body.is_empty() {
-                    return Err(QuorixError::StorageCorruption {
-                        reason: "absent DWPT _source tag 0x00 carries trailing bytes".to_owned(),
-                        caused_by: None,
-                    });
-                }
-                let _ = writer.append_missing()?;
-            }
-            other => {
+        append_dwpt_record(&reader, old_doc as u32, segment_ulid, writer)?;
+    }
+    Ok(())
+}
+
+/// Appends the record of one document of an uncompressed DWPT stored-fields section.
+fn append_dwpt_record(
+    reader: &DwptStoredFieldsSectionReader<'_>,
+    old_doc: u32,
+    segment_ulid: SegmentUlid,
+    writer: &mut StoredFieldsWriter,
+) -> QuorixResult<()> {
+    let Some((codec_tag, body)) = reader.source_record(old_doc) else {
+        return Err(QuorixError::StorageCorruption {
+            reason: format!(
+                "missing DWPT STORED_FIELDS record for doc {old_doc} in segment {segment_ulid}"
+            ),
+            caused_by: None,
+        });
+    };
+    match codec_tag {
+        SOURCE_CODEC_RAW_UTF8 => {
+            let _ = writer.append_raw_utf8(body)?;
+        }
+        SOURCE_CODEC_ABSENT => {
+            if !body.is_empty() {
                 return Err(QuorixError::StorageCorruption {
-                    reason: format!(
-                        "unsupported DWPT _source codec tag {other:#04x} for doc {old_doc}"
-                    ),
+                    reason: "absent DWPT _source tag 0x00 carries trailing bytes".to_owned(),
                     caused_by: None,
                 });
             }
+            let _ = writer.append_missing()?;
+        }
+        other => {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!(
+                    "unsupported DWPT _source codec tag {other:#04x} for doc {old_doc}"
+                ),
+                caused_by: None,
+            });
         }
     }
     Ok(())
