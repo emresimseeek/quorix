@@ -1516,14 +1516,21 @@ impl<F> AdminHttpHandler<F> {
             })?
         };
         let engine = Arc::clone(&self.engine);
-        let resp = blocking(move || engine.analyze_text(index.as_deref(), &req))
-            .await
-            .map_err(|err| match err {
-                QuorixError::IllegalArgument { reason } if reason.contains("text is missing") => {
-                    QuorixError::ActionRequestValidation { reason }
-                }
-                other => other,
-            })?;
+        let resp = blocking(move || {
+            let extra = match index.as_deref() {
+                Some(name) => engine.get_index_metadata(name)?.settings.extra.clone(),
+                None => std::collections::BTreeMap::new(),
+            };
+            crate::index_settings::validate_inline_analysis_limits(&req, &extra)?;
+            engine.analyze_text(index.as_deref(), &req)
+        })
+        .await
+        .map_err(|err| match err {
+            QuorixError::IllegalArgument { reason } if reason.contains("text is missing") => {
+                QuorixError::ActionRequestValidation { reason }
+            }
+            other => other,
+        })?;
         let bytes = serde_json::to_vec(&resp).map_err(|err| QuorixError::Internal {
             reason: format!("failed to serialize _analyze response: {err}"),
             caused_by: None,
