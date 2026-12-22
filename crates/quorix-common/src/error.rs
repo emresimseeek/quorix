@@ -332,6 +332,9 @@ pub enum ReplicationFault {
     OpsNotRetained,
     /// This node is not the active primary of the index.
     NotPrimary,
+    /// A copy that is being recovered holds more buffered operations than it may keep; the
+    /// recovery has to start again.
+    RecoveryBufferFull,
 }
 
 /// Canonical domain error enum mapped centrally to [`OpenSearchErrorEnvelope`].
@@ -628,7 +631,9 @@ impl QuorixError {
             Self::Replication { fault, .. } => match fault {
                 ReplicationFault::StalePrimaryTerm { .. } => 409,
                 ReplicationFault::NoLocalCopy | ReplicationFault::NotPrimary => 503,
-                ReplicationFault::MappingMissing | ReplicationFault::OpsNotRetained => 500,
+                ReplicationFault::MappingMissing
+                | ReplicationFault::OpsNotRetained
+                | ReplicationFault::RecoveryBufferFull => 500,
             },
             Self::ShardFailed { failure, .. } => failure.cause.status_code(),
             Self::QueryShard { .. } => 400,

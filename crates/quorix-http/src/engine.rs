@@ -61,13 +61,17 @@ use quorix_search::{
 };
 
 use crate::json_out::write_arena_value;
+use crate::recovery::{CommitPin, RecoveredIndexData, RecoveryStore};
 use crate::replication::{
     OpBatch, OpKind, ReplicatedOp, ReplicationHook, ShardAck, ShardReplication, WritePermit,
 };
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_document_dedup};
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
 
+mod recovery;
 mod replica;
+
+pub(crate) use recovery::RecoveryStage;
 
 /// Default per-shard indexing buffer ceiling (`256 MiB`, i.e. `~64 MiB` per active DWPT).
 pub const DEFAULT_INDEXING_BUFFER_BYTES: usize = 256 * 1024 * 1024;
@@ -465,6 +469,39 @@ pub trait NodePersistence: Send + Sync {
         _live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
         Ok(())
+    }
+
+    /// Pins the files of the newest commit of an index against merge and deletion until the
+    /// returned value is dropped, so that another node can copy them.
+    fn pin_commit(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<Box<dyn CommitPin>> {
+        Err(QuorixError::IllegalState {
+            reason: "this persistence cannot serve the files of an index".to_owned(),
+        })
+    }
+
+    /// Starts the replacement of the copy of an index by received files: a new directory next to
+    /// the live one. Dropping the store before [`Self::install_recovered`] removes it.
+    fn begin_recovery(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+    ) -> QuorixResult<Box<dyn RecoveryStore>> {
+        Err(QuorixError::IllegalState {
+            reason: "this persistence cannot receive the files of an index".to_owned(),
+        })
+    }
+
+    /// Replaces the live directory of an index by the sealed new one (a crash at any moment
+    /// leaves one of the two, and a restart finishes a swap that was started), forgets the
+    /// open log of the old copy and opens the new one. Safe to repeat.
+    fn install_recovered(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+    ) -> QuorixResult<RecoveredIndexData> {
+        Err(QuorixError::IllegalState {
+            reason: "this persistence cannot receive the files of an index".to_owned(),
+        })
     }
 
     /// Deletes retired `.qseg` segment files from disk after compaction commits a replacement.
@@ -2682,6 +2719,8 @@ pub struct SingleNodeEngine {
     pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
     /// No-ops of failed writes that no replication took along yet.
     pub(crate) pending_noops: AtomicUsize,
+    /// Copies that are being recovered: the operations that reached them meanwhile.
+    recoveries: Mutex<HashMap<IndexUuid, recovery::RecoveryEntry>>,
     pub(crate) remote_clusters: Arc<RemoteClusterRegistry>,
     pub(crate) ccr_replication: Arc<CcrReplicationManager>,
     pub(crate) wlm: Arc<WlmManager>,
@@ -3161,6 +3200,7 @@ impl SingleNodeEngine {
             neural_provider: RwLock::new(None),
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
             replication_hook: std::sync::OnceLock::new(),
+            recoveries: Mutex::new(HashMap::new()),
             pending_noops: AtomicUsize::new(0),
             remote_clusters: Arc::new(RemoteClusterRegistry::new()),
             ccr_replication: Arc::new(CcrReplicationManager::new()),
@@ -3467,6 +3507,11 @@ impl SingleNodeEngine {
                 {
                     return Ok(shard);
                 }
+                if let Some(idx_name) = bindings.keys().next()
+                    && let Some(meta) = state.index_by_name(idx_name)
+                {
+                    return Err(replica::no_local_copy_error(&meta.uuid));
+                }
             } else {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
@@ -3475,6 +3520,10 @@ impl SingleNodeEngine {
                     ),
                 });
             }
+        }
+        // The index exists in the cluster, but its files are on other nodes.
+        if let Some(meta) = state.index_by_name(name) {
+            return Err(replica::no_local_copy_error(&meta.uuid));
         }
         Err(QuorixError::IndexNotFound {
             index: name.to_owned(),
@@ -4068,6 +4117,9 @@ impl SingleNodeEngine {
             .cloned()
         {
             return Ok(shard);
+        }
+        if let Some(meta) = self.store.current_state().index_by_name(name) {
+            return Err(replica::no_local_copy_error(&meta.uuid));
         }
         self.check_auto_create(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);

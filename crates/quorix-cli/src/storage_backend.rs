@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use quorix_common::{IndexUuid, PrimaryTerm, QuorixError, QuorixResult, SegmentUlid, SeqNo};
+pub use quorix_http::RecoveredIndexData;
 use quorix_http::{
-    Bytes, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, ReplicatedOp, SegmentFileStore,
-    WalBatchEntry, WalOp, WalOpKind,
+    Bytes, CommitPin, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, RecoveryStore, ReplicatedOp,
+    SegmentFileStore, WalBatchEntry, WalOp, WalOpKind,
 };
 use quorix_index::{
     LiveDocs, MAX_DEL_FILE_BYTES, QsegWriteSummary, QsegWriter, del_filename, parse_del_filename,
@@ -22,6 +23,9 @@ use quorix_storage::{
 };
 
 use crate::config::stripe_shard_dir;
+use crate::recovery_files::{
+    BothPins, DiskRecoveryStore, RecoveryPins, complete_swap, has_sealed_copy, pin_latest_commit,
+};
 
 /// Write buffer of the sequential `.qseg` file writer; payloads larger than it bypass it.
 const SEGMENT_WRITE_BUF_BYTES: usize = 256 * 1024;
@@ -31,33 +35,6 @@ pub const DEFAULT_MAX_RECYCLED_WAL_SEGMENTS: usize = 2;
 
 /// Default CLI WAL segment size (`4 MiB` for fast local/CI allocation while still 4KB-aligned).
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Recovered on-disk state for a single index shard.
-#[derive(Debug)]
-pub struct RecoveredIndexData {
-    /// Index name.
-    pub name: String,
-    /// Index UUID.
-    pub uuid: IndexUuid,
-    /// Shard directory chosen via `path.data` striping.
-    pub shard_dir: PathBuf,
-    /// Flushed `.qseg` segments `(ulid, raw_bytes, file_xxh3_128)`.
-    pub segments: Vec<(SegmentUlid, Vec<u8>, u128)>,
-    /// Flushed `.qseg` segments `(ulid, path, byte_len, file_xxh3_128)` for zero-copy mmap recovery.
-    pub segment_paths: Vec<(SegmentUlid, PathBuf, u64, u128)>,
-    /// Live docs (`.del` files) that the latest commit references, by segment. Every file was
-    /// read and validated (checksum, segment, document count, generation).
-    pub live_docs: BTreeMap<SegmentUlid, LiveDocs>,
-    /// Highest `max_seq_no` committed in the latest `commit_<gen>.qmeta` (`-1` when none).
-    pub committed_max_seq_no: i64,
-    /// Primary term of the latest commit (`1` when there is none).
-    pub primary_term: u64,
-    /// Global checkpoint of the latest commit of a replicated index.
-    pub global_checkpoint: Option<i64>,
-    /// WAL records in log order: the ones above the commit, which are replayed, and, for a
-    /// replicated index, the ones above its global checkpoint, which are kept for the copies.
-    pub wal_records: Vec<ReplicatedOp>,
-}
 
 struct WalGroupCommit {
     state: Mutex<WalGroupCommitState>,
@@ -161,6 +138,8 @@ struct ShardDiskHandle {
     /// Global checkpoint of a replicated index. Commits record it and keep the WAL files that
     /// hold operations above it.
     global_checkpoint: Option<i64>,
+    /// Files that a recovery serves; cleanup keeps them.
+    recovery_pins: RecoveryPins,
 }
 
 /// A durable live-docs file of one segment.
@@ -403,6 +382,15 @@ impl DiskNodePersistence {
         stripe_shard_dir(&self.path_data, index_name, &uuid.to_hyphenated_string())
     }
 
+    /// Returns `true` when this node has files of the index (after a swap of directories that a
+    /// crash interrupted is completed). An index of the cluster without them has its copies on
+    /// other nodes.
+    pub fn has_local_copy(&self, index_name: &str, uuid: IndexUuid) -> QuorixResult<bool> {
+        let shard_dir = self.shard_dir_for(index_name, uuid);
+        complete_swap(&shard_dir)?;
+        Ok(shard_dir.is_dir())
+    }
+
     /// Recovers a single index shard from disk: cleans `*.tmp` orphans, loads the latest valid
     /// `commit_<gen>.qmeta`, verifies `.qseg` headers/trailers, reads committed `.qseg` bytes,
     /// replays trailing WAL records from `min_wal_gen`, and opens the live WAL writer.
@@ -412,6 +400,8 @@ impl DiskNodePersistence {
         uuid: IndexUuid,
     ) -> QuorixResult<RecoveredIndexData> {
         let shard_dir = self.shard_dir_for(index_name, uuid);
+        // A swap of directories that a crash interrupted is completed first.
+        complete_swap(&shard_dir)?;
         let wal_dir = shard_dir.join("wal");
         std::fs::create_dir_all(&shard_dir)?;
         std::fs::create_dir_all(&wal_dir)?;
@@ -561,7 +551,6 @@ impl DiskNodePersistence {
                 committed_max_seq_no: committed_max_seq,
                 primary_term,
                 global_checkpoint,
-                segments: Vec::new(),
                 segment_paths,
                 wal_records,
             };
@@ -579,6 +568,7 @@ impl DiskNodePersistence {
                 del_refs,
                 primary_term,
                 global_checkpoint,
+                recovery_pins: RecoveryPins::default(),
             };
             Ok::<_, QuorixError>((data, handle))
         })?;
@@ -676,6 +666,7 @@ impl DiskNodePersistence {
                 del_refs: HashMap::new(),
                 primary_term: 1,
                 global_checkpoint: None,
+                recovery_pins: RecoveryPins::default(),
             })
         })?;
 
@@ -718,6 +709,7 @@ impl DiskNodePersistence {
             del_refs,
             commit_term,
             global_checkpoint,
+            recovery_pins,
         ) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get_mut(&uuid) else {
@@ -758,6 +750,7 @@ impl DiskNodePersistence {
                 h.del_refs.clone(),
                 h.primary_term.max(primary_term).max(1),
                 h.global_checkpoint,
+                h.recovery_pins.clone(),
             )
         };
         let commit_max_seq_no_meta = SeqNo::from_raw(commit_max_seq_no)?;
@@ -785,7 +778,7 @@ impl DiskNodePersistence {
             .collect();
         let io = Arc::clone(&self.io);
         let buf_pool = Arc::clone(&self.buf_pool);
-        let pins = uncommitted.clone();
+        let pins = (uncommitted.clone(), recovery_pins);
         let commit_dir = shard_dir.clone();
         let wal_keep = Arc::clone(&wal_handle);
         self.block_on(async move {
@@ -818,7 +811,7 @@ impl DiskNodePersistence {
             // tmp_file.fsync() + fsync_dir()) before the manifest is durable. Segment files that
             // still wait for their manifest are pinned against cleanup.
             let _ = commit_mgr
-                .commit_next(&commit_meta, &[], None, &pins)
+                .commit_next(&commit_meta, &[], None, &BothPins(&pins.0, &pins.1))
                 .await?;
             if min_wal_gen > 1 {
                 let _ = wal_handle.retire_before(min_wal_gen).await?;
@@ -1412,6 +1405,63 @@ impl NodePersistence for DiskNodePersistence {
         Ok(())
     }
 
+    fn pin_commit(&self, index: &str, uuid: IndexUuid) -> QuorixResult<Box<dyn CommitPin>> {
+        if !self.ensure_shard(index, uuid)? {
+            return Err(QuorixError::IllegalState {
+                reason: format!("index [{index}] was deleted"),
+            });
+        }
+        for _ in 0..2 {
+            let (dir, pins, term) = {
+                let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(h) = shards.get(&uuid) else {
+                    return Err(QuorixError::Internal {
+                        reason: format!("missing shard handle for index [{index}]"),
+                        caused_by: None,
+                    });
+                };
+                (h.shard_dir.clone(), h.recovery_pins.clone(), h.primary_term)
+            };
+            if let Some(pin) = pin_latest_commit(&dir, *uuid.as_bytes(), &pins)? {
+                return Ok(Box::new(pin));
+            }
+            // An index that never flushed a segment has no commit yet: write an empty one.
+            self.commit_manifest(uuid, &[], None, term)?;
+        }
+        Err(QuorixError::Internal {
+            reason: format!("index [{index}] has no commit to serve"),
+            caused_by: None,
+        })
+    }
+
+    fn begin_recovery(&self, index: &str, uuid: IndexUuid) -> QuorixResult<Box<dyn RecoveryStore>> {
+        let live = self.shard_dir_for(index, uuid);
+        Ok(Box::new(DiskRecoveryStore::begin(live, *uuid.as_bytes())?))
+    }
+
+    fn install_recovered(&self, index: &str, uuid: IndexUuid) -> QuorixResult<RecoveredIndexData> {
+        let live = self.shard_dir_for(index, uuid);
+        // Without a sealed new directory an earlier attempt did the swap already.
+        self.async_wal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|batch| batch.uuid != uuid);
+        let removed = self
+            .shards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&uuid);
+        if let Some(handle) = removed
+            && let Ok(wal) = Arc::try_unwrap(handle.wal)
+        {
+            let _ = self.block_on(wal.shutdown());
+        }
+        if has_sealed_copy(&live) {
+            complete_swap(&live)?;
+        }
+        self.recover_index(index, uuid)
+    }
+
     fn on_segments_retired(
         &self,
         _index: &str,
@@ -1421,7 +1471,7 @@ impl NodePersistence for DiskNodePersistence {
         if ulids.is_empty() {
             return Ok(());
         }
-        let (shard_dir, uncommitted, del_files) = {
+        let (shard_dir, uncommitted, del_files, recovery_pins) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get_mut(&uuid) else {
                 return Ok(());
@@ -1431,10 +1481,21 @@ impl NodePersistence for DiskNodePersistence {
                 .filter_map(|ulid| h.del_refs.remove(ulid))
                 .map(|d| d.file_name)
                 .collect();
-            (h.shard_dir.clone(), h.uncommitted.clone(), del_files)
+            (
+                h.shard_dir.clone(),
+                h.uncommitted.clone(),
+                del_files,
+                h.recovery_pins.clone(),
+            )
         };
+        // Files that a recovery serves stay; the next commit cleanup removes them once the
+        // recovery released them.
         for ulid in ulids {
-            let seg_path = shard_dir.join(format!("seg_{ulid}.qseg"));
+            let name = format!("seg_{ulid}.qseg");
+            if recovery_pins.is_pinned(&name) {
+                continue;
+            }
+            let seg_path = shard_dir.join(name);
             match std::fs::remove_file(&seg_path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1445,6 +1506,9 @@ impl NodePersistence for DiskNodePersistence {
         // commit cleanup once the retained manifests stop referencing them.
         for name in del_files {
             uncommitted.remove_name(&name);
+            if recovery_pins.is_pinned(&name) {
+                continue;
+            }
             match std::fs::remove_file(shard_dir.join(&name)) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2505,5 +2569,143 @@ mod tests {
         assert!(!shard_dir.join(format!("seg_{merged_away}.qseg")).exists());
         persistence.shutdown_all_wals().expect("shutdown wals");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_commit_keeps_its_files_and_a_target_receives_and_reuses_them() {
+        use quorix_http::RecoveryFile;
+
+        let src_dir = temp_test_dir("recovery-source");
+        let dst_dir = temp_test_dir("recovery-target");
+        let open = |dir: &PathBuf| {
+            DiskNodePersistence::new(
+                Arc::new(NativeStorageIo::default_new().expect("native io")),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            )
+        };
+        let source = open(&src_dir);
+        let target = open(&dst_dir);
+        let uuid = IndexUuid::from_bytes([21u8; 16]);
+        source.on_index_created("logs", uuid).expect("create");
+        let shard_dir = source.shard_dir_for("logs", uuid);
+        let first = SegmentUlid::from_bytes([1u8; 16]);
+        let second = SegmentUlid::from_bytes([2u8; 16]);
+        let first_bytes: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let second_bytes = vec![9u8; 300];
+        source
+            .on_segment_flushed(
+                "logs",
+                uuid,
+                first,
+                10,
+                &first_bytes,
+                0,
+                &[(first, 10, 5000, 0)],
+                NO_SEQ_NO_COVERAGE,
+                1,
+            )
+            .expect("flush");
+
+        let pin = source.pin_commit("logs", uuid).expect("pin");
+        assert_eq!(pin.files().len(), 1);
+        assert_eq!(pin.files()[0].len, 5000);
+        assert_eq!(
+            pin.files()[0].xxh3,
+            xxhash_rust::xxh3::xxh3_128(&first_bytes)
+        );
+        assert_eq!(
+            &pin.read(&pin.files()[0].name, 4990, 100).expect("read")[..],
+            &first_bytes[4990..]
+        );
+        assert!(pin.read("seg_other.qseg", 0, 1).is_err());
+
+        // A merge replaces the first segment while the pin is held: its file stays.
+        source
+            .on_merged_segment_flushed(
+                "logs",
+                uuid,
+                second,
+                10,
+                &second_bytes,
+                0,
+                &[(second, 10, 300, 0)],
+                1,
+            )
+            .expect("merge commit");
+        source
+            .on_segments_retired("logs", uuid, &[first])
+            .expect("retire");
+        let first_file = shard_dir.join(format!("seg_{first}.qseg"));
+        assert!(first_file.is_file(), "a pinned file is not removed");
+        drop(pin);
+        source
+            .on_segments_retired("logs", uuid, &[first])
+            .expect("retire again");
+        assert!(!first_file.exists());
+
+        // The target receives the newest commit in pieces.
+        let pin = source.pin_commit("logs", uuid).expect("pin");
+        let files = pin.files().to_vec();
+        assert_eq!(files.len(), 1);
+        let mut store = target.begin_recovery("logs", uuid).expect("begin");
+        assert!(store.existing_files().expect("existing").is_empty());
+        let mut offset = 0u64;
+        while offset < files[0].len {
+            let piece = pin.read(&files[0].name, offset, 64).expect("read");
+            store.write(&files[0].name, offset, &piece).expect("write");
+            offset += piece.len() as u64;
+        }
+        let wrong = RecoveryFile {
+            xxh3: files[0].xxh3 ^ 1,
+            ..files[0].clone()
+        };
+        assert!(
+            store.seal(pin.commit(), &[wrong]).is_err(),
+            "a wrong hash is refused"
+        );
+        store.seal(pin.commit(), &files).expect("seal");
+        let live = target.shard_dir_for("logs", uuid);
+        assert!(has_sealed_copy(&live));
+        assert!(
+            !live.exists(),
+            "the live directory is replaced only at the swap"
+        );
+        drop(store);
+        assert!(
+            !has_sealed_copy(&live),
+            "an abandoned recovery leaves nothing behind"
+        );
+
+        // Received again, then installed: the commit starts a log of its own.
+        let mut store = target.begin_recovery("logs", uuid).expect("begin");
+        for file in &files {
+            let data = pin.read(&file.name, 0, 1 << 20).expect("read");
+            store.write(&file.name, 0, &data).expect("write");
+        }
+        store.seal(pin.commit(), &files).expect("seal");
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(latest_commit_meta(&live).min_wal_gen, 1);
+        assert_eq!(latest_commit_meta(&live).global_checkpoint, None);
+        drop(store);
+        assert_eq!(
+            std::fs::read(live.join(&files[0].name)).expect("file"),
+            second_bytes
+        );
+
+        // A copy that exists is reused, so nothing needs to be received.
+        let mut store = target.begin_recovery("logs", uuid).expect("begin");
+        assert_eq!(store.existing_files().expect("existing"), files);
+        store
+            .seal(pin.commit(), &files)
+            .expect("seal without transfer");
+        drop(pin);
+        drop(store);
+        target.shutdown_all_wals().expect("shutdown wals");
+        source.shutdown_all_wals().expect("shutdown wals");
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

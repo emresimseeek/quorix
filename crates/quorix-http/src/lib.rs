@@ -44,6 +44,7 @@ pub mod otlp_tracer;
 pub mod params;
 pub mod pprof_handler;
 mod rank_eval;
+pub mod recovery;
 pub mod remote_store_handler;
 pub mod replication;
 pub mod router;
@@ -120,6 +121,10 @@ pub use pprof_handler::{
 pub use quorix_plugins::AD_API_OPERATIONS;
 #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
 pub use quorix_plugins::ALERTING_API_OPERATIONS;
+pub use recovery::{
+    CommitPin, MAX_RECOVERY_BUFFER_BYTES, MAX_RECOVERY_READ_BYTES, RecoveredIndexData,
+    RecoveryFile, RecoverySource, RecoveryStore, RecoveryTarget,
+};
 pub use replication::{
     Checkpoints, CopyFailure, OpBatch, OpKind, ReplicaCheckpoints, ReplicatedOp, ReplicationHook,
     ShardAck, WritePermit,

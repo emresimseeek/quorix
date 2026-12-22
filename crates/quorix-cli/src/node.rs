@@ -202,7 +202,14 @@ impl QuorixNode {
             .iter()
             .map(|(uuid, meta)| (*uuid, meta.name.clone()))
             .collect();
+        let clustered = !config.discovery_seed_hosts.is_empty()
+            || !config.initial_cluster_manager_nodes.is_empty();
         for (uuid, index_name) in cluster_indices {
+            // In a cluster, an index whose copies are on other nodes has no files here. A node
+            // that runs alone opens every index of its state, also one whose directory is lost.
+            if clustered && !persistence.has_local_copy(&index_name, uuid)? {
+                continue;
+            }
             let rec = persistence.recover_index(&index_name, uuid)?;
             recovered_segments += rec.segment_paths.len();
             replayed_wal_records += rec.wal_records.len();

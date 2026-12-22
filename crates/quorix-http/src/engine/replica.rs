@@ -19,7 +19,7 @@ pub(super) fn mapping_missing_error(index: &str) -> QuorixError {
     }
 }
 
-fn no_local_copy_error(uuid: &IndexUuid) -> QuorixError {
+pub(super) fn no_local_copy_error(uuid: &IndexUuid) -> QuorixError {
     QuorixError::Replication {
         fault: ReplicationFault::NoLocalCopy,
         reason: format!(
@@ -421,7 +421,23 @@ impl SingleNodeEngine {
     /// the same batch twice, or batches in another order, give the same result. A field that the
     /// mapping of the copy lacks fails the call before anything is written; the caller waits for
     /// the cluster state and repeats.
+    ///
+    /// A copy that is being recovered only keeps the operations (see
+    /// [`crate::RecoveryTarget::buffer_ops`]) and answers with checkpoints of `-1`.
     pub fn apply_replicated_ops(
+        &self,
+        uuid: &IndexUuid,
+        primary_term: u64,
+        ops: Vec<ReplicatedOp>,
+        refresh: bool,
+    ) -> QuorixResult<ReplicaCheckpoints> {
+        match self.buffer_if_recovering(uuid, primary_term, ops, refresh) {
+            Ok(answer) => answer,
+            Err(ops) => self.apply_replicated_now(uuid, primary_term, ops, refresh),
+        }
+    }
+
+    pub(super) fn apply_replicated_now(
         &self,
         uuid: &IndexUuid,
         primary_term: u64,
