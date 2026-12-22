@@ -207,6 +207,7 @@ impl<'a> ShardStatsView<'a> {
         let mut similarity = crate::bm25::FieldSimilarity::default();
         for seg in &self.segments {
             if let Some(fid) = seg.field_id_by_name(field, self.sec)
+                && !self.constant_scored(*seg, fid)
                 && let Some(stats) = seg.field_bm25_stats(fid, self.sec)
             {
                 if per_seg.is_empty()
@@ -225,6 +226,14 @@ impl<'a> ShardStatsView<'a> {
     }
 
     /// Aggregates shard-level `doc_freq` for `(field, term)` across all segments.
+    /// Fields that are scored with a constant (`keyword`, numbers, dates) take no part in the
+    /// statistics of scored terms, so a field that is a keyword in one index and text in another
+    /// shares only the statistics of the text ones.
+    fn constant_scored(&self, seg: &dyn SegmentReader, fid: quorix_common::FieldId) -> bool {
+        seg.field_info(fid, self.sec)
+            .is_some_and(|info| is_constant_score_field_type(&info.field_type))
+    }
+
     pub fn term_doc_freq_exact(&self, field: &str, term: &[u8]) -> QuorixResult<u64> {
         let mut total = 0_u64;
         for seg in &self.segments {
@@ -252,7 +261,10 @@ impl<'a> ShardStatsView<'a> {
                 }
                 continue;
             }
-            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+            let Some(fid) = seg
+                .field_id_by_name(field, self.sec)
+                .filter(|&fid| !self.constant_scored(*seg, fid))
+            else {
                 self.seg_term_metas.insert(
                     SegTermMetaKey {
                         seg_ulid,
@@ -7883,6 +7895,9 @@ fn eval_match_window(
                 }
                 let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
                 let mut local_scores = ScoreBuffer::new();
+                let mut dirty_mask = SelectionMask::new_empty();
+                let mut wide = (needs_score && !use_const_score && group_count >= 3)
+                    .then(|| ctx.scratch.take_wide());
                 for g_idx in 0..group_count {
                     let mut group_mask = SelectionMask::new_empty();
                     let mut group_tfs = [0_u32; MICRO_BATCH_DOCS];
@@ -7945,8 +7960,12 @@ fn eval_match_window(
                                 base_doc,
                                 &group_mask,
                                 &group_tfs,
-                                &mut local_scores,
+                                wide.as_mut().map_or(&mut local_scores, |w| &mut w.part),
                             );
+                            dirty_mask.or_assign(&group_mask);
+                            if let Some(w) = wide.as_mut() {
+                                w.fold(&group_mask);
+                            }
                         }
                     }
                 }
@@ -7956,7 +7975,10 @@ fn eval_match_window(
                         out_mask.set(rel as usize);
                     }
                 });
-                if needs_score && !out_mask.is_empty() {
+                if let Some(mut w) = wide.take() {
+                    w.finish(&dirty_mask, out_mask, out_scores);
+                    ctx.scratch.return_wide(w);
+                } else if needs_score && !out_mask.is_empty() {
                     if use_const_score {
                         out_scores.add_assign_const_masked(out_mask, q.boost);
                     } else {
@@ -7969,7 +7991,11 @@ fn eval_match_window(
             if required > state.tokens.len() {
                 return Ok(());
             }
+            let wide_terms = needs_score
+                && !use_const_score
+                && state.metas.iter().filter(|m| m.is_some()).count() >= 3;
             if required == 1 {
+                let mut wide = wide_terms.then(|| ctx.scratch.take_wide());
                 for idx in 0..state.tokens.len() {
                     let Some(meta) = state.metas[idx] else {
                         continue;
@@ -8000,10 +8026,17 @@ fn eval_match_window(
                         if use_const_score { None } else { state.norms },
                         Some(&mut state.cursors[idx]),
                         &mut term_mask,
-                        out_scores,
+                        wide.as_mut().map_or(&mut *out_scores, |w| &mut w.part),
                         stats,
                     )?;
                     out_mask.or_assign(&term_mask);
+                    if let Some(w) = wide.as_mut() {
+                        w.fold(&term_mask);
+                    }
+                }
+                if let Some(mut w) = wide.take() {
+                    w.finish(out_mask, out_mask, out_scores);
+                    ctx.scratch.return_wide(w);
                 }
                 if needs_score && use_const_score && !out_mask.is_empty() {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
@@ -8012,6 +8045,8 @@ fn eval_match_window(
             }
             let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
             let mut local_scores = ScoreBuffer::new();
+            let mut dirty_mask = SelectionMask::new_empty();
+            let mut wide = wide_terms.then(|| ctx.scratch.take_wide());
             for idx in 0..state.tokens.len() {
                 let Some(meta) = state.metas[idx] else {
                     continue;
@@ -8042,9 +8077,13 @@ fn eval_match_window(
                     if use_const_score { None } else { state.norms },
                     Some(&mut state.cursors[idx]),
                     &mut term_mask,
-                    &mut local_scores,
+                    wide.as_mut().map_or(&mut local_scores, |w| &mut w.part),
                     stats,
                 )?;
+                if let Some(w) = wide.as_mut() {
+                    dirty_mask.or_assign(&term_mask);
+                    w.fold(&term_mask);
+                }
                 term_mask.for_each_active(|rel| {
                     match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
                 });
@@ -8055,7 +8094,10 @@ fn eval_match_window(
                     out_mask.set(rel as usize);
                 }
             });
-            if needs_score && !out_mask.is_empty() {
+            if let Some(mut w) = wide.take() {
+                w.finish(&dirty_mask, out_mask, out_scores);
+                ctx.scratch.return_wide(w);
+            } else if needs_score && !out_mask.is_empty() {
                 if use_const_score {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
                 } else {
