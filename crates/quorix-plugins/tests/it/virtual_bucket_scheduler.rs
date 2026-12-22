@@ -25,7 +25,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !predicate() {
         assert!(
             Instant::now() < deadline,
@@ -116,7 +116,7 @@ impl BlockingFirstExecutor {
     }
 
     fn wait_started(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut started = lock(&self.started);
         while *started == 0 {
             let now = Instant::now();

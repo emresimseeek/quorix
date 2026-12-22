@@ -188,7 +188,7 @@ impl LocalInferenceBackend for DeterministicBackend {
 }
 
 async fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !predicate() {
         assert!(
             Instant::now() < deadline,

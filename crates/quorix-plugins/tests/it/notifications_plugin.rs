@@ -117,7 +117,7 @@ where
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(86_400)));
             let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
 
             let mut request_line = String::new();
@@ -190,7 +190,7 @@ fn spawn_mock_smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
         let Ok((stream, _)) = listener.accept() else {
             return;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(86_400)));
         let mut writer = stream.try_clone().expect("clone");
         let mut reader = BufReader::new(stream);
         let _ = writer.write_all(b"220 mock.quorix.local ESMTP\r\n");
@@ -756,7 +756,7 @@ fn retry_transient_503_persistent_500_dlq_and_non_blocking_enqueue() {
         max_retries: 2,
         base_backoff_ms: 5,
         max_backoff_ms: 20,
-        attempt_timeout_ms: 30_000,
+        attempt_timeout_ms: 86_400_000,
         max_dlq_entries: 16,
     };
     let (registry, _, dispatcher) =

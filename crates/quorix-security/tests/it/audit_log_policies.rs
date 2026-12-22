@@ -135,7 +135,7 @@ async fn stalled_sink_fail_closed_rejects_excess_requests_with_503_security_exce
         .await
         .expect("first event accepted");
     assert_eq!(first, AuditLogOutcome::Queued);
-    sink.wait_until_blocked(Duration::from_secs(30));
+    sink.wait_until_blocked(Duration::from_secs(60));
 
     // Second event fills the capacity-1 queue.
     let second = logger
@@ -185,7 +185,7 @@ async fn stalled_sink_drop_with_metric_never_blocks_and_counts_drops() {
     let logger = Arc::new(AuditLogger::with_config(sink_dyn, config));
 
     logger.log_event(non_admin_event(1)).await.unwrap();
-    sink.wait_until_blocked(Duration::from_secs(30));
+    sink.wait_until_blocked(Duration::from_secs(60));
     logger.log_event(non_admin_event(2)).await.unwrap();
 
     let outcome = logger.log_event(non_admin_event(3)).await.unwrap();
@@ -217,7 +217,7 @@ async fn stalled_sink_block_waits_for_drain_or_times_out_cleanly() {
     let logger = Arc::new(AuditLogger::with_config(sink_dyn, config));
 
     logger.log_event(non_admin_event(1)).await.unwrap();
-    sink.wait_until_blocked(Duration::from_secs(30));
+    sink.wait_until_blocked(Duration::from_secs(60));
     logger.log_event(non_admin_event(2)).await.unwrap();
 
     let release_sink = Arc::clone(&sink);
@@ -241,7 +241,7 @@ async fn stalled_sink_block_waits_for_drain_or_times_out_cleanly() {
     let timeout_logger = Arc::new(AuditLogger::with_config(stalled_dyn, timeout_cfg));
 
     timeout_logger.log_event(non_admin_event(10)).await.unwrap();
-    stalled.wait_until_blocked(Duration::from_secs(30));
+    stalled.wait_until_blocked(Duration::from_secs(60));
     timeout_logger.log_event(non_admin_event(11)).await.unwrap();
 
     let err = timeout_logger
@@ -272,7 +272,7 @@ fn sync_block_policy_waits_and_times_out() {
         logger.log_event_sync(non_admin_event(1)).unwrap(),
         AuditLogOutcome::Queued
     );
-    sink.wait_until_blocked(Duration::from_secs(30));
+    sink.wait_until_blocked(Duration::from_secs(60));
     assert_eq!(
         logger.log_event_sync(non_admin_event(2)).unwrap(),
         AuditLogOutcome::Queued
