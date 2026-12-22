@@ -1116,7 +1116,7 @@ pub(crate) fn populate(
 ) -> QuorixResult<()> {
     let mut fetchers: HashMap<usize, FieldsFetcher> = HashMap::new();
     for (pos, hit) in result.response.hits.iter_mut().enumerate() {
-        let Some(index) = scope.indices.iter().position(|name| *name == hit.index) else {
+        let Some(&index) = scope.snapshot.owners.get(hit.segment_index) else {
             continue;
         };
         let Some(shard) = scope.snapshot.shards.get(index) else {
@@ -1318,5 +1318,24 @@ mod tests {
         let source = json!({"open": "a", "secret": "b"});
         let got = fetch(&mapping, &request("*", None), &source, &sec).expect("fetch");
         assert_eq!(got.keys().collect::<Vec<_>>(), ["open"]);
+    }
+
+    #[test]
+    fn multi_fields_read_the_parent_and_hidden_aliases_are_not_matched() {
+        let mut alias = field("al", FieldType::Alias);
+        alias.alias_path = Some("secret".to_owned());
+        let mapping = mapping(vec![
+            field("secret", FieldType::Keyword),
+            with_sub(
+                field("t", FieldType::Text),
+                vec![field("raw", FieldType::Keyword)],
+            ),
+            alias,
+        ]);
+        let sec = sec().with_fls(FlsPolicy::Exclude(vec!["secret".to_owned()]));
+        let source = json!({"t": ["a", null, ["b"]], "secret": "s"});
+        let got = fetch(&mapping, &request("*", None), &source, &sec).expect("fetch");
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["t", "t.raw"]);
+        assert_eq!(got["t.raw"], [keyword("a"), keyword("b")]);
     }
 }
