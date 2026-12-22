@@ -169,6 +169,11 @@ impl std::fmt::Debug for ShardStatsView<'_> {
 }
 
 impl<'a> ShardStatsView<'a> {
+    /// Whether the statistics cover more segments than the ones the query runs on.
+    fn shares_stats(&self, segments: &[&dyn SegmentReader]) -> bool {
+        self.segments.len() != segments.len()
+    }
+
     /// Collects shard statistics from `segments` scoped to `sec`.
     #[must_use]
     pub fn from_segments(segments: &[&'a dyn SegmentReader], sec: &'a SecurityContext) -> Self {
@@ -1185,6 +1190,19 @@ fn lower_multi_field_queries(
         Query::FunctionScore(mut q) => {
             *q.query = lower_multi_field_queries(*q.query, shard_stats, segments, sec, analyzers)?;
             for func in &mut q.functions {
+                if let Some(ScoreFunctionKind::FieldValueFactor(fvf)) = &func.kind
+                    && let Some(kind) = crate::typed_lower::field_type_of(&fvf.field, segments, sec)
+                    && crate::typed_lower::is_keyword_like(&kind)
+                {
+                    return Err(QuorixError::query_creation_failed(
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "field [{}] of type [{kind}] is not a numeric field and cannot be used by field_value_factor",
+                                fvf.field
+                            ),
+                        },
+                    ));
+                }
                 if let Some(filter) = func.filter.take() {
                     func.filter = Some(lower_multi_field_queries(
                         filter,
@@ -1228,10 +1246,10 @@ fn lower_multi_field_queries(
                     crate::multi_term::expand_match_bool_prefix(q, segments, sec, analyzers)?;
                 return lower_multi_field_queries(expanded, shard_stats, segments, sec, analyzers);
             }
-            crate::multi_term::rewrite_to_terms(lowered, segments, sec)
+            crate::multi_term::rewrite_to_terms(lowered, segments, sec, shard_stats.shares_stats(segments))
         }
         Query::Regexp(_) | Query::Fuzzy(_) => {
-            crate::multi_term::rewrite_to_terms(query, segments, sec)
+            crate::multi_term::rewrite_to_terms(query, segments, sec, shard_stats.shares_stats(segments))
         }
         Query::MoreLikeThis(ref q) => {
             let rewritten = crate::specialized::rewrite_more_like_this(
@@ -1521,6 +1539,13 @@ fn collect_plan_stats(
             )?;
         }
         Query::TermsSet(q) => {
+            if q.minimum_should_match_field.is_none() && q.minimum_should_match_script.is_none() {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: "No minimum should match has been specified".to_owned(),
+                    },
+                ));
+            }
             let fs = shard_stats.field_stats(&q.field);
             field_stat_cache.entry(q.field.clone()).or_insert(fs);
             for term in &q.terms {
@@ -5661,9 +5686,13 @@ fn eval_term_window(
             let format = mapped_format
                 .as_deref()
                 .unwrap_or("strict_date_optional_time||epoch_millis");
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("failed to parse date field [{term_str}] with format [{format}]"),
-            });
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: format!(
+                        "failed to parse date field [{term_str}] with format [{format}]"
+                    ),
+                },
+            ));
         }
     }
     if let Some(family) = crate::float_lit::FloatFamily::from_field_type(field_type) {
@@ -7180,14 +7209,16 @@ fn eval_range_window(
                 | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(s)) = bound
                 {
                     let format = ctx.segment.date_format(fid, ctx.sec);
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to parse date field [{s}] with format [{}]",
-                            format
-                                .as_deref()
-                                .unwrap_or("strict_date_optional_time||epoch_millis")
-                        ),
-                    });
+                    return Err(QuorixError::query_creation_failed(
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "failed to parse date field [{s}] with format [{}]",
+                                format
+                                    .as_deref()
+                                    .unwrap_or("strict_date_optional_time||epoch_millis")
+                            ),
+                        },
+                    ));
                 }
             }
         }

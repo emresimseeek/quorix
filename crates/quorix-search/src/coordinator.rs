@@ -604,10 +604,13 @@ impl LocalSearchCoordinator {
                 (0..shards.len()).map(run).collect()
             };
             let mut merged = Vec::with_capacity(shards.len());
-            for ((range, _), phase) in shards.iter().zip(phases) {
+            for ((range, shard_request), phase) in shards.iter().zip(phases) {
                 let mut phase = phase?;
                 for winner in &mut phase.winners {
                     winner.segment_index += range.start;
+                }
+                if shards.len() > 1 {
+                    unscale_sort_keys(&mut phase.winners, shard_request);
                 }
                 merged.push(phase);
             }
@@ -1712,6 +1715,23 @@ struct MergedPhase {
     total_hits: TotalHits,
     max_score: Option<f32>,
     explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
+}
+
+/// Turns the sort keys of `scaled_float` fields into their values, so that indices with different
+/// scaling factors compare by value.
+fn unscale_sort_keys(winners: &mut [SortCandidate], request: &SearchRequest) {
+    for (position, spec) in request.sort.iter().enumerate() {
+        let Some(factor) = spec.scaled_float_factor else {
+            continue;
+        };
+        for winner in winners.iter_mut() {
+            if let Some(key @ SortValue::I64(_)) = winner.sort_keys.get_mut(position)
+                && let SortValue::I64(scaled) = *key
+            {
+                *key = SortValue::F64(quorix_index::decode_scaled_float(scaled, factor));
+            }
+        }
+    }
 }
 
 fn merge_query_phases(

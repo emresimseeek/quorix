@@ -569,7 +569,19 @@ fn extract_window_sort_keys_inner(
                 }
             }
             SortField::Field(name) => {
+                let constant = |col_buf: &mut [SortValue; MICRO_BATCH_DOCS]| {
+                    if let Some((_, value)) = segment
+                        .constant_keywords(sec)
+                        .into_iter()
+                        .find(|(field, _)| field == name)
+                    {
+                        active_mask.for_each_active(|rel| {
+                            col_buf[rel as usize] = SortValue::Keyword(value.clone());
+                        });
+                    }
+                };
                 let Some(fid) = segment.field_id_by_name(name, sec) else {
+                    constant(col_buf);
                     continue;
                 };
                 let mut is_ip = false;
@@ -585,6 +597,7 @@ fn extract_window_sort_keys_inner(
                     is_ip = fi.field_type == "ip";
                 }
                 let Some(dv) = segment.doc_values(fid, sec) else {
+                    constant(col_buf);
                     continue;
                 };
                 if let Some(nested) = &spec.nested {

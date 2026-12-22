@@ -1005,6 +1005,9 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
     if indices.is_empty() {
         errors.push("use _all if you really want to copy from all existing indexes".to_owned());
     }
+    if batch == Some(0) {
+        errors.push("[size] cannot be [0] in a scroll context".to_owned());
+    }
     if source_hides {
         errors.push("_source:false is not supported in this context".to_owned());
     }

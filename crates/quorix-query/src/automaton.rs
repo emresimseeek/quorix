@@ -194,8 +194,13 @@ impl Fuzziness {
             }
             return Some(Self::Auto { low, high });
         }
-        let d = trimmed.parse::<usize>().ok()?;
-        (d <= 2).then_some(Self::EditDistance(d))
+        if let Ok(d) = trimmed.parse::<usize>() {
+            return Some(Self::EditDistance(d.min(2)));
+        }
+        // Like OpenSearch, a fractional value is cut to a whole distance and larger ones
+        // are capped at 2.
+        let f = trimmed.parse::<f32>().ok()?;
+        (f >= 0.0 && f.is_finite()).then(|| Self::EditDistance((f as usize).min(2)))
     }
 
     /// Resolves the maximum allowed edit distance for a query term of length `char_len`.

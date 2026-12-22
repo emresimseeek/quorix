@@ -2031,7 +2031,7 @@ where
     }
     // Fast path: avoid DOM parsing when no stored-script id is present.
     let has_id = body.windows(4).any(|w| w == b"\"id\"");
-    let has_script = body.windows(8).any(|w| w == b"\"script\"");
+    let has_script = body.windows(7).any(|w| w == b"script\"");
     if !has_id || !has_script {
         return Ok(None);
     }
@@ -2061,21 +2061,23 @@ where
 {
     match value {
         serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::Object(script_obj)) = map.get_mut("script")
-                && let Some(id) = script_obj
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                && let Some((lang, source)) = lookup(&id)
-            {
-                script_obj.remove("id");
-                script_obj
-                    .entry("source".to_owned())
-                    .or_insert(serde_json::Value::String(source));
-                script_obj
-                    .entry("lang".to_owned())
-                    .or_insert(serde_json::Value::String(lang));
-                *changed = true;
+            for key in ["script", "minimum_should_match_script"] {
+                if let Some(serde_json::Value::Object(script_obj)) = map.get_mut(key)
+                    && let Some(id) = script_obj
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                    && let Some((lang, source)) = lookup(&id)
+                {
+                    script_obj.remove("id");
+                    script_obj
+                        .entry("source".to_owned())
+                        .or_insert(serde_json::Value::String(source));
+                    script_obj
+                        .entry("lang".to_owned())
+                        .or_insert(serde_json::Value::String(lang));
+                    *changed = true;
+                }
             }
             for v in map.values_mut() {
                 rewrite_script_objects(v, lookup, changed);

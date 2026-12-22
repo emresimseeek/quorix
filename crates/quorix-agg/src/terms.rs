@@ -1336,56 +1336,75 @@ pub(crate) fn execute_terms_agg_matched(
     }
 
     let Some(col_kind) = detected_kind else {
-        // Field absent in all segments: only emit `missing` bucket if configured.
+        // Field absent in all segments: the value of a `constant_keyword` field counts for every
+        // document, other documents only fill the `missing` bucket when it is configured.
         let mut missing_count = 0_u64;
-        if spec.missing.is_some() {
-            let mut mask = SelectionMask::new_empty();
-            for (seg_idx, segment) in segments.iter().enumerate() {
-                let max_doc = segment.effective_live_docs(sec).max_doc();
-                let mut base_doc = 0_u32;
-                while base_doc < max_doc {
-                    mask.clear_all();
-                    fill_mask(seg_idx, base_doc, &mut mask);
-                    let remaining = (max_doc - base_doc) as usize;
-                    if remaining < MICRO_BATCH_DOCS {
-                        mask.mask_tail(remaining);
-                    }
-                    if !mask.is_empty() {
-                        let (_, active) =
-                            effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
-                        missing_count += u64::from(active);
-                    }
-                    let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                        break;
-                    };
-                    base_doc = next;
+        let mut constants: BTreeMap<String, u64> = BTreeMap::new();
+        let mut mask = SelectionMask::new_empty();
+        for (seg_idx, segment) in segments.iter().enumerate() {
+            let constant = segment
+                .constant_keywords(sec)
+                .into_iter()
+                .find(|(field, _)| *field == spec.field)
+                .map(|(_, value)| value);
+            if constant.is_none() && spec.missing.is_none() {
+                continue;
+            }
+            let max_doc = segment.effective_live_docs(sec).max_doc();
+            let mut count = 0_u64;
+            let mut base_doc = 0_u32;
+            while base_doc < max_doc {
+                mask.clear_all();
+                fill_mask(seg_idx, base_doc, &mut mask);
+                let remaining = (max_doc - base_doc) as usize;
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
                 }
+                if !mask.is_empty() {
+                    let (_, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+                    count += u64::from(active);
+                }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
+            }
+            match constant {
+                Some(value) => *constants.entry(value).or_insert(0) += count,
+                None => missing_count += count,
             }
         }
+        let mut found: Vec<(BucketKey, u64)> = constants
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(value, count)| (BucketKey::String(value), count))
+            .collect();
+        found.sort_by(|a, b| b.1.cmp(&a.1));
+        if let Some(ref missing_val) = spec.missing {
+            found.push((missing_val.to_bucket_key(), missing_count));
+        }
+        let single = found.len() == 1;
         let mut buckets = Vec::new();
         let mut sum_other = 0_u64;
-        if let Some(ref missing_val) = spec.missing
-            && missing_count >= min_doc_count
-        {
-            let mkey = missing_val.to_bucket_key();
-            if filters.accepts(&mkey.as_filter_string()) {
-                if spec.size == 0 {
-                    sum_other = missing_count;
-                } else {
-                    let mut bucket = TermsBucket {
-                        key: mkey,
-                        key_as_string: None,
-                        doc_count: missing_count,
-                        doc_count_error_upper_bound: spec.show_term_doc_count_error.then_some(0),
-                        sub_aggs: BTreeMap::new(),
-                    };
-                    if !sub_aggs.is_empty() {
-                        bucket.sub_aggs =
-                            execute_sub_aggs(sub_aggs, segments, sec, ctx, fill_mask)?;
-                    }
-                    buckets.push(bucket);
-                }
+        for (key, count) in found {
+            if count < min_doc_count || !filters.accepts(&key.as_filter_string()) {
+                continue;
             }
+            if buckets.len() >= spec.size {
+                sum_other += count;
+                continue;
+            }
+            let mut bucket = TermsBucket {
+                key,
+                key_as_string: None,
+                doc_count: count,
+                doc_count_error_upper_bound: spec.show_term_doc_count_error.then_some(0),
+                sub_aggs: BTreeMap::new(),
+            };
+            if single && !sub_aggs.is_empty() {
+                bucket.sub_aggs = execute_sub_aggs(sub_aggs, segments, sec, ctx, &mut *fill_mask)?;
+            }
+            buckets.push(bucket);
         }
         return Ok(TermsResult {
             doc_count_error_upper_bound: 0,

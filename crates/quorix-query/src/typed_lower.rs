@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-use quorix_common::{QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
 
 use crate::automaton::RewriteMode;
@@ -475,6 +475,16 @@ pub(crate) fn lower_typed_leaf(
                 {
                     return Ok(leaf);
                 }
+            }
+            if field_type == "ip"
+                && let TermValue::String(text) = &q.value
+                && !text_fits_field(&q.field, text, segments, sec)
+            {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!("'{}' is not an IP string literal.", text.trim()),
+                    },
+                ));
             }
             if let TermValue::String(text) = &q.value
                 && let Cow::Owned(normal) = normalized_text(&q.field, text, segments, sec)

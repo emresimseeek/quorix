@@ -33,6 +33,68 @@ pub fn parse_date_format_bounds(input: &str, format: &str) -> Option<(i128, i128
         .find_map(|alternative| single_format_bounds(input.trim(), alternative.trim()))
 }
 
+/// Formats that are read by name and not by pattern letters.
+const SPECIAL_FORMATS: [&str; 7] = [
+    "epoch_millis",
+    "epoch_second",
+    "strict_date_optional_time",
+    "date_optional_time",
+    "strict_date_optional_time_nanos",
+    "iso8601",
+    "rfc3339_lenient",
+];
+
+/// Letters a Java date pattern knows.
+const JAVA_PATTERN_LETTERS: &str = "GuyDMLdQqYwWEecFaBhKkHmsSAnNVvzOXxZp";
+
+/// The first letter that makes `format` an invalid date format, when it is neither a named format
+/// nor a Java pattern.
+#[must_use]
+pub fn unknown_date_pattern_letter(format: &str) -> Option<char> {
+    format.split("||").find_map(|alternative| {
+        let alternative = alternative.trim();
+        let name = alternative.strip_prefix("strict_").unwrap_or(alternative);
+        if SPECIAL_FORMATS.contains(&alternative) || named_pattern(name, false).is_some() {
+            return None;
+        }
+        let mut quoted = false;
+        alternative.chars().find(|&ch| {
+            if ch == '\'' {
+                quoted = !quoted;
+                return false;
+            }
+            !quoted && ch.is_ascii_alphabetic() && !JAVA_PATTERN_LETTERS.contains(ch)
+        })
+    })
+}
+
+/// Whether every alternative of `format` is one this reader understands.
+#[must_use]
+pub fn is_readable_date_format(format: &str) -> bool {
+    format.split("||").all(|alternative| {
+        let alternative = alternative.trim();
+        if SPECIAL_FORMATS.contains(&alternative) {
+            return true;
+        }
+        let (strict, base) = match alternative.strip_prefix("strict_") {
+            Some(rest) => (true, rest),
+            None => (false, alternative),
+        };
+        if named_pattern(base, strict).is_some() {
+            return true;
+        }
+        if strict {
+            return false;
+        }
+        let pattern: Vec<char> = alternative.chars().collect();
+        let style = Style {
+            named: false,
+            lenient: false,
+        };
+        compile(&pattern, &mut 0, style, false).is_some()
+    })
+}
+
 fn single_format_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
     match format {
         "epoch_millis" => epoch_bounds(input, 6),

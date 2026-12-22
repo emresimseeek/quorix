@@ -920,7 +920,13 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "format" => {
-                    format = Some(p.read_string()?);
+                    let f = p.read_string()?;
+                    if let Some(letter) = quorix_index::unknown_date_pattern_letter(&f) {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("Invalid format: [{f}]: Unknown pattern letter: {letter}"),
+                        });
+                    }
+                    format = Some(f);
                     Ok(())
                 }
                 "time_zone" => {
@@ -949,6 +955,25 @@ impl<'de> QueryParser<'de> {
                 ))),
             })?;
 
+            if let Some(f) = format.as_deref()
+                && quorix_index::is_readable_date_format(f)
+            {
+                // The format of the request replaces the one of the field.
+                for end in [&lower, &upper] {
+                    let text = match end {
+                        RangeEnd::Raw(s) => s.clone(),
+                        RangeEnd::Value(RangeValue::Int(n)) => n.to_string(),
+                        _ => continue,
+                    };
+                    if !explicit_format_reads(&text, f) {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "failed to parse date field [{text}] with format [{f}]"
+                            ),
+                        });
+                    }
+                }
+            }
             let tz_offset_ms = time_zone.as_deref().and_then(parse_tz_offset_ms);
             let finish = |end: RangeEnd, inclusive: bool, is_upper: bool| -> RangeBound {
                 let value = match end {
@@ -3984,27 +4009,15 @@ impl<'de> QueryParser<'de> {
     }
 
     fn parse_fuzziness_value(&mut self) -> QuorixResult<Fuzziness> {
-        match self.skip_ws() {
-            Some(b'"') => {
-                let s = self.read_string_after_quote()?;
-                Fuzziness::parse(&s)
-                    .ok_or_else(|| self.error_at_prev(format!("invalid fuzziness value [{s}]")))
-            }
-            Some(b) if b.is_ascii_digit() => {
-                let raw = self.read_number_raw(b)?;
-                let d = raw
-                    .parse::<usize>()
-                    .map_err(|_| self.error_at_prev(format!("invalid fuzziness value [{raw}]")))?;
-                if d > 2 {
-                    return Err(self.error_at_prev(format!(
-                        "invalid fuzziness [{d}]: must be 0, 1, 2, or AUTO[:low,high]"
-                    )));
-                }
-                Ok(Fuzziness::EditDistance(d))
-            }
-            Some(_) => Err(self.error_at_prev("expected string or integer for [fuzziness]")),
-            None => Err(self.error("unexpected EOF while parsing [fuzziness]")),
-        }
+        let raw = match self.skip_ws() {
+            Some(b'"') => self.read_string_after_quote()?,
+            Some(b) if b.is_ascii_digit() || b == b'-' => self.read_number_raw(b)?,
+            Some(_) => return Err(self.error_at_prev("expected string or integer for [fuzziness]")),
+            None => return Err(self.error("unexpected EOF while parsing [fuzziness]")),
+        };
+        Fuzziness::parse(&raw).ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!("Invalid fuzziness value: {raw}"),
+        })
     }
 
     fn parse_terms_set(&mut self, _depth: usize) -> QuorixResult<Query> {
@@ -4064,6 +4077,12 @@ impl<'de> QueryParser<'de> {
             let terms = terms.ok_or_else(|| {
                 this.error_at_prev("[terms_set] query requires [terms] parameter")
             })?;
+            if minimum_should_match_field.is_some() && minimum_should_match_script.is_some() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "A field has already been specified. Cannot specify both a field and script"
+                        .to_owned(),
+                });
+            }
             Ok(Query::TermsSet(TermsSetQuery {
                 minimum_should_match_script: minimum_should_match_script.map(
                     |script: ScriptSpec| {
@@ -4636,6 +4655,13 @@ fn escape_wildcard_literal(raw: &str) -> String {
 
 fn coerce_range_string(s: &str) -> RangeValue {
     coerce_range_string_with_format(s, None, None, false)
+}
+
+/// Whether `text` is a date, or date math, that the request `format` reads.
+fn explicit_format_reads(text: &str, format: &str) -> bool {
+    eval_date_math_millis(text, Some(format), false).is_some()
+        || quorix_index::parse_date_format_bounds(text, format).is_some()
+        || parse_date_with_format(text, format).is_some()
 }
 
 fn coerce_range_string_with_format(
