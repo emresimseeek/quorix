@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 pub mod codecs;
+pub mod completion;
 pub mod date;
 mod date_pattern;
 pub mod derived;
@@ -19,6 +20,13 @@ pub use codecs::{
     generate_search_as_you_type_tokens, is_flat_object_ancestor, is_range_field_type,
     parse_date_nanos, parse_semver, quantize_half_float, resolve_field_alias,
     scaled_float_cursor_long, validate_base64_rfc4648,
+};
+
+pub use completion::{
+    CompletionContextDef, CompletionContextKind, CompletionTerm, DEFAULT_GEO_CONTEXT_PRECISION,
+    completion_contexts, completion_max_input_length, completion_term_input,
+    decode_completion_term, encode_completion_term, geohash_bounds, geohash_center, geohash_encode,
+    geohash_levels_for_meters, geohash_neighbors, parse_distance_meters, parse_lat_lon,
 };
 
 pub use date_pattern::{

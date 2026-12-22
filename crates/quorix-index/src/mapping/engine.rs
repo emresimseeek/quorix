@@ -35,6 +35,10 @@ use crate::mapping::codecs::{
     generate_search_as_you_type_tokens, is_range_field_type, quantize_half_float,
     validate_base64_rfc4648,
 };
+use crate::mapping::completion::{
+    CompletionContextDef, CompletionContextKind, completion_contexts, completion_max_input_length,
+    encode_completion_term, geohash_encode, parse_lat_lon,
+};
 use crate::mapping::date::{
     is_default_dynamic_date, parse_date_with_format, parse_dynamic_date_with_formats,
     parse_explicit_date_epoch_millis, parse_explicit_date_str, parse_slash_date,
@@ -485,9 +489,11 @@ impl MappingEngine {
             pending_buf: Vec::new(),
             ignored_fields: Vec::new(),
             current_field_count: mapping.total_field_count(),
+            completions: Vec::new(),
         };
 
         ctx.eval_object_iterative(root_node)?;
+        ctx.finalize_completions()?;
         ctx.finalize_multi_valued();
 
         let discovered_delta = if ctx.staged.is_empty() {
@@ -638,7 +644,20 @@ struct EvalContext<'m, 'r, 's> {
     pending_buf: Vec<u32>,
     ignored_fields: Vec<String>,
     current_field_count: usize,
+    /// Completion inputs of this document, indexed once the whole document has been read.
+    completions: Vec<PendingCompletionField>,
 }
+
+/// Completion inputs collected for one completion field of the current document.
+struct PendingCompletionField {
+    path: String,
+    defs: Vec<CompletionContextDef>,
+    max_len: usize,
+    /// `(input, weight, contexts given inline)`.
+    entries: Vec<PendingCompletionInput>,
+}
+
+type PendingCompletionInput = (String, u32, Vec<(String, String)>);
 
 struct EvalFrame {
     parent_path: Rc<str>,
@@ -918,6 +937,9 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             FieldType::GeoPoint => {
                                 self.emit_geo_point_object(full_path, existing, head)?;
                             }
+                            FieldType::Completion => {
+                                self.emit_completion_object(full_path, existing, head)?;
+                            }
                             FieldType::RankFeatures | FieldType::SparseVector => {
                                 self.validate_and_emit_sparse_object(full_path, existing, head)?;
                             }
@@ -925,8 +947,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             | FieldType::GeoShape
                             | FieldType::XyShape
                             | FieldType::Percolator
-                            | FieldType::Join
-                            | FieldType::Completion => {
+                            | FieldType::Join => {
                                 if existing.indexed || existing.doc_values {
                                     self.record_emitted(
                                         full_path,
@@ -1127,6 +1148,21 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         field: &FieldMapping,
         node: SaxNode,
     ) -> QuorixResult<()> {
+        if field.field_type == FieldType::Completion {
+            return match node {
+                SaxNode::Str(_) => {
+                    let input = self.scalar_as_cow(node).into_owned();
+                    self.add_completion_input(full_path, field, input, 1, Vec::new());
+                    Ok(())
+                }
+                _ => Err(mapper_err(
+                    self.index_name,
+                    format!(
+                        "failed to parse field [{full_path}] of type [completion]: expected text or object"
+                    ),
+                )),
+            };
+        }
         let mut ignored = false;
         let coerced = self.coerce_scalar(full_path, field, node, &mut ignored)?;
         if ignored {
@@ -2350,6 +2386,265 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 ),
             )),
         }
+    }
+
+    fn add_completion_input(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        input: String,
+        weight: u32,
+        inline: Vec<(String, String)>,
+    ) {
+        if !(field.indexed || field.doc_values) {
+            return;
+        }
+        let slot = match self.completions.iter().position(|c| c.path == full_path) {
+            Some(slot) => slot,
+            None => {
+                self.completions.push(PendingCompletionField {
+                    path: full_path.to_owned(),
+                    defs: completion_contexts(field),
+                    max_len: completion_max_input_length(field),
+                    entries: Vec::new(),
+                });
+                self.completions.len() - 1
+            }
+        };
+        self.completions[slot].entries.push((input, weight, inline));
+    }
+
+    /// Parses `{"input": .., "weight": .., "contexts": {..}}` of a completion field.
+    fn emit_completion_object(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        head: u32,
+    ) -> QuorixResult<()> {
+        let defs = completion_contexts(field);
+        let mut inputs: Vec<String> = Vec::new();
+        let mut weight: u32 = 1;
+        let mut inline: Vec<(String, String)> = Vec::new();
+        let mut cursor = head;
+        while cursor != NONE_IDX {
+            let entry = self.scratch.obj_entries[cursor as usize];
+            cursor = entry.next;
+            let key = self.scratch.resolve_str(entry.key, self.raw_str);
+            let node = self.scratch.nodes[entry.value as usize];
+            match key {
+                "input" => match node {
+                    SaxNode::Str(_) => inputs.push(self.scalar_as_cow(node).into_owned()),
+                    SaxNode::Array { head } => {
+                        let mut item = head;
+                        while item != NONE_IDX {
+                            let it = self.scratch.arr_items[item as usize];
+                            item = it.next;
+                            let value = self.scratch.nodes[it.value as usize];
+                            if let SaxNode::Str(_) = value {
+                                inputs.push(self.scalar_as_cow(value).into_owned());
+                            } else {
+                                return Err(mapper_err(
+                                    self.index_name,
+                                    "input array must have string values",
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(mapper_err(
+                            self.index_name,
+                            "input must be a string or array",
+                        ));
+                    }
+                },
+                "weight" => {
+                    let text = self.scalar_as_cow(node);
+                    let parsed = match node {
+                        SaxNode::Str(_) | SaxNode::Number(_) => text.trim().parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    let Some(value) = parsed else {
+                        return Err(mapper_err(
+                            self.index_name,
+                            format!("weight must be an integer, but was [{text}]"),
+                        ));
+                    };
+                    weight = u32::try_from(value)
+                        .ok()
+                        .filter(|w| *w <= i32::MAX as u32)
+                        .ok_or_else(|| {
+                            mapper_err(
+                                self.index_name,
+                                format!(
+                                    "weight must be in the interval [0..2147483647], but was [{value}]"
+                                ),
+                            )
+                        })?;
+                }
+                "contexts" => {
+                    if defs.is_empty() {
+                        return Err(mapper_err(
+                            self.index_name,
+                            format!("contexts field is not supported for field: [{full_path}]"),
+                        ));
+                    }
+                    let SaxNode::Object { head } = node else {
+                        return Err(mapper_err(
+                            self.index_name,
+                            "contexts must be an object or an array",
+                        ));
+                    };
+                    inline = self.parse_inline_completion_contexts(full_path, &defs, head)?;
+                }
+                other => {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "unknown field name [{other}], must be one of [input, weight, contexts]"
+                        ),
+                    ));
+                }
+            }
+        }
+        for input in inputs {
+            self.add_completion_input(full_path, field, input, weight, inline.clone());
+        }
+        Ok(())
+    }
+
+    fn parse_inline_completion_contexts(
+        &self,
+        full_path: &str,
+        defs: &[CompletionContextDef],
+        head: u32,
+    ) -> QuorixResult<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut cursor = head;
+        while cursor != NONE_IDX {
+            let entry = self.scratch.obj_entries[cursor as usize];
+            cursor = entry.next;
+            let name = self.scratch.resolve_str(entry.key, self.raw_str);
+            let Some(def) = defs.iter().find(|d| d.name == name) else {
+                let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+                names.sort_unstable();
+                return Err(mapper_err(
+                    self.index_name,
+                    format!("Unknown context name [{name}], must be one of {names:?}"),
+                ));
+            };
+            match def.kind {
+                CompletionContextKind::Category => {
+                    let mut stack = vec![entry.value];
+                    let mut first = true;
+                    while let Some(idx) = stack.pop() {
+                        let node = self.scratch.nodes[idx as usize];
+                        match node {
+                            SaxNode::Str(_) | SaxNode::Number(_) | SaxNode::Bool(_) => {
+                                out.push((name.to_owned(), self.scalar_as_cow(node).into_owned()));
+                            }
+                            SaxNode::Array { head } if first => {
+                                let mut item = head;
+                                let mut items = Vec::new();
+                                while item != NONE_IDX {
+                                    let it = self.scratch.arr_items[item as usize];
+                                    items.push(it.value);
+                                    item = it.next;
+                                }
+                                items.reverse();
+                                stack.extend(items);
+                            }
+                            _ => {
+                                return Err(mapper_err(
+                                    self.index_name,
+                                    format!(
+                                        "contexts of [{full_path}] must be a string, number or boolean or a list of them"
+                                    ),
+                                ));
+                            }
+                        }
+                        first = false;
+                    }
+                }
+                CompletionContextKind::Geo => {
+                    for (lat, lon) in self.parse_geo_points_node(full_path, entry.value)? {
+                        out.push((
+                            name.to_owned(),
+                            geohash_encode(lat, lon, usize::from(def.precision)),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Indexes the completion inputs of the document: one term per distinct input, carrying the
+    /// weight and the contexts (inline ones plus those read from the `path` fields).
+    fn finalize_completions(&mut self) -> QuorixResult<()> {
+        let fields = std::mem::take(&mut self.completions);
+        for field in fields {
+            // The first entry with the highest weight wins for each distinct input.
+            let mut chosen: Vec<PendingCompletionInput> = Vec::new();
+            for (input, weight, inline) in field.entries {
+                let input: String = input.chars().take(field.max_len).collect();
+                if input.is_empty() {
+                    continue;
+                }
+                match chosen.iter_mut().find(|c| c.0 == input) {
+                    Some(existing) if existing.1 < weight => *existing = (input, weight, inline),
+                    Some(_) => {}
+                    None => chosen.push((input, weight, inline)),
+                }
+            }
+            if chosen.is_empty() {
+                continue;
+            }
+            let mut from_paths: Vec<(String, String)> = Vec::new();
+            for def in &field.defs {
+                let Some(path) = def.path.as_deref() else {
+                    continue;
+                };
+                for emitted in &self.emitted {
+                    if emitted.field_name != path {
+                        continue;
+                    }
+                    let (MappedValue::Keyword(v) | MappedValue::Text(v)) = &emitted.value else {
+                        continue;
+                    };
+                    match def.kind {
+                        CompletionContextKind::Category => {
+                            from_paths.push((def.name.clone(), v.to_string()));
+                        }
+                        CompletionContextKind::Geo => {
+                            if let Some((lat, lon)) = parse_lat_lon(v) {
+                                from_paths.push((
+                                    def.name.clone(),
+                                    geohash_encode(lat, lon, usize::from(def.precision)),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for (input, weight, inline) in chosen {
+                let mut contexts = inline;
+                contexts.extend(from_paths.iter().cloned());
+                contexts.sort();
+                contexts.dedup();
+                if !field.defs.is_empty() && contexts.is_empty() {
+                    return Err(mapper_err(
+                        self.index_name,
+                        format!(
+                            "Contexts are mandatory in context enabled completion field [{}]",
+                            field.path
+                        ),
+                    ));
+                }
+                let term = encode_completion_term(&input, weight, &contexts);
+                self.record_emitted(&field.path, MappedValue::Keyword(Cow::Owned(term)));
+            }
+        }
+        Ok(())
     }
 
     fn record_ignored(&mut self, field_name: &str) {

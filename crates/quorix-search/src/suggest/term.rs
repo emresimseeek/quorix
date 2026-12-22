@@ -337,6 +337,7 @@ pub(crate) fn suggest_single_term(
             id: None,
             index: None,
             payload: None,
+            contexts: None,
         })
         .collect()
 }

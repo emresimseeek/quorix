@@ -11,14 +11,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
-use quorix_index::SegmentReader;
+use quorix_index::{CompletionContextDef, SegmentReader};
 use quorix_query::AnalyzerRegistry;
 use serde::{Deserialize, Serialize};
 
 pub use completion::{
     CategoryContextFilter, CompletionEntry, CompletionFuzzy, CompletionIndex, CompletionRegistry,
-    CompletionSuggestSpec, ContextFilterValue, DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM,
-    GeoContextFilter, GeoPoint,
+    CompletionSuggestSpec, ContextFilterValue, ContextQueryItem, ContextQueryValue,
+    DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM, GeoContextFilter, GeoPoint,
 };
 pub use phrase::{
     CollateOptions, DEFAULT_PHRASE_SIZE, PhraseSuggestSpec, SuggestHighlight,
@@ -53,6 +53,9 @@ pub struct SuggestOption {
     /// Optional payload (`completion` suggester).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<String>,
+    /// Contexts of the suggested input (`completion` suggester on a context-enabled field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contexts: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// Single entry inside a suggester response array (one per input token for `term`, one for
@@ -207,7 +210,8 @@ pub fn suggester_kind(clause: &SuggestClause) -> Option<&'static str> {
 /// Unlike [`execute_suggest`], completion lookups are built on demand from the indexed values of
 /// the segments (see [`CompletionIndex::from_segments`]), so every suggester sees exactly the live,
 /// DLS- and FLS-scoped documents. `segment_indices` names the index owning each segment and
-/// `field_is_mapped` tells whether a field exists in the searched mappings. A field that is
+/// `field_is_mapped` tells whether a field exists in the searched mappings and
+/// `completion_contexts` returns the context definitions of a completion field. A field that is
 /// unmapped or hidden from the caller is treated identically: the term suggester returns empty
 /// options and the phrase and completion suggesters reject the request, so a suggester never
 /// reveals whether a restricted field exists nor any of its terms.
@@ -218,6 +222,7 @@ pub fn execute_search_suggest(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
     field_is_mapped: &dyn Fn(&str) -> bool,
+    completion_contexts: &dyn Fn(&str) -> Vec<CompletionContextDef>,
 ) -> QuorixResult<SuggestResponse> {
     let mut suggest = BTreeMap::new();
     for (name, clause) in &request.suggest {
@@ -257,9 +262,11 @@ pub fn execute_search_suggest(
             if !visible(&spec.field) {
                 return Err(no_mapping(&spec.field));
             }
+            let mut spec = spec.clone();
+            spec.context_defs = completion_contexts(&spec.field);
             vec![execute_completion_clause(
                 clause,
-                spec,
+                &spec,
                 input_text,
                 segments,
                 segment_indices,

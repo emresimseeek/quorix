@@ -10,6 +10,12 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use super::completion::{
+    CompletionContextDef, CompletionContextKind, DEFAULT_GEO_CONTEXT_PRECISION,
+    FIELD_META_COMPLETION_CONTEXTS, FIELD_META_MAX_INPUT_LENGTH,
+    FIELD_META_PRESERVE_POSITION_INCREMENTS, FIELD_META_PRESERVE_SEPARATORS, completion_contexts,
+    geohash_levels_for_meters, parse_distance_meters,
+};
 use super::derived::DerivedFieldSpec;
 use quorix_common::metadata::DynamicTemplate;
 use quorix_common::{
@@ -194,6 +200,103 @@ pub fn field_search_analyzer(field: &FieldMapping) -> Option<&str> {
         .as_ref()
         .and_then(|m| m.get(FIELD_META_SEARCH_ANALYZER))
         .map(String::as_str)
+}
+
+fn completion_flag(field: &FieldMapping, key: &str) -> bool {
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(key))
+        .is_none_or(|v| v != "false")
+}
+
+fn render_completion_contexts(field: &FieldMapping) -> Vec<RenderedContextDef> {
+    completion_contexts(field)
+        .into_iter()
+        .map(|def| RenderedContextDef {
+            name: def.name,
+            kind: match def.kind {
+                CompletionContextKind::Category => "category",
+                CompletionContextKind::Geo => "geo",
+            },
+            precision: (def.kind == CompletionContextKind::Geo).then_some(def.precision),
+            path: def.path,
+        })
+        .collect()
+}
+
+/// Validates the raw `contexts` of a completion field and converts them to definitions.
+fn build_completion_contexts(
+    index_name: &str,
+    full_path: &str,
+    raw: &[RawContextDef],
+) -> QuorixResult<Vec<CompletionContextDef>> {
+    if raw.is_empty() {
+        return Err(mapper_err(
+            index_name,
+            "expected at least one context mapping",
+        ));
+    }
+    let mut out: Vec<CompletionContextDef> = Vec::with_capacity(raw.len());
+    for def in raw {
+        let name = def
+            .name
+            .clone()
+            .ok_or_else(|| mapper_err(index_name, "missing [name] in context mapping"))?;
+        let kind_text = def
+            .kind
+            .as_deref()
+            .ok_or_else(|| mapper_err(index_name, "missing [type] in context mapping"))?;
+        let kind = match kind_text.to_ascii_lowercase().as_str() {
+            "category" => CompletionContextKind::Category,
+            "geo" => CompletionContextKind::Geo,
+            _ => {
+                return Err(mapper_err(
+                    index_name,
+                    format!("unknown context type[{kind_text}]"),
+                ));
+            }
+        };
+        if out.iter().any(|d| d.name == name) {
+            return Err(mapper_err(
+                index_name,
+                format!("mapping for [{full_path}] has several contexts named [{name}]"),
+            ));
+        }
+        let precision = match (&def.precision, kind) {
+            (Some(_), CompletionContextKind::Category) => {
+                return Err(mapper_err(
+                    index_name,
+                    format!("unused attribute [precision] in context [{name}]"),
+                ));
+            }
+            (None, _) => DEFAULT_GEO_CONTEXT_PRECISION,
+            (Some(RawContextPrecision::Level(level)), _) => u8::try_from(*level)
+                .ok()
+                .filter(|l| (1..=12).contains(l))
+                .ok_or_else(|| mapper_err(index_name, "precision must be between 1 and 12"))?,
+            (Some(RawContextPrecision::Meters(m)), _) => geohash_levels_for_meters(*m),
+            (Some(RawContextPrecision::Text(t)), _) => {
+                geohash_levels_for_meters(parse_distance_meters(t).ok_or_else(|| {
+                    mapper_err(
+                        index_name,
+                        format!("invalid precision [{t}] in context [{name}]"),
+                    )
+                })?)
+            }
+        };
+        out.push(CompletionContextDef {
+            name,
+            kind,
+            path: def.path.clone(),
+            precision: if kind == CompletionContextKind::Geo {
+                precision
+            } else {
+                0
+            },
+        });
+    }
+    Ok(out)
 }
 
 fn is_reserved_meta_key(key: &str) -> bool {
@@ -561,6 +664,63 @@ struct RawFieldDef {
     compression_level: Option<String>,
     #[serde(default)]
     method: Option<RawKnnMethodDef>,
+    #[serde(default, deserialize_with = "deserialize_opt_contexts")]
+    contexts: Option<Vec<RawContextDef>>,
+    #[serde(default)]
+    preserve_separators: Option<bool>,
+    #[serde(default)]
+    preserve_position_increments: Option<bool>,
+    #[serde(default, alias = "max_input_len")]
+    max_input_length: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContextDef {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    precision: Option<RawContextPrecision>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawContextPrecision {
+    Level(i64),
+    Meters(f64),
+    Text(String),
+}
+
+fn deserialize_opt_contexts<'de, D>(deserializer: D) -> Result<Option<Vec<RawContextDef>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(RawContextDef),
+        Many(Vec<RawContextDef>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => None,
+        Some(OneOrMany::One(one)) => Some(vec![one]),
+        Some(OneOrMany::Many(many)) => Some(many),
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct RenderedContextDef {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precision: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -661,6 +821,14 @@ struct RenderedFieldDef<'a> {
     null_value: Option<RenderedNullValue<'a>>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     copy_to: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preserve_separators: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preserve_position_increments: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_input_length: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    contexts: Vec<RenderedContextDef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dimension: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1045,6 +1213,10 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             meta: filtered_meta(field),
             null_value: None,
             copy_to: &[],
+            preserve_separators: None,
+            preserve_position_increments: None,
+            max_input_length: None,
+            contexts: Vec::new(),
             dimension: None,
             data_type: None,
             space_type: None,
@@ -1116,6 +1288,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         }
         None => (None, None, None, None, None, None),
     };
+    let is_completion = field.field_type == FieldType::Completion;
     RenderedFieldDef {
         field_type: Some(field.field_type.as_str()),
         dynamic: None,
@@ -1129,7 +1302,11 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         max_shingle_size: (field.field_type == FieldType::SearchAsYouType).then_some(3),
         store: (field.stored || field.store == Some(true)).then_some(true),
         ignore_above: field.ignore_above,
-        analyzer: field.analyzer.as_deref(),
+        analyzer: if is_completion {
+            Some(field.analyzer.as_deref().unwrap_or("simple"))
+        } else {
+            field.analyzer.as_deref()
+        },
         normalizer: field_normalizer(field),
         term_vector: field_term_vector(field),
         date_format: field_date_format(field),
@@ -1142,6 +1319,17 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         meta: filtered_meta(field),
         null_value: render_null_value(field),
         copy_to: field.copy_to.as_slice(),
+        preserve_separators: is_completion
+            .then(|| completion_flag(field, FIELD_META_PRESERVE_SEPARATORS)),
+        preserve_position_increments: is_completion
+            .then(|| completion_flag(field, FIELD_META_PRESERVE_POSITION_INCREMENTS)),
+        max_input_length: is_completion
+            .then(|| super::completion::completion_max_input_length(field)),
+        contexts: if is_completion {
+            render_completion_contexts(field)
+        } else {
+            Vec::new()
+        },
         dimension,
         data_type,
         space_type,
@@ -1468,7 +1656,12 @@ fn build_field_mapping(
 
     if let Some(analyzer) = raw.analyzer {
         if let Some(ex) = existing {
-            let effective = ex.analyzer.as_deref().unwrap_or("standard");
+            let default_analyzer = if field_type == FieldType::Completion {
+                "simple"
+            } else {
+                "standard"
+            };
+            let effective = ex.analyzer.as_deref().unwrap_or(default_analyzer);
             if effective != analyzer {
                 return Err(mapper_err(
                     index_name,
@@ -1479,6 +1672,61 @@ fn build_field_mapping(
             }
         }
         field.analyzer = Some(analyzer);
+    }
+
+    if field_type == FieldType::Completion {
+        let contexts_json = match raw.contexts.as_deref() {
+            Some(raw_contexts) => Some(
+                serde_json::to_string(&build_completion_contexts(
+                    index_name,
+                    full_path,
+                    raw_contexts,
+                )?)
+                .map_err(|e| mapper_err(index_name, e.to_string()))?,
+            ),
+            None => None,
+        };
+        let separators = raw
+            .preserve_separators
+            .filter(|v| !v)
+            .map(|_| "false".to_owned());
+        let increments = raw
+            .preserve_position_increments
+            .filter(|v| !v)
+            .map(|_| "false".to_owned());
+        let max_len = match raw.max_input_length {
+            Some(v) if v <= 0 => {
+                return Err(mapper_err(
+                    index_name,
+                    format!("[max_input_length] must be > 0 but was [{v}]"),
+                ));
+            }
+            Some(v) if v as usize != super::completion::DEFAULT_MAX_INPUT_LENGTH => {
+                Some(v.to_string())
+            }
+            _ => None,
+        };
+        for (key, value) in [
+            (FIELD_META_COMPLETION_CONTEXTS, contexts_json),
+            (FIELD_META_PRESERVE_SEPARATORS, separators),
+            (FIELD_META_PRESERVE_POSITION_INCREMENTS, increments),
+            (FIELD_META_MAX_INPUT_LENGTH, max_len),
+        ] {
+            if let Some(value) = value {
+                if key == FIELD_META_COMPLETION_CONTEXTS
+                    && let Some(old) = field.meta.as_ref().and_then(|m| m.get(key))
+                    && *old != value
+                {
+                    return Err(mapper_err(
+                        index_name,
+                        format!(
+                            "Cannot update parameter [contexts] from [{old}] to [{value}] on field [{full_path}]"
+                        ),
+                    ));
+                }
+                set_meta_value(&mut field, key, Some(&value));
+            }
+        }
     }
 
     // Persist normalizer / date format / search_analyzer in reserved meta keys.
@@ -1814,10 +2062,32 @@ fn validate_field_parameters(
         }
     }
 
+    if field_type != FieldType::Completion {
+        for (present, param) in [
+            (raw.contexts.is_some(), "contexts"),
+            (raw.preserve_separators.is_some(), "preserve_separators"),
+            (
+                raw.preserve_position_increments.is_some(),
+                "preserve_position_increments",
+            ),
+            (raw.max_input_length.is_some(), "max_input_length"),
+        ] {
+            if present {
+                return Err(mapper_err(
+                    index_name,
+                    format!(
+                        "mapping parameter [{param}] is only allowed on completion fields, not [{field_type}] field [{full_path}]"
+                    ),
+                ));
+            }
+        }
+    }
+
     if let Some(analyzer) = raw.analyzer.as_deref() {
         if !matches!(
             field_type,
-            FieldType::Text
+            FieldType::Completion
+                | FieldType::Text
                 | FieldType::MatchOnlyText
                 | FieldType::SearchAsYouType
                 | FieldType::TokenCount

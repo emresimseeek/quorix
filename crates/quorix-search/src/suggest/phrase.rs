@@ -400,6 +400,7 @@ pub fn execute_phrase_suggest(
             id: None,
             index: None,
             payload: None,
+            contexts: None,
         });
         if options.len() >= spec.size {
             break;

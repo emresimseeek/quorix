@@ -248,6 +248,7 @@ fn completion_exact_fuzzy_weights_and_skip_duplicates() {
             transpositions: true,
             min_length: 3,
             prefix_length: 1,
+            unicode_aware: false,
         });
     let res_fuzzy = index
         .suggest("ruztac", &spec_fuzzy, &segments, &sec)
@@ -734,6 +735,7 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
     let labels = vec!["idx".to_owned()];
     let analyzers = AnalyzerRegistry::with_builtins();
     let mapped = |field: &str| field == "body";
+    let no_contexts = |_: &str| Vec::new();
     let request = search_suggest_request(
         r#"{
             "by_prefix": {"prefix": "pu", "completion": {"field": "body"}},
@@ -744,8 +746,16 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
     );
 
     let sec = SecurityContext::unrestricted();
-    let out = execute_search_suggest(&request, &segments, &labels, &analyzers, &sec, &mapped)
-        .expect("suggest");
+    let out = execute_search_suggest(
+        &request,
+        &segments,
+        &labels,
+        &analyzers,
+        &sec,
+        &mapped,
+        &no_contexts,
+    )
+    .expect("suggest");
     let prefix = &out.suggest["by_prefix"][0].options;
     assert_eq!(prefix.len(), 1);
     assert_eq!(prefix[0].text, "public");
@@ -767,8 +777,16 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         raw_query_json: r#"{"term":{"public":true}}"#.to_owned(),
         has_user_substitution: false,
     });
-    let out = execute_search_suggest(&request, &segments, &labels, &analyzers, &dls_sec, &mapped)
-        .expect("dls suggest");
+    let out = execute_search_suggest(
+        &request,
+        &segments,
+        &labels,
+        &analyzers,
+        &dls_sec,
+        &mapped,
+        &no_contexts,
+    )
+    .expect("dls suggest");
     assert!(
         out.suggest["hidden"][0].options.is_empty(),
         "DLS hidden doc must not leak"
@@ -780,7 +798,13 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
     let term_only =
         search_suggest_request(r#"{"typo": {"text": "publik", "term": {"field": "body"}}}"#);
     let out = execute_search_suggest(
-        &term_only, &segments, &labels, &analyzers, &fls_sec, &mapped,
+        &term_only,
+        &segments,
+        &labels,
+        &analyzers,
+        &fls_sec,
+        &mapped,
+        &no_contexts,
     )
     .expect("fls term");
     assert!(out.suggest["typo"][0].options.is_empty());
@@ -793,10 +817,105 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         &analyzers,
         &fls_sec,
         &mapped,
+        &no_contexts,
     )
     .expect_err("fls completion");
     assert!(matches!(
         err,
         quorix_common::QuorixError::IllegalArgument { .. }
     ));
+}
+
+#[test]
+fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
+    use quorix_index::{CompletionContextDef, CompletionContextKind, encode_completion_term};
+
+    let ctx = |value: &str| vec![("p".to_owned(), value.to_owned())];
+    let owned: Vec<(String, String)> = (0..4)
+        .map(|i| {
+            (
+                format!("d{i}"),
+                encode_completion_term(
+                    &format!("fox {i}"),
+                    i,
+                    &ctx(if i % 2 == 0 { "a" } else { "b" }),
+                ),
+            )
+        })
+        .collect();
+    let docs: Vec<(&str, Vec<&str>)> = owned
+        .iter()
+        .map(|(id, term)| (id.as_str(), vec![term.as_str()]))
+        .collect();
+    let docs_ref: Vec<(&str, &[&str])> = docs.iter().map(|(i, t)| (*i, t.as_slice())).collect();
+    let segments = vec![build_text_segment(120, &docs_ref, &[])];
+    let labels = vec!["idx".to_owned()];
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let mapped = |field: &str| field == "body";
+    let defs = |_: &str| {
+        vec![CompletionContextDef {
+            name: "p".to_owned(),
+            kind: CompletionContextKind::Category,
+            path: None,
+            precision: 0,
+        }]
+    };
+    let sec = SecurityContext::unrestricted();
+
+    let run = |json: &str| {
+        execute_search_suggest(
+            &search_suggest_request(json),
+            &segments,
+            &labels,
+            &analyzers,
+            &sec,
+            &mapped,
+            &defs,
+        )
+    };
+
+    let out = run(r#"{"s":{"prefix":"fo","completion":{"field":"body","contexts":{"p":["a"]}}}}"#)
+        .expect("category");
+    let options = &out.suggest["s"][0].options;
+    let texts: Vec<&str> = options.iter().map(|o| o.text.as_str()).collect();
+    assert_eq!(texts, vec!["fox 2", "fox 0"]);
+    assert_eq!(options[0].score, 2.0);
+    assert_eq!(
+        options[0].contexts.as_ref().expect("contexts")["p"],
+        vec!["a"]
+    );
+
+    // Boosts multiply the weight.
+    let out = run(
+        r#"{"s":{"prefix":"fo","completion":{"field":"body","contexts":{"p":[{"context":"b","boost":3},{"context":"a"}]}}}}"#,
+    )
+    .expect("boost");
+    let scores: Vec<(String, f32)> = out.suggest["s"][0]
+        .options
+        .iter()
+        .map(|o| (o.text.clone(), o.score))
+        .collect();
+    assert_eq!(
+        scores,
+        vec![
+            ("fox 3".to_owned(), 9.0),
+            ("fox 1".to_owned(), 3.0),
+            ("fox 2".to_owned(), 2.0),
+            ("fox 0".to_owned(), 0.0)
+        ]
+    );
+
+    // Prefix clause matches longer context values only when asked to.
+    let out = run(
+        r#"{"s":{"prefix":"fo","completion":{"field":"body","contexts":{"p":[{"context":"","prefix":true}]}}}}"#,
+    )
+    .expect("prefix");
+    assert_eq!(out.suggest["s"][0].options.len(), 4);
+
+    let err = run(r#"{"s":{"prefix":"fo","completion":{"field":"body"}}}"#)
+        .expect_err("contexts are mandatory");
+    assert!(
+        err.to_string()
+            .contains("Missing mandatory contexts in context query")
+    );
 }

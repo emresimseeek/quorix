@@ -14,7 +14,11 @@ use std::sync::Arc;
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use hashbrown::{HashMap, HashSet};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
-use quorix_index::{NO_MORE_DOCS, SegmentReader};
+use quorix_index::{
+    CompletionContextDef, CompletionContextKind, NO_MORE_DOCS, SegmentReader,
+    decode_completion_term, geohash_center, geohash_encode, geohash_levels_for_meters,
+    geohash_neighbors, parse_distance_meters, parse_lat_lon,
+};
 use quorix_query::bounded_edit_distance;
 use serde::{Deserialize, Serialize};
 
@@ -68,8 +72,11 @@ impl GeoPoint {
 /// Fuzziness parameters for `completion` suggester lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionFuzzy {
-    /// Maximum edit distance (`0..=2`).
-    #[serde(default = "default_fuzziness")]
+    /// Maximum edit distance (`0..=2`), or [`FUZZINESS_AUTO`] to derive it from the input length.
+    #[serde(
+        default = "default_fuzziness",
+        deserialize_with = "deserialize_fuzziness"
+    )]
     pub fuzziness: usize,
     /// Treat adjacent character swaps as 1 edit (Damerau-Levenshtein).
     #[serde(default = "default_true")]
@@ -80,6 +87,49 @@ pub struct CompletionFuzzy {
     /// Exact leading character count that must match before edits are allowed.
     #[serde(default = "default_prefix_length")]
     pub prefix_length: usize,
+    /// Measure edit distance in Unicode code points instead of bytes (accepted; code points are
+    /// always used).
+    #[serde(default)]
+    pub unicode_aware: bool,
+}
+
+/// Marker value of [`CompletionFuzzy::fuzziness`] for `"AUTO"`.
+pub const FUZZINESS_AUTO: usize = usize::MAX;
+
+impl CompletionFuzzy {
+    /// Edit distance allowed for an input of `len` characters.
+    #[must_use]
+    pub fn edits_for(&self, len: usize) -> usize {
+        if self.fuzziness == FUZZINESS_AUTO {
+            match len {
+                0..=2 => 0,
+                3..=5 => 1,
+                _ => 2,
+            }
+        } else {
+            self.fuzziness.min(2)
+        }
+    }
+}
+
+fn deserialize_fuzziness<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Edits(usize),
+        Text(String),
+    }
+    match Raw::deserialize(deserializer)? {
+        Raw::Edits(n) => Ok(n),
+        Raw::Text(t) if t.to_ascii_uppercase().starts_with("AUTO") => Ok(FUZZINESS_AUTO),
+        Raw::Text(t) => t
+            .trim()
+            .parse()
+            .map_err(|_| serde::de::Error::custom(format!("unsupported fuzziness [{t}]"))),
+    }
 }
 
 const fn default_fuzziness() -> usize {
@@ -102,6 +152,7 @@ impl Default for CompletionFuzzy {
             transpositions: true,
             min_length: 3,
             prefix_length: 1,
+            unicode_aware: false,
         }
     }
 }
@@ -173,17 +224,166 @@ impl GeoContextFilter {
     }
 }
 
+/// Value of one context clause of a request: a string, or a point for geo contexts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ContextQueryValue {
+    /// Category value, or a geohash / `lat,lon` string for geo contexts.
+    Text(String),
+    /// Geo point.
+    Point {
+        /// Latitude in degrees.
+        lat: f64,
+        /// Longitude in degrees.
+        lon: f64,
+    },
+}
+
+/// One clause of a `contexts` request entry, interpreted against the mapping at lookup time.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ContextQueryItem {
+    /// Context value.
+    pub context: ContextQueryValue,
+    /// Integer score multiplier (default `1`).
+    pub boost: i64,
+    /// Match context values that start with the given one (category contexts).
+    pub prefix: bool,
+    /// Geohash precision of the clause (geo contexts).
+    pub precision: Option<u8>,
+    /// Geohash lengths whose neighbouring cells match too (geo contexts).
+    pub neighbours: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawQueryValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Point { lat: f64, lon: f64 },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPrecision {
+    Level(i64),
+    Text(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQueryItem {
+    context: Option<RawQueryValue>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    boost: Option<i64>,
+    prefix: Option<bool>,
+    precision: Option<RawPrecision>,
+    neighbours: Option<Vec<RawPrecision>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawQueryEntry {
+    Item(RawQueryItem),
+    Scalar(RawQueryValue),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawQueryList {
+    Many(Vec<RawQueryEntry>),
+    One(RawQueryEntry),
+}
+
+fn precision_level(raw: RawPrecision) -> Result<u8, String> {
+    let level = match raw {
+        RawPrecision::Level(l) => l,
+        RawPrecision::Text(t) => {
+            let meters =
+                parse_distance_meters(&t).ok_or_else(|| format!("invalid precision [{t}]"))?;
+            i64::from(geohash_levels_for_meters(meters))
+        }
+    };
+    u8::try_from(level)
+        .ok()
+        .filter(|l| (1..=12).contains(l))
+        .ok_or_else(|| "precision must be between 1 and 12".to_owned())
+}
+
+fn convert_query_entry(entry: RawQueryEntry) -> Result<ContextQueryItem, String> {
+    let plain = |value: RawQueryValue| match value {
+        RawQueryValue::Bool(b) => ContextQueryValue::Text(b.to_string()),
+        RawQueryValue::Int(i) => ContextQueryValue::Text(i.to_string()),
+        RawQueryValue::Float(f) => ContextQueryValue::Text(f.to_string()),
+        RawQueryValue::Text(t) => ContextQueryValue::Text(t),
+        RawQueryValue::Point { lat, lon } => ContextQueryValue::Point { lat, lon },
+    };
+    match entry {
+        RawQueryEntry::Scalar(value) => Ok(ContextQueryItem {
+            context: plain(value),
+            boost: 1,
+            prefix: false,
+            precision: None,
+            neighbours: Vec::new(),
+        }),
+        RawQueryEntry::Item(item) => {
+            let context = match (item.context, item.lat, item.lon) {
+                (Some(value), _, _) => plain(value),
+                (None, Some(lat), Some(lon)) => ContextQueryValue::Point { lat, lon },
+                _ => return Err("context clause requires a [context] value".to_owned()),
+            };
+            let boost = item.boost.unwrap_or(1);
+            if boost <= 0 {
+                return Err("boost must be greater than 0".to_owned());
+            }
+            let precision = item.precision.map(precision_level).transpose()?;
+            let neighbours = item
+                .neighbours
+                .unwrap_or_default()
+                .into_iter()
+                .map(precision_level)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ContextQueryItem {
+                context,
+                boost,
+                prefix: item.prefix.unwrap_or(false),
+                precision,
+                neighbours,
+            })
+        }
+    }
+}
+
 /// Context filter values for a `completion` request.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(untagged)]
 pub enum ContextFilterValue {
     /// No filter values.
     #[default]
     Empty,
+    /// Clauses parsed from a request, interpreted against the field mapping.
+    Queries(Vec<ContextQueryItem>),
     /// One or more category filters.
     Categories(Vec<CategoryContextFilter>),
     /// One or more geo filters.
     Geo(Vec<GeoContextFilter>),
+}
+
+impl<'de> Deserialize<'de> for ContextFilterValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = match RawQueryList::deserialize(deserializer)? {
+            RawQueryList::Many(many) => many,
+            RawQueryList::One(one) => vec![one],
+        };
+        let items = entries
+            .into_iter()
+            .map(convert_query_entry)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self::Queries(items))
+    }
 }
 
 /// Request specification for an OpenSearch `completion` suggester.
@@ -203,6 +403,9 @@ pub struct CompletionSuggestSpec {
     /// Optional named context filters (`category` or `geo`).
     #[serde(default)]
     pub contexts: BTreeMap<String, ContextFilterValue>,
+    /// Context definitions of the field mapping, filled in by the caller before the lookup.
+    #[serde(skip)]
+    pub context_defs: Vec<CompletionContextDef>,
 }
 
 const fn default_completion_size() -> usize {
@@ -219,6 +422,7 @@ impl CompletionSuggestSpec {
             skip_duplicates: false,
             fuzzy: None,
             contexts: BTreeMap::new(),
+            context_defs: Vec::new(),
         }
     }
 
@@ -287,6 +491,8 @@ pub struct CompletionEntry {
     pub category_contexts: BTreeMap<String, Vec<String>>,
     /// Optional named geo contexts (`context_name -> points`).
     pub geo_contexts: BTreeMap<String, Vec<GeoPoint>>,
+    /// Contexts read from the indexed term (`context name -> values`).
+    pub term_contexts: BTreeMap<String, Vec<String>>,
     /// Optional payload serialized alongside the suggestion.
     pub payload: Option<String>,
     /// Name of the index owning the backing document, when known.
@@ -314,6 +520,7 @@ impl CompletionEntry {
             doc_id,
             category_contexts: BTreeMap::new(),
             geo_contexts: BTreeMap::new(),
+            term_contexts: BTreeMap::new(),
             payload: None,
             index_name: None,
         }
@@ -451,10 +658,19 @@ impl CompletionIndex {
                 let Ok(term) = std::str::from_utf8(term_bytes) else {
                     continue;
                 };
-                if !term_filter(term) {
+                let decoded = decode_completion_term(term);
+                if !term_filter(decoded.input) {
                     continue;
                 }
-                let term = term.to_owned();
+                let input = decoded.input.to_owned();
+                let weight = u64::from(decoded.weight);
+                let mut term_contexts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (name, value) in &decoded.contexts {
+                    term_contexts
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .push((*value).to_owned());
+                }
                 let mut cursor = postings.open_cursor_from_term_meta(&meta).map_err(|e| {
                     QuorixError::Internal {
                         reason: format!("failed to open completion postings for [{field}]: {e}"),
@@ -475,8 +691,14 @@ impl CompletionIndex {
                         });
                     }
                     // The `_id` is resolved later, only for the options that are returned.
-                    let mut entry =
-                        CompletionEntry::new(term.clone(), 1, segment_index, doc_id, String::new());
+                    let mut entry = CompletionEntry::new(
+                        input.clone(),
+                        weight,
+                        segment_index,
+                        doc_id,
+                        String::new(),
+                    );
+                    entry.term_contexts.clone_from(&term_contexts);
                     entry.index_name = segment_indices.get(segment_index).cloned();
                     entries.push(entry);
                 }
@@ -512,6 +734,8 @@ impl CompletionIndex {
             });
         }
 
+        let matchers = self.build_context_matchers(spec)?;
+        let matchers = matchers.as_deref();
         let q_lower = prefix.to_lowercase();
         let q_chars: Vec<char> = q_lower.chars().collect();
         let mut candidates: Vec<(usize, f32, usize)> = Vec::new(); // (entry_idx, score, edit_dist)
@@ -532,8 +756,8 @@ impl CompletionIndex {
             if let Some(bucket) = self.buckets.get(bucket_id as usize) {
                 for &entry_idx in bucket {
                     if seen_entries.insert(entry_idx)
-                        && let Some(score) =
-                            self.score_candidate(entry_idx, 0, &q_chars, spec, segments, sec)
+                        && let Some(score) = self
+                            .score_candidate(entry_idx, 0, &q_chars, spec, matchers, segments, sec)
                     {
                         candidates.push((entry_idx, score, 0));
                     }
@@ -543,7 +767,7 @@ impl CompletionIndex {
 
         // 2. Fuzzy prefix scan when configured and input meets `min_length`.
         if let Some(ref fuzzy) = spec.fuzzy {
-            let max_edits = fuzzy.fuzziness.min(2);
+            let max_edits = fuzzy.edits_for(q_chars.len());
             if max_edits > 0 && q_chars.len() >= fuzzy.min_length {
                 let pfx_len = fuzzy.prefix_length.min(q_chars.len());
                 let fixed_prefix: String = q_chars[..pfx_len].iter().collect();
@@ -574,8 +798,9 @@ impl CompletionIndex {
                     {
                         for &entry_idx in bucket {
                             if seen_entries.insert(entry_idx)
-                                && let Some(score) = self
-                                    .score_candidate(entry_idx, d, &q_chars, spec, segments, sec)
+                                && let Some(score) = self.score_candidate(
+                                    entry_idx, d, &q_chars, spec, matchers, segments, sec,
+                                )
                             {
                                 candidates.push((entry_idx, score, d));
                             }
@@ -612,6 +837,17 @@ impl CompletionIndex {
                 id: Some(entry.doc_id_str.clone()),
                 index: entry.index_name.clone(),
                 payload: entry.payload.clone(),
+                contexts: (!entry.term_contexts.is_empty()).then(|| {
+                    entry
+                        .term_contexts
+                        .iter()
+                        .map(|(name, values)| {
+                            let mut values = values.clone();
+                            values.sort();
+                            (name.clone(), values)
+                        })
+                        .collect()
+                }),
             });
             if options.len() >= spec.size {
                 break;
@@ -678,12 +914,47 @@ impl CompletionIndex {
         }
     }
 
+    /// Resolves the request contexts against the mapping definitions. `None` when the field has
+    /// no context mapping.
+    fn build_context_matchers(
+        &self,
+        spec: &CompletionSuggestSpec,
+    ) -> QuorixResult<Option<Vec<ContextMatcher>>> {
+        if spec.context_defs.is_empty() {
+            return Ok(None);
+        }
+        let mut matchers = Vec::new();
+        for def in &spec.context_defs {
+            let Some(ContextFilterValue::Queries(items)) = spec.contexts.get(&def.name) else {
+                continue;
+            };
+            let mut values = Vec::new();
+            for item in items {
+                resolve_context_item(def, item, &mut values)?;
+            }
+            if !values.is_empty() {
+                matchers.push(ContextMatcher {
+                    name: def.name.clone(),
+                    values,
+                });
+            }
+        }
+        if matchers.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Missing mandatory contexts in context query".to_owned(),
+            });
+        }
+        Ok(Some(matchers))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn score_candidate(
         &self,
         entry_idx: usize,
         edit_dist: usize,
         q_chars: &[char],
         spec: &CompletionSuggestSpec,
+        matchers: Option<&[ContextMatcher]>,
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> Option<f32> {
@@ -707,6 +978,22 @@ impl CompletionIndex {
 
         // Apply context filtering & accumulate boost multiplier.
         let mut context_boost = 1.0_f32;
+        if let Some(matchers) = matchers {
+            let mut best: Option<f32> = None;
+            for matcher in matchers {
+                let Some(values) = entry.term_contexts.get(&matcher.name) else {
+                    continue;
+                };
+                for value in values {
+                    for (wanted, boost, prefix) in &matcher.values {
+                        if value == wanted || (*prefix && value.starts_with(wanted.as_str())) {
+                            best = Some(best.map_or(*boost, |b| b.max(*boost)));
+                        }
+                    }
+                }
+            }
+            context_boost *= best?;
+        }
         for (ctx_name, filter_val) in &spec.contexts {
             match filter_val {
                 ContextFilterValue::Empty => {}
@@ -741,7 +1028,7 @@ impl CompletionIndex {
             }
         }
 
-        let base_weight = entry.weight.max(1) as f32;
+        let base_weight = entry.weight as f32;
         let distance_penalty = if edit_dist == 0 {
             1.0_f32
         } else {
@@ -750,6 +1037,74 @@ impl CompletionIndex {
         };
         Some(base_weight * context_boost * distance_penalty)
     }
+}
+
+/// Request contexts of one context mapping: `(value, boost, prefix)` triples.
+#[derive(Debug)]
+struct ContextMatcher {
+    name: String,
+    values: Vec<(String, f32, bool)>,
+}
+
+fn resolve_context_item(
+    def: &CompletionContextDef,
+    item: &ContextQueryItem,
+    out: &mut Vec<(String, f32, bool)>,
+) -> QuorixResult<()> {
+    let boost = item.boost as f32;
+    match def.kind {
+        CompletionContextKind::Category => match &item.context {
+            ContextQueryValue::Text(text) => out.push((text.clone(), boost, item.prefix)),
+            ContextQueryValue::Point { .. } => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "category context [{}] must be a string, number or boolean",
+                        def.name
+                    ),
+                });
+            }
+        },
+        CompletionContextKind::Geo => {
+            let point = match &item.context {
+                ContextQueryValue::Point { lat, lon } => Some((*lat, *lon)),
+                ContextQueryValue::Text(text) => {
+                    parse_lat_lon(text).or_else(|| geohash_center(text))
+                }
+            };
+            let Some((lat, lon)) = point
+                .filter(|(la, lo)| (-90.0..=90.0).contains(la) && (-180.0..=180.0).contains(lo))
+            else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("invalid geo point for context [{}]", def.name),
+                });
+            };
+            let mapped = usize::from(def.precision);
+            let precision = mapped.min(usize::from(item.precision.unwrap_or(12)));
+            let hash = geohash_encode(lat, lon, precision);
+            let mut locations = vec![hash.clone()];
+            if item.neighbours.is_empty() {
+                if hash.len() == mapped {
+                    locations.extend(geohash_neighbors(&hash));
+                }
+            } else {
+                for &n in &item.neighbours {
+                    let n = usize::from(n);
+                    if n < hash.len() {
+                        let cell = hash[..n].to_owned();
+                        locations.extend(geohash_neighbors(&cell));
+                        locations.push(cell);
+                    }
+                }
+            }
+            locations.sort();
+            locations.dedup();
+            for location in locations {
+                let prefix = location.len() < mapped;
+                out.push((location, boost, prefix));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Computes the minimum bounded edit distance between `query` and any prefix of `candidate`.

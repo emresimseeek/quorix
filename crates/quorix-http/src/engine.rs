@@ -8776,6 +8776,7 @@ impl SingleNodeEngine {
             &analyzers,
             sec,
             &|field| self.field_type_for_targets(targets, field).is_some(),
+            &|field| self.completion_contexts_for_targets(targets, field),
         )?;
         let mut out = Vec::with_capacity(256);
         out.push(b'{');
@@ -8851,6 +8852,24 @@ impl SingleNodeEngine {
             {
                 out.extend_from_slice(b",\"_source\":");
                 out.extend_from_slice(&doc.source);
+            }
+            if let Some(contexts) = &option.contexts {
+                out.extend_from_slice(b",\"contexts\":{");
+                for (i, (name, values)) in contexts.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str(out, name);
+                    out.extend_from_slice(b":[");
+                    for (j, value) in values.iter().enumerate() {
+                        if j > 0 {
+                            out.push(b',');
+                        }
+                        write_json_str(out, value);
+                    }
+                    out.push(b']');
+                }
+                out.push(b'}');
             }
         } else {
             if let Some(highlighted) = &option.highlighted {
@@ -9204,6 +9223,25 @@ impl SingleNodeEngine {
             }
         }
         None
+    }
+
+    /// Context definitions of the completion field `field` in the first target that maps it.
+    fn completion_contexts_for_targets(
+        &self,
+        targets: &[String],
+        field: &str,
+    ) -> Vec<quorix_index::CompletionContextDef> {
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        for name in targets {
+            let Some(shard) = indices.get(name) else {
+                continue;
+            };
+            let state = Self::lock(shard);
+            if let Some(fm) = state.metadata.mapping.get_field_path(field) {
+                return quorix_index::completion_contexts(fm);
+            }
+        }
+        Vec::new()
     }
 
     /// Executes `_count` across `targets`.

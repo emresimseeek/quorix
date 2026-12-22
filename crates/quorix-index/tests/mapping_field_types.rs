@@ -360,3 +360,88 @@ fn specialized_codecs_and_unsigned_long_precision() {
             .is_err()
     );
 }
+
+fn completion_terms(prepared: &quorix_index::PreparedDocument<'_>, field: &str) -> Vec<String> {
+    prepared
+        .fields
+        .iter()
+        .filter(|f| f.field_name == field)
+        .filter_map(|f| match &f.value {
+            MappedValue::Keyword(k) => Some(k.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn completion_inputs_weights_and_contexts_are_indexed_as_terms() {
+    let mapping = parse_mapping_body(
+        "c_idx",
+        br#"{"properties":{
+            "cw":{"type":"completion"},
+            "cat":{"type":"keyword"},
+            "c":{"type":"completion","contexts":[
+                {"name":"p","type":"category"},
+                {"name":"from_doc","type":"category","path":"cat"},
+                {"name":"g","type":"geo","precision":4}]}}}"#,
+    )
+    .expect("mapping");
+    let engine = MappingEngine::new();
+
+    let doc = br#"{"cw":[{"input":["fox 1","dog 1"],"weight":"9"},"plain"]}"#;
+    let prepared = engine
+        .prepare_document("c_idx", &mapping, 0, doc)
+        .expect("prepare");
+    let terms = completion_terms(&prepared, "cw");
+    assert_eq!(terms.len(), 3);
+    assert!(terms.contains(&"plain".to_owned()));
+    let decoded = quorix_index::decode_completion_term(&terms[0]);
+    assert_eq!(decoded.weight, 9);
+
+    let doc = br#"{"cat":"k","c":{"input":"fox","weight":3,"contexts":{"p":["a"],"g":{"lat":41.0,"lon":29.0}}}}"#;
+    let prepared = engine
+        .prepare_document("c_idx", &mapping, 0, doc)
+        .expect("prepare");
+    let terms = completion_terms(&prepared, "c");
+    let decoded = quorix_index::decode_completion_term(&terms[0]);
+    assert_eq!(decoded.input, "fox");
+    assert_eq!(decoded.weight, 3);
+    assert!(decoded.contexts.contains(&("p", "a")));
+    assert!(decoded.contexts.contains(&("from_doc", "k")));
+    assert!(
+        decoded
+            .contexts
+            .iter()
+            .any(|(n, v)| *n == "g" && v.len() == 4)
+    );
+
+    // A context-enabled field needs at least one context.
+    let err = engine
+        .prepare_document("c_idx", &mapping, 0, br#"{"c":"fox"}"#)
+        .expect_err("contexts are mandatory");
+    assert!(err.to_string().contains("Contexts are mandatory"));
+}
+
+#[test]
+fn completion_mapping_renders_default_parameters_and_contexts() {
+    let mapping = parse_mapping_body(
+        "c_idx",
+        br#"{"properties":{
+            "a":{"type":"completion"},
+            "b":{"type":"completion","preserve_separators":false,"max_input_length":10,
+                 "contexts":[{"name":"p","type":"category","path":"x"},{"name":"g","type":"geo"}]}}}"#,
+    )
+    .expect("mapping");
+    let json: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&mapping).expect("render")).expect("json");
+    let a = &json["properties"]["a"];
+    assert_eq!(a["analyzer"], "simple");
+    assert_eq!(a["preserve_separators"], true);
+    assert_eq!(a["preserve_position_increments"], true);
+    assert_eq!(a["max_input_length"], 50);
+    let b = &json["properties"]["b"];
+    assert_eq!(b["preserve_separators"], false);
+    assert_eq!(b["max_input_length"], 10);
+    assert_eq!(b["contexts"][0]["path"], "x");
+    assert_eq!(b["contexts"][1]["precision"], 6);
+}
