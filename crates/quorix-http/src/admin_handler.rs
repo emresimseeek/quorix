@@ -8,12 +8,11 @@
 //! structured `501 not_implemented_exception` OpenSearch error envelope.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hyper::body::Bytes;
-use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 use quorix_analysis::AnalyzeRequest;
 use quorix_common::{
@@ -32,12 +31,7 @@ use crate::server::{
     FullBytesBody, HttpHandler, HttpRequestContext, error_response, json_response,
 };
 
-const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=UTF-8";
 const DEFAULT_INDEX_VERSION_CREATED: &str = "137317927";
-pub(crate) const DEFAULT_NODE_ID: &str = "quorix-node-1";
-const DEFAULT_NODE_IP: &str = "127.0.0.1";
-const DEFAULT_TRANSPORT_ADDR: &str = "127.0.0.1:9300";
-const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:9200";
 const DEFAULT_CREATION_DATE_MS: &str = "1700000000000";
 
 /// All 36 OpenAPI operation groups implemented by [`UnifiedHttpHandler`].
@@ -286,16 +280,6 @@ fn empty(status: StatusCode) -> Resp {
     json_response(status, Bytes::new())
 }
 
-fn text_response(status: StatusCode, body: String) -> Resp {
-    let mut resp = Response::new(FullBytesBody::new(Bytes::from(body)));
-    *resp.status_mut() = status;
-    resp.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE),
-    );
-    resp
-}
-
 fn required_param(ctx: &HttpRequestContext, name: &str) -> QuorixResult<String> {
     ctx.matched
         .param(name)
@@ -329,14 +313,6 @@ fn now_epoch_millis() -> u64 {
     {
         1_700_000_000_000
     }
-}
-
-fn format_hms_utc(epoch_secs: u64) -> String {
-    let secs_in_day = epoch_secs % 86_400;
-    let h = secs_in_day / 3600;
-    let m = (secs_in_day % 3600) / 60;
-    let s = secs_in_day % 60;
-    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -380,26 +356,6 @@ fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
         .any(|p| glob_match(p, name))
 }
 
-fn format_bytes_human(bytes: u64, unit: Option<&str>) -> String {
-    match unit.map(|u| u.to_ascii_lowercase()).as_deref() {
-        Some("b") => bytes.to_string(),
-        Some("k" | "kb") => format!("{}kb", bytes / 1024),
-        Some("m" | "mb") => format!("{}mb", bytes / (1024 * 1024)),
-        Some("g" | "gb") => format!("{}gb", bytes / (1024 * 1024 * 1024)),
-        _ => {
-            if bytes >= 1024 * 1024 * 1024 {
-                format!("{:.1}gb", (bytes as f64) / (1024.0 * 1024.0 * 1024.0))
-            } else if bytes >= 1024 * 1024 {
-                format!("{:.1}mb", (bytes as f64) / (1024.0 * 1024.0))
-            } else if bytes >= 1024 {
-                format!("{:.1}kb", (bytes as f64) / 1024.0)
-            } else {
-                format!("{bytes}b")
-            }
-        }
-    }
-}
-
 fn format_duration_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -412,11 +368,16 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn write_shards_header(out: &mut Vec<u8>, total: u64) {
+/// `_shards` of an index level answer: every copy of the indices counts, copies without a node
+/// are not successful (as in OpenSearch).
+fn write_shards_header(out: &mut Vec<u8>, engine: &SingleNodeEngine, names: &[String]) {
+    let counts = crate::cluster_view::ClusterView::of(engine)
+        .health(Some(names))
+        .counts;
     out.extend_from_slice(b"\"_shards\":{\"total\":");
-    write_u64(out, total);
+    write_u64(out, counts.active + counts.initializing + counts.unassigned);
     out.extend_from_slice(b",\"successful\":");
-    write_u64(out, total);
+    write_u64(out, counts.active);
     out.extend_from_slice(b",\"failed\":0}");
 }
 
@@ -925,141 +886,6 @@ fn aggregate_stats(items: &[(String, String, IndexStats)]) -> IndexStats {
 // _cat formatting helpers
 // ---------------------------------------------------------------------------------------------
 
-fn cat_wants_json(ctx: &HttpRequestContext) -> bool {
-    if let Some(fmt) = ctx
-        .query
-        .format
-        .as_deref()
-        .or_else(|| ctx.query.extra.get("format").map(String::as_str))
-    {
-        return fmt.eq_ignore_ascii_case("json");
-    }
-    ctx.headers
-        .get(ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/json"))
-}
-
-fn cat_verbose(ctx: &HttpRequestContext) -> bool {
-    matches!(
-        ctx.query.extra.get("v").map(String::as_str),
-        Some("" | "true")
-    )
-}
-
-fn cat_render_table(
-    ctx: &HttpRequestContext,
-    all_columns: &[&str],
-    mut rows: Vec<Vec<String>>,
-) -> Resp {
-    // Sort by ?s=col[:asc|:desc]
-    if let Some(sort_spec) = ctx.query.extra.get("s") {
-        let mut keys: Vec<(usize, bool)> = Vec::new();
-        for part in sort_spec
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let (col, desc) = match part.split_once(':') {
-                Some((c, dir)) => (c, dir.eq_ignore_ascii_case("desc")),
-                None => (part, false),
-            };
-            if let Some(idx) = all_columns.iter().position(|c| *c == col) {
-                keys.push((idx, desc));
-            }
-        }
-        if !keys.is_empty() {
-            rows.sort_by(|a, b| {
-                for &(idx, desc) in &keys {
-                    let av = a.get(idx).map_or("", String::as_str);
-                    let bv = b.get(idx).map_or("", String::as_str);
-                    let ord = match (av.parse::<f64>(), bv.parse::<f64>()) {
-                        (Ok(an), Ok(bn)) => an.total_cmp(&bn),
-                        _ => av.cmp(bv),
-                    };
-                    let ord = if desc { ord.reverse() } else { ord };
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
-    }
-
-    // Column projection via ?h=col1,col2
-    let selected: Vec<usize> = match ctx.query.extra.get("h") {
-        Some(h) if !h.trim().is_empty() => h
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter_map(|col| all_columns.iter().position(|c| *c == col))
-            .collect(),
-        _ => (0..all_columns.len()).collect(),
-    };
-    let selected = if selected.is_empty() {
-        (0..all_columns.len()).collect()
-    } else {
-        selected
-    };
-
-    if cat_wants_json(ctx) {
-        let mut out = Vec::with_capacity(rows.len() * 128 + 8);
-        out.push(b'[');
-        for (ri, row) in rows.iter().enumerate() {
-            if ri > 0 {
-                out.push(b',');
-            }
-            out.push(b'{');
-            for (ci, &col_idx) in selected.iter().enumerate() {
-                if ci > 0 {
-                    out.push(b',');
-                }
-                write_key(&mut out, all_columns[col_idx]);
-                write_json_str(&mut out, row.get(col_idx).map_or("", String::as_str));
-            }
-            out.push(b'}');
-        }
-        out.push(b']');
-        return ok_json(StatusCode::OK, out);
-    }
-
-    let verbose = cat_verbose(ctx);
-    let mut widths: Vec<usize> = selected
-        .iter()
-        .map(|&idx| if verbose { all_columns[idx].len() } else { 0 })
-        .collect();
-    for row in &rows {
-        for (pos, &idx) in selected.iter().enumerate() {
-            if let Some(cell) = row.get(idx) {
-                widths[pos] = widths[pos].max(cell.len());
-            }
-        }
-    }
-
-    let mut out = String::new();
-    if verbose {
-        for (pos, &idx) in selected.iter().enumerate() {
-            if pos > 0 {
-                out.push(' ');
-            }
-            let _ = write!(out, "{:<width$}", all_columns[idx], width = widths[pos]);
-        }
-        out.push('\n');
-    }
-    for row in &rows {
-        for (pos, &idx) in selected.iter().enumerate() {
-            if pos > 0 {
-                out.push(' ');
-            }
-            let cell = row.get(idx).map_or("", String::as_str);
-            let _ = write!(out, "{cell:<width$}", width = widths[pos]);
-        }
-        out.push('\n');
-    }
-    text_response(StatusCode::OK, out)
-}
-
 // ---------------------------------------------------------------------------------------------
 // AdminHttpHandler
 // ---------------------------------------------------------------------------------------------
@@ -1175,13 +1001,60 @@ impl<F> AdminHttpHandler<F> {
     async fn op_indices_create(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
         let body = sanitize_create_index_body(ctx.effective_body.as_ref());
+        let explicit = match ctx.query.extra.get("wait_for_active_shards") {
+            Some(raw) => crate::cluster_health::parse_active_shards(raw)?,
+            None => None,
+        };
+        let timeout = match ctx.query.extra.get("timeout") {
+            Some(raw) => crate::search_dsl::parse_timeout(raw)?,
+            None => Some(std::time::Duration::from_secs(30)),
+        };
         let engine = Arc::clone(&self.engine);
         let meta = blocking(move || engine.create_index(&index, &body)).await?;
+        let shards_acknowledged = self
+            .await_active_copies(&meta.name, explicit, timeout)
+            .await;
         let mut out = Vec::with_capacity(96);
-        out.extend_from_slice(b"{\"acknowledged\":true,\"shards_acknowledged\":true,\"index\":");
+        out.extend_from_slice(b"{\"acknowledged\":true,\"shards_acknowledged\":");
+        write_bool(&mut out, shards_acknowledged);
+        out.extend_from_slice(b",\"index\":");
         write_json_str(&mut out, &meta.name);
         out.push(b'}');
         Ok(ok_json(StatusCode::OK, out))
+    }
+
+    /// Whether the new index `name` has the active copies asked for, waiting for them (on state
+    /// changes, not by polling) when the request names a count. Without a count the primaries
+    /// must be active, and nobody waits.
+    async fn await_active_copies(
+        &self,
+        name: &str,
+        wanted: Option<crate::cluster_health::ActiveShards>,
+        timeout: Option<std::time::Duration>,
+    ) -> bool {
+        use crate::cluster_health::ActiveShards;
+        let enough = || {
+            let view = crate::cluster_view::ClusterView::of(&self.engine);
+            crate::cluster_health::index_is_active(
+                &view,
+                name,
+                wanted.unwrap_or(ActiveShards::Count(1)),
+            )
+        };
+        if enough() {
+            return true;
+        }
+        if wanted.is_none() {
+            return false;
+        }
+        let store = Arc::clone(self.engine.metadata_store());
+        let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
+        let limit = timeout.unwrap_or(std::time::Duration::from_secs(3600));
+        crate::cluster_health::wait_for_change(&mut versions, limit, || {
+            if enough() { Ok(()) } else { Err(()) }
+        })
+        .await
+        .is_ok()
     }
 
     async fn op_indices_delete(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -1422,18 +1295,17 @@ impl<F> AdminHttpHandler<F> {
     async fn op_indices_refresh(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
         let engine = Arc::clone(&self.engine);
-        let count = blocking(move || {
+        let names = blocking(move || {
             let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
-            let n = targets.len() as u64;
-            for name in targets {
-                engine.refresh_index(&name)?;
+            for name in &targets {
+                engine.refresh_index(name)?;
             }
-            Ok(n)
+            Ok(targets)
         })
         .await?;
         let mut out = Vec::with_capacity(64);
         out.push(b'{');
-        write_shards_header(&mut out, count);
+        write_shards_header(&mut out, &self.engine, &names);
         out.push(b'}');
         Ok(ok_json(StatusCode::OK, out))
     }
@@ -1441,18 +1313,17 @@ impl<F> AdminHttpHandler<F> {
     async fn op_indices_flush(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
         let engine = Arc::clone(&self.engine);
-        let count = blocking(move || {
+        let names = blocking(move || {
             let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
-            let n = targets.len() as u64;
-            for name in targets {
-                engine.flush_index(&name)?;
+            for name in &targets {
+                engine.flush_index(name)?;
             }
-            Ok(n)
+            Ok(targets)
         })
         .await?;
         let mut out = Vec::with_capacity(64);
         out.push(b'{');
-        write_shards_header(&mut out, count);
+        write_shards_header(&mut out, &self.engine, &names);
         out.push(b'}');
         Ok(ok_json(StatusCode::OK, out))
     }
@@ -1466,19 +1337,59 @@ impl<F> AdminHttpHandler<F> {
             let mut out = Vec::with_capacity(targets.len());
             for name in targets {
                 let meta = engine.get_index_metadata(&name)?;
-                let stats = engine.index_stats(&name)?;
+                let stats = match engine.index_stats(&name) {
+                    Ok(stats) => stats,
+                    // A node that holds no copy of the index has no numbers of its own.
+                    Err(_) if engine.cluster().is_clustered() => IndexStats {
+                        max_seq_no: -1,
+                        local_checkpoint: -1,
+                        ..IndexStats::default()
+                    },
+                    Err(err) => return Err(err),
+                };
                 out.push((name, meta.uuid.to_hyphenated_string(), stats));
             }
             Ok(out)
         })
         .await?;
+        // Primaries show the primary copy, totals add every copy; the sizes of copies on other
+        // nodes are asked from those nodes.
+        let mut primaries = items.clone();
+        let mut totals = items;
+        if self.engine.cluster().is_clustered() {
+            let view = crate::cluster_view::ClusterView::of(&self.engine);
+            let names: Vec<String> = totals.iter().map(|(name, _, _)| name.clone()).collect();
+            let indices = view.select(Some(&names));
+            let sizes = crate::cluster_report::gather_copy_sizes(
+                &self.engine,
+                &view,
+                &indices,
+                &ctx.headers,
+            )
+            .await;
+            for (name, _, stats) in &mut primaries {
+                if let Some(index) = view.index(name) {
+                    let size = sizes.primary(index);
+                    (stats.docs_count, stats.docs_deleted, stats.store_size_bytes) =
+                        (size.docs, size.deleted, size.store);
+                }
+            }
+            for (name, _, stats) in &mut totals {
+                let size = sizes.total(name);
+                (stats.docs_count, stats.docs_deleted, stats.store_size_bytes) =
+                    (size.docs, size.deleted, size.store);
+            }
+        }
+        let items = totals;
+        let primary_all = aggregate_stats(&primaries);
         let total = aggregate_stats(&items);
         let remote_stats = self.engine.remote_store_stats();
         let mut out = Vec::with_capacity(items.len() * 512 + 256);
         out.push(b'{');
-        write_shards_header(&mut out, items.len() as u64);
+        let names: Vec<String> = items.iter().map(|(name, _, _)| name.clone()).collect();
+        write_shards_header(&mut out, &self.engine, &names);
         out.extend_from_slice(b",\"_all\":{\"primaries\":");
-        write_index_stats_body(&mut out, &total, metrics.as_ref());
+        write_index_stats_body(&mut out, &primary_all, metrics.as_ref());
         out.extend_from_slice(b",\"total\":");
         write_index_stats_body(&mut out, &total, metrics.as_ref());
         out.extend_from_slice(b"},\"indices\":{");
@@ -1490,7 +1401,7 @@ impl<F> AdminHttpHandler<F> {
             out.extend_from_slice(b"{\"uuid\":");
             write_json_str(&mut out, uuid);
             out.extend_from_slice(b",\"primaries\":");
-            write_index_stats_body(&mut out, stats, metrics.as_ref());
+            write_index_stats_body(&mut out, &primaries[i].2, metrics.as_ref());
             out.extend_from_slice(b",\"total\":");
             write_index_stats_body(&mut out, stats, metrics.as_ref());
             out.push(b'}');
@@ -1531,220 +1442,61 @@ impl<F> AdminHttpHandler<F> {
         Ok(ok_json(StatusCode::OK, bytes))
     }
 
-    // ----- Cat (4 groups) --------------------------------------------------------------------
-
-    async fn op_cat_health(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        let engine = Arc::clone(&self.engine);
-        let pri_shards = blocking(move || Ok(engine.list_indices().len() as u64)).await?;
-        let now_ms = now_epoch_millis();
-        let epoch_secs = now_ms / 1000;
-        let ts = format_hms_utc(epoch_secs);
-        let cols = &[
-            "epoch",
-            "timestamp",
-            "cluster",
-            "status",
-            "node.total",
-            "node.data",
-            "discovered_cluster_manager",
-            "shards",
-            "pri",
-            "relo",
-            "init",
-            "unassign",
-            "pending_tasks",
-            "max_task_wait_time",
-            "active_shards_percent",
-        ];
-        let row = vec![
-            epoch_secs.to_string(),
-            ts,
-            self.info.cluster_name.clone(),
-            "green".to_owned(),
-            "1".to_owned(),
-            "1".to_owned(),
-            "true".to_owned(),
-            pri_shards.to_string(),
-            pri_shards.to_string(),
-            "0".to_owned(),
-            "0".to_owned(),
-            "0".to_owned(),
-            "0".to_owned(),
-            "-".to_owned(),
-            "100.0%".to_owned(),
-        ];
-        Ok(cat_render_table(ctx, cols, vec![row]))
-    }
-
-    async fn op_cat_indices(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        let expr = ctx.matched.param("index").map(str::to_owned);
-        let byte_unit = ctx.query.extra.get("bytes").map(String::as_str);
-        let engine = Arc::clone(&self.engine);
-        let items = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
-            let mut out = Vec::with_capacity(targets.len());
-            for name in targets {
-                let meta = engine.get_index_metadata(&name)?;
-                let stats = engine.index_stats(&name)?;
-                out.push((
-                    name,
-                    meta.uuid.to_hyphenated_string(),
-                    meta.settings.number_of_shards,
-                    meta.settings.number_of_replicas,
-                    stats,
-                ));
-            }
-            Ok(out)
-        })
-        .await?;
-        let cols = &[
-            "health",
-            "status",
-            "index",
-            "uuid",
-            "pri",
-            "rep",
-            "docs.count",
-            "docs.deleted",
-            "store.size",
-            "pri.store.size",
-        ];
-        let rows = items
-            .into_iter()
-            .map(|(name, uuid, pri, rep, stats)| {
-                let size = format_bytes_human(stats.store_size_bytes, byte_unit);
-                vec![
-                    "green".to_owned(),
-                    "open".to_owned(),
-                    name,
-                    uuid,
-                    pri.to_string(),
-                    rep.to_string(),
-                    stats.docs_count.to_string(),
-                    stats.docs_deleted.to_string(),
-                    size.clone(),
-                    size,
-                ]
-            })
-            .collect();
-        Ok(cat_render_table(ctx, cols, rows))
-    }
-
-    async fn op_cat_nodes(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        let cols = &[
-            "ip",
-            "heap.percent",
-            "ram.percent",
-            "cpu",
-            "load_1m",
-            "load_5m",
-            "load_15m",
-            "node.role",
-            "cluster_manager",
-            "name",
-        ];
-        let row = vec![
-            DEFAULT_NODE_IP.to_owned(),
-            "0".to_owned(),
-            "0".to_owned(),
-            "0".to_owned(),
-            "0.00".to_owned(),
-            "0.00".to_owned(),
-            "0.00".to_owned(),
-            "dim".to_owned(),
-            "*".to_owned(),
-            self.info.name.clone(),
-        ];
-        Ok(cat_render_table(ctx, cols, vec![row]))
-    }
-
-    async fn op_cat_shards(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        let expr = ctx.matched.param("index").map(str::to_owned);
-        let byte_unit = ctx.query.extra.get("bytes").map(String::as_str);
-        let engine = Arc::clone(&self.engine);
-        let items = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
-            let mut out = Vec::with_capacity(targets.len());
-            for name in targets {
-                let stats = engine.index_stats(&name)?;
-                out.push((name, stats));
-            }
-            Ok(out)
-        })
-        .await?;
-        let cols = &[
-            "index", "shard", "prirep", "state", "docs", "store", "ip", "node",
-        ];
-        let rows = items
-            .into_iter()
-            .map(|(name, stats)| {
-                vec![
-                    name,
-                    "0".to_owned(),
-                    "p".to_owned(),
-                    "STARTED".to_owned(),
-                    stats.docs_count.to_string(),
-                    format_bytes_human(stats.store_size_bytes, byte_unit),
-                    DEFAULT_NODE_IP.to_owned(),
-                    self.info.name.clone(),
-                ]
-            })
-            .collect();
-        Ok(cat_render_table(ctx, cols, rows))
-    }
-
     // ----- Cluster (4 groups) ----------------------------------------------------------------
 
     async fn op_cluster_health(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
-        let level = ctx.query.extra.get("level").map(String::as_str);
-        let engine = Arc::clone(&self.engine);
-        let items = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
-            let mut out = Vec::with_capacity(targets.len());
-            for name in targets {
-                let meta = engine.get_index_metadata(&name)?;
-                out.push((
-                    name,
-                    meta.settings.number_of_shards,
-                    meta.settings.number_of_replicas,
-                ));
-            }
-            Ok(out)
-        })
-        .await?;
-        let shard_count = items.len() as u64;
-        let mut out = Vec::with_capacity(512);
-        out.push(b'{');
-        write_key(&mut out, "cluster_name");
-        write_json_str(&mut out, &self.info.cluster_name);
-        out.extend_from_slice(b",\"status\":\"green\",\"timed_out\":false,\"number_of_nodes\":1,\"number_of_data_nodes\":1,\"discovered_master\":true,\"discovered_cluster_manager\":true,\"active_primary_shards\":");
-        write_u64(&mut out, shard_count);
-        out.extend_from_slice(b",\"active_shards\":");
-        write_u64(&mut out, shard_count);
-        out.extend_from_slice(b",\"relocating_shards\":0,\"initializing_shards\":0,\"unassigned_shards\":0,\"delayed_unassigned_shards\":0,\"number_of_pending_tasks\":0,\"number_of_in_flight_fetch\":0,\"task_max_waiting_in_queue_millis\":0,\"active_shards_percent_as_number\":100.0");
-
-        if matches!(level, Some("indices" | "shards")) {
-            out.extend_from_slice(b",\"indices\":{");
-            for (i, (name, pri, rep)) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_key(&mut out, name);
-                out.extend_from_slice(b"{\"status\":\"green\",\"number_of_shards\":");
-                write_u64(&mut out, u64::from(*pri));
-                out.extend_from_slice(b",\"number_of_replicas\":");
-                write_u64(&mut out, u64::from(*rep));
-                out.extend_from_slice(b",\"active_primary_shards\":1,\"active_shards\":1,\"relocating_shards\":0,\"initializing_shards\":0,\"unassigned_shards\":0");
-                if level == Some("shards") {
-                    out.extend_from_slice(b",\"shards\":{\"0\":{\"status\":\"green\",\"primary_active\":true,\"active_shards\":1,\"relocating_shards\":0,\"initializing_shards\":0,\"unassigned_shards\":0}}");
-                }
-                out.push(b'}');
-            }
-            out.push(b'}');
+        let level = ctx
+            .query
+            .extra
+            .get("level")
+            .map_or("cluster", String::as_str);
+        if !matches!(
+            level,
+            "cluster" | "indices" | "shards" | "awareness_attributes"
+        ) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "level parameter must be one of [cluster] or [indices] or [shards] but was [{level}]"
+                ),
+            });
         }
-        out.push(b'}');
-        Ok(ok_json(StatusCode::OK, out))
+        let wait = crate::cluster_health::HealthWait::parse(&ctx.query.extra)?;
+        let names = match expr {
+            None => None,
+            Some(expr) => {
+                let engine = Arc::clone(&self.engine);
+                Some(blocking(move || engine.resolve_indices(Some(&expr), false, true)).await?)
+            }
+        };
+        let store = Arc::clone(self.engine.metadata_store());
+        let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
+        let engine = Arc::clone(&self.engine);
+        let probe = || {
+            let health = crate::cluster_view::ClusterView::of(&engine).health(names.as_deref());
+            if wait.is_met(&health) {
+                Ok(health)
+            } else {
+                Err(health)
+            }
+        };
+        let (health, timed_out) = match wait.timeout {
+            None => (probe().unwrap_or_else(|h| h), false),
+            Some(timeout) => {
+                match crate::cluster_health::wait_for_change(&mut versions, timeout, probe).await {
+                    Ok(health) => (health, false),
+                    Err(health) => (health, true),
+                }
+            }
+        };
+        let mut out = Vec::with_capacity(512);
+        health.write_json(&mut out, &self.info.cluster_name, level, timed_out);
+        let status = if timed_out {
+            StatusCode::REQUEST_TIMEOUT
+        } else {
+            StatusCode::OK
+        };
+        Ok(ok_json(status, out))
     }
 
     async fn op_cluster_get_settings(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -1811,60 +1563,131 @@ impl<F> AdminHttpHandler<F> {
     }
 
     async fn op_cluster_stats(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        let _ = ctx;
-        let engine = Arc::clone(&self.engine);
-        let stats: NodeStats = blocking(move || Ok(engine.node_stats())).await?;
-        let mut out = Vec::with_capacity(512);
-        out.extend_from_slice(
-            b"{\"_nodes\":{\"total\":1,\"successful\":1,\"failed\":0},\"cluster_name\":",
-        );
+        let view = crate::cluster_view::ClusterView::of(&self.engine);
+        let nodes = view.resolve_nodes(ctx.matched.param("node_id"));
+        let health = view.health(None);
+        let indices = view.select(None);
+        let sizes =
+            crate::cluster_report::gather_copy_sizes(&self.engine, &view, &indices, &ctx.headers)
+                .await;
+        let answers = crate::nodes_report::collect(
+            &self.engine,
+            ctx,
+            &view,
+            &nodes,
+            "/_nodes/_local/os",
+            true,
+            |_| {
+                let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+                format!(
+                    "{{\"os\":{{\"name\":\"{}\",\"available_processors\":{procs},\"allocated_processors\":{procs}}}}}",
+                    std::env::consts::OS
+                )
+                .into_bytes()
+            },
+        )
+        .await;
+        let mut processors = 0_u64;
+        let mut os_names: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, body) in &answers.entries {
+            if let Ok(entry) = serde_json::from_slice::<serde_json::Value>(body) {
+                processors += entry["os"]["available_processors"].as_u64().unwrap_or(0);
+                let name = entry["os"]["name"].as_str().unwrap_or("unknown").to_owned();
+                *os_names.entry(name).or_insert(0) += 1;
+            }
+        }
+        let (mut docs, mut deleted, mut store) = (0_u64, 0_u64, 0_u64);
+        for index in &indices {
+            let primary = sizes.primary(index);
+            docs += primary.docs;
+            deleted += primary.deleted;
+            store += sizes.total(&index.name).store;
+        }
+        let counts = &health.counts;
+        let replication = if counts.active_primary == 0 {
+            0.0
+        } else {
+            counts.active.saturating_sub(counts.active_primary) as f64
+                / counts.active_primary as f64
+        };
+        let role_count = |role: &str| {
+            nodes
+                .iter()
+                .filter(|n| answers.entries.iter().any(|(id, _)| id == &n.id))
+                .filter(|n| n.roles.iter().any(|r| r == role))
+                .count() as u64
+        };
+        let mut out = Vec::with_capacity(768);
+        out.push(b'{');
+        crate::node_fanout::write_nodes_header(&mut out, answers.total, &answers.failures);
+        out.extend_from_slice(b",\"cluster_name\":");
         write_json_str(&mut out, &self.info.cluster_name);
         out.extend_from_slice(b",\"cluster_uuid\":");
         write_json_str(&mut out, &self.info.cluster_uuid);
         out.extend_from_slice(b",\"timestamp\":");
         write_u64(&mut out, now_epoch_millis());
-        out.extend_from_slice(b",\"status\":\"green\",\"indices\":{\"count\":");
-        write_u64(&mut out, stats.indices_count);
+        out.extend_from_slice(b",\"status\":");
+        write_json_str(&mut out, health.status.as_str());
+        out.extend_from_slice(b",\"indices\":{\"count\":");
+        write_u64(&mut out, indices.len() as u64);
         out.extend_from_slice(b",\"shards\":{\"total\":");
-        write_u64(&mut out, stats.indices_count);
+        write_u64(&mut out, counts.active);
         out.extend_from_slice(b",\"primaries\":");
-        write_u64(&mut out, stats.indices_count);
-        out.extend_from_slice(b",\"replication\":0.0},\"docs\":{\"count\":");
-        write_u64(&mut out, stats.docs_count);
-        out.extend_from_slice(b",\"deleted\":0},\"store\":{\"size_in_bytes\":");
-        write_u64(&mut out, stats.store_size_bytes);
-        out.extend_from_slice(b",\"reserved_in_bytes\":0}},\"nodes\":{\"count\":{\"total\":1,\"coordinating_only\":0,\"data\":1,\"ingest\":1,\"master\":1,\"cluster_manager\":1},\"versions\":[");
+        write_u64(&mut out, counts.active_primary);
+        out.extend_from_slice(b",\"replication\":");
+        crate::cluster_health::write_percent(&mut out, replication);
+        out.extend_from_slice(b"},\"docs\":{\"count\":");
+        write_u64(&mut out, docs);
+        out.extend_from_slice(b",\"deleted\":");
+        write_u64(&mut out, deleted);
+        out.extend_from_slice(b"},\"store\":{\"size_in_bytes\":");
+        write_u64(&mut out, store);
+        out.extend_from_slice(b",\"reserved_in_bytes\":0}},\"nodes\":{\"count\":{\"total\":");
+        write_u64(&mut out, answers.entries.len() as u64);
+        out.extend_from_slice(b",\"coordinating_only\":");
+        write_u64(
+            &mut out,
+            nodes
+                .iter()
+                .filter(|n| n.roles.is_empty() && answers.entries.iter().any(|(id, _)| id == &n.id))
+                .count() as u64,
+        );
+        out.extend_from_slice(b",\"data\":");
+        write_u64(
+            &mut out,
+            nodes
+                .iter()
+                .filter(|n| n.is_data() && answers.entries.iter().any(|(id, _)| id == &n.id))
+                .count() as u64,
+        );
+        out.extend_from_slice(b",\"ingest\":");
+        write_u64(&mut out, role_count("ingest"));
+        out.extend_from_slice(b",\"master\":");
+        write_u64(&mut out, role_count("cluster_manager"));
+        out.extend_from_slice(b",\"cluster_manager\":");
+        write_u64(&mut out, role_count("cluster_manager"));
+        out.extend_from_slice(b"},\"versions\":[");
         write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
         out.extend_from_slice(b"],\"os\":{\"available_processors\":");
-        let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        write_u64(&mut out, procs as u64);
+        write_u64(&mut out, processors);
         out.extend_from_slice(b",\"allocated_processors\":");
-        write_u64(&mut out, procs as u64);
-        out.extend_from_slice(b",\"names\":[{\"name\":");
-        write_json_str(&mut out, std::env::consts::OS);
-        out.extend_from_slice(b",\"count\":1}]},\"jvm\":null}}");
+        write_u64(&mut out, processors);
+        out.extend_from_slice(b",\"names\":[");
+        for (i, (name, count)) in os_names.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"name\":");
+            write_json_str(&mut out, name);
+            out.extend_from_slice(b",\"count\":");
+            write_u64(&mut out, *count);
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]},\"jvm\":null}}");
         Ok(ok_json(StatusCode::OK, out))
     }
 
     // ----- Nodes (2 groups) ------------------------------------------------------------------
-
-    fn node_matches_filter(&self, filter: Option<&str>) -> bool {
-        let Some(raw) = filter else {
-            return true;
-        };
-        let raw = raw.trim();
-        if raw.is_empty() || raw == "_all" || raw == "_local" || raw == "*" {
-            return true;
-        }
-        raw.split(',').map(str::trim).any(|p| {
-            p == "_all"
-                || p == "_local"
-                || p == DEFAULT_NODE_ID
-                || p == self.info.name
-                || glob_match(p, DEFAULT_NODE_ID)
-                || glob_match(p, &self.info.name)
-        })
-    }
 
     async fn op_nodes_info(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         const KNOWN_METRICS: &[&str] = &[
@@ -1903,208 +1726,235 @@ impl<F> AdminHttpHandler<F> {
         };
 
         let metrics = parse_metric_filter(metric_filter);
-        let matched = self.node_matches_filter(node_filter);
-        let total = u64::from(matched);
+        let view = crate::cluster_view::ClusterView::of(&self.engine);
+        let nodes = view.resolve_nodes(node_filter);
+        let remote_path = match metric_filter {
+            Some(metric) => format!("/_nodes/_local/{metric}"),
+            None => "/_nodes/_local".to_owned(),
+        };
+        let answers = crate::nodes_report::collect(
+            &self.engine,
+            ctx,
+            &view,
+            &nodes,
+            &remote_path,
+            true,
+            |node| self.node_info_json(node, metrics.as_ref()),
+        )
+        .await;
         let mut out = Vec::with_capacity(512);
-        out.extend_from_slice(b"{\"_nodes\":{\"total\":");
-        write_u64(&mut out, total);
-        out.extend_from_slice(b",\"successful\":");
-        write_u64(&mut out, total);
-        out.extend_from_slice(b",\"failed\":0},\"cluster_name\":");
-        write_json_str(&mut out, &self.info.cluster_name);
-        out.extend_from_slice(b",\"nodes\":{");
-        if matched {
-            write_key(&mut out, DEFAULT_NODE_ID);
-            out.push(b'{');
-            write_key(&mut out, "name");
-            write_json_str(&mut out, &self.info.name);
-            out.extend_from_slice(b",\"transport_address\":");
-            write_json_str(&mut out, DEFAULT_TRANSPORT_ADDR);
-            out.extend_from_slice(b",\"host\":");
-            write_json_str(&mut out, DEFAULT_NODE_IP);
-            out.extend_from_slice(b",\"ip\":");
-            write_json_str(&mut out, DEFAULT_NODE_IP);
-            out.extend_from_slice(b",\"version\":");
-            write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
-            out.extend_from_slice(b",\"build_type\":");
-            write_json_str(&mut out, OPENSEARCH_BUILD_TYPE);
-            out.extend_from_slice(b",\"roles\":[\"cluster_manager\",\"data\",\"ingest\"]");
+        crate::nodes_report::write_nodes_document(&mut out, &self.info.cluster_name, &answers);
+        Ok(ok_json(StatusCode::OK, out))
+    }
 
-            if want_metric(metrics.as_ref(), "settings") {
-                out.extend_from_slice(b",\"settings\":{\"cluster\":{\"name\":");
-                write_json_str(&mut out, &self.info.cluster_name);
-                out.extend_from_slice(b"},\"node\":{\"name\":");
-                write_json_str(&mut out, &self.info.name);
-                out.extend_from_slice(b"}}");
-            }
-            if want_metric(metrics.as_ref(), "os") {
-                let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-                out.extend_from_slice(b",\"os\":{\"name\":");
-                write_json_str(&mut out, std::env::consts::OS);
-                out.extend_from_slice(b",\"arch\":");
-                write_json_str(&mut out, std::env::consts::ARCH);
-                out.extend_from_slice(b",\"available_processors\":");
-                write_u64(&mut out, procs as u64);
-                out.extend_from_slice(b",\"allocated_processors\":");
-                write_u64(&mut out, procs as u64);
-                out.push(b'}');
-            }
-            if want_metric(metrics.as_ref(), "process") {
-                out.extend_from_slice(b",\"process\":{\"id\":");
-                write_u64(&mut out, u64::from(std::process::id()));
-                out.push(b'}');
-            }
-            if want_metric(metrics.as_ref(), "thread_pool") {
-                let pools = self.engine.pools().stats();
-                out.extend_from_slice(b",\"thread_pool\":{");
-                for (i, pool) in pools.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    write_key(&mut out, &pool.name);
-                    out.extend_from_slice(b"{\"type\":\"fixed\",\"size\":");
-                    write_u64(&mut out, pool.threads as u64);
-                    out.extend_from_slice(b",\"queue_size\":");
-                    write_u64(&mut out, pool.queue_capacity as u64);
-                    out.push(b'}');
+    fn node_info_json(
+        &self,
+        node: &quorix_common::ClusterNode,
+        metrics: Option<&BTreeSet<String>>,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        out.push(b'{');
+        write_key(&mut out, "name");
+        write_json_str(&mut out, &node.name);
+        crate::nodes_report::write_address_fields(&mut out, node);
+        out.extend_from_slice(b",\"version\":");
+        write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
+        out.extend_from_slice(b",\"build_type\":");
+        write_json_str(&mut out, OPENSEARCH_BUILD_TYPE);
+        crate::nodes_report::write_roles(&mut out, node);
+
+        if want_metric(metrics, "settings") {
+            out.extend_from_slice(b",\"settings\":{\"cluster\":{\"name\":");
+            write_json_str(&mut out, &self.info.cluster_name);
+            out.extend_from_slice(b"},\"node\":{\"name\":");
+            write_json_str(&mut out, &node.name);
+            out.extend_from_slice(b"}}");
+        }
+        if want_metric(metrics, "os") {
+            let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            out.extend_from_slice(b",\"os\":{\"name\":");
+            write_json_str(&mut out, std::env::consts::OS);
+            out.extend_from_slice(b",\"arch\":");
+            write_json_str(&mut out, std::env::consts::ARCH);
+            out.extend_from_slice(b",\"available_processors\":");
+            write_u64(&mut out, procs as u64);
+            out.extend_from_slice(b",\"allocated_processors\":");
+            write_u64(&mut out, procs as u64);
+            out.push(b'}');
+        }
+        if want_metric(metrics, "process") {
+            out.extend_from_slice(b",\"process\":{\"id\":");
+            write_u64(&mut out, u64::from(std::process::id()));
+            out.push(b'}');
+        }
+        if want_metric(metrics, "thread_pool") {
+            let pools = self.engine.pools().stats();
+            out.extend_from_slice(b",\"thread_pool\":{");
+            for (i, pool) in pools.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
                 }
+                write_key(&mut out, &pool.name);
+                out.extend_from_slice(b"{\"type\":\"fixed\",\"size\":");
+                write_u64(&mut out, pool.threads as u64);
+                out.extend_from_slice(b",\"queue_size\":");
+                write_u64(&mut out, pool.queue_capacity as u64);
                 out.push(b'}');
-            }
-            if want_metric(metrics.as_ref(), "http") {
-                out.extend_from_slice(b",\"http\":{\"bound_address\":[");
-                write_json_str(&mut out, DEFAULT_HTTP_ADDR);
-                out.extend_from_slice(b"],\"publish_address\":");
-                write_json_str(&mut out, DEFAULT_HTTP_ADDR);
-                out.push(b'}');
-            }
-            if want_metric(metrics.as_ref(), "plugins") {
-                let plugins = self.engine.plugin_registry().list_plugins();
-                out.extend_from_slice(b",\"plugins\":[");
-                for (i, plugin) in plugins.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    out.push(b'{');
-                    write_key(&mut out, "name");
-                    write_json_str(&mut out, &plugin.component);
-                    out.extend_from_slice(b",\"version\":");
-                    write_json_str(&mut out, &plugin.version);
-                    out.extend_from_slice(b",\"opensearch_version\":");
-                    write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
-                    out.extend_from_slice(b",\"description\":");
-                    write_json_str(&mut out, &plugin.description);
-                    out.extend_from_slice(b",\"classname\":");
-                    write_json_str(&mut out, &plugin.classname);
-                    out.extend_from_slice(b",\"extended_plugins\":[");
-                    for (j, ext) in plugin.extended_plugins.iter().enumerate() {
-                        if j > 0 {
-                            out.push(b',');
-                        }
-                        write_json_str(&mut out, ext);
-                    }
-                    out.extend_from_slice(b"],\"has_native_controller\":");
-                    write_bool(&mut out, plugin.has_native_controller);
-                    out.push(b'}');
-                }
-                out.push(b']');
             }
             out.push(b'}');
         }
-        out.extend_from_slice(b"}}");
-        Ok(ok_json(StatusCode::OK, out))
+        if want_metric(metrics, "http") {
+            out.extend_from_slice(b",\"http\":{\"bound_address\":[");
+            write_json_str(&mut out, &node.http_addr);
+            out.extend_from_slice(b"],\"publish_address\":");
+            write_json_str(&mut out, &node.http_addr);
+            out.push(b'}');
+        }
+        if want_metric(metrics, "plugins") {
+            let plugins = self.engine.plugin_registry().list_plugins();
+            out.extend_from_slice(b",\"plugins\":[");
+            for (i, plugin) in plugins.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.push(b'{');
+                write_key(&mut out, "name");
+                write_json_str(&mut out, &plugin.component);
+                out.extend_from_slice(b",\"version\":");
+                write_json_str(&mut out, &plugin.version);
+                out.extend_from_slice(b",\"opensearch_version\":");
+                write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
+                out.extend_from_slice(b",\"description\":");
+                write_json_str(&mut out, &plugin.description);
+                out.extend_from_slice(b",\"classname\":");
+                write_json_str(&mut out, &plugin.classname);
+                out.extend_from_slice(b",\"extended_plugins\":[");
+                for (j, ext) in plugin.extended_plugins.iter().enumerate() {
+                    if j > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str(&mut out, ext);
+                }
+                out.extend_from_slice(b"],\"has_native_controller\":");
+                write_bool(&mut out, plugin.has_native_controller);
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+        out
     }
 
     async fn op_nodes_stats(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let node_filter = ctx.matched.param("node_id");
-        let metrics = parse_metric_filter(ctx.matched.param("metric"));
-        let matched = self.node_matches_filter(node_filter);
-        let total = u64::from(matched);
+        let metric_raw = ctx.matched.param("metric");
+        let metrics = parse_metric_filter(metric_raw);
+        let view = crate::cluster_view::ClusterView::of(&self.engine);
+        let nodes = view.resolve_nodes(node_filter);
+        let remote_path = match metric_raw {
+            Some(metric) => format!("/_nodes/_local/stats/{metric}"),
+            None => "/_nodes/_local/stats".to_owned(),
+        };
         let engine = Arc::clone(&self.engine);
         let stats: NodeStats = blocking(move || Ok(engine.node_stats())).await?;
+        let answers = crate::nodes_report::collect(
+            &self.engine,
+            ctx,
+            &view,
+            &nodes,
+            &remote_path,
+            true,
+            |node| node_stats_json(node, &stats, metrics.as_ref()),
+        )
+        .await;
         let mut out = Vec::with_capacity(768);
-        out.extend_from_slice(b"{\"_nodes\":{\"total\":");
-        write_u64(&mut out, total);
-        out.extend_from_slice(b",\"successful\":");
-        write_u64(&mut out, total);
-        out.extend_from_slice(b",\"failed\":0},\"cluster_name\":");
-        write_json_str(&mut out, &self.info.cluster_name);
-        out.extend_from_slice(b",\"nodes\":{");
-        if matched {
-            write_key(&mut out, DEFAULT_NODE_ID);
-            out.extend_from_slice(b"{\"timestamp\":");
-            write_u64(&mut out, now_epoch_millis());
-            out.extend_from_slice(b",\"name\":");
-            write_json_str(&mut out, &self.info.name);
-            out.extend_from_slice(b",\"roles\":[\"cluster_manager\",\"data\",\"ingest\"]");
-
-            if want_metric(metrics.as_ref(), "indices") {
-                out.extend_from_slice(b",\"indices\":{\"docs\":{\"count\":");
-                write_u64(&mut out, stats.docs_count);
-                out.extend_from_slice(b",\"deleted\":0},\"store\":{\"size_in_bytes\":");
-                write_u64(&mut out, stats.store_size_bytes);
-                out.extend_from_slice(b",\"reserved_in_bytes\":0},\"indexing\":{\"index_total\":");
-                write_u64(&mut out, stats.indexing_index_total);
-                out.extend_from_slice(b",\"index_time_in_millis\":0,\"index_current\":0,\"index_failed\":0,\"delete_total\":0,\"delete_time_in_millis\":0},\"search\":{\"query_total\":");
-                write_u64(&mut out, stats.search_query_total);
-                out.extend_from_slice(
-                    b",\"query_time_in_millis\":0,\"query_current\":0,\"fetch_total\":",
-                );
-                write_u64(&mut out, stats.search_query_total);
-                out.extend_from_slice(b",\"fetch_time_in_millis\":0,\"fetch_current\":0}}");
-            }
-            if want_metric(metrics.as_ref(), "os") {
-                out.extend_from_slice(b",\"os\":{\"timestamp\":");
-                write_u64(&mut out, now_epoch_millis());
-                out.extend_from_slice(b",\"cpu\":{\"percent\":0,\"load_average\":{\"1m\":0.0,\"5m\":0.0,\"15m\":0.0}}}");
-            }
-            if want_metric(metrics.as_ref(), "process") {
-                out.extend_from_slice(b",\"process\":{\"timestamp\":");
-                write_u64(&mut out, now_epoch_millis());
-                out.extend_from_slice(b",\"open_file_descriptors\":0,\"max_file_descriptors\":0,\"uptime_in_millis\":");
-                write_u64(&mut out, stats.uptime_ms);
-                out.extend_from_slice(b",\"uptime\":");
-                write_json_str(&mut out, &format_duration_ms(stats.uptime_ms));
-                out.push(b'}');
-            }
-            if want_metric(metrics.as_ref(), "thread_pool") {
-                out.extend_from_slice(b",\"thread_pool\":{");
-                for (i, pool) in stats.thread_pools.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    write_key(&mut out, &pool.name);
-                    out.extend_from_slice(b"{\"threads\":");
-                    write_u64(&mut out, pool.threads as u64);
-                    out.extend_from_slice(b",\"queue\":");
-                    write_u64(&mut out, pool.queue as u64);
-                    out.extend_from_slice(b",\"active\":");
-                    write_u64(&mut out, pool.active as u64);
-                    out.extend_from_slice(b",\"rejected\":");
-                    write_u64(&mut out, pool.rejected);
-                    out.extend_from_slice(b",\"largest\":");
-                    write_u64(&mut out, pool.threads as u64);
-                    out.extend_from_slice(b",\"completed\":");
-                    write_u64(&mut out, pool.completed);
-                    out.push(b'}');
-                }
-                out.push(b'}');
-            }
-            if want_metric(metrics.as_ref(), "fs") {
-                out.extend_from_slice(b",\"fs\":{\"timestamp\":");
-                write_u64(&mut out, now_epoch_millis());
-                out.extend_from_slice(b",\"total\":{\"total_in_bytes\":0,\"free_in_bytes\":0,\"available_in_bytes\":0}}");
-            }
-            if want_metric(metrics.as_ref(), "http") {
-                out.extend_from_slice(b",\"http\":{\"current_open\":1,\"total_opened\":1}");
-            }
-            if want_metric(metrics.as_ref(), "breakers") {
-                out.extend_from_slice(b",\"breakers\":{}");
-            }
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"}}");
+        crate::nodes_report::write_nodes_document(&mut out, &self.info.cluster_name, &answers);
         Ok(ok_json(StatusCode::OK, out))
     }
+}
+
+fn node_stats_json(
+    node: &quorix_common::ClusterNode,
+    stats: &NodeStats,
+    metrics: Option<&BTreeSet<String>>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(768);
+    out.extend_from_slice(b"{\"timestamp\":");
+    write_u64(&mut out, now_epoch_millis());
+    out.extend_from_slice(b",\"name\":");
+    write_json_str(&mut out, &node.name);
+    crate::nodes_report::write_address_fields(&mut out, node);
+    crate::nodes_report::write_roles(&mut out, node);
+
+    if want_metric(metrics, "indices") {
+        out.extend_from_slice(b",\"indices\":{\"docs\":{\"count\":");
+        write_u64(&mut out, stats.docs_count);
+        out.extend_from_slice(b",\"deleted\":0},\"store\":{\"size_in_bytes\":");
+        write_u64(&mut out, stats.store_size_bytes);
+        out.extend_from_slice(b",\"reserved_in_bytes\":0},\"indexing\":{\"index_total\":");
+        write_u64(&mut out, stats.indexing_index_total);
+        out.extend_from_slice(b",\"index_time_in_millis\":0,\"index_current\":0,\"index_failed\":0,\"delete_total\":0,\"delete_time_in_millis\":0},\"search\":{\"query_total\":");
+        write_u64(&mut out, stats.search_query_total);
+        out.extend_from_slice(b",\"query_time_in_millis\":0,\"query_current\":0,\"fetch_total\":");
+        write_u64(&mut out, stats.search_query_total);
+        out.extend_from_slice(b",\"fetch_time_in_millis\":0,\"fetch_current\":0}}");
+    }
+    if want_metric(metrics, "os") {
+        out.extend_from_slice(b",\"os\":{\"timestamp\":");
+        write_u64(&mut out, now_epoch_millis());
+        out.extend_from_slice(
+            b",\"cpu\":{\"percent\":0,\"load_average\":{\"1m\":0.0,\"5m\":0.0,\"15m\":0.0}}}",
+        );
+    }
+    if want_metric(metrics, "process") {
+        out.extend_from_slice(b",\"process\":{\"timestamp\":");
+        write_u64(&mut out, now_epoch_millis());
+        out.extend_from_slice(
+            b",\"open_file_descriptors\":0,\"max_file_descriptors\":0,\"uptime_in_millis\":",
+        );
+        write_u64(&mut out, stats.uptime_ms);
+        out.extend_from_slice(b",\"uptime\":");
+        write_json_str(&mut out, &format_duration_ms(stats.uptime_ms));
+        out.push(b'}');
+    }
+    if want_metric(metrics, "thread_pool") {
+        out.extend_from_slice(b",\"thread_pool\":{");
+        for (i, pool) in stats.thread_pools.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            write_key(&mut out, &pool.name);
+            out.extend_from_slice(b"{\"threads\":");
+            write_u64(&mut out, pool.threads as u64);
+            out.extend_from_slice(b",\"queue\":");
+            write_u64(&mut out, pool.queue as u64);
+            out.extend_from_slice(b",\"active\":");
+            write_u64(&mut out, pool.active as u64);
+            out.extend_from_slice(b",\"rejected\":");
+            write_u64(&mut out, pool.rejected);
+            out.extend_from_slice(b",\"largest\":");
+            write_u64(&mut out, pool.threads as u64);
+            out.extend_from_slice(b",\"completed\":");
+            write_u64(&mut out, pool.completed);
+            out.push(b'}');
+        }
+        out.push(b'}');
+    }
+    if want_metric(metrics, "fs") {
+        out.extend_from_slice(b",\"fs\":{\"timestamp\":");
+        write_u64(&mut out, now_epoch_millis());
+        out.extend_from_slice(
+            b",\"total\":{\"total_in_bytes\":0,\"free_in_bytes\":0,\"available_in_bytes\":0}}",
+        );
+    }
+    if want_metric(metrics, "http") {
+        out.extend_from_slice(b",\"http\":{\"current_open\":1,\"total_opened\":1}");
+    }
+    if want_metric(metrics, "breakers") {
+        out.extend_from_slice(b",\"breakers\":{}");
+    }
+    out.push(b'}');
+    out
 }
 
 impl<F: HttpHandler> HttpHandler for AdminHttpHandler<F> {
@@ -2133,17 +1983,18 @@ impl<F: HttpHandler> HttpHandler for AdminHttpHandler<F> {
                 "indices.flush" => Some(self.op_indices_flush(&ctx).await),
                 "indices.stats" => Some(self.op_indices_stats(&ctx).await),
                 "indices.analyze" => Some(self.op_indices_analyze(&ctx).await),
-                // Cat (4)
-                "cat.health" => Some(self.op_cat_health(&ctx).await),
-                "cat.indices" => Some(self.op_cat_indices(&ctx).await),
-                "cat.nodes" => Some(self.op_cat_nodes(&ctx).await),
-                "cat.shards" => Some(self.op_cat_shards(&ctx).await),
                 // Cluster (4)
                 "cluster.health" => Some(self.op_cluster_health(&ctx).await),
                 "cluster.get_settings" => Some(self.op_cluster_get_settings(&ctx).await),
                 "cluster.put_settings" => Some(self.op_cluster_put_settings(&ctx).await),
                 "cluster.stats" => Some(self.op_cluster_stats(&ctx).await),
-                // Nodes (2)
+                // Nodes (4)
+                "nodes.usage" => Some(
+                    crate::nodes_report::usage(&self.engine, &self.info.cluster_name, &ctx).await,
+                ),
+                "nodes.hot_threads" => {
+                    Some(crate::nodes_report::hot_threads(&self.engine, &ctx).await)
+                }
                 "nodes.info" => Some(self.op_nodes_info(&ctx).await),
                 "nodes.stats" => Some(self.op_nodes_stats(&ctx).await),
                 _ => None,
@@ -2671,14 +2522,6 @@ mod tests {
         assert_eq!(parse_refresh_interval_ms("2m").expect("2m"), 120_000);
         assert_eq!(parse_refresh_interval_ms("-1").expect("-1"), u64::MAX);
         assert!(parse_refresh_interval_ms("bogus").is_err());
-    }
-
-    #[test]
-    fn format_bytes_human_units() {
-        assert_eq!(format_bytes_human(512, Some("b")), "512");
-        assert_eq!(format_bytes_human(2048, Some("kb")), "2kb");
-        assert_eq!(format_bytes_human(2 * 1024 * 1024, Some("mb")), "2mb");
-        assert_eq!(format_bytes_human(1024, None), "1.0kb");
     }
 
     #[test]
