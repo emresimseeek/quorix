@@ -3350,6 +3350,20 @@ impl SingleNodeEngine {
         Ok(current)
     }
 
+    /// Shards searched when a request covers `indices`: the sum of their `number_of_shards`.
+    pub(crate) fn shard_total(&self, indices: &[String]) -> u32 {
+        let state = self.store.current_state();
+        let total: u64 = indices
+            .iter()
+            .map(|name| {
+                state
+                    .index_by_name(name)
+                    .map_or(1, |meta| u64::from(meta.settings.number_of_shards.max(1)))
+            })
+            .sum();
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
+
     /// The cluster this node belongs to.
     #[must_use]
     pub fn cluster(&self) -> Arc<dyn crate::cluster_service::ClusterService> {
@@ -3359,6 +3373,7 @@ impl SingleNodeEngine {
     /// Connects the engine to its cluster. Called once at start, before the node serves requests.
     pub fn set_cluster(&self, cluster: Arc<dyn crate::cluster_service::ClusterService>) {
         *self.cluster.write().unwrap_or_else(|p| p.into_inner()) = cluster;
+        crate::by_query::register_local_node(&self.local_node());
     }
 
     /// This node as the cluster state describes it.
@@ -8219,7 +8234,7 @@ impl SingleNodeEngine {
             index: index.to_owned(),
             index_uuid: self.shard(index).ok().map(|shard| shard.uuid.to_string()),
             shard: 0,
-            node: Some(crate::admin_handler::DEFAULT_NODE_ID.to_owned()),
+            node: Some(self.local_node().id.as_str().to_owned()),
             cause: Box::new(cause),
         }
     }
@@ -8431,7 +8446,7 @@ impl SingleNodeEngine {
         Ok(EngineSearchResult {
             response,
             hit_indices,
-            shards_total: u32::try_from(scope.indices.len()).unwrap_or(u32::MAX),
+            shards_total: self.shard_total(&scope.indices),
             aggregations_json: None,
             pipeline_telemetry: None,
             hit_extras: Vec::new(),
@@ -8616,7 +8631,7 @@ impl SingleNodeEngine {
                     rag_answer: None,
                 },
                 hit_indices: Vec::new(),
-                shards_total: u32::try_from(resolved.indices.len()).unwrap_or(u32::MAX),
+                shards_total: self.shard_total(&resolved.indices),
                 aggregations_json: Some(json),
                 pipeline_telemetry: None,
                 hit_extras: Vec::new(),
@@ -9836,7 +9851,7 @@ impl SingleNodeEngine {
         }
         Ok(EngineCountResult {
             response,
-            shards_total: u32::try_from(total).unwrap_or(u32::MAX),
+            shards_total: self.shard_total(&scope.indices),
             failures,
             terminated_early: false,
         })

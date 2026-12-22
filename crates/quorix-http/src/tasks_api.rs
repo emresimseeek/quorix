@@ -9,7 +9,7 @@ use quorix_search::{CancelTasksRequest, ListTasksRequest, TaskGroupBy, TaskInfo}
 use serde_json::{Map, Value, json};
 
 use crate::by_query::{
-    NODE_ID, finished_task, live_task, registry, rethrottle_rate, task_info_json,
+    finished_task, live_task, node_id, node_json, registry, rethrottle_rate, task_info_json,
 };
 use crate::server::HttpRequestContext;
 
@@ -95,14 +95,11 @@ fn group_by(params: &BTreeMap<String, String>) -> QuorixResult<TaskGroupBy> {
 }
 
 fn node_block(tasks: Map<String, Value>) -> Value {
-    json!({
-        "name": NODE_ID,
-        "transport_address": "127.0.0.1:9300",
-        "host": "127.0.0.1",
-        "ip": "127.0.0.1:9300",
-        "roles": ["cluster_manager", "data", "ingest"],
-        "tasks": tasks,
-    })
+    let mut block = node_json();
+    if let Value::Object(map) = &mut block {
+        map.insert("tasks".to_owned(), Value::Object(tasks));
+    }
+    block
 }
 
 /// Lists `infos` the way `group_by` asks for.
@@ -115,7 +112,7 @@ fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
                 .collect();
             let mut nodes = Map::new();
             if !tasks.is_empty() {
-                nodes.insert(NODE_ID.to_owned(), node_block(tasks));
+                nodes.insert(node_id().to_owned(), node_block(tasks));
             }
             json!({ "nodes": nodes })
         }
@@ -209,7 +206,7 @@ pub(crate) async fn get(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         None => DEFAULT_WAIT,
     };
     let sec = &ctx.security_context;
-    if node != NODE_ID {
+    if node != node_id() {
         return Err(not_found(
             &raw,
             format!(
@@ -260,7 +257,7 @@ pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     let response = match ctx.matched.param("task_id") {
         Some(raw) => {
             let node = parse_task_id(raw)?;
-            if node != NODE_ID {
+            if node != node_id() {
                 return Err(not_found(raw, format!("task [{raw}] is missing")));
             }
             registry().cancel_task(raw, sec).map_err(|err| match err {
@@ -297,7 +294,7 @@ pub(crate) fn rethrottle(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     let node = parse_task_id(raw)?;
     let rate = rethrottle_rate(params)?;
     let group = group_by(params)?;
-    if node != NODE_ID {
+    if node != node_id() {
         return Err(not_found(raw, format!("task [{raw}] is missing")));
     }
     let info = registry()

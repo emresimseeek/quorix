@@ -240,7 +240,7 @@ async fn info_index_create_get_exists_source_delete_flow() {
     assert_eq!(body["result"], "created");
     assert_eq!(
         body["_shards"],
-        json!({"total":1,"successful":1,"failed":0})
+        json!({"total":2,"successful":1,"failed":0})
     );
     assert_eq!(body["_seq_no"], 0);
     assert_eq!(body["_primary_term"], 1);
