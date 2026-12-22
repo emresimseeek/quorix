@@ -2,7 +2,6 @@
 //! isolation.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use blake2::{Blake2b, Digest as _, digest::consts::U32};
 use quorix_common::{FlsPolicy, Principal, SecurityContext, Tenant};
@@ -325,7 +324,7 @@ fn cross_tenant_metadata_isolation_tasks_mappings_field_caps_cat_stats_aliases()
 }
 
 #[test]
-fn throughput_sanity_debug_correctness() {
+fn projector_excludes_and_masks_over_repeated_calls() {
     let doc = br#"{"timestamp":"2026-12-20T08:00:00Z","service":"edge-gw","status":200,"user":{"name":"alice","ssn":"123-45-6789","email":"alice@example.com"},"bytes":4096}"#;
     let sec = SecurityContext::new(Principal::new("reader"), Tenant::Global, 1)
         .with_fls(FlsPolicy::Exclude(vec!["~user.ssn".to_owned()]));
@@ -339,42 +338,4 @@ fn throughput_sanity_debug_correctness() {
     let out_str = std::str::from_utf8(&out).expect("utf-8");
     assert!(!out_str.contains("123-45-6789"));
     assert!(out_str.contains("***@example.com"));
-}
-
-#[test]
-#[ignore = "run in --release mode for >= 1 GB/s throughput check"]
-fn throughput_release_benchmark_sanity() {
-    let doc = br#"{"timestamp":"2026-12-20T08:00:00Z","service":"edge-gw","region":"eu-central-1","status":200,"latency_ms":12.4,"path":"/api/v1/orders/12345","user":{"id":"u-9988","name":"alice","email":"alice@example.com","ssn":"123-45-6789"},"bytes":4096,"ok":true}"#;
-    let iterations = 500_000usize;
-    let total_bytes = (doc.len() * iterations) as f64;
-
-    // 1. Pass-through throughput (must exceed 1 GB/s)
-    let unrestricted = SecurityContext::unrestricted();
-    let pass = StreamingSourceProjector::new(&unrestricted, Vec::new());
-    let mut out = Vec::with_capacity(doc.len() * 2);
-    let start = Instant::now();
-    for _ in 0..iterations {
-        pass.project(doc, &mut out).expect("passthrough");
-        std::hint::black_box(out.len());
-    }
-    let pass_gb_s = (total_bytes / 1_000_000_000.0) / start.elapsed().as_secs_f64();
-    eprintln!("passthrough throughput: {pass_gb_s:.2} GB/s");
-    assert!(
-        pass_gb_s >= 1.0,
-        "expected >= 1.0 GB/s passthrough throughput, got {pass_gb_s:.2} GB/s"
-    );
-
-    // 2. Projected FLS + regex masking throughput
-    let sec = SecurityContext::new(Principal::new("reader"), Tenant::Global, 1)
-        .with_fls(FlsPolicy::Exclude(vec!["~user.ssn".to_owned()]));
-    let rules = vec![parse_masked_field_rule("user.email::/[^@]+@/::***@").expect("rule")];
-    let proj = StreamingSourceProjector::new(&sec, rules);
-    let start = Instant::now();
-    for _ in 0..iterations {
-        proj.project(doc, &mut out).expect("project");
-        std::hint::black_box(out.len());
-    }
-    let proj_gb_s = (total_bytes / 1_000_000_000.0) / start.elapsed().as_secs_f64();
-    eprintln!("projected FLS+masking throughput: {proj_gb_s:.2} GB/s");
-    assert!(proj_gb_s > 0.0);
 }

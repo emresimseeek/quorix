@@ -105,14 +105,14 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn remaining_ms_decrements_monotonically() {
+    #[tokio::test(start_paused = true)]
+    async fn remaining_ms_follows_the_clock() {
         let deadline = RequestDeadline::from_remaining_ms(120);
-        assert!(deadline.remaining_ms() <= 120);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let after = deadline.remaining_ms();
-        assert!(after < 120, "expected decrement, got {after}");
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(deadline.remaining_ms(), 120);
+        tokio::time::advance(Duration::from_millis(40)).await;
+        assert_eq!(deadline.remaining_ms(), 80);
+        assert!(!deadline.is_expired());
+        tokio::time::advance(Duration::from_millis(80)).await;
         assert!(deadline.is_expired());
         assert_eq!(deadline.remaining_ms(), 0);
     }

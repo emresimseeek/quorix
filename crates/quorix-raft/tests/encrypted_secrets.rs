@@ -97,7 +97,7 @@ async fn boot_three_node_cluster(
 }
 
 async fn wait_for_leader(nodes: &[ClusterNode]) -> usize {
-    for _ in 0..100 {
+    for _ in 0..1200 {
         for (idx, (store, _, _)) in nodes.iter().enumerate() {
             // A new leader accepts writes only after a quorum has acknowledged it, which the
             // first applied entry proves.
@@ -112,7 +112,7 @@ async fn wait_for_leader(nodes: &[ClusterNode]) -> usize {
 }
 
 async fn wait_for_secret_count(nodes: &[ClusterNode], expected_len: usize, roles: NodeRoleSet) {
-    for _ in 0..100 {
+    for _ in 0..1200 {
         let all_match = nodes
             .iter()
             .all(|(store, _, _)| store.list_secrets_for_role(roles).len() == expected_len);
@@ -132,7 +132,7 @@ async fn wait_for_new_snapshot(
 ) {
     let snap_path = dir.join(quorix_raft::SNAPSHOT_FILENAME);
     let prev_bytes = storage.snapshot_files().get(&snap_path).cloned();
-    for _ in 0..100 {
+    for _ in 0..1200 {
         let cur_stats = store.last_snapshot_stats().await;
         let cur_bytes = storage.snapshot_files().get(&snap_path).cloned();
         if cur_bytes.is_some() && (cur_bytes != prev_bytes || cur_stats != prev_stats) {
@@ -382,7 +382,7 @@ async fn three_node_raft_zero_plaintext_on_disk_rotation_and_role_scoping() {
     );
 
     // Wait for followers to observe kek-v2 and decrypt cleanly.
-    for _ in 0..100 {
+    for _ in 0..1200 {
         let all_v2 = nodes.iter().all(|(store, _, _)| {
             store
                 .get_secret_envelope_for_role("ml.llm.api_key", NodeRoleSet::ml_only())

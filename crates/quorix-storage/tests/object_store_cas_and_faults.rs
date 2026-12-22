@@ -358,7 +358,7 @@ async fn cancellation_aborts_without_further_retries() {
             .put_bytes("cancel/mid", b"data".to_vec(), PutCasMode::Overwrite)
             .await
     });
-    for i in 0..1_000 {
+    for i in 0..30_000 {
         if sim.stats().puts >= 1 {
             break;
         }

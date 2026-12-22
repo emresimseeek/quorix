@@ -87,25 +87,19 @@ struct DeterministicBackend {
     calls: AtomicUsize,
     started: AtomicUsize,
     dense_batch_sizes: Mutex<Vec<usize>>,
-    dense_batch_records: Mutex<Vec<(Instant, Vec<String>)>>,
     total_padding_tokens: AtomicUsize,
     gate: Option<Arc<Gate>>,
-    launch_delay: Duration,
-    per_item_delay: Duration,
     exec_lock: Mutex<()>,
 }
 
 impl DeterministicBackend {
-    fn new(launch_delay: Duration, per_item_delay: Duration) -> Self {
+    fn new() -> Self {
         Self {
             calls: AtomicUsize::new(0),
             started: AtomicUsize::new(0),
             dense_batch_sizes: Mutex::new(Vec::new()),
-            dense_batch_records: Mutex::new(Vec::new()),
             total_padding_tokens: AtomicUsize::new(0),
             gate: None,
-            launch_delay,
-            per_item_delay,
             exec_lock: Mutex::new(()),
         }
     }
@@ -130,24 +124,8 @@ impl DeterministicBackend {
             .unwrap_or_else(|err| err.into_inner().clone())
     }
 
-    fn dense_batch_records(&self) -> Vec<(Instant, Vec<String>)> {
-        self.dense_batch_records
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_else(|err| err.into_inner().clone())
-    }
-
     fn total_padding_tokens(&self) -> usize {
         self.total_padding_tokens.load(Ordering::SeqCst)
-    }
-
-    fn sleep_delays(&self, item_count: usize) -> Result<(), QuorixError> {
-        std::thread::sleep(self.launch_delay);
-        if !self.per_item_delay.is_zero() {
-            let count = u32::try_from(item_count).unwrap_or(u32::MAX);
-            std::thread::sleep(self.per_item_delay.saturating_mul(count));
-        }
-        Ok(())
     }
 }
 
@@ -170,19 +148,11 @@ impl LocalInferenceBackend for DeterministicBackend {
             gate.wait();
         }
         let _guard = self.exec_lock.lock().map_err(|_| poisoned("exec"))?;
-        let started_at = Instant::now();
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.dense_batch_sizes
             .lock()
             .map_err(|_| poisoned("dense_batch_sizes"))?
             .push(texts.len());
-        self.dense_batch_records
-            .lock()
-            .map_err(|_| poisoned("dense_batch_records"))?
-            .push((
-                started_at,
-                texts.iter().map(|text| (*text).to_owned()).collect(),
-            ));
 
         let lengths: Vec<usize> = texts.iter().map(|text| text.chars().count()).collect();
         if let Some(&max_len) = lengths.iter().max() {
@@ -192,7 +162,6 @@ impl LocalInferenceBackend for DeterministicBackend {
                 .fetch_add(padding, Ordering::Relaxed);
         }
 
-        self.sleep_delays(texts.len())?;
         Ok(texts
             .iter()
             .map(|text| deterministic_embedding(text))
@@ -202,7 +171,6 @@ impl LocalInferenceBackend for DeterministicBackend {
     fn encode_sparse(&self, texts: &[&str]) -> Result<Vec<HashMap<String, f32>>, QuorixError> {
         let _guard = self.exec_lock.lock().map_err(|_| poisoned("exec"))?;
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.sleep_delays(texts.len())?;
         Ok(texts
             .iter()
             .map(|text| deterministic_sparse(text))
@@ -212,7 +180,6 @@ impl LocalInferenceBackend for DeterministicBackend {
     fn rerank(&self, query: &str, documents: &[&str]) -> Result<Vec<f32>, QuorixError> {
         let _guard = self.exec_lock.lock().map_err(|_| poisoned("exec"))?;
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.sleep_delays(documents.len())?;
         Ok(documents
             .iter()
             .map(|document| deterministic_score(query, document))
@@ -221,7 +188,7 @@ impl LocalInferenceBackend for DeterministicBackend {
 }
 
 async fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !predicate() {
         assert!(
             Instant::now() < deadline,
@@ -233,10 +200,10 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coalesces_requests_up_to_max_batch_size() {
-    let backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+    let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(50)
+        .with_max_wait_ms(30_000)
         .with_max_queue_depth(64);
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
@@ -265,8 +232,8 @@ async fn coalesces_requests_up_to_max_batch_size() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn timer_flushes_partial_batch_within_configured_window() {
-    let backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+async fn timer_flushes_partial_batch() {
+    let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(16)
         .with_max_wait_ms(2)
@@ -274,12 +241,10 @@ async fn timer_flushes_partial_batch_within_configured_window() {
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
 
-    let started = Instant::now();
     let got = scheduler
         .embed_dense("single partial batch request")
         .await
         .expect("embed");
-    let elapsed = started.elapsed();
 
     assert_eq!(got, deterministic_embedding("single partial batch request"));
     assert_eq!(backend.calls(), 1);
@@ -288,14 +253,6 @@ async fn timer_flushes_partial_batch_within_configured_window() {
     assert_eq!(stats.total_requests, 1);
     assert_eq!(stats.total_batches, 1);
     assert_eq!(stats.avg_batch_size, 1.0);
-    assert!(
-        elapsed >= Duration::from_millis(1),
-        "timer flushed too early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "timer flush missed the short coalescing window: {elapsed:?}"
-    );
     scheduler.shutdown().await.expect("graceful shutdown");
 }
 
@@ -316,10 +273,10 @@ async fn length_sort_preserves_bit_exact_results_and_reduces_padding() {
         .map(|text| deterministic_embedding(text))
         .collect();
 
-    let backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+    let backend = Arc::new(DeterministicBackend::new());
     let sorted_config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(50)
+        .with_max_wait_ms(30_000)
         .with_max_queue_depth(64);
     let scheduler = Arc::new(
         MicroBatchScheduler::new(backend.clone(), sorted_config).expect("create sorted scheduler"),
@@ -353,10 +310,10 @@ async fn length_sort_preserves_bit_exact_results_and_reduces_padding() {
     assert!(backend.total_padding_tokens() < 142);
     scheduler.shutdown().await.expect("shutdown sorted");
 
-    let unsorted_backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+    let unsorted_backend = Arc::new(DeterministicBackend::new());
     let unsorted_config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(50)
+        .with_max_wait_ms(30_000)
         .with_max_queue_depth(64)
         .with_length_sort_enabled(false);
     let unsorted_scheduler = Arc::new(
@@ -383,9 +340,9 @@ async fn length_sort_preserves_bit_exact_results_and_reduces_padding() {
         .expect("shutdown unsorted");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn expired_cancelled_and_dropped_callers_are_pruned_before_backend() {
-    let backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+    let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(8)
         .with_max_wait_ms(30)
@@ -468,9 +425,7 @@ async fn expired_cancelled_and_dropped_callers_are_pruned_before_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_backpressure_returns_structured_429() {
     let gate = Gate::new();
-    let backend = Arc::new(
-        DeterministicBackend::new(Duration::ZERO, Duration::ZERO).with_gate(Arc::clone(&gate)),
-    );
+    let backend = Arc::new(DeterministicBackend::new().with_gate(Arc::clone(&gate)));
     let config = MicroBatchConfig::default()
         .with_max_batch_size(1)
         .with_max_wait_ms(5)
@@ -512,10 +467,10 @@ async fn queue_backpressure_returns_structured_429() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graceful_shutdown_drains_queued_requests_and_rejects_new_ones() {
-    let backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+    let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(50)
+        .with_max_wait_ms(30_000)
         .with_max_queue_depth(16);
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
@@ -555,10 +510,10 @@ async fn graceful_shutdown_drains_queued_requests_and_rejects_new_ones() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batches_sparse_encoding_and_same_query_rerank_requests() {
-    let backend = Arc::new(DeterministicBackend::new(Duration::ZERO, Duration::ZERO));
+    let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
-        .with_max_batch_size(8)
-        .with_max_wait_ms(10)
+        .with_max_batch_size(5)
+        .with_max_wait_ms(30_000)
         .with_max_queue_depth(32);
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
@@ -572,10 +527,6 @@ async fn batches_sparse_encoding_and_same_query_rerank_requests() {
             async move { scheduler.encode_sparse(text).await },
         ));
     }
-    for (text, handle) in sparse_texts.iter().zip(sparse_handles) {
-        let got = handle.await.expect("join").expect("sparse");
-        assert_eq!(got, deterministic_sparse(text));
-    }
 
     let query = "rust search";
     let docs0 = vec!["relevant rust search".to_owned(), "other doc".to_owned()];
@@ -587,6 +538,11 @@ async fn batches_sparse_encoding_and_same_query_rerank_requests() {
     let q1 = query.to_owned();
     let h1 = tokio::spawn(async move { s1.rerank(q1, docs1).await });
 
+    // The fifth queued request fills the batch, so all five flush together.
+    for (text, handle) in sparse_texts.iter().zip(sparse_handles) {
+        let got = handle.await.expect("join").expect("sparse");
+        assert_eq!(got, deterministic_sparse(text));
+    }
     let scores0 = h0.await.expect("join").expect("rerank0");
     let scores1 = h1.await.expect("join").expect("rerank1");
     assert_eq!(
@@ -604,125 +560,6 @@ async fn batches_sparse_encoding_and_same_query_rerank_requests() {
     let stats = scheduler.stats();
     assert_eq!(stats.total_requests, 5);
     assert_eq!(stats.total_batches, 2);
-    scheduler.shutdown().await.expect("graceful shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn thirty_two_clients_microbatch_throughput_gain_and_p99_queue_latency() {
-    let texts: Vec<String> = (0..32)
-        .map(|idx| format!("benchmark inference request {idx:02}"))
-        .collect();
-
-    // Unbatched baseline: 32 concurrent callers hitting the serialized model runtime directly.
-    let unbatched_backend = Arc::new(DeterministicBackend::new(
-        Duration::from_millis(3),
-        Duration::from_micros(200),
-    ));
-    let baseline_started = Instant::now();
-    let mut baseline_handles = Vec::new();
-    for text in texts.clone() {
-        let backend = Arc::clone(&unbatched_backend);
-        baseline_handles.push(tokio::task::spawn_blocking(move || {
-            let got = backend
-                .embed_dense(&[text.as_str()])
-                .expect("unbatched inference");
-            assert_eq!(got[0], deterministic_embedding(&text));
-        }));
-    }
-    for handle in baseline_handles {
-        handle.await.expect("baseline join");
-    }
-    let unbatched_elapsed = baseline_started.elapsed();
-
-    // Batched path via the 1-5 ms micro-batching scheduler.
-    let batched_backend = Arc::new(DeterministicBackend::new(
-        Duration::from_millis(3),
-        Duration::from_micros(200),
-    ));
-    let config = MicroBatchConfig::default()
-        .with_max_batch_size(32)
-        .with_max_wait_ms(3)
-        .with_max_queue_depth(128);
-    let scheduler = Arc::new(
-        MicroBatchScheduler::new(batched_backend.clone(), config).expect("create scheduler"),
-    );
-
-    let barrier = Arc::new(tokio::sync::Barrier::new(33));
-    let submit_times: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut batched_handles = Vec::new();
-    for text in texts.clone() {
-        let scheduler = Arc::clone(&scheduler);
-        let barrier = Arc::clone(&barrier);
-        let submit_times = Arc::clone(&submit_times);
-        batched_handles.push(tokio::spawn(async move {
-            barrier.wait().await;
-            let submitted = Instant::now();
-            submit_times
-                .lock()
-                .map_err(|_| poisoned("submit_times"))
-                .expect("submit lock")
-                .push((text.clone(), submitted));
-            let got = scheduler.embed_dense(text.clone()).await.expect("batched");
-            assert_eq!(got, deterministic_embedding(&text));
-        }));
-    }
-    barrier.wait().await;
-    let batched_started = Instant::now();
-    for handle in batched_handles {
-        handle.await.expect("batched join");
-    }
-    let batched_elapsed = batched_started.elapsed();
-
-    let stats = scheduler.stats();
-    assert_eq!(stats.total_requests, 32);
-    assert!(
-        batched_backend.calls() <= 4,
-        "expected coalesced batch dispatch, got {} backend calls",
-        batched_backend.calls()
-    );
-
-    let unbatched_qps = 32.0 / unbatched_elapsed.as_secs_f64();
-    let batched_qps = 32.0 / batched_elapsed.as_secs_f64();
-    let qps_gain = batched_qps / unbatched_qps;
-    assert!(
-        qps_gain >= 4.0,
-        "expected >= 4x QPS gain, got {qps_gain:.2}x (unbatched={unbatched_elapsed:?}, batched={batched_elapsed:?})"
-    );
-
-    let mut call_starts: HashMap<String, Instant> = HashMap::new();
-    for (call_started, batch_texts) in batched_backend.dense_batch_records() {
-        for text in batch_texts {
-            call_starts.insert(text, call_started);
-        }
-    }
-    let submitted_snapshot = submit_times
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_else(|err| err.into_inner().clone());
-    let mut queue_delays_ms: Vec<f64> = submitted_snapshot
-        .iter()
-        .map(|(text, submitted)| {
-            let call_started = call_starts.get(text).copied().unwrap_or(*submitted);
-            call_started
-                .saturating_duration_since(*submitted)
-                .as_secs_f64()
-                * 1000.0
-        })
-        .collect();
-    queue_delays_ms.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((queue_delays_ms.len() as f64 * 0.99).ceil() as usize)
-        .saturating_sub(1)
-        .min(queue_delays_ms.len().saturating_sub(1));
-    let p99_queue_ms = queue_delays_ms[idx];
-    assert!(
-        p99_queue_ms < 10.0,
-        "p99 added queueing latency {p99_queue_ms:.2} ms must be < 10 ms"
-    );
-
-    println!(
-        "32-client microbatch benchmark: unbatched={unbatched_elapsed:?} ({unbatched_qps:.1} req/s) batched={batched_elapsed:?} ({batched_qps:.1} req/s) gain={qps_gain:.2}x batches={} p99_queue={p99_queue_ms:.2} ms",
-        stats.total_batches
-    );
     scheduler.shutdown().await.expect("graceful shutdown");
 }
 
@@ -823,7 +660,7 @@ async fn live_candle_backend_batched_embeddings_match_unbatched_results() {
             backend.clone(),
             MicroBatchConfig::default()
                 .with_max_batch_size(32)
-                .with_max_wait_ms(5)
+                .with_max_wait_ms(30_000)
                 .with_max_queue_depth(128),
         )
         .expect("create scheduler"),

@@ -141,7 +141,7 @@ async fn lagging_data_node_waits_for_security_epoch_catch_up() {
     data_meta.advance_epoch_to(3);
 
     let stats = Arc::new(SecurityFreshnessStats::new());
-    let config = SecurityFreshnessConfig::default().with_epoch_wait_timeout_ms(2_000);
+    let config = SecurityFreshnessConfig::default().with_epoch_wait_timeout_ms(30_000);
     let barrier =
         DataNodeEpochBarrier::new(Arc::clone(&data_meta) as Arc<dyn MetadataStore>, config)
             .with_stats(Arc::clone(&stats));
@@ -150,10 +150,9 @@ async fn lagging_data_node_waits_for_security_epoch_catch_up() {
     let fast_epoch = barrier.wait_until_fresh(3).await.expect("fast path");
     assert_eq!(fast_epoch, 3);
 
-    // Background sync advances Data node from epoch 3 -> 5 after a short delay.
+    // Background sync advances Data node from epoch 3 -> 5 once the barrier is waiting.
     let sync_meta = Arc::clone(&data_meta);
     let sync_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
         sync_meta.advance_epoch_to(5);
     });
 
@@ -243,10 +242,9 @@ async fn revocation_quorum_barrier_succeeds_with_majority_and_fails_without_quor
     )
     .with_stats(Arc::clone(&stats));
 
-    // Advance only node-2 after a short delay while node-3 lags permanently -> 2/3 quorum succeeds.
+    // Advance only node-2 while node-3 lags permanently -> 2/3 quorum succeeds.
     let n2 = Arc::clone(&node_2);
     let sync = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
         n2.advance_epoch_to(1);
     });
 

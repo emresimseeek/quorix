@@ -148,7 +148,7 @@ async fn cli_node_enforces_security_and_serves_https_tls() {
     let (status, body) = https_request(addr, &client, "/", Some(&basic)).await;
     assert_eq!(status, 200, "{body}");
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown");
 }

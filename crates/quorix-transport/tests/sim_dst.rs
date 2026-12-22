@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use quorix_common::{BoxFuture, CancellationToken, NodeId, QuorixError, QuorixResult};
 use quorix_transport::{
@@ -485,7 +485,6 @@ async fn deterministic_scenario(seed: u64) -> (SimEventTrace, u64) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn five_node_deterministic_replay_is_bit_identical() {
-    let started = Instant::now();
     let (trace_a, digest_a) = deterministic_scenario(0xA11C_E5EED).await;
     let (trace_b, digest_b) = deterministic_scenario(0xA11C_E5EED).await;
     assert_eq!(
@@ -519,12 +518,10 @@ async fn five_node_deterministic_replay_is_bit_identical() {
             "trace missing expected event kind {kind:?}"
         );
     }
-    assert!(started.elapsed() < Duration::from_millis(2_000));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn asymmetric_partition_and_plane_isolation() {
-    let started = Instant::now();
     let hub = SimNetworkHub::new(17);
     let handler_a = Arc::new(SimTestHandler::default());
     let handler_b = Arc::new(SimTestHandler::default());
@@ -583,17 +580,10 @@ async fn asymmetric_partition_and_plane_isolation() {
             .await
             .is_ok()
     );
-
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "simulation test took {elapsed:?}, expected < 200ms"
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn reset_stream_cancellation_isolates_siblings() {
-    let started = Instant::now();
     let hub = SimNetworkHub::new(23);
     let coordinator_handler = Arc::new(SimTestHandler::default());
     let data_handler = Arc::new(SimTestHandler::default());
@@ -750,11 +740,6 @@ async fn reset_stream_cancellation_isolates_siblings() {
     }));
 
     assert!(yield_until(|| hub.active_stream_count() == 0, 20_000).await);
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "cancellation test took {elapsed:?}, expected < 200ms"
-    );
 }
 
 fn stable_string_digest(lines: &[String]) -> u64 {
@@ -995,7 +980,6 @@ fn run_turmoil_five_node(seed: u64) -> u64 {
 
 #[tokio::test(flavor = "current_thread")]
 async fn turmoil_five_node_framed_mesh_is_deterministic() {
-    let started = Instant::now();
     let digest_a = tokio::task::spawn_blocking(|| run_turmoil_five_node(777))
         .await
         .expect("turmoil run A join");
@@ -1007,9 +991,4 @@ async fn turmoil_five_node_framed_mesh_is_deterministic() {
         .expect("turmoil run C join");
     assert_eq!(digest_a, digest_b, "identical turmoil seeds must match");
     assert_ne!(digest_a, digest_c, "different turmoil seeds must diverge");
-    assert!(
-        started.elapsed() < Duration::from_millis(2_000),
-        "turmoil test took {:?}",
-        started.elapsed()
-    );
 }

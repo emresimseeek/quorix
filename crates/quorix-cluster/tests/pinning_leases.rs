@@ -485,7 +485,7 @@ async fn stalled_replica_evicted_under_high_watermark_and_recovers_to_latest_che
         net.clone(),
         barrier,
         ReplicaPullConfig {
-            mapping_barrier_timeout: Duration::from_secs(5),
+            mapping_barrier_timeout: Duration::from_secs(30),
             max_retries: 3,
             max_chunk_bytes: SEGMENT_CHUNK_BYTES,
             prune_obsolete_files: true,

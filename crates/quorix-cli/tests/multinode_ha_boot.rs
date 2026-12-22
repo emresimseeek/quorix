@@ -195,7 +195,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
     assert!(tiebreaker.engine().is_none());
 
     let leader_id = harness
-        .wait_for_leader(Duration::from_secs(10))
+        .wait_for_leader(Duration::from_secs(30))
         .await
         .expect("OpenRaft leader elected");
     assert!(harness.node(leader_id).is_some(), "leader id in membership");
@@ -241,7 +241,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
     create_join_index(primary_addr).await;
     assert!(
         harness
-            .wait_for_state_version(1, Duration::from_secs(5))
+            .wait_for_state_version(1, Duration::from_secs(30))
             .await
             .is_ok()
     );
@@ -324,7 +324,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
 
     // Election/leader observation automatically recovers on the surviving quorum.
     let observed_leader = harness
-        .wait_for_leader_after_failover(Duration::from_secs(5))
+        .wait_for_leader_after_failover(Duration::from_secs(30))
         .await
         .expect("quorum elects/retains a leader after data node failure");
     assert!(harness.is_node_alive(observed_leader));

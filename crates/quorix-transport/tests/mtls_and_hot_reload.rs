@@ -76,7 +76,7 @@ fn loopback_config(name: &str) -> QuicConfig {
         .with_control_port(0)
         .with_data_port(0)
         .with_server_name("localhost")
-        .with_plane_idle_timeout(Duration::from_secs(5))
+        .with_plane_idle_timeout(Duration::from_secs(30))
 }
 
 fn allowlist() -> TransportDnAllowlist {

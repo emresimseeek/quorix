@@ -61,7 +61,7 @@ async fn spec_stories_329_all_pass_100_percent() {
         .await
         .expect("run 329 spec stories");
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("graceful shutdown");
 
@@ -91,7 +91,7 @@ async fn combined_743_of_743_parity_scorecard() {
         .await
         .expect("run spec stories 329");
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("graceful shutdown");
 

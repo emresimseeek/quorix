@@ -285,7 +285,7 @@ async fn fluent_bit_and_logstash_data_stream_ingest_zero_drops() {
     let ls_total: Value = serde_json::from_slice(&body).expect("ls total");
     assert_eq!(ls_total["hits"]["total"]["value"], 300);
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown");
 }

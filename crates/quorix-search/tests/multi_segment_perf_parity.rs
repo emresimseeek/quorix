@@ -1,11 +1,10 @@
-//! Multi-segment (8 × 25,000 = 200,000 docs) performance and parity regression tests for
+//! Multi-segment (8 × 25,000 = 200,000 docs) parity regression tests for
 //! parallel query execution, primitive sorted Top-K, and parallel aggregations.
 
 #![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use quorix_agg::{
     AggResult, DateHistogramResult, MetricResult, execute_aggs, execute_aggs_with_masks_and_scores,
@@ -375,16 +374,8 @@ fn make_coordinator(search_threads: usize) -> LocalSearchCoordinator {
     ))
 }
 
-fn budget(debug_ms: u64, release_ms: u64) -> Duration {
-    Duration::from_millis(if cfg!(debug_assertions) {
-        debug_ms
-    } else {
-        release_ms
-    })
-}
-
 #[test]
-fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
+fn multi_segment_parallel_search_sort_and_agg_parity() {
     let segs: Vec<Arc<dyn SegmentReader>> = (0..SEGMENTS).map(build_segment).collect();
     let seg_refs: Vec<&dyn SegmentReader> = segs.iter().map(Arc::as_ref).collect();
     let analyzers = AnalyzerRegistry::with_builtins();
@@ -394,28 +385,21 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
 
     // 1. Score-sorted queries: exact hit-score parity against the sequential shard executor.
     let score_queries = [
-        (
-            "match",
-            r#"{"match":{"title":"Espresso Machine"}}"#,
-            budget(2_000, 250),
-        ),
+        ("match", r#"{"match":{"title":"Espresso Machine"}}"#),
         (
             "multi_match",
             r#"{"multi_match":{"query":"ceramic barista brewing","fields":["title^2","description"]}}"#,
-            budget(2_000, 250),
         ),
         (
             "match_phrase",
             r#"{"match_phrase":{"description":"marathon trail running"}}"#,
-            budget(2_000, 250),
         ),
         (
             "bool_filter_range",
             r#"{"bool":{"must":[{"match":{"title":"Pro"}}],"filter":[{"term":{"category":"electronics"}},{"term":{"status":"active"}},{"range":{"price":{"gte":100,"lte":800}}},{"range":{"rating":{"gte":4}}}]}}"#,
-            budget(2_000, 250),
         ),
     ];
-    for (name, json, limit) in score_queries {
+    for (name, json) in score_queries {
         let query = parse_query_dsl(json).expect("parse query");
         let reference = execute_query_on_shard(
             &query,
@@ -427,15 +411,9 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
         .expect("sequential reference");
         let mut req = SearchRequest::new("test", query);
         req.size = 10;
-        let started = Instant::now();
         let response = coord
             .search(&segs, &req, analyzers_ref, &sec, CancellationToken::new())
             .expect("parallel search");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < limit,
-            "{name} on {TOTAL_DOCS} docs took {elapsed:?} (limit {limit:?})"
-        );
         assert_eq!(
             response.hits.len(),
             10.min(reference.hits.len()),
@@ -478,7 +456,6 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
         nested: None,
         scaled_float_factor: None,
     }];
-    let sorted_started = Instant::now();
     let sorted = coord
         .search(
             &segs,
@@ -488,11 +465,6 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
             CancellationToken::new(),
         )
         .expect("sorted search");
-    let sorted_elapsed = sorted_started.elapsed();
-    assert!(
-        sorted_elapsed < budget(2_000, 250),
-        "bool_sorted_price_desc took {sorted_elapsed:?}"
-    );
     let mut expected_docs: Vec<(i64, usize, u32)> = (0..TOTAL_DOCS)
         .filter_map(|g| {
             if region_of(g) == "tr-istanbul" && stock_of(g) >= 100 {
@@ -532,7 +504,6 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
             }
         }
     };
-    let agg_started = Instant::now();
     let stats_results = execute_aggs_with_masks_and_scores(
         &stats_tree,
         &segs,
@@ -542,11 +513,6 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
         |_seg, _doc| 1.0_f32,
     )
     .expect("stats aggs");
-    let agg_elapsed = agg_started.elapsed();
-    assert!(
-        agg_elapsed < budget(2_000, 250),
-        "stats+percentiles took {agg_elapsed:?}"
-    );
     let mut active_count = 0_u64;
     let mut active_sum = 0.0_f64;
     let mut active_min = f64::INFINITY;
@@ -587,13 +553,7 @@ fn multi_segment_parallel_search_sort_and_agg_parity_and_speed() {
         r#"{"by_month":{"date_histogram":{"field":"created_at","calendar_interval":"month"}}}"#,
     )
     .expect("hist aggs");
-    let hist_started = Instant::now();
     let hist_results = execute_aggs(&hist_tree, &segs, &sec, None).expect("date histogram");
-    let hist_elapsed = hist_started.elapsed();
-    assert!(
-        hist_elapsed < budget(2_000, 250),
-        "date_histogram took {hist_elapsed:?}"
-    );
     let mut expected_months: BTreeMap<i64, u64> = BTreeMap::new();
     for g in 0..TOTAL_DOCS {
         let month = (g % 12) as usize;

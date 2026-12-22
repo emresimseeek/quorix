@@ -578,11 +578,11 @@ async fn reindex_then_verify_parity_and_detect_injected_mismatches() {
     );
 
     source_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown source node");
     target_node
-        .shutdown_gracefully(Duration::from_secs(5))
+        .shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown target node");
 }

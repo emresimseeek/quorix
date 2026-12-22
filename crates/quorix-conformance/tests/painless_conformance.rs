@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use quorix_cli::{NodeConfig, QuorixNode};
 use quorix_conformance::{
@@ -563,7 +563,7 @@ async fn painless_yaml_e2e_suite() {
         "expected HTTP 429 after exceeding script.max_compilations_rate=2/5m"
     );
 
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
+    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[test]
@@ -643,81 +643,4 @@ fn painless_cross_tier_differential_fuzz_100k() {
         report.first_divergence
     );
     assert_eq!(report.passed + report.error_matches, 100_000);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires live OpenSearch 3.10.1 at OPENSEARCH_URL (default http://127.0.0.1:9200)"]
-async fn painless_script_score_vs_opensearch_jvm_bench() {
-    let os_url = std::env::var("OPENSEARCH_URL").unwrap_or_else(|_| "http://127.0.0.1:9200".into());
-    let os_client = ConformanceHttpClient::new(&os_url).with_timeout(Duration::from_secs(60));
-    let (node, _dir, q_client, _q_url) =
-        start_ephemeral_node("quorix_painless_jvm_cmp", "quorix-painless-jvm-cmp").await;
-
-    let doc_count = 10_000usize;
-    let index = "painless_jvm_cmp";
-    let mapping = json!({
-        "mappings": {
-            "properties": {
-                "price": { "type": "double" },
-                "weight": { "type": "double" }
-            }
-        }
-    });
-    let mut bulk = String::new();
-    for i in 0..doc_count {
-        bulk.push_str(&format!(
-            "{{\"index\":{{\"_index\":\"{index}\",\"_id\":\"{i}\"}}}}\n"
-        ));
-        bulk.push_str(&format!(
-            "{{\"price\":{:.2},\"weight\":{:.2}}}\n",
-            10.0 + (i % 500) as f64,
-            0.5 + (i % 10) as f64 * 0.25
-        ));
-    }
-
-    for (label, client) in [("quorix", &q_client), ("opensearch_jvm", &os_client)] {
-        let _ = send_json(client, "DELETE", &format!("/{index}"), None).await;
-        send_json_ok(client, "PUT", &format!("/{index}"), Some(&mapping)).await;
-        let bulk_resp = client
-            .send(&HttpRequest {
-                method: "POST".to_owned(),
-                path: "/_bulk".to_owned(),
-                query: vec![("refresh".to_owned(), "true".to_owned())],
-                headers: vec![("content-type".to_owned(), "application/x-ndjson".to_owned())],
-                body: Some(bulk.clone().into_bytes()),
-            })
-            .await
-            .expect("bulk send");
-        assert!(
-            (200..300).contains(&bulk_resp.status),
-            "{label} bulk failed HTTP {}",
-            bulk_resp.status
-        );
-
-        let query = json!({
-            "size": 10,
-            "query": {
-                "script_score": {
-                    "query": { "match_all": {} },
-                    "script": { "source": "return _score * (doc['price'].value / 100.0 + doc['weight'].value);" }
-                }
-            }
-        });
-        // Warm-up.
-        send_json_ok(client, "POST", &format!("/{index}/_search"), Some(&query)).await;
-
-        let t0 = Instant::now();
-        let rounds = 20usize;
-        for _ in 0..rounds {
-            send_json_ok(client, "POST", &format!("/{index}/_search"), Some(&query)).await;
-        }
-        let elapsed = t0.elapsed();
-        let docs_per_sec = (doc_count * rounds) as f64 / elapsed.as_secs_f64();
-        println!(
-            "[JVM_CMP] target={label} docs={doc_count} rounds={rounds} elapsed_ms={:.2} docs_per_sec={docs_per_sec:.0}",
-            elapsed.as_secs_f64() * 1_000.0
-        );
-    }
-
-    let _ = node.shutdown_gracefully(Duration::from_secs(5)).await;
 }

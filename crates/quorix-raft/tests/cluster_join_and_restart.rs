@@ -17,7 +17,7 @@ use quorix_raft::{
 };
 use quorix_storage::{NativeStorageIo, ReactorConfig, SimStorageIo};
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(30);
 
 fn cluster_node(name: &str) -> ClusterNode {
     let id = NodeId::new(name).expect("node id");
@@ -163,7 +163,7 @@ async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
 
     // A follower names the leader instead of failing with text.
     let refused = follower
-        .handle_join_request(raft_node(&nodes[3]), true, Duration::from_secs(5))
+        .handle_join_request(raft_node(&nodes[3]), true, Duration::from_secs(30))
         .await
         .expect_err("a follower cannot admit a node");
     assert!(
@@ -174,7 +174,7 @@ async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
     // Join as a voter through the leader; repeating is safe.
     for _ in 0..2 {
         leader
-            .handle_join_request(raft_node(&nodes[3]), true, Duration::from_secs(20))
+            .handle_join_request(raft_node(&nodes[3]), true, Duration::from_secs(30))
             .await
             .expect("join");
     }

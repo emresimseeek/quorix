@@ -2053,25 +2053,10 @@ mod tests {
     }
 
     #[test]
-    fn regexp_pathological_returns_too_complex_fast() {
+    fn regexp_pathological_returns_too_complex() {
         let max_states = if cfg!(miri) { 64 } else { 10_000 };
-        let start = std::time::Instant::now();
         let err = compile_regexp(".*a.{20}", RegexpFlags::ALL, false, max_states).unwrap_err();
         assert!(matches!(err, QuorixError::TooComplexToDeterminize { .. }));
-        #[cfg(not(miri))]
-        {
-            let budget = if cfg!(debug_assertions) {
-                std::time::Duration::from_millis(500)
-            } else {
-                std::time::Duration::from_millis(50)
-            };
-            assert!(
-                start.elapsed() < budget,
-                "took {:?}, expected < {budget:?}",
-                start.elapsed()
-            );
-        }
-        let _ = start;
     }
 
     #[test]

@@ -33,6 +33,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["client", "server", "http1"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(not(target_env = "musl"))'.dependencies]
 ort = { workspace = true, optional = true }

@@ -235,7 +235,7 @@ async fn osb_nyc_taxis_exact_hit_and_bucket_parity() {
     .await;
     assert_eq!(geo_res["hits"]["total"]["value"], oracle.near_midtown_count);
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown");
 }
@@ -385,7 +385,7 @@ async fn osb_http_logs_exact_hit_and_bucket_parity() {
         oracle.phrase_index_count
     );
 
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown");
 }

@@ -2054,7 +2054,7 @@ async fn security_34_stories_conformance() {
     passed.push("all_145_security_routes_resolve");
 
     assert_eq!(passed.len(), 34, "all 34 security stories must pass");
-    node.shutdown_gracefully(Duration::from_secs(5))
+    node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown");
 }
