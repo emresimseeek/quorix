@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+pub use hyper::body::Bytes;
 pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
@@ -44,7 +45,9 @@ pub mod otlp_tracer;
 pub mod params;
 pub mod pprof_handler;
 mod rank_eval;
+pub mod recovery;
 pub mod remote_store_handler;
+pub mod replication;
 pub mod router;
 pub mod sax;
 pub mod scripts_handler;
@@ -82,8 +85,8 @@ pub use engine::{
     DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS, DataStreamStats, DocSnapshot,
     EngineCountResult, EngineMetadataStore, EngineSearchResult, IndexStats, IndexSummary,
     MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodePersistence, NodeStats, RefreshPolicy,
-    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry,
-    WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
+    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry, WalOp,
+    WalOpKind, WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
 };
 pub use filter_path::{FilterPath, filter_json_response, format_json_pretty};
 pub use handshake::{
@@ -119,6 +122,14 @@ pub use pprof_handler::{
 pub use quorix_plugins::AD_API_OPERATIONS;
 #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
 pub use quorix_plugins::ALERTING_API_OPERATIONS;
+pub use recovery::{
+    CommitPin, MAX_RECOVERY_BUFFER_BYTES, MAX_RECOVERY_READ_BYTES, RecoveredIndexData,
+    RecoveryFile, RecoverySource, RecoveryStore, RecoveryTarget,
+};
+pub use replication::{
+    Checkpoints, CopyFailure, OpBatch, OpKind, ReplicaCheckpoints, ReplicatedOp, ReplicationHook,
+    ShardAck, WritePermit,
+};
 pub use router::{
     CORE_ROUTE_COUNT, HttpMethod, MAX_PATH_DEPTH, MAX_PATH_PARAMS, MethodMask, NAMESPACE_COUNT,
     OPENAPI_ROUTES, OPENAPI_SPEC_SHA256, OPERATION_COUNT, PathParam, PathParams, PriorityDfaRouter,

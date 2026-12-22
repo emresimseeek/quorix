@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use quorix_common::{IndexUuid, PrimaryTerm, QuorixError, QuorixResult, SegmentUlid, SeqNo};
-use quorix_http::{NO_SEQ_NO_COVERAGE, NodePersistence, SegmentFileStore, WalBatchEntry};
+pub use quorix_http::RecoveredIndexData;
+use quorix_http::{
+    Bytes, CommitPin, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, RecoveryStore, ReplicatedOp,
+    SegmentFileStore, WalBatchEntry, WalOp, WalOpKind,
+};
 use quorix_index::{
     LiveDocs, MAX_DEL_FILE_BYTES, QsegWriteSummary, QsegWriter, del_filename, parse_del_filename,
 };
@@ -19,6 +23,9 @@ use quorix_storage::{
 };
 
 use crate::config::stripe_shard_dir;
+use crate::recovery_files::{
+    BothPins, DiskRecoveryStore, RecoveryPins, complete_swap, has_sealed_copy, pin_latest_commit,
+};
 
 /// Write buffer of the sequential `.qseg` file writer; payloads larger than it bypass it.
 const SEGMENT_WRITE_BUF_BYTES: usize = 256 * 1024;
@@ -28,28 +35,6 @@ pub const DEFAULT_MAX_RECYCLED_WAL_SEGMENTS: usize = 2;
 
 /// Default CLI WAL segment size (`4 MiB` for fast local/CI allocation while still 4KB-aligned).
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Recovered on-disk state for a single index shard.
-#[derive(Debug)]
-pub struct RecoveredIndexData {
-    /// Index name.
-    pub name: String,
-    /// Index UUID.
-    pub uuid: IndexUuid,
-    /// Shard directory chosen via `path.data` striping.
-    pub shard_dir: PathBuf,
-    /// Flushed `.qseg` segments `(ulid, raw_bytes, file_xxh3_128)`.
-    pub segments: Vec<(SegmentUlid, Vec<u8>, u128)>,
-    /// Flushed `.qseg` segments `(ulid, path, byte_len, file_xxh3_128)` for zero-copy mmap recovery.
-    pub segment_paths: Vec<(SegmentUlid, PathBuf, u64, u128)>,
-    /// Live docs (`.del` files) that the latest commit references, by segment. Every file was
-    /// read and validated (checksum, segment, document count, generation).
-    pub live_docs: BTreeMap<SegmentUlid, LiveDocs>,
-    /// Highest `max_seq_no` committed in the latest `commit_<gen>.qmeta` (`-1` when none).
-    pub committed_max_seq_no: i64,
-    /// Unflushed trailing WAL records `(seq_no, primary_term, op_is_delete, doc_id, source)`.
-    pub wal_records: Vec<(u64, u64, bool, String, Vec<u8>)>,
-}
 
 struct WalGroupCommit {
     state: Mutex<WalGroupCommitState>,
@@ -148,6 +133,13 @@ struct ShardDiskHandle {
     /// Newest durable `.del` file of each segment, written by [`NodePersistence::persist_live_docs`]
     /// or referenced by the recovered manifest. Every commit references them.
     del_refs: HashMap<SegmentUlid, DelRef>,
+    /// Primary term of the index; every commit records it.
+    primary_term: u64,
+    /// Global checkpoint of a replicated index. Commits record it and keep the WAL files that
+    /// hold operations above it.
+    global_checkpoint: Option<i64>,
+    /// Files that a recovery serves; cleanup keeps them.
+    recovery_pins: RecoveryPins,
 }
 
 /// A durable live-docs file of one segment.
@@ -176,16 +168,61 @@ impl ShardDiskHandle {
     }
 }
 
-/// One WAL record handed to the engine for replay: sequence number, primary term, delete flag,
-/// document id and canonical source.
-type ReplayRecord = (u64, u64, bool, String, Vec<u8>);
+/// Versions of WAL records that carry the real document version have this bit set. Older
+/// releases wrote the placeholder `1` without it; such a record gets its version recomputed.
+const WAL_VERSION_KNOWN: u64 = 1 << 63;
+
+/// The WAL record of an operation.
+fn wal_record(op: &WalOp<'_>, source: WalSource) -> QuorixResult<WalRecord> {
+    let version = op.version.min(i64::MAX as u64) | WAL_VERSION_KNOWN;
+    Ok(WalRecord {
+        op_type: match op.kind {
+            WalOpKind::Index => WalOpType::Index,
+            WalOpKind::Delete => WalOpType::Delete,
+            WalOpKind::NoOp => WalOpType::NoOp,
+        },
+        seq_no: SeqNo::new(op.seq_no)?,
+        primary_term: PrimaryTerm::new(op.primary_term.max(1)),
+        version,
+        routing: op.routing.map(str::to_owned),
+        id: op.id.to_owned(),
+        source_codec: 0,
+        source,
+    })
+}
+
+/// The operation a WAL record stands for; `None` for a record that is no operation.
+fn replicated_op(rec: &WalRecord) -> Option<ReplicatedOp> {
+    let seq_no = u64::try_from(rec.seq_no.as_i64()).ok()?;
+    let version = if rec.version & WAL_VERSION_KNOWN != 0 {
+        rec.version & !WAL_VERSION_KNOWN
+    } else {
+        0
+    };
+    let kind = match rec.op_type {
+        WalOpType::Index | WalOpType::Create => OpKind::Index {
+            source: Bytes::copy_from_slice(&rec.source),
+            routing: rec.routing.clone(),
+        },
+        WalOpType::Delete => OpKind::Delete,
+        WalOpType::NoOp => OpKind::NoOp,
+        WalOpType::Mapping => return None,
+    };
+    Some(ReplicatedOp {
+        seq_no,
+        primary_term: rec.primary_term.as_u64(),
+        version,
+        id: rec.id.clone(),
+        kind,
+    })
+}
 
 /// Orders the records of a recovery by sequence number. Bulk batches are appended to the WAL
 /// after their documents were indexed, so the WAL order is not the sequence order; replay in WAL
 /// order would let a refresh during the replay claim sequence numbers whose records are not
 /// replayed yet. The sort is stable, so records of equal sequence number keep their WAL order.
-fn sort_wal_records_by_seq(records: &mut [ReplayRecord]) {
-    records.sort_by_key(|record| record.0);
+fn sort_wal_records_by_seq(records: &mut [ReplicatedOp]) {
+    records.sort_by_key(|record| record.seq_no);
 }
 
 /// Oldest WAL generation that has to be kept for a commit that covers every sequence number up to
@@ -345,6 +382,15 @@ impl DiskNodePersistence {
         stripe_shard_dir(&self.path_data, index_name, &uuid.to_hyphenated_string())
     }
 
+    /// Returns `true` when this node has files of the index (after a swap of directories that a
+    /// crash interrupted is completed). An index of the cluster without them has its copies on
+    /// other nodes.
+    pub fn has_local_copy(&self, index_name: &str, uuid: IndexUuid) -> QuorixResult<bool> {
+        let shard_dir = self.shard_dir_for(index_name, uuid);
+        complete_swap(&shard_dir)?;
+        Ok(shard_dir.is_dir())
+    }
+
     /// Recovers a single index shard from disk: cleans `*.tmp` orphans, loads the latest valid
     /// `commit_<gen>.qmeta`, verifies `.qseg` headers/trailers, reads committed `.qseg` bytes,
     /// replays trailing WAL records from `min_wal_gen`, and opens the live WAL writer.
@@ -354,6 +400,8 @@ impl DiskNodePersistence {
         uuid: IndexUuid,
     ) -> QuorixResult<RecoveredIndexData> {
         let shard_dir = self.shard_dir_for(index_name, uuid);
+        // A swap of directories that a crash interrupted is completed first.
+        complete_swap(&shard_dir)?;
         let wal_dir = shard_dir.join("wal");
         std::fs::create_dir_all(&shard_dir)?;
         std::fs::create_dir_all(&wal_dir)?;
@@ -418,23 +466,31 @@ impl DiskNodePersistence {
                     (None, 1, -1, 1)
                 };
 
+            let primary_term = state
+                .commit_meta
+                .as_ref()
+                .map_or(1, |meta| meta.primary_term.as_u64().max(1));
+            let global_checkpoint = state
+                .commit_meta
+                .as_ref()
+                .and_then(|meta| meta.global_checkpoint)
+                .map(SeqNo::as_i64);
+            // The records above the commit are replayed; those above the global checkpoint of
+            // a replicated index are also kept for the other copies.
+            let keep_above =
+                global_checkpoint.map_or(committed_max_seq, |global| global.min(committed_max_seq));
             let mut wal_records = Vec::new();
             for entry in &state.wal_replay.entries {
                 for rec in &entry.records {
-                    let seq_i64 = rec.seq_no.as_i64();
-                    if seq_i64 <= committed_max_seq {
+                    if rec.seq_no.as_i64() <= keep_above {
                         continue;
                     }
-                    let op_is_delete = matches!(rec.op_type, WalOpType::Delete);
-                    wal_records.push((
-                        u64::try_from(seq_i64.max(0)).unwrap_or(0),
-                        rec.primary_term.as_u64(),
-                        op_is_delete,
-                        rec.id.clone(),
-                        rec.source.to_vec(),
-                    ));
+                    if let Some(op) = replicated_op(rec) {
+                        wal_records.push(op);
+                    }
                 }
             }
+            // Equal sequence numbers keep their log order, so the last record of a number wins.
             sort_wal_records_by_seq(&mut wal_records);
 
             let wal_pool = Arc::new(WalSegmentPool::new(
@@ -493,7 +549,8 @@ impl DiskNodePersistence {
                 shard_dir: shard_dir.clone(),
                 live_docs,
                 committed_max_seq_no: committed_max_seq,
-                segments: Vec::new(),
+                primary_term,
+                global_checkpoint,
                 segment_paths,
                 wal_records,
             };
@@ -509,6 +566,9 @@ impl DiskNodePersistence {
                 covered_min_wal_gen,
                 wal_gen_max_seq,
                 del_refs,
+                primary_term,
+                global_checkpoint,
+                recovery_pins: RecoveryPins::default(),
             };
             Ok::<_, QuorixError>((data, handle))
         })?;
@@ -604,6 +664,9 @@ impl DiskNodePersistence {
                 covered_min_wal_gen: 1,
                 wal_gen_max_seq: BTreeMap::new(),
                 del_refs: HashMap::new(),
+                primary_term: 1,
+                global_checkpoint: None,
+                recovery_pins: RecoveryPins::default(),
             })
         })?;
 
@@ -644,6 +707,9 @@ impl DiskNodePersistence {
             commit_max_seq_no,
             min_wal_gen,
             del_refs,
+            commit_term,
+            global_checkpoint,
+            recovery_pins,
         ) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get_mut(&uuid) else {
@@ -664,7 +730,11 @@ impl DiskNodePersistence {
                     let claimed = i64::try_from(max_seq_no)
                         .unwrap_or(i64::MAX)
                         .max(h.covered_max_seq_no);
-                    let floor = wal_floor_gen(&h.wal_gen_max_seq, claimed, h.active_wal_gen);
+                    // Operations above the global checkpoint stay in the log for the copies.
+                    let kept = h
+                        .global_checkpoint
+                        .map_or(claimed, |global| claimed.min(global));
+                    let floor = wal_floor_gen(&h.wal_gen_max_seq, kept, h.active_wal_gen);
                     (claimed, floor.max(h.covered_min_wal_gen))
                 }
                 None => (h.covered_max_seq_no, h.covered_min_wal_gen),
@@ -678,6 +748,9 @@ impl DiskNodePersistence {
                 commit_max_seq_no,
                 min_wal_gen,
                 h.del_refs.clone(),
+                h.primary_term.max(primary_term).max(1),
+                h.global_checkpoint,
+                h.recovery_pins.clone(),
             )
         };
         let commit_max_seq_no_meta = SeqNo::from_raw(commit_max_seq_no)?;
@@ -705,19 +778,22 @@ impl DiskNodePersistence {
             .collect();
         let io = Arc::clone(&self.io);
         let buf_pool = Arc::clone(&self.buf_pool);
-        let pins = uncommitted.clone();
+        let pins = (uncommitted.clone(), recovery_pins);
         let commit_dir = shard_dir.clone();
         let wal_keep = Arc::clone(&wal_handle);
         self.block_on(async move {
-            let commit_meta = CommitMeta::new(
+            let mut commit_meta = CommitMeta::new(
                 commit_gen,
                 shard_uuid,
-                PrimaryTerm::new(primary_term.max(1)),
+                PrimaryTerm::new(commit_term),
                 commit_max_seq_no_meta,
                 commit_max_seq_no_meta,
                 min_wal_gen,
                 seg_refs,
             );
+            if let Some(global) = global_checkpoint.and_then(|g| SeqNo::from_raw(g).ok()) {
+                commit_meta = commit_meta.with_global_checkpoint(global);
+            }
             let commit_mgr = ShardCommitManager::new(
                 Arc::clone(&io),
                 Arc::clone(&buf_pool),
@@ -735,7 +811,7 @@ impl DiskNodePersistence {
             // tmp_file.fsync() + fsync_dir()) before the manifest is durable. Segment files that
             // still wait for their manifest are pinned against cleanup.
             let _ = commit_mgr
-                .commit_next(&commit_meta, &[], None, &pins)
+                .commit_next(&commit_meta, &[], None, &BothPins(&pins.0, &pins.1))
                 .await?;
             if min_wal_gen > 1 {
                 let _ = wal_handle.retire_before(min_wal_gen).await?;
@@ -877,16 +953,7 @@ impl NodePersistence for DiskNodePersistence {
         Ok(())
     }
 
-    fn on_wal_record(
-        &self,
-        index: &str,
-        uuid: IndexUuid,
-        seq_no: u64,
-        primary_term: u64,
-        op_is_delete: bool,
-        doc_id: &str,
-        canonical_source: &[u8],
-    ) -> QuorixResult<()> {
+    fn on_wal_record(&self, index: &str, uuid: IndexUuid, op: &WalOp<'_>) -> QuorixResult<()> {
         if !self.ensure_shard(index, uuid)? {
             return Ok(());
         }
@@ -901,36 +968,18 @@ impl NodePersistence for DiskNodePersistence {
             h.wal.clone()
         };
 
-        let record = WalRecord {
-            op_type: if op_is_delete {
-                WalOpType::Delete
-            } else {
-                WalOpType::Index
-            },
-            seq_no: SeqNo::new(seq_no)?,
-            primary_term: PrimaryTerm::new(primary_term.max(1)),
-            version: 1,
-            routing: None,
-            id: doc_id.to_owned(),
-            source_codec: 0,
-            source: canonical_source.to_vec().into(),
-        };
-
-        let max_seq_no = i64::try_from(seq_no).unwrap_or(i64::MAX);
+        let record = wal_record(op, op.source.to_vec().into())?;
+        let max_seq_no = i64::try_from(op.seq_no).unwrap_or(i64::MAX);
         {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(h) = shards.get_mut(&uuid) {
                 h.reserve_wal_append(max_seq_no);
             }
         }
-        let receipt = self.block_on(wal_handle.append(primary_term.max(1), record))?;
+        let receipt = self.block_on(wal_handle.append(op.primary_term.max(1), record))?;
         let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(h) = shards.get_mut(&uuid) {
-            h.note_wal_append(
-                receipt.start_wal_gen,
-                receipt.end_wal_gen,
-                i64::try_from(seq_no).unwrap_or(i64::MAX),
-            );
+            h.note_wal_append(receipt.start_wal_gen, receipt.end_wal_gen, max_seq_no);
         }
         Ok(())
     }
@@ -962,21 +1011,11 @@ impl NodePersistence for DiskNodePersistence {
         let effective_term = primary_term.max(1);
         let mut wal_records = Vec::with_capacity(records.len());
         for entry in records {
-            wal_records.push(WalRecord {
-                op_type: if entry.op_is_delete {
-                    WalOpType::Delete
-                } else {
-                    WalOpType::Index
-                },
-                seq_no: SeqNo::new(entry.seq_no)?,
-                primary_term: PrimaryTerm::new(entry.primary_term.max(effective_term)),
-                version: 1,
-                routing: None,
-                id: entry.doc_id,
-                source_codec: 0,
-                // Shares the request buffer slice instead of copying it into the WAL record.
-                source: WalSource::from_shared(entry.canonical_source),
-            });
+            let mut op = entry.as_op();
+            op.primary_term = op.primary_term.max(effective_term);
+            // Shares the request buffer slice instead of copying it into the WAL record.
+            let source = WalSource::from_shared(entry.canonical_source.clone());
+            wal_records.push(wal_record(&op, source)?);
         }
 
         const WAL_COALESCE_MIN_RECORDS: usize = 512;
@@ -1134,6 +1173,24 @@ impl NodePersistence for DiskNodePersistence {
                 primary_term,
                 records,
             });
+        Ok(())
+    }
+
+    fn on_checkpoints(
+        &self,
+        _index: &str,
+        uuid: IndexUuid,
+        primary_term: u64,
+        global_checkpoint: Option<i64>,
+    ) -> QuorixResult<()> {
+        let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = shards.get_mut(&uuid) {
+            h.primary_term = h.primary_term.max(primary_term);
+            h.global_checkpoint = match (h.global_checkpoint, global_checkpoint) {
+                (Some(old), Some(new)) => Some(old.max(new)),
+                (old, new) => new.or(old),
+            };
+        }
         Ok(())
     }
 
@@ -1348,6 +1405,63 @@ impl NodePersistence for DiskNodePersistence {
         Ok(())
     }
 
+    fn pin_commit(&self, index: &str, uuid: IndexUuid) -> QuorixResult<Box<dyn CommitPin>> {
+        if !self.ensure_shard(index, uuid)? {
+            return Err(QuorixError::IllegalState {
+                reason: format!("index [{index}] was deleted"),
+            });
+        }
+        for _ in 0..2 {
+            let (dir, pins, term) = {
+                let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(h) = shards.get(&uuid) else {
+                    return Err(QuorixError::Internal {
+                        reason: format!("missing shard handle for index [{index}]"),
+                        caused_by: None,
+                    });
+                };
+                (h.shard_dir.clone(), h.recovery_pins.clone(), h.primary_term)
+            };
+            if let Some(pin) = pin_latest_commit(&dir, *uuid.as_bytes(), &pins)? {
+                return Ok(Box::new(pin));
+            }
+            // An index that never flushed a segment has no commit yet: write an empty one.
+            self.commit_manifest(uuid, &[], None, term)?;
+        }
+        Err(QuorixError::Internal {
+            reason: format!("index [{index}] has no commit to serve"),
+            caused_by: None,
+        })
+    }
+
+    fn begin_recovery(&self, index: &str, uuid: IndexUuid) -> QuorixResult<Box<dyn RecoveryStore>> {
+        let live = self.shard_dir_for(index, uuid);
+        Ok(Box::new(DiskRecoveryStore::begin(live, *uuid.as_bytes())?))
+    }
+
+    fn install_recovered(&self, index: &str, uuid: IndexUuid) -> QuorixResult<RecoveredIndexData> {
+        let live = self.shard_dir_for(index, uuid);
+        // Without a sealed new directory an earlier attempt did the swap already.
+        self.async_wal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|batch| batch.uuid != uuid);
+        let removed = self
+            .shards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&uuid);
+        if let Some(handle) = removed
+            && let Ok(wal) = Arc::try_unwrap(handle.wal)
+        {
+            let _ = self.block_on(wal.shutdown());
+        }
+        if has_sealed_copy(&live) {
+            complete_swap(&live)?;
+        }
+        self.recover_index(index, uuid)
+    }
+
     fn on_segments_retired(
         &self,
         _index: &str,
@@ -1357,7 +1471,7 @@ impl NodePersistence for DiskNodePersistence {
         if ulids.is_empty() {
             return Ok(());
         }
-        let (shard_dir, uncommitted, del_files) = {
+        let (shard_dir, uncommitted, del_files, recovery_pins) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get_mut(&uuid) else {
                 return Ok(());
@@ -1367,10 +1481,21 @@ impl NodePersistence for DiskNodePersistence {
                 .filter_map(|ulid| h.del_refs.remove(ulid))
                 .map(|d| d.file_name)
                 .collect();
-            (h.shard_dir.clone(), h.uncommitted.clone(), del_files)
+            (
+                h.shard_dir.clone(),
+                h.uncommitted.clone(),
+                del_files,
+                h.recovery_pins.clone(),
+            )
         };
+        // Files that a recovery serves stay; the next commit cleanup removes them once the
+        // recovery released them.
         for ulid in ulids {
-            let seg_path = shard_dir.join(format!("seg_{ulid}.qseg"));
+            let name = format!("seg_{ulid}.qseg");
+            if recovery_pins.is_pinned(&name) {
+                continue;
+            }
+            let seg_path = shard_dir.join(name);
             match std::fs::remove_file(&seg_path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1381,6 +1506,9 @@ impl NodePersistence for DiskNodePersistence {
         // commit cleanup once the retained manifests stop referencing them.
         for name in del_files {
             uncommitted.remove_name(&name);
+            if recovery_pins.is_pinned(&name) {
+                continue;
+            }
             match std::fs::remove_file(shard_dir.join(&name)) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1582,6 +1710,28 @@ impl SegmentFileStore for ShardSegmentFiles {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wal_record_keeps_version_and_marks_old_records_unknown() {
+        let op = WalOp {
+            seq_no: 4,
+            primary_term: 3,
+            version: 1_007,
+            kind: WalOpKind::Index,
+            routing: Some("r"),
+            id: "a",
+            source: b"{}",
+        };
+        let mut rec = wal_record(&op, WalSource::from(Vec::from(&b"{}"[..]))).expect("record");
+        let back = replicated_op(&rec).expect("op");
+        assert_eq!(
+            (back.seq_no, back.primary_term, back.version),
+            (4, 3, 1_007)
+        );
+        // A record from before versions were stored carries the placeholder `1` without the tag.
+        rec.version = 1;
+        assert_eq!(replicated_op(&rec).expect("op").version, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wal_batch_and_segment_flush_recycle_obsolete_wal_segments() {
         let dir = std::env::temp_dir().join(format!(
@@ -1620,7 +1770,9 @@ mod tests {
                     WalBatchEntry {
                         seq_no: s,
                         primary_term: 1,
-                        op_is_delete: false,
+                        version: 1,
+                        kind: WalOpKind::Index,
+                        routing: None,
                         doc_id: format!("d-{s}"),
                         canonical_source: payload.clone().into(),
                     }
@@ -1692,7 +1844,9 @@ mod tests {
                 vec![WalBatchEntry {
                     seq_no: seq,
                     primary_term: 1,
-                    op_is_delete: false,
+                    version: 1,
+                    kind: WalOpKind::Index,
+                    routing: None,
                     doc_id: format!("d-{seq}"),
                     canonical_source: br#"{"ok":true}"#.to_vec().into(),
                 }],
@@ -1749,7 +1903,9 @@ mod tests {
         let entry = |seq_no: u64| WalBatchEntry {
             seq_no,
             primary_term: 1,
-            op_is_delete: false,
+            version: 1,
+            kind: WalOpKind::Index,
+            routing: None,
             doc_id: format!("d-{seq_no}"),
             canonical_source: br#"{"a":1}"#.to_vec().into(),
         };
@@ -1868,7 +2024,9 @@ mod tests {
                     WalBatchEntry {
                         seq_no: s,
                         primary_term: 1,
-                        op_is_delete: false,
+                        version: 1,
+                        kind: WalOpKind::Index,
+                        routing: None,
                         doc_id: format!("d-{s}"),
                         canonical_source: payload.clone().into(),
                     }
@@ -2140,7 +2298,19 @@ mod tests {
                 .is_none()
         );
         persistence
-            .on_wal_record("logs", uuid, 0, 1, false, "d-0", b"{}")
+            .on_wal_record(
+                "logs",
+                uuid,
+                &WalOp {
+                    seq_no: 0,
+                    primary_term: 1,
+                    version: 1,
+                    kind: WalOpKind::Index,
+                    routing: None,
+                    id: "d-0",
+                    source: b"{}",
+                },
+            )
             .expect("wal record of a deleted index is dropped");
         assert!(!shard_dir.exists(), "the deleted shard must not come back");
         assert!(
@@ -2269,8 +2439,15 @@ mod tests {
 
     #[test]
     fn replay_records_are_ordered_by_sequence_number() {
-        let rec =
-            |seq: u64, id: &str| -> ReplayRecord { (seq, 1, false, id.to_owned(), Vec::new()) };
+        let rec = |seq: u64, id: &str| -> ReplicatedOp {
+            ReplicatedOp {
+                seq_no: seq,
+                primary_term: 1,
+                version: 1,
+                id: id.to_owned(),
+                kind: OpKind::Delete,
+            }
+        };
         // A single write at seq 20 reached the WAL before the bulk batch holding 10..13.
         let mut records = vec![
             rec(20, "a"),
@@ -2280,7 +2457,7 @@ mod tests {
             rec(11, "e"),
         ];
         sort_wal_records_by_seq(&mut records);
-        let order: Vec<(u64, &str)> = records.iter().map(|r| (r.0, r.3.as_str())).collect();
+        let order: Vec<(u64, &str)> = records.iter().map(|r| (r.seq_no, r.id.as_str())).collect();
         assert_eq!(
             order,
             vec![(10, "b"), (11, "e"), (12, "c"), (12, "d"), (20, "a")],
@@ -2392,5 +2569,143 @@ mod tests {
         assert!(!shard_dir.join(format!("seg_{merged_away}.qseg")).exists());
         persistence.shutdown_all_wals().expect("shutdown wals");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pinned_commit_keeps_its_files_and_a_target_receives_and_reuses_them() {
+        use quorix_http::RecoveryFile;
+
+        let src_dir = temp_test_dir("recovery-source");
+        let dst_dir = temp_test_dir("recovery-target");
+        let open = |dir: &PathBuf| {
+            DiskNodePersistence::new(
+                Arc::new(NativeStorageIo::default_new().expect("native io")),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            )
+        };
+        let source = open(&src_dir);
+        let target = open(&dst_dir);
+        let uuid = IndexUuid::from_bytes([21u8; 16]);
+        source.on_index_created("logs", uuid).expect("create");
+        let shard_dir = source.shard_dir_for("logs", uuid);
+        let first = SegmentUlid::from_bytes([1u8; 16]);
+        let second = SegmentUlid::from_bytes([2u8; 16]);
+        let first_bytes: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let second_bytes = vec![9u8; 300];
+        source
+            .on_segment_flushed(
+                "logs",
+                uuid,
+                first,
+                10,
+                &first_bytes,
+                0,
+                &[(first, 10, 5000, 0)],
+                NO_SEQ_NO_COVERAGE,
+                1,
+            )
+            .expect("flush");
+
+        let pin = source.pin_commit("logs", uuid).expect("pin");
+        assert_eq!(pin.files().len(), 1);
+        assert_eq!(pin.files()[0].len, 5000);
+        assert_eq!(
+            pin.files()[0].xxh3,
+            xxhash_rust::xxh3::xxh3_128(&first_bytes)
+        );
+        assert_eq!(
+            &pin.read(&pin.files()[0].name, 4990, 100).expect("read")[..],
+            &first_bytes[4990..]
+        );
+        assert!(pin.read("seg_other.qseg", 0, 1).is_err());
+
+        // A merge replaces the first segment while the pin is held: its file stays.
+        source
+            .on_merged_segment_flushed(
+                "logs",
+                uuid,
+                second,
+                10,
+                &second_bytes,
+                0,
+                &[(second, 10, 300, 0)],
+                1,
+            )
+            .expect("merge commit");
+        source
+            .on_segments_retired("logs", uuid, &[first])
+            .expect("retire");
+        let first_file = shard_dir.join(format!("seg_{first}.qseg"));
+        assert!(first_file.is_file(), "a pinned file is not removed");
+        drop(pin);
+        source
+            .on_segments_retired("logs", uuid, &[first])
+            .expect("retire again");
+        assert!(!first_file.exists());
+
+        // The target receives the newest commit in pieces.
+        let pin = source.pin_commit("logs", uuid).expect("pin");
+        let files = pin.files().to_vec();
+        assert_eq!(files.len(), 1);
+        let mut store = target.begin_recovery("logs", uuid).expect("begin");
+        assert!(store.existing_files().expect("existing").is_empty());
+        let mut offset = 0u64;
+        while offset < files[0].len {
+            let piece = pin.read(&files[0].name, offset, 64).expect("read");
+            store.write(&files[0].name, offset, &piece).expect("write");
+            offset += piece.len() as u64;
+        }
+        let wrong = RecoveryFile {
+            xxh3: files[0].xxh3 ^ 1,
+            ..files[0].clone()
+        };
+        assert!(
+            store.seal(pin.commit(), &[wrong]).is_err(),
+            "a wrong hash is refused"
+        );
+        store.seal(pin.commit(), &files).expect("seal");
+        let live = target.shard_dir_for("logs", uuid);
+        assert!(has_sealed_copy(&live));
+        assert!(
+            !live.exists(),
+            "the live directory is replaced only at the swap"
+        );
+        drop(store);
+        assert!(
+            !has_sealed_copy(&live),
+            "an abandoned recovery leaves nothing behind"
+        );
+
+        // Received again, then installed: the commit starts a log of its own.
+        let mut store = target.begin_recovery("logs", uuid).expect("begin");
+        for file in &files {
+            let data = pin.read(&file.name, 0, 1 << 20).expect("read");
+            store.write(&file.name, 0, &data).expect("write");
+        }
+        store.seal(pin.commit(), &files).expect("seal");
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(latest_commit_meta(&live).min_wal_gen, 1);
+        assert_eq!(latest_commit_meta(&live).global_checkpoint, None);
+        drop(store);
+        assert_eq!(
+            std::fs::read(live.join(&files[0].name)).expect("file"),
+            second_bytes
+        );
+
+        // A copy that exists is reused, so nothing needs to be received.
+        let mut store = target.begin_recovery("logs", uuid).expect("begin");
+        assert_eq!(store.existing_files().expect("existing"), files);
+        store
+            .seal(pin.commit(), &files)
+            .expect("seal without transfer");
+        drop(pin);
+        drop(store);
+        target.shutdown_all_wals().expect("shutdown wals");
+        source.shutdown_all_wals().expect("shutdown wals");
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

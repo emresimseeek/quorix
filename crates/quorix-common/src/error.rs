@@ -314,6 +314,29 @@ impl OpenSearchErrorBody {
     }
 }
 
+/// Why a copy of an index refused or could not take part in replication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationFault {
+    /// The operations carry a primary term below the one the copy knows.
+    StalePrimaryTerm {
+        /// Term the copy knows.
+        known: u64,
+        /// Term of the refused operations.
+        got: u64,
+    },
+    /// An operation uses a field that the mapping of the copy does not have yet.
+    MappingMissing,
+    /// The index exists in the cluster state but this node holds no copy of it.
+    NoLocalCopy,
+    /// The operations that were asked for are no longer retained.
+    OpsNotRetained,
+    /// This node is not the active primary of the index.
+    NotPrimary,
+    /// A copy that is being recovered holds more buffered operations than it may keep; the
+    /// recovery has to start again.
+    RecoveryBufferFull,
+}
+
 /// Canonical domain error enum mapped centrally to [`OpenSearchErrorEnvelope`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuorixError {
@@ -564,6 +587,14 @@ pub enum QuorixError {
         /// The shards that failed.
         failures: Vec<ShardSearchFailure>,
     },
+    /// A copy of an index took part in replication and could not (`503` for a missing copy or
+    /// primary, `409` for a stale term, `500` otherwise; `illegal_state_exception`).
+    Replication {
+        /// Typed reason that callers match on.
+        fault: ReplicationFault,
+        /// Explanation.
+        reason: String,
+    },
     /// Write targeted a rolled-over data stream backing index using a stale `ClusterState`
     /// generation (`409`, `stale_write_index_exception`, retryable).
     StaleWriteIndex {
@@ -607,6 +638,13 @@ impl QuorixError {
             Self::NotAcceptable { .. } => 406,
             Self::Timeout { .. } => 408,
             Self::VersionConflict { .. } | Self::StaleWriteIndex { .. } => 409,
+            Self::Replication { fault, .. } => match fault {
+                ReplicationFault::StalePrimaryTerm { .. } => 409,
+                ReplicationFault::NoLocalCopy | ReplicationFault::NotPrimary => 503,
+                ReplicationFault::MappingMissing
+                | ReplicationFault::OpsNotRetained
+                | ReplicationFault::RecoveryBufferFull => 500,
+            },
             Self::ShardFailed { failure, .. } => failure.cause.status_code(),
             Self::QueryShard { .. } => 400,
             Self::SearchPhase { failures, .. } => phase_status(failures),
@@ -654,7 +692,7 @@ impl QuorixError {
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
-            Self::IllegalState { .. } => "illegal_state_exception",
+            Self::IllegalState { .. } | Self::Replication { .. } => "illegal_state_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
@@ -694,6 +732,7 @@ impl QuorixError {
             | Self::Search { reason }
             | Self::Generic { reason }
             | Self::IllegalState { reason }
+            | Self::Replication { reason, .. }
             | Self::TaskCancelled { reason }
             | Self::Timeout { reason }
             | Self::AggregationExecution { reason }
@@ -834,6 +873,7 @@ impl QuorixError {
             | Self::Search { .. }
             | Self::Generic { .. }
             | Self::IllegalState { .. }
+            | Self::Replication { .. }
             | Self::TaskCancelled { .. }
             | Self::Timeout { .. }
             | Self::AggregationExecution { .. }

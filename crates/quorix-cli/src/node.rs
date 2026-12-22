@@ -202,7 +202,14 @@ impl QuorixNode {
             .iter()
             .map(|(uuid, meta)| (*uuid, meta.name.clone()))
             .collect();
+        let clustered = !config.discovery_seed_hosts.is_empty()
+            || !config.initial_cluster_manager_nodes.is_empty();
         for (uuid, index_name) in cluster_indices {
+            // In a cluster, an index whose copies are on other nodes has no files here. A node
+            // that runs alone opens every index of its state, also one whose directory is lost.
+            if clustered && !persistence.has_local_copy(&index_name, uuid)? {
+                continue;
+            }
             let rec = persistence.recover_index(&index_name, uuid)?;
             recovered_segments += rec.segment_paths.len();
             replayed_wal_records += rec.wal_records.len();
@@ -213,19 +220,14 @@ impl QuorixNode {
                 rec.live_docs,
                 |path| persistence.open_qseg_mmap(path),
             )?;
-            let next_seq_no =
-                u64::try_from(rec.committed_max_seq_no.saturating_add(1).max(0)).unwrap_or(0);
-            engine.advance_index_seq_no(&rec.name, next_seq_no)?;
-            for (seq_no, primary_term, op_is_delete, doc_id, source) in rec.wal_records {
-                engine.replay_wal_record(
-                    &rec.name,
-                    seq_no,
-                    primary_term,
-                    op_is_delete,
-                    &doc_id,
-                    &source,
-                )?;
-            }
+            engine.finish_recovery(
+                &rec.name,
+                rec.committed_max_seq_no,
+                rec.primary_term,
+                rec.global_checkpoint,
+                rec.wal_records,
+                !clustered,
+            )?;
             recovered_indices += 1;
         }
         logger.info(
