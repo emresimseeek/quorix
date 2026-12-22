@@ -637,6 +637,11 @@ fn fuzzy_transpositions_auto_prefix_and_max_expansions() {
     assert_eq!(r_cap.hits[0].doc_id, 0); // "item-10" (dist 1) beats "item-100" (dist 2)
 
     assert_eq!(Fuzziness::parse("AUTO"), Some(Fuzziness::default()));
+    // Larger and fractional distances are cut like OpenSearch does.
+    assert_eq!(Fuzziness::parse("3"), Some(Fuzziness::EditDistance(2)));
+    assert_eq!(Fuzziness::parse("1.5"), Some(Fuzziness::EditDistance(1)));
+    assert_eq!(Fuzziness::parse("-1"), None);
+    assert_eq!(Fuzziness::parse("abc"), None);
 }
 
 #[test]

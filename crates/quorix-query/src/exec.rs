@@ -169,11 +169,6 @@ impl std::fmt::Debug for ShardStatsView<'_> {
 }
 
 impl<'a> ShardStatsView<'a> {
-    /// Whether the statistics cover more segments than the ones the query runs on.
-    fn shares_stats(&self, segments: &[&dyn SegmentReader]) -> bool {
-        self.segments.len() != segments.len()
-    }
-
     /// Collects shard statistics from `segments` scoped to `sec`.
     #[must_use]
     pub fn from_segments(segments: &[&'a dyn SegmentReader], sec: &'a SecurityContext) -> Self {
@@ -1108,6 +1103,19 @@ fn materialize_fast_set(
     }
 }
 
+/// The segments whose terms a multi-term query expands to: the ones that give the statistics, so
+/// that indices searched with shared statistics rank the same terms and frequencies.
+fn expansion_segments<'s, 'a>(
+    shard_stats: &'s ShardStatsView<'a>,
+    segments: &'s [&'a dyn SegmentReader],
+) -> &'s [&'a dyn SegmentReader] {
+    if shard_stats.segments.len() == segments.len() {
+        segments
+    } else {
+        &shard_stats.segments
+    }
+}
+
 fn lower_multi_field_queries(
     query: Query,
     shard_stats: &mut ShardStatsView<'_>,
@@ -1246,11 +1254,17 @@ fn lower_multi_field_queries(
                     crate::multi_term::expand_match_bool_prefix(q, segments, sec, analyzers)?;
                 return lower_multi_field_queries(expanded, shard_stats, segments, sec, analyzers);
             }
-            crate::multi_term::rewrite_to_terms(lowered, segments, sec, shard_stats.shares_stats(segments))
+            crate::multi_term::rewrite_to_terms(
+                lowered,
+                expansion_segments(shard_stats, segments),
+                sec,
+            )
         }
-        Query::Regexp(_) | Query::Fuzzy(_) => {
-            crate::multi_term::rewrite_to_terms(query, segments, sec, shard_stats.shares_stats(segments))
-        }
+        Query::Regexp(_) | Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(
+            query,
+            expansion_segments(shard_stats, segments),
+            sec,
+        ),
         Query::MoreLikeThis(ref q) => {
             let rewritten = crate::specialized::rewrite_more_like_this(
                 q,

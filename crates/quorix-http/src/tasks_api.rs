@@ -252,6 +252,23 @@ pub(crate) async fn get(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     ))
 }
 
+/// The answer of a cancel or rethrottle that names a node of no cluster member.
+fn unknown_node(node: &str) -> Value {
+    json!({
+        "node_failures": [{
+            "type": "failed_node_exception",
+            "reason": format!("Failed node [{node}]"),
+            "node_id": node,
+            "caused_by": {
+                "type": "no_such_node_exception",
+                "reason": format!("No such node [{node}]"),
+                "node_id": node
+            }
+        }],
+        "nodes": {}
+    })
+}
+
 /// `POST /_tasks/_cancel` and `POST /_tasks/{task_id}/_cancel`.
 pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     let params = &ctx.query.extra;
@@ -261,7 +278,7 @@ pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         Some(raw) => {
             let node = parse_task_id(raw)?;
             if node != NODE_ID {
-                return Err(not_found(raw, format!("task [{raw}] is missing")));
+                return Ok(unknown_node(node));
             }
             registry().cancel_task(raw, sec).map_err(|err| match err {
                 QuorixError::ResourceNotFound { .. } => {
@@ -298,7 +315,7 @@ pub(crate) fn rethrottle(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     let rate = rethrottle_rate(params)?;
     let group = group_by(params)?;
     if node != NODE_ID {
-        return Err(not_found(raw, format!("task [{raw}] is missing")));
+        return Ok(unknown_node(node));
     }
     let info = registry()
         .get_task(raw, true, &ctx.security_context)

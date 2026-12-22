@@ -289,6 +289,19 @@ async fn invalid_requests_and_remote_sources_are_rejected() {
         "[slices] must be a positive integer or the string \"auto\", but was [0]",
         "{body}"
     );
+
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/_reindex",
+        json!({"source": {"index": "src", "size": 0}, "dest": {"index": "dst"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["reason"], "Validation Failed: 1: [size] cannot be [0] in a scroll context;",
+        "{body}"
+    );
 }
 
 #[tokio::test]

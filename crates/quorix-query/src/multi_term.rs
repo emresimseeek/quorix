@@ -35,7 +35,6 @@ pub(crate) fn rewrite_to_terms(
     query: Query,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
-    shared_stats: bool,
 ) -> QuorixResult<Query> {
     let (field, rewrite, boost) = match &query {
         Query::Prefix(q) => (&q.field, q.rewrite, q.boost),
@@ -80,15 +79,6 @@ pub(crate) fn rewrite_to_terms(
             let boost = boost * term.boost;
             let doc_freq = match rewrite {
                 RewriteMode::TopTermsBoost(_) => None,
-                // Statistics shared by several indices replace the frequencies of the terms.
-                _ if shared_stats => {
-                    return Query::Term(TermQuery {
-                        field: field.clone(),
-                        value: TermValue::String(term.text),
-                        doc_freq: None,
-                        boost,
-                    });
-                }
                 RewriteMode::TopTermsBlendedFreqs(_) => Some(blended),
                 _ => Some(term.doc_freq),
             };

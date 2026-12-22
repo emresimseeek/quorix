@@ -737,3 +737,229 @@ async fn min_doc_count_of_terms_applies_to_the_counts_of_all_indices() {
     assert_eq!(buckets, [("x".to_owned(), 2), ("z".to_owned(), 2)], "{v}");
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sorts_and_buckets_compare_values_across_indices() {
+    let n = node().await;
+    two_indices(&n).await;
+    // The scaling factors differ, so the stored numbers are not comparable.
+    let body = json!({"size": 20, "sort": [{"sf": "desc"}], "_source": false}).to_string();
+    let (st, v) = n.call("POST", "/a1,b1/_search", &body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        ids(&v),
+        ["9", "8", "7", "6", "5", "4", "3", "2", "1", "0"],
+        "{v}"
+    );
+    // A constant keyword sorts and counts by its value.
+    let body =
+        json!({"size": 20, "sort": [{"ck": "desc"}, {"n": "asc"}], "_source": false}).to_string();
+    let (st, v) = n.call("POST", "/a1,b1/_search", &body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["hits"]["hits"][0]["sort"][0], "Y", "{v}");
+    assert_eq!(
+        ids(&v),
+        ["5", "6", "7", "8", "9", "0", "1", "2", "3", "4"],
+        "{v}"
+    );
+    let body = r#"{"size":0,"aggs":{"c":{"terms":{"field":"ck"}}}}"#;
+    let (st, v) = n.call("POST", "/a1,b1/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["aggregations"]["c"]["buckets"],
+        json!([{"key": "X", "doc_count": 5}, {"key": "Y", "doc_count": 5}]),
+        "{v}"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_ip_term_fails_on_every_index() {
+    let n = node().await;
+    for index in ["ip1", "ip2"] {
+        let mapping = r#"{"mappings":{"properties":{"ip":{"type":"ip"}}}}"#;
+        let (st, v) = n.call("PUT", &format!("/{index}"), mapping).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let body = r#"{"query":{"term":{"ip":"zz"}}}"#;
+    let (st, v) = n.call("POST", "/ip1,ip2/_search", body).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"]["root_cause"][0]["reason"],
+        "failed to create query: 'zz' is not an IP string literal.",
+        "{v}"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_date_format_of_a_range_replaces_the_format_of_the_field() {
+    let n = node().await;
+    let mapping = r#"{"mappings":{"properties":{"d":{"type":"date","format":"dd/MM/yyyy"}}}}"#;
+    let (st, v) = n.call("PUT", "/dates", mapping).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let bulk = "{\"index\":{\"_id\":\"1\"}}\n{\"d\":\"05/01/2024\"}\n\
+                {\"index\":{\"_id\":\"2\"}}\n{\"d\":\"20/01/2024\"}\n";
+    let (st, v) = n.call("POST", "/dates/_bulk?refresh=true", bulk).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let range = |gte: &str, format: &str| {
+        json!({"query": {"range": {"d": {"gte": gte, "format": format}}}}).to_string()
+    };
+    let (st, v) = n
+        .call("POST", "/dates/_search", &range("2024-01-10", "yyyy-MM-dd"))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), ["2"], "{v}");
+    let (st, v) = n
+        .call("POST", "/dates/_search", &range("05/01/2024", "yyyy-MM-dd"))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let (st, v) = n
+        .call("POST", "/dates/_search", &range("05/01/2024", "nope"))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"]["reason"], "Invalid format: [nope]: Unknown pattern letter: o",
+        "{v}"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_set_takes_stored_scripts_and_needs_exactly_one_minimum() {
+    let n = node().await;
+    let (st, v) = n
+        .call(
+            "PUT",
+            "/_scripts/need",
+            r#"{"script":{"lang":"painless","source":"params.k"}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mapping =
+        r#"{"mappings":{"properties":{"tags":{"type":"keyword"},"req":{"type":"integer"}}}}"#;
+    let (st, v) = n.call("PUT", "/ts", mapping).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let bulk = "{\"index\":{\"_id\":\"1\"}}\n{\"tags\":[\"a\",\"b\"],\"req\":1}\n\
+                {\"index\":{\"_id\":\"2\"}}\n{\"tags\":[\"a\"],\"req\":1}\n\
+                {\"index\":{\"_id\":\"3\"}}\n{\"tags\":[\"a\",\"b\",\"c\"],\"req\":3}\n\
+                {\"index\":{\"_id\":\"4\"}}\n{\"tags\":[\"c\",\"x\"],\"req\":1}\n";
+    let (st, v) = n.call("POST", "/ts/_bulk?refresh=true", bulk).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let search = |set: Value| {
+        json!({"sort": [{"req": "asc"}, "_id"], "_source": false, "query": {"terms_set": {"tags": set}}})
+            .to_string()
+    };
+    let terms = json!(["a", "b", "c"]);
+    let (st, v) = n
+        .call(
+            "POST",
+            "/ts/_search",
+            &search(json!({"terms": terms, "minimum_should_match_script": {"id": "need", "params": {"k": 2}}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), ["1", "3"], "{v}");
+
+    let (st, v) = n
+        .call(
+            "POST",
+            "/ts/_search",
+            &search(json!({"terms": terms, "minimum_should_match_field": "req", "minimum_should_match_script": {"source": "1"}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"]["reason"],
+        "A field has already been specified. Cannot specify both a field and script",
+        "{v}"
+    );
+
+    let (st, v) = n
+        .call("POST", "/ts/_search", &search(json!({"terms": terms})))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["error"]["root_cause"][0]["reason"],
+        "failed to create query: No minimum should match has been specified",
+        "{v}"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuzzy_terms_share_the_statistics_of_all_indices() {
+    let n = node().await;
+    let docs = [
+        (
+            "fa",
+            [
+                ("1", "quick brown fox"),
+                ("2", "quick red fox"),
+                ("3", "slow brown dog"),
+                ("4", "quack duck"),
+            ],
+        ),
+        (
+            "fb",
+            [
+                ("11", "quick quack"),
+                ("12", "lazy dog"),
+                ("13", "quake zone"),
+                ("14", "quick"),
+            ],
+        ),
+    ];
+    for (index, entries) in docs {
+        let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"t":{"type":"text"}}}}"#;
+        let (st, v) = n.call("PUT", &format!("/{index}"), mapping).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let mut bulk = String::new();
+        for (id, text) in entries {
+            bulk.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"t\":\"{text}\"}}\n"
+            ));
+        }
+        let (st, v) = n
+            .call("POST", &format!("/{index}/_bulk?refresh=true"), &bulk)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let body = json!({"_source": false, "sort": ["_score", {"_id": "asc"}], "track_scores": true,
+        "query": {"match": {"t": {"query": "quack", "fuzziness": 1}}}})
+    .to_string();
+    let (st, v) = n
+        .call(
+            "POST",
+            "/fa,fb/_search?search_type=dfs_query_then_fetch",
+            &body,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Scores recorded from OpenSearch 3.10.1.
+    let expected = [
+        ("11", 0.594_126_1),
+        ("4", 0.330_070_08),
+        ("14", 0.326_186_9),
+        ("1", 0.221_807_12),
+        ("2", 0.221_807_12),
+    ];
+    let hits = v["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), expected.len(), "{v}");
+    for (hit, (id, score)) in hits.iter().zip(expected) {
+        assert_eq!(hit["_id"], id, "{v}");
+        let got = hit["_score"].as_f64().expect("score");
+        assert!((got - score).abs() < 1e-6, "{id}: {got} vs {score}");
+    }
+
+    // A fractional or large fuzziness is cut to an edit distance of at most 2.
+    for fuzziness in [json!(1.5), json!(3)] {
+        let body = json!({"_source": false, "query": {"match": {"t": {"query": "quikc", "fuzziness": fuzziness}}}})
+            .to_string();
+        let (st, v) = n.call("POST", "/fa/_search", &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    n.shutdown().await;
+}

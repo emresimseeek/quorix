@@ -923,7 +923,9 @@ impl<'de> QueryParser<'de> {
                     let f = p.read_string()?;
                     if let Some(letter) = quorix_index::unknown_date_pattern_letter(&f) {
                         return Err(QuorixError::IllegalArgument {
-                            reason: format!("Invalid format: [{f}]: Unknown pattern letter: {letter}"),
+                            reason: format!(
+                                "Invalid format: [{f}]: Unknown pattern letter: {letter}"
+                            ),
                         });
                     }
                     format = Some(f);
@@ -4079,8 +4081,9 @@ impl<'de> QueryParser<'de> {
             })?;
             if minimum_should_match_field.is_some() && minimum_should_match_script.is_some() {
                 return Err(QuorixError::IllegalArgument {
-                    reason: "A field has already been specified. Cannot specify both a field and script"
-                        .to_owned(),
+                    reason:
+                        "A field has already been specified. Cannot specify both a field and script"
+                            .to_owned(),
                 });
             }
             Ok(Query::TermsSet(TermsSetQuery {

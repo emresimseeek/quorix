@@ -1379,7 +1379,7 @@ pub(crate) fn execute_terms_agg_matched(
             .filter(|(_, count)| *count > 0)
             .map(|(value, count)| (BucketKey::String(value), count))
             .collect();
-        found.sort_by(|a, b| b.1.cmp(&a.1));
+        found.sort_by_key(|a| Reverse(a.1));
         if let Some(ref missing_val) = spec.missing {
             found.push((missing_val.to_bucket_key(), missing_count));
         }
