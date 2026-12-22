@@ -1,0 +1,61 @@
+name: Claim issues
+
+# `/claim` on an open issue assigns it to the commenter, `/unclaim` releases it.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  claim:
+    name: Assign or release
+    if: >-
+      !github.event.issue.pull_request
+      && github.event.issue.state == 'open'
+      && github.event.comment.user.type != 'Bot'
+      && (startsWith(github.event.comment.body, '/claim') || startsWith(github.event.comment.body, '/unclaim'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Handle the command
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT: ${{ github.event.comment.body }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          command=$(head -n 1 <<<"$COMMENT" | tr -d '\r' | sed 's/[[:space:]]*$//')
+          api="repos/$GH_REPO/issues"
+          assignees() { gh api "$api/$ISSUE" --jq '.assignees[].login'; }
+          react() { gh api --silent "$api/comments/$COMMENT_ID/reactions" -f content="$1"; }
+          reply() { gh api --silent "$api/$ISSUE/comments" -f body="$1"; }
+
+          current=$(assignees)
+          case "$command" in
+            /claim)
+              if grep -Fxq -- "$ACTOR" <<<"$current"; then
+                react "+1"
+              elif [ -n "$current" ]; then
+                reply "This issue is already claimed by $(paste -sd, - <<<"$current" | sed 's/,/, /g'). Ask here if you want to help or take it over."
+              else
+                gh api --silent "$api/$ISSUE/assignees" -f "assignees[]=$ACTOR"
+                if grep -Fxq -- "$ACTOR" <<<"$(assignees)"; then
+                  react "+1"
+                else
+                  reply "The issue could not be assigned automatically. A maintainer will do it by hand."
+                fi
+              fi
+              ;;
+            /unclaim)
+              if grep -Fxq -- "$ACTOR" <<<"$current"; then
+                gh api --silent -X DELETE "$api/$ISSUE/assignees" -f "assignees[]=$ACTOR"
+                react "+1"
+              fi
+              ;;
+          esac

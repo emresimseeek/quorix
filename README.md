@@ -66,10 +66,13 @@ Please report differences with the [compatibility label](https://github.com/emre
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems [privately](SECURITY.md). Changes are in
+Pick an [open issue](https://github.com/emresimseeek/quorix/issues?q=is%3Aopen+no%3Aassignee) and comment `/claim`; [CONTRIBUTING.md](CONTRIBUTING.md) has
+the details. Report security problems [privately](SECURITY.md). Changes are in
 [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-<sub>OpenSearch is a trademark of LF Projects, LLC and Apache Lucene is a trademark of the Apache Software Foundation. Quorix is independent and not affiliated with or endorsed by either.</sub>
+
+OpenSearch is a trademark of LF Projects, LLC and Apache Lucene is a trademark of the Apache Software Foundation.
+Quorix is independent and not affiliated with or endorsed by either.

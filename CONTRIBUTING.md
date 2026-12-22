@@ -4,10 +4,25 @@ Thank you for your interest in contributing to Quorix. Every contribution — bu
 
 ---
 
+## Finding and Claiming Work
+
+Planned work is tracked in [issues](https://github.com/emresimseeek/quorix/issues). An issue with an assignee is taken;
+[issues without one](https://github.com/emresimseeek/quorix/issues?q=is%3Aopen+no%3Aassignee) are free, and
+[`good first issue`](https://github.com/emresimseeek/quorix/labels/good%20first%20issue) marks small, self-contained ones.
+
+1. Comment `/claim` on a free issue. It is assigned to you automatically.
+2. For larger issues, describe your approach in a comment before writing much code.
+3. Open a pull request with `Closes #<issue>` in its description. A draft is fine.
+4. Comment `/unclaim` if you cannot continue. A claim without news for 14 days may be given to someone else.
+
+Found something that has no issue yet? Open one first, except for typos and other tiny fixes.
+
+---
+
 ## Prerequisites
 
 - **Rust `1.100.1` (Edition `2024`)**: automatically selected via [`rust-toolchain.toml`](rust-toolchain.toml) when using `rustup`.
-- **Nightly toolchain**: required locally for Miri checks (`rustup toolchain install nightly --component miri`).
+- **Nightly toolchain**: required locally for Miri checks (`rustup toolchain install nightly-2026-12-07 --component miri,rust-src`).
 - **Developer tools**: [`cargo-nextest`](https://nexte.st/) and [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/).
 
 ---
@@ -34,7 +49,7 @@ cargo xtask check-dag
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace
 cargo deny check
-cargo +nightly miri nextest run -p quorix-common -p quorix-storage
+cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage
 cargo xtask ci   # runs check-dag, fmt, clippy, nextest, deny
 ```
 
