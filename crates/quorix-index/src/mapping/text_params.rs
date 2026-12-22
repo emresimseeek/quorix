@@ -458,17 +458,23 @@ fn parse_int(value: &RawParam) -> Result<i32, Failure> {
         RawParam::UInt(_) => Err(Failure::new("arithmetic_exception", "integer overflow")),
         RawParam::Float(f) => {
             if f.fract() != 0.0 {
-                return Err(Failure::illegal(format!(
-                    "Value [{f:?}] has a decimal part"
-                )));
+                return Err(Failure::illegal(format!("{f:?} is not an integer value")));
             }
             if *f > f64::from(i32::MAX) || *f < f64::from(i32::MIN) {
                 return Err(Failure::new("arithmetic_exception", "integer overflow"));
             }
             Ok(*f as i32)
         }
-        RawParam::Str(s) => s.parse::<i32>().map_err(|_| number_format(s)),
-        other => Err(number_format(&other.java_string())),
+        RawParam::Str(s) => s.parse::<i32>().map_err(|_| {
+            Failure::new(
+                "number_format_exception",
+                format!("For input string: \"{s}\""),
+            )
+        }),
+        other => Err(Failure::new(
+            "number_format_exception",
+            format!("For input string: \"{}\"", other.java_string()),
+        )),
     }
 }
 
@@ -494,17 +500,19 @@ fn parse_f32(value: &RawParam) -> Result<f32, Failure> {
 
 fn parse_object<'a>(
     value: &'a RawParam,
-    name: &str,
+    _name: &str,
 ) -> Result<&'a BTreeMap<String, RawParam>, Failure> {
     match value {
         RawParam::Obj(map) => Ok(map),
-        other => Err(Failure::new(
-            "class_cast_exception",
-            format!(
-                "class {} cannot be cast to class java.util.Map for parameter [{name}]",
-                java_class(other)
-            ),
-        )),
+        other => {
+            let class = java_class(other);
+            Err(Failure::new(
+                "class_cast_exception",
+                format!(
+                    "class {class} cannot be cast to class java.util.Map ({class} and java.util.Map are in module java.base of loader 'bootstrap')"
+                ),
+            ))
+        }
     }
 }
 
@@ -767,6 +775,14 @@ pub(super) fn merge_params(
             "Cannot update parameter [{name}] from [{from}] to [{to}]"
         ));
     };
+    if existing.index_options_level(field_type) != incoming.index_options_level(field_type) {
+        let show = |p: &FieldParams| {
+            p.index_options
+                .clone()
+                .unwrap_or_else(|| default_index_options(field_type).to_owned())
+        };
+        note("index_options", show(existing), show(&incoming));
+    }
     let ex_norms = existing.norms_enabled(field_type);
     let in_norms = incoming.norms_enabled(field_type);
     if ex_norms != in_norms && !(ex_norms && !in_norms) {
@@ -778,14 +794,6 @@ pub(super) fn merge_params(
             conflict_text(existing.similarity.as_deref()),
             conflict_text(incoming.similarity.as_deref()),
         );
-    }
-    if existing.index_options_level(field_type) != incoming.index_options_level(field_type) {
-        let show = |p: &FieldParams| {
-            p.index_options
-                .clone()
-                .unwrap_or_else(|| default_index_options(field_type).to_owned())
-        };
-        note("index_options", show(existing), show(&incoming));
     }
     if declares(field_type, "position_increment_gap")
         && existing.position_increment_gap != incoming.position_increment_gap
@@ -832,21 +840,33 @@ pub(super) fn merge_params(
 #[must_use]
 pub fn text_field_options(field: &FieldMapping) -> TextFieldOptions {
     let params = field_params(field);
-    let level = params.index_options_level(field.field_type);
     let is_text = matches!(
         field.field_type,
         FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
     );
+    let similarity = params.similarity_spec;
+    let similarity_text = similarity.map(|spec| spec.to_segment_string());
+    if !is_text {
+        // Keyword fields only carry the similarity; every other type has no text options.
+        return TextFieldOptions {
+            similarity: (field.field_type == FieldType::Keyword)
+                .then_some(similarity_text)
+                .flatten(),
+            ..TextFieldOptions::default()
+        };
+    }
+    let level = params.index_options_level(field.field_type);
     // `match_only_text` keeps its frequencies, positions and norms: phrases are answered from
     // them instead of from `_source`.
     let full = field.field_type == FieldType::MatchOnlyText;
     TextFieldOptions {
-        norms: !is_text || full || params.norms_enabled(field.field_type),
+        norms: full || params.norms_enabled(field.field_type),
         freqs: full || level >= IndexOptionsLevel::Freqs,
         positions: full || level >= IndexOptionsLevel::Positions,
         position_increment_gap: u32::try_from(params.position_increment_gap).ok(),
-        similarity: params.similarity_spec.map(|spec| spec.to_segment_string()),
-        fielddata: (is_text && params.fielddata).then(|| {
+        similarity: similarity_text,
+        discount_overlaps: similarity.is_none_or(|spec| spec.discount_overlaps),
+        fielddata: params.fielddata.then(|| {
             let f = params.fielddata_frequency_filter.unwrap_or_default();
             FielddataFilter {
                 min: f.min,
@@ -1302,5 +1322,65 @@ mod tests {
         )
         .expect("updatable");
         assert_eq!(field_params(&delta.groups[0].fields[0]).boost, 3.0);
+    }
+
+    #[test]
+    fn number_and_object_errors_use_the_java_texts() {
+        assert!(
+            reason(r#"{"properties":{"t":{"type":"text","position_increment_gap":2.5}}}"#)
+                .ends_with("2.5 is not an integer value")
+        );
+        assert!(
+            reason(r#"{"properties":{"t":{"type":"text","position_increment_gap":""}}}"#)
+                .ends_with("For input string: \"\"")
+        );
+        assert!(
+            reason(r#"{"properties":{"t":{"type":"text","fielddata_frequency_filter":"x"}}}"#)
+                .ends_with("class java.lang.String cannot be cast to class java.util.Map (java.lang.String and java.util.Map are in module java.base of loader 'bootstrap')")
+        );
+    }
+
+    #[test]
+    fn conflicts_list_index_options_before_norms() {
+        let uuid = IndexUuid::from_bytes([2u8; 16]);
+        let existing = parse_mapping_body(
+            "idx",
+            br#"{"properties":{"t":{"type":"text","index_options":"docs","norms":false}}}"#,
+        )
+        .expect("parse");
+        let err = parse_put_mapping_delta(
+            "idx",
+            uuid,
+            &existing,
+            br#"{"properties":{"t":{"type":"text"}}}"#,
+        )
+        .expect_err("conflict");
+        assert_eq!(
+            conflict_reason(err),
+            "Mapper for [t] conflicts with existing mapper:\n\tCannot update parameter [index_options] from [docs] to [positions]\n\tCannot update parameter [norms] from [false] to [true]"
+        );
+    }
+
+    #[test]
+    fn only_text_and_keyword_carry_indexing_options() {
+        let mapping = parse_mapping_body(
+            "idx",
+            br#"{"properties":{"n":{"type":"long"},"k":{"type":"keyword"},
+                "t":{"type":"text","similarity":"boolean"}}}"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            text_field_options(&mapping.fields["n"]),
+            TextFieldOptions::default()
+        );
+        assert_eq!(
+            text_field_options(&mapping.fields["k"]),
+            TextFieldOptions::default()
+        );
+        // The similarity is resolved at index creation, not while parsing.
+        assert_eq!(
+            text_field_options(&mapping.fields["t"]),
+            TextFieldOptions::default()
+        );
     }
 }

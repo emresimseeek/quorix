@@ -11102,7 +11102,8 @@ fn constant_keyword_leaf(
     quorix_query::constant_keyword_answer(query, value)
 }
 
-/// Applies the `boost` mapping parameter of the field to the term level queries on it.
+/// Applies the `boost` mapping parameter of the field to `term` and `match` queries on it; `terms`
+/// and `range` queries ignore it, as in OpenSearch.
 fn rewrite_scaled_and_root_nested(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
@@ -11113,9 +11114,7 @@ fn rewrite_scaled_and_root_nested(
     split_keyword_match(mapping, &mut out);
     let field = match &out {
         Query::Term(q) => &q.field,
-        Query::Terms(q) => &q.field,
         Query::Match(q) => &q.field,
-        Query::Range(q) => &q.field,
         _ => return Ok(out),
     };
     let boost = lookup_mapping_field(mapping, field).map_or(1.0, |f| {
@@ -11131,9 +11130,7 @@ fn rewrite_scaled_and_root_nested(
     }
     match &mut out {
         Query::Term(q) => q.boost *= boost,
-        Query::Terms(q) => q.boost *= boost,
         Query::Match(q) => q.boost *= boost,
-        Query::Range(q) => q.boost *= boost,
         _ => {}
     }
     Ok(out)

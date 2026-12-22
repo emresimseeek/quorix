@@ -706,6 +706,8 @@ pub struct TextFieldOptions {
     pub position_increment_gap: Option<u32>,
     /// Segment text of the resolved similarity.
     pub similarity: Option<String>,
+    /// Whether tokens with a zero position increment stay out of the field length.
+    pub discount_overlaps: bool,
     /// Per-document terms are kept as doc values (`fielddata`).
     pub fielddata: Option<FielddataFilter>,
 }
@@ -718,6 +720,7 @@ impl Default for TextFieldOptions {
             positions: true,
             position_increment_gap: None,
             similarity: None,
+            discount_overlaps: true,
             fielddata: None,
         }
     }
@@ -1699,8 +1702,9 @@ fn index_text_value(
 
     while let Some(tok) = pipeline.next_token() {
         value_has_token = true;
-        // Exact Lucene 10 discountOverlaps = true: only pos_inc > 0 counts toward length norms.
-        if tok.pos_inc > 0 {
+        // Lucene 10 discountOverlaps: only pos_inc > 0 counts toward length norms, unless the
+        // field similarity turns it off.
+        if tok.pos_inc > 0 || !field.text_opts.discount_overlaps {
             field.last_doc_effective_len = field.last_doc_effective_len.saturating_add(1);
         }
 
