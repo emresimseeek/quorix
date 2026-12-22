@@ -15,8 +15,8 @@ use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use hyper::{Response, StatusCode};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext, Tenant};
 use quorix_security::{
-    SecurityConfigStore, UserIdentity, base64_decode, sha256_hex, verify_dummy_password,
-    verify_password,
+    SecurityConfigStore, UserIdentity, base64_decode, on_behalf_of, sha256_hex,
+    verify_dummy_password, verify_password,
 };
 use serde_json::Value;
 
@@ -55,6 +55,8 @@ pub struct HttpSecurityState {
     store: Option<Arc<SecurityConfigStore>>,
     bearer_tokens: BTreeMap<String, TokenIdentity>,
     api_keys: BTreeMap<String, ApiKeyEntry>,
+    /// Seconds since the epoch; the system clock when unset.
+    clock_secs: Option<fn() -> u64>,
 }
 
 impl HttpSecurityState {
@@ -111,6 +113,11 @@ impl HttpSecurityState {
                 roles,
             },
         );
+    }
+
+    /// Replaces the clock that checks the validity window of on-behalf-of tokens.
+    pub fn set_clock_secs(&mut self, clock: fn() -> u64) {
+        self.clock_secs = Some(clock);
     }
 
     /// Registers a static API key (`Authorization: ApiKey base64(id:secret)`).
@@ -238,9 +245,36 @@ impl HttpSecurityState {
         }
         let hash = sha256_hex(token.as_bytes());
         let Some(identity) = self.bearer_tokens.get(&hash) else {
-            return Err(unauthorized_response("invalid bearer token"));
+            return self.authenticate_on_behalf_of(token, client_ip);
         };
         self.context_from_identity(identity, client_ip)
+    }
+
+    fn authenticate_on_behalf_of(
+        &self,
+        token: &str,
+        client_ip: std::net::IpAddr,
+    ) -> Result<SecurityContext, Response<FullBytesBody>> {
+        let invalid = || unauthorized_response("invalid bearer token");
+        let Some(store) = self.store.as_ref() else {
+            return Err(invalid());
+        };
+        let section = store.on_behalf_of_section();
+        if !on_behalf_of::verification_enabled(&section) {
+            return Err(invalid());
+        }
+        let now = self.clock_secs.map_or_else(system_secs, |clock| clock());
+        let verified = on_behalf_of::OnBehalfOfKeys::from_section(&section)
+            .ok()
+            .and_then(|keys| on_behalf_of::verify(&keys, token, &store.cluster_name(), now))
+            .ok_or_else(invalid)?;
+        let identity = UserIdentity::new(verified.subject)
+            .with_host(client_ip.to_string())
+            .with_attribute(
+                on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE,
+                on_behalf_of::AUTHENTICATED_BY_TOKEN,
+            );
+        Ok(context_for(store, identity, &verified.roles))
     }
 
     fn authenticate_api_key(
@@ -307,6 +341,12 @@ fn context_for(
     SecurityContext::new(principal, Tenant::Global, epoch).with_access(access)
 }
 
+fn system_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn string_list(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
@@ -359,10 +399,10 @@ pub(crate) fn authorize_security_api(
             | "security.authinfo"
             | "security.get_permissions_info"
             | "security.authtoken"
-            | "security.generate_user_token"
-            | "security.generate_user_token_legacy"
-            | "security.generate_obo_token"
     );
+    if operation_group == "security.generate_obo_token" {
+        return security.check_cluster("security:obo/create");
+    }
     if self_service || is_cluster_admin(security) {
         Ok(())
     } else {

@@ -54,6 +54,7 @@ pub mod search_pipeline_handler;
 mod search_template;
 pub mod security_api_handler;
 pub mod security_gate;
+mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;

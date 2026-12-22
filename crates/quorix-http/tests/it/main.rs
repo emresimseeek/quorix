@@ -30,6 +30,7 @@ mod multi_index_search;
 mod neural_ingest_search_e2e;
 mod neural_plugin;
 mod observability_prometheus_otlp_pprof;
+mod on_behalf_of_auth;
 mod plugins_cat_nodes;
 mod pull_ingestion_http;
 mod rank_feature_queries;

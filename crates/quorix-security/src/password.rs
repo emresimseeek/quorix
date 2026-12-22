@@ -509,6 +509,27 @@ fn b64_decode_nopad(input: &str) -> Result<Vec<u8>, PasswordError> {
     Ok(out)
 }
 
+/// A random alphanumeric password of 32 characters.
+#[must_use]
+pub fn generate_password() -> Option<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const LEN: usize = 32;
+    // Bytes at or above this limit would favour the first characters.
+    const LIMIT: usize = 256 - (256 % ALPHABET.len());
+    let rng = SystemRandom::new();
+    let mut password = String::with_capacity(LEN);
+    let mut byte = [0u8; 1];
+    while password.len() < LEN {
+        rng.fill(&mut byte).ok()?;
+        let value = usize::from(byte[0]);
+        if value < LIMIT {
+            password.push(char::from(ALPHABET[value % ALPHABET.len()]));
+        }
+    }
+    Some(password)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

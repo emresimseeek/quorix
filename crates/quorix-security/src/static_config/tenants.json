@@ -1,0 +1,8 @@
+{
+  "global_tenant": {
+    "reserved": true,
+    "hidden": false,
+    "static": true,
+    "description": "Global tenant"
+  }
+}

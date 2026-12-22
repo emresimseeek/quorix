@@ -13,11 +13,13 @@ pub mod fgac;
 pub mod freshness;
 pub mod metadata_isolation;
 pub mod multitenancy;
+pub mod on_behalf_of;
 pub mod password;
 pub mod policy;
 pub mod rate_limit;
 pub mod rbac;
 pub mod source_projector;
+mod static_config;
 pub mod tls;
 
 pub use audit::{
@@ -85,7 +87,7 @@ pub use multitenancy::{
 pub use password::{
     DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_PARALLELISM, DEFAULT_ARGON2_TIME, DEFAULT_BCRYPT_COST,
     DEFAULT_PBKDF2_ITERATIONS, MAX_PBKDF2_ITERATIONS, PasswordAlgorithm, PasswordError,
-    hash_password, verify_dummy_password, verify_password,
+    generate_password, hash_password, verify_dummy_password, verify_password,
 };
 pub use policy::UserAccess;
 pub use rate_limit::{
