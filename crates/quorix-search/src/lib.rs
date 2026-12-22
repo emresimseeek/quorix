@@ -103,10 +103,11 @@ pub use suggest::{
     CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFuzzy, CompletionIndex,
     CompletionRegistry, CompletionSuggestSpec, ContextFilterValue, ContextQueryItem,
     ContextQueryValue, DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM, DEFAULT_PHRASE_SIZE,
-    DEFAULT_TERM_SIZE, GeoContextFilter, GeoPoint, PhraseSuggestSpec, SuggestClause,
-    SuggestHighlight, SuggestMode, SuggestOption, SuggestRequest, SuggestResponse,
-    SuggestResultEntry, SuggestSort, TermSuggestSpec, execute_phrase_suggest,
-    execute_search_suggest, execute_suggest, execute_term_suggest, suggester_kind,
+    DEFAULT_TERM_SIZE, DirectGeneratorSpec, GeoContextFilter, GeoPoint, PhraseSuggestSpec,
+    SmoothingModel, SpellDistance, SpellMode, SpellSort, SuggestClause, SuggestHighlight,
+    SuggestMode, SuggestOption, SuggestRequest, SuggestResponse, SuggestResultEntry, SuggestSort,
+    TermSuggestSpec, execute_phrase_suggest, execute_search_suggest, execute_suggest,
+    execute_term_suggest, suggester_kind,
 };
 pub use tasks::{
     ACTION_BULK, ACTION_SEARCH, ADMIN_ROLE, ALL_ACCESS_ROLE, CancelTasksRequest,

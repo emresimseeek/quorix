@@ -9131,7 +9131,9 @@ impl SingleNodeEngine {
             sec,
             &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
             &|field| self.completion_contexts_for_targets(targets, field),
-        )?;
+            &|field| self.search_analyzer_for_targets(targets, field),
+        )
+        .map_err(|e| self.suggest_shard_failure(targets, e))?;
         let mut out = Vec::with_capacity(256);
         out.push(b'{');
         // `suggest` is a BTreeMap, so names come out sorted exactly like OpenSearch orders them.
@@ -9722,6 +9724,44 @@ impl SingleNodeEngine {
             }
         }
         None
+    }
+
+    /// Name of the analyzer a search over `field` uses in the first target index that maps it.
+    fn search_analyzer_for_targets(&self, targets: &[String], field: &str) -> Option<String> {
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        for name in targets {
+            let Some(shard) = indices.get(name) else {
+                continue;
+            };
+            let state = Self::lock(shard);
+            if let Some(fm) = state.metadata.mapping.get_field_path(field) {
+                return Some(match quorix_index::field_search_analyzer(fm) {
+                    Some(search) => search.to_owned(),
+                    None => match (&fm.analyzer, fm.field_type) {
+                        (Some(analyzer), _) => analyzer.clone(),
+                        (None, FieldType::Keyword) => "keyword".to_owned(),
+                        (None, _) => "standard".to_owned(),
+                    },
+                });
+            }
+        }
+        None
+    }
+
+    /// Completes the shard failure of a suggester with the uuid and the node of its index.
+    fn suggest_shard_failure(&self, targets: &[String], err: QuorixError) -> QuorixError {
+        let QuorixError::ShardFailed { phase, failure } = err else {
+            return err;
+        };
+        let index = if failure.index.is_empty() {
+            targets.first().cloned().unwrap_or_default()
+        } else {
+            failure.index.clone()
+        };
+        QuorixError::ShardFailed {
+            phase,
+            failure: Box::new(self.shard_failure(&index, *failure.cause)),
+        }
     }
 
     /// Context definitions of the completion field `field` in the first target that maps it.

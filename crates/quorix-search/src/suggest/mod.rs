@@ -4,7 +4,9 @@
 //! parsing (`sonic_rs::from_slice` / `serde::Deserialize` directly into typed structs).
 
 pub mod completion;
+mod noisy_channel;
 pub mod phrase;
+mod spell;
 pub mod term;
 
 use std::collections::BTreeMap;
@@ -21,8 +23,8 @@ pub use completion::{
     DEFAULT_COMPLETION_SIZE, DEFAULT_GEO_PRECISION_KM, GeoContextFilter, GeoPoint,
 };
 pub use phrase::{
-    CollateOptions, DEFAULT_PHRASE_SIZE, PhraseSuggestSpec, SuggestHighlight,
-    execute_phrase_suggest,
+    CollateOptions, DEFAULT_PHRASE_SIZE, DirectGeneratorSpec, PhraseSuggestSpec, SmoothingModel,
+    SpellDistance, SpellMode, SpellSort, SuggestHighlight, execute_phrase_suggest,
 };
 pub use term::{
     DEFAULT_TERM_SIZE, SuggestMode, SuggestSort, TermSuggestSpec, execute_term_suggest,
@@ -215,6 +217,7 @@ pub fn suggester_kind(clause: &SuggestClause) -> Option<&'static str> {
 /// unmapped or hidden from the caller is treated identically: the term suggester returns empty
 /// options and the phrase and completion suggesters reject the request, so a suggester never
 /// reveals whether a restricted field exists nor any of its terms.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_search_suggest(
     request: &SuggestRequest,
     segments: &[Arc<dyn SegmentReader>],
@@ -223,6 +226,7 @@ pub fn execute_search_suggest(
     sec: &SecurityContext,
     field_is_mapped: &dyn Fn(&str) -> bool,
     completion_contexts: &dyn Fn(&str) -> Vec<CompletionContextDef>,
+    field_analyzer: &dyn Fn(&str) -> Option<String>,
 ) -> QuorixResult<SuggestResponse> {
     let mut suggest = BTreeMap::new();
     for (name, clause) in &request.suggest {
@@ -254,10 +258,26 @@ pub fn execute_search_suggest(
                 )?
             }
         } else if let Some(ref spec) = clause.phrase {
+            let text = clause
+                .text
+                .as_deref()
+                .or(request.text.as_deref())
+                .unwrap_or(input_text);
             if !visible(&spec.field) {
-                return Err(no_mapping(&spec.field));
+                return Err(shard_failure(
+                    segment_indices.first().map_or("", String::as_str),
+                    no_mapping(&spec.field),
+                ));
             }
-            execute_phrase_suggest(input_text, spec, segments, analyzers, sec)?
+            vec![execute_phrase_clause(
+                text,
+                spec,
+                segments,
+                segment_indices,
+                analyzers,
+                sec,
+                field_analyzer,
+            )?]
         } else if let Some(ref spec) = clause.completion {
             if !visible(&spec.field) {
                 return Err(no_mapping(&spec.field));
@@ -282,6 +302,54 @@ pub fn execute_search_suggest(
         suggest.insert(name.clone(), entries);
     }
     Ok(SuggestResponse { suggest })
+}
+
+/// A failure of the shard of `index` while it ran a suggester.
+fn shard_failure(index: &str, cause: QuorixError) -> QuorixError {
+    if matches!(cause, QuorixError::ShardFailed { .. }) {
+        return cause;
+    }
+    QuorixError::ShardFailed {
+        phase: "query".to_owned(),
+        failure: Box::new(quorix_common::ShardSearchFailure {
+            index: index.to_owned(),
+            index_uuid: None,
+            shard: 0,
+            node: None,
+            cause: Box::new(cause),
+        }),
+    }
+}
+
+/// Runs a phrase suggester on every index of `segments` and merges the answers.
+#[allow(clippy::too_many_arguments)]
+fn execute_phrase_clause(
+    text: &str,
+    spec: &PhraseSuggestSpec,
+    segments: &[Arc<dyn SegmentReader>],
+    segment_indices: &[String],
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+    field_analyzer: &dyn Fn(&str) -> Option<String>,
+) -> QuorixResult<SuggestResultEntry> {
+    let mut groups: Vec<(&str, Vec<Arc<dyn SegmentReader>>)> = Vec::new();
+    for (segment, label) in segments.iter().zip(segment_indices) {
+        match groups.iter_mut().find(|(name, _)| *name == label.as_str()) {
+            Some((_, group)) => group.push(Arc::clone(segment)),
+            None => groups.push((label.as_str(), vec![Arc::clone(segment)])),
+        }
+    }
+    if groups.is_empty() {
+        groups.push(("", Vec::new()));
+    }
+    let mut outcomes = Vec::with_capacity(groups.len());
+    for (label, group) in &groups {
+        outcomes.push(
+            phrase::run_phrase_index(text, spec, group, analyzers, sec, field_analyzer)
+                .map_err(|e| shard_failure(label, e))?,
+        );
+    }
+    Ok(phrase::reduce_phrase(outcomes, spec.size))
 }
 
 fn execute_completion_clause(

@@ -58,6 +58,7 @@ pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;
 pub mod sql_ppl_handler;
+mod suggest_parse;
 mod tasks_api;
 pub mod templates_handler;
 pub mod tls_handler;

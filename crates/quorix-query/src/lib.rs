@@ -34,11 +34,15 @@ pub mod source_hydrate;
 pub mod source_mutate;
 pub mod span;
 pub mod specialized;
+pub mod suggest_tokens;
 pub mod top_k;
 mod typed_lower;
 pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field};
 
 pub use quorix_analysis::AnalyzerRegistry;
+pub use suggest_tokens::{
+    ShingleShape, SuggestToken, analyze_suggest_tokens, analyzer_shingle_shape,
+};
 
 pub use automaton::{
     DEFAULT_FUZZY_AUTO_HIGH, DEFAULT_FUZZY_AUTO_LOW, DEFAULT_FUZZY_MAX_EXPANSIONS,
