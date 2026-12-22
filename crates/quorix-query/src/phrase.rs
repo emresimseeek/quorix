@@ -501,7 +501,9 @@ impl SloppyMatcher<'_> {
             return false;
         };
         self.match_length = self.end - self.s.pps[pp as usize].position;
-        let mut next = self.heap_top().map_or(i64::MAX, |t| self.s.pps[t as usize].position);
+        let mut next = self
+            .heap_top()
+            .map_or(i64::MAX, |t| self.s.pps[t as usize].position);
         while self.advance_pp(pp) {
             if self.has_rpts && !self.advance_rpts(pp) {
                 break;
@@ -516,7 +518,9 @@ impl SloppyMatcher<'_> {
                     return false;
                 };
                 pp = popped;
-                next = self.heap_top().map_or(i64::MAX, |t| self.s.pps[t as usize].position);
+                next = self
+                    .heap_top()
+                    .map_or(i64::MAX, |t| self.s.pps[t as usize].position);
                 self.match_length = self.end - self.s.pps[pp as usize].position;
             } else {
                 let len2 = self.end - self.s.pps[pp as usize].position;

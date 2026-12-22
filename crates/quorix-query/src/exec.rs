@@ -395,13 +395,12 @@ pub fn execute_query_on_shard(
     } else {
         query.clone()
     };
-    let plan = crate::score_fold::fold_boosts(lower_multi_field_queries(
-        optimized,
-        &mut shard_stats,
+    let plan = fold_plan_boosts(
+        lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
         segments,
         sec,
         analyzers,
-    )?);
+    );
 
     let mut result = QueryExecutionResult::default();
     let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-query::exec_shard");
@@ -653,13 +652,12 @@ pub fn execute_query_to_bitset(
     } else {
         query.clone()
     };
-    let plan = crate::score_fold::fold_boosts(lower_multi_field_queries(
-        optimized,
-        &mut shard_stats,
+    let plan = fold_plan_boosts(
+        lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?,
         &[segment],
         sec,
         analyzers,
-    )?);
+    );
     let prepared = if plan_is_stat_free(&plan) {
         PreparedShardPlan {
             plan,
@@ -9372,13 +9370,12 @@ impl PreparedShardPlan {
         } else {
             query.clone()
         };
-        let plan = crate::score_fold::fold_boosts(lower_multi_field_queries(
-            optimized,
-            &mut shard_stats,
+        let plan = fold_plan_boosts(
+            lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
             segments,
             sec,
             analyzers,
-        )?);
+        );
         Self::from_lowered(
             plan,
             &mut shard_stats,
@@ -10282,6 +10279,63 @@ fn single_token(
     Ok(Some((first.clone(), toks.len() as u32)))
 }
 
+/// Folds boosts and merges disjunctions of a lowered plan like Lucene's rewrite and weights do.
+fn fold_plan_boosts(
+    plan: Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> Query {
+    crate::score_fold::fold_boosts(plan, &|m| flatten_match_tokens(m, segments, sec, analyzers))
+}
+
+/// The distinct tokens of a plain `or` match on a scored text field with the number of their
+/// occurrences, or `None` when the match is more than the disjunction of its terms.
+fn flatten_match_tokens(
+    q: &MatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> Option<Vec<(String, u32)>> {
+    if q.operator != MatchOperator::Or || q.minimum_should_match.is_some() || q.fuzzy.is_some() {
+        return None;
+    }
+    let name = resolve_analyzer_name(q, segments, sec);
+    let toks = analyze_query_tokens_with_pos(analyzers, &name, &q.query).ok()?;
+    if toks.is_empty() || toks.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0) {
+        return None;
+    }
+    let mut uniq: Vec<(String, u32)> = Vec::with_capacity(toks.len());
+    for (t, _) in toks {
+        if let Some(entry) = uniq.iter_mut().find(|(u, _)| *u == t) {
+            entry.1 = entry.1.saturating_add(1);
+        } else {
+            uniq.push((t, 1));
+        }
+    }
+    let mut mapped = false;
+    for seg in segments {
+        let Some(fid) = seg.field_id_by_name(&q.field, sec) else {
+            continue;
+        };
+        mapped = true;
+        let info = seg.field_info(fid, sec)?;
+        let seg_name = q
+            .analyzer
+            .as_deref()
+            .or(info.analyzer.as_deref())
+            .unwrap_or("standard");
+        if seg_name != name
+            || is_constant_score_field_type(&info.field_type)
+            || seg.term_dict(fid, sec).is_none()
+            || seg.postings(fid, sec).is_none()
+        {
+            return None;
+        }
+    }
+    mapped.then_some(uniq)
+}
+
 fn plan_disjunction(
     query: &Query,
     segments: &[&dyn SegmentReader],
@@ -11147,13 +11201,18 @@ pub fn execute_top_k_on_shard(
     } else {
         query.clone()
     };
-    let plan_query = lower_multi_field_queries(
-        optimized_query,
-        &mut shard_stats,
+    let plan_query = fold_plan_boosts(
+        lower_multi_field_queries(
+            optimized_query,
+            &mut shard_stats,
+            segments,
+            sec,
+            options.analyzers,
+        )?,
         segments,
         sec,
         options.analyzers,
-    )?;
+    );
     if options.force_strategy != Some(DisjunctionStrategy::Exhaustive)
         && let Some(const_boost) = match_all_constant_boost(&plan_query)
     {
