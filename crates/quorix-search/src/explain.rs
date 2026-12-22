@@ -166,15 +166,27 @@ fn explain_query(
         }
         Query::Bool(b) => {
             let mut details = Vec::new();
-            let mut sum = 0.0_f64;
-            for clause in b.must.iter().chain(b.should.iter()) {
+            // Each group sums its clause scores in a `double` and narrows once; the two group
+            // scores are then added as floats (Lucene's required/optional scorer).
+            let mut must_sum = 0.0_f64;
+            let mut should_sum = 0.0_f64;
+            for (is_must, clause) in b
+                .must
+                .iter()
+                .map(|c| (true, c))
+                .chain(b.should.iter().map(|c| (false, c)))
+            {
                 let child = explain_query(clause, plan, segment, doc_id, 0.0, sec, analyzers);
                 if child.value > 0.0 {
-                    sum += f64::from(child.value);
+                    if is_must {
+                        must_sum += f64::from(child.value);
+                    } else {
+                        should_sum += f64::from(child.value);
+                    }
                     details.push(child);
                 }
             }
-            let sum = sum as f32;
+            let sum = must_sum as f32 + should_sum as f32;
             for _filter in &b.filter {
                 details.push(ScoreExplanation {
                     value: 0.0,
