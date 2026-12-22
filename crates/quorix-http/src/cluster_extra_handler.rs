@@ -5,15 +5,14 @@
 //! responses are streamed via `json_out` writers without allocating a JSON DOM.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use hyper::body::Bytes;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 use quorix_cluster::{
     FollowerReplication, QueryGroup, QueryGroupStats, ResiliencyMode, ResourceLimits, WlmNodeStats,
 };
-use quorix_common::{NodeId, QuorixError, QuorixResult, wildcard_match};
+use quorix_common::{QuorixError, QuorixResult, wildcard_match};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::SingleNodeEngine;
@@ -26,11 +25,6 @@ use crate::server::{
 };
 
 type Resp = Response<FullBytesBody>;
-
-const DEFAULT_NODE_ID: &str = "quorix-node-1";
-const DEFAULT_NODE_IP: &str = "127.0.0.1";
-const DEFAULT_TRANSPORT_ADDR: &str = "127.0.0.1:9300";
-const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=UTF-8";
 
 // ---------------------------------------------------------------------------------------------
 // Extra routes (WLM stats, which are not part of the pinned OpenAPI route table)
@@ -307,9 +301,7 @@ pub(crate) fn dispatch_cluster_extra(
         "cluster.put_weighted_routing" => Some(op_put_weighted_routing(engine, ctx)),
         "cluster.delete_weighted_routing" => Some(op_delete_weighted_routing(engine, info)),
         "cluster.remote_info" => Some(op_remote_info(engine)),
-        "nodes.hot_threads" => Some(op_hot_threads(info, ctx)),
-        "nodes.usage" => Some(op_nodes_usage(engine, info, ctx)),
-        "nodes.reload_secure_settings" => Some(op_reload_secure_settings(info, ctx)),
+        "nodes.reload_secure_settings" => Some(op_reload_secure_settings(engine, info, ctx)),
         // CCR: all 11 OpenSearch replication operations.
         "replication.create_replication_rule" => Some(op_create_autofollow(engine, ctx)),
         "replication.delete_replication_rule" => Some(op_delete_autofollow(engine, ctx)),
@@ -342,16 +334,6 @@ fn ok_json(status: StatusCode, body: Vec<u8>) -> Resp {
 
 fn ack_json() -> Resp {
     ok_json(StatusCode::OK, br#"{"acknowledged":true}"#.to_vec())
-}
-
-fn text_plain(body: String) -> Resp {
-    let mut resp = Response::new(FullBytesBody::new(Bytes::from(body)));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE),
-    );
-    resp
 }
 
 fn required_path_param<'a>(ctx: &'a HttpRequestContext, name: &str) -> QuorixResult<&'a str> {
@@ -406,24 +388,6 @@ fn write_string_map(out: &mut Vec<u8>, map: &BTreeMap<String, String>) {
     out.push(b'}');
 }
 
-fn node_matches_filter(info: &NodeHandshakeInfo, filter: Option<&str>) -> bool {
-    let Some(raw) = filter else {
-        return true;
-    };
-    let raw = raw.trim();
-    if raw.is_empty() || raw == "_all" || raw == "_local" || raw == "*" {
-        return true;
-    }
-    raw.split(',').map(str::trim).any(|part| {
-        part == "_all"
-            || part == "_local"
-            || part == DEFAULT_NODE_ID
-            || part == info.name
-            || wildcard_match(part, DEFAULT_NODE_ID)
-            || wildcard_match(part, &info.name)
-    })
-}
-
 // ---------------------------------------------------------------------------------------------
 // Cluster endpoints
 // ---------------------------------------------------------------------------------------------
@@ -457,9 +421,8 @@ fn op_cluster_state(
             })
     };
 
-    let state = engine.store.current_state();
-    let node_id = NodeId::new(DEFAULT_NODE_ID).expect("static node id");
-    let node_id_str = node_id.as_str();
+    let view = crate::cluster_view::ClusterView::of(engine);
+    let state = Arc::clone(&view.state);
     let mut selected_indices: Vec<(String, std::sync::Arc<quorix_common::IndexMetadata>)> =
         Vec::new();
     for (name, uuid) in state.indices_by_name.iter() {
@@ -482,21 +445,25 @@ fn op_cluster_state(
     out.extend_from_slice(b",\"state_uuid\":");
     write_json_str(&mut out, &info.cluster_uuid);
 
+    let manager_json = |out: &mut Vec<u8>| match view.manager_node() {
+        Some(node) => write_json_str(out, node.id.as_str()),
+        None => out.extend_from_slice(b"null"),
+    };
     if want("master_node") {
         out.extend_from_slice(b",\"master_node\":");
-        write_json_str(&mut out, node_id_str);
+        manager_json(&mut out);
+    }
+    if want("cluster_manager_node") {
+        out.extend_from_slice(b",\"cluster_manager_node\":");
+        manager_json(&mut out);
+    }
+    if want("blocks") {
+        out.push(b',');
+        crate::cluster_report::write_blocks(&mut out, &view);
     }
     if want("nodes") {
-        out.extend_from_slice(b",\"nodes\":{");
-        write_key(&mut out, node_id_str);
-        out.extend_from_slice(b"{\"name\":");
-        write_json_str(&mut out, &info.name);
-        out.extend_from_slice(b",\"ephemeral_id\":");
-        write_json_str(&mut out, &info.cluster_uuid);
-        out.extend_from_slice(b",\"transport_address\":");
-        write_json_str(&mut out, DEFAULT_TRANSPORT_ADDR);
-        out.extend_from_slice(b",\"attributes\":{}}");
-        out.push(b'}');
+        out.push(b',');
+        crate::cluster_report::write_state_nodes(&mut out, &view);
     }
     if want("metadata") {
         out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
@@ -524,75 +491,28 @@ fn op_cluster_state(
             } else {
                 out.extend_from_slice(b"{}");
             }
-            out.extend_from_slice(b",\"aliases\":[]}");
+            out.extend_from_slice(b",\"aliases\":[]");
+            if let Some(index) = view.index(name) {
+                crate::cluster_report::write_term_and_sync(&mut out, index);
+            }
+            out.push(b'}');
         }
         out.extend_from_slice(b"}}");
     }
+    let selected_views: Vec<&crate::cluster_view::IndexView> = selected_indices
+        .iter()
+        .filter_map(|(name, _)| view.index(name))
+        .collect();
     if want("routing_table") {
-        out.extend_from_slice(b",\"routing_table\":{\"indices\":{");
-        for (i, (name, meta)) in selected_indices.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            write_key(&mut out, name);
-            out.extend_from_slice(b"{\"shards\":{");
-            let shard_count = meta.settings.number_of_shards.max(1);
-            for shard in 0..shard_count {
-                if shard > 0 {
-                    out.push(b',');
-                }
-                write_key(&mut out, &shard.to_string());
-                out.push(b'[');
-                write_routing_shard_entry(&mut out, name, shard, node_id_str);
-                out.push(b']');
-            }
-            out.extend_from_slice(b"}}");
-        }
-        out.extend_from_slice(b"}}");
+        out.push(b',');
+        crate::cluster_report::write_routing_table(&mut out, &selected_views);
     }
     if want("routing_nodes") {
-        out.extend_from_slice(b",\"routing_nodes\":{\"unassigned\":[],\"nodes\":{");
-        write_key(&mut out, node_id_str);
-        out.push(b'[');
-        let mut first = true;
-        for (name, meta) in &selected_indices {
-            let shard_count = meta.settings.number_of_shards.max(1);
-            for shard in 0..shard_count {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                write_routing_shard_entry(&mut out, name, shard, node_id_str);
-            }
-        }
-        out.extend_from_slice(b"]}}");
-    }
-    if want("blocks") {
-        out.extend_from_slice(b",\"blocks\":{\"indices\":{");
-        for (i, (name, meta)) in selected_indices.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            write_key(&mut out, name);
-            out.extend_from_slice(b"{\"0\":{}}");
-            let _ = meta;
-        }
-        out.extend_from_slice(b"}}");
+        out.push(b',');
+        crate::cluster_report::write_routing_nodes(&mut out, &view, &selected_views);
     }
     out.push(b'}');
     Ok(ok_json(StatusCode::OK, out))
-}
-
-fn write_routing_shard_entry(out: &mut Vec<u8>, index: &str, shard: u32, node_id: &str) {
-    out.extend_from_slice(b"{\"state\":\"STARTED\",\"primary\":true,\"node\":");
-    write_json_str(out, node_id);
-    out.extend_from_slice(b",\"relocating_node\":null,\"shard\":");
-    write_u64(out, u64::from(shard));
-    out.extend_from_slice(b",\"index\":");
-    write_json_str(out, index);
-    out.extend_from_slice(b",\"allocation_id\":{\"id\":");
-    write_json_str(out, &format!("{index}-{shard}"));
-    out.extend_from_slice(b"}}");
 }
 
 fn op_pending_tasks(info: &NodeHandshakeInfo) -> QuorixResult<Resp> {
@@ -817,118 +737,8 @@ fn op_remote_info(engine: &SingleNodeEngine) -> QuorixResult<Resp> {
 // Nodes endpoints
 // ---------------------------------------------------------------------------------------------
 
-fn op_hot_threads(info: &NodeHandshakeInfo, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let node_filter = ctx
-        .matched
-        .param("node_id")
-        .or_else(|| ctx.matched.param("node_id_or_metric"));
-    let matched = node_matches_filter(info, node_filter);
-    let mut text = String::new();
-    if matched {
-        use std::fmt::Write as _;
-        let _ = writeln!(text, "::: {{{}}}{{{DEFAULT_NODE_ID}}}", info.name);
-        let _ = writeln!(
-            text,
-            "   Hot threads at {}, interval=500ms, busiestThreads=3, ignoreIdleThreads=true:",
-            hot_threads_timestamp()
-        );
-        let _ = writeln!(
-            text,
-            "   0.0% (0s out of 500ms) cpu usage by thread 'quorix-runtime'"
-        );
-        let _ = writeln!(text, "     unique snapshot");
-        let _ = writeln!(
-            text,
-            "   0.0% (0s out of 500ms) cpu usage by thread 'tokio-runtime-worker'"
-        );
-        let _ = writeln!(text, "     unique snapshot");
-    }
-    Ok(text_plain(text))
-}
-
-fn hot_threads_timestamp() -> String {
-    let millis = now_epoch_millis();
-    format!("{millis}ms-since-epoch")
-}
-
-fn op_nodes_usage(
-    engine: &SingleNodeEngine,
-    info: &NodeHandshakeInfo,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let node_filter = ctx.matched.param("node_id");
-    let metrics_raw = ctx.matched.param("metric").unwrap_or("_all");
-    let metrics: Vec<&str> = metrics_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .collect();
-    let want = |name: &str| metrics.contains(&"_all") || metrics.contains(&name);
-    let matched = node_matches_filter(info, node_filter);
-    let total = u64::from(matched);
-    let stats = engine.node_stats();
-
-    let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(b"{\"_nodes\":{\"total\":");
-    write_u64(&mut out, total);
-    out.extend_from_slice(b",\"successful\":");
-    write_u64(&mut out, total);
-    out.extend_from_slice(b",\"failed\":0},\"cluster_name\":");
-    write_json_str(&mut out, &info.cluster_name);
-    out.extend_from_slice(b",\"nodes\":{");
-    if matched {
-        write_key(&mut out, DEFAULT_NODE_ID);
-        out.extend_from_slice(b"{\"timestamp\":");
-        write_u64(&mut out, now_epoch_millis());
-        out.extend_from_slice(b",\"name\":");
-        write_json_str(&mut out, &info.name);
-        out.extend_from_slice(b",\"transport_address\":");
-        write_json_str(&mut out, DEFAULT_TRANSPORT_ADDR);
-        out.extend_from_slice(b",\"host\":");
-        write_json_str(&mut out, DEFAULT_NODE_IP);
-        out.extend_from_slice(b",\"ip\":");
-        write_json_str(&mut out, DEFAULT_NODE_IP);
-        out.extend_from_slice(b",\"roles\":[\"cluster_manager\",\"data\",\"ingest\"]");
-        if want("rest_actions") {
-            out.extend_from_slice(b",\"rest_usage\":{\"timestamp\":");
-            write_u64(&mut out, now_epoch_millis());
-            out.extend_from_slice(b",\"total\":");
-            write_u64(
-                &mut out,
-                stats.search_query_total + stats.indexing_index_total,
-            );
-            out.extend_from_slice(b",\"successful\":");
-            write_u64(
-                &mut out,
-                stats.search_query_total + stats.indexing_index_total,
-            );
-            out.extend_from_slice(b",\"failed\":0,\"rest_actions\":{}}");
-        }
-        if want("indices") || want("aggregations") {
-            out.extend_from_slice(b",\"indices\":{\"usage\":{\"index_sizes\":{\"docs\":");
-            write_u64(&mut out, stats.docs_count);
-            out.extend_from_slice(b"},\"indexing\":{\"index_total\":");
-            write_u64(&mut out, stats.indexing_index_total);
-            out.extend_from_slice(b"},\"search\":{\"query_total\":");
-            write_u64(&mut out, stats.search_query_total);
-            out.extend_from_slice(b"}},\"stats\":{\"timestamp\":");
-            write_u64(&mut out, now_epoch_millis());
-            out.extend_from_slice(b",\"docs\":{\"count\":");
-            write_u64(&mut out, stats.docs_count);
-            out.extend_from_slice(b"},\"store\":{\"size_in_bytes\":");
-            write_u64(&mut out, stats.store_size_bytes);
-            out.extend_from_slice(b"}}}");
-        }
-        if want("aggregations") {
-            out.extend_from_slice(b",\"aggregations\":{}");
-        }
-        out.push(b'}');
-    }
-    out.extend_from_slice(b"}}");
-    Ok(ok_json(StatusCode::OK, out))
-}
-
 fn op_reload_secure_settings(
+    engine: &SingleNodeEngine,
     info: &NodeHandshakeInfo,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
@@ -938,8 +748,9 @@ fn op_reload_secure_settings(
         let _doc = parse_document_dedup(trimmed, &mut pool)?;
     }
     let node_filter = ctx.matched.param("node_id");
-    let matched = node_matches_filter(info, node_filter);
-    let total = u64::from(matched);
+    let total = crate::cluster_view::ClusterView::of(engine)
+        .resolve_nodes(node_filter)
+        .len() as u64;
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(b"{\"_nodes\":{\"total\":");
     write_u64(&mut out, total);
@@ -1450,7 +1261,8 @@ fn op_wlm_stats(
     info: &NodeHandshakeInfo,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
-    let node_id = ctx.matched.param("node_id").unwrap_or(DEFAULT_NODE_ID);
+    let local = engine.local_node();
+    let node_id = ctx.matched.param("node_id").unwrap_or(local.id.as_str());
     let stats: WlmNodeStats = engine.wlm().node_stats(node_id);
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(

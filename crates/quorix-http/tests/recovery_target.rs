@@ -119,13 +119,7 @@ fn op(seq_no: u64, id: &str, n: u64) -> ReplicatedOp {
 }
 
 fn is_no_local_copy(err: &QuorixError) -> bool {
-    matches!(
-        err,
-        QuorixError::Replication {
-            fault: ReplicationFault::NoLocalCopy,
-            ..
-        }
-    )
+    matches!(err, QuorixError::NoLocalCopy { .. })
 }
 
 #[test]

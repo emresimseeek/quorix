@@ -25,8 +25,40 @@ use tokio::sync::watch;
 use crate::engine::{RefreshPolicy, SearchScope, SingleNodeEngine, WriteOptions, WriteResult};
 use crate::server::HttpRequestContext;
 
-/// Node that runs every task of this process.
-pub(crate) const NODE_ID: &str = "quorix-node-1";
+/// The node that runs the tasks of this process, once the cluster told who it is.
+static LOCAL_NODE: OnceLock<Arc<quorix_common::ClusterNode>> = OnceLock::new();
+
+/// Names the node that owns the tasks. The first call wins; it must come before the first task.
+pub(crate) fn register_local_node(node: &Arc<quorix_common::ClusterNode>) {
+    let _ = LOCAL_NODE.set(Arc::clone(node));
+}
+
+/// Id of the node that runs every task of this process.
+pub(crate) fn node_id() -> &'static str {
+    LOCAL_NODE
+        .get()
+        .map_or("quorix-node-1", |node| node.id.as_str())
+}
+
+/// Address, host and roles of the owner of the tasks, as `_tasks` prints them.
+pub(crate) fn node_json() -> Value {
+    match LOCAL_NODE.get() {
+        Some(node) => json!({
+            "name": node.name,
+            "transport_address": node.data_addr,
+            "host": crate::cluster_view::host_of(&node.data_addr),
+            "ip": node.data_addr,
+            "roles": node.roles,
+        }),
+        None => json!({
+            "name": "quorix-node-1",
+            "transport_address": "127.0.0.1:9300",
+            "host": "127.0.0.1",
+            "ip": "127.0.0.1:9300",
+            "roles": ["cluster_manager", "data", "ingest"],
+        }),
+    }
+}
 
 /// Reason shown for a task that was stopped through `_cancel`.
 const CANCEL_REASON: &str = "by user request";
@@ -65,15 +97,20 @@ impl Kind {
 pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
     static REGISTRY: OnceLock<Arc<TaskRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        Arc::new(TaskRegistry::new(
-            NODE_ID,
-            NODE_ID,
-            vec![
-                "cluster_manager".to_owned(),
-                "data".to_owned(),
-                "ingest".to_owned(),
-            ],
-        ))
+        let name = LOCAL_NODE
+            .get()
+            .map_or("quorix-node-1", |node| node.name.as_str());
+        let roles = LOCAL_NODE.get().map_or_else(
+            || {
+                vec![
+                    "cluster_manager".to_owned(),
+                    "data".to_owned(),
+                    "ingest".to_owned(),
+                ]
+            },
+            |node| node.roles.clone(),
+        );
+        Arc::new(TaskRegistry::new(name, node_id(), roles))
     })
 }
 

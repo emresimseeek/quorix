@@ -434,7 +434,8 @@ async fn cat_endpoints_support_json_text_verbose_and_column_projection() {
     let health_json = node.get("/_cat/health?format=json").await;
     assert_eq!(health_json.status, StatusCode::OK);
     let h = health_json.json();
-    assert_eq!(h[0]["status"], json!("green"));
+    // The index keeps one replica that no other node can hold: yellow, as in OpenSearch.
+    assert_eq!(h[0]["status"], json!("yellow"));
     assert_eq!(h[0]["node.total"], json!("1"));
     assert_eq!(h[0]["pri"], json!("1"));
 
@@ -448,7 +449,7 @@ async fn cat_endpoints_support_json_text_verbose_and_column_projection() {
             .is_some_and(|ct| ct.starts_with("text/plain"))
     );
     assert!(health_text.text().contains("discovered_cluster_manager"));
-    assert!(health_text.text().contains("green"));
+    assert!(health_text.text().contains("yellow"));
 
     // cat.indices (Accept: application/json + ?h= + text?v)
     let idx_json = node
@@ -490,6 +491,16 @@ async fn cat_endpoints_support_json_text_verbose_and_column_projection() {
 }
 
 #[tokio::test]
+async fn health_of_a_missing_index_is_red_and_times_out() {
+    let node = start_node().await;
+    let health = node.get("/_cluster/health/no_such_index?timeout=0s").await;
+    assert_eq!(health.status, StatusCode::REQUEST_TIMEOUT);
+    let body = health.json();
+    assert_eq!(body["status"], json!("red"));
+    assert_eq!(body["timed_out"], json!(true));
+}
+
+#[tokio::test]
 async fn cluster_health_settings_and_stats_match_opensearch_schema() {
     let node = start_node().await;
     assert_eq!(node.put("/orders", "{}").await.status, StatusCode::OK);
@@ -498,7 +509,7 @@ async fn cluster_health_settings_and_stats_match_opensearch_schema() {
     let health = node.get("/_cluster/health/orders?level=indices").await;
     assert_eq!(health.status, StatusCode::OK);
     let hj = health.json();
-    assert_eq!(hj["status"], json!("green"));
+    assert_eq!(hj["status"], json!("yellow"));
     assert_eq!(hj["timed_out"], json!(false));
     assert_eq!(hj["number_of_nodes"], json!(1));
     assert_eq!(hj["number_of_data_nodes"], json!(1));
@@ -508,13 +519,13 @@ async fn cluster_health_settings_and_stats_match_opensearch_schema() {
     assert_eq!(hj["active_shards"], json!(1));
     assert_eq!(hj["relocating_shards"], json!(0));
     assert_eq!(hj["initializing_shards"], json!(0));
-    assert_eq!(hj["unassigned_shards"], json!(0));
+    assert_eq!(hj["unassigned_shards"], json!(1));
     assert_eq!(hj["delayed_unassigned_shards"], json!(0));
     assert_eq!(hj["number_of_pending_tasks"], json!(0));
     assert_eq!(hj["number_of_in_flight_fetch"], json!(0));
     assert_eq!(hj["task_max_waiting_in_queue_millis"], json!(0));
-    assert_eq!(hj["active_shards_percent_as_number"], json!(100.0));
-    assert_eq!(hj["indices"]["orders"]["status"], json!("green"));
+    assert_eq!(hj["active_shards_percent_as_number"], json!(50.0));
+    assert_eq!(hj["indices"]["orders"]["status"], json!("yellow"));
 
     // cluster.put_settings & get_settings (persistent + transient + null reset)
     let put = node
@@ -553,7 +564,7 @@ async fn cluster_health_settings_and_stats_match_opensearch_schema() {
     let stats = node.get("/_cluster/stats").await;
     assert_eq!(stats.status, StatusCode::OK);
     let sj = stats.json();
-    assert_eq!(sj["status"], json!("green"));
+    assert_eq!(sj["status"], json!("yellow"));
     assert_eq!(sj["indices"]["count"], json!(1));
     assert_eq!(sj["nodes"]["count"]["total"], json!(1));
     assert_eq!(sj["nodes"]["versions"], json!(["3.10.1"]));

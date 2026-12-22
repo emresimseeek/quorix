@@ -218,10 +218,19 @@ fn project(filter: &SourceFilter, source: &Bytes) -> QuorixResult<Option<Bytes>>
     }
 }
 
-/// Writes the `_shards` object of a write answer from the copies that took part.
-fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardAck) {
+/// Copies a write of `index` goes to: the primary and one per replica. A copy that is not
+/// assigned is not a failure; it only does not count as successful.
+fn copies_of(state: &quorix_common::ClusterState, index: &str) -> u64 {
+    state
+        .index_by_name(index)
+        .map_or(1, |meta| 1 + u64::from(meta.settings.number_of_replicas))
+}
+
+/// Writes the `_shards` object of a write answer from the copies that took part. `copies` is
+/// the configured number: copies that are not assigned count in the total.
+fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardAck, copies: u64) {
     out.extend_from_slice(b"\"_shards\":{\"total\":");
-    write_u64(out, u64::from(ack.total));
+    write_u64(out, u64::from(ack.total).max(copies));
     out.extend_from_slice(b",\"successful\":");
     write_u64(out, u64::from(ack.successful));
     out.extend_from_slice(b",\"failed\":");
@@ -251,7 +260,7 @@ fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardA
     out.push(b'}');
 }
 
-fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome) {
+fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome, total_copies: u64) {
     out.push(b'{');
     write_key(out, "_index");
     write_json_str(out, &outcome.index);
@@ -266,7 +275,7 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome) {
     if outcome.result == WriteResult::Noop {
         out.extend_from_slice(b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}");
     } else {
-        write_shards(out, &outcome.index, &outcome.shards);
+        write_shards(out, &outcome.index, &outcome.shards, total_copies);
     }
     if outcome.forced_refresh {
         out.extend_from_slice(b",\"forced_refresh\":true");
@@ -366,7 +375,11 @@ impl<F> CoreHttpHandler<F> {
                 other => other,
             })?;
         let mut out = Vec::with_capacity(192);
-        write_write_outcome(&mut out, &outcome);
+        let copies = copies_of(
+            &self.engine.metadata_store().current_state(),
+            &outcome.index,
+        );
+        write_write_outcome(&mut out, &outcome, copies);
         Ok(ok_json(status_of(outcome.http_status()), out))
     }
 
@@ -453,7 +466,11 @@ impl<F> CoreHttpHandler<F> {
         let engine = Arc::clone(&self.engine);
         let outcome = blocking(move || engine.delete_doc(&index, &id, &opts)).await?;
         let mut out = Vec::with_capacity(192);
-        write_write_outcome(&mut out, &outcome);
+        let copies = copies_of(
+            &self.engine.metadata_store().current_state(),
+            &outcome.index,
+        );
+        write_write_outcome(&mut out, &outcome, copies);
         Ok(ok_json(status_of(outcome.http_status()), out))
     }
 
@@ -472,7 +489,11 @@ impl<F> CoreHttpHandler<F> {
         let (outcome, snapshot) =
             blocking(move || engine.update_doc(&index, &id, &request, &opts)).await?;
         let mut out = Vec::with_capacity(256);
-        write_write_outcome(&mut out, &outcome);
+        let copies = copies_of(
+            &self.engine.metadata_store().current_state(),
+            &outcome.index,
+        );
+        write_write_outcome(&mut out, &outcome, copies);
         if !matches!(filter, SourceFilter::None)
             && let Some(snap) = snapshot
             && let Some(source) = project(&filter, &snap.source)?
@@ -1243,7 +1264,7 @@ fn typed_keys_requested(params: &BTreeMap<String, String>) -> bool {
 }
 
 /// Result of a suggest-only request: no search runs, so the response has no hits.
-fn suggest_only_result(took: Duration, shards_total: usize) -> crate::engine::EngineSearchResult {
+fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::EngineSearchResult {
     crate::engine::EngineSearchResult {
         response: quorix_search::SearchResponse {
             took_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
@@ -1257,7 +1278,7 @@ fn suggest_only_result(took: Duration, shards_total: usize) -> crate::engine::En
             rag_answer: None,
         },
         hit_indices: Vec::new(),
-        shards_total: u32::try_from(shards_total).unwrap_or(u32::MAX),
+        shards_total,
         aggregations_json: None,
         pipeline_telemetry: None,
         hit_extras: Vec::new(),
@@ -1740,7 +1761,7 @@ impl SearchRun<'_> {
             sec,
             allow_partial,
         } = *self;
-        let started_with = scope.indices.len();
+        let started_with = engine.shard_total(&scope.indices);
         engine.require_embedding_provider(&request.query)?;
         for clause in &request.rescore {
             engine.require_embedding_provider(&clause.query)?;
@@ -1761,7 +1782,7 @@ impl SearchRun<'_> {
             )
         })?;
         result.failures = failures;
-        result.shards_total = u32::try_from(started_with).unwrap_or(u32::MAX);
+        result.shards_total = started_with;
         let scope = &kept_scope;
         let run = SearchRun { scope, ..*self };
         let last_sort_values = result.response.hits.last().map(|h| h.sort.clone());
@@ -1821,7 +1842,7 @@ impl SearchRun<'_> {
                 );
                 map.insert(
                     "_node".to_owned(),
-                    serde_json::json!(crate::admin_handler::DEFAULT_NODE_ID),
+                    serde_json::json!(engine.local_node().id.as_str()),
                 );
             }
         }
@@ -2129,7 +2150,7 @@ pub(crate) fn run_scroll(
             reason: format!("No search context found for id [{scroll_id}]"),
         })?;
     let mut result = if cursor.exhausted {
-        suggest_only_result(started.elapsed(), state.scope.indices.len())
+        suggest_only_result(started.elapsed(), engine.shard_total(&state.scope.indices))
     } else {
         let mut request = cursor.request;
         request.search_after = cursor.last_sort_values.clone();
@@ -2284,6 +2305,7 @@ pub(crate) fn run_search(
     let sec = &limited_sec;
     let allow_partial = allow_partial_results(engine, params)?;
     let total_indices = scope.indices.len();
+    let total_shards = engine.shard_total(&scope.indices);
     if let Some(err) = options_error {
         let failures = scope
             .indices
@@ -2324,7 +2346,7 @@ pub(crate) fn run_search(
     {
         let started = Instant::now();
         let suggest_json = engine.suggest_json(&scope, suggest, typed_keys, sec)?;
-        let mut result = suggest_only_result(started.elapsed(), total_indices);
+        let mut result = suggest_only_result(started.elapsed(), total_shards);
         result.failures = failures;
         result.suggest_json = Some(suggest_json);
         write_search_response(out, &result, parsed.omit_total, status, None);
@@ -2463,7 +2485,7 @@ pub(crate) fn run_search(
     };
     failures.append(&mut result.failures);
     result.failures = failures;
-    result.shards_total = u32::try_from(total_indices).unwrap_or(u32::MAX);
+    result.shards_total = total_shards;
     if let Some(suggest) = &parsed.suggest {
         result.suggest_json = Some(engine.suggest_json(&scope, suggest, typed_keys, sec)?);
     }
@@ -2538,8 +2560,8 @@ pub(crate) fn run_search(
                 timestamp_ms,
                 indices: scope.indices.clone(),
                 search_type: "query_then_fetch".to_owned(),
-                node_id: "quorix-node-1".to_owned(),
-                total_shards: scope.indices.len().max(1) as u64,
+                node_id: engine.local_node().id.as_str().to_owned(),
+                total_shards: u64::from(engine.shard_total(&scope.indices).max(1)),
                 source,
                 measurements: quorix_plugins::QueryMeasurements {
                     latency_ns: elapsed_ns.max(1),
@@ -2933,6 +2955,7 @@ fn with_shard_answers(
     results: Vec<u8>,
     marks: &[ItemMark],
     acks: &crate::engine::BatchAcks,
+    state: &quorix_common::ClusterState,
 ) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(results.len() + marks.len() * 48);
     let mut cursor = 0usize;
@@ -2960,12 +2983,17 @@ fn with_shard_answers(
             }
             Some(Ok(ack)) => {
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
-                write_shards(&mut out, &mark.index, ack);
+                write_shards(&mut out, &mark.index, ack, copies_of(state, &mark.index));
                 out.extend_from_slice(&results[mark.shards_at..mark.end]);
             }
             None => {
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
-                write_shards(&mut out, &mark.index, &mark.ack);
+                write_shards(
+                    &mut out,
+                    &mark.index,
+                    &mark.ack,
+                    copies_of(state, &mark.index),
+                );
                 out.extend_from_slice(&results[mark.shards_at..mark.end]);
             }
         }
@@ -3561,7 +3589,12 @@ fn execute_bulk(
     // Group-commit all buffered WAL entries (one fsync per touched index) before refreshing/responding.
     wal_batch.refresh = refresh.refreshes();
     let acks = engine.flush_wal_batch(wal_batch)?;
-    let (results, replication_failed) = with_shard_answers(results, &marks, &acks);
+    let (results, replication_failed) = with_shard_answers(
+        results,
+        &marks,
+        &acks,
+        &engine.metadata_store().current_state(),
+    );
     errors |= replication_failed;
 
     if refresh.refreshes() {
