@@ -2874,47 +2874,11 @@ impl NestedScoreMode {
     }
 }
 
-/// Sort direction for an inner-hits sort clause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InnerHitSortOrder {
-    /// Ascending order.
-    Asc,
-    /// Descending order.
-    #[default]
-    Desc,
-}
-
-/// Single sort clause inside [`InnerHitsSpec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InnerHitSort {
-    /// Sort field (`_score`, `_doc`, or a Doc Values field name).
-    pub field: String,
-    /// Sort direction.
-    pub order: InnerHitSortOrder,
-}
-
-/// `_source` projection filter for inner hits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InnerHitSourceFilter {
-    /// Whether `_source` should be returned at all (`false` for `_source: false`).
-    pub enabled: bool,
-    /// Dot-path/wildcard include patterns (empty means all fields).
-    pub includes: Vec<String>,
-    /// Dot-path/wildcard exclude patterns.
-    pub excludes: Vec<String>,
-}
-
-impl Default for InnerHitSourceFilter {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            includes: Vec::new(),
-            excludes: Vec::new(),
-        }
-    }
-}
-
 /// OpenSearch `inner_hits` configuration for joining queries.
+///
+/// Name, window and `ignore_unmapped` are read here; the remaining options (sort, `_source`,
+/// `fields`, `highlight`, ...) are kept as the verbatim object text and interpreted with the
+/// search body parser of the layer that returns the hits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InnerHitsSpec {
     /// Optional inner-hits group name (defaults to nested path / relation type).
@@ -2923,10 +2887,10 @@ pub struct InnerHitsSpec {
     pub from: usize,
     /// Maximum number of inner hits returned (default `3`).
     pub size: usize,
-    /// Optional sort clauses (default `_score DESC, doc_id ASC`).
-    pub sort: Vec<InnerHitSort>,
-    /// `_source` projection policy (default enabled, all fields).
-    pub source: InnerHitSourceFilter,
+    /// `ignore_unmapped` of the `inner_hits` object itself.
+    pub ignore_unmapped: bool,
+    /// The `inner_hits` object as written in the request.
+    pub body: String,
 }
 
 impl Default for InnerHitsSpec {
@@ -2935,8 +2899,8 @@ impl Default for InnerHitsSpec {
             name: None,
             from: 0,
             size: 3,
-            sort: Vec::new(),
-            source: InnerHitSourceFilter::default(),
+            ignore_unmapped: false,
+            body: "{}".to_owned(),
         }
     }
 }

@@ -49,7 +49,9 @@ pub use by_query::{
     UNLIMITED_RPS, UpdateByQueryRequest, doc_in_slice, normalize_rps, plan_slices,
     resolve_slice_count,
 };
-pub use coordinator::{LocalSearchCoordinator, SearchGroup};
+pub use coordinator::{
+    InnerDoc, LocalSearchCoordinator, SearchGroup, fetch_inner_hits, rank_inner_docs,
+};
 pub use derived::{
     DerivedQueryResult, DerivedStatsAgg, agg_derived_histogram, agg_derived_stats,
     agg_derived_terms, eval_derived_for_doc, execute_derived_query_on_segment,

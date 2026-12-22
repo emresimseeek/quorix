@@ -827,7 +827,7 @@ fn expand_highlight_request(
     expanded
 }
 
-fn compute_highlights(
+pub(crate) fn compute_highlights(
     engine: &SingleNodeEngine,
     request: &quorix_query::HighlightRequest,
     query: &quorix_query::Query,
@@ -1547,6 +1547,7 @@ pub(crate) fn validate_search_fields(
     if request.derived.is_empty() {
         engine.validate_script_fields(indices, &request.script_fields)?;
     }
+    crate::inner_hits::validate_inner_hits(engine, indices, &request.query)?;
     Ok(())
 }
 

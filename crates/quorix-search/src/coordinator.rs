@@ -632,7 +632,7 @@ impl LocalSearchCoordinator {
                 request,
                 page,
                 phase.explain_plans.first().and_then(Option::as_deref),
-                force_shard_doc,
+                FetchMode::root(force_shard_doc),
                 analyzers,
                 sec,
             )?
@@ -657,7 +657,7 @@ impl LocalSearchCoordinator {
                     shards[idx].1,
                     winners,
                     phase.explain_plans.get(idx).and_then(Option::as_deref),
-                    force_shard_doc,
+                    FetchMode::root(force_shard_doc),
                     analyzers,
                     sec,
                 )?;
@@ -1389,15 +1389,38 @@ impl LocalSearchCoordinator {
 }
 
 /// Reads the hits of the final page: `_source`, `_id`, requested fields and explanations.
+/// How the winners of a phase are read.
+#[derive(Clone, Copy)]
+struct FetchMode<'a> {
+    /// Point in time and scroll searches carry the `_shard_doc` tie-breaker.
+    force_shard_doc: bool,
+    /// Path of nested documents: they have no `_id` of their own.
+    nested_path: Option<&'a [String]>,
+}
+
+impl FetchMode<'static> {
+    fn root(force_shard_doc: bool) -> Self {
+        Self {
+            force_shard_doc,
+            nested_path: None,
+        }
+    }
+}
+
 fn fetch_hits(
     segments: &[Arc<dyn SegmentReader>],
     request: &SearchRequest,
     winners: Vec<SortCandidate>,
     explain_plan: Option<&PreparedShardPlan>,
-    force_shard_doc: bool,
+    mode: FetchMode<'_>,
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<SearchHitDocument>> {
+    let FetchMode {
+        force_shard_doc,
+        nested_path,
+    } = mode;
+    let resolve_ids = nested_path.is_none();
     let return_scores =
         request.sort.is_empty() || sort_needs_score(&request.sort) || request.track_scores;
     let omit_source = request.should_omit_source();
@@ -1440,11 +1463,23 @@ fn fetch_hits(
                     if need_raw_source {
                         raw_sources_buf[winner_pos] = Some(raw.clone());
                     }
+                    // A nested document is projected inside the path that leads to it, so that
+                    // patterns and field rules name its fields the way the root document does.
+                    let doc = match nested_path {
+                        Some(path) => wrap_in_path(path, &raw),
+                        None => raw,
+                    };
                     if !omit_source {
-                        fetched_sources[winner_pos] = projector.project(&raw)?;
+                        fetched_sources[winner_pos] = match (projector.project(&doc)?, nested_path)
+                        {
+                            (Some(projected), Some(path)) => {
+                                Some(unwrap_from_path(path, projected))
+                            }
+                            (projected, _) => projected,
+                        };
                     }
                     if let Some(hp) = &hl_projector {
-                        full_sources[winner_pos] = hp.project(&raw)?;
+                        full_sources[winner_pos] = hp.project(&doc)?;
                     }
                 }
             }
@@ -1456,7 +1491,9 @@ fn fetch_hits(
     let mut id_cache: BTreeMap<(usize, u32), String> = BTreeMap::new();
     for (pos, w) in winners.into_iter().enumerate() {
         let seg = segments[w.segment_index].as_ref();
-        let id = if let Some(cached) = id_cache.get(&(w.segment_index, w.doc_id)) {
+        let id = if !resolve_ids {
+            String::new()
+        } else if let Some(cached) = id_cache.get(&(w.segment_index, w.doc_id)) {
             cached.clone()
         } else {
             let resolved = resolve_doc_id(seg, w.doc_id, sec);
@@ -1526,6 +1563,137 @@ fn fetch_hits(
         });
     }
     Ok(hits)
+}
+
+/// A document of an inner hits group, with the score of the inner query.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InnerDoc {
+    /// Segment ordinal in the searched segments.
+    pub segment_index: usize,
+    /// Segment-local document ID.
+    pub doc_id: u32,
+    /// Score of the inner query.
+    pub score: f32,
+}
+
+/// Orders the documents of an inner hits group by `request.sort` (`_score` descending without
+/// one) the way a search orders its hits, with the sort values in each candidate.
+pub fn rank_inner_docs(
+    segments: &[Arc<dyn SegmentReader>],
+    request: &SearchRequest,
+    docs: &[InnerDoc],
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<SortCandidate>> {
+    let specs = effective_sort_specs(&request.sort);
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
+    let mut offsets = Vec::with_capacity(segments.len());
+    let mut total_docs = 0_u32;
+    for seg in segments {
+        offsets.push(total_docs);
+        total_docs = total_docs.saturating_add(seg.doc_count_internal(&priv_token));
+    }
+    let mut windows: BTreeMap<(usize, u32), Vec<usize>> = BTreeMap::new();
+    for (pos, doc) in docs.iter().enumerate() {
+        windows
+            .entry((doc.segment_index, doc.doc_id / MICRO_BATCH_DOCS as u32))
+            .or_default()
+            .push(pos);
+    }
+    let mut candidates: Vec<SortCandidate> = docs
+        .iter()
+        .map(|doc| SortCandidate {
+            segment_index: doc.segment_index,
+            doc_id: doc.doc_id,
+            score: doc.score,
+            sort_keys: Vec::new(),
+        })
+        .collect();
+    for ((segment_index, window), positions) in windows {
+        let Some(segment) = segments.get(segment_index) else {
+            continue;
+        };
+        let base_doc = window * MICRO_BATCH_DOCS as u32;
+        let mut mask = quorix_query::SelectionMask::new_empty();
+        let mut scores = [0.0_f32; MICRO_BATCH_DOCS];
+        for &pos in &positions {
+            let rel = (docs[pos].doc_id - base_doc) as usize;
+            mask.set(rel);
+            scores[rel] = docs[pos].score;
+        }
+        let mut columns = Vec::new();
+        crate::sort::extract_window_sort_keys_with_analyzers(
+            segment.as_ref(),
+            offsets[segment_index],
+            base_doc,
+            &mask,
+            &specs,
+            &scores,
+            sec,
+            analyzers,
+            &mut columns,
+        )?;
+        for &pos in &positions {
+            let rel = (docs[pos].doc_id - base_doc) as usize;
+            candidates[pos].sort_keys = columns.iter().map(|column| column[rel].clone()).collect();
+        }
+    }
+    candidates.sort_by(|a, b| compare_candidates(a, b, &specs));
+    Ok(candidates)
+}
+
+/// Reads the winners of an inner hits group like a search reads its hits (`_source`,
+/// `docvalue_fields`, `script_fields`, sort values and an explanation when `explain_plan` is
+/// given). `nested_path` names the path of nested documents: their `_source` is the object at
+/// that path, filtered as if it sat inside the root document. Nested documents have no `_id` of
+/// their own, so `resolve_ids` is off for them.
+pub fn fetch_inner_hits(
+    segments: &[Arc<dyn SegmentReader>],
+    request: &SearchRequest,
+    winners: Vec<SortCandidate>,
+    explain_plan: Option<&PreparedShardPlan>,
+    nested_path: Option<&[String]>,
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<SearchHitDocument>> {
+    fetch_hits(
+        segments,
+        request,
+        winners,
+        explain_plan,
+        FetchMode {
+            force_shard_doc: false,
+            nested_path,
+        },
+        analyzers,
+        sec,
+    )
+}
+
+/// `{"a":{"b":<doc>}}` for the path `["a", "b"]`.
+fn wrap_in_path(path: &[String], doc: &Bytes) -> Bytes {
+    let mut out = Vec::with_capacity(doc.len() + path.len() * 8);
+    for segment in path {
+        out.extend_from_slice(b"{\"");
+        out.extend_from_slice(segment.as_bytes());
+        out.extend_from_slice(b"\":");
+    }
+    out.extend_from_slice(doc);
+    out.extend(std::iter::repeat_n(b'}', path.len()));
+    Bytes::from(out)
+}
+
+/// The object at `path` of a projected wrapped document; `{}` when the projection removed it.
+fn unwrap_from_path(path: &[String], projected: Bytes) -> Bytes {
+    let inner = std::str::from_utf8(&projected)
+        .ok()
+        .and_then(|text| sonic_rs::get(text, path.iter().map(String::as_str)).ok())
+        .map(|value| value.as_raw_str().to_owned());
+    inner.map_or_else(
+        || Bytes::from_static(b"{}"),
+        |raw| Bytes::from(raw.into_bytes()),
+    )
 }
 
 /// Merged candidates of all indices with the explain plan of each.

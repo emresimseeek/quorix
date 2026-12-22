@@ -154,6 +154,8 @@ pub enum SortMode {
     Min,
     /// Select the maximum value (OpenSearch default for [`SortOrder::Desc`]).
     Max,
+    /// Sum of all values (numeric multi-value sorts).
+    Sum,
     /// Average of all values (used by `_geo_distance` and numeric multi-value sorts).
     Avg,
     /// Median of all values (used by `_geo_distance` and numeric multi-value sorts).

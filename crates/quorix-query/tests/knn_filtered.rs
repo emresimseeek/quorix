@@ -256,7 +256,7 @@ fn nested_knn_parent_diversification_inner_hits_and_dls_fls() {
         BlockJoinBlock, BlockJoinWriter, StoredCompressionCodec, StoredFieldsConfig,
         StoredFieldsWriter,
     };
-    use quorix_query::execute_inner_hits_for_hits;
+    use quorix_query::{Bm25Params, PreparedInnerHit, extract_inner_hit_defs};
 
     let num_parents = 12usize;
     let chunks_per_parent = 15usize;
@@ -395,24 +395,14 @@ fn nested_knn_parent_diversification_inner_hits_and_dls_fls() {
             .any(|h| h.doc_id == chunks_per_parent as u32)
     );
 
-    let seg_refs: [&dyn SegmentReader; 1] = [&seg];
-    let inner_maps = execute_inner_hits_for_hits(
-        &q,
-        &res.hits,
-        &seg_refs,
-        &sec_all,
-        &analyzers,
-        QueryExecOptions::default(),
-    )
-    .expect("inner hits");
-    assert_eq!(inner_maps.len(), k);
-    for ih_map in &inner_maps {
-        let chunks_ih = ih_map.get("chunks").expect("chunks inner_hits");
-        assert_eq!(chunks_ih.hits.len(), 3);
-        assert!(chunks_ih.hits.iter().all(|h| h.source.is_some()));
-        for pair in chunks_ih.hits.windows(2) {
-            assert!(pair[0].score >= pair[1].score);
-        }
+    let defs = extract_inner_hit_defs(&q).expect("definitions");
+    let prepared =
+        PreparedInnerHit::new(&defs[0], &seg, &sec_all, &analyzers, Bm25Params::default())
+            .expect("inner hits");
+    assert_eq!(defs[0].name, "chunks");
+    for hit in &res.hits {
+        // The window of children per parent is `from + size` (3 by default).
+        assert_eq!(prepared.candidates(hit.doc_id).len(), 3);
     }
 
     // Active DLS hiding Parent 0 still yields k distinct authorized parents (never Parent 0).

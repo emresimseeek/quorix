@@ -18,9 +18,9 @@ use quorix_index::{
 };
 use quorix_query::JoinFieldValue;
 use quorix_query::{
-    InnerHitSort, InnerHitSortOrder, JoinRelationMap, NestedScoreMode, Query, QueryExecOptions,
-    execute_query_on_segment, parse_join_field_value, parse_query_dsl, validate_join_document,
-    validate_routing_co_location,
+    Bm25Params, JoinRelationMap, NestedScoreMode, PreparedInnerHit, Query, QueryExecOptions,
+    execute_query_on_segment, extract_inner_hit_defs, parse_join_field_value, parse_query_dsl,
+    validate_join_document, validate_routing_co_location,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -210,6 +210,21 @@ fn execute(seg: &QsegSegmentReader, q: &Query) -> quorix_query::QueryExecutionRe
     .expect("query execution")
 }
 
+/// Candidate documents of the first `inner_hits` definition for the hit document `hit`.
+fn inner_docs(seg: &QsegSegmentReader, q: &Query, hit: u32) -> Vec<(u32, f32)> {
+    let defs = extract_inner_hit_defs(q).expect("definitions");
+    let sec = SecurityContext::unrestricted();
+    let prepared = PreparedInnerHit::new(
+        &defs[0],
+        seg,
+        &sec,
+        &AnalyzerRegistry::with_builtins(),
+        Bm25Params::default(),
+    )
+    .expect("prepare");
+    prepared.candidates(hit).to_vec()
+}
+
 fn doc_ids(res: &quorix_query::QueryExecutionResult) -> Vec<u32> {
     res.hits.iter().map(|h| h.doc_id).collect()
 }
@@ -246,22 +261,11 @@ fn parser_supports_all_joining_queries_and_inner_hits() {
     assert_eq!(ih.name.as_deref(), Some("matched_comments"));
     assert_eq!(ih.from, 1);
     assert_eq!(ih.size, 4);
-    assert_eq!(
-        ih.sort,
-        vec![
-            InnerHitSort {
-                field: "price".to_owned(),
-                order: InnerHitSortOrder::Desc
-            },
-            InnerHitSort {
-                field: "_score".to_owned(),
-                order: InnerHitSortOrder::Desc
-            },
-        ]
+    assert!(
+        ih.body
+            .contains(r#""sort": [ { "price": "desc" }, "_score" ]"#)
     );
-    assert!(ih.source.enabled);
-    assert_eq!(ih.source.includes, vec!["tag", "price.*"]);
-    assert_eq!(ih.source.excludes, vec!["secret"]);
+    assert!(!ih.ignore_unmapped || q.ignore_unmapped);
 
     for (name, expected) in [
         ("avg", NestedScoreMode::Avg),
@@ -299,7 +303,7 @@ fn parser_supports_all_joining_queries_and_inner_hits() {
     assert_eq!(hc.min_children, 1);
     assert_eq!(hc.max_children, Some(3));
     assert!(hc.ignore_unmapped);
-    assert!(!hc.inner_hits.expect("ih").source.enabled);
+    assert_eq!(hc.inner_hits.expect("ih").body, r#"{ "_source": false }"#);
 
     let has_parent = parse_query_dsl(
         r#"{
@@ -477,67 +481,68 @@ fn nested_query_score_modes_and_inner_hits() {
     assert!((res.hits[0].score - 8.0).abs() < 1e-5);
 
     let with_inner_hits = parse_query_dsl(&format!(
-        r#"{{
-            "nested": {{
-                "path": "comments",
-                "score_mode": "sum",
-                "query": {inner},
-                "inner_hits": {{
-                    "name": "matched",
-                    "from": 0,
-                    "size": 5,
-                    "sort": [ {{ "price": "desc" }} ],
-                    "_source": ["tag"]
-                }}
-            }}
-        }}"#
+        r#"{{"nested":{{"path":"comments","score_mode":"sum","query":{inner},"inner_hits":{{"name":"matched"}}}}}}"#
     ))
     .expect("parse nested inner_hits");
-    let res = execute(&seg, &with_inner_hits);
-    assert_eq!(res.inner_hits.len(), res.hits.len());
-    let group = res.inner_hits[0].get("matched").expect("inner hits group");
-    assert_eq!(group.total, 2);
-    assert_eq!(group.hits.len(), 2);
-    assert_eq!(group.hits[0].doc_id, 1);
-    assert_eq!(group.hits[1].doc_id, 0);
-    assert_eq!(
-        String::from_utf8(group.hits[0].source.clone().expect("source")).unwrap(),
-        r#"{"tag":"red"}"#
+    let defs = extract_inner_hit_defs(&with_inner_hits).expect("definitions");
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].name, "matched");
+    // Both matching comments belong to the root document; others have none.
+    let docs_of_root: Vec<u32> = inner_docs(&seg, &with_inner_hits, 2)
+        .into_iter()
+        .map(|(doc, _)| doc)
+        .collect();
+    assert_eq!(docs_of_root, vec![0, 1]);
+    assert!(
+        inner_docs(&seg, &with_inner_hits, 4)
+            .iter()
+            .all(|(d, _)| *d == 3)
     );
-    // Exclude secret + include price via projection object
-    let projected = parse_query_dsl(&format!(
-        r#"{{
-            "nested": {{
-                "path": "comments",
-                "query": {inner},
-                "inner_hits": {{
-                    "sort": ["price"],
-                    "size": 1,
-                    "_source": {{ "includes": ["tag", "price"], "excludes": ["secret"] }}
-                }}
-            }}
-        }}"#
-    ))
-    .expect("parse projection");
-    let res_proj = execute(&seg, &projected);
-    let group = res_proj.inner_hits[0]
-        .get("comments")
-        .expect("default name path");
-    assert_eq!(group.hits.len(), 1);
-    // sort price asc => doc0 first; source excludes secret
-    assert_eq!(group.hits[0].doc_id, 0);
-    assert_eq!(
-        String::from_utf8(group.hits[0].source.clone().unwrap()).unwrap(),
-        r#"{"tag":"red","price":10}"#
-    );
+    assert!(inner_docs(&seg, &with_inner_hits, 5).is_empty());
 
-    // `_source: false` disables source entirely.
-    let no_source = parse_query_dsl(&format!(
-        r#"{{"nested":{{"path":"comments","query":{inner},"inner_hits":{{"_source":false}}}}}}"#
+    // The default name is the nested path; a repeated name is rejected.
+    let default_name = parse_query_dsl(&format!(
+        r#"{{"nested":{{"path":"comments","query":{inner},"inner_hits":{{}}}}}}"#
     ))
-    .expect("parse no source");
-    let res_ns = execute(&seg, &no_source);
-    assert!(res_ns.inner_hits[0]["comments"].hits[0].source.is_none());
+    .expect("parse default name");
+    assert_eq!(
+        extract_inner_hit_defs(&default_name).expect("defs")[0].name,
+        "comments"
+    );
+    let duplicate = parse_query_dsl(&format!(
+        r#"{{"bool":{{"must":[
+            {{"nested":{{"path":"comments","query":{inner},"inner_hits":{{"name":"x"}}}}}},
+            {{"nested":{{"path":"comments","query":{inner},"inner_hits":{{"name":"x"}}}}}}
+        ]}}}}"#
+    ))
+    .expect("parse duplicate");
+    let err = extract_inner_hit_defs(&duplicate).expect_err("duplicate name");
+    assert!(
+        err.to_string()
+            .contains("[inner_hits] already contains an entry for key [x]")
+    );
+}
+
+#[test]
+fn inner_hits_reject_unknown_and_negative_options() {
+    let unknown = parse_query_dsl(
+        r#"{"nested":{"path":"c","query":{"match_all":{}},"inner_hits":{"bogus":1}}}"#,
+    )
+    .expect_err("unknown option");
+    assert!(
+        unknown
+            .to_string()
+            .contains("[inner_hits] unknown field [bogus]")
+    );
+    let negative = parse_query_dsl(
+        r#"{"has_child":{"type":"c","query":{"match_all":{}},"inner_hits":{"from":-1}}}"#,
+    )
+    .expect_err("negative from");
+    assert!(
+        negative
+            .to_string()
+            .contains("[inner_hits] failed to parse field [from]")
+    );
 }
 
 #[test]
@@ -702,40 +707,23 @@ fn has_child_has_parent_and_parent_id_queries() {
         }
     }
 
-    // has_child inner_hits per parent.
+    // has_child inner_hits: the matching children of each hit, also for hits without a match.
     let hc_ih = parse_query_dsl(
         r#"{
             "has_child": {
                 "type": "answer",
                 "query": { "term": { "comments.tag": "yes" } },
-                "inner_hits": { "name": "kids", "size": 10, "sort": ["price"] }
+                "inner_hits": { "name": "kids", "size": 10 }
             }
         }"#,
     )
     .expect("parse has_child inner_hits");
-    let res = execute(&seg, &hc_ih);
-    for hit in &res.hits {
-        let group = res.inner_hits.iter().find(|m| {
-            let _ = hit;
-            m.contains_key("kids")
-        });
-        assert!(group.is_some());
-    }
-    let parent2_pos = res
-        .hits
-        .iter()
-        .position(|h| h.doc_id == 2)
-        .expect("parent 2");
-    let group = &res.inner_hits[parent2_pos]["kids"];
-    assert_eq!(group.total, 2);
-    assert_eq!(
-        group.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-    assert_eq!(
-        String::from_utf8(group.hits[0].source.clone().unwrap()).unwrap(),
-        r#"{"child":0}"#
-    );
+    let kids: Vec<u32> = inner_docs(&seg, &hc_ih, 2)
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect();
+    assert_eq!(kids, vec![0, 1]);
+    assert!(inner_docs(&seg, &hc_ih, 5).is_empty());
 
     // has_parent score=false (constant 1) vs score=true (parent score) + inner_hits.
     let hp = parse_query_dsl(
@@ -760,13 +748,8 @@ fn has_child_has_parent_and_parent_id_queries() {
     let res = execute(&seg, &hp_scored);
     assert_eq!(doc_ids(&res), vec![3]);
     assert!((res.hits[0].score - 2.0).abs() < 1e-5);
-    let group = &res.inner_hits[0]["parents"];
-    assert_eq!(group.total, 1);
-    assert_eq!(group.hits[0].doc_id, 4);
-    assert_eq!(
-        String::from_utf8(group.hits[0].source.clone().unwrap()).unwrap(),
-        r#"{"parent":"q2"}"#
-    );
+    let parents = inner_docs(&seg, &hp_scored, 3);
+    assert_eq!(parents.iter().map(|(d, _)| *d).collect::<Vec<_>>(), vec![4]);
 
     // parent_id returns children of q1.
     let pid =

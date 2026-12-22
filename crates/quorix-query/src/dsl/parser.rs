@@ -20,15 +20,14 @@ use super::ast::{
     CommonTermsQuery, ConstantScoreQuery, DEFAULT_MAX_EXPANSIONS, DecayFunction, DecayKind,
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HasChildQuery,
-    HasParentQuery, HybridQuery, IdsQuery, InnerHitSort, InnerHitSortOrder, InnerHitSourceFilter,
-    InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule,
-    IntervalMatchRule, IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery,
-    KnnMethodParameters, KnnQuery, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery,
-    MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch,
-    MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery,
-    MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery,
-    NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery,
-    PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
+    HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule,
+    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRule,
+    IntervalWildcardRule, IntervalsQuery, KnnMethodParameters, KnnQuery, MatchAllQuery,
+    MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery,
+    MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause,
+    MsmSimple, MultiMatchQuery, MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode,
+    NeuralQuery, NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef,
+    PinnedQuery, PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
     RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
     RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
     SimpleQueryStringQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
@@ -1403,208 +1402,46 @@ impl<'de> QueryParser<'de> {
         })
     }
 
-    fn parse_string_list_after_open(&mut self, what: &str) -> QuorixResult<Vec<String>> {
-        let mut out = Vec::new();
-        let mut first = true;
-        loop {
-            match self.peek_ws() {
-                Some(b']') => {
-                    self.parser.read.eat(1);
-                    return Ok(out);
-                }
-                Some(b',') if !first => {
-                    self.parser.read.eat(1);
-                }
-                Some(b'"') if first => {}
-                _ => return Err(self.error(format!("expected string or `]` in [{what}]"))),
-            }
-            first = false;
-            out.push(self.read_string()?);
-        }
-    }
-
-    fn parse_string_or_string_array_value(&mut self, what: &str) -> QuorixResult<Vec<String>> {
-        match self.skip_ws() {
-            Some(b'"') => Ok(vec![self.read_string_after_quote()?]),
-            Some(b'[') => self.parse_string_list_after_open(what),
+    /// Reads the integer of an `inner_hits` window option; negative values are rejected like
+    /// `InnerHitBuilder` does.
+    fn parse_inner_hits_window(&mut self, field: &str) -> QuorixResult<usize> {
+        let failed = |reason: String| QuorixError::Parsing {
+            reason: format!("[inner_hits] failed to parse field [{field}]"),
+            line: None,
+            col: None,
+            caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                "illegal_argument_exception",
+                reason,
+            ))),
+        };
+        let raw = match self.skip_ws() {
+            Some(b'"') => self.read_string_after_quote()?,
+            Some(b) if b.is_ascii_digit() || b == b'-' => self.read_number_raw(b)?,
             Some(_) => {
-                Err(self.error_at_prev(format!("expected string or array of strings for [{what}]")))
+                return Err(
+                    self.error_at_prev(format!("[inner_hits] failed to parse field [{field}]"))
+                );
             }
-            None => Err(self.error(format!("unexpected EOF while parsing [{what}]"))),
+            None => return Err(self.error(format!("unexpected EOF while parsing [{field}]"))),
+        };
+        let value = raw
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| failed(format!("For input string: \"{raw}\"")))?;
+        if value < 0.0 {
+            return Err(failed(format!(
+                "illegal {field} value, at least 0 or higher"
+            )));
         }
-    }
-
-    fn parse_inner_hits_source(&mut self) -> QuorixResult<InnerHitSourceFilter> {
-        let mut out = InnerHitSourceFilter::default();
-        match self.skip_ws() {
-            Some(b't') => {
-                self.parse_literal_after_first(b"true")?;
-                out.enabled = true;
-            }
-            Some(b'f') => {
-                self.parse_literal_after_first(b"false")?;
-                out.enabled = false;
-            }
-            Some(b'"') => {
-                out.enabled = true;
-                out.includes.push(self.read_string_after_quote()?);
-            }
-            Some(b'[') => {
-                out.enabled = true;
-                out.includes = self.parse_string_list_after_open("inner_hits._source")?;
-            }
-            Some(b'{') => {
-                out.enabled = true;
-                self.parser.read.backward(1);
-                self.for_each_object_field(|this, key| match key {
-                    "includes" | "include" => {
-                        out.includes =
-                            this.parse_string_or_string_array_value("inner_hits._source.includes")?;
-                        Ok(())
-                    }
-                    "excludes" | "exclude" => {
-                        out.excludes =
-                            this.parse_string_or_string_array_value("inner_hits._source.excludes")?;
-                        Ok(())
-                    }
-                    other => Err(this.error(format!(
-                        "[inner_hits._source] does not support parameter [{other}]"
-                    ))),
-                })?;
-            }
-            Some(_) => {
-                return Err(self.error_at_prev(
-                    "expected boolean, string, array, or object for [inner_hits._source]",
-                ));
-            }
-            None => return Err(self.error("unexpected EOF while parsing [inner_hits._source]")),
-        }
-        Ok(out)
-    }
-
-    fn parse_inner_hit_sort_item(&mut self) -> QuorixResult<InnerHitSort> {
-        match self.skip_ws() {
-            Some(b'"') => {
-                let raw = self.read_string_after_quote()?;
-                let (field, order) = match raw.split_once(':') {
-                    Some((f, o)) => {
-                        let ord = match o.trim().to_ascii_lowercase().as_str() {
-                            "asc" => InnerHitSortOrder::Asc,
-                            "desc" => InnerHitSortOrder::Desc,
-                            other => {
-                                return Err(self.error_at_prev(format!(
-                                    "invalid inner_hits sort order [{other}]"
-                                )));
-                            }
-                        };
-                        (f.trim().to_owned(), ord)
-                    }
-                    None => {
-                        let ord = match raw.as_str() {
-                            "_score" => InnerHitSortOrder::Desc,
-                            _ => InnerHitSortOrder::Asc,
-                        };
-                        (raw, ord)
-                    }
-                };
-                Ok(InnerHitSort { field, order })
-            }
-            Some(b'{') => {
-                let field = self.read_string()?;
-                self.expect_colon()?;
-                let order = match self.skip_ws() {
-                    Some(b'"') => {
-                        let raw = self.read_string_after_quote()?;
-                        match raw.to_ascii_lowercase().as_str() {
-                            "asc" => InnerHitSortOrder::Asc,
-                            "desc" => InnerHitSortOrder::Desc,
-                            other => {
-                                return Err(self.error_at_prev(format!(
-                                    "invalid inner_hits sort order [{other}]"
-                                )));
-                            }
-                        }
-                    }
-                    Some(b'{') => {
-                        let mut order = match field.as_str() {
-                            "_score" => InnerHitSortOrder::Desc,
-                            _ => InnerHitSortOrder::Asc,
-                        };
-                        self.parser.read.backward(1);
-                        self.for_each_object_field(|p, key| match key {
-                            "order" => {
-                                let raw = p.read_string()?;
-                                order = match raw.to_ascii_lowercase().as_str() {
-                                    "asc" => InnerHitSortOrder::Asc,
-                                    "desc" => InnerHitSortOrder::Desc,
-                                    other => {
-                                        return Err(p.error_at_prev(format!(
-                                            "invalid inner_hits sort order [{other}]"
-                                        )));
-                                    }
-                                };
-                                Ok(())
-                            }
-                            "missing" | "mode" | "unmapped_type" => {
-                                p.skip_json_value(1)?;
-                                Ok(())
-                            }
-                            other => Err(p.error(format!(
-                                "[inner_hits.sort] does not support parameter [{other}]"
-                            ))),
-                        })?;
-                        order
-                    }
-                    Some(_) => {
-                        return Err(self.error_at_prev(
-                            "expected sort order string or object in [inner_hits.sort]",
-                        ));
-                    }
-                    None => {
-                        return Err(self.error("unexpected EOF while parsing [inner_hits.sort]"));
-                    }
-                };
-                match self.skip_ws() {
-                    Some(b'}') => Ok(InnerHitSort { field, order }),
-                    Some(_) => Err(self
-                        .error_at_prev("expected single field object or `}` in [inner_hits.sort]")),
-                    None => Err(self.error("unexpected EOF while parsing [inner_hits.sort]")),
-                }
-            }
-            Some(_) => {
-                Err(self.error_at_prev("expected sort string or object in [inner_hits.sort]"))
-            }
-            None => Err(self.error("unexpected EOF while parsing [inner_hits.sort]")),
-        }
-    }
-
-    fn parse_inner_hits_sort(&mut self) -> QuorixResult<Vec<InnerHitSort>> {
-        if self.peek_ws() == Some(b'[') {
-            self.parser.read.eat(1);
-            let mut out = Vec::new();
-            let mut first = true;
-            loop {
-                match self.peek_ws() {
-                    Some(b']') => {
-                        self.parser.read.eat(1);
-                        return Ok(out);
-                    }
-                    Some(b',') if !first => {
-                        self.parser.read.eat(1);
-                    }
-                    Some(b'"') | Some(b'{') if first => {}
-                    _ => return Err(self.error("expected sort clause or `]` in [inner_hits.sort]")),
-                }
-                first = false;
-                out.push(self.parse_inner_hit_sort_item()?);
-            }
-        } else {
-            Ok(vec![self.parse_inner_hit_sort_item()?])
-        }
+        Ok(value as usize)
     }
 
     fn parse_inner_hits(&mut self, depth: usize) -> QuorixResult<InnerHitsSpec> {
         self.check_depth(depth)?;
+        if self.peek_ws() != Some(b'{') {
+            return Err(self.error("[inner_hits] must be an object"));
+        }
+        let start = self.parser.offset();
         let mut spec = InnerHitsSpec::default();
         self.for_each_object_field(|this, key| match key {
             "name" => {
@@ -1612,27 +1449,37 @@ impl<'de> QueryParser<'de> {
                 Ok(())
             }
             "from" => {
-                spec.from = this.parse_usize_value("from")?;
+                spec.from = this.parse_inner_hits_window("from")?;
                 Ok(())
             }
             "size" => {
-                spec.size = this.parse_usize_value("size")?;
+                spec.size = this.parse_inner_hits_window("size")?;
                 Ok(())
             }
-            "sort" => {
-                spec.sort = this.parse_inner_hits_sort()?;
+            "ignore_unmapped" => {
+                spec.ignore_unmapped = this.parse_bool_literal("ignore_unmapped")?;
                 Ok(())
             }
-            "_source" => {
-                spec.source = this.parse_inner_hits_source()?;
-                Ok(())
-            }
-            "explain" | "track_scores" | "version" | "seq_no_primary_term" | "ignore_unmapped" => {
-                this.skip_json_value(depth + 1)?;
-                Ok(())
-            }
-            other => Err(this.error(format!("[inner_hits] does not support parameter [{other}]"))),
+            "explain"
+            | "version"
+            | "seq_no_primary_term"
+            | "track_scores"
+            | "stored_fields"
+            | "docvalue_fields"
+            | "fields"
+            | "script_fields"
+            | "sort"
+            | "_source"
+            | "highlight"
+            | "collapse" => this.skip_json_value(depth + 1),
+            other => Err(QuorixError::Parsing {
+                reason: format!("[inner_hits] unknown field [{other}]"),
+                line: None,
+                col: None,
+                caused_by: None,
+            }),
         })?;
+        spec.body = String::from_utf8_lossy(&self.input[start..self.parser.offset()]).into_owned();
         Ok(spec)
     }
 
@@ -1678,6 +1525,9 @@ impl<'de> QueryParser<'de> {
         })?;
         let path = path.ok_or_else(|| self.error_at_prev("[nested] query requires [path]"))?;
         let query = query.ok_or_else(|| self.error_at_prev("[nested] query requires [query]"))?;
+        if let Some(spec) = &mut inner_hits {
+            spec.ignore_unmapped = ignore_unmapped;
+        }
         Ok(Query::Nested(NestedQuery {
             path,
             query: Box::new(query),
@@ -1754,6 +1604,9 @@ impl<'de> QueryParser<'de> {
             return Err(self
                 .error_at_prev("[max_children] must be greater than or equal to [min_children]"));
         }
+        if let Some(spec) = &mut inner_hits {
+            spec.ignore_unmapped = ignore_unmapped;
+        }
         Ok(Query::HasChild(HasChildQuery {
             type_name,
             query: Box::new(query),
@@ -1810,6 +1663,9 @@ impl<'de> QueryParser<'de> {
             .ok_or_else(|| self.error_at_prev("[has_parent] query requires [parent_type]"))?;
         let query =
             query.ok_or_else(|| self.error_at_prev("[has_parent] query requires [query]"))?;
+        if let Some(spec) = &mut inner_hits {
+            spec.ignore_unmapped = ignore_unmapped;
+        }
         Ok(Query::HasParent(HasParentQuery {
             parent_type,
             query: Box::new(query),

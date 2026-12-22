@@ -99,8 +99,6 @@ pub struct SearchHit {
 pub struct QueryExecutionResult {
     /// Matching documents sorted by `(score DESC, segment_index ASC, doc_id ASC)`.
     pub hits: Vec<SearchHit>,
-    /// `inner_hits` maps parallel to `hits` (empty when the query has no `inner_hits`).
-    pub inner_hits: Vec<std::collections::BTreeMap<String, crate::joining::InnerHitsResult>>,
     /// Execution counters collected during evaluation.
     pub stats: QueryExecutionStats,
 }
@@ -531,19 +529,6 @@ pub fn execute_query_on_shard(
     {
         result.hits.sort_by(hit_rank);
     }
-    if crate::joining::query_has_inner_hits(&plan) {
-        result.inner_hits = crate::joining::execute_inner_hits_for_hits(
-            &plan,
-            &result.hits,
-            segments,
-            sec,
-            analyzers,
-            QueryExecOptions {
-                bm25: options.bm25,
-                enable_cbo: options.enable_cbo,
-            },
-        )?;
-    }
     result.stats.docs_matched = result.hits.len() as u64;
     Ok(result)
 }
@@ -559,12 +544,11 @@ pub fn execute_query_on_segment(
     execute_query_on_shard(query, &[segment], sec, analyzers, options)
 }
 
-/// Returns `true` when the documents matched by `query` can depend on relevance scores, or when
-/// the execution produces side results (`inner_hits`) that need per-hit state, so only the
-/// scoring executor reproduces them exactly.
+/// Returns `true` when the documents matched by `query` can depend on relevance scores, so only
+/// the scoring executor reproduces them exactly.
 ///
 /// `pinned`, `script_score`, `knn` and `neural` build their match set from scores or per-hit
-/// state, `function_score` filters on `min_score`, and `inner_hits` are computed from the hits.
+/// state and `function_score` filters on `min_score`.
 fn query_needs_scored_execution(query: &Query) -> bool {
     match query {
         Query::Pinned(_) | Query::ScriptScore(_) | Query::Knn(_) | Query::Neural(_) => true,
@@ -587,9 +571,9 @@ fn query_needs_scored_execution(query: &Query) -> bool {
             query_needs_scored_execution(&q.positive) || query_needs_scored_execution(&q.negative)
         }
         Query::DisMax(q) => q.queries.iter().any(query_needs_scored_execution),
-        Query::Nested(q) => q.inner_hits.is_some() || query_needs_scored_execution(&q.query),
-        Query::HasChild(q) => q.inner_hits.is_some() || query_needs_scored_execution(&q.query),
-        Query::HasParent(q) => q.inner_hits.is_some() || query_needs_scored_execution(&q.query),
+        Query::Nested(q) => query_needs_scored_execution(&q.query),
+        Query::HasChild(q) => query_needs_scored_execution(&q.query),
+        Query::HasParent(q) => query_needs_scored_execution(&q.query),
         Query::Hybrid(q) => {
             q.queries.iter().any(query_needs_scored_execution)
                 || q.filter
@@ -627,7 +611,7 @@ fn plan_is_stat_free(plan: &Query) -> bool {
 /// without deletions or DLS returns the cached bitset itself.
 ///
 /// Queries whose match set depends on scores or per-hit state (`pinned`, `script_score`, `knn`,
-/// `function_score` with `min_score`, `inner_hits`, ...) run through the scoring executor and the
+/// `function_score` with `min_score`, ...) run through the scoring executor and the
 /// hits are folded into the bitset.
 pub fn execute_query_to_bitset(
     query: &Query,
@@ -13120,9 +13104,6 @@ mod bitset_execution_tests {
         ));
         assert!(needs(
             r#"{"script_score":{"query":{"match_all":{}},"script":{"source":"_score"}}}"#
-        ));
-        assert!(needs(
-            r#"{"nested":{"path":"n","query":{"match_all":{}},"inner_hits":{"name":"h"}}}"#
         ));
     }
 

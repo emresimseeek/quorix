@@ -28,6 +28,7 @@ pub mod indices_ops_handler;
 pub mod ingest;
 pub mod ingest_handler;
 pub mod ingestion_handler;
+mod inner_hits;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub mod ism_live_backend;
 pub mod json_out;

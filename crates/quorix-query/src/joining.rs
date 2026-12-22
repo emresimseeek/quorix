@@ -1,22 +1,16 @@
 //! joining queries & relations:
 //! `nested`, `has_child`, `has_parent`, `parent_id`, join-relation routing validation, and
-//! `inner_hits` extraction with streaming `_source` projection.
+//! `inner_hits` definitions and their candidate documents.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 //! All segment accesses flow through [`SegmentReader`] with `&SecurityContext` so tombstones,
 //! DLS, and FLS are enforced fail-closed at the storage boundary for both parent and child docs.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
 
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{BoxFuture, QuorixError, QuorixResult, SecurityContext, SegmentUlid};
-use quorix_index::{
-    ColumnKind, NO_MORE_DOCS, ScopedDocValues, ScopedIdIndex, SegmentReader, TermMeta,
-};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_index::{ColumnKind, NO_MORE_DOCS, ScopedIdIndex, SegmentReader};
 use quorix_vector::{FilteredSearchParams, RadialConstraint};
 use roaring::RoaringBitmap;
 use sonic_rs::{
@@ -28,16 +22,13 @@ use sonic_rs::{
 use crate::batch::{MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
 use crate::bm25::Bm25Params;
 use crate::dsl::{
-    HasChildQuery, HasParentQuery, InnerHitSort, InnerHitSortOrder, InnerHitSourceFilter,
-    InnerHitsSpec, NestedQuery, NestedScoreMode, ParentIdQuery, Query,
+    HasChildQuery, HasParentQuery, InnerHitsSpec, NestedQuery, NestedScoreMode, ParentIdQuery,
+    Query,
 };
-use crate::exec::{QueryExecOptions, QueryExecutionStats, SearchHit};
+use crate::exec::{QueryExecOptions, QueryExecutionStats};
 
 /// Separator between child relation name and parent document id in OpenSearch join field values.
 pub const JOIN_RELATION_SEPARATOR: char = '#';
-
-/// Maximum nesting depth accepted when projecting inner-hit `_source` JSON.
-const MAX_SOURCE_DEPTH: usize = 128;
 
 // ============================================================================
 // Join relation mapping / routing validation helper
@@ -1378,932 +1369,330 @@ pub(crate) fn eval_parent_id_window(
 }
 
 // ============================================================================
-// `inner_hits` results & streaming `_source` projection
+// `inner_hits` definitions and candidate documents
 // ============================================================================
 
-/// Single inner hit returned inside a joining query parent hit.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InnerHit {
-    /// Segment ordinal within the shard's segment slice.
-    pub segment_index: usize,
-    /// Segment identifier.
-    pub segment_ulid: SegmentUlid,
-    /// Segment-local child/parent document ID.
-    pub doc_id: u32,
-    /// Relevance score of the inner document.
-    pub score: f32,
-    /// Projected `_source` JSON bytes (already filtered by `inner_hits._source`).
-    pub source: Option<Vec<u8>>,
-    /// Position of a nested inner document among the nested documents of its parent.
-    pub nested_offset: Option<u32>,
+/// What an `inner_hits` definition returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InnerHitKind {
+    /// Nested documents under `path`.
+    Nested {
+        /// Nested object path.
+        path: String,
+    },
+    /// Child documents of one relation (`has_child`).
+    HasChild {
+        /// Child relation name.
+        relation: String,
+    },
+    /// The parent document of one relation (`has_parent`).
+    HasParent {
+        /// Parent relation name.
+        relation: String,
+    },
 }
 
-/// Result of an `inner_hits` group attached to a parent search hit.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InnerHitsResult {
-    /// Inner-hits group name.
+/// One `inner_hits` definition found in a query tree.
+#[derive(Debug, Clone)]
+pub struct InnerHitDef {
+    /// Position of the definition in the traversal order; unique inside one query.
+    pub id: usize,
+    /// Name of the group in the response.
     pub name: String,
-    /// Total number of matching inner documents before `from`/`size` slicing.
-    pub total: u64,
-    /// Sliced, sorted inner hits.
-    pub hits: Vec<InnerHit>,
+    /// What the definition returns.
+    pub kind: InnerHitKind,
+    /// The `inner_hits` object.
+    pub spec: InnerHitsSpec,
+    /// `ignore_unmapped` of the owning query.
+    pub ignore_unmapped: bool,
+    /// Query that the inner documents must match.
+    pub query: Query,
+    /// Definitions inside `query`; they run for every hit of this definition.
+    pub children: Vec<InnerHitDef>,
 }
 
-/// Returns `true` if any joining query node in `query` contains `inner_hits`.
-#[must_use]
-pub fn query_has_inner_hits(query: &Query) -> bool {
+/// Joining queries with `inner_hits` that are reachable from `query` the way OpenSearch looks for
+/// them: through `bool` (not `must_not`), `constant_score`, `dis_max`, `boosting`,
+/// `function_score` and `script_score`. A joining query without `inner_hits` hides what is
+/// inside it.
+fn inner_hit_owners<'q>(query: &'q Query, out: &mut Vec<(&'q Query, &'q InnerHitsSpec)>) {
     match query {
-        Query::Nested(q) => q.inner_hits.is_some() || query_has_inner_hits(&q.query),
-        Query::HasChild(q) => q.inner_hits.is_some() || query_has_inner_hits(&q.query),
-        Query::HasParent(q) => q.inner_hits.is_some() || query_has_inner_hits(&q.query),
-        Query::Bool(b) => b
-            .must
-            .iter()
-            .chain(&b.filter)
-            .chain(&b.should)
-            .chain(&b.must_not)
-            .any(query_has_inner_hits),
-        Query::ConstantScore(c) => query_has_inner_hits(&c.filter),
-        Query::Boosting(b) => {
-            query_has_inner_hits(&b.positive) || query_has_inner_hits(&b.negative)
-        }
-        Query::DisMax(d) => d.queries.iter().any(query_has_inner_hits),
-        Query::FunctionScore(f) => query_has_inner_hits(&f.query),
-        Query::ScriptScore(ss) => query_has_inner_hits(&ss.query),
-        Query::Pinned(p) => query_has_inner_hits(&p.organic),
-        _ => false,
-    }
-}
-
-/// Computes `inner_hits` maps parallel to `hits` for `query`.
-///
-/// Each entry is a `name -> InnerHitsResult` map; empty when the hit has no matching inner hits.
-pub fn execute_inner_hits_for_hits(
-    query: &Query,
-    hits: &[SearchHit],
-    segments: &[&dyn SegmentReader],
-    sec: &SecurityContext,
-    analyzers: &AnalyzerRegistry,
-    options: QueryExecOptions,
-) -> QuorixResult<Vec<BTreeMap<String, InnerHitsResult>>> {
-    let mut out = Vec::with_capacity(hits.len());
-    for hit in hits {
-        let mut map = BTreeMap::new();
-        if let Some(segment) = segments.get(hit.segment_index) {
-            collect_inner_hits_for_doc(
-                query,
-                hit.segment_index,
-                *segment,
-                hit.doc_id,
-                sec,
-                analyzers,
-                options.bm25,
-                &mut map,
-            )?;
-        }
-        out.push(map);
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_inner_hits_for_doc(
-    query: &Query,
-    segment_index: usize,
-    segment: &dyn SegmentReader,
-    doc_id: u32,
-    sec: &SecurityContext,
-    analyzers: &AnalyzerRegistry,
-    bm25: Bm25Params,
-    out: &mut BTreeMap<String, InnerHitsResult>,
-) -> QuorixResult<()> {
-    match query {
-        Query::Nested(q) => {
-            if let Some(spec) = &q.inner_hits {
-                let groups = nested_match_groups(q, segment, sec, analyzers, bm25, None)?;
-                if let Some((_, children)) = groups.into_iter().find(|(p, _)| *p == doc_id) {
-                    let name = spec.name.clone().unwrap_or_else(|| q.path.clone());
-                    let res = build_inner_hits_result(
-                        &name,
-                        spec,
-                        segment_index,
-                        segment,
-                        children,
-                        Some(doc_id),
-                        sec,
-                    )?;
-                    out.insert(name, res);
-                }
-            }
-            collect_inner_hits_for_doc(
-                &q.query,
-                segment_index,
-                segment,
-                doc_id,
-                sec,
-                analyzers,
-                bm25,
-                out,
-            )?;
-        }
-        Query::HasChild(q) => {
-            if let Some(spec) = &q.inner_hits {
-                let groups = has_child_match_groups(q, segment, sec, analyzers, bm25, None)?;
-                if let Some((_, children)) = groups.into_iter().find(|(p, _)| *p == doc_id) {
-                    let name = spec.name.clone().unwrap_or_else(|| q.type_name.clone());
-                    let res = build_inner_hits_result(
-                        &name,
-                        spec,
-                        segment_index,
-                        segment,
-                        children,
-                        None,
-                        sec,
-                    )?;
-                    out.insert(name, res);
-                }
-            }
-            collect_inner_hits_for_doc(
-                &q.query,
-                segment_index,
-                segment,
-                doc_id,
-                sec,
-                analyzers,
-                bm25,
-                out,
-            )?;
-        }
-        Query::HasParent(q) => {
-            if let Some(spec) = &q.inner_hits {
-                let matches = has_parent_matches(q, segment, sec, analyzers, bm25, None)?;
-                let parents: Vec<(u32, f32)> = matches
-                    .into_iter()
-                    .filter(|(child, _, _)| *child == doc_id)
-                    .map(|(_, parent, score)| (parent, score))
-                    .collect();
-                if !parents.is_empty() {
-                    let name = spec.name.clone().unwrap_or_else(|| q.parent_type.clone());
-                    let res = build_inner_hits_result(
-                        &name,
-                        spec,
-                        segment_index,
-                        segment,
-                        parents,
-                        None,
-                        sec,
-                    )?;
-                    out.insert(name, res);
-                }
-            }
-            collect_inner_hits_for_doc(
-                &q.query,
-                segment_index,
-                segment,
-                doc_id,
-                sec,
-                analyzers,
-                bm25,
-                out,
-            )?;
-        }
+        Query::Nested(q) => out.extend(q.inner_hits.as_ref().map(|spec| (query, spec))),
+        Query::HasChild(q) => out.extend(q.inner_hits.as_ref().map(|spec| (query, spec))),
+        Query::HasParent(q) => out.extend(q.inner_hits.as_ref().map(|spec| (query, spec))),
         Query::Bool(b) => {
-            for child in b.must.iter().chain(&b.filter).chain(&b.should) {
-                collect_inner_hits_for_doc(
-                    child,
-                    segment_index,
-                    segment,
-                    doc_id,
-                    sec,
-                    analyzers,
-                    bm25,
-                    out,
-                )?;
+            for q in b.filter.iter().chain(&b.must).chain(&b.should) {
+                inner_hit_owners(q, out);
             }
         }
-        Query::ConstantScore(c) => collect_inner_hits_for_doc(
-            &c.filter,
-            segment_index,
-            segment,
-            doc_id,
-            sec,
-            analyzers,
-            bm25,
-            out,
-        )?,
-        Query::Boosting(b) => collect_inner_hits_for_doc(
-            &b.positive,
-            segment_index,
-            segment,
-            doc_id,
-            sec,
-            analyzers,
-            bm25,
-            out,
-        )?,
+        Query::ConstantScore(c) => inner_hit_owners(&c.filter, out),
+        Query::Boosting(b) => {
+            inner_hit_owners(&b.positive, out);
+            inner_hit_owners(&b.negative, out);
+        }
         Query::DisMax(d) => {
-            for child in &d.queries {
-                collect_inner_hits_for_doc(
-                    child,
-                    segment_index,
-                    segment,
-                    doc_id,
-                    sec,
-                    analyzers,
-                    bm25,
-                    out,
-                )?;
+            for q in &d.queries {
+                inner_hit_owners(q, out);
             }
         }
-        Query::FunctionScore(f) => collect_inner_hits_for_doc(
-            &f.query,
-            segment_index,
-            segment,
-            doc_id,
-            sec,
-            analyzers,
-            bm25,
-            out,
-        )?,
-        Query::ScriptScore(ss) => collect_inner_hits_for_doc(
-            &ss.query,
-            segment_index,
-            segment,
-            doc_id,
-            sec,
-            analyzers,
-            bm25,
-            out,
-        )?,
-        Query::Pinned(p) => collect_inner_hits_for_doc(
-            &p.organic,
-            segment_index,
-            segment,
-            doc_id,
-            sec,
-            analyzers,
-            bm25,
-            out,
-        )?,
+        Query::FunctionScore(f) => inner_hit_owners(&f.query, out),
+        Query::ScriptScore(ss) => inner_hit_owners(&ss.query, out),
         _ => {}
     }
-    Ok(())
 }
 
-/// First document of the nested block that ends at the root document `parent`.
-fn nested_block_start(segment: &dyn SegmentReader, sec: &SecurityContext, parent: u32) -> u32 {
-    let Some(bj) = segment.block_join(sec) else {
-        return 0;
-    };
-    bj.parent_bitset(0)
-        .and_then(|pb| parent.checked_sub(1).and_then(|d| pb.prev_set_bit(d)))
-        .map_or(0, |prev_root| prev_root + 1)
+/// Returns `true` if `query` has `inner_hits` that OpenSearch would return.
+#[must_use]
+pub fn query_has_inner_hits(query: &Query) -> bool {
+    let mut owners = Vec::new();
+    inner_hit_owners(query, &mut owners);
+    !owners.is_empty()
 }
 
-fn build_inner_hits_result(
-    name: &str,
-    spec: &InnerHitsSpec,
-    segment_index: usize,
-    segment: &dyn SegmentReader,
-    mut docs: Vec<(u32, f32)>,
-    nested_parent: Option<u32>,
-    sec: &SecurityContext,
-) -> QuorixResult<InnerHitsResult> {
-    let block_start = nested_parent.map(|parent| nested_block_start(segment, sec, parent));
-    let total = docs.len() as u64;
-    if spec.sort.is_empty() {
-        docs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    } else {
-        let sort = spec.sort.clone();
-        // Precompute sort keys once per doc to avoid repeated Doc Values decoding.
-        let mut keyed: Vec<(Vec<SortKey>, u32, f32)> = Vec::with_capacity(docs.len());
-        for (doc_id, score) in docs {
-            let mut keys = Vec::with_capacity(sort.len());
-            for s in &sort {
-                keys.push(extract_sort_key(segment, sec, doc_id, score, s)?);
-            }
-            keyed.push((keys, doc_id, score));
-        }
-        keyed.sort_by(|a, b| {
-            for ((ka, kb), s) in a.0.iter().zip(&b.0).zip(&sort) {
-                let ord = ka.cmp(kb);
-                let ord = match s.order {
-                    InnerHitSortOrder::Asc => ord,
-                    InnerHitSortOrder::Desc => ord.reverse(),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.1.cmp(&b.1)
-        });
-        docs = keyed.into_iter().map(|(_, d, s)| (d, s)).collect();
-    }
-
-    let start = spec.from.min(docs.len());
-    let end = start.saturating_add(spec.size).min(docs.len());
-    let page = &docs[start..end];
-
-    let sources: Vec<Option<Vec<u8>>> = if spec.source.enabled {
-        let ids: Vec<u32> = page.iter().map(|(d, _)| *d).collect();
-        if ids.is_empty() {
-            Vec::new()
-        } else {
-            let raw = poll_ready(segment.fetch_stored_sources(&ids, sec))?;
-            let mut projected = Vec::with_capacity(raw.len());
-            for item in raw {
-                match item {
-                    Some(bytes) => {
-                        let projected_bytes = project_source_bytes(&bytes, &spec.source)?;
-                        projected.push(Some(projected_bytes));
-                    }
-                    None => projected.push(None),
-                }
-            }
-            projected
-        }
-    } else {
-        vec![None; page.len()]
-    };
-
-    let mut hits = Vec::with_capacity(page.len());
-    let ulid = segment.segment_ulid();
-    for ((doc_id, score), source) in page.iter().zip(sources) {
-        hits.push(InnerHit {
-            segment_index,
-            segment_ulid: ulid,
-            doc_id: *doc_id,
-            score: *score,
-            source,
-            nested_offset: block_start.map(|start| doc_id.saturating_sub(start)),
-        });
-    }
-    Ok(InnerHitsResult {
-        name: name.to_owned(),
-        total,
-        hits,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum SortKey {
-    Missing,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    Str(String),
-}
-
-impl SortKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Missing, Self::Missing) => Ordering::Equal,
-            (Self::Missing, _) => Ordering::Greater,
-            (_, Self::Missing) => Ordering::Less,
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            (Self::Int(a), Self::Int(b)) => a.cmp(b),
-            (Self::Int(a), Self::Uint(b)) => (*a).cmp(&(*b as i64)),
-            (Self::Uint(a), Self::Int(b)) => (*a as i64).cmp(b),
-            (Self::Uint(a), Self::Uint(b)) => a.cmp(b),
-            (Self::Int(a), Self::Float(b)) => (*a as f64).total_cmp(b),
-            (Self::Float(a), Self::Int(b)) => a.total_cmp(&(*b as f64)),
-            (Self::Uint(a), Self::Float(b)) => (*a as f64).total_cmp(b),
-            (Self::Float(a), Self::Uint(b)) => a.total_cmp(&(*b as f64)),
-            (Self::Float(a), Self::Float(b)) => a.total_cmp(b),
-            (Self::Str(a), Self::Str(b)) => a.cmp(b),
-            (Self::Str(_), _) => Ordering::Greater,
-            (_, Self::Str(_)) => Ordering::Less,
-            _ => Ordering::Equal,
-        }
-    }
-}
-
-fn extract_sort_key(
-    segment: &dyn SegmentReader,
-    sec: &SecurityContext,
-    doc_id: u32,
-    score: f32,
-    spec: &InnerHitSort,
-) -> QuorixResult<SortKey> {
-    match spec.field.as_str() {
-        "_score" => Ok(SortKey::Float(f64::from(score))),
-        "_doc" | "_id" => Ok(SortKey::Uint(u64::from(doc_id))),
-        field => {
-            let Some(fid) = segment.field_id_by_name(field, sec) else {
-                return Ok(SortKey::Missing);
-            };
-            let Some(dv) = segment.doc_values(fid, sec) else {
-                return Ok(SortKey::Missing);
-            };
-            match dv.raw_column_kind() {
-                ColumnKind::NumericI64 | ColumnKind::DateMillis => {
-                    let vals = dv.iter_doc_values_i64(doc_id).map_err(dv_err)?;
-                    let list: Vec<i64> = vals.collect();
-                    Ok(list
-                        .into_iter()
-                        .min()
-                        .map_or(SortKey::Missing, SortKey::Int))
-                }
-                ColumnKind::NumericU64 => {
-                    let vals = dv.iter_doc_values_u64(doc_id).map_err(dv_err)?;
-                    let list: Vec<u64> = vals.collect();
-                    Ok(list
-                        .into_iter()
-                        .min()
-                        .map_or(SortKey::Missing, SortKey::Uint))
-                }
-                ColumnKind::NumericF64 => {
-                    let vals = dv.iter_doc_values_f64(doc_id).map_err(dv_err)?;
-                    let list: Vec<f64> = vals.collect();
-                    Ok(list
-                        .into_iter()
-                        .min_by(|a, b| a.total_cmp(b))
-                        .map_or(SortKey::Missing, SortKey::Float))
-                }
-                ColumnKind::Boolean => {
-                    let vals = dv.iter_doc_values_bool(doc_id).map_err(dv_err)?;
-                    Ok(vals
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .min()
-                        .map_or(SortKey::Missing, SortKey::Bool))
-                }
-                ColumnKind::SortedKeyword => {
-                    let terms = dv.doc_terms(doc_id).map_err(dv_err)?;
-                    Ok(terms
-                        .into_iter()
-                        .filter_map(|t| String::from_utf8(t).ok())
-                        .min()
-                        .map_or(SortKey::Missing, SortKey::Str))
-                }
-            }
-        }
-    }
-}
-
-fn dv_err(err: quorix_index::DocValuesError) -> QuorixError {
-    QuorixError::IllegalArgument {
-        reason: format!("failed to read doc values for inner_hits sort: {err}"),
-    }
-}
-
-fn poll_ready<'a, T>(mut fut: BoxFuture<'a, QuorixResult<T>>) -> QuorixResult<T> {
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    match Pin::new(&mut fut).as_mut().poll(&mut cx) {
-        Poll::Ready(res) => res,
-        Poll::Pending => Err(QuorixError::Internal {
-            reason: "inner_hits stored-source fetch did not complete synchronously".to_owned(),
-            caused_by: None,
-        }),
-    }
-}
-
-// ============================================================================
-// Zero-DOM streaming `_source` projector for `inner_hits._source`
-// ============================================================================
-
-fn project_source_bytes(raw: &[u8], filter: &InnerHitSourceFilter) -> QuorixResult<Vec<u8>> {
-    let no_includes =
-        filter.includes.is_empty() || filter.includes.iter().any(|p| p == "*" || p == "**");
-    if no_includes && filter.excludes.is_empty() {
-        return Ok(raw.to_vec());
-    }
-    if raw.is_empty() {
-        return Ok(b"{}".to_vec());
-    }
-    let mut p = Parser::new(Read::from(raw));
-    let Some(first) = p.skip_space_peek() else {
-        return Ok(b"{}".to_vec());
-    };
-    if first != b'{' {
-        if no_includes && filter.excludes.is_empty() {
-            return Ok(raw.to_vec());
-        }
-        return Ok(b"{}".to_vec());
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    let mut key_buf = Vec::with_capacity(64);
-    let mut path = String::with_capacity(64);
-    let kept = project_object(&mut p, raw, &mut key_buf, &mut path, filter, 0, &mut out)?;
-    if !kept && out.is_empty() {
-        out.extend_from_slice(b"{}");
-    }
-    Ok(out)
-}
-
-fn project_object(
-    parser: &mut Parser<Read<'_>>,
-    raw: &[u8],
-    key_buf: &mut Vec<u8>,
-    path: &mut String,
-    filter: &InnerHitSourceFilter,
-    depth: usize,
-    out: &mut Vec<u8>,
-) -> QuorixResult<bool> {
-    if depth > MAX_SOURCE_DEPTH {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("_source JSON nesting exceeds maximum depth {MAX_SOURCE_DEPTH}"),
-        });
-    }
-    parser
-        .skip_space()
-        .filter(|b| *b == b'{')
-        .ok_or_else(|| QuorixError::Parsing {
-            reason: "expected `{` in stored _source".to_owned(),
-            line: None,
-            col: None,
-            caused_by: None,
-        })?;
-    let start_len = out.len();
-    out.push(b'{');
-    let mut wrote_any = false;
-    let mut first = true;
-    loop {
-        let Some(next) = parser.skip_space_peek() else {
-            return Err(QuorixError::Parsing {
-                reason: "unexpected EOF in stored _source".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        };
-        if next == b'}' {
-            let _ = parser.skip_space();
-            break;
-        }
-        if !first {
-            if next != b',' {
-                return Err(QuorixError::Parsing {
-                    reason: format!("expected `,` in stored _source at byte {}", parser.offset()),
-                    line: None,
-                    col: None,
-                    caused_by: None,
-                });
-            }
-            let _ = parser.skip_space();
-        }
-        first = false;
-        let Some(quote) = parser.skip_space() else {
-            return Err(QuorixError::Parsing {
-                reason: "unexpected EOF in stored _source key".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        };
-        if quote != b'"' {
-            return Err(QuorixError::Parsing {
-                reason: format!(
-                    "expected key string in stored _source at byte {}",
-                    parser.offset()
+/// Collects the `inner_hits` definitions of `query`: those at the top level of the query tree
+/// and, below each of them, the ones inside its inner query. Two definitions of one level must
+/// not share a name.
+pub fn extract_inner_hit_defs(query: &Query) -> QuorixResult<Vec<InnerHitDef>> {
+    fn collect(query: &Query, counter: &mut usize) -> QuorixResult<Vec<InnerHitDef>> {
+        let mut owners = Vec::new();
+        inner_hit_owners(query, &mut owners);
+        let mut defs: Vec<InnerHitDef> = Vec::with_capacity(owners.len());
+        for (owner, spec) in owners {
+            let (kind, inner, ignore_unmapped, default_name) = match owner {
+                Query::Nested(q) => (
+                    InnerHitKind::Nested {
+                        path: q.path.clone(),
+                    },
+                    q.query.as_ref(),
+                    q.ignore_unmapped,
+                    q.path.as_str(),
                 ),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        }
-        key_buf.clear();
-        let key_ref = parser
-            .parse_str(key_buf)
-            .map_err(|e| QuorixError::Parsing {
-                reason: format!("invalid stored _source key: {e}"),
-                line: None,
-                col: None,
-                caused_by: None,
-            })?;
-        let key = match key_ref {
-            Reference::Borrowed(s) => s.to_owned(),
-            Reference::Copied(s) => s.to_owned(),
-        };
-        let Some(colon) = parser.skip_space() else {
-            return Err(QuorixError::Parsing {
-                reason: "unexpected EOF in stored _source".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        };
-        if colon != b':' {
-            return Err(QuorixError::Parsing {
-                reason: format!("expected `:` in stored _source at byte {}", parser.offset()),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        }
-        let prev_len = path.len();
-        if !path.is_empty() {
-            path.push('.');
-        }
-        path.push_str(&key);
-
-        let excluded = filter.excludes.iter().any(|pat| path_excluded(pat, path));
-        let includes_empty = filter.includes.is_empty();
-        let exact_include =
-            includes_empty || filter.includes.iter().any(|pat| wildcard_match(pat, path));
-        let may_descend = includes_empty
-            || filter
-                .includes
-                .iter()
-                .any(|pat| wildcard_match(pat, path) || pattern_can_match_descendant(pat, path));
-        let Some(val_byte) = parser.skip_space_peek() else {
-            return Err(QuorixError::Parsing {
-                reason: "unexpected EOF in stored _source".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        };
-        if excluded || (!exact_include && !may_descend) {
-            parser.skip_one(true).map_err(|e| QuorixError::Parsing {
-                reason: format!("invalid stored _source value: {e}"),
-                line: None,
-                col: None,
-                caused_by: None,
-            })?;
-            path.truncate(prev_len);
-            continue;
-        }
-
-        let mut val_buf = Vec::new();
-        let mut emitted = false;
-        match val_byte {
-            b'{' => {
-                if exact_include && !has_active_descendant_rule(filter, path) {
-                    let (slice, _) = parser.skip_one(true).map_err(|e| QuorixError::Parsing {
-                        reason: format!("invalid stored _source object: {e}"),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    })?;
-                    val_buf.extend_from_slice(slice);
-                    emitted = true;
-                } else {
-                    emitted = project_object(
-                        parser,
-                        raw,
-                        key_buf,
-                        path,
-                        filter,
-                        depth + 1,
-                        &mut val_buf,
-                    )?;
-                }
-            }
-            b'[' => {
-                emitted = project_array(
-                    parser,
-                    raw,
-                    key_buf,
-                    path,
-                    filter,
-                    depth + 1,
-                    exact_include,
-                    &mut val_buf,
-                )?;
-            }
-            _ => {
-                if exact_include {
-                    let (slice, _) = parser.skip_one(true).map_err(|e| QuorixError::Parsing {
-                        reason: format!("invalid stored _source scalar: {e}"),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    })?;
-                    val_buf.extend_from_slice(slice);
-                    emitted = true;
-                } else {
-                    parser.skip_one(true).map_err(|e| QuorixError::Parsing {
-                        reason: format!("invalid stored _source scalar: {e}"),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    })?;
-                }
-            }
-        }
-        if emitted {
-            if wrote_any {
-                out.push(b',');
-            }
-            write_json_string(&key, out);
-            out.push(b':');
-            out.extend_from_slice(&val_buf);
-            wrote_any = true;
-        }
-        path.truncate(prev_len);
-    }
-    if wrote_any || depth == 0 {
-        out.push(b'}');
-        Ok(wrote_any || depth == 0)
-    } else {
-        out.truncate(start_len);
-        Ok(false)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn project_array(
-    parser: &mut Parser<Read<'_>>,
-    raw: &[u8],
-    key_buf: &mut Vec<u8>,
-    path: &mut String,
-    filter: &InnerHitSourceFilter,
-    depth: usize,
-    allow_scalars: bool,
-    out: &mut Vec<u8>,
-) -> QuorixResult<bool> {
-    if depth > MAX_SOURCE_DEPTH {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("_source JSON nesting exceeds maximum depth {MAX_SOURCE_DEPTH}"),
-        });
-    }
-    parser
-        .skip_space()
-        .filter(|b| *b == b'[')
-        .ok_or_else(|| QuorixError::Parsing {
-            reason: "expected `[` in stored _source".to_owned(),
-            line: None,
-            col: None,
-            caused_by: None,
-        })?;
-    let start_len = out.len();
-    out.push(b'[');
-    let mut wrote_any = false;
-    let mut first = true;
-    loop {
-        let Some(next) = parser.skip_space_peek() else {
-            return Err(QuorixError::Parsing {
-                reason: "unexpected EOF in stored _source array".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        };
-        if next == b']' {
-            let _ = parser.skip_space();
-            break;
-        }
-        if !first {
-            if next != b',' {
-                return Err(QuorixError::Parsing {
-                    reason: format!(
-                        "expected `,` in stored _source array at byte {}",
-                        parser.offset()
-                    ),
-                    line: None,
-                    col: None,
-                    caused_by: None,
+                Query::HasChild(q) => (
+                    InnerHitKind::HasChild {
+                        relation: q.type_name.clone(),
+                    },
+                    q.query.as_ref(),
+                    q.ignore_unmapped,
+                    q.type_name.as_str(),
+                ),
+                Query::HasParent(q) => (
+                    InnerHitKind::HasParent {
+                        relation: q.parent_type.clone(),
+                    },
+                    q.query.as_ref(),
+                    q.ignore_unmapped,
+                    q.parent_type.as_str(),
+                ),
+                _ => continue,
+            };
+            let name = spec.name.clone().unwrap_or_else(|| default_name.to_owned());
+            if defs.iter().any(|d| d.name == name) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("[inner_hits] already contains an entry for key [{name}]"),
                 });
             }
-            let _ = parser.skip_space();
-        }
-        first = false;
-        let Some(elem_byte) = parser.skip_space_peek() else {
-            return Err(QuorixError::Parsing {
-                reason: "unexpected EOF in stored _source array".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
+            let id = *counter;
+            *counter += 1;
+            defs.push(InnerHitDef {
+                id,
+                name,
+                kind,
+                spec: spec.clone(),
+                ignore_unmapped,
+                query: inner.clone(),
+                children: collect(inner, counter)?,
             });
+        }
+        Ok(defs)
+    }
+    collect(query, &mut 0)
+}
+
+/// Documents that can be returned by one `inner_hits` definition in one segment, by the hit they
+/// belong to.
+pub struct PreparedInnerHit<'a> {
+    segment: &'a dyn SegmentReader,
+    sec: &'a SecurityContext,
+    by_hit: HashMap<u32, Vec<(u32, f32)>>,
+    /// Parent id of every child document (`has_child` only).
+    routing: HashMap<u32, String>,
+    depth: usize,
+}
+
+impl<'a> PreparedInnerHit<'a> {
+    /// Evaluates the inner query of `def` on `segment`.
+    pub fn new(
+        def: &InnerHitDef,
+        segment: &'a dyn SegmentReader,
+        sec: &'a SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        bm25: Bm25Params,
+    ) -> QuorixResult<Self> {
+        let mut prepared = Self {
+            segment,
+            sec,
+            by_hit: HashMap::new(),
+            routing: HashMap::new(),
+            depth: 0,
         };
-        let mut elem_buf = Vec::new();
-        let keep = match elem_byte {
-            b'{' => project_object(parser, raw, key_buf, path, filter, depth + 1, &mut elem_buf)?,
-            b'[' => project_array(
-                parser,
-                raw,
-                key_buf,
-                path,
-                filter,
-                depth + 1,
-                allow_scalars,
-                &mut elem_buf,
-            )?,
-            _ => {
-                if allow_scalars {
-                    let (slice, _) = parser.skip_one(true).map_err(|e| QuorixError::Parsing {
-                        reason: format!("invalid stored _source array element: {e}"),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    })?;
-                    elem_buf.extend_from_slice(slice);
-                    true
+        match &def.kind {
+            InnerHitKind::Nested { path } => {
+                let nested = NestedQuery {
+                    path: path.clone(),
+                    query: Box::new(def.query.clone()),
+                    score_mode: NestedScoreMode::None,
+                    ignore_unmapped: true,
+                    inner_hits: Some(def.spec.clone()),
+                    boost: 1.0,
+                };
+                prepared.depth = nested_level_for_path(path);
+                // Documents of other nested paths sit in the same blocks; the documents that have
+                // fields under `path` are the ones of this path.
+                let on_path: HashSet<u32> = if matches!(def.query, Query::Knn(_)) {
+                    HashSet::new()
                 } else {
-                    parser.skip_one(true).map_err(|e| QuorixError::Parsing {
-                        reason: format!("invalid stored _source array element: {e}"),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    })?;
-                    false
+                    eval_inner_query(
+                        segment,
+                        &Query::Exists(crate::dsl::ExistsQuery {
+                            field: path.clone(),
+                            boost: 1.0,
+                        }),
+                        sec,
+                        analyzers,
+                        bm25,
+                        None,
+                    )?
+                    .into_iter()
+                    .map(|(doc, _)| doc)
+                    .collect()
+                };
+                for (parent, children) in
+                    nested_match_groups_mode(&nested, segment, sec, analyzers, bm25, false, None)?
+                {
+                    let children: Vec<(u32, f32)> = children
+                        .into_iter()
+                        .filter(|(doc, _)| on_path.is_empty() || on_path.contains(doc))
+                        .collect();
+                    if !children.is_empty() {
+                        prepared.by_hit.insert(parent, children);
+                    }
                 }
             }
+            InnerHitKind::HasChild { relation } => {
+                let has_child = HasChildQuery {
+                    type_name: relation.clone(),
+                    query: Box::new(def.query.clone()),
+                    score_mode: NestedScoreMode::None,
+                    min_children: 0,
+                    max_children: None,
+                    ignore_unmapped: true,
+                    inner_hits: None,
+                    boost: 1.0,
+                };
+                prepared.by_hit =
+                    has_child_match_groups(&has_child, segment, sec, analyzers, bm25, None)?
+                        .into_iter()
+                        .collect();
+                let join_state = load_join_state(segment, sec)?;
+                for (doc, raw) in join_state.values {
+                    if let Some(JoinFieldValue::Child { parent_id, .. }) =
+                        parse_join_field_value(&raw)
+                    {
+                        prepared.routing.insert(doc, parent_id.to_owned());
+                    }
+                }
+            }
+            InnerHitKind::HasParent { relation } => {
+                let has_parent = HasParentQuery {
+                    parent_type: relation.clone(),
+                    query: Box::new(def.query.clone()),
+                    score: false,
+                    ignore_unmapped: true,
+                    inner_hits: None,
+                    boost: 1.0,
+                };
+                for (child, parent, score) in
+                    has_parent_matches(&has_parent, segment, sec, analyzers, bm25, None)?
+                {
+                    prepared
+                        .by_hit
+                        .entry(child)
+                        .or_default()
+                        .push((parent, score));
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Inner documents that belong to the hit document `doc`, with their scores.
+    #[must_use]
+    pub fn candidates(&self, doc: u32) -> &[(u32, f32)] {
+        self.by_hit.get(&doc).map_or(&[], Vec::as_slice)
+    }
+
+    /// `_routing` of a child document: the id of its parent.
+    #[must_use]
+    pub fn routing(&self, doc: u32) -> Option<&str> {
+        self.routing.get(&doc).map(String::as_str)
+    }
+
+    /// Position of the nested document `doc` at every nesting level, outermost first.
+    #[must_use]
+    pub fn nested_offsets(&self, doc: u32) -> Vec<u32> {
+        nested_offsets(self.segment, self.sec, doc, self.depth)
+    }
+}
+
+/// Position of the nested document `doc` among the nested documents next to it, for each of the
+/// `depth + 1` nesting levels that lead to it (outermost first).
+#[must_use]
+pub fn nested_offsets(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    doc: u32,
+    depth: usize,
+) -> Vec<u32> {
+    let mut offsets = vec![0_u32; depth + 1];
+    let Some(bj) = segment.block_join(sec) else {
+        return offsets;
+    };
+    let levels = bj.level_count();
+    // Nesting level of a document below the root: a parent of level `k` sits below level `k - 1`,
+    // any other document below the closest parent that follows it.
+    let depth_of = |d: u32| -> usize {
+        if let Some(own) =
+            (1..levels).find(|&k| bj.parent_bitset(k).is_some_and(|pb| pb.is_parent(d)))
+        {
+            return own - 1;
+        }
+        (0..levels)
+            .filter_map(|k| {
+                bj.parent_bitset(k)
+                    .and_then(|pb| pb.next_set_bit(d.saturating_add(1)))
+                    .map(|p| (p, k))
+            })
+            .min()
+            .map_or(0, |(_, k)| k)
+    };
+    let root_start = bj
+        .parent_bitset(0)
+        .and_then(|pb| doc.checked_sub(1).and_then(|d| pb.prev_set_bit(d)))
+        .map_or(0, |root| root + 1);
+    let mut current = doc;
+    for level in (0..=depth).rev() {
+        let Some(pb) = bj.parent_bitset(level) else {
+            break;
         };
-        if keep {
-            if wrote_any {
-                out.push(b',');
-            }
-            out.extend_from_slice(&elem_buf);
-            wrote_any = true;
-        }
+        let start = current
+            .checked_sub(1)
+            .and_then(|d| pb.prev_set_bit(d))
+            .map_or(root_start, |prev| (prev + 1).max(root_start));
+        offsets[level] = (start..current).filter(|&d| depth_of(d) == level).count() as u32;
+        let Some(parent) = pb.next_set_bit(current) else {
+            break;
+        };
+        current = parent;
     }
-    if wrote_any || allow_scalars {
-        out.push(b']');
-        Ok(true)
-    } else {
-        out.truncate(start_len);
-        Ok(false)
-    }
+    offsets
 }
-
-fn has_active_descendant_rule(filter: &InnerHitSourceFilter, path: &str) -> bool {
-    let prefix = format!("{path}.");
-    filter
-        .includes
-        .iter()
-        .any(|p| p.starts_with(&prefix) || p.contains('*'))
-        || filter
-            .excludes
-            .iter()
-            .any(|p| p.starts_with(&prefix) || p.contains('*'))
-}
-
-fn path_excluded(pattern: &str, path: &str) -> bool {
-    if wildcard_match(pattern, path) {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix(pattern)
-        && rest.starts_with('.')
-    {
-        return true;
-    }
-    false
-}
-
-fn pattern_can_match_descendant(pattern: &str, path: &str) -> bool {
-    if pattern.starts_with(path) {
-        return true;
-    }
-    if let Some(star) = pattern.find('*') {
-        let prefix = &pattern[..star];
-        return path.starts_with(prefix) || prefix.starts_with(path);
-    }
-    false
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut mark = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn write_json_string(s: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
-    for c in s.chars() {
-        match c {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
-}
-
-// Keep imports used in doc comments / future extensions warning-free.
-#[allow(dead_code)]
-fn _keep_types(_q: &HasChildQuery, _m: Bm25Params, _t: &TermMeta, _s: &ScopedDocValues<'_>) {}

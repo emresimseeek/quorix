@@ -1462,7 +1462,7 @@ impl SearchScope {
 
     /// Segments with the document positions of the hits that belong to them, one entry per target
     /// that has hits: target position, and per hit its position in `hits`, segment and document.
-    fn hits_by_target(
+    pub(crate) fn hits_by_target(
         &self,
         hits: &[quorix_search::SearchHitDocument],
     ) -> BTreeMap<usize, Vec<(usize, usize, u32)>> {
@@ -8120,6 +8120,7 @@ impl SingleNodeEngine {
             }
         }
         annotate_scaled_float_sorts(&mut req.sort, &mapping);
+        convert_sort_missing(&mut req.sort, &mapping);
         if let Some(field) = &mut req.collapse {
             *field = resolve_field_alias(&mapping, field)?.to_owned();
         }
@@ -8611,118 +8612,6 @@ impl SingleNodeEngine {
             .get(hit.segment_index)?
             .id_primary_index(sec)
             .lookup(&hit.id)
-    }
-
-    /// Populates `hit_extras[idx]["inner_hits"]` for `nested` queries that specify `inner_hits`.
-    pub fn populate_inner_hits(
-        &self,
-        scope: &SearchScope,
-        query: &Query,
-        result: &mut EngineSearchResult,
-        sec: &SecurityContext,
-    ) -> QuorixResult<()> {
-        if !quorix_query::joining::query_has_inner_hits(query) || result.response.hits.is_empty() {
-            return Ok(());
-        }
-        let analyzers = self.analyzers_for_targets(&scope.indices);
-        let options = quorix_query::QueryExecOptions::default();
-
-        for (target, group) in scope.hits_by_target(&result.response.hits) {
-            let (Some(idx_name), Some(shard)) =
-                (scope.indices.get(target), scope.snapshot.shards.get(target))
-            else {
-                continue;
-            };
-            let mapping = shard.mapping_snapshot.load();
-            let mut rewritten_q = rewrite_query_for_index(query, &mapping)?;
-            strip_nested_inner_hits_source_prefix(&mut rewritten_q);
-            let range = scope.segment_range(target);
-            let seg_refs: Vec<&dyn SegmentReader> = scope.snapshot.segments[range.clone()]
-                .iter()
-                .map(|s| s.as_ref())
-                .collect();
-
-            let mut resolved_hits = Vec::with_capacity(group.len());
-            let mut hit_positions = Vec::with_capacity(group.len());
-            let mut parent_ids = Vec::with_capacity(group.len());
-            for (hit_pos, segment, doc_id) in group {
-                let hit = &result.response.hits[hit_pos];
-                resolved_hits.push(quorix_query::SearchHit {
-                    segment_index: segment - range.start,
-                    segment_ulid: scope.snapshot.segments[segment].segment_ulid(),
-                    doc_id,
-                    score: hit.score.unwrap_or(1.0),
-                });
-                hit_positions.push(hit_pos);
-                parent_ids.push(hit.id.clone());
-            }
-            let inner_maps = quorix_query::joining::execute_inner_hits_for_hits(
-                &rewritten_q,
-                &resolved_hits,
-                &seg_refs,
-                sec,
-                &analyzers,
-                options,
-            )?;
-            for ((hit_pos, parent_id), imap) in
-                hit_positions.into_iter().zip(parent_ids).zip(inner_maps)
-            {
-                if imap.is_empty() {
-                    continue;
-                }
-                let mut ih_obj = serde_json::Map::new();
-                for (group_name, ih_res) in imap {
-                    let mut max_score: Option<f32> = None;
-                    let mut hit_vals = Vec::with_capacity(ih_res.hits.len());
-                    for (offset_idx, ih) in ih_res.hits.iter().enumerate() {
-                        max_score = Some(max_score.map_or(ih.score, |m| m.max(ih.score)));
-                        let src_val = ih.source.as_ref().and_then(|bytes| {
-                            serde_json::from_slice::<serde_json::Value>(bytes).ok()
-                        });
-                        let mut entry = serde_json::Map::new();
-                        entry.insert(
-                            "_index".to_owned(),
-                            serde_json::Value::String(idx_name.clone()),
-                        );
-                        entry.insert(
-                            "_id".to_owned(),
-                            serde_json::Value::String(parent_id.clone()),
-                        );
-                        entry.insert(
-                            "_nested".to_owned(),
-                            serde_json::json!({
-                                "field": group_name,
-                                "offset": ih.nested_offset.map_or(offset_idx, |o| o as usize)
-                            }),
-                        );
-                        entry.insert("_score".to_owned(), serde_json::json!(ih.score));
-                        if let Some(src) = src_val {
-                            entry.insert("_source".to_owned(), src);
-                        }
-                        hit_vals.push(serde_json::Value::Object(entry));
-                    }
-                    ih_obj.insert(
-                        group_name,
-                        serde_json::json!({
-                            "hits": {
-                                "total": {
-                                    "value": ih_res.total,
-                                    "relation": "eq"
-                                },
-                                "max_score": max_score,
-                                "hits": hit_vals
-                            }
-                        }),
-                    );
-                }
-                if result.hit_extras.len() <= hit_pos {
-                    result.hit_extras.resize_with(hit_pos + 1, || None);
-                }
-                let map = result.hit_extras[hit_pos].get_or_insert_with(serde_json::Map::new);
-                map.insert("inner_hits".to_owned(), serde_json::Value::Object(ih_obj));
-            }
-        }
-        Ok(())
     }
 
     /// Returns the first `limit` matching document `_id`s in segment `doc_id` order
@@ -9265,7 +9154,37 @@ impl SingleNodeEngine {
                         Some(FieldType::FlatObject) => {
                             return Err(flat_object_root_doc_values_error(name));
                         }
-                        Some(_) => {}
+                        Some(kind) => {
+                            let numeric = matches!(
+                                kind,
+                                FieldType::Long
+                                    | FieldType::Integer
+                                    | FieldType::Short
+                                    | FieldType::Byte
+                                    | FieldType::Double
+                                    | FieldType::Float
+                                    | FieldType::HalfFloat
+                                    | FieldType::ScaledFloat
+                                    | FieldType::UnsignedLong
+                                    | FieldType::Date
+                                    | FieldType::DateNanos
+                                    | FieldType::Boolean
+                            );
+                            if !numeric
+                                && matches!(
+                                    spec.mode,
+                                    quorix_search::SortMode::Sum
+                                        | quorix_search::SortMode::Avg
+                                        | quorix_search::SortMode::Median
+                                )
+                            {
+                                return Err(QuorixError::IllegalArgument {
+                                    reason:
+                                        "we only support AVG, MEDIAN and SUM on number based fields"
+                                            .to_owned(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -10868,7 +10787,10 @@ fn split_nested_document_json(
     (parent_json, children)
 }
 
-fn lookup_mapping_field<'a>(mapping: &'a IndexMapping, path: &str) -> Option<&'a FieldMapping> {
+pub(crate) fn lookup_mapping_field<'a>(
+    mapping: &'a IndexMapping,
+    path: &str,
+) -> Option<&'a FieldMapping> {
     let mut parts = path.split('.');
     let first = parts.next()?;
     let mut cur = mapping.fields.get(first)?;
@@ -11025,13 +10947,36 @@ fn alias_field_targets(mapping: &IndexMapping) -> BTreeMap<String, String> {
 
 /// Records the mapped `scaling_factor` on every sort clause over a `scaled_float` field so the
 /// search layer can exchange its sort values and `search_after` cursors as decoded doubles.
-fn annotate_scaled_float_sorts(sort: &mut [quorix_search::SortSpec], mapping: &IndexMapping) {
+pub(crate) fn annotate_scaled_float_sorts(
+    sort: &mut [quorix_search::SortSpec],
+    mapping: &IndexMapping,
+) {
     for spec in sort {
         if let quorix_search::SortField::Field(name) = &spec.field
             && let Some(f) = lookup_mapping_field(mapping, name)
             && f.field_type == FieldType::ScaledFloat
         {
             spec.scaled_float_factor = Some(f.scaling_factor.unwrap_or(1.0));
+        }
+    }
+}
+
+/// Turns the `missing` value of a sort over a `date` field into epoch milliseconds, the way the
+/// field reads its own values.
+pub(crate) fn convert_sort_missing(sort: &mut [quorix_search::SortSpec], mapping: &IndexMapping) {
+    for spec in sort {
+        let quorix_search::SortField::Field(name) = &spec.field else {
+            continue;
+        };
+        let quorix_search::SortMissing::Custom(quorix_search::SortValue::Keyword(text)) =
+            &spec.missing
+        else {
+            continue;
+        };
+        if lookup_mapping_field(mapping, name).is_some_and(|f| f.field_type == FieldType::Date)
+            && let Some(ms) = quorix_index::mapping::date::parse_explicit_date_str(text)
+        {
+            spec.missing = quorix_search::SortMissing::Custom(quorix_search::SortValue::I64(ms));
         }
     }
 }
@@ -11724,56 +11669,6 @@ fn evaluate_derived_query_ids(
         }
     }
     Ok(matching_ids)
-}
-
-/// Strips the `<nested.path>.` prefix from `inner_hits._source` include/exclude patterns so
-/// child `_source` projection matches the unwrapped nested child document JSON.
-fn strip_nested_inner_hits_source_prefix(query: &mut Query) {
-    match query {
-        Query::Nested(n) => {
-            if let Some(spec) = &mut n.inner_hits {
-                let prefix = format!("{}.", n.path);
-                for pat in &mut spec.source.includes {
-                    if let Some(rest) = pat.strip_prefix(&prefix) {
-                        *pat = rest.to_owned();
-                    }
-                }
-                for pat in &mut spec.source.excludes {
-                    if let Some(rest) = pat.strip_prefix(&prefix) {
-                        *pat = rest.to_owned();
-                    }
-                }
-            }
-            strip_nested_inner_hits_source_prefix(&mut n.query);
-        }
-        Query::HasChild(q) => strip_nested_inner_hits_source_prefix(&mut q.query),
-        Query::HasParent(q) => strip_nested_inner_hits_source_prefix(&mut q.query),
-        Query::Bool(b) => {
-            for q in b
-                .must
-                .iter_mut()
-                .chain(b.filter.iter_mut())
-                .chain(b.should.iter_mut())
-                .chain(b.must_not.iter_mut())
-            {
-                strip_nested_inner_hits_source_prefix(q);
-            }
-        }
-        Query::ConstantScore(c) => strip_nested_inner_hits_source_prefix(&mut c.filter),
-        Query::Boosting(b) => {
-            strip_nested_inner_hits_source_prefix(&mut b.positive);
-            strip_nested_inner_hits_source_prefix(&mut b.negative);
-        }
-        Query::DisMax(d) => {
-            for q in &mut d.queries {
-                strip_nested_inner_hits_source_prefix(q);
-            }
-        }
-        Query::FunctionScore(f) => strip_nested_inner_hits_source_prefix(&mut f.query),
-        Query::ScriptScore(s) => strip_nested_inner_hits_source_prefix(&mut s.query),
-        Query::Pinned(p) => strip_nested_inner_hits_source_prefix(&mut p.organic),
-        _ => {}
-    }
 }
 
 /// Encodes `scaled_float` literals inside the queries of `filter` / `filters`

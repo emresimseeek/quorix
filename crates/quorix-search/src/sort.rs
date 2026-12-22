@@ -343,6 +343,70 @@ pub fn is_after_cursor(
     false
 }
 
+/// Reduces the values of one document to the sort key of `mode`, rounding like OpenSearch does
+/// for integer columns.
+fn reduce_i64(vals: &mut [i64], mode: SortMode) -> Option<i64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let round_half_up = |x: f64| (x + 0.5).floor() as i64;
+    match mode {
+        SortMode::Min => vals.iter().copied().min(),
+        SortMode::Max => vals.iter().copied().max(),
+        SortMode::Sum => Some(vals.iter().fold(0_i64, |acc, &v| acc.wrapping_add(v))),
+        SortMode::Avg => {
+            let total = vals.iter().fold(0_i64, |acc, &v| acc.wrapping_add(v));
+            Some(if vals.len() > 1 {
+                round_half_up(total as f64 / vals.len() as f64)
+            } else {
+                total
+            })
+        }
+        SortMode::Median => {
+            vals.sort_unstable();
+            let mid = vals.len() / 2;
+            Some(if vals.len() % 2 == 1 {
+                vals[mid]
+            } else {
+                round_half_up((vals[mid - 1] as f64 + vals[mid] as f64) / 2.0)
+            })
+        }
+    }
+}
+
+/// [`reduce_i64`] for unsigned columns.
+fn reduce_u64(vals: &mut [u64], mode: SortMode) -> Option<u64> {
+    if vals.is_empty() {
+        return None;
+    }
+    match mode {
+        SortMode::Min => vals.iter().copied().min(),
+        SortMode::Max => vals.iter().copied().max(),
+        SortMode::Sum => Some(vals.iter().fold(0_u64, |acc, &v| acc.wrapping_add(v))),
+        SortMode::Avg => {
+            let total: u128 = vals.iter().map(|&v| u128::from(v)).sum();
+            Some(((total as f64 / vals.len() as f64) + 0.5).floor() as u64)
+        }
+        SortMode::Median => {
+            vals.sort_unstable();
+            let mid = vals.len() / 2;
+            Some(if vals.len() % 2 == 1 {
+                vals[mid]
+            } else {
+                ((vals[mid - 1] as f64 + vals[mid] as f64) / 2.0 + 0.5).floor() as u64
+            })
+        }
+    }
+}
+
+/// Picks one boolean of a document: `min` is the smallest value, every other mode the largest.
+fn reduce_bool(vals: &[bool], mode: SortMode) -> Option<bool> {
+    match mode {
+        SortMode::Min => vals.iter().copied().min(),
+        _ => vals.iter().copied().max(),
+    }
+}
+
 fn reduce_f64_distances(vals: &mut [f64], mode: SortMode) -> Option<f64> {
     if vals.is_empty() {
         return None;
@@ -350,6 +414,7 @@ fn reduce_f64_distances(vals: &mut [f64], mode: SortMode) -> Option<f64> {
     match mode {
         SortMode::Min => vals.iter().copied().min_by(|a, b| a.total_cmp(b)),
         SortMode::Max => vals.iter().copied().max_by(|a, b| a.total_cmp(b)),
+        SortMode::Sum => Some(vals.iter().sum::<f64>()),
         SortMode::Avg => Some(vals.iter().sum::<f64>() / (vals.len() as f64)),
         SortMode::Median => {
             vals.sort_unstable_by(|a, b| a.total_cmp(b));
@@ -899,18 +964,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            let picked = match mode {
-                SortMode::Min => vals.iter().copied().min(),
-                SortMode::Max => vals.iter().copied().max(),
-                SortMode::Avg => (!vals.is_empty()).then(|| {
-                    let sum: i128 = vals.iter().map(|&v| i128::from(v)).sum();
-                    (sum / (vals.len() as i128)) as i64
-                }),
-                SortMode::Median => (!vals.is_empty()).then(|| {
-                    vals.sort_unstable();
-                    vals[vals.len() / 2]
-                }),
-            };
+            let picked = reduce_i64(&mut vals, mode);
             Ok(picked.map(SortValue::I64))
         }
         ColumnKind::NumericU64 => {
@@ -920,18 +974,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            let picked = match mode {
-                SortMode::Min => vals.iter().copied().min(),
-                SortMode::Max => vals.iter().copied().max(),
-                SortMode::Avg => (!vals.is_empty()).then(|| {
-                    let sum: u128 = vals.iter().map(|&v| u128::from(v)).sum();
-                    (sum / (vals.len() as u128)) as u64
-                }),
-                SortMode::Median => (!vals.is_empty()).then(|| {
-                    vals.sort_unstable();
-                    vals[vals.len() / 2]
-                }),
-            };
+            let picked = reduce_u64(&mut vals, mode);
             Ok(picked.map(SortValue::U64))
         }
         ColumnKind::NumericF64 => {
@@ -950,11 +993,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            let picked = match mode {
-                SortMode::Min => vals.iter().copied().min(),
-                SortMode::Max | SortMode::Avg | SortMode::Median => vals.iter().copied().max(),
-            };
-            Ok(picked.map(SortValue::Bool))
+            Ok(reduce_bool(&vals, mode).map(SortValue::Bool))
         }
         ColumnKind::SortedKeyword => {
             let mut best_str: Option<String> = None;
@@ -975,7 +1014,10 @@ fn aggregate_nested_children_dv(
                                 None => true,
                                 Some((cur, _)) => match mode {
                                     SortMode::Min => key < *cur,
-                                    SortMode::Max | SortMode::Avg | SortMode::Median => key > *cur,
+                                    SortMode::Max
+                                    | SortMode::Sum
+                                    | SortMode::Avg
+                                    | SortMode::Median => key > *cur,
                                 },
                             };
                             if replace {
@@ -987,7 +1029,10 @@ fn aggregate_nested_children_dv(
                                 None => true,
                                 Some(cur) => match mode {
                                     SortMode::Min => s < *cur,
-                                    SortMode::Max | SortMode::Avg | SortMode::Median => s > *cur,
+                                    SortMode::Max
+                                    | SortMode::Sum
+                                    | SortMode::Avg
+                                    | SortMode::Median => s > *cur,
                                 },
                             };
                             if replace {
@@ -1018,19 +1063,7 @@ fn extract_dv_column_window(
     match dv.raw_column_kind() {
         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
             dv.for_each_batch_1024_i64(base_doc, words, |doc_id, vals| {
-                let picked = match mode {
-                    SortMode::Min => vals.iter().copied().min(),
-                    SortMode::Max => vals.iter().copied().max(),
-                    SortMode::Avg => (!vals.is_empty()).then(|| {
-                        let sum: i128 = vals.iter().map(|&v| i128::from(v)).sum();
-                        (sum / (vals.len() as i128)) as i64
-                    }),
-                    SortMode::Median => (!vals.is_empty()).then(|| {
-                        let mut tmp = vals.to_vec();
-                        tmp.sort_unstable();
-                        tmp[tmp.len() / 2]
-                    }),
-                };
+                let picked = reduce_i64(&mut vals.to_vec(), mode);
                 if let Some(v) = picked {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::I64(v);
@@ -1039,19 +1072,7 @@ fn extract_dv_column_window(
         }
         ColumnKind::NumericU64 => {
             dv.for_each_batch_1024_u64(base_doc, words, |doc_id, vals| {
-                let picked = match mode {
-                    SortMode::Min => vals.iter().copied().min(),
-                    SortMode::Max => vals.iter().copied().max(),
-                    SortMode::Avg => (!vals.is_empty()).then(|| {
-                        let sum: u128 = vals.iter().map(|&v| u128::from(v)).sum();
-                        (sum / (vals.len() as u128)) as u64
-                    }),
-                    SortMode::Median => (!vals.is_empty()).then(|| {
-                        let mut tmp = vals.to_vec();
-                        tmp.sort_unstable();
-                        tmp[tmp.len() / 2]
-                    }),
-                };
+                let picked = reduce_u64(&mut vals.to_vec(), mode);
                 if let Some(v) = picked {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::U64(v);
@@ -1060,23 +1081,7 @@ fn extract_dv_column_window(
         }
         ColumnKind::NumericF64 => {
             dv.for_each_batch_1024_f64(base_doc, words, |doc_id, vals| {
-                let picked = match mode {
-                    SortMode::Min => vals.iter().copied().min_by(|a, b| a.total_cmp(b)),
-                    SortMode::Max => vals.iter().copied().max_by(|a, b| a.total_cmp(b)),
-                    SortMode::Avg => {
-                        (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / (vals.len() as f64))
-                    }
-                    SortMode::Median => (!vals.is_empty()).then(|| {
-                        let mut tmp = vals.to_vec();
-                        tmp.sort_unstable_by(|a, b| a.total_cmp(b));
-                        let mid = tmp.len() / 2;
-                        if tmp.len() % 2 == 1 {
-                            tmp[mid]
-                        } else {
-                            (tmp[mid - 1] + tmp[mid]) * 0.5
-                        }
-                    }),
-                };
+                let picked = reduce_f64_distances(&mut vals.to_vec(), mode);
                 if let Some(v) = picked {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::F64(v);
@@ -1085,11 +1090,7 @@ fn extract_dv_column_window(
         }
         ColumnKind::Boolean => {
             dv.for_each_batch_1024_bool(base_doc, words, |doc_id, vals| {
-                let picked = match mode {
-                    SortMode::Min => vals.iter().copied().min(),
-                    SortMode::Max | SortMode::Avg | SortMode::Median => vals.iter().copied().max(),
-                };
-                if let Some(v) = picked {
+                if let Some(v) = reduce_bool(vals, mode) {
                     let rel = (doc_id - base_doc) as usize;
                     col_buf[rel] = SortValue::Bool(v);
                 }
@@ -1110,7 +1111,10 @@ fn extract_dv_column_window(
                             None => true,
                             Some((cur_key, _)) => match mode {
                                 SortMode::Min => key < *cur_key,
-                                SortMode::Max | SortMode::Avg | SortMode::Median => key > *cur_key,
+                                SortMode::Max
+                                | SortMode::Sum
+                                | SortMode::Avg
+                                | SortMode::Median => key > *cur_key,
                             },
                         };
                         if replace {
@@ -1133,7 +1137,9 @@ fn extract_dv_column_window(
                     } else {
                         match mode {
                             SortMode::Min => ord < cur,
-                            SortMode::Max | SortMode::Avg | SortMode::Median => ord > cur,
+                            SortMode::Max | SortMode::Sum | SortMode::Avg | SortMode::Median => {
+                                ord > cur
+                            }
                         }
                     };
                     if replace {
@@ -1397,4 +1403,27 @@ pub(crate) fn wildcard_field_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod reduce_tests {
+    use super::*;
+
+    #[test]
+    fn integer_modes_follow_opensearch() {
+        let mut vals = [1_i64, 2, 4, 10];
+        assert_eq!(reduce_i64(&mut vals, SortMode::Sum), Some(17));
+        assert_eq!(reduce_i64(&mut vals, SortMode::Avg), Some(5));
+        // Even count: the average of the two middle values, rounded half up.
+        assert_eq!(reduce_i64(&mut vals, SortMode::Median), Some(3));
+        let mut odd = [7_i64, 1, 3];
+        assert_eq!(reduce_i64(&mut odd, SortMode::Median), Some(3));
+        assert_eq!(reduce_i64(&mut [], SortMode::Sum), None);
+    }
+
+    #[test]
+    fn double_sum_adds_all_values() {
+        let mut vals = [0.5_f64, 1.25, 2.0];
+        assert_eq!(reduce_f64_distances(&mut vals, SortMode::Sum), Some(3.75));
+    }
 }

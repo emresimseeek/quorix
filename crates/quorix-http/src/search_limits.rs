@@ -254,7 +254,7 @@ fn check_inner(
             name,
             limits.inner_result_window,
             "Inner",
-            "inner hit definition",
+            "inner hit definition's",
         )?;
     }
     Ok(())

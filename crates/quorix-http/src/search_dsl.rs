@@ -482,15 +482,18 @@ fn parse_sort_value(
                             });
                         }
                         if let Some(mode) = opts.get("mode").and_then(ArenaValue::as_str) {
-                            spec = spec.with_mode(match mode {
+                            spec = spec.with_mode(match mode.to_ascii_lowercase().as_str() {
                                 "min" => SortMode::Min,
                                 "max" => SortMode::Max,
+                                "sum" => SortMode::Sum,
                                 "avg" => SortMode::Avg,
                                 "median" => SortMode::Median,
-                                other => {
-                                    return Err(illegal(format!(
-                                        "sort mode [{other}] is not supported (expected [min], [max], [avg], or [median])"
-                                    )));
+                                _ => {
+                                    return Err(field_error(
+                                        "field_sort",
+                                        "mode",
+                                        &format!("Unknown SortMode [{mode}]"),
+                                    ));
                                 }
                             });
                         }
@@ -667,6 +670,31 @@ fn parse_group_hits(
     value: &ArenaValue<'_>,
     max_clause_count: usize,
 ) -> QuorixResult<(String, ParsedSearch)> {
+    let ArenaValue::Object(obj) = value else {
+        return Err(parse_err("[collapse.inner_hits] must be an object"));
+    };
+    let (name, parsed) = parse_hit_options(obj, max_clause_count)?;
+    let name = name.ok_or_else(|| illegal("Field name cannot be null"))?;
+    Ok((name, parsed))
+}
+
+/// Parses the `inner_hits` object of a `nested`, `has_child` or `has_parent` query with the
+/// parser of the search body: sorting, `_source`, `fields`, `highlight` and the other options
+/// mean the same as in a search.
+pub(crate) fn parse_inner_hits_body(
+    body: &str,
+    max_clause_count: usize,
+) -> QuorixResult<ParsedSearch> {
+    let mut pool = DocArenaPool::new();
+    let doc = parse_document_dedup(body.as_bytes(), &mut pool)?;
+    parse_hit_options(&doc.root, max_clause_count).map(|(_, parsed)| parsed)
+}
+
+/// The search options of an `inner_hits` object, with its optional `name`.
+fn parse_hit_options(
+    obj: &DedupObject<'_>,
+    max_clause_count: usize,
+) -> QuorixResult<(Option<String>, ParsedSearch)> {
     const OPTIONS: &[&str] = &[
         "from",
         "size",
@@ -683,9 +711,6 @@ fn parse_group_hits(
         "highlight",
         "collapse",
     ];
-    let ArenaValue::Object(obj) = value else {
-        return Err(parse_err("[collapse.inner_hits] must be an object"));
-    };
     let mut name = None;
     let mut body = b"{".to_vec();
     for entry in obj.iter() {
@@ -703,7 +728,6 @@ fn parse_group_hits(
         }
     }
     body.push(b'}');
-    let name = name.ok_or_else(|| illegal("Field name cannot be null"))?;
     let mut parsed = parse_search_request_with_limit(&body, &BTreeMap::new(), max_clause_count)?;
     if obj.get("size").is_none() {
         parsed.request.size = 3;
