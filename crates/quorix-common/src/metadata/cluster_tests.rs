@@ -593,6 +593,10 @@ fn check_step(
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "thousands of steps of safe code, minutes under the interpreter"
+)]
 fn random_sequences_keep_the_placement_invariants() {
     for seed in 1..=12u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
