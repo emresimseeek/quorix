@@ -432,3 +432,62 @@ async fn range_fields_answer_points_and_relations() {
     assert!((score(&v, "0") - 1.0).abs() < 1e-6);
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn geo_queries_need_a_mapped_geo_field() {
+    let n = node().await;
+    let (st, v) = n
+        .call(
+            "PUT",
+            "/tmp_geo",
+            r#"{"mappings":{"properties":{"loc":{"type":"geo_point"},"tag":{"type":"keyword"}}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = n
+        .call(
+            "PUT",
+            "/tmp_geo/_doc/1?refresh=true",
+            r#"{"loc":{"lat":41.0,"lon":29.0},"tag":"a"}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let query = |kind: &str, field: &str, extra: &str| {
+        let body = match kind {
+            "geo_distance" => format!(r#""distance":"1km","{field}":"41,29""#),
+            "geo_bounding_box" => {
+                format!(r#""{field}":{{"top_left":"42,28","bottom_right":"40,30"}}"#)
+            }
+            "geo_polygon" => format!(r#""{field}":{{"points":["40,28","42,28","42,30","40,30"]}}"#),
+            _ => format!(
+                r#""{field}":{{"shape":{{"type":"envelope","coordinates":[[28,42],[30,40]]}}}}"#
+            ),
+        };
+        format!(r#"{{"query":{{"{kind}":{{{body}{extra}}}}}}}"#)
+    };
+    for (kind, reason) in [
+        ("geo_distance", "failed to find geo field [gone]"),
+        ("geo_bounding_box", "failed to find geo field [gone]"),
+        ("geo_polygon", "failed to find geo_point field [gone]"),
+        ("geo_shape", "failed to find type for field [gone]"),
+    ] {
+        let (st, v) = n
+            .call("POST", "/tmp_geo/_search", &query(kind, "loc", ""))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{kind}: {v}");
+        assert_eq!(v["hits"]["total"]["value"], 1, "{kind}: {v}");
+        let (st, v) = n
+            .call("POST", "/tmp_geo/_search", &query(kind, "gone", ""))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{kind}: {v}");
+        assert_eq!(v["error"]["root_cause"][0]["reason"], reason, "{kind}");
+        let ignoring = query(kind, "gone", r#","ignore_unmapped":true"#);
+        let (st, v) = n.call("POST", "/tmp_geo/_search", &ignoring).await;
+        assert_eq!(st, StatusCode::OK, "{kind}: {v}");
+        assert_eq!(v["hits"]["total"]["value"], 0, "{kind}: {v}");
+        let ignoring = query(kind, "tag", r#","ignore_unmapped":true"#);
+        let (st, v) = n.call("POST", "/tmp_geo/_search", &ignoring).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{kind}: {v}");
+    }
+    n.shutdown().await;
+}

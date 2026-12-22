@@ -351,6 +351,8 @@ pub struct GeoBoundingBoxQuery {
     pub validation_method: GeoValidationMethod,
     /// Constant score boost (`1.0` default).
     pub boost: f32,
+    /// Whether an unmapped field matches nothing instead of failing the request.
+    pub ignore_unmapped: bool,
 }
 
 impl GeoBoundingBoxQuery {
@@ -358,6 +360,7 @@ impl GeoBoundingBoxQuery {
     #[must_use]
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.field == other.field
+            && self.ignore_unmapped == other.ignore_unmapped
             && self.top_left.canonical_eq(other.top_left)
             && self.bottom_right.canonical_eq(other.bottom_right)
             && self.validation_method == other.validation_method
@@ -391,6 +394,8 @@ pub struct GeoDistanceQuery {
     pub validation_method: GeoValidationMethod,
     /// Constant score boost (`1.0` default).
     pub boost: f32,
+    /// Whether an unmapped field matches nothing instead of failing the request.
+    pub ignore_unmapped: bool,
 }
 
 impl GeoDistanceQuery {
@@ -398,6 +403,7 @@ impl GeoDistanceQuery {
     #[must_use]
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.field == other.field
+            && self.ignore_unmapped == other.ignore_unmapped
             && self.point.canonical_eq(other.point)
             && canonical_f64_bits(self.distance_meters) == canonical_f64_bits(other.distance_meters)
             && self.distance_type == other.distance_type
@@ -417,6 +423,8 @@ pub struct GeoPolygonQuery {
     pub validation_method: GeoValidationMethod,
     /// Constant score boost (`1.0` default).
     pub boost: f32,
+    /// Whether an unmapped field matches nothing instead of failing the request.
+    pub ignore_unmapped: bool,
 }
 
 impl GeoPolygonQuery {
@@ -424,6 +432,7 @@ impl GeoPolygonQuery {
     #[must_use]
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.field == other.field
+            && self.ignore_unmapped == other.ignore_unmapped
             && self.validation_method == other.validation_method
             && self.boost.to_bits() == other.boost.to_bits()
             && self.points.len() == other.points.len()
@@ -444,6 +453,8 @@ pub struct GeoGridQuery {
     pub grid: GeoGridKind,
     /// Constant score boost (`1.0` default).
     pub boost: f32,
+    /// Whether an unmapped field matches nothing instead of failing the request.
+    pub ignore_unmapped: bool,
 }
 
 impl GeoGridQuery {
@@ -451,6 +462,7 @@ impl GeoGridQuery {
     #[must_use]
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.field == other.field
+            && self.ignore_unmapped == other.ignore_unmapped
             && self.grid == other.grid
             && self.boost.to_bits() == other.boost.to_bits()
     }
@@ -467,6 +479,8 @@ pub struct GeoShapeQuery {
     pub relation: SpatialRelation,
     /// Constant score boost (`1.0` default).
     pub boost: f32,
+    /// Whether an unmapped field matches nothing instead of failing the request.
+    pub ignore_unmapped: bool,
 }
 
 impl GeoShapeQuery {
@@ -474,6 +488,7 @@ impl GeoShapeQuery {
     #[must_use]
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.field == other.field
+            && self.ignore_unmapped == other.ignore_unmapped
             && self.shape == other.shape
             && self.relation == other.relation
             && self.boost.to_bits() == other.boost.to_bits()
@@ -491,6 +506,8 @@ pub struct XyShapeQuery {
     pub relation: SpatialRelation,
     /// Constant score boost (`1.0` default).
     pub boost: f32,
+    /// Whether an unmapped field matches nothing instead of failing the request.
+    pub ignore_unmapped: bool,
 }
 
 impl XyShapeQuery {
@@ -498,6 +515,7 @@ impl XyShapeQuery {
     #[must_use]
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.field == other.field
+            && self.ignore_unmapped == other.ignore_unmapped
             && self.shape == other.shape
             && self.relation == other.relation
             && self.boost.to_bits() == other.boost.to_bits()

@@ -257,6 +257,7 @@ fn nyc_taxis_style_geo_queries_and_fls_dls() {
 
     // 1. geo_bounding_box: Manhattan box -> docs 0, 1, 3
     let bbox_q = Query::GeoBoundingBox(GeoBoundingBoxQuery {
+        ignore_unmapped: false,
         field: "location".to_owned(),
         top_left: GeoPoint::new(40.80, -74.02),
         bottom_right: GeoPoint::new(40.70, -73.93),
@@ -276,6 +277,7 @@ fn nyc_taxis_style_geo_queries_and_fls_dls() {
 
     // 2. geo_distance (arc): 5 km around Times Square -> docs 0, 1 (Central Park ~3.2 km)
     let dist_q = Query::GeoDistance(GeoDistanceQuery {
+        ignore_unmapped: false,
         field: "location".to_owned(),
         point: GeoPoint::new(40.7580, -73.9855),
         distance_meters: 5_000.0,
@@ -296,6 +298,7 @@ fn nyc_taxis_style_geo_queries_and_fls_dls() {
 
     // 3. geo_polygon: Midtown polygon -> docs 0, 1
     let poly_q = Query::GeoPolygon(GeoPolygonQuery {
+        ignore_unmapped: false,
         field: "location".to_owned(),
         points: vec![
             GeoPoint::new(40.74, -74.01),
@@ -319,6 +322,7 @@ fn nyc_taxis_style_geo_queries_and_fls_dls() {
 
     // 4. geo_grid: geohash "dr5ru" covers Times Square (doc 0)
     let grid_q = Query::GeoGrid(GeoGridQuery {
+        ignore_unmapped: false,
         field: "location".to_owned(),
         grid: GeoGridKind::Geohash("dr5ru".to_owned()),
         boost: 1.0,
@@ -436,6 +440,7 @@ fn shape_4d_relations_intersects_disjoint_within_contains() {
 
     let run = |relation: SpatialRelation| {
         let q = Query::GeoShape(GeoShapeQuery {
+            ignore_unmapped: false,
             field: "area".to_owned(),
             shape: q_env.clone(),
             relation,
@@ -457,6 +462,7 @@ fn shape_4d_relations_intersects_disjoint_within_contains() {
 
     // Verify xy_shape (`shape`) INTERSECTS + explain_hit
     let xy_q = Query::XyShape(XyShapeQuery {
+        ignore_unmapped: false,
         field: "geom".to_owned(),
         shape: q_env,
         relation: SpatialRelation::Intersects,

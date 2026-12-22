@@ -6052,6 +6052,7 @@ impl<'de> QueryParser<'de> {
         let mut right: Option<f64> = None;
         let mut validation_method = crate::geo::GeoValidationMethod::Strict;
         let mut boost = 1.0_f32;
+        let mut ignore_unmapped = false;
         let mut first = true;
 
         loop {
@@ -6075,7 +6076,10 @@ impl<'de> QueryParser<'de> {
                     validation_method = crate::geo::GeoValidationMethod::parse(&s)?;
                 }
                 "boost" => boost = self.parse_boost_value()?,
-                "_name" | "type" | "ignore_unmapped" => {
+                "ignore_unmapped" => {
+                    ignore_unmapped = self.parse_bool_literal("ignore_unmapped")?;
+                }
+                "_name" | "type" => {
                     self.skip_json_value(depth + 1)?;
                 }
                 other => {
@@ -6139,6 +6143,7 @@ impl<'de> QueryParser<'de> {
             bottom_right: br,
             validation_method,
             boost,
+            ignore_unmapped,
         }))
     }
 
@@ -6151,6 +6156,7 @@ impl<'de> QueryParser<'de> {
         let mut distance_type = crate::geo::GeoDistanceType::Arc;
         let mut validation_method = crate::geo::GeoValidationMethod::Strict;
         let mut boost = 1.0_f32;
+        let mut ignore_unmapped = false;
         let mut first = true;
 
         loop {
@@ -6182,7 +6188,10 @@ impl<'de> QueryParser<'de> {
                     validation_method = crate::geo::GeoValidationMethod::parse(&s)?;
                 }
                 "boost" => boost = self.parse_boost_value()?,
-                "_name" | "ignore_unmapped" => {
+                "ignore_unmapped" => {
+                    ignore_unmapped = self.parse_bool_literal("ignore_unmapped")?;
+                }
+                "_name" => {
                     self.skip_json_value(depth + 1)?;
                 }
                 other => {
@@ -6208,6 +6217,7 @@ impl<'de> QueryParser<'de> {
             distance_type,
             validation_method,
             boost,
+            ignore_unmapped,
         }))
     }
 
@@ -6218,6 +6228,7 @@ impl<'de> QueryParser<'de> {
         let mut points: Vec<crate::geo::GeoPoint> = Vec::new();
         let mut validation_method = crate::geo::GeoValidationMethod::Strict;
         let mut boost = 1.0_f32;
+        let mut ignore_unmapped = false;
         let mut first = true;
 
         loop {
@@ -6241,7 +6252,10 @@ impl<'de> QueryParser<'de> {
                     validation_method = crate::geo::GeoValidationMethod::parse(&s)?;
                 }
                 "boost" => boost = self.parse_boost_value()?,
-                "_name" | "ignore_unmapped" => {
+                "ignore_unmapped" => {
+                    ignore_unmapped = self.parse_bool_literal("ignore_unmapped")?;
+                }
+                "_name" => {
                     self.skip_json_value(depth + 1)?;
                 }
                 other => {
@@ -6304,6 +6318,7 @@ impl<'de> QueryParser<'de> {
             points,
             validation_method,
             boost,
+            ignore_unmapped,
         }))
     }
 
@@ -6313,6 +6328,7 @@ impl<'de> QueryParser<'de> {
         let mut field: Option<String> = None;
         let mut grid: Option<crate::geo::GeoGridKind> = None;
         let mut boost = 1.0_f32;
+        let mut ignore_unmapped = false;
         let mut first = true;
 
         loop {
@@ -6332,7 +6348,10 @@ impl<'de> QueryParser<'de> {
             self.expect_colon()?;
             match key.as_str() {
                 "boost" => boost = self.parse_boost_value()?,
-                "_name" | "ignore_unmapped" => {
+                "ignore_unmapped" => {
+                    ignore_unmapped = self.parse_bool_literal("ignore_unmapped")?;
+                }
+                "_name" => {
                     self.skip_json_value(depth + 1)?;
                 }
                 other => {
@@ -6387,6 +6406,7 @@ impl<'de> QueryParser<'de> {
             field,
             grid,
             boost,
+            ignore_unmapped,
         }))
     }
 
@@ -6397,6 +6417,7 @@ impl<'de> QueryParser<'de> {
         let mut shape: Option<quorix_index::Geometry> = None;
         let mut relation = crate::geo::SpatialRelation::Intersects;
         let mut boost = 1.0_f32;
+        let mut ignore_unmapped = false;
         let mut first = true;
 
         loop {
@@ -6416,7 +6437,10 @@ impl<'de> QueryParser<'de> {
             self.expect_colon()?;
             match key.as_str() {
                 "boost" => boost = self.parse_boost_value()?,
-                "_name" | "ignore_unmapped" => {
+                "ignore_unmapped" => {
+                    ignore_unmapped = self.parse_bool_literal("ignore_unmapped")?;
+                }
+                "_name" => {
                     self.skip_json_value(depth + 1)?;
                 }
                 other => {
@@ -6485,6 +6509,7 @@ impl<'de> QueryParser<'de> {
                 shape,
                 relation,
                 boost,
+                ignore_unmapped,
             }))
         } else {
             Ok(Query::GeoShape(crate::geo::GeoShapeQuery {
@@ -6492,6 +6517,7 @@ impl<'de> QueryParser<'de> {
                 shape,
                 relation,
                 boost,
+                ignore_unmapped,
             }))
         }
     }

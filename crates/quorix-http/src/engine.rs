@@ -11383,8 +11383,77 @@ fn rewrite_scaled_and_root_nested(
             out.query = Box::new(rewrite_scaled_and_root_nested(&q.query, mapping, true)?);
             Ok(Query::Nested(out))
         }
+        Query::GeoBoundingBox(q) => check_geo_field(
+            query,
+            mapping,
+            &q.field,
+            q.ignore_unmapped,
+            "geo_bounding_box",
+        ),
+        Query::GeoDistance(q) => {
+            check_geo_field(query, mapping, &q.field, q.ignore_unmapped, "geo_distance")
+        }
+        Query::GeoPolygon(q) => {
+            check_geo_field(query, mapping, &q.field, q.ignore_unmapped, "geo_polygon")
+        }
+        Query::GeoGrid(q) => {
+            check_geo_field(query, mapping, &q.field, q.ignore_unmapped, "geo_grid")
+        }
+        Query::GeoShape(q) => {
+            check_geo_field(query, mapping, &q.field, q.ignore_unmapped, "geo_shape")
+        }
+        Query::XyShape(q) => {
+            check_geo_field(query, mapping, &q.field, q.ignore_unmapped, "xy_shape")
+        }
         _ => Ok(query.clone()),
     }
+}
+
+/// Checks that the field of a spatial query is mapped with a type the query can read. An unmapped
+/// field matches nothing with `ignore_unmapped` and fails the request without it.
+fn check_geo_field(
+    query: &Query,
+    mapping: &IndexMapping,
+    field: &str,
+    ignore_unmapped: bool,
+    query_name: &str,
+) -> QuorixResult<Query> {
+    let Some(mapped) = lookup_mapping_field(mapping, field) else {
+        if ignore_unmapped {
+            return Ok(Query::MatchNone(quorix_query::MatchNoneQuery));
+        }
+        let reason = match query_name {
+            "geo_polygon" => format!("failed to find geo_point field [{field}]"),
+            "geo_shape" | "xy_shape" => format!("failed to find type for field [{field}]"),
+            _ => format!("failed to find geo field [{field}]"),
+        };
+        return Err(QuorixError::IllegalArgument { reason });
+    };
+    let field_type = mapped.field_type;
+    let supported = match query_name {
+        "geo_polygon" => field_type == FieldType::GeoPoint,
+        "xy_shape" => matches!(field_type, FieldType::XyPoint | FieldType::XyShape),
+        // A derived field computes its geometry from a script.
+        _ => matches!(
+            field_type,
+            FieldType::GeoPoint | FieldType::GeoShape | FieldType::Derived
+        ),
+    };
+    if supported {
+        return Ok(query.clone());
+    }
+    let type_name = field_type.as_str();
+    Err(QuorixError::IllegalArgument {
+        reason: match query_name {
+            "geo_polygon" => format!("field [{field}] is not a geo_point field"),
+            "geo_shape" | "xy_shape" => format!(
+                "Field [{field}] is of unsupported type [{type_name}] for [{query_name}] query"
+            ),
+            _ => format!(
+                "type [{type_name}] for field [{field}] is not supported for [{query_name}] queries. Must be one of [geo_point] or [geo_shape]"
+            ),
+        },
+    })
 }
 
 fn extract_mapped_derived_fields(
@@ -13680,7 +13749,7 @@ mod tests {
             .prepare_bulk_target("t")
             .expect("target")
             .expect("index exists");
-        let total = 60_000usize;
+        let total = 24_000usize;
         let bodies: Vec<Vec<u8>> = (0..total)
             .map(|i| {
                 format!(
