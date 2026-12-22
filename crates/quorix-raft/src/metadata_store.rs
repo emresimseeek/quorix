@@ -908,3 +908,24 @@ fn decode_secret_reply(value: Option<Vec<u8>>) -> QuorixResult<SecretStoreReply>
         caused_by: None,
     })
 }
+
+#[cfg(test)]
+mod link_fault_tests {
+    use super::LinkFaults;
+
+    #[test]
+    fn cuts_work_in_both_directions_and_only_for_their_pair() {
+        let mut faults = LinkFaults::default();
+        faults.cut.insert((1, 2));
+        assert!(faults.blocks(1, 2) && faults.blocks(2, 1));
+        assert!(!faults.blocks(1, 3) && !faults.blocks(3, 2));
+    }
+
+    #[test]
+    fn an_isolated_node_neither_sends_nor_receives() {
+        let mut faults = LinkFaults::default();
+        faults.isolated.insert(3);
+        assert!(faults.blocks(3, 1) && faults.blocks(1, 3));
+        assert!(!faults.blocks(1, 2));
+    }
+}

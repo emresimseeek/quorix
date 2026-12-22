@@ -102,6 +102,36 @@ async fn isolated_leader_is_replaced_and_steps_back_after_recover() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_cut_link_holds_back_only_that_follower_until_recover() {
+    let (router, nodes, _) = boot_three_node_cluster(uuid_from_u64(0xFA05), "cut-pair").await;
+    let leader = Arc::clone(&nodes[0].0);
+    leader
+        .apply_delta(create_index_delta(0))
+        .await
+        .expect("write");
+    wait_caught_up(&nodes, &leader).await;
+
+    router.cut(2, 1);
+    leader
+        .apply_delta(create_index_delta(1))
+        .await
+        .expect("the leader still has node 3");
+    wait_applied([&nodes[2].0], last_log_index(&leader)).await;
+    assert!(has_index(&nodes[2].0, 1));
+    assert!(
+        !has_index(&nodes[1].0, 1),
+        "node 2 got a message over a cut link"
+    );
+
+    router.recover();
+    wait_caught_up(&nodes, &leader).await;
+    assert_all_states_equal(&nodes);
+    for node in nodes {
+        node.0.raft().shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn minority_cannot_commit_and_loses_its_uncommitted_entries() {
     let (router, nodes, _) = boot_three_node_cluster(uuid_from_u64(0xFA02), "minority").await;
     let old = Arc::clone(&nodes[0].0);
@@ -230,7 +260,11 @@ const ROUNDS: u64 = 5;
 /// Each round cuts one node off (the seed picks which), elects another when the leader was
 /// cut off (the seed picks which), writes, heals and compares. A write that was
 /// acknowledged must be on every node at the end of every round.
-async fn run_seed(seed: u64) {
+/// Returns how many times the leader was cut off, and how many times a follower.
+async fn run_seed(seed: u64) -> (u32, u32) {
+    let mut cut_leaders = 0;
+    let mut cut_followers = 0;
+    let mut refused_writes: Vec<u64> = Vec::new();
     let mut rng = Seeded::new(seed);
     let (router, nodes, _) =
         boot_three_node_cluster(uuid_from_u64(0xFA10 + seed), &format!("seed-{seed}")).await;
@@ -242,6 +276,7 @@ async fn run_seed(seed: u64) {
         let victim = rng.below(3);
         router.isolate(nodes[victim].0.node_id());
         if victim == leader {
+            cut_leaders += 1;
             let_lease_run_out().await;
             let others: Vec<usize> = (0..3).filter(|i| *i != victim).collect();
             let elected = others[rng.below(2)];
@@ -250,11 +285,14 @@ async fn run_seed(seed: u64) {
                 .apply_delta(create_index_delta(10_000 + round))
                 .await;
             assert!(
-                refused.is_err(),
-                "seed {seed}: the cut off leader acknowledged a write"
+                matches!(refused, Err(QuorixError::NotLeader { .. })),
+                "seed {seed}: the cut off leader must refuse a write: {refused:?}"
             );
+            refused_writes.push(10_000 + round);
             elect(&nodes[elected].0).await;
             leader = elected;
+        } else {
+            cut_followers += 1;
         }
         for _ in 0..2 {
             nodes[leader]
@@ -293,18 +331,32 @@ async fn run_seed(seed: u64) {
                     store.node_id()
                 );
             }
+            for i in &refused_writes {
+                assert!(
+                    !has_index(store, *i),
+                    "seed {seed} round {round}: node {} has the refused write {i}",
+                    store.node_id()
+                );
+            }
         }
     }
     for node in nodes {
         node.0.raft().shutdown().await.expect("shutdown");
     }
+    (cut_leaders, cut_followers)
 }
 
 #[tokio::test(start_paused = true)]
 async fn acknowledged_writes_survive_cut_links_and_elections_for_fixed_seeds() {
+    let (mut cut_leaders, mut cut_followers) = (0, 0);
     for seed in SEEDS {
-        run_seed(seed).await;
+        let (leaders, followers) = run_seed(seed).await;
+        cut_leaders += leaders;
+        cut_followers += followers;
     }
+    // The seeds must reach both cases, or the test proves less than it says.
+    assert!(cut_leaders > 0, "no seed cut off a leader");
+    assert!(cut_followers > 0, "no seed cut off a follower");
 }
 
 #[tokio::test(start_paused = true)]
