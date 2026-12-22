@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use super::cluster::{ClusterNode, IndexAllocation};
 use super::templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DataStreamMetadata, IndexTemplate,
     IngestPipelineMetadata, LegacyIndexTemplate, patterns_overlap, wildcard_match,
@@ -1544,6 +1545,9 @@ pub struct IndexMetadata {
     /// Contiguous flat shard routing slice in canonical order.
     #[serde(with = "serde_arc_slice")]
     pub shards: Arc<[ShardRouting]>,
+    /// Where the copies of this index live; `shards` is derived from it.
+    #[serde(default)]
+    pub allocation: IndexAllocation,
 }
 
 /// Immutable cluster-wide metadata snapshot swapped atomically via `ArcSwap<ClusterState>`.
@@ -1582,6 +1586,10 @@ pub struct ClusterState {
     /// persistent cluster settings, plugin and security state) keyed by `"{kind}/{id}"`; values
     /// are JSON text owned by the subsystem that wrote them.
     pub custom: Arc<CoarseMap<String, Arc<String>>>,
+    /// Known nodes by id (sorted, so every replica iterates alike).
+    pub nodes: Arc<BTreeMap<NodeId, Arc<ClusterNode>>>,
+    /// Data nodes in the order in which they got data; wanted copies are a prefix of it.
+    pub data_order: Arc<Vec<NodeId>>,
 }
 
 impl ClusterState {
@@ -1604,6 +1612,8 @@ impl ClusterState {
             data_streams: Arc::new(CoarseMap::new()),
             ingest_pipelines: Arc::new(CoarseMap::new()),
             custom: Arc::new(CoarseMap::new()),
+            nodes: Arc::new(BTreeMap::new()),
+            data_order: Arc::new(Vec::new()),
         }
     }
 
@@ -2106,9 +2116,65 @@ pub enum ClusterStateDelta {
         /// Document identifier within the kind.
         id: String,
     },
+    /// Registers or updates a node and marks it present. Applying it again changes nothing.
+    NodeJoined {
+        /// Node description; `present` is forced to `true`.
+        node: ClusterNode,
+    },
+    /// Marks a node absent and fails it over where needed. Applying it again changes nothing.
+    NodeLeft {
+        /// Node that left.
+        node_id: NodeId,
+    },
+    /// Removes an absent node from `data_order` so its copies are placed elsewhere. Rejected
+    /// while the node is present or holds the only in-sync copy of an index.
+    NodeReleased {
+        /// Node to release.
+        node_id: NodeId,
+    },
+    /// Moves a recovered copy to `in_sync`. Rejected with a version conflict on a stale term.
+    CopyStarted {
+        /// Index of the copy.
+        index_uuid: IndexUuid,
+        /// Node holding the copy.
+        node_id: NodeId,
+        /// Primary term the recovery ran against.
+        primary_term: u64,
+    },
+    /// Removes a copy from `in_sync` (it recovers again when wanted). The primary cannot be
+    /// failed. Rejected with a version conflict on a stale term.
+    CopyFailed {
+        /// Index of the copy.
+        index_uuid: IndexUuid,
+        /// Node holding the copy.
+        node_id: NodeId,
+        /// Primary term of the writer that saw the failure.
+        primary_term: u64,
+    },
 }
 
 impl ClusterStateDelta {
+    /// Returns `true` when applying the delta a second time (after a lost answer) succeeds
+    /// without changing the state again.
+    ///
+    /// Not repeat-safe: deletes (the second one is "not found"), alias actions, security epoch
+    /// bumps (`None` bumps again, `Some` must strictly increase) and index template removal.
+    /// Creates are repeat-safe because a second create with the same uuid and name is a no-op.
+    #[must_use]
+    pub fn is_repeat_safe(&self) -> bool {
+        !matches!(
+            self,
+            Self::DeleteIndex { .. }
+                | Self::AdvanceSecurityEpoch { .. }
+                | Self::DeleteComponentTemplate { .. }
+                | Self::DeleteIndexTemplate { .. }
+                | Self::DeleteLegacyTemplate { .. }
+                | Self::UpdateAliases { .. }
+                | Self::DeleteDataStream { .. }
+                | Self::DeleteIngestPipeline { .. }
+        )
+    }
+
     /// Encodes this delta into deterministic canonical JSON bytes.
     pub fn to_canonical_bytes(&self) -> QuorixResult<Vec<u8>> {
         let result = match self {
@@ -2152,21 +2218,24 @@ pub struct ApplyOutcome {
     pub rejected_groups: Vec<MappingGroupRejection>,
 }
 
-/// Internal output of a validated pure transition on [`ClusterState`].
-pub(crate) struct StateTransition {
+/// Output of a validated pure transition on [`ClusterState`].
+#[derive(Debug, Clone)]
+pub struct StateTransition {
+    /// State after the delta.
     pub next_state: ClusterState,
+    /// Canonical form of the delta, the one to log.
     pub canonical_delta: ClusterStateDelta,
+    /// Result handed to the writer.
     pub outcome: ApplyOutcome,
+    /// `false` when the delta changed nothing (no version bump, nothing to log).
     pub mutated: bool,
 }
 
 impl ClusterState {
     /// Validates and computes the next [`ClusterState`] without performing any I/O.
-    pub(crate) fn apply_delta_pure(
-        &self,
-        delta: ClusterStateDelta,
-        local_node_id: Option<&NodeId>,
-    ) -> QuorixResult<StateTransition> {
+    ///
+    /// This is the only implementation of the state machine; every store calls it.
+    pub fn apply_delta_pure(&self, delta: ClusterStateDelta) -> QuorixResult<StateTransition> {
         match delta {
             ClusterStateDelta::CreateIndex {
                 uuid,
@@ -2174,7 +2243,7 @@ impl ClusterState {
                 settings,
                 mapping,
                 shards,
-            } => self.apply_create_index(uuid, name, settings, mapping, shards, local_node_id),
+            } => self.apply_create_index(uuid, name, settings, mapping, shards),
             ClusterStateDelta::DeleteIndex { index_uuid } => self.apply_delete_index(index_uuid),
             ClusterStateDelta::PutMappingDelta(put) => self.apply_put_mapping(put),
             ClusterStateDelta::UpdateSettings { index_uuid, update } => {
@@ -2207,15 +2276,8 @@ impl ClusterState {
                 backing_uuid,
                 settings,
                 mapping,
-                shards,
-            } => self.apply_create_data_stream(
-                data_stream,
-                backing_uuid,
-                settings,
-                mapping,
-                shards,
-                local_node_id,
-            ),
+                shards: _,
+            } => self.apply_create_data_stream(data_stream, backing_uuid, settings, mapping),
             ClusterStateDelta::RolloverDataStream {
                 name,
                 expected_generation,
@@ -2223,7 +2285,7 @@ impl ClusterState {
                 new_backing_uuid,
                 settings,
                 mapping,
-                shards,
+                shards: _,
             } => self.apply_rollover_data_stream(
                 name,
                 expected_generation,
@@ -2231,8 +2293,6 @@ impl ClusterState {
                 new_backing_uuid,
                 settings,
                 mapping,
-                shards,
-                local_node_id,
             ),
             ClusterStateDelta::DeleteDataStream { name } => self.apply_delete_data_stream(name),
             ClusterStateDelta::PutIngestPipeline(pipeline) => {
@@ -2243,6 +2303,19 @@ impl ClusterState {
                 self.apply_put_custom(kind, id, value)
             }
             ClusterStateDelta::DeleteCustom { kind, id } => self.apply_delete_custom(kind, id),
+            ClusterStateDelta::NodeJoined { node } => self.apply_node_joined(node),
+            ClusterStateDelta::NodeLeft { node_id } => self.apply_node_left(node_id),
+            ClusterStateDelta::NodeReleased { node_id } => self.apply_node_released(node_id),
+            ClusterStateDelta::CopyStarted {
+                index_uuid,
+                node_id,
+                primary_term,
+            } => self.apply_copy_event(index_uuid, node_id, primary_term, true),
+            ClusterStateDelta::CopyFailed {
+                index_uuid,
+                node_id,
+                primary_term,
+            } => self.apply_copy_event(index_uuid, node_id, primary_term, false),
         }
     }
 
@@ -2252,13 +2325,22 @@ impl ClusterState {
         name: String,
         settings: IndexSettings,
         mut mapping: IndexMapping,
-        mut shards: Vec<ShardRouting>,
-        local_node_id: Option<&NodeId>,
+        shards: Vec<ShardRouting>,
     ) -> QuorixResult<StateTransition> {
         validate_index_name(&name)?;
         settings.validate()?;
 
         if let Some(existing_uuid) = self.indices_by_name.get(&name) {
+            if *existing_uuid == uuid {
+                // The same create sent again after a lost answer.
+                return Ok(self.unchanged_transition(ClusterStateDelta::CreateIndex {
+                    uuid,
+                    name,
+                    settings,
+                    mapping,
+                    shards: Vec::new(),
+                }));
+            }
             return Err(QuorixError::ResourceAlreadyExists {
                 resource_type: "index".to_owned(),
                 resource_id: name.clone(),
@@ -2318,9 +2400,7 @@ impl ClusterState {
         }
         mapping.version = mapping.version.max(1);
 
-        if shards.is_empty() {
-            shards = synthesize_shards(uuid, &settings, local_node_id);
-        } else {
+        {
             for shard in &shards {
                 if shard.index_uuid != uuid {
                     return Err(QuorixError::IllegalArgument {
@@ -2339,17 +2419,10 @@ impl ClusterState {
                     });
                 }
             }
-            sort_shards_canonically(&mut shards);
         }
 
         let mapping_version = mapping.version;
-        let meta = Arc::new(IndexMetadata {
-            uuid,
-            name: name.clone(),
-            settings: settings.clone(),
-            mapping: mapping.clone(),
-            shards: Arc::from(shards.as_slice()),
-        });
+        let meta = self.new_index_metadata(uuid, name.clone(), settings.clone(), mapping.clone());
 
         let mut next_indices = (*self.indices).clone();
         let mut next_by_name = (*self.indices_by_name).clone();
@@ -2372,6 +2445,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         let outcome = ApplyOutcome {
@@ -2388,7 +2463,7 @@ impl ClusterState {
                 name,
                 settings,
                 mapping,
-                shards,
+                shards: Vec::new(),
             },
             outcome,
             mutated: true,
@@ -2451,6 +2526,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         let outcome = ApplyOutcome {
@@ -2543,6 +2620,7 @@ impl ClusterState {
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),
+            allocation: existing_meta.allocation.clone(),
         });
 
         let mut next_indices = (*self.indices).clone();
@@ -2564,6 +2642,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         let outcome = ApplyOutcome {
@@ -2625,16 +2705,14 @@ impl ClusterState {
         }
         next_settings.validate()?;
 
-        let next_shards = if next_settings.number_of_replicas != old_replicas {
-            let reconciled = reconcile_replicas(
-                index_uuid,
-                &existing_meta.shards,
-                next_settings.number_of_shards,
-                next_settings.number_of_replicas,
-            );
-            Arc::from(reconciled.as_slice())
+        let (allocation, next_shards) = if next_settings.number_of_replicas != old_replicas {
+            let (allocation, routing) = self.replan_replicas(existing_meta, next_settings.clone());
+            (allocation, Arc::from(routing.as_slice()))
         } else {
-            Arc::clone(&existing_meta.shards)
+            (
+                existing_meta.allocation.clone(),
+                Arc::clone(&existing_meta.shards),
+            )
         };
 
         let updated_meta = Arc::new(IndexMetadata {
@@ -2643,6 +2721,7 @@ impl ClusterState {
             settings: next_settings,
             mapping: existing_meta.mapping.clone(),
             shards: next_shards,
+            allocation,
         });
 
         let mut next_indices = (*self.indices).clone();
@@ -2664,6 +2743,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         let outcome = ApplyOutcome {
@@ -2719,6 +2800,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         let outcome = ApplyOutcome {
@@ -2765,6 +2848,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -2820,6 +2905,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -2908,6 +2995,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -2948,6 +3037,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -2997,6 +3088,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -3037,6 +3130,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -3200,6 +3295,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         Ok(StateTransition {
@@ -3221,11 +3318,27 @@ impl ClusterState {
         backing_uuid: IndexUuid,
         settings: IndexSettings,
         mut mapping: IndexMapping,
-        mut shards: Vec<ShardRouting>,
-        local_node_id: Option<&NodeId>,
     ) -> QuorixResult<StateTransition> {
         validate_index_name(&data_stream.name)?;
-        if self.data_streams.contains_key(&data_stream.name) {
+        if let Some(existing) = self.data_streams.get(&data_stream.name) {
+            let backing_matches = data_stream.backing_indices.len() == 1
+                && existing.backing_indices.first() == data_stream.backing_indices.first()
+                && self
+                    .indices
+                    .get(&backing_uuid)
+                    .is_some_and(|m| Some(&m.name) == data_stream.backing_indices.first());
+            if backing_matches {
+                // The same create sent again after a lost answer.
+                return Ok(
+                    self.unchanged_transition(ClusterStateDelta::CreateDataStream {
+                        data_stream,
+                        backing_uuid,
+                        settings,
+                        mapping,
+                        shards: Vec::new(),
+                    }),
+                );
+            }
             return Err(QuorixError::ResourceAlreadyExists {
                 resource_type: "data_stream".to_owned(),
                 resource_id: data_stream.name.clone(),
@@ -3292,20 +3405,14 @@ impl ClusterState {
             })?;
         }
         mapping.version = mapping.version.max(1);
-        if shards.is_empty() {
-            shards = synthesize_shards(backing_uuid, &settings, local_node_id);
-        } else {
-            sort_shards_canonically(&mut shards);
-        }
 
         let mapping_version = mapping.version;
-        let meta = Arc::new(IndexMetadata {
-            uuid: backing_uuid,
-            name: backing_name.clone(),
-            settings: settings.clone(),
-            mapping: mapping.clone(),
-            shards: Arc::from(shards.as_slice()),
-        });
+        let meta = self.new_index_metadata(
+            backing_uuid,
+            backing_name.clone(),
+            settings.clone(),
+            mapping.clone(),
+        );
 
         let mut next_indices = (*self.indices).clone();
         let mut next_by_name = (*self.indices_by_name).clone();
@@ -3330,6 +3437,8 @@ impl ClusterState {
             data_streams: Arc::new(next_ds),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         Ok(StateTransition {
@@ -3339,7 +3448,7 @@ impl ClusterState {
                 backing_uuid,
                 settings,
                 mapping,
-                shards,
+                shards: Vec::new(),
             },
             outcome: ApplyOutcome {
                 state_version: next_state_version,
@@ -3360,8 +3469,6 @@ impl ClusterState {
         new_backing_uuid: IndexUuid,
         settings: IndexSettings,
         mut mapping: IndexMapping,
-        mut shards: Vec<ShardRouting>,
-        local_node_id: Option<&NodeId>,
     ) -> QuorixResult<StateTransition> {
         let Some(existing_ds) = self.data_streams.get(&name) else {
             return Err(QuorixError::ResourceNotFound {
@@ -3370,6 +3477,26 @@ impl ClusterState {
                 reason: format!("no such data stream [{name}]"),
             });
         };
+        if existing_ds.generation == expected_generation.saturating_add(1)
+            && existing_ds.current_write_index() == Some(new_backing_index.as_str())
+            && self
+                .indices
+                .get(&new_backing_uuid)
+                .is_some_and(|m| m.name == new_backing_index)
+        {
+            // The same rollover sent again after a lost answer.
+            return Ok(
+                self.unchanged_transition(ClusterStateDelta::RolloverDataStream {
+                    name,
+                    expected_generation,
+                    new_backing_index,
+                    new_backing_uuid,
+                    settings,
+                    mapping,
+                    shards: Vec::new(),
+                }),
+            );
+        }
         if existing_ds.generation != expected_generation {
             let current_write_index = existing_ds
                 .current_write_index()
@@ -3412,20 +3539,14 @@ impl ClusterState {
                 })?;
 
         mapping.version = mapping.version.max(1);
-        if shards.is_empty() {
-            shards = synthesize_shards(new_backing_uuid, &settings, local_node_id);
-        } else {
-            sort_shards_canonically(&mut shards);
-        }
 
         let mapping_version = mapping.version;
-        let meta = Arc::new(IndexMetadata {
-            uuid: new_backing_uuid,
-            name: new_backing_index.clone(),
-            settings: settings.clone(),
-            mapping: mapping.clone(),
-            shards: Arc::from(shards.as_slice()),
-        });
+        let meta = self.new_index_metadata(
+            new_backing_uuid,
+            new_backing_index.clone(),
+            settings.clone(),
+            mapping.clone(),
+        );
 
         let mut updated_ds = (**existing_ds).clone();
         updated_ds.generation = next_gen;
@@ -3454,6 +3575,8 @@ impl ClusterState {
             data_streams: Arc::new(next_ds),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         Ok(StateTransition {
@@ -3465,7 +3588,7 @@ impl ClusterState {
                 new_backing_uuid,
                 settings,
                 mapping,
-                shards,
+                shards: Vec::new(),
             },
             outcome: ApplyOutcome {
                 state_version: next_state_version,
@@ -3531,6 +3654,8 @@ impl ClusterState {
             data_streams: Arc::new(next_ds),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
 
         Ok(StateTransition {
@@ -3573,6 +3698,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::new(next),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -3628,6 +3755,8 @@ impl ClusterState {
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::new(next),
             custom: Arc::clone(&self.custom),
+            nodes: Arc::clone(&self.nodes),
+            data_order: Arc::clone(&self.data_order),
         };
         Ok(StateTransition {
             next_state,
@@ -3656,7 +3785,11 @@ impl ClusterState {
         }
         let key = custom_key(&kind, &id);
         if self.custom.get(&key).is_some_and(|old| **old == value) {
-            return Ok(self.unchanged_transition());
+            return Ok(
+                self.unchanged_transition(ClusterStateDelta::AdvanceSecurityEpoch {
+                    new_epoch: None,
+                }),
+            );
         }
         let mut next = (*self.custom).clone();
         next.insert(key, Arc::new(value.clone()));
@@ -3666,25 +3799,15 @@ impl ClusterState {
     fn apply_delete_custom(&self, kind: String, id: String) -> QuorixResult<StateTransition> {
         let key = custom_key(&kind, &id);
         if self.custom.get(&key).is_none() {
-            return Ok(self.unchanged_transition());
+            return Ok(
+                self.unchanged_transition(ClusterStateDelta::AdvanceSecurityEpoch {
+                    new_epoch: None,
+                }),
+            );
         }
         let mut next = (*self.custom).clone();
         next.remove(&key);
         self.custom_transition(next, ClusterStateDelta::DeleteCustom { kind, id })
-    }
-
-    fn unchanged_transition(&self) -> StateTransition {
-        StateTransition {
-            next_state: self.clone(),
-            canonical_delta: ClusterStateDelta::AdvanceSecurityEpoch { new_epoch: None },
-            outcome: ApplyOutcome {
-                state_version: self.state_version,
-                mapping_version: None,
-                security_epoch: self.security_epoch,
-                rejected_groups: Vec::new(),
-            },
-            mutated: false,
-        }
     }
 
     fn custom_transition(
@@ -3709,7 +3832,7 @@ impl ClusterState {
         })
     }
 
-    fn next_state_version(&self) -> QuorixResult<u64> {
+    pub(crate) fn next_state_version(&self) -> QuorixResult<u64> {
         self.state_version
             .checked_add(1)
             .ok_or_else(|| QuorixError::IllegalArgument {
@@ -3787,7 +3910,10 @@ fn validate_mapping_entry(
     Ok(())
 }
 
-fn stage_mapping_group(
+/// Stages one document mapping group onto the accepted fields; all-or-nothing per group.
+///
+/// Returns the staged fields, the number of added fields and whether anything changed.
+pub fn stage_mapping_group(
     group: &DocMappingGroup,
     accepted_fields: &BTreeMap<String, FieldMapping>,
     current_total: usize,
@@ -4018,109 +4144,4 @@ fn merge_field_mapping(
     }
 
     Ok((merged, added_count, mutated))
-}
-
-fn synthesize_shards(
-    index_uuid: IndexUuid,
-    settings: &IndexSettings,
-    local_node_id: Option<&NodeId>,
-) -> Vec<ShardRouting> {
-    let per_shard = 1usize.saturating_add(settings.number_of_replicas as usize);
-    let total = (settings.number_of_shards as usize).saturating_mul(per_shard);
-    let mut shards = Vec::with_capacity(total);
-
-    for shard_idx in 0..settings.number_of_shards {
-        let shard_id = ShardId::new(shard_idx);
-        let (primary_node, primary_state, primary_term) = match local_node_id {
-            Some(node) => (
-                Some(node.clone()),
-                ShardState::Started,
-                PrimaryTerm::INITIAL,
-            ),
-            None => (None, ShardState::Unassigned, PrimaryTerm::UNASSIGNED),
-        };
-        shards.push(ShardRouting {
-            index_uuid,
-            shard_id,
-            primary: true,
-            node_id: primary_node,
-            state: primary_state,
-            primary_term,
-        });
-
-        for _ in 0..settings.number_of_replicas {
-            shards.push(ShardRouting {
-                index_uuid,
-                shard_id,
-                primary: false,
-                node_id: None,
-                state: ShardState::Unassigned,
-                primary_term: PrimaryTerm::UNASSIGNED,
-            });
-        }
-    }
-
-    sort_shards_canonically(&mut shards);
-    shards
-}
-
-fn reconcile_replicas(
-    index_uuid: IndexUuid,
-    existing_shards: &[ShardRouting],
-    number_of_shards: u32,
-    desired_replicas: u32,
-) -> Vec<ShardRouting> {
-    let desired = desired_replicas as usize;
-    let mut out = Vec::new();
-
-    for shard_idx in 0..number_of_shards {
-        let shard_id = ShardId::new(shard_idx);
-        let mut replicas = Vec::new();
-        for shard in existing_shards {
-            if shard.shard_id != shard_id {
-                continue;
-            }
-            if shard.primary {
-                out.push(shard.clone());
-            } else {
-                replicas.push(shard.clone());
-            }
-        }
-
-        if replicas.len() < desired {
-            let missing = desired - replicas.len();
-            for _ in 0..missing {
-                replicas.push(ShardRouting {
-                    index_uuid,
-                    shard_id,
-                    primary: false,
-                    node_id: None,
-                    state: ShardState::Unassigned,
-                    primary_term: PrimaryTerm::UNASSIGNED,
-                });
-            }
-        } else if replicas.len() > desired {
-            replicas.sort_by(|a, b| {
-                replica_keep_rank(a.state)
-                    .cmp(&replica_keep_rank(b.state))
-                    .then_with(|| b.primary_term.cmp(&a.primary_term))
-                    .then_with(|| a.node_id.cmp(&b.node_id))
-            });
-            replicas.truncate(desired);
-        }
-
-        out.extend(replicas);
-    }
-
-    sort_shards_canonically(&mut out);
-    out
-}
-
-const fn replica_keep_rank(state: ShardState) -> u8 {
-    match state {
-        ShardState::Started => 0,
-        ShardState::Relocating => 1,
-        ShardState::Initializing => 2,
-        ShardState::Unassigned => 3,
-    }
 }

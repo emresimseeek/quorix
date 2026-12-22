@@ -4517,6 +4517,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tokio",
  "xxhash-rust",
 ]
 

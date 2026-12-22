@@ -486,6 +486,16 @@ pub enum QuorixError {
         /// Discovery failure explanation.
         reason: String,
     },
+    /// The request must run on the Raft leader, which is another node or not known yet
+    /// (`503`, `cluster_manager_not_discovered_exception`).
+    NotLeader {
+        /// Raft id of the current leader, when known.
+        leader_raft_id: Option<u64>,
+        /// Control-plane address of the current leader, when known.
+        leader_control_addr: Option<String>,
+        /// Human-readable explanation.
+        reason: String,
+    },
     /// Node or subsystem temporarily unavailable (`503`, `service_unavailable_exception`).
     ServiceUnavailable {
         /// Unavailability explanation.
@@ -609,6 +619,7 @@ impl QuorixError {
             | Self::IllegalState { .. } => 500,
             Self::UnavailableShards { .. }
             | Self::ClusterManagerNotDiscovered { .. }
+            | Self::NotLeader { .. }
             | Self::ServiceUnavailable { .. } => 503,
         }
     }
@@ -637,7 +648,9 @@ impl QuorixError {
             Self::StorageCorruption { .. } => "corrupt_index_exception",
             Self::Io { .. } => "io_exception",
             Self::UnavailableShards { .. } => "unavailable_shards_exception",
-            Self::ClusterManagerNotDiscovered { .. } => "cluster_manager_not_discovered_exception",
+            Self::ClusterManagerNotDiscovered { .. } | Self::NotLeader { .. } => {
+                "cluster_manager_not_discovered_exception"
+            }
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
@@ -676,6 +689,7 @@ impl QuorixError {
             | Self::Io { reason, .. }
             | Self::UnavailableShards { reason, .. }
             | Self::ClusterManagerNotDiscovered { reason }
+            | Self::NotLeader { reason, .. }
             | Self::ServiceUnavailable { reason }
             | Self::Search { reason }
             | Self::Generic { reason }
@@ -815,6 +829,7 @@ impl QuorixError {
             | Self::NotAcceptable { .. }
             | Self::RejectedExecution { .. }
             | Self::ClusterManagerNotDiscovered { .. }
+            | Self::NotLeader { .. }
             | Self::ServiceUnavailable { .. }
             | Self::Search { .. }
             | Self::Generic { .. }

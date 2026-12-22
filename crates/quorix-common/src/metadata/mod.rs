@@ -28,15 +28,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::error::QuorixResult;
+use tokio::sync::watch;
 
+use crate::error::{QuorixError, QuorixResult};
+
+mod cluster;
 mod local_wal;
 mod state;
 mod templates;
 
 #[cfg(test)]
+mod cluster_tests;
+#[cfg(test)]
 mod tests;
 
+pub use cluster::{ClusterNode, IndexAllocation, MAX_CLUSTER_NODES};
 pub use local_wal::{LocalWalMetadataStore, WalRecoveryStats};
 pub use state::{
     ApplyOutcome, ClusterState, ClusterStateDelta, DEFAULT_COERCE, DEFAULT_IGNORE_MALFORMED,
@@ -46,6 +52,7 @@ pub use state::{
     IndexSettingsUpdate, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
     KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
     MappingGroupRejection, MappingRejectionReason, PutMappingDelta, ShardRouting, ShardState,
+    StateTransition, stage_mapping_group,
 };
 pub use templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD,
@@ -79,4 +86,50 @@ pub trait MetadataStore: Send + Sync + 'static {
 
     /// Validates, durably persists, and commits a [`ClusterStateDelta`].
     fn apply_delta(&self, delta: ClusterStateDelta) -> BoxFuture<'_, QuorixResult<ApplyOutcome>>;
+
+    /// Subscribes to the `state_version` of the applied state; the value rises with every change.
+    ///
+    /// The default is for stores that cannot announce changes: the receiver never changes.
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        watch::channel(self.current_state().state_version).1
+    }
+
+    /// Waits until the applied `state_version` is at least `version`, or fails when `timeout`
+    /// elapses first. Must be awaited inside a Tokio runtime (it uses the Tokio timer).
+    fn wait_for_state_version(
+        &self,
+        version: u64,
+        timeout: Duration,
+    ) -> BoxFuture<'_, QuorixResult<()>> {
+        let mut rx = self.subscribe();
+        Box::pin(async move {
+            let timed_out = |seen: u64| QuorixError::Timeout {
+                reason: format!(
+                    "timed out after {timeout:?} waiting for state_version {version} (current: {seen})"
+                ),
+            };
+            if *rx.borrow_and_update() >= version {
+                return Ok(());
+            }
+            let reached = {
+                let waited =
+                    tokio::time::timeout(timeout, rx.wait_for(|seen| *seen >= version)).await;
+                match waited {
+                    Ok(Ok(_)) => Some(true),
+                    Ok(Err(_)) => None,
+                    Err(_) => Some(false),
+                }
+            };
+            match reached {
+                Some(true) => Ok(()),
+                Some(false) => {
+                    let seen = *rx.borrow();
+                    Err(timed_out(seen))
+                }
+                None => Err(QuorixError::ServiceUnavailable {
+                    reason: "metadata store shut down while waiting for state_version".to_owned(),
+                }),
+            }
+        })
+    }
 }

@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::clock_rng::{QuorixClock, SimClock, SystemClock};
 use crate::error::{QuorixError, QuorixResult};
-use crate::ids::{IndexUuid, NodeId};
+use crate::ids::IndexUuid;
 
 use super::state::{ApplyOutcome, ClusterState, ClusterStateDelta};
 use super::{BoxFuture, MetadataStore};
@@ -137,9 +138,9 @@ pub struct LocalWalMetadataStore {
     state: ArcSwap<ClusterState>,
     commit_lock: Mutex<WalBackend>,
     wal_path: Option<PathBuf>,
-    local_node_id: Option<NodeId>,
     clock: Arc<dyn QuorixClock>,
     last_leader_contact_ms: AtomicU64,
+    state_version_tx: watch::Sender<u64>,
     recovery_stats: WalRecoveryStats,
     epoch_waiters: Arc<EpochWaiterHub>,
     #[cfg(not(miri))]
@@ -166,20 +167,14 @@ impl LocalWalMetadataStore {
     /// Creates an in-memory store with no WAL file and a deterministic [`SimClock`] (Miri-safe).
     #[must_use]
     pub fn in_memory(cluster_uuid: IndexUuid, cluster_name: impl Into<String>) -> Self {
-        Self::in_memory_with_options(
-            cluster_uuid,
-            cluster_name,
-            None,
-            Arc::new(SimClock::default()),
-        )
+        Self::in_memory_with_options(cluster_uuid, cluster_name, Arc::new(SimClock::default()))
     }
 
-    /// Creates an in-memory store with an optional local node ID and injected [`QuorixClock`].
+    /// Creates an in-memory store with an injected [`QuorixClock`].
     #[must_use]
     pub fn in_memory_with_options(
         cluster_uuid: IndexUuid,
         cluster_name: impl Into<String>,
-        local_node_id: Option<NodeId>,
         clock: Arc<dyn QuorixClock>,
     ) -> Self {
         let initial = ClusterState::empty(cluster_uuid, cluster_name);
@@ -188,9 +183,9 @@ impl LocalWalMetadataStore {
             state: ArcSwap::from_pointee(initial),
             commit_lock: Mutex::new(WalBackend::Memory),
             wal_path: None,
-            local_node_id,
             clock,
             last_leader_contact_ms: AtomicU64::new(now_ms),
+            state_version_tx: watch::channel(0).0,
             recovery_stats: WalRecoveryStats::default(),
             epoch_waiters: Arc::new(EpochWaiterHub::new()),
             #[cfg(not(miri))]
@@ -215,17 +210,15 @@ impl LocalWalMetadataStore {
             wal_path,
             cluster_uuid,
             cluster_name,
-            None,
             Arc::new(SystemClock::new()),
         )
     }
 
-    /// Opens or creates a crash-safe local metadata WAL file with explicit local node ID and clock.
+    /// Opens or creates a crash-safe local metadata WAL file with an explicit clock.
     pub fn open_with_options(
         wal_path: impl Into<PathBuf>,
         cluster_uuid: IndexUuid,
         cluster_name: impl Into<String>,
-        local_node_id: Option<NodeId>,
         clock: Arc<dyn QuorixClock>,
     ) -> QuorixResult<Self> {
         let path = wal_path.into();
@@ -237,10 +230,11 @@ impl LocalWalMetadataStore {
             fsync_parent_dir(&path)?;
             (0u64, WalRecoveryStats::default())
         } else {
-            replay_wal(&mut file, &mut state, local_node_id.as_ref())?
+            replay_wal(&mut file, &mut state)?
         };
 
         let now_ms = clock.now_unix_ms();
+        let state_version_tx = watch::channel(state.state_version).0;
         Ok(Self {
             state: ArcSwap::from_pointee(state),
             commit_lock: Mutex::new(WalBackend::File {
@@ -249,9 +243,9 @@ impl LocalWalMetadataStore {
                 offset,
             }),
             wal_path: Some(path),
-            local_node_id,
             clock,
             last_leader_contact_ms: AtomicU64::new(now_ms),
+            state_version_tx,
             recovery_stats,
             epoch_waiters: Arc::new(EpochWaiterHub::new()),
             #[cfg(not(miri))]
@@ -282,7 +276,7 @@ impl LocalWalMetadataStore {
 
         let current = self.state.load_full();
         let old_epoch = current.security_epoch;
-        let transition = current.apply_delta_pure(delta, self.local_node_id.as_ref())?;
+        let transition = current.apply_delta_pure(delta)?;
         if !transition.mutated {
             return Ok(transition.outcome);
         }
@@ -307,7 +301,9 @@ impl LocalWalMetadataStore {
         }
 
         let new_epoch = transition.next_state.security_epoch;
+        let new_version = transition.next_state.state_version;
         self.state.store(Arc::new(transition.next_state));
+        self.state_version_tx.send_replace(new_version);
         self.last_leader_contact_ms
             .store(self.clock.now_unix_ms(), Ordering::Release);
 
@@ -416,6 +412,10 @@ impl MetadataStore for LocalWalMetadataStore {
             store: self,
             delta: Some(delta),
         })
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.state_version_tx.subscribe()
     }
 }
 
@@ -697,11 +697,7 @@ fn append_and_sync_frame(file: &mut File, offset: u64, frame: &[u8]) -> io::Resu
     file.sync_all()
 }
 
-fn replay_wal(
-    file: &mut File,
-    state: &mut ClusterState,
-    local_node_id: Option<&NodeId>,
-) -> QuorixResult<(u64, WalRecoveryStats)> {
+fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, WalRecoveryStats)> {
     let file_len = file.metadata()?.len();
     file.seek(SeekFrom::Start(0))?;
 
@@ -786,15 +782,15 @@ fn replay_wal(
                 caused_by: None,
             })?;
 
-        let transition = state
-            .apply_delta_pure(record.delta, local_node_id)
-            .map_err(|err| QuorixError::StorageCorruption {
+        let transition = state.apply_delta_pure(record.delta).map_err(|err| {
+            QuorixError::StorageCorruption {
                 reason: format!(
                     "failed to replay metadata WAL record seq {} at offset {valid_offset}: {err}",
                     record.seq
                 ),
                 caused_by: None,
-            })?;
+            }
+        })?;
 
         if !transition.mutated || record.seq != transition.next_state.state_version {
             return Err(QuorixError::StorageCorruption {

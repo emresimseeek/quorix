@@ -359,7 +359,6 @@ fn miri_two_thread_reader_writer_and_security_epoch_wakeup() {
     let store: Arc<dyn MetadataStore> = Arc::new(LocalWalMetadataStore::in_memory_with_options(
         uuid(1),
         "miri-cluster",
-        Some(NodeId::new("node-1").expect("node-1")),
         clock,
     ));
 
@@ -434,7 +433,6 @@ fn validation_lookup_helpers_and_settings_invariants() {
     let store = LocalWalMetadataStore::in_memory_with_options(
         uuid(9),
         "val-cluster",
-        Some(node_id.clone()),
         Arc::new(SimClock::new(42_000)),
     );
     assert_eq!(store.last_leader_contact_ms(), 42_000);
@@ -492,7 +490,7 @@ fn validation_lookup_helpers_and_settings_invariants() {
         QuorixError::IllegalArgument { .. }
     ));
 
-    // Create with explicit out-of-order shards and confirm canonical sorting.
+    // Explicit shards in a create delta are validated but placement ignores them.
     let explicit_shards = vec![
         ShardRouting {
             index_uuid: uuid(0x42),
@@ -533,18 +531,19 @@ fn validation_lookup_helpers_and_settings_invariants() {
     let metrics = snap.index_by_name("metrics").expect("metrics by name");
     assert_eq!(snap.index_by_uuid(&uuid(0x42)), Some(metrics));
     let routings = snap.shard_routings(&uuid(0x42)).expect("routings");
-    assert_eq!(routings.len(), 3);
+    // Routing is derived from the allocation, not taken from the delta: no node yet.
+    let layout: Vec<(u32, bool, bool)> = routings
+        .iter()
+        .map(|r| (r.shard_id.as_u32(), r.primary, r.node_id.is_some()))
+        .collect();
     assert_eq!(
-        (routings[0].shard_id.as_u32(), routings[0].primary),
-        (0, true)
-    );
-    assert_eq!(
-        (routings[1].shard_id.as_u32(), routings[1].primary),
-        (1, true)
-    );
-    assert_eq!(
-        (routings[2].shard_id.as_u32(), routings[2].primary),
-        (1, false)
+        layout,
+        vec![
+            (0, true, false),
+            (0, false, false),
+            (1, true, false),
+            (1, false, false)
+        ]
     );
 
     // Duplicate name and duplicate UUID fail with ResourceAlreadyExists.
@@ -774,14 +773,12 @@ mod wal_fs_tests {
         let dir = TempDir::new("recovery");
         let wal_path = dir.path.join("metadata.qwal");
         let cluster_uuid = uuid(0xAA);
-        let node = Some(NodeId::new("node-wal-1").expect("node"));
 
         let expected_state = {
             let store = LocalWalMetadataStore::open_with_options(
                 &wal_path,
                 cluster_uuid,
                 "wal-cluster",
-                node.clone(),
                 Arc::new(SimClock::new(1000)),
             )
             .expect("open fresh WAL");
@@ -877,7 +874,6 @@ mod wal_fs_tests {
                 &wal_path,
                 cluster_uuid,
                 "wal-cluster",
-                node.clone(),
                 Arc::new(SimClock::new(2000)),
             )
             .expect("reopen after garbage tail");
@@ -911,7 +907,6 @@ mod wal_fs_tests {
                 &wal_path,
                 cluster_uuid,
                 "wal-cluster",
-                node.clone(),
                 Arc::new(SimClock::new(3000)),
             )
             .expect("reopen after torn payload");
@@ -946,7 +941,6 @@ mod wal_fs_tests {
                 &wal_path,
                 cluster_uuid,
                 "wal-cluster",
-                node.clone(),
                 Arc::new(SimClock::new(4000)),
             )
             .expect("reopen after torn checksum tail");
@@ -973,7 +967,6 @@ mod wal_fs_tests {
             &wal_path,
             cluster_uuid,
             "wal-cluster",
-            node.clone(),
             Arc::new(SimClock::new(5000)),
         )
         .expect("final reopen");
@@ -1006,7 +999,6 @@ mod wal_fs_tests {
             &wal_path,
             cluster_uuid,
             "wal-cluster",
-            node,
             Arc::new(SimClock::new(6000)),
         )
         .expect_err("mid-file corruption must fail");
@@ -1250,7 +1242,6 @@ fn ingest_pipeline_wal_roundtrip_and_wildcard_delete() {
             &wal_path,
             cluster_uuid,
             "ingest-cluster",
-            None,
             Arc::new(SimClock::new(1000)),
         )
         .expect("open wal");
@@ -1290,7 +1281,6 @@ fn ingest_pipeline_wal_roundtrip_and_wildcard_delete() {
             &wal_path,
             cluster_uuid,
             "ingest-cluster",
-            None,
             Arc::new(SimClock::new(2000)),
         )
         .expect("reopen wal");
@@ -1330,7 +1320,6 @@ fn ingest_pipeline_in_memory_put_and_wildcard_delete() {
     let store = LocalWalMetadataStore::in_memory_with_options(
         uuid(0x43),
         "ingest-miri",
-        None,
         Arc::new(SimClock::new(1000)),
     );
 

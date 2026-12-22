@@ -19,6 +19,7 @@ pulp.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [lints]
