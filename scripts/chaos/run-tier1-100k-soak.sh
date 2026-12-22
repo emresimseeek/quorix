@@ -63,10 +63,10 @@ if (( SHARDS > SEEDS )); then
 fi
 
 mkdir -p "$OUT_DIR/shards"
-echo "[tier1-soak] building release test binary for dst_soak..."
+echo "[tier1-soak] building release test binary..."
 cd "$REPO_ROOT"
 META_FILE="${OUT_DIR}/cargo-test-meta.jsonl"
-cargo test --release -p quorix-conformance --test dst_soak --no-run \
+cargo test --release -p quorix-conformance --test it --no-run \
   --message-format=json > "$META_FILE"
 
 TEST_BIN="$(python3 - "$META_FILE" <<'PY'
@@ -81,7 +81,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
         continue
     if (
         obj.get("reason") == "compiler-artifact"
-        and obj.get("target", {}).get("name") == "dst_soak"
+        and obj.get("target", {}).get("name") == "it"
         and obj.get("executable")
     ):
         print(obj["executable"])
@@ -89,7 +89,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
 PY
 )"
 if [[ -z "$TEST_BIN" || ! -x "$TEST_BIN" ]]; then
-  echo "error: could not resolve dst_soak release test binary" >&2
+  echo "error: could not resolve the release test binary" >&2
   exit 1
 fi
 echo "[tier1-soak] binary: ${TEST_BIN}"

@@ -31,5 +31,5 @@ docker compose -f docker/shippers/docker-compose.yml up --abort-on-container-exi
   to `otel-v1-apm-span-*` and `logs-otel-v1-*`.
 - For fast local wire-protocol verification without Docker, run:
   ```bash
-  cargo nextest run -p quorix-conformance --test shippers_e2e
+  cargo nextest run -p quorix-conformance --test it shippers_e2e::
   ```

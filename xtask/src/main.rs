@@ -163,6 +163,14 @@ struct MetadataPackage {
     id: String,
     name: String,
     dependencies: Vec<MetadataDependency>,
+    targets: Vec<MetadataTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataTarget {
+    name: String,
+    kind: Vec<String>,
+    src_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,7 +281,29 @@ fn run_check_dag() -> Result<String, String> {
         graph.insert(pkg.name.clone(), internal_deps);
     }
 
-    validate_workspace_dag(&graph)
+    let summary = validate_workspace_dag(&graph)?;
+    for pkg in &metadata.packages {
+        for target in &pkg.targets {
+            if member_ids.contains(pkg.id.as_str()) && target.kind.iter().any(|k| k == "test") {
+                let source = fs::read_to_string(&target.src_path)
+                    .map_err(|e| format!("failed to read {}: {e}", target.src_path))?;
+                check_test_program(&pkg.name, &target.name, &source)?;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Every test program links the whole engine again, so a crate has one, `tests/it`. Any other
+/// must need its own process and say why in its documentation.
+fn check_test_program(package: &str, name: &str, source: &str) -> Result<(), String> {
+    if name == "it" || source.lines().any(|l| l.starts_with("//! Own program: ")) {
+        return Ok(());
+    }
+    Err(format!(
+        "`{package}` has the separate test program `{name}`: make it a module of tests/it/main.rs, \
+         or give the reason in a line `//! Own program: ...`"
+    ))
 }
 
 fn validate_workspace_dag(graph: &BTreeMap<String, BTreeSet<String>>) -> Result<String, String> {
@@ -724,6 +754,16 @@ mod tests {
     fn canonical_19_crate_dag_passes() {
         let res = validate_workspace_dag(&canonical_graph());
         assert!(res.is_ok(), "unexpected error: {res:?}");
+    }
+
+    #[test]
+    fn separate_test_program_needs_a_reason() {
+        assert!(check_test_program("quorix-http", "it", "mod routes;").is_ok());
+        let reason = "//! Own program: it replaces the allocator.\n";
+        assert!(check_test_program("quorix-http", "zero_alloc", reason).is_ok());
+        let err = check_test_program("quorix-http", "routes", "//! Routes.\n")
+            .expect_err("a second program without a reason");
+        assert!(err.contains("tests/it/main.rs"), "{err}");
     }
 
     #[test]

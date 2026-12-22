@@ -107,7 +107,7 @@ fn streaming_kway_terms_100k_exact_and_tiny_ram() {
 }
 
 #[test]
-#[ignore = "10M release cardinality soak; run with cargo test --release -p quorix-agg --test terms_10m_memory_proof -- --ignored"]
+#[ignore = "10M release cardinality soak; run with cargo test --release -p quorix-agg --test it terms_10m_memory_proof:: -- --ignored"]
 fn streaming_kway_terms_10m_exact_under_50mb() {
     run_cardinality_proof(10_000_000);
 }

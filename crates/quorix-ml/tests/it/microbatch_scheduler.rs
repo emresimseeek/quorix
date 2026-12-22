@@ -198,12 +198,13 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The clock stands still while anything can run, so only a full batch flushes before the wait ends.
+#[tokio::test(start_paused = true)]
 async fn coalesces_requests_up_to_max_batch_size() {
     let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(30_000)
+        .with_max_wait_ms(50)
         .with_max_queue_depth(64);
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
@@ -231,7 +232,7 @@ async fn coalesces_requests_up_to_max_batch_size() {
     scheduler.shutdown().await.expect("graceful shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn timer_flushes_partial_batch() {
     let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
@@ -256,7 +257,7 @@ async fn timer_flushes_partial_batch() {
     scheduler.shutdown().await.expect("graceful shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn length_sort_preserves_bit_exact_results_and_reduces_padding() {
     let inputs = vec![
         "abcd".to_owned(),
@@ -276,7 +277,7 @@ async fn length_sort_preserves_bit_exact_results_and_reduces_padding() {
     let backend = Arc::new(DeterministicBackend::new());
     let sorted_config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(30_000)
+        .with_max_wait_ms(50)
         .with_max_queue_depth(64);
     let scheduler = Arc::new(
         MicroBatchScheduler::new(backend.clone(), sorted_config).expect("create sorted scheduler"),
@@ -313,7 +314,7 @@ async fn length_sort_preserves_bit_exact_results_and_reduces_padding() {
     let unsorted_backend = Arc::new(DeterministicBackend::new());
     let unsorted_config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(30_000)
+        .with_max_wait_ms(50)
         .with_max_queue_depth(64)
         .with_length_sort_enabled(false);
     let unsorted_scheduler = Arc::new(
@@ -465,12 +466,12 @@ async fn queue_backpressure_returns_structured_429() {
     scheduler.shutdown().await.expect("graceful shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn graceful_shutdown_drains_queued_requests_and_rejects_new_ones() {
     let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(8)
-        .with_max_wait_ms(30_000)
+        .with_max_wait_ms(50)
         .with_max_queue_depth(16);
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
@@ -508,12 +509,12 @@ async fn graceful_shutdown_drains_queued_requests_and_rejects_new_ones() {
     scheduler.shutdown().await.expect("idempotent shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn batches_sparse_encoding_and_same_query_rerank_requests() {
     let backend = Arc::new(DeterministicBackend::new());
     let config = MicroBatchConfig::default()
         .with_max_batch_size(5)
-        .with_max_wait_ms(30_000)
+        .with_max_wait_ms(50)
         .with_max_queue_depth(32);
     let scheduler =
         Arc::new(MicroBatchScheduler::new(backend.clone(), config).expect("create scheduler"));
@@ -598,7 +599,7 @@ impl LocalInferenceBackend for RecordingCandleBackend {
 }
 
 #[cfg(feature = "candle")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn live_candle_backend_batched_embeddings_match_unbatched_results() {
     use quorix_ml::{
         BertConfig, BertWeights, CandleBertBackend, PoolingStrategy, TokenizerConfig,
@@ -660,7 +661,7 @@ async fn live_candle_backend_batched_embeddings_match_unbatched_results() {
             backend.clone(),
             MicroBatchConfig::default()
                 .with_max_batch_size(32)
-                .with_max_wait_ms(30_000)
+                .with_max_wait_ms(50)
                 .with_max_queue_depth(128),
         )
         .expect("create scheduler"),

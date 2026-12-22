@@ -1,4 +1,6 @@
 //! Verifies zero heap allocations on ASCII fast-paths of `PriorityDfaRouter`.
+//!
+//! Own program: it replaces the global allocator to count allocations.
 
 #![allow(unsafe_code)]
 

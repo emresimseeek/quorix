@@ -106,7 +106,7 @@ run_deny() {
 
 run_audit() {
   echo "==> Running automated unsafe inventory + in-process fuzz smoke suite"
-  cargo nextest run -p quorix-conformance --test security_audit
+  cargo nextest run -p quorix-conformance --test it security_audit::
 }
 
 case "${MODE}" in

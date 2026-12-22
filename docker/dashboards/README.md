@@ -19,7 +19,7 @@ This directory provides a Docker Compose stack and Playwright E2E suite for runn
 ## Running the Rust Wire-Protocol Suite (No Docker Required)
 
 ```sh
-cargo nextest run -p quorix-conformance --test dashboards_e2e
+cargo nextest run -p quorix-conformance --test it dashboards_e2e::
 ```
 
 ## Running Against Unmodified Dashboards 3.10.0

@@ -1,4 +1,6 @@
 //! Integration test proving zero heap allocations during steady-state token streaming.
+//!
+//! Own program: it replaces the global allocator to count allocations.
 
 #![allow(unsafe_code)]
 

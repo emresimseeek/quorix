@@ -1,6 +1,7 @@
 //! Integration test proving zero heap allocations on steady-state sorted keyword Doc Values
-//! dictionary iteration, binary-search lookup (including >256B keys), and 1024-doc batch extraction
-//!.
+//! dictionary iteration, binary-search lookup (including >256B keys), and 1024-doc batch extraction.
+//!
+//! Own program: it replaces the global allocator to count allocations.
 
 #![allow(unsafe_code)]
 

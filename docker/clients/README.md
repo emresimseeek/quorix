@@ -26,5 +26,5 @@ docker compose -f docker/clients/docker-compose.yml up --abort-on-container-exit
 - Self-signed CI TLS certificates are allowed inside the isolated Docker Compose network.
 - For fast local verification without Docker, run:
   ```bash
-  cargo nextest run -p quorix-conformance --test official_clients
+  cargo nextest run -p quorix-conformance --test it official_clients::
   ```

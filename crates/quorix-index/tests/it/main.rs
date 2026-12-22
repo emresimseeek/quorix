@@ -1,0 +1,35 @@
+//! Integration tests of `quorix-index`: one program, one module per topic.
+
+mod bkd_1d;
+mod bkd_nd;
+mod block_join_and_index_sort;
+mod data_streams;
+mod disk_footprint_10k;
+mod doc_values_numeric;
+mod doc_values_sorted_keyword;
+mod dwpt_indexing;
+mod dynamic_mapping;
+mod dynamic_mapping_rules;
+mod float_precision_codecs;
+mod id_primary_index;
+mod knn_on_disk_mapping;
+mod mapping_field_types;
+mod merge_crash_dst;
+mod merge_live_docs_concurrency;
+mod merge_streaming_sections;
+mod norms_positions;
+mod on_disk_scoped_filtered_knn;
+mod postings_bmw;
+mod postings_dense_bitset;
+mod qseg_bundle;
+mod qvec_atomic_commit;
+mod refresh_cut;
+mod segment_reader_scoped;
+mod sparse_postings;
+mod star_tree_section;
+mod stored_fields;
+mod templates_and_targets;
+mod term_dict_fst;
+mod vector_merge_reclaim;
+mod vector_section6;
+mod version_map_bounded;

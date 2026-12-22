@@ -65,7 +65,7 @@ jobs:
           ENABLE_SIGKILL: ${{ inputs.enable_sigkill }}
         run: |
           mkdir -p "${CHAOS_ARTIFACT_DIR}"
-          cargo nextest run -p quorix-conformance --test tier2_chaos
+          cargo nextest run -p quorix-conformance --test it tier2_chaos::
 
       - name: Upload forensic artifacts
         if: always()

@@ -12,14 +12,14 @@ Operational runners for the soak gates:
 
 The permanent PR CI regression seed bank lives in
 `crates/quorix-conformance/src/dst_soak.rs` (`REGRESSION_SEEDS`) and is executed by
-`cargo nextest run -p quorix-conformance --test dst_soak`.
+`cargo nextest run -p quorix-conformance --test it dst_soak::`.
 
 ## Tier-1 100K-Seed Release Soak
 
 Fast smoke / CI-sized run:
 
 ```bash
-cargo nextest run -p quorix-conformance --test dst_soak
+cargo nextest run -p quorix-conformance --test it dst_soak::
 ```
 
 Full sharded 100,000-seed-per-subsystem release soak:
@@ -32,7 +32,7 @@ scripts/chaos/run-tier1-100k-soak.sh \
   --out-dir target/soak/tier1-100k
 ```
 
-The script builds the release `dst_soak` test binary once, splits the seed range across
+The script builds the release test binary once, splits the seed range across
 parallel shard processes, writes per-shard logs under `<out-dir>/shards/`, and merges results
 into:
 
@@ -42,7 +42,7 @@ into:
 
 Tunables: `--start-seed`, `--seeds`, `--shards`, `--batch-size`, `--out-dir` (or the matching
 `QUORIX_SOAK_*` environment variables). A failing seed can be reproduced deterministically with
-`QUORIX_SOAK_SEEDS=1 QUORIX_SOAK_START_SEED=<seed> cargo test --release -p quorix-conformance --test dst_soak tier1_full_release_soak_from_env -- --ignored --nocapture`.
+`QUORIX_SOAK_SEEDS=1 QUORIX_SOAK_START_SEED=<seed> cargo test --release -p quorix-conformance --test it dst_soak::tier1_full_release_soak_from_env -- --ignored --nocapture`.
 
 ## Tier-2 72-Hour Linux Kernel Burn-In
 
@@ -95,5 +95,5 @@ mismatch, or the RSS slope exceeds `MAX_RSS_SLOPE_BYTES_PER_HOUR` (default 1 MiB
 cargo fmt --all -- --check
 cargo xtask check-dag
 cargo clippy -p quorix-conformance --all-targets -- -D warnings
-cargo nextest run -p quorix-conformance --test dst_soak
+cargo nextest run -p quorix-conformance --test it dst_soak::
 ```

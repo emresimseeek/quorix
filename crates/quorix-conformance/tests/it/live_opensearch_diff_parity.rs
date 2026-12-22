@@ -15,14 +15,13 @@
 //!
 //! ```text
 //! QUORIX_LIVE_OS_URL=http://127.0.0.1:19200 \
-//!   cargo test -p quorix-conformance --test live_opensearch_diff_parity -- --ignored --nocapture
+//!   cargo test -p quorix-conformance --test it live_opensearch_diff_parity:: -- --ignored --nocapture
 //! ```
 //!
 //! Set `QUORIX_LIVE_PARITY_REPORT_ONLY=1` to write the report without failing on mismatches.
 
 #![deny(unsafe_code)]
 #![cfg(not(miri))]
-#![recursion_limit = "1024"]
 #![allow(
     clippy::too_many_lines,
     clippy::cognitive_complexity,

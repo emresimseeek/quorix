@@ -1167,6 +1167,21 @@ mod tests {
         }
         let pool = BoundedCpuPool::new(PoolKind::Write, PoolConfig::new(3, 8).expect("config"))
             .expect("pool");
+        // A thread serves only requests made after its first look at the epoch: let all three look.
+        let all_running = Arc::new(std::sync::Barrier::new(3));
+        let looks: Vec<_> = (0..3)
+            .map(|_| {
+                let all_running = Arc::clone(&all_running);
+                pool.try_execute(move || {
+                    all_running.wait();
+                    crate::memory_trim::collect_requested()
+                })
+                .expect("enqueue")
+            })
+            .collect();
+        for look in looks {
+            assert_eq!(look.wait(), Ok(false));
+        }
         let before = COLLECTS.load(Ordering::SeqCst);
         crate::memory_trim::request_collect().expect("collector installed");
         pool.wake_for_trim();

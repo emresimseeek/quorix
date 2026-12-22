@@ -1,0 +1,17 @@
+//! Integration tests of `quorix-search`: one program, one module per topic.
+
+mod async_search;
+mod derived_fields;
+mod fetch_multifield_script_refs;
+mod fgac_7_channels_adversarial;
+mod geo_queries_and_sort;
+mod hybrid_search;
+mod multi_segment_perf_parity;
+mod numeric_sort_pruning;
+mod pit_and_scroll;
+mod reindex_by_query;
+mod script_fields_and_sort;
+mod search_coordinator;
+mod search_pipeline;
+mod suggesters_and_percolator;
+mod tasks_and_cancel;
