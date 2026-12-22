@@ -202,6 +202,7 @@ fn write_options(
         routing: params.get("routing").cloned(),
         pipeline: params.get("pipeline").cloned(),
         user: None,
+        wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
     })
 }
 
@@ -217,8 +218,37 @@ fn project(filter: &SourceFilter, source: &Bytes) -> QuorixResult<Option<Bytes>>
     }
 }
 
-fn write_shards_ok(out: &mut Vec<u8>) {
-    out.extend_from_slice(b"\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0}");
+/// Writes the `_shards` object of a write answer from the copies that took part.
+fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardAck) {
+    out.extend_from_slice(b"\"_shards\":{\"total\":");
+    write_u64(out, u64::from(ack.total));
+    out.extend_from_slice(b",\"successful\":");
+    write_u64(out, u64::from(ack.successful));
+    out.extend_from_slice(b",\"failed\":");
+    write_u64(out, ack.failed.len() as u64);
+    if !ack.failed.is_empty() {
+        out.extend_from_slice(b",\"failures\":[");
+        for (i, failure) in ack.failed.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.push(b'{');
+            write_key(out, "_index");
+            write_json_str(out, index);
+            out.extend_from_slice(b",\"_shard\":0,");
+            write_key(out, "_node");
+            write_json_str(out, &failure.node);
+            out.extend_from_slice(b",\"reason\":");
+            let mut reason = Vec::new();
+            write_quorix_error(&mut reason, &failure.error);
+            out.extend_from_slice(&reason);
+            out.extend_from_slice(b",\"primary\":");
+            write_bool(out, failure.primary);
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
+    out.push(b'}');
 }
 
 fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome) {
@@ -236,7 +266,7 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome) {
     if outcome.result == WriteResult::Noop {
         out.extend_from_slice(b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}");
     } else {
-        write_shards_ok(out);
+        write_shards(out, &outcome.index, &outcome.shards);
     }
     if outcome.forced_refresh {
         out.extend_from_slice(b",\"forced_refresh\":true");
@@ -464,6 +494,7 @@ impl<F> CoreHttpHandler<F> {
         let default_pipeline = ctx.query.extra.get("pipeline").cloned();
         let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
         let require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
+        let wait_for_active_shards = ctx.query.extra.get("wait_for_active_shards").cloned();
         let payload = ctx.effective_body.clone();
         if payload.trim_ascii().is_empty() {
             return Err(QuorixError::Parsing {
@@ -483,6 +514,7 @@ impl<F> CoreHttpHandler<F> {
                 default_pipeline.as_deref(),
                 refresh,
                 require_alias,
+                wait_for_active_shards,
                 &sec,
             )
         })
@@ -2879,6 +2911,71 @@ impl<'a> BulkPermissions<'a> {
     }
 }
 
+/// Where one written item of a `_bulk` answer has its `_shards` object.
+struct ItemMark {
+    /// Offset of the first byte of the item (after the separating comma).
+    start: usize,
+    /// Offset at which the `_shards` object belongs.
+    shards_at: usize,
+    /// Offset after the last byte of the item.
+    end: usize,
+    index: String,
+    action: &'static str,
+    id: String,
+    /// Answer of the write itself (a node without copies answers `1/1/0`).
+    ack: crate::replication::ShardAck,
+}
+
+/// Fills the `_shards` of the written items. An index whose replication failed turns its items
+/// into errors: the documents stay on this node, but the write is not confirmed. Returns the
+/// answer and whether any item failed that way.
+fn with_shard_answers(
+    results: Vec<u8>,
+    marks: &[ItemMark],
+    acks: &crate::engine::BatchAcks,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(results.len() + marks.len() * 48);
+    let mut cursor = 0usize;
+    let mut failed = false;
+    for mark in marks {
+        match acks.get(&mark.index) {
+            Some(Err(err)) => {
+                failed = true;
+                out.extend_from_slice(&results[cursor..mark.start]);
+                out.push(b'{');
+                write_key(&mut out, mark.action);
+                out.push(b'{');
+                write_key(&mut out, "_index");
+                write_json_str(&mut out, &mark.index);
+                out.push(b',');
+                write_key(&mut out, "_id");
+                write_json_str(&mut out, &mark.id);
+                out.extend_from_slice(b",\"status\":");
+                let mut err_json = Vec::new();
+                let status = write_quorix_error(&mut err_json, err);
+                write_u64(&mut out, u64::from(status));
+                out.extend_from_slice(b",\"error\":");
+                out.extend_from_slice(&err_json);
+                out.extend_from_slice(b"}}");
+            }
+            Some(Ok(ack)) => {
+                out.extend_from_slice(&results[cursor..mark.shards_at]);
+                write_shards(&mut out, &mark.index, ack);
+                out.extend_from_slice(&results[mark.shards_at..mark.end]);
+            }
+            None => {
+                out.extend_from_slice(&results[cursor..mark.shards_at]);
+                write_shards(&mut out, &mark.index, &mark.ack);
+                out.extend_from_slice(&results[mark.shards_at..mark.end]);
+            }
+        }
+        cursor = mark.end;
+    }
+    out.extend_from_slice(&results[cursor..]);
+    (out, failed)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_bulk(
     engine: &SingleNodeEngine,
     payload: &Bytes,
@@ -2886,6 +2983,7 @@ fn execute_bulk(
     default_pipeline: Option<&str>,
     refresh: RefreshPolicy,
     require_alias: bool,
+    wait_for_active_shards: Option<String>,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
@@ -3089,10 +3187,10 @@ fn execute_bulk(
     let mut results: Vec<u8> = Vec::with_capacity(items.len() * 160);
     let mut errors = false;
     let mut touched: BTreeSet<String> = BTreeSet::new();
-    let mut wal_batch: BTreeMap<
-        String,
-        (quorix_common::IndexUuid, u64, Vec<crate::WalBatchEntry>),
-    > = BTreeMap::new();
+    let mut wal_batch = crate::engine::WriteBatch {
+        wait_for_active_shards,
+        ..Default::default()
+    };
     let mut precomputed: Vec<Option<QuorixResult<WriteOutcome>>> =
         (0..items.len()).map(|_| None).collect();
     {
@@ -3209,6 +3307,9 @@ fn execute_bulk(
             }
         }
     }
+    // Items that took part in a write, in order: where their `_shards` goes, so that the answer
+    // of the copies can be written after the operations were replicated.
+    let mut marks: Vec<ItemMark> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             results.push(b',');
@@ -3216,6 +3317,7 @@ fn execute_bulk(
         let source = item.source_loc.get(payload, &extra_sources);
         let action = item.op.as_str();
         let index = item.index.as_deref().or(default_index);
+        let item_start = results.len();
         results.push(b'{');
         write_key(&mut results, action);
         let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
@@ -3291,6 +3393,7 @@ fn execute_bulk(
                                 seq_no: -1,
                                 primary_term: 0,
                                 forced_refresh: false,
+                                shards: crate::replication::ShardAck::single(),
                             }),
                             Ok((eff_index, eff_id, eff_routing, eff_bytes, false)) => {
                                 let opts = WriteOptions {
@@ -3303,6 +3406,7 @@ fn execute_bulk(
                                     routing: eff_routing,
                                     pipeline: Some("_none".to_owned()),
                                     user: None,
+                                    wait_for_active_shards: None,
                                 };
                                 engine.index_doc_canonical_by_name_with_wal_batch(
                                     &eff_index,
@@ -3327,6 +3431,7 @@ fn execute_bulk(
                                 .clone()
                                 .or_else(|| default_pipeline.map(str::to_owned)),
                             user: sec.access.is_some().then(|| sec.clone()),
+                            wait_for_active_shards: None,
                         };
                         match item.op {
                             BulkOp::Index | BulkOp::Create => engine
@@ -3354,7 +3459,15 @@ fn execute_bulk(
                                 }),
                                 Some(id) => parse_update_body(source).and_then(|(mut req, _)| {
                                     req.retry_on_conflict = item.retry_on_conflict;
-                                    engine.update_doc(index, id, &req, &opts).map(|(o, _)| o)
+                                    engine
+                                        .update_doc_with_batch(
+                                            index,
+                                            id,
+                                            &req,
+                                            &opts,
+                                            Some(&mut wal_batch),
+                                        )
+                                        .map(|(o, _)| o)
                                 }),
                             },
                         }
@@ -3378,13 +3491,14 @@ fn execute_bulk(
                 results.extend_from_slice(b",\"result\":\"");
                 results.extend_from_slice(o.result.as_str().as_bytes());
                 results.extend_from_slice(b"\",");
-                if o.result == WriteResult::Noop {
+                let shards_at = if o.result == WriteResult::Noop {
                     results.extend_from_slice(
                         b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}",
                     );
+                    None
                 } else {
-                    write_shards_ok(&mut results);
-                }
+                    Some(results.len())
+                };
                 results.extend_from_slice(b",\"_seq_no\":");
                 crate::json_out::write_i64(&mut results, o.seq_no);
                 results.extend_from_slice(b",\"_primary_term\":");
@@ -3398,6 +3512,17 @@ fn execute_bulk(
                 results.extend_from_slice(b",\"status\":");
                 write_u64(&mut results, u64::from(o.http_status()));
                 results.push(b'}');
+                if let Some(shards_at) = shards_at {
+                    marks.push(ItemMark {
+                        start: item_start,
+                        shards_at,
+                        end: results.len() + 1,
+                        index: o.index.clone(),
+                        action,
+                        id: o.id.clone(),
+                        ack: o.shards.clone(),
+                    });
+                }
                 if o.http_status() >= 400 && o.result != WriteResult::NotFound {
                     errors = true;
                 }
@@ -3434,7 +3559,10 @@ fn execute_bulk(
     }
 
     // Group-commit all buffered WAL entries (one fsync per touched index) before refreshing/responding.
-    engine.flush_wal_batch(wal_batch)?;
+    wal_batch.refresh = refresh.refreshes();
+    let acks = engine.flush_wal_batch(wal_batch)?;
+    let (results, replication_failed) = with_shard_answers(results, &marks, &acks);
+    errors |= replication_failed;
 
     if refresh.refreshes() {
         for index in &touched {
