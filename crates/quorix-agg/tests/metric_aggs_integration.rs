@@ -206,7 +206,7 @@ fn zero_dom_parser_parses_all_8_metrics_and_nested_aggs() {
 
     let bad = parse_aggs("{\n  \"x\": { \"bogus\": { \"field\": \"p\" } }\n}").unwrap_err();
     assert!(
-        matches!(bad, QuorixError::Parsing { line: Some(2), .. }),
+        matches!(&bad, QuorixError::Parsing { reason, .. } if reason == "Unknown aggregation type [bogus]"),
         "{bad:?}"
     );
 
