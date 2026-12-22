@@ -920,7 +920,10 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "format" => {
-                    format = Some(p.read_string()?);
+                    let text = p.read_string()?;
+                    quorix_index::mapping::date_format_check::validate_date_format(&text)
+                        .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+                    format = Some(text);
                     Ok(())
                 }
                 "time_zone" => {
@@ -2184,12 +2187,14 @@ impl<'de> QueryParser<'de> {
                         id = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
-                    "_routing" => {
+                    // A shard answers for every document of its index, so the routing of the
+                    // item has no effect here.
+                    "routing" | "version" | "version_type" => {
                         p.skip_json_value(1)?;
                         Ok(())
                     }
                     other => Err(p.error(format!(
-                        "[more_like_this] document reference does not support field [{other}]"
+                        "failed to parse More Like This item. unknown field [{other}]"
                     ))),
                 })?;
                 let id = id.ok_or_else(|| {
