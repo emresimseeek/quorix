@@ -496,6 +496,11 @@ pub enum QuorixError {
         /// Human-readable explanation.
         reason: String,
     },
+    /// This node holds no copy of the index (`503`, `no_shard_available_action_exception`).
+    NoLocalCopy {
+        /// Index name.
+        index: String,
+    },
     /// Node or subsystem temporarily unavailable (`503`, `service_unavailable_exception`).
     ServiceUnavailable {
         /// Unavailability explanation.
@@ -620,6 +625,7 @@ impl QuorixError {
             Self::UnavailableShards { .. }
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::NotLeader { .. }
+            | Self::NoLocalCopy { .. }
             | Self::ServiceUnavailable { .. } => 503,
         }
     }
@@ -651,6 +657,7 @@ impl QuorixError {
             Self::ClusterManagerNotDiscovered { .. } | Self::NotLeader { .. } => {
                 "cluster_manager_not_discovered_exception"
             }
+            Self::NoLocalCopy { .. } => "no_shard_available_action_exception",
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
@@ -703,6 +710,9 @@ impl QuorixError {
                 Cow::Borrowed(reason.as_str())
             }
             Self::IndexNotFound { index, .. } => Cow::Owned(format!("no such index [{index}]")),
+            Self::NoLocalCopy { index } => {
+                Cow::Owned(format!("this node holds no copy of index [{index}]"))
+            }
             Self::DocumentMissing { doc_id, .. } => {
                 Cow::Owned(format!("[{doc_id}]: document missing"))
             }
@@ -875,6 +885,9 @@ impl QuorixError {
             }
             Self::ClusterBlock { index, .. } => {
                 root_cause.index = index.clone();
+            }
+            Self::NoLocalCopy { index } => {
+                root_cause.index = Some(index.clone());
             }
             Self::IndexNotFound { index, index_uuid } => {
                 root_cause.resource_type = Some("index_or_alias".to_owned());
