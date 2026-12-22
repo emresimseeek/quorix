@@ -498,11 +498,12 @@ fn parse_sort_value(
                             });
                         }
                         if let Some(unmapped_type) = opts.get("unmapped_type") {
-                            if !matches!(unmapped_type, ArenaValue::Str(_)) {
+                            let ArenaValue::Str(type_name) = unmapped_type else {
                                 return Err(parse_err("[unmapped_type] must be a string"));
-                            }
+                            };
                             if !field.key.starts_with('_') {
                                 unmapped_sort_fields.insert(field.key.to_owned());
+                                spec.unmapped_type = Some((*type_name).to_owned());
                             }
                         }
                         if let Some(nested_val) = opts.get("nested") {
