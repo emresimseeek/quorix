@@ -27,6 +27,7 @@ pub mod parallel;
 pub mod phrase;
 pub mod query_string;
 pub mod scaled;
+mod score_fold;
 pub mod scorer;
 pub mod script_exec;
 mod slice;
@@ -157,7 +158,8 @@ pub use parallel::{
     PARALLEL_MAX_THREADS, PARALLEL_MIN_SEGMENT_DOCS, parallel_map_indices, parallel_worker_count,
 };
 pub use phrase::{
-    PhraseToken, analyze_phrase_tokens, exact_phrase_freq, score_phrase_bm25, sloppy_phrase_freq,
+    PhraseToken, SloppyScratch, analyze_phrase_tokens, exact_phrase_freq, score_phrase_bm25,
+    sloppy_phrase_freq, sloppy_phrase_freq_with,
 };
 pub use query_string::{
     MAX_QUERY_STRING_DEPTH, QueryStringParseOptions, SimpleQueryStringParseOptions,

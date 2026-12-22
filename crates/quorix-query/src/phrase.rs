@@ -4,8 +4,7 @@
 //! All segment accesses flow through [`SegmentReader`] with `&SecurityContext` so tombstones
 //! (`.del`), DLS, and FLS are enforced fail-closed at the storage boundary.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use hashbrown::HashMap as FastHashMap;
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
@@ -249,27 +248,313 @@ fn exact_phrase_freq_by_slot<'p>(
     freq
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SloppyHeapEntry {
-    /// Normalized position: `doc_pos - rel_pos`.
-    norm_pos: i64,
-    /// Slot index (`0..k`).
-    slot: usize,
-    /// Index into `slot_positions[slot]`.
-    occ_idx: usize,
+/// Cursor of one phrase slot inside [`SloppyScratch`].
+#[derive(Debug, Clone, Copy, Default)]
+struct SloppyPp {
+    /// Position of the slot inside the phrase.
+    offset: i64,
+    /// Current document position minus `offset`.
+    position: i64,
+    /// Positions of the slot not read yet.
+    remaining: usize,
+    /// Index of the next position to read.
+    next: usize,
+    rpt_group: i32,
+    rpt_ind: usize,
 }
 
-/// Computes Lucene-exact sloppy phrase frequency (`slop > 0`) for a single document using a
-/// sliding min-heap mirroring `SloppyPhraseScorer`.
+/// Reusable buffers of the sloppy phrase matcher.
+#[derive(Debug, Default)]
+pub struct SloppyScratch {
+    pps: Vec<SloppyPp>,
+    /// 1-based binary heap of slot indices, ordered like Lucene's `PhraseQueue`.
+    heap: Vec<u32>,
+    /// Slot indices of all repeat groups, group after group, each sorted by offset.
+    group_members: Vec<u32>,
+    group_ranges: Vec<(usize, usize)>,
+    stack: Vec<u32>,
+    marks: Vec<bool>,
+}
+
+struct SloppyMatcher<'a> {
+    s: &'a mut SloppyScratch,
+    positions: &'a [Vec<u32>],
+    slop: i64,
+    end: i64,
+    has_rpts: bool,
+    positioned: bool,
+    match_length: i64,
+}
+
+impl SloppyMatcher<'_> {
+    fn less(&self, a: u32, b: u32) -> bool {
+        let (x, y) = (&self.s.pps[a as usize], &self.s.pps[b as usize]);
+        if x.position != y.position {
+            return x.position < y.position;
+        }
+        if x.offset != y.offset {
+            return x.offset < y.offset;
+        }
+        a < b
+    }
+
+    fn heap_add(&mut self, pp: u32) {
+        self.s.heap.push(pp);
+        let mut i = self.s.heap.len() - 1;
+        while i > 1 && self.less(pp, self.s.heap[i >> 1]) {
+            self.s.heap[i] = self.s.heap[i >> 1];
+            i >>= 1;
+        }
+        self.s.heap[i] = pp;
+    }
+
+    fn heap_pop(&mut self) -> Option<u32> {
+        let size = self.s.heap.len() - 1;
+        if size == 0 {
+            return None;
+        }
+        let top = self.s.heap[1];
+        self.s.heap[1] = self.s.heap[size];
+        self.s.heap.pop();
+        let size = size - 1;
+        if size > 1 {
+            let node = self.s.heap[1];
+            let mut i = 1;
+            let mut j = 2;
+            if j < size && self.less(self.s.heap[j + 1], self.s.heap[j]) {
+                j += 1;
+            }
+            while j <= size && self.less(self.s.heap[j], node) {
+                self.s.heap[i] = self.s.heap[j];
+                i = j;
+                j = i << 1;
+                if j < size && self.less(self.s.heap[j + 1], self.s.heap[j]) {
+                    j += 1;
+                }
+            }
+            self.s.heap[i] = node;
+        }
+        Some(top)
+    }
+
+    fn heap_top(&self) -> Option<u32> {
+        self.s.heap.get(1).copied()
+    }
+
+    fn next_position(&mut self, pp: u32) -> bool {
+        let list = &self.positions[pp as usize];
+        let cur = &mut self.s.pps[pp as usize];
+        if cur.remaining == 0 {
+            return false;
+        }
+        cur.remaining -= 1;
+        cur.position = i64::from(list[cur.next]) - cur.offset;
+        cur.next += 1;
+        true
+    }
+
+    fn first_position(&mut self, pp: u32) {
+        let len = self.positions[pp as usize].len();
+        let cur = &mut self.s.pps[pp as usize];
+        cur.remaining = len;
+        cur.next = 0;
+        self.next_position(pp);
+    }
+
+    fn advance_pp(&mut self, pp: u32) -> bool {
+        if !self.next_position(pp) {
+            return false;
+        }
+        self.end = self.end.max(self.s.pps[pp as usize].position);
+        true
+    }
+
+    fn tp_pos(&self, pp: u32) -> i64 {
+        let cur = &self.s.pps[pp as usize];
+        cur.position + cur.offset
+    }
+
+    fn lesser(&self, a: u32, b: u32) -> u32 {
+        let (x, y) = (&self.s.pps[a as usize], &self.s.pps[b as usize]);
+        if x.position < y.position || (x.position == y.position && x.offset < y.offset) {
+            a
+        } else {
+            b
+        }
+    }
+
+    /// Index inside its group of a member that sits on the same document position as `pp`.
+    fn collide(&self, pp: u32) -> Option<usize> {
+        let (lo, hi) = self.s.group_ranges[self.s.pps[pp as usize].rpt_group as usize];
+        let pos = self.tp_pos(pp);
+        self.s.group_members[lo..hi]
+            .iter()
+            .find(|&&m| m != pp && self.tp_pos(m) == pos)
+            .map(|&m| self.s.pps[m as usize].rpt_ind)
+    }
+
+    fn advance_rpts(&mut self, mut pp: u32) -> bool {
+        if self.s.pps[pp as usize].rpt_group < 0 {
+            return true;
+        }
+        let (lo, hi) = self.s.group_ranges[self.s.pps[pp as usize].rpt_group as usize];
+        let len = hi - lo;
+        self.s.marks.clear();
+        self.s.marks.resize(len, false);
+        let mut marked = 0_usize;
+        let k0 = self.s.pps[pp as usize].rpt_ind;
+        while let Some(k) = self.collide(pp) {
+            pp = self.lesser(pp, self.s.group_members[lo + k]);
+            if !self.advance_pp(pp) {
+                return false;
+            }
+            if k != k0 && !self.s.marks[k] {
+                self.s.marks[k] = true;
+                marked += 1;
+            }
+        }
+        self.s.stack.clear();
+        while marked > 0 {
+            let Some(pp2) = self.heap_pop() else { break };
+            self.s.stack.push(pp2);
+            let cur = self.s.pps[pp2 as usize];
+            if cur.rpt_group >= 0 && cur.rpt_ind < len && self.s.marks[cur.rpt_ind] {
+                self.s.marks[cur.rpt_ind] = false;
+                marked -= 1;
+            }
+        }
+        for i in (0..self.s.stack.len()).rev() {
+            let pp2 = self.s.stack[i];
+            self.heap_add(pp2);
+        }
+        true
+    }
+
+    /// Positions the cursors on the first match candidate; `false` when a slot is exhausted.
+    fn reset(&mut self, term_ids: &[u32]) -> bool {
+        let k = self.s.pps.len();
+        self.end = i64::MIN;
+        self.s.heap.clear();
+        self.s.heap.push(0);
+        self.match_length = i64::MAX;
+        self.s.group_members.clear();
+        self.s.group_ranges.clear();
+        for pp in 0..k as u32 {
+            self.first_position(pp);
+            self.s.pps[pp as usize].rpt_group = -1;
+        }
+        // Slots of one term that sit on the same document position form a repeat group.
+        for i in 0..k {
+            if self.s.pps[i].rpt_group >= 0 {
+                continue;
+            }
+            let start = self.s.group_members.len();
+            for j in i + 1..k {
+                if self.s.pps[j].rpt_group < 0
+                    && self.s.pps[j].offset != self.s.pps[i].offset
+                    && term_ids[j] == term_ids[i]
+                    && self.tp_pos(j as u32) == self.tp_pos(i as u32)
+                {
+                    if self.s.group_members.len() == start {
+                        self.s.group_members.push(i as u32);
+                    }
+                    self.s.group_members.push(j as u32);
+                }
+            }
+            if self.s.group_members.len() > start {
+                let g = self.s.group_ranges.len() as i32;
+                let end = self.s.group_members.len();
+                let pps = &self.s.pps;
+                self.s.group_members[start..end].sort_by_key(|&m| pps[m as usize].offset);
+                for (ind, idx) in (start..end).enumerate() {
+                    let m = self.s.group_members[idx] as usize;
+                    self.s.pps[m].rpt_group = g;
+                    self.s.pps[m].rpt_ind = ind;
+                }
+                self.s.group_ranges.push((start, end));
+            }
+        }
+        self.has_rpts = !self.s.group_ranges.is_empty();
+        for g in 0..self.s.group_ranges.len() {
+            let (lo, hi) = self.s.group_ranges[g];
+            for j in 1..hi - lo {
+                for _ in 0..j {
+                    let m = self.s.group_members[lo + j];
+                    if !self.next_position(m) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for pp in 0..k as u32 {
+            self.end = self.end.max(self.s.pps[pp as usize].position);
+            self.heap_add(pp);
+        }
+        true
+    }
+
+    fn next_match(&mut self) -> bool {
+        if !self.positioned {
+            return false;
+        }
+        let Some(mut pp) = self.heap_pop() else {
+            return false;
+        };
+        self.match_length = self.end - self.s.pps[pp as usize].position;
+        let mut next = self.heap_top().map_or(i64::MAX, |t| self.s.pps[t as usize].position);
+        while self.advance_pp(pp) {
+            if self.has_rpts && !self.advance_rpts(pp) {
+                break;
+            }
+            if self.s.pps[pp as usize].position > next {
+                self.heap_add(pp);
+                if self.match_length <= self.slop {
+                    return true;
+                }
+                let Some(popped) = self.heap_pop() else {
+                    self.positioned = false;
+                    return false;
+                };
+                pp = popped;
+                next = self.heap_top().map_or(i64::MAX, |t| self.s.pps[t as usize].position);
+                self.match_length = self.end - self.s.pps[pp as usize].position;
+            } else {
+                let len2 = self.end - self.s.pps[pp as usize].position;
+                if len2 < self.match_length {
+                    self.match_length = len2;
+                }
+            }
+        }
+        self.positioned = false;
+        self.match_length <= self.slop
+    }
+}
+
+/// Computes the sloppy phrase frequency of one document the way Lucene's `SloppyPhraseMatcher`
+/// and `PhraseScorer` do: `1 / (1 + matchLength)` of every match summed in `f32`.
 ///
-/// Each element of `slot_positions` is a sorted list of `(term_group_id, doc_pos)` occurrences for
-/// that phrase slot, where two slots that share the **same query term** share the same
-/// `term_group_id` so repeated phrase terms (e.g. `"to be or not to be"`) are required to bind to
-/// **distinct** document occurrences.
-///
-/// Returns `sum(1.0 / (distance + 1.0))` across all valid alignments with `distance <= slop`.
+/// `slot_positions[i]` holds the sorted document positions of slot `i`; slots that share a
+/// `slot_term_ids` value are the same query term and must not bind to the same occurrence.
 #[must_use]
 pub fn sloppy_phrase_freq(
+    slot_offsets: &[u32],
+    slot_term_ids: &[u32],
+    slot_positions: &[Vec<u32>],
+    slop: u32,
+) -> f64 {
+    sloppy_phrase_freq_with(
+        &mut SloppyScratch::default(),
+        slot_offsets,
+        slot_term_ids,
+        slot_positions,
+        slop,
+    )
+}
+
+/// [`sloppy_phrase_freq`] with caller-owned buffers.
+#[must_use]
+pub fn sloppy_phrase_freq_with(
+    scratch: &mut SloppyScratch,
     slot_offsets: &[u32],
     slot_term_ids: &[u32],
     slot_positions: &[Vec<u32>],
@@ -282,80 +567,33 @@ pub fn sloppy_phrase_freq(
     if slot_positions.iter().any(Vec::is_empty) {
         return 0.0;
     }
-
-    let slop_i64 = i64::from(slop);
-    let mut heap: BinaryHeap<Reverse<SloppyHeapEntry>> = BinaryHeap::with_capacity(k);
-    let mut current_pos = vec![0_u32; k];
-    let mut end = i64::MIN;
-
-    for i in 0..k {
-        let p = slot_positions[i][0];
-        let norm = i64::from(p) - i64::from(slot_offsets[i]);
-        current_pos[i] = p;
-        end = end.max(norm);
-        heap.push(Reverse(SloppyHeapEntry {
-            norm_pos: norm,
-            slot: i,
-            occ_idx: 0,
-        }));
+    if k == 1 {
+        return slot_positions[0].len() as f64;
     }
-
-    // Check if any term_id repeats across slots.
-    let mut has_repeats = false;
-    for i in 0..k {
-        for j in (i + 1)..k {
-            if slot_term_ids[i] == slot_term_ids[j] {
-                has_repeats = true;
-                break;
-            }
-        }
-        if has_repeats {
-            break;
-        }
+    scratch.pps.clear();
+    scratch.pps.extend(slot_offsets.iter().map(|&o| SloppyPp {
+        offset: i64::from(o),
+        ..SloppyPp::default()
+    }));
+    let mut m = SloppyMatcher {
+        s: scratch,
+        positions: slot_positions,
+        slop: i64::from(slop),
+        end: i64::MIN,
+        has_rpts: false,
+        positioned: false,
+        match_length: i64::MAX,
+    };
+    m.positioned = m.reset(slot_term_ids);
+    if !m.next_match() {
+        return 0.0;
     }
-
-    let mut freq = 0.0_f64;
-
-    while let Some(Reverse(entry)) = heap.pop() {
-        let start = entry.norm_pos;
-        let match_length = end - start;
-
-        if match_length <= slop_i64 {
-            let collides = has_repeats && has_repeat_collision(slot_term_ids, &current_pos);
-            if !collides {
-                freq += 1.0_f64 / (match_length as f64 + 1.0_f64);
-            }
-        }
-
-        let next_idx = entry.occ_idx + 1;
-        if next_idx >= slot_positions[entry.slot].len() {
-            break;
-        }
-        let next_pos = slot_positions[entry.slot][next_idx];
-        let next_norm = i64::from(next_pos) - i64::from(slot_offsets[entry.slot]);
-        current_pos[entry.slot] = next_pos;
-        end = end.max(next_norm);
-        heap.push(Reverse(SloppyHeapEntry {
-            norm_pos: next_norm,
-            slot: entry.slot,
-            occ_idx: next_idx,
-        }));
+    let weight = |len: i64| 1.0_f32 / (1.0_f32 + len as f32);
+    let mut freq = weight(m.match_length);
+    while m.next_match() {
+        freq += weight(m.match_length);
     }
-
-    freq
-}
-
-#[inline]
-fn has_repeat_collision(slot_term_ids: &[u32], current_pos: &[u32]) -> bool {
-    let k = slot_term_ids.len();
-    for i in 0..k {
-        for j in (i + 1)..k {
-            if slot_term_ids[i] == slot_term_ids[j] && current_pos[i] == current_pos[j] {
-                return true;
-            }
-        }
-    }
-    false
+    f64::from(freq)
 }
 
 /// Weight of a phrase: `boost * (sum_idf as f32)`. `sum_idf` is the `f64` sum of the `f32`-narrowed
@@ -481,6 +719,7 @@ struct PhraseMutableState<'a> {
     /// Alias-resolved root slot of every slot, filled once per window.
     slot_roots: Vec<usize>,
     last_base_doc: Option<u32>,
+    sloppy: SloppyScratch,
 }
 
 impl<'a> PhraseMutableState<'a> {
@@ -498,6 +737,7 @@ impl<'a> PhraseMutableState<'a> {
             window_ranges: Vec::new(),
             slot_roots: Vec::new(),
             last_base_doc: None,
+            sloppy: SloppyScratch::default(),
         }
     }
 }
@@ -1638,6 +1878,7 @@ fn eval_phrase_window_core<'a>(
         window_positions,
         window_ranges,
         slot_roots,
+        sloppy,
         ..
     } = cursor_state;
 
@@ -1829,7 +2070,7 @@ fn eval_phrase_window_core<'a>(
             let freq = if slop == 0 {
                 exact_phrase_freq_with_cursors(slot_offsets, slot_positions, scratch_cursors)
             } else {
-                sloppy_phrase_freq(slot_offsets, slot_term_ids, slot_positions, slop)
+                sloppy_phrase_freq_with(sloppy, slot_offsets, slot_term_ids, slot_positions, slop)
             };
 
             if freq > 0.0 {

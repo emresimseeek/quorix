@@ -395,7 +395,13 @@ pub fn execute_query_on_shard(
     } else {
         query.clone()
     };
-    let plan = lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
+    let plan = crate::score_fold::fold_boosts(lower_multi_field_queries(
+        optimized,
+        &mut shard_stats,
+        segments,
+        sec,
+        analyzers,
+    )?);
 
     let mut result = QueryExecutionResult::default();
     let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-query::exec_shard");
@@ -647,7 +653,13 @@ pub fn execute_query_to_bitset(
     } else {
         query.clone()
     };
-    let plan = lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?;
+    let plan = crate::score_fold::fold_boosts(lower_multi_field_queries(
+        optimized,
+        &mut shard_stats,
+        &[segment],
+        sec,
+        analyzers,
+    )?);
     let prepared = if plan_is_stat_free(&plan) {
         PreparedShardPlan {
             plan,
@@ -9360,8 +9372,13 @@ impl PreparedShardPlan {
         } else {
             query.clone()
         };
-        let plan =
-            lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
+        let plan = crate::score_fold::fold_boosts(lower_multi_field_queries(
+            optimized,
+            &mut shard_stats,
+            segments,
+            sec,
+            analyzers,
+        )?);
         Self::from_lowered(
             plan,
             &mut shard_stats,
