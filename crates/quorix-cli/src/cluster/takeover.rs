@@ -12,6 +12,8 @@ use super::identity::write_atomic;
 
 /// Metadata file of a node that ran alone.
 pub const LOCAL_METADATA_FILE: &str = "metadata.qwal";
+/// Key of the transient cluster settings among the custom documents of the state.
+const TRANSIENT_SETTINGS_KEY: &str = "cluster_settings/transient";
 const ADOPTED_MARKER: &str = "standalone_adopted";
 const ADOPTED_SUFFIX: &str = "adopted";
 
@@ -97,6 +99,10 @@ pub fn takeover_deltas(state: &ClusterState) -> QuorixResult<Vec<ClusterStateDel
     let mut keys: Vec<_> = state.custom.keys().cloned().collect();
     keys.sort();
     for key in keys {
+        // Transient settings end when the cluster they belonged to ends.
+        if key == TRANSIENT_SETTINGS_KEY {
+            continue;
+        }
         let Some((kind, id)) = key.split_once('/') else {
             continue;
         };
@@ -198,6 +204,28 @@ mod tests {
         assert!(
             matches!(&deltas[0], ClusterStateDelta::CreateIndex { name, .. } if name == "logs")
         );
+    }
+
+    #[test]
+    fn transient_settings_are_not_taken_over() {
+        let uuid = IndexUuid::generate(&mut OsRng::new());
+        let mut state = ClusterState::empty(uuid, "c");
+        for id in ["persistent", "transient"] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::PutCustom {
+                    kind: "cluster_settings".to_owned(),
+                    id: id.to_owned(),
+                    value: "{}".to_owned(),
+                })
+                .expect("put")
+                .next_state;
+        }
+        let deltas = takeover_deltas(&state).expect("deltas");
+        assert_eq!(deltas.len(), 1);
+        assert!(matches!(
+            &deltas[0],
+            ClusterStateDelta::PutCustom { id, .. } if id == "persistent"
+        ));
     }
 
     #[test]

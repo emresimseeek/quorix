@@ -20,7 +20,7 @@ use quorix_storage::{AlignedBufPool, NativeStorageIo, ReactorConfig};
 
 use crate::cluster::boot;
 use crate::cluster::discovery::same_description;
-use crate::cluster::engine_port::CurrentEngine;
+use crate::cluster::engine_port::{RealEngine, restore_local_index, without_other_copies};
 use crate::cluster::forward::ForwardingHandler;
 use crate::cluster::identity::{DataDirLock, load_or_create_node_id, write_atomic};
 use crate::cluster::loopback::LocalHttp;
@@ -235,32 +235,20 @@ impl QuorixNode {
             .filter(|(_, meta)| holds_copy(&meta.allocation, &node_id))
             .map(|(uuid, meta)| (*uuid, meta.name.clone()))
             .collect();
-        let clustered = !config.discovery_seed_hosts.is_empty()
-            || !config.initial_cluster_manager_nodes.is_empty();
+        let clustered = cluster_core.is_some();
         for (uuid, index_name) in cluster_indices {
             // In a cluster, an index whose copies are on other nodes has no files here. A node
             // that runs alone opens every index of its state, also one whose directory is lost.
             if clustered && !persistence.has_local_copy(&index_name, uuid)? {
                 continue;
             }
-            let rec = persistence.recover_index(&index_name, uuid)?;
-            recovered_segments += rec.segment_paths.len();
-            replayed_wal_records += rec.wal_records.len();
-            engine.restore_index_from_storage(
-                &rec.name,
-                rec.uuid,
-                rec.segment_paths,
-                rec.live_docs,
-                |path| persistence.open_qseg_mmap(path),
-            )?;
-            engine.finish_recovery(
-                &rec.name,
-                rec.committed_max_seq_no,
-                rec.primary_term,
-                rec.global_checkpoint,
-                rec.wal_records,
-                !clustered,
-            )?;
+            let complete_holes = cluster_state
+                .index_by_uuid(&uuid)
+                .is_none_or(|meta| without_other_copies(&meta.allocation, &node_id));
+            let (segments, records) =
+                restore_local_index(&engine, &persistence, &index_name, uuid, complete_holes)?;
+            recovered_segments += segments;
+            replayed_wal_records += records;
             recovered_indices += 1;
         }
         logger.info(
@@ -376,7 +364,7 @@ impl QuorixNode {
             core.set_http_addr(local_addr);
             cluster = Some(ClusterRuntime::start(
                 Arc::clone(core),
-                Arc::new(CurrentEngine::new(Arc::clone(&engine))),
+                Arc::new(RealEngine::new(Arc::clone(&engine), Arc::clone(&persistence))),
             ));
         } else {
             register_alone(&engine_store, &config, &node_id, Some(local_addr))?;

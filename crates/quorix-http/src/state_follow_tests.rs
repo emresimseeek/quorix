@@ -57,7 +57,13 @@ fn pair() -> Pair {
 impl Pair {
     /// The engines of the node that holds the primary and of the other node.
     fn by_primary(&self, index: &str) -> (&Arc<SingleNodeEngine>, &Arc<SingleNodeEngine>) {
-        let primary = self.a.copies_of(index).expect("copies").primary;
+        let primary = self
+            .a
+            .index_metadata_from_state(index)
+            .expect("metadata")
+            .allocation
+            .primary
+            .clone();
         if primary.as_ref() == Some(&self.id_a) {
             (&self.a, &self.b)
         } else {
@@ -109,10 +115,10 @@ fn a_node_without_a_copy_serves_metadata_and_refuses_documents() {
         other.index_doc("logs", None, br#"{"a":1}"#, &WriteOptions::default()),
         Err(QuorixError::NoLocalCopy { .. })
     ));
-    let copies = other.copies_of("logs").expect("copies");
-    assert_eq!(copies.wanted_total, 2);
-    assert_eq!(copies.in_sync.len(), 1);
-    assert_eq!(copies.recovering.len(), 1);
+    let meta = other.index_metadata_from_state("logs").expect("metadata");
+    assert_eq!(meta.settings.number_of_replicas, 1);
+    assert_eq!(meta.allocation.in_sync.len(), 1);
+    assert_eq!(meta.allocation.recovering.len(), 1);
 }
 
 #[test]

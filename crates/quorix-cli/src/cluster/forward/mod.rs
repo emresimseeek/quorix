@@ -91,18 +91,12 @@ impl ForwardingHandler {
     }
 
     fn is_forwarded(&self, ctx: &HttpRequestContext) -> bool {
-        let Some(secret) = self
-            .core
-            .local_http
-            .get()
-            .map(super::loopback::LocalHttp::secret)
-        else {
-            return false;
-        };
-        ctx.headers
-            .get(FORWARD_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == secret)
+        super::service::is_node_call(
+            &self.core,
+            ctx.headers
+                .get(FORWARD_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        )
     }
 
     async fn route(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {

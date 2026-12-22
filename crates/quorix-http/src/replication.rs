@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use hyper::body::Bytes;
 use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault};
 
+use crate::operation_permits::OperationPermits;
+
 /// What an operation does to its document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpKind {
@@ -268,6 +270,8 @@ pub(crate) struct ShardReplication {
     pub(crate) retained: Mutex<RetainedOps>,
     /// No-ops of failed writes that the next replication takes along.
     noops: Mutex<Vec<ReplicatedOp>>,
+    /// Applies of replicated operations hold it shared; a raise of the term takes it alone.
+    pub(crate) permits: OperationPermits,
 }
 
 impl ShardReplication {
@@ -277,6 +281,7 @@ impl ShardReplication {
             global_checkpoint: AtomicI64::new(GLOBAL_CHECKPOINT_UNTRACKED),
             retained: Mutex::new(RetainedOps::new()),
             noops: Mutex::new(Vec::new()),
+            permits: OperationPermits::new(),
         }
     }
 

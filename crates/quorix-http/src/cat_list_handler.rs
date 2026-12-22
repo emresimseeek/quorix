@@ -432,7 +432,7 @@ async fn op_cat_indices(
     opts: &TabularOptions,
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
-    if cat_cluster::is_local_only(ctx) {
+    if cat_cluster::is_local_only(engine, ctx) {
         return cat_cluster::local_index_sizes(engine, ctx, opts, sec).await;
     }
     let rows = cat_cluster::index_table_rows(engine, ctx, opts, sec).await?;

@@ -93,19 +93,6 @@ impl FollowState {
     }
 }
 
-/// The copies of one index, from the cluster state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CopyInfo {
-    /// Node holding the primary, `None` while there is none.
-    pub primary: Option<NodeId>,
-    /// Nodes whose copy has every acknowledged operation, the primary included.
-    pub in_sync: Vec<NodeId>,
-    /// Nodes that are fetching their copy.
-    pub recovering: Vec<NodeId>,
-    /// Copies the settings ask for: `number_of_replicas + 1`.
-    pub wanted_total: usize,
-}
-
 /// What this node does with the copy of an index the state describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyRole {
@@ -256,20 +243,6 @@ impl SingleNodeEngine {
             .collect();
         out.sort_by(|a, b| a.1.cmp(&b.1));
         out
-    }
-
-    /// The copies of `index` (an index name or an alias of one index) from the cluster state.
-    pub fn copies_of(&self, index: &str) -> QuorixResult<CopyInfo> {
-        let meta = self.index_metadata_from_state(index)?;
-        let allocation = &meta.allocation;
-        Ok(CopyInfo {
-            primary: allocation.primary.clone(),
-            in_sync: allocation.in_sync.clone(),
-            recovering: allocation.recovering.clone(),
-            wanted_total: usize::try_from(meta.settings.number_of_replicas)
-                .unwrap_or(usize::MAX)
-                .saturating_add(1),
-        })
     }
 
     fn has_local_data(&self, meta: &IndexMetadata) -> bool {

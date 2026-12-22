@@ -19,7 +19,7 @@ use crate::cluster_report::{
     CopySizes, allocation_rows, gather_copy_sizes, index_rows, local_sizes, node_rows,
     percent_text, recovery_rows, shard_rows,
 };
-use crate::cluster_view::{ClusterView, IndexView, LOCAL_ONLY_HEADER, host_of};
+use crate::cluster_view::{ClusterView, IndexView, host_of};
 use crate::engine::SingleNodeEngine;
 use crate::server::HttpRequestContext;
 
@@ -342,8 +342,12 @@ pub(crate) async fn local_index_sizes(
 }
 
 /// Whether the request came from another node and wants local values only.
-pub(crate) fn is_local_only(ctx: &HttpRequestContext) -> bool {
-    ctx.headers.contains_key(LOCAL_ONLY_HEADER)
+pub(crate) fn is_local_only(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> bool {
+    engine.cluster().is_node_call(
+        ctx.headers
+            .get(crate::cluster_service::NODE_CALL_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    )
 }
 
 /// `_cat/recovery`.

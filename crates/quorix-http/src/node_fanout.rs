@@ -11,7 +11,6 @@ use quorix_common::{ClusterNode, NodeId};
 use tokio::task::JoinSet;
 
 use crate::cluster_service::{ClusterService, NodeHttpRequest};
-use crate::cluster_view::LOCAL_ONLY_HEADER;
 use crate::json_out::{write_json_str, write_key};
 
 /// Deadline for the answers of other nodes.
@@ -30,20 +29,18 @@ pub(crate) struct NodeReply {
 /// Headers of the original request that a call to another node repeats: the credentials go
 /// along, so the other node decides about the user again.
 fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = headers
+    headers
         .iter()
         .filter(|(name, _)| {
             !matches!(
                 name.as_str(),
                 "host" | "content-length" | "connection" | "transfer-encoding" | "accept-encoding"
-            ) && name.as_str() != LOCAL_ONLY_HEADER
+            )
         })
         .filter_map(|(name, value)| {
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
         })
-        .collect();
-    out.push((LOCAL_ONLY_HEADER.to_owned(), "true".to_owned()));
-    out
+        .collect()
 }
 
 /// Runs `GET path` on every node of `nodes` (never on this node) and returns the answers in the
@@ -159,15 +156,11 @@ mod tests {
         fn node_http(
             &self,
             node: &NodeId,
-            request: NodeHttpRequest,
+            _request: NodeHttpRequest,
         ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>> {
             let up = *node == self.up;
-            let marked = request
-                .headers
-                .iter()
-                .any(|(name, _)| name == LOCAL_ONLY_HEADER);
             Box::pin(async move {
-                if up && marked {
+                if up {
                     Ok(NodeHttpResponse {
                         status: 200,
                         headers: Vec::new(),

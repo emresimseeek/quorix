@@ -10,9 +10,6 @@ use quorix_common::{
 
 use crate::engine::SingleNodeEngine;
 
-/// Header that makes a node answer only with what it holds itself (set on calls between nodes).
-pub(crate) const LOCAL_ONLY_HEADER: &str = "x-quorix-local-only";
-
 /// One index with the places of its copies.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexView {

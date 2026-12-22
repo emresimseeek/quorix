@@ -13,7 +13,7 @@ use super::discovery;
 use super::engine_port::EnginePort;
 use super::leader;
 use super::membership::node_left;
-use super::state_loop;
+use super::state_loop::{self, StateListener};
 use super::wire::{LeaveRequest, METHOD_LEAVE, encode};
 use quorix_transport::CallClass;
 
@@ -35,9 +35,19 @@ impl ClusterRuntime {
     /// Starts discovery, the leader tasks, and the loop that follows the cluster state.
     #[must_use]
     pub fn start(core: Arc<ClusterCore>, engine: Arc<dyn EnginePort>) -> Self {
+        Self::start_with(core, engine, Vec::new())
+    }
+
+    /// [`Self::start`] with listeners that are told about every state the engine applied.
+    #[must_use]
+    pub fn start_with(
+        core: Arc<ClusterCore>,
+        engine: Arc<dyn EnginePort>,
+        listeners: Vec<Arc<dyn StateListener>>,
+    ) -> Self {
         let (stop, rx) = watch::channel(false);
         let tasks = vec![
-            state_loop::spawn(Arc::clone(&core), engine, rx.clone()),
+            state_loop::spawn(Arc::clone(&core), engine, listeners, rx.clone()),
             leader::spawn(Arc::clone(&core), rx.clone()),
             discovery::spawn(Arc::clone(&core), rx),
         ];

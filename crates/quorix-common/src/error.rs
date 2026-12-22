@@ -326,8 +326,6 @@ pub enum ReplicationFault {
     },
     /// An operation uses a field that the mapping of the copy does not have yet.
     MappingMissing,
-    /// The index exists in the cluster state but this node holds no copy of it.
-    NoLocalCopy,
     /// The operations that were asked for are no longer retained.
     OpsNotRetained,
     /// This node is not the active primary of the index.
@@ -645,7 +643,7 @@ impl QuorixError {
             Self::VersionConflict { .. } | Self::StaleWriteIndex { .. } => 409,
             Self::Replication { fault, .. } => match fault {
                 ReplicationFault::StalePrimaryTerm { .. } => 409,
-                ReplicationFault::NoLocalCopy | ReplicationFault::NotPrimary => 503,
+                ReplicationFault::NotPrimary => 503,
                 ReplicationFault::MappingMissing
                 | ReplicationFault::OpsNotRetained
                 | ReplicationFault::RecoveryBufferFull => 500,

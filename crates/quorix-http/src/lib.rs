@@ -46,6 +46,7 @@ pub mod ml_handler;
 pub mod mustache;
 pub mod neural_handler;
 mod node_fanout;
+mod operation_permits;
 mod nodes_report;
 pub mod otlp_tracer;
 pub mod params;
@@ -166,7 +167,6 @@ pub use server::{
     request_timeout_response,
 };
 pub use sql_ppl_handler::{SQL_PPL_QUERY_ROUTE_COUNT, match_sql_ppl_extra_route};
-pub use state_follow::CopyInfo;
 pub use tls_handler::{
     SecuritySslState, TransportCertInfoCallback, TransportReloadCallback,
     handle_security_ssl_route, match_security_ssl_extra_route,

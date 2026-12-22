@@ -3,6 +3,7 @@
 //! the restart that replays the WAL.
 
 use super::*;
+use crate::operation_permits::EXCLUSIVE_WAIT;
 use crate::replication::{Checkpoints, ReplicaCheckpoints};
 use quorix_common::ReplicationFault;
 
@@ -20,12 +21,8 @@ pub(super) fn mapping_missing_error(index: &str) -> QuorixError {
 }
 
 pub(super) fn no_local_copy_error(uuid: &IndexUuid) -> QuorixError {
-    QuorixError::Replication {
-        fault: ReplicationFault::NoLocalCopy,
-        reason: format!(
-            "this node holds no copy of index [{}]",
-            uuid.to_hyphenated_string()
-        ),
+    QuorixError::NoLocalCopy {
+        index: uuid.to_hyphenated_string(),
     }
 }
 
@@ -92,14 +89,29 @@ impl SingleNodeEngine {
     /// with the next commit. Returns the term the index has afterwards.
     pub fn set_primary_term(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<u64> {
         let shard = self.shard_by_uuid(uuid)?;
-        self.raise_shard_term(&shard, term);
+        self.raise_shard_term(&shard, term)?;
         Ok(shard.repl.term())
     }
 
-    fn raise_shard_term(&self, shard: &IndexShard, term: u64) {
+    /// Raises the term of the shard. A raise waits for the applies of replicated operations
+    /// that run (they hold the operation permit shared) and keeps new ones out meanwhile, so no
+    /// batch of an older term is applied after this returned.
+    fn raise_shard_term(&self, shard: &IndexShard, term: u64) -> QuorixResult<()> {
+        if shard.repl.term() >= term {
+            return Ok(());
+        }
+        let Some(_alone) = shard.repl.permits.acquire_exclusive(EXCLUSIVE_WAIT) else {
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "the primary term of [{}] could not be raised: operations are still being applied",
+                    shard.name
+                ),
+            });
+        };
         if shard.repl.raise_term(term) {
             self.persist_checkpoints(shard);
         }
+        Ok(())
     }
 
     fn persist_checkpoints(&self, shard: &IndexShard) {
@@ -152,7 +164,7 @@ impl SingleNodeEngine {
     /// `term`, writes them to its log, and returns them for the other copies.
     pub fn fill_gaps(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<Vec<ReplicatedOp>> {
         let shard = self.shard_by_uuid(uuid)?;
-        self.raise_shard_term(&shard, term);
+        self.raise_shard_term(&shard, term)?;
         let term = shard.repl.term();
         let vmap = shard.pool.live_version_map();
         let holes = vmap.missing_seq_nos(MAX_FILLED_HOLES);
@@ -195,7 +207,7 @@ impl SingleNodeEngine {
                 .as_deref()
                 .or(batch.wait_for_active_shards.as_deref()),
         )?;
-        self.raise_shard_term(shard, permit.term);
+        self.raise_shard_term(shard, permit.term)?;
         batch.permits.insert(shard.name.clone(), permit);
         Ok(())
     }
@@ -445,6 +457,17 @@ impl SingleNodeEngine {
         refresh: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
         let shard = self.shard_by_uuid(uuid)?;
+        let term = ops
+            .iter()
+            .map(|op| op.primary_term)
+            .max()
+            .unwrap_or(0)
+            .max(primary_term);
+        // A newer term is taken over before the permit is taken: the raise waits for the applies
+        // that run, and the check below then sees every later raise.
+        self.raise_shard_term(&shard, term)?;
+        // The check of the term and the apply are one step under the shared permit.
+        let _permit = shard.repl.permits.acquire_shared();
         let known = shard.repl.term();
         if primary_term < known {
             return Err(QuorixError::Replication {
@@ -457,13 +480,6 @@ impl SingleNodeEngine {
                 ),
             });
         }
-        let term = ops
-            .iter()
-            .map(|op| op.primary_term)
-            .max()
-            .unwrap_or(0)
-            .max(primary_term);
-        self.raise_shard_term(&shard, term);
         let vmap = shard.pool.live_version_map();
 
         // What is complete here is not applied again; the rest runs in sequence order.

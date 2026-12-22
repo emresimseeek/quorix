@@ -33,6 +33,10 @@ pub struct NodeHttpResponse {
     pub body: Bytes,
 }
 
+/// Header that marks a request as sent by a node of the cluster; its value is a secret of the
+/// receiving process.
+pub const NODE_CALL_HEADER: &str = "x-quorix-forwarded";
+
 /// Access to the cluster this node belongs to.
 ///
 /// Nodes and copies are read from the cluster state; this trait adds what the state does not
@@ -46,6 +50,12 @@ pub trait ClusterService: Send + Sync {
 
     /// Whether other nodes can exist. `false` for a node that runs alone.
     fn is_clustered(&self) -> bool;
+
+    /// Whether a request whose [`NODE_CALL_HEADER`] has the value `marker` was sent by a node
+    /// of the cluster: it is answered with what this node holds and is not forwarded again.
+    fn is_node_call(&self, _marker: Option<&str>) -> bool {
+        false
+    }
 
     /// Runs `request` on `node`, only with what that node holds: it is not forwarded again.
     fn node_http(

@@ -14,8 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::wire::MAX_HTTP_ANSWER;
 
-/// Header that marks a request as forwarded by another node.
-pub const FORWARD_HEADER: &str = "x-quorix-forwarded";
+pub use quorix_http::cluster_service::NODE_CALL_HEADER as FORWARD_HEADER;
 
 /// Longest head of a response that is read.
 const MAX_HEAD_BYTES: usize = 64 * 1024;

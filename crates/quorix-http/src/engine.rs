@@ -70,6 +70,8 @@ use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
 
 mod recovery;
 mod replica;
+#[cfg(test)]
+mod replica_permit_tests;
 
 pub(crate) use recovery::RecoveryStage;
 

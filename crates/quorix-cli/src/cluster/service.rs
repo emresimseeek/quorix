@@ -61,6 +61,15 @@ pub async fn call_node_http(
     })
 }
 
+/// Whether the headers carry the marker that this node's own loopback client adds to every
+/// request that comes from another node.
+pub fn is_node_call(core: &ClusterCore, marker: Option<&str>) -> bool {
+    let Some(local) = core.local_http.get() else {
+        return false;
+    };
+    marker.is_some_and(|v| v == local.secret())
+}
+
 /// `ClusterService` backed by the cluster core.
 pub struct CoreClusterService {
     core: Arc<ClusterCore>,
@@ -85,6 +94,10 @@ impl ClusterService for CoreClusterService {
 
     fn is_clustered(&self) -> bool {
         true
+    }
+
+    fn is_node_call(&self, marker: Option<&str>) -> bool {
+        is_node_call(&self.core, marker)
     }
 
     fn node_http(

@@ -16,10 +16,18 @@ const REFRESH_EVERY: Duration = Duration::from_secs(10);
 /// Pause before the engine gets the same state again after a failure.
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(1);
 
+/// Told about every state that the engine applied successfully, on the blocking thread that
+/// applied it. It must not block for long.
+pub trait StateListener: Send + Sync + 'static {
+    /// The engine follows `state` now.
+    fn state_applied(&self, state: &Arc<ClusterState>);
+}
+
 /// Starts the loop; it ends when `shutdown` turns `true`.
 pub fn spawn(
     core: Arc<ClusterCore>,
     engine: Arc<dyn EnginePort>,
+    listeners: Vec<Arc<dyn StateListener>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -36,7 +44,15 @@ pub fn spawn(
             if applied != Some(state.state_version) {
                 let port = Arc::clone(&engine);
                 let to_apply = Arc::clone(&state);
-                match tokio::task::spawn_blocking(move || port.apply_cluster_state(&to_apply)).await
+                let listening = listeners.clone();
+                match tokio::task::spawn_blocking(move || {
+                    port.apply_cluster_state(&to_apply)?;
+                    for listener in &listening {
+                        listener.state_applied(&to_apply);
+                    }
+                    Ok::<(), quorix_common::QuorixError>(())
+                })
+                .await
                 {
                     Ok(Ok(())) => applied = Some(state.state_version),
                     Ok(Err(err)) => {
