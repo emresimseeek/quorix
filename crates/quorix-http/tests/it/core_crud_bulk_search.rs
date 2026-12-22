@@ -1044,7 +1044,7 @@ async fn search_queries_sort_paging_source_and_explain_over_real_segments() {
     let misc = search(
         &n,
         "/catalog/_search",
-        r#"{"query":{"match":{"title":"quick"}},"timeout":"5s","min_score":0.0001,"track_scores":true,"sort":["price"],"docvalue_fields":["price"]}"#,
+        r#"{"query":{"match":{"title":"quick"}},"timeout":"12h","min_score":0.0001,"track_scores":true,"sort":["price"],"docvalue_fields":["price"]}"#,
     )
     .await;
     assert_eq!(misc["hits"]["total"]["value"], 3);

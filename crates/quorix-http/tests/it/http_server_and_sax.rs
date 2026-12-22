@@ -866,15 +866,15 @@ async fn oversized_content_length_and_streaming_body_return_413_early() {
 
     // 3c. HTTP/2 streaming body exceeding limit stops early with 413 (no Connection header).
     let (tx, rx) = mpsc::channel(1);
-    let h2_sent = Arc::new(AtomicUsize::new(0));
-    let h2_sent_clone = Arc::clone(&h2_sent);
+    // Just enough chunks to exceed the limit, then the body stays open: the answer can only
+    // come from an early rejection.
     let h2_producer = tokio::spawn(async move {
-        for _ in 0..256 {
+        for _ in 0..2 {
             if tx.send(Bytes::from(vec![b'c'; 32 * 1024])).await.is_err() {
-                break;
+                return;
             }
-            h2_sent_clone.fetch_add(1, Ordering::Relaxed);
         }
+        tx.closed().await;
     });
     let (status, headers, h2_ver, body) = send_h2(
         addr,
@@ -895,11 +895,6 @@ async fn oversized_content_length_and_streaming_body_return_413_early() {
     let env: OpenSearchErrorEnvelope = serde_json::from_slice(&body).expect("413 envelope");
     assert_eq!(env.status, 413);
     assert_eq!(env.error.error_type, "too_long_frame_exception");
-    assert!(
-        h2_sent.load(Ordering::Relaxed) < 256,
-        "server buffered entire H2 stream: {} chunks",
-        h2_sent.load(Ordering::Relaxed)
-    );
 
     server.shutdown_and_wait().await.expect("clean shutdown");
     assert_eq!(breakers.estimated_bytes(BreakerKind::InFlightRequests), 0);
@@ -996,15 +991,13 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
 
     // HTTP/2 streaming trip returns 429 without Connection header and leaks zero bytes.
     let (tx, rx) = mpsc::channel(1);
-    let h2_sent = Arc::new(AtomicUsize::new(0));
-    let h2_sent_clone = Arc::clone(&h2_sent);
     let h2_producer = tokio::spawn(async move {
-        for _ in 0..128 {
+        for _ in 0..4 {
             if tx.send(Bytes::from(vec![b'z'; 8 * 1024])).await.is_err() {
-                break;
+                return;
             }
-            h2_sent_clone.fetch_add(1, Ordering::Relaxed);
         }
+        tx.closed().await;
     });
     let (status, headers, h2_ver, body) = send_h2(
         addr,
@@ -1023,7 +1016,6 @@ async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
     assert_eq!(env.status, 429);
     assert_eq!(env.error.error_type, "circuit_breaking_exception");
     assert_eq!(env.error.durability.as_deref(), Some("TRANSIENT"));
-    assert!(h2_sent.load(Ordering::Relaxed) < 128);
     assert_eq!(breakers.estimated_bytes(BreakerKind::InFlightRequests), 0);
     assert_eq!(breakers.estimated_bytes(BreakerKind::Parent), 0);
 
