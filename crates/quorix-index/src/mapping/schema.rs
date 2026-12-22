@@ -23,9 +23,10 @@ use super::text_params::{
 };
 use quorix_common::metadata::DynamicTemplate;
 use quorix_common::{
-    DocMappingGroup, DynamicMappingMode, FieldMapping, FieldType, IndexMapping, IndexUuid,
-    KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName, KnnMethodParameters, KnnMethodSpec,
-    KnnSpaceType, KnnVectorConfig, KnnVectorMode, PutMappingDelta, QuorixError, QuorixResult,
+    CausedBy, DocMappingGroup, DynamicMappingMode, FieldMapping, FieldType, IndexMapping,
+    IndexUuid, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName, KnnMethodParameters,
+    KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode, PutMappingDelta, QuorixError,
+    QuorixResult,
 };
 use quorix_vector::ScoreTransform;
 use regex::Regex;
@@ -913,6 +914,10 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
         mapping.date_detection = date_detection;
     }
     if let Some(dynamic_date_formats) = raw.dynamic_date_formats {
+        for format in &dynamic_date_formats {
+            super::date_format_check::validate_date_format(format)
+                .map_err(|reason| bad_date_format(index_name, "", &reason))?;
+        }
         mapping.dynamic_date_formats = Some(dynamic_date_formats);
     }
     if let Some(numeric_detection) = raw.numeric_detection {
@@ -961,6 +966,10 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
         mapping.date_detection = date_detection;
     }
     if let Some(dynamic_date_formats) = body.dynamic_date_formats {
+        for format in &dynamic_date_formats {
+            super::date_format_check::validate_date_format(format)
+                .map_err(|reason| bad_date_format(index_name, "", &reason))?;
+        }
         mapping.dynamic_date_formats = Some(dynamic_date_formats);
     }
     if let Some(numeric_detection) = body.numeric_detection {
@@ -1065,7 +1074,8 @@ pub fn parse_put_mapping_delta(
             properties,
             "",
             Some(&existing.fields),
-        )?;
+        )
+        .map_err(put_mapping_date_format_error)?;
     }
     if !derived.is_empty() {
         insert_derived_fields(index_name, &mut staged, derived)?;
@@ -2262,10 +2272,11 @@ fn validate_field_parameters(
                 ),
             ));
         }
-        if format.is_empty() {
-            return Err(mapper_err(
+        if let Err(reason) = super::date_format_check::validate_date_format(format) {
+            return Err(bad_date_format(
                 index_name,
-                format!("date format on field [{full_path}] must not be empty"),
+                &format!("Error parsing [format] on field [{full_path}]: "),
+                &reason,
             ));
         }
     }
@@ -2742,6 +2753,40 @@ fn join_path(parent: &str, leaf: &str) -> String {
         out.push('.');
         out.push_str(leaf);
         out
+    }
+}
+
+/// A refused date format of a mapping update is an `illegal_argument_exception` without the
+/// prefix of a create request.
+fn put_mapping_date_format_error(err: QuorixError) -> QuorixError {
+    const PREFIX: &str = "Failed to parse mapping [_doc]: ";
+    match err {
+        QuorixError::MapperParsing { reason, .. }
+            if reason
+                .starts_with("Failed to parse mapping [_doc]: Error parsing [format] on field") =>
+        {
+            QuorixError::IllegalArgument {
+                reason: reason[PREFIX.len()..].to_owned(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A refused date format, with the chain of causes of OpenSearch.
+fn bad_date_format(index_name: &str, context: &str, reason: &str) -> QuorixError {
+    let illegal = "illegal_argument_exception";
+    let mut chain = CausedBy::new(illegal, reason);
+    if let Some(inner) = super::date_format_check::inner_cause(reason) {
+        chain = chain.with_cause(CausedBy::new(illegal, inner));
+    }
+    if !context.is_empty() {
+        chain = CausedBy::new(illegal, format!("{context}{reason}")).with_cause(chain);
+    }
+    QuorixError::MapperParsing {
+        reason: format!("Failed to parse mapping [_doc]: {context}{reason}"),
+        index: Some(index_name.to_owned()),
+        caused_by: Some(Box::new(chain)),
     }
 }
 

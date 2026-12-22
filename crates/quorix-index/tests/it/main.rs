@@ -4,6 +4,7 @@ mod bkd_1d;
 mod bkd_nd;
 mod block_join_and_index_sort;
 mod data_streams;
+mod date_format_validation;
 mod disk_footprint_10k;
 mod doc_values_numeric;
 mod doc_values_sorted_keyword;

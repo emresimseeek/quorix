@@ -137,6 +137,14 @@ impl<'a> AggParser<'a> {
         }
     }
 
+    /// A date `format` of a bucket aggregation, refused when OpenSearch builds no formatter for it.
+    fn read_date_format(&mut self) -> QuorixResult<String> {
+        let format = self.read_string()?;
+        quorix_index::mapping::date_format_check::validate_date_format(&format)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        Ok(format)
+    }
+
     /// `Unexpected token` error of the bucket metrics pipelines for a parameter they do not know.
     fn unexpected_token(&mut self, key: &str) -> QuorixError {
         let token = self.next_token_name();
@@ -2460,7 +2468,7 @@ impl<'a> AggParser<'a> {
                 "hard_bounds" => {
                     hard_bounds = Some(self.parse_date_bounds("hard_bounds", depth + 1)?);
                 }
-                "format" => format = Some(self.read_string()?),
+                "format" => format = Some(self.read_date_format()?),
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.read_date_bound("missing")?),
                 "order" => order = self.parse_terms_order(depth + 1)?,
@@ -2573,7 +2581,7 @@ impl<'a> AggParser<'a> {
                     })?);
                 }
                 "time_zone" => time_zone = Some(self.read_string()?),
-                "format" => format = Some(self.read_string()?),
+                "format" => format = Some(self.read_date_format()?),
                 "missing" => missing = Some(self.read_date_bound("missing")?),
                 other => {
                     self.other_param(
@@ -2818,7 +2826,7 @@ impl<'a> AggParser<'a> {
                     ranges = Some(list);
                 }
                 "time_zone" => time_zone = Some(self.read_string()?),
-                "format" => format = Some(self.read_string()?),
+                "format" => format = Some(self.read_date_format()?),
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.read_date_bound("missing")?),
                 other => {
@@ -5070,7 +5078,7 @@ impl<'a> AggParser<'a> {
         if filters.len() > MAX_ADJACENCY_MATRIX_FILTERS {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "adjacency_matrix [filters] supports at most {MAX_ADJACENCY_MATRIX_FILTERS} filters, got {}",
+                    "Number of filters is too large, must be less than or equal to: [{MAX_ADJACENCY_MATRIX_FILTERS}] but was [{}]",
                     filters.len()
                 ),
             });
@@ -5471,7 +5479,7 @@ impl<'a> AggParser<'a> {
                             }
                             "time_zone" => time_zone = Some(self.read_string()?),
                             "offset" => offset = Some(self.read_string()?),
-                            "format" => dh_format = Some(self.read_string()?),
+                            "format" => dh_format = Some(self.read_date_format()?),
                             "order" => {
                                 order = self.parse_composite_order("composite.date_histogram")?;
                             }

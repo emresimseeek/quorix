@@ -9,6 +9,7 @@
 pub mod codecs;
 pub mod completion;
 pub mod date;
+pub mod date_format_check;
 mod date_pattern;
 pub mod derived;
 pub mod engine;
