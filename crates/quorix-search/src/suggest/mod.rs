@@ -435,6 +435,22 @@ fn execute_completion_clause(
     if lists.is_empty()
         && let Some((label, error)) = failures.first()
     {
+        if failures.len() > 1 {
+            return Err(QuorixError::SearchPhase {
+                phase: "query".to_owned(),
+                reason: quorix_common::error::ALL_SHARDS_FAILED.to_owned(),
+                failures: failures
+                    .iter()
+                    .map(|(index, cause)| quorix_common::ShardSearchFailure {
+                        index: index.clone(),
+                        index_uuid: None,
+                        shard: 0,
+                        node: None,
+                        cause: Box::new(cause.clone()),
+                    })
+                    .collect(),
+            });
+        }
         return Err(shard_failure(label, error.clone()));
     }
     let merged: Vec<(usize, LookupHit)> = if lists.len() == 1 {

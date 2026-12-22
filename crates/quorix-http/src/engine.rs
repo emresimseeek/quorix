@@ -9788,8 +9788,24 @@ impl SingleNodeEngine {
 
     /// Completes the shard failure of a suggester with the uuid and the node of its index.
     fn suggest_shard_failure(&self, targets: &[String], err: QuorixError) -> QuorixError {
-        let QuorixError::ShardFailed { phase, failure } = err else {
-            return err;
+        let (phase, failure) = match err {
+            QuorixError::ShardFailed { phase, failure } => (phase, failure),
+            QuorixError::SearchPhase {
+                phase,
+                reason,
+                failures,
+            } => {
+                let failures = failures
+                    .into_iter()
+                    .map(|f| self.shard_failure(&f.index, *f.cause))
+                    .collect();
+                return QuorixError::SearchPhase {
+                    phase,
+                    reason,
+                    failures,
+                };
+            }
+            other => return other,
         };
         let index = if failure.index.is_empty() {
             targets.first().cloned().unwrap_or_default()

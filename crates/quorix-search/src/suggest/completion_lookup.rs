@@ -591,6 +591,8 @@ struct Candidate {
     doc: u32,
     accepted: usize,
     inner_boost: f32,
+    /// Deleted documents stay in the index structure and shape the order of equal paths.
+    live: bool,
 }
 
 /// A context (type, value) together with the accepted prefix of the input.
@@ -602,6 +604,33 @@ struct Path<'a> {
     context: Option<(usize, &'a str)>,
     order: Vec<u8>,
     score: f32,
+    /// Position of the entry among those of its term, in the order Lucene stores them.
+    rank: usize,
+}
+
+/// The order in which Lucene's suggest builder stores the entries of one term: it walks a
+/// `java.util.PriorityQueue` (a binary min-heap on the inverted weight) in array order.
+fn heap_array_order(weights: &[u32]) -> Vec<usize> {
+    let mut heap: Vec<usize> = Vec::with_capacity(weights.len());
+    for entry in 0..weights.len() {
+        let mut k = heap.len();
+        heap.push(entry);
+        while k > 0 {
+            let parent = (k - 1) >> 1;
+            // Entries with the larger weight sort first.
+            if weights[entry] <= weights[heap[parent]] {
+                break;
+            }
+            heap[k] = heap[parent];
+            k = parent;
+        }
+        heap[k] = entry;
+    }
+    let mut rank = vec![0; weights.len()];
+    for (position, &entry) in heap.iter().enumerate() {
+        rank[entry] = position;
+    }
+    rank
 }
 
 /// `weight * boost`, where a zero on either side defers to the other one.
@@ -751,6 +780,9 @@ fn build_matcher(
             return Ok(None);
         }
         let query = key_of(text)?;
+        if query.is_empty() {
+            return Ok(None);
+        }
         return Ok(Some(match &spec.fuzzy {
             Some(fuzzy) => fuzzy_matcher(query, fuzzy),
             None => Matcher::Prefix { query },
@@ -878,9 +910,7 @@ pub fn lookup_index(
                 if doc == NO_MORE_DOCS {
                     break;
                 }
-                if !lives[member].is_live(doc) {
-                    continue;
-                }
+                let live = lives[member].is_live(doc);
                 if candidates.len() >= MAX_CANDIDATES {
                     return Err(illegal(format!(
                         "completion on [{}] matches more than [{MAX_CANDIDATES}] inputs, use a longer prefix",
@@ -896,12 +926,14 @@ pub fn lookup_index(
                     doc,
                     accepted,
                     inner_boost,
+                    live,
                 });
             }
         }
     }
 
-    let num = spec.shard_size.unwrap_or(spec.size).max(1);
+    // Without an explicit `shard_size` a shard collects at least five.
+    let num = spec.shard_size.unwrap_or(spec.size.max(5)).max(1);
     let mut queue: Vec<Kept> = Vec::with_capacity(num + 1);
     let mut pending: Vec<Kept> = Vec::new();
     let mut seen_docs: HashMap<(usize, u32), Vec<(usize, String)>> = HashMap::new();
@@ -914,6 +946,7 @@ pub fn lookup_index(
                 .partial_cmp(&a.score)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| a.order.cmp(&b.order))
+                .then_with(|| a.rank.cmp(&b.rank))
                 .then_with(|| a.candidate.doc.cmp(&b.candidate.doc))
         });
         let top_n = num.saturating_mul(paths.1.max(1));
@@ -1009,6 +1042,7 @@ fn leaf_paths<'a>(
                     context: None,
                     order: candidate.key.clone(),
                     score: path_score(weight, candidate.inner_boost),
+                    rank: 0,
                 });
             }
             Some(query) => {
@@ -1031,11 +1065,39 @@ fn leaf_paths<'a>(
                         context: Some((*index, value.as_str())),
                         order,
                         score: path_score(weight, boost),
+                        rank: 0,
                     });
                 }
             }
         }
     }
+    let ranks = {
+        let mut terms: HashMap<&[u8], Vec<usize>> = HashMap::new();
+        for (index, path) in paths.iter().enumerate() {
+            terms.entry(path.order.as_slice()).or_default().push(index);
+        }
+        let mut ranks = vec![0; paths.len()];
+        for members in terms.values_mut() {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by_key(|&i| {
+                (
+                    paths[i].candidate.doc,
+                    std::cmp::Reverse(paths[i].candidate.weight),
+                )
+            });
+            let weights: Vec<u32> = members.iter().map(|&i| paths[i].candidate.weight).collect();
+            for (&i, rank) in members.iter().zip(heap_array_order(&weights)) {
+                ranks[i] = rank;
+            }
+        }
+        ranks
+    };
+    for (path, rank) in paths.iter_mut().zip(ranks) {
+        path.rank = rank;
+    }
+    paths.retain(|path| path.candidate.live);
     (paths, prefix_ids.len())
 }
 
@@ -1127,6 +1189,20 @@ mod tests {
     #[test]
     fn hash_order_follows_java_buckets() {
         assert_eq!(java_hash_order(&["c", "a", "b"], 16), vec!["a", "b", "c"]);
+    }
+
+    /// Orders of equal keys that OpenSearch 3.10.1 returned for one input in separate documents.
+    #[test]
+    fn equal_weights_follow_the_heap_array_of_lucene() {
+        let order = |weights: &[u32]| {
+            let rank = heap_array_order(weights);
+            let mut docs: Vec<usize> = (0..weights.len()).collect();
+            docs.sort_by_key(|&d| (std::cmp::Reverse(weights[d]), rank[d]));
+            docs
+        };
+        assert_eq!(order(&[5, 1, 1, 0, 5]), vec![0, 4, 1, 2, 3]);
+        assert_eq!(order(&[3, 3, 5, 5, 5]), vec![2, 3, 4, 0, 1]);
+        assert_eq!(order(&[2, 5, 2, 5, 2, 5]), vec![1, 3, 5, 0, 2, 4]);
     }
 
     #[test]

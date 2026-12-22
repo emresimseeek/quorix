@@ -1162,7 +1162,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             return match node {
                 SaxNode::Str(_) => {
                     let input = self.scalar_as_cow(node).into_owned();
-                    self.add_completion_input(full_path, field, input, 1, Vec::new())
+                    self.add_completion_input(full_path, field, input, 1, Vec::new(), true)
                 }
                 other => Err(completion_failed(
                     self.index_name,
@@ -2481,6 +2481,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         input: String,
         weight: u32,
         inline: Vec<(String, String)>,
+        plain: bool,
     ) -> QuorixResult<()> {
         if let Some((position, unit)) = input
             .encode_utf16()
@@ -2509,6 +2510,10 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 self.completions.len() - 1
             }
         };
+        if plain {
+            // A plain string replaces an earlier entry of the same input whatever its weight.
+            self.completions[slot].entries.retain(|e| e.0 != input);
+        }
         self.completions[slot].entries.push((input, weight, inline));
         Ok(())
     }
@@ -2615,7 +2620,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             }
         }
         for input in inputs {
-            self.add_completion_input(full_path, field, input, weight, inline.clone())?;
+            self.add_completion_input(full_path, field, input, weight, inline.clone(), false)?;
         }
         Ok(())
     }
@@ -2700,15 +2705,19 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             // The first entry with the highest weight wins for each distinct input.
             let mut chosen: Vec<PendingCompletionInput> = Vec::new();
             for (input, weight, inline) in field.entries {
-                let input: String = input.chars().take(field.max_len).collect();
-                if input.is_empty() {
-                    continue;
-                }
                 match chosen.iter_mut().find(|c| c.0 == input) {
                     Some(existing) if existing.1 < weight => *existing = (input, weight, inline),
                     Some(_) => {}
                     None => chosen.push((input, weight, inline)),
                 }
+            }
+            for entry in &mut chosen {
+                entry.0 = truncate_utf16(&entry.0, field.max_len);
+            }
+            let before = chosen.len();
+            chosen.retain(|entry| !entry.0.trim().is_empty());
+            if chosen.len() != before {
+                self.record_ignored(&field.path);
             }
             if chosen.is_empty() {
                 continue;
@@ -3863,6 +3872,20 @@ fn completion_failed(index_name: &str, cause_type: &str, cause: impl Into<String
         index: Some(index_name.to_owned()),
         caused_by: Some(Box::new(quorix_common::CausedBy::new(cause_type, cause))),
     }
+}
+
+/// The first `max` UTF-16 units of `input`; a surrogate pair is never split.
+fn truncate_utf16(input: &str, max: usize) -> String {
+    let mut units = 0;
+    let mut end = input.len();
+    for (at, c) in input.char_indices() {
+        if units >= max {
+            end = at;
+            break;
+        }
+        units += c.len_utf16();
+    }
+    input[..end].to_owned()
 }
 
 fn completion_illegal(index_name: &str, cause: impl Into<String>) -> QuorixError {
