@@ -21,6 +21,8 @@ use quorix_transport::CallClass;
 const LEAVE_WAIT: Duration = Duration::from_secs(10);
 /// Time given to a leader to hand over its place.
 const STEP_DOWN_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for Raft and for the transport to stop.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// The tasks of a clustered node.
 pub struct ClusterRuntime {
@@ -106,7 +108,8 @@ impl ClusterRuntime {
         for task in self.tasks {
             let _ = task.await;
         }
-        let _ = self.core.raft.raft().shutdown().await;
-        self.core.transport.shutdown().await;
+        // A peer that never answers must not keep the process from ending.
+        let _ = tokio::time::timeout(STOP_WAIT, self.core.raft.raft().shutdown()).await;
+        let _ = tokio::time::timeout(STOP_WAIT, self.core.transport.shutdown()).await;
     }
 }

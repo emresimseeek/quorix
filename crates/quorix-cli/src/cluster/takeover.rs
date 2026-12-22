@@ -9,7 +9,6 @@ use quorix_common::{
 
 use super::core::ClusterCore;
 use super::identity::write_atomic;
-use super::membership::commit_delta;
 
 /// Metadata file of a node that ran alone.
 pub const LOCAL_METADATA_FILE: &str = "metadata.qwal";
@@ -136,10 +135,11 @@ pub fn takeover_deltas(state: &ClusterState) -> QuorixResult<Vec<ClusterStateDel
     Ok(deltas)
 }
 
-/// Commits the standalone metadata of this node into the cluster. This node must lead.
+/// Commits the standalone metadata of this node into the cluster, through the leader.
 ///
 /// The file is renamed only after every change was committed, so a crash in between repeats
-/// the takeover at the next start; creating an index that exists already changes nothing.
+/// the takeover (the membership keeper tries again while the file is there); creating an index
+/// that exists already changes nothing.
 pub async fn run(core: &ClusterCore) -> QuorixResult<usize> {
     let state_dir = core.state_dir.clone();
     if !has_untaken_metadata(&state_dir) {
@@ -157,7 +157,11 @@ pub async fn run(core: &ClusterCore) -> QuorixResult<usize> {
     let deltas = takeover_deltas(&local)?;
     let count = deltas.len();
     for delta in deltas {
-        match commit_delta(core, delta).await {
+        let committed = core
+            .raft
+            .apply_delta_at_leader(delta, &core.forwarder, core.settings.manager_timeout)
+            .await;
+        match committed {
             Ok(_) | Err(QuorixError::ResourceAlreadyExists { .. }) => {}
             Err(err) => return Err(err),
         }
@@ -194,5 +198,18 @@ mod tests {
         assert!(
             matches!(&deltas[0], ClusterStateDelta::CreateIndex { name, .. } if name == "logs")
         );
+    }
+
+    #[test]
+    fn metadata_stays_untaken_until_the_marker_is_written() {
+        let dir = std::env::temp_dir().join(format!("quorix-takeover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert!(!has_untaken_metadata(&dir));
+        std::fs::write(local_metadata_path(&dir), b"x").expect("file");
+        assert!(has_untaken_metadata(&dir));
+        write_atomic(&dir.join(ADOPTED_MARKER), b"1").expect("marker");
+        assert!(!has_untaken_metadata(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

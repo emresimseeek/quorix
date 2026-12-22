@@ -25,12 +25,13 @@ pub fn spawn(
     tokio::spawn(async move {
         let mut versions = core.raft.subscribe();
         let mut applied: Option<u64> = None;
+        let mut saved_uuid = String::new();
         loop {
             let state = core.state();
             core.peers
                 .sync(state.nodes.values().map(|node| &**node))
                 .await;
-            sync_cluster_uuid(&core, &state);
+            sync_cluster_uuid(&core, &state, &mut saved_uuid);
             let mut failed = false;
             if applied != Some(state.state_version) {
                 let port = Arc::clone(&engine);
@@ -82,11 +83,14 @@ pub fn spawn(
 
 /// A node that joined takes the uuid of the cluster: the transport checks it in every call and
 /// the next start reads it from the file.
-fn sync_cluster_uuid(core: &ClusterCore, state: &ClusterState) {
+fn sync_cluster_uuid(core: &ClusterCore, state: &ClusterState, saved: &mut String) {
     if !core.has_cluster() {
         return;
     }
     let text = state.cluster_uuid.to_hyphenated_string();
+    if *saved == text {
+        return;
+    }
     core.transport.set_cluster_uuid(&text);
     let path = core.state_dir.join("cluster_uuid");
     let current = std::fs::read_to_string(&path).unwrap_or_default();
@@ -98,5 +102,7 @@ fn sync_cluster_uuid(core: &ClusterCore, state: &ClusterState) {
             "cluster_uuid_not_saved",
             &[("error", &err.to_string())],
         );
+        return;
     }
+    *saved = text;
 }

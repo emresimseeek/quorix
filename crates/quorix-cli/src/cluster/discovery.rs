@@ -26,6 +26,7 @@ const FIRST_BACKOFF: Duration = Duration::from_millis(300);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const KEEPER_INTERVAL: Duration = Duration::from_secs(1);
 const LEADER_WAIT: Duration = Duration::from_secs(30);
+const ADOPTION_RETRY: Duration = Duration::from_secs(30);
 
 /// A node found at a seed address.
 #[derive(Debug)]
@@ -375,6 +376,7 @@ async fn probe_one(core: &Arc<ClusterCore>, addr: SocketAddr) -> Option<Found> {
 
 /// Keeps this node's own entry in the state equal to what the node knows about itself.
 async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver<bool>) {
+    let mut next_adoption = tokio::time::Instant::now();
     loop {
         if core.is_shutting_down() || *shutdown.borrow() {
             return;
@@ -397,10 +399,36 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
                 let _ = join(core, &leader).await;
             }
         }
+        if tokio::time::Instant::now() >= next_adoption && adoption_due(core) {
+            // A takeover that was cut short by a crash, or that the cluster refused, is tried
+            // again; a refusal is logged at a slow pace.
+            next_adoption = tokio::time::Instant::now() + ADOPTION_RETRY;
+            if let Err(err) = takeover::run(core).await {
+                core.logger.error(
+                    "discovery",
+                    "takeover_failed",
+                    &[("error", &err.to_string())],
+                );
+            }
+        }
         if !pause(KEEPER_INTERVAL, shutdown).await {
             return;
         }
     }
+}
+
+/// `true` when this node is the founder, still holds standalone metadata, and a leader exists
+/// that can commit it.
+fn adoption_due(core: &ClusterCore) -> bool {
+    founder_name(&core.settings.initial_cluster_manager_nodes)
+        == Some(core.settings.node_name.as_str())
+        && takeover::has_untaken_metadata(&core.state_dir)
+        && core.leader_id().is_some()
+        // The copies are placed by the order in which nodes got data: this node comes first.
+        && core
+            .state()
+            .node(&core.node_id)
+            .is_some_and(|node| node.present)
 }
 
 pub fn same_description(a: &ClusterNode, b: &ClusterNode) -> bool {

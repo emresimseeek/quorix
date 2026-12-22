@@ -104,6 +104,13 @@ const LOCAL_ONLY: &[&str] = &[
     "security.generate_obo_token",
     "security.who_am_i",
     "security.who_am_i_protected",
+    "security.reload_http_certificates",
+    "security.reload_transport_certificates",
+    "security.health",
+    "security.post_dashboards_info",
+    "security.tenant_info",
+    "ppl.post_stats",
+    "sql.post_stats",
     "security.authinfo",
     "cluster.allocation_explain",
     "search_shards",
@@ -172,7 +179,11 @@ pub fn decide(view: &RequestView<'_>) -> Plan {
             };
         }
         "sql.close" => return Plan::Cursor { kind: IdKind::Sql },
-        "tasks.get" | "tasks.cancel" => return Plan::Task,
+        "tasks.get"
+        | "tasks.cancel"
+        | "reindex_rethrottle"
+        | "delete_by_query_rethrottle"
+        | "update_by_query_rethrottle" => return Plan::Task,
         _ => {}
     }
     if LOCAL_ONLY.contains(&group) || is_read_method(view.method) {
@@ -294,6 +305,14 @@ mod tests {
             }
         );
         assert_eq!(decide(&view("tasks.get", "GET", None)), Plan::Task);
+        assert_eq!(
+            decide(&view("reindex_rethrottle", "POST", None)),
+            Plan::Task
+        );
+        assert_eq!(
+            decide(&view("security.reload_http_certificates", "PUT", None)),
+            Plan::Local
+        );
         assert_eq!(
             decide(&view("create_pit", "POST", Some("a"))),
             Plan::Read {
