@@ -128,7 +128,7 @@ async fn cli_node_enforces_security_and_serves_https_tls() {
             "admin",
             json!({
                 "password": "admin-pass",
-                "roles": ["admin"],
+                "roles": ["all_access"],
                 "backend_roles": ["admin"],
             }),
             "system",
