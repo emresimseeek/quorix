@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use quorix_analysis::AnalyzerRegistry;
 
 use super::config::ResolvedHighlightConfig;
-use super::config::{DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter, HighlightOrder};
+use super::config::{DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter};
 use super::extract::{ExtractedQueryTerms, PhraseSpec, analyze_to_tokens};
 use super::utf16::{utf16_len, utf16_span_to_byte_range};
 
@@ -57,7 +57,7 @@ impl FragmentState {
     fn is_new_fragment(&mut self, tok: &Tok, ranges: &HashMap<String, Vec<(i64, i64)>>) -> bool {
         if self.span {
             self.position += tok.inc;
-            if self.wait_for_pos == self.position {
+            if self.wait_for_pos <= self.position {
                 self.wait_for_pos = -1;
             } else if self.wait_for_pos != -1 {
                 return false;
@@ -170,16 +170,38 @@ pub(super) fn plain_fragments(
         .enumerate()
         .filter(|(_, f)| !f.found.is_empty())
         .collect();
-    // Best score first; equal scores keep document order.
+    // The highlighter returns the best fragment first whatever `order` says; equal scores keep
+    // document order.
     chosen.sort_by(|a, b| b.1.found.len().cmp(&a.1.found.len()).then(a.0.cmp(&b.0)));
     chosen.truncate(cfg.number_of_fragments.max(1));
-    if cfg.order != HighlightOrder::Score {
-        chosen.sort_by_key(|(num, _)| *num);
-    }
     chosen
         .into_iter()
         .map(|(_, frag)| render(text, frag, &groups, pre, post))
         .collect()
+}
+
+/// Drops the spans of terms that only a phrase matches when they lie outside every match of it.
+pub(super) fn retain_phrase_matches(
+    text: &str,
+    extracted: &ExtractedQueryTerms,
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+    spans: &mut Vec<super::extract::HighlightSpan>,
+) {
+    if extracted.phrase_specs().is_empty() {
+        return;
+    }
+    let tokens = tokens_of(text, registry, analyzer_name);
+    let ranges = phrase_ranges(extracted, &tokens);
+    let pos_by_start: HashMap<usize, i64> = tokens.iter().map(|t| (t.start_u16, t.pos)).collect();
+    spans.retain(|s| {
+        extracted.matches_free_term(&s.term)
+            || ranges.get(&s.term).is_some_and(|spans| {
+                pos_by_start
+                    .get(&(s.start_utf16 as usize))
+                    .is_some_and(|p| spans.iter().any(|&(a, b)| a <= *p && *p <= b))
+            })
+    });
 }
 
 fn render(text: &str, frag: &Frag, groups: &[Group], pre: &str, post: &str) -> String {

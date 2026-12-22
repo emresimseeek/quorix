@@ -846,8 +846,17 @@ pub(crate) fn compute_highlights(
                 .and_then(quorix_index::field_term_vector)
                 .is_some_and(|tv| tv.contains("offsets"))
         };
+        let analyzers_of = |field: &str| {
+            let mapping = meta.as_ref().and_then(|m| lookup_field_mapping(m, field))?;
+            let index = mapping.analyzer.clone()?;
+            Some((
+                index,
+                quorix_index::field_search_analyzer(mapping).map(str::to_owned),
+            ))
+        };
         let mut ctx = quorix_query::HighlightContext::without_segment(&analyzers, sec);
         ctx.offset_term_vectors = Some(&offsets_mapped);
+        ctx.field_analyzer = Some(&analyzers_of);
         let Some(source_bytes) = hit.full_source.as_ref().or(hit.source.as_ref()) else {
             out.push(None);
             continue;
@@ -1000,6 +1009,25 @@ fn range_bound_keyword(bound: &RangeBound) -> Option<&str> {
     }
 }
 
+/// Rank feature fields only answer `rank_feature` queries.
+fn reject_rank_feature_field(meta: &quorix_common::IndexMetadata, field: &str) -> QuorixResult<()> {
+    if let Some(mapping) = lookup_field_mapping(meta, field)
+        && matches!(
+            mapping.field_type,
+            FieldType::RankFeature | FieldType::RankFeatures
+        )
+    {
+        return Err(QuorixError::QueryShard {
+            reason: format!(
+                "Queries on [{}] fields are not supported",
+                mapping.field_type
+            ),
+            cause: None,
+        });
+    }
+    Ok(())
+}
+
 fn validate_query_against_meta(
     meta: &quorix_common::IndexMetadata,
     query: &Query,
@@ -1034,6 +1062,7 @@ fn validate_query_against_meta(
             }
         }
         Query::Range(q) => {
+            reject_rank_feature_field(meta, &q.field)?;
             if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
                 for bound in [&q.lower, &q.upper] {
                     if let Some(raw) = range_bound_keyword(bound) {
@@ -1069,20 +1098,7 @@ fn validate_query_against_meta(
             }
         }
         Query::Term(q) => {
-            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
-                && matches!(
-                    mapping.field_type,
-                    FieldType::RankFeature | FieldType::RankFeatures
-                )
-            {
-                return Err(QuorixError::QueryShard {
-                    reason: format!(
-                        "Queries on [{}] fields are not supported",
-                        mapping.field_type
-                    ),
-                    cause: None,
-                });
-            }
+            reject_rank_feature_field(meta, &q.field)?;
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
                 && let TermValue::String(raw) = &q.value
@@ -1093,6 +1109,7 @@ fn validate_query_against_meta(
                 });
             }
         }
+        Query::Match(q) => reject_rank_feature_field(meta, &q.field)?,
         Query::RankFeature(q) => {
             if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
                 if mapping.field_type != FieldType::RankFeature {
@@ -2487,6 +2504,10 @@ pub(crate) fn run_search(
         })?;
         if typed_keys {
             *json = apply_typed_keys_to_aggregations(json, tree)?;
+        }
+        // OpenSearch stops collecting hits when only aggregations are asked for.
+        if request.size == 0 {
+            result.terminated_early = true;
         }
     }
 

@@ -13,6 +13,7 @@ pub mod extract;
 mod plain;
 pub mod render;
 pub mod scoring;
+mod unified;
 pub mod utf16;
 
 use quorix_analysis::AnalyzerRegistry;
@@ -56,6 +57,9 @@ pub struct HighlightContext<'a> {
     /// Mapping-level check that a field is mapped with `term_vector` offsets; consulted by `fvh`
     /// when no segment reader is available.
     pub offset_term_vectors: Option<&'a dyn Fn(&str) -> bool>,
+    /// Analyzers a field is mapped with: `(index analyzer, search analyzer)`.
+    #[allow(clippy::type_complexity)]
+    pub field_analyzer: Option<&'a dyn Fn(&str) -> Option<(String, Option<String>)>>,
 }
 
 impl<'a> HighlightContext<'a> {
@@ -72,6 +76,7 @@ impl<'a> HighlightContext<'a> {
             doc_id: None,
             default_analyzer: "standard",
             offset_term_vectors: None,
+            field_analyzer: None,
         }
     }
 
@@ -91,6 +96,7 @@ impl<'a> HighlightContext<'a> {
             doc_id: Some(doc_id),
             default_analyzer: "standard",
             offset_term_vectors: None,
+            field_analyzer: None,
         }
     }
 }
@@ -137,18 +143,29 @@ pub fn highlight_field(
     }
 
     let effective_query = cfg.highlight_query.unwrap_or(query);
-    let analyzer_name = cfg.analyzer.unwrap_or(ctx.default_analyzer);
+    let mapped = ctx.field_analyzer.and_then(|lookup| lookup(field));
+    let (index_analyzer, search_analyzer) = match &mapped {
+        Some((index, search)) => (index.as_str(), search.as_deref().unwrap_or(index.as_str())),
+        None => (ctx.default_analyzer, ctx.default_analyzer),
+    };
+    let analyzer_name = cfg.analyzer.unwrap_or(index_analyzer);
+    let query_analyzer = cfg.analyzer.unwrap_or(search_analyzer);
 
     let extracted = extract_query_terms(
         effective_query,
         field,
         cfg.require_field_match,
         ctx.analyzer_registry,
-        analyzer_name,
+        query_analyzer,
     );
 
     if extracted.is_empty() {
-        return Ok(no_match_fallback(text, cfg.no_match_size));
+        return Ok(no_match_fallback(
+            text,
+            &cfg,
+            ctx.analyzer_registry,
+            analyzer_name,
+        ));
     }
 
     // `plain` breaks and marks the text the way Lucene's plain highlighter does.
@@ -156,7 +173,7 @@ pub fn highlight_field(
         let fragments =
             plain::plain_fragments(text, &extracted, ctx.analyzer_registry, analyzer_name, &cfg);
         return Ok(if fragments.is_empty() {
-            no_match_fallback(text, cfg.no_match_size)
+            no_match_fallback(text, &cfg, ctx.analyzer_registry, analyzer_name)
         } else {
             fragments
         });
@@ -165,7 +182,7 @@ pub fn highlight_field(
     // Offset extraction:
     // - `Plain` always re-analyzes on the fly (OpenSearch parity).
     // - `Unified` & `Fvh` attempt Section 3 (`POSITIONS_OFFSETS`) first, then fall back cleanly.
-    let spans = match (cfg.highlight_type, ctx.segment, ctx.doc_id) {
+    let mut spans = match (cfg.highlight_type, ctx.segment, ctx.doc_id) {
         (HighlightType::Unified | HighlightType::Fvh, Some(seg), Some(doc_id)) => {
             if let Some(pos_spans) =
                 extract_spans_from_positions_offsets(seg, doc_id, field, text, &extracted, ctx.sec)?
@@ -178,8 +195,20 @@ pub fn highlight_field(
         _ => extract_spans_by_reanalysis(text, &extracted, ctx.analyzer_registry, analyzer_name),
     };
 
+    plain::retain_phrase_matches(
+        text,
+        &extracted,
+        ctx.analyzer_registry,
+        analyzer_name,
+        &mut spans,
+    );
     if spans.is_empty() {
-        return Ok(no_match_fallback(text, cfg.no_match_size));
+        return Ok(no_match_fallback(
+            text,
+            &cfg,
+            ctx.analyzer_registry,
+            analyzer_name,
+        ));
     }
 
     let passages = select_passages(
@@ -251,28 +280,81 @@ pub fn highlight_document_values<'a>(
                 doc_id: None,
                 default_analyzer: ctx.default_analyzer,
                 offset_term_vectors: ctx.offset_term_vectors,
+                field_analyzer: ctx.field_analyzer,
             };
-            let limit = request.resolve_for_field(field).number_of_fragments;
-            let mut all = Vec::new();
-            for text in values {
-                all.extend(highlight_field(field, text, query, request, &single)?);
-                if limit > 0 && all.len() >= limit {
-                    all.truncate(limit);
-                    break;
+            let resolved = request.resolve_for_field(field);
+            if resolved.highlight_type == HighlightType::Unified && resolved.number_of_fragments > 0
+            {
+                // The unified highlighter sees all values as one text, split by paragraph marks.
+                let joined = values.join("\u{2029}");
+                highlight_field(field, &joined, query, request, &single)?
+                    .into_iter()
+                    .map(|f| f.trim_matches('\u{2029}').to_owned())
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            } else {
+                let limit = resolved.number_of_fragments;
+                let mut all = Vec::new();
+                for text in values {
+                    all.extend(highlight_field(field, text, query, request, &single)?);
+                    if limit > 0 && all.len() >= limit {
+                        all.truncate(limit);
+                        break;
+                    }
                 }
+                all
             }
-            all
         };
         result.insert(field.clone(), frags);
     }
     Ok(result)
 }
 
-fn no_match_fallback(text: &str, no_match_size: usize) -> Vec<String> {
-    if no_match_size == 0 {
+/// The excerpt returned when nothing matches: the plain highlighter ends it at the last token
+/// that ends before `no_match_size`, the unified one at the first word break after it.
+fn no_match_fallback(
+    text: &str,
+    cfg: &ResolvedHighlightConfig<'_>,
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+) -> Vec<String> {
+    let size = cfg.no_match_size;
+    if size == 0 {
         return Vec::new();
     }
-    let slice = truncate_utf16_safe(text, no_match_size);
+    let end = match cfg.highlight_type {
+        HighlightType::Plain => {
+            let mut end = 0_usize;
+            for (_, _, _, end_u16) in extract::analyze_to_tokens(registry, analyzer_name, text) {
+                let end_u16 = end_u16 as usize;
+                if end_u16 >= size {
+                    if end_u16 == size {
+                        end = size;
+                    }
+                    break;
+                }
+                end = end_u16;
+            }
+            utf16_offset_to_byte_floor(text, u32::try_from(end).unwrap_or(u32::MAX))
+        }
+        HighlightType::Unified => {
+            if utf16_len(text) as usize <= size {
+                text.len()
+            } else {
+                let words = compute_boundaries(text, BoundaryScanner::Word);
+                words
+                    .into_iter()
+                    .find(|&b| byte_to_utf16_offset(text, b) as usize > size)
+                    .unwrap_or(text.len())
+            }
+        }
+        HighlightType::Fvh => text.len().min(truncate_utf16_safe(text, size).len()),
+    };
+    let slice = if cfg.highlight_type == HighlightType::Unified {
+        text[..end].trim_end()
+    } else {
+        &text[..end]
+    };
     if slice.is_empty() {
         Vec::new()
     } else {

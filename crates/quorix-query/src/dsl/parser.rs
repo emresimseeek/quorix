@@ -2550,6 +2550,23 @@ impl<'de> QueryParser<'de> {
                 "[{name}] function does not support parameter [{other}]"
             ))),
         })?;
+        let allowed: &[&str] = match name {
+            "saturation" => &["pivot"],
+            "log" => &["scaling_factor"],
+            "sigmoid" => &["pivot", "exponent"],
+            _ => &[],
+        };
+        for (key, given) in [
+            ("pivot", pivot.is_some()),
+            ("scaling_factor", scaling_factor.is_some()),
+            ("exponent", exponent.is_some()),
+        ] {
+            if given && !allowed.contains(&key) {
+                return Err(self.error_at_prev(format!(
+                    "[{name}] function does not support parameter [{key}]"
+                )));
+            }
+        }
         match name {
             "saturation" => Ok(match pivot {
                 Some(pivot) => RankFeatureFunction::Saturation { pivot },
