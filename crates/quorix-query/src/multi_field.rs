@@ -837,7 +837,8 @@ pub fn eval_cross_fields_window(
         }
 
         let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
-        let mut group_scores = ScoreBuffer::new();
+        // Lucene adds the term scores of a group in double and narrows once.
+        let mut group_scores = [0.0_f64; MICRO_BATCH_DOCS];
         let mut group_possible = true;
 
         for (tok, mult) in &token_counts {
@@ -891,7 +892,7 @@ pub fn eval_cross_fields_window(
                 let avgdl = compute_avgdl(fs.sum_total_term_freq, fs.doc_count);
                 let inverse_norms = Bm25NormLut::from_params(bm25, avgdl);
                 let idf = compute_idf(fs.doc_count.max(1), blended_dfs[f_idx]) as f32;
-                let weight = f.boost * idf;
+                let weight = (f.boost * q.boost) * idf;
 
                 let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
                 let mut doc = cursor.advance(base_doc);
@@ -941,7 +942,7 @@ pub fn eval_cross_fields_window(
                     } else {
                         term_max.0[idx]
                     };
-                    group_scores.0[idx] += if mult > 1 { s * mult as f32 } else { s };
+                    group_scores[idx] += f64::from(if mult > 1 { s * mult as f32 } else { s });
                 }
             });
         }
@@ -957,7 +958,7 @@ pub fn eval_cross_fields_window(
             if term_match_counts[idx] >= req_u16 {
                 group_mask.set(idx);
                 if needs_score {
-                    let s = group_scores.0[idx];
+                    let s = group_scores[idx] as f32;
                     if !matched_any_group.is_set(idx) {
                         group_max_scores.0[idx] = s;
                     } else if s > group_max_scores.0[idx] {
@@ -976,7 +977,6 @@ pub fn eval_cross_fields_window(
 
     *out_mask = matched_any_group;
     if needs_score && !out_mask.is_empty() {
-        let boost = q.boost;
         let tb = q.tie_breaker;
         out_mask.for_each_active(|rel| {
             let idx = rel as usize;
@@ -985,7 +985,7 @@ pub fn eval_cross_fields_window(
             } else {
                 group_max_scores.0[idx]
             };
-            out_scores.0[idx] += combined * boost;
+            out_scores.0[idx] += combined;
         });
     }
     Ok(())

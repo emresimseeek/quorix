@@ -153,6 +153,8 @@ pub struct ShardStatsView<'a> {
     root_doc_count: u64,
     field_stats: FastHashMap<String, ShardFieldStats>,
     seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    /// Tokens of analyzed query texts, which constant-scored segments do not look up.
+    text_tokens: std::collections::HashSet<(String, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for ShardStatsView<'_> {
@@ -195,6 +197,7 @@ impl<'a> ShardStatsView<'a> {
             root_doc_count,
             field_stats: FastHashMap::new(),
             seg_term_metas: FastHashMap::new(),
+            text_tokens: std::collections::HashSet::new(),
         }
     }
 
@@ -225,6 +228,41 @@ impl<'a> ShardStatsView<'a> {
     }
 
     /// Aggregates shard-level `doc_freq` for `(field, term)` across all segments.
+    /// Fields that are scored with a constant (`keyword`, numbers, dates) take no part in the
+    /// statistics of scored terms, so a field that is a keyword in one index and text in another
+    /// shares only the statistics of the text ones.
+    /// `true` when `field` is scored by text statistics in some segments and by a constant
+    /// (`keyword`, numbers, dates) in others. The constant ones take no part in the statistics
+    /// of scored terms then.
+    /// Records the tokens of the analyzed query text `whole` on `field`.
+    pub(crate) fn note_text_tokens(&mut self, field: &str, whole: &str, tokens: &[(String, u32)]) {
+        for (tok, _) in tokens {
+            if tok != whole {
+                self.text_tokens
+                    .insert((field.to_owned(), tok.as_bytes().to_vec()));
+            }
+        }
+    }
+
+    fn mixed_scoring(&self, field: &str) -> bool {
+        let (mut text, mut constant) = (false, false);
+        for seg in &self.segments {
+            if let Some(fid) = seg.field_id_by_name(field, self.sec) {
+                if self.constant_scored(*seg, fid) {
+                    constant = true;
+                } else {
+                    text = true;
+                }
+            }
+        }
+        text && constant
+    }
+
+    fn constant_scored(&self, seg: &dyn SegmentReader, fid: quorix_common::FieldId) -> bool {
+        seg.field_info(fid, self.sec)
+            .is_some_and(|info| is_constant_score_field_type(&info.field_type))
+    }
+
     pub fn term_doc_freq_exact(&self, field: &str, term: &[u8]) -> QuorixResult<u64> {
         let mut total = 0_u64;
         for seg in &self.segments {
@@ -241,7 +279,19 @@ impl<'a> ShardStatsView<'a> {
         Ok(total)
     }
 
-    fn term_doc_freq_exact_caching(&mut self, field: &str, term: &[u8]) -> QuorixResult<u64> {
+    /// `whole_text` is set for the tokens of an analyzed query: a field that is a constant-scored
+    /// one (`keyword`) in some segments looks up the whole text there, not the tokens.
+    fn term_doc_freq_exact_caching(
+        &mut self,
+        field: &str,
+        term: &[u8],
+        whole_text: Option<&[u8]>,
+    ) -> QuorixResult<u64> {
+        let mixed = (whole_text.is_some_and(|w| w != term)
+            || self
+                .text_tokens
+                .contains(&(field.to_owned(), term.to_vec())))
+            && self.mixed_scoring(field);
         let mut total = 0_u64;
         for seg in &self.segments {
             let seg_ulid = seg.segment_ulid();
@@ -252,7 +302,10 @@ impl<'a> ShardStatsView<'a> {
                 }
                 continue;
             }
-            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+            let Some(fid) = seg
+                .field_id_by_name(field, self.sec)
+                .filter(|&fid| !(mixed && self.constant_scored(*seg, fid)))
+            else {
                 self.seg_term_metas.insert(
                     SegTermMetaKey {
                         seg_ulid,
@@ -395,7 +448,13 @@ pub fn execute_query_on_shard(
     } else {
         query.clone()
     };
-    let plan = lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
+    let plan = fold_plan_boosts(
+        lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
+        &mut shard_stats,
+        segments,
+        sec,
+        analyzers,
+    );
 
     let mut result = QueryExecutionResult::default();
     let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-query::exec_shard");
@@ -647,7 +706,13 @@ pub fn execute_query_to_bitset(
     } else {
         query.clone()
     };
-    let plan = lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?;
+    let plan = fold_plan_boosts(
+        lower_multi_field_queries(optimized, &mut shard_stats, &[segment], sec, analyzers)?,
+        &mut shard_stats,
+        &[segment],
+        sec,
+        analyzers,
+    );
     let prepared = if plan_is_stat_free(&plan) {
         PreparedShardPlan {
             plan,
@@ -1233,7 +1298,13 @@ fn collect_plan_stats(
             let analyzer_name = resolve_analyzer_name(q, segments, sec);
             let tokens = analyze_query_text(analyzers, &analyzer_name, &q.query)?;
             for tok in tokens {
-                cache_term_stat(&q.field, tok.as_bytes(), shard_stats, cache)?;
+                cache_term_stat_of(
+                    &q.field,
+                    tok.as_bytes(),
+                    Some(q.query.as_bytes()),
+                    shard_stats,
+                    cache,
+                )?;
             }
         }
         Query::Bool(b) => {
@@ -1655,12 +1726,23 @@ pub(crate) fn cache_term_stat(
     shard_stats: &mut ShardStatsView<'_>,
     cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
 ) -> QuorixResult<()> {
+    cache_term_stat_of(field, term, None, shard_stats, cache)
+}
+
+/// [`cache_term_stat`] for a token of the analyzed query text `whole_text`.
+pub(crate) fn cache_term_stat_of(
+    field: &str,
+    term: &[u8],
+    whole_text: Option<&[u8]>,
+    shard_stats: &mut ShardStatsView<'_>,
+    cache: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<()> {
     let key = (field.to_owned(), term.to_vec());
     if cache.contains_key(&key) {
         return Ok(());
     }
     let fs = shard_stats.field_stats(field);
-    let df = shard_stats.term_doc_freq_exact_caching(field, term)?;
+    let df = shard_stats.term_doc_freq_exact_caching(field, term, whole_text)?;
     // When a field omits BM25 stats (e.g. `boolean`), prefer the true per-field document count
     // for boolean fields and otherwise fall back to root-level doc count so `df` is not clamped
     // to 0 and BM25 IDF stays aligned with OpenSearch 3.10.1.
@@ -4578,12 +4660,16 @@ fn eval_boosting_window(
         );
         ctx.competitive_pruning = outer_pruning;
         neg_res?;
-        if !neg_mask.is_empty() {
-            local_scores.scale_masked(&neg_mask, q.negative_boost);
-        }
-        if (q.boost - 1.0).abs() > f32::EPSILON {
-            local_scores.scale_masked(out_mask, q.boost);
-        }
+        // Lucene multiplies both factors in double and narrows once.
+        let (neg, boost) = (f64::from(q.negative_boost), f64::from(q.boost));
+        out_mask.for_each_active(|rel| {
+            let slot = &mut local_scores.0[rel as usize];
+            let mut v = f64::from(*slot);
+            if neg_mask.is_set(rel as usize) {
+                v *= neg;
+            }
+            *slot = (v * boost) as f32;
+        });
         out_scores.add_assign_masked(out_mask, &local_scores);
     }
     Ok(())
@@ -7873,6 +7959,9 @@ fn eval_match_window(
                 }
                 let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
                 let mut local_scores = ScoreBuffer::new();
+                let mut dirty_mask = SelectionMask::new_empty();
+                let mut wide = (needs_score && !use_const_score && group_count >= 3)
+                    .then(|| ctx.scratch.take_wide());
                 for g_idx in 0..group_count {
                     let mut group_mask = SelectionMask::new_empty();
                     let mut group_tfs = [0_u32; MICRO_BATCH_DOCS];
@@ -7935,8 +8024,12 @@ fn eval_match_window(
                                 base_doc,
                                 &group_mask,
                                 &group_tfs,
-                                &mut local_scores,
+                                wide.as_mut().map_or(&mut local_scores, |w| &mut w.part),
                             );
+                            dirty_mask.or_assign(&group_mask);
+                            if let Some(w) = wide.as_mut() {
+                                w.fold(&group_mask);
+                            }
                         }
                     }
                 }
@@ -7946,7 +8039,10 @@ fn eval_match_window(
                         out_mask.set(rel as usize);
                     }
                 });
-                if needs_score && !out_mask.is_empty() {
+                if let Some(mut w) = wide.take() {
+                    w.finish(&dirty_mask, out_mask, out_scores);
+                    ctx.scratch.return_wide(w);
+                } else if needs_score && !out_mask.is_empty() {
                     if use_const_score {
                         out_scores.add_assign_const_masked(out_mask, q.boost);
                     } else {
@@ -7959,7 +8055,11 @@ fn eval_match_window(
             if required > state.tokens.len() {
                 return Ok(());
             }
+            let wide_terms = needs_score
+                && !use_const_score
+                && state.metas.iter().filter(|m| m.is_some()).count() >= 3;
             if required == 1 {
+                let mut wide = wide_terms.then(|| ctx.scratch.take_wide());
                 for idx in 0..state.tokens.len() {
                     let Some(meta) = state.metas[idx] else {
                         continue;
@@ -7990,10 +8090,17 @@ fn eval_match_window(
                         if use_const_score { None } else { state.norms },
                         Some(&mut state.cursors[idx]),
                         &mut term_mask,
-                        out_scores,
+                        wide.as_mut().map_or(&mut *out_scores, |w| &mut w.part),
                         stats,
                     )?;
                     out_mask.or_assign(&term_mask);
+                    if let Some(w) = wide.as_mut() {
+                        w.fold(&term_mask);
+                    }
+                }
+                if let Some(mut w) = wide.take() {
+                    w.finish(out_mask, out_mask, out_scores);
+                    ctx.scratch.return_wide(w);
                 }
                 if needs_score && use_const_score && !out_mask.is_empty() {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
@@ -8002,6 +8109,8 @@ fn eval_match_window(
             }
             let mut match_counts = [0_u16; MICRO_BATCH_DOCS];
             let mut local_scores = ScoreBuffer::new();
+            let mut dirty_mask = SelectionMask::new_empty();
+            let mut wide = wide_terms.then(|| ctx.scratch.take_wide());
             for idx in 0..state.tokens.len() {
                 let Some(meta) = state.metas[idx] else {
                     continue;
@@ -8032,9 +8141,13 @@ fn eval_match_window(
                     if use_const_score { None } else { state.norms },
                     Some(&mut state.cursors[idx]),
                     &mut term_mask,
-                    &mut local_scores,
+                    wide.as_mut().map_or(&mut local_scores, |w| &mut w.part),
                     stats,
                 )?;
+                if let Some(w) = wide.as_mut() {
+                    dirty_mask.or_assign(&term_mask);
+                    w.fold(&term_mask);
+                }
                 term_mask.for_each_active(|rel| {
                     match_counts[rel as usize] = match_counts[rel as usize].saturating_add(1);
                 });
@@ -8045,7 +8158,10 @@ fn eval_match_window(
                     out_mask.set(rel as usize);
                 }
             });
-            if needs_score && !out_mask.is_empty() {
+            if let Some(mut w) = wide.take() {
+                w.finish(&dirty_mask, out_mask, out_scores);
+                ctx.scratch.return_wide(w);
+            } else if needs_score && !out_mask.is_empty() {
                 if use_const_score {
                     out_scores.add_assign_const_masked(out_mask, q.boost);
                 } else {
@@ -8367,6 +8483,12 @@ struct BoolSums {
     should_written: SelectionMask,
 }
 
+/// Whether the clause scores of a bool group need [`WideSums`]: three or more clauses, or a
+/// `match` after another clause, which adds its terms one by one where Lucene adds its sum once.
+fn needs_wide_sum(clauses: &[Query]) -> bool {
+    clauses.len() >= 3 || (clauses.len() == 2 && matches!(clauses[1], Query::Match(_)))
+}
+
 fn eval_bool_window<'seg>(
     q: &BoolQuery,
     base_doc: u32,
@@ -8405,8 +8527,8 @@ fn eval_bool_window<'seg>(
     let mut sums = BoolSums {
         should: (scoring && !q.must.is_empty() && !q.should.is_empty())
             .then(|| ctx.scratch.take_clean_box()),
-        must_wide: (scoring && q.must.len() >= 3).then(|| ctx.scratch.take_wide()),
-        should_wide: (scoring && q.should.len() >= 3).then(|| ctx.scratch.take_wide()),
+        must_wide: (scoring && needs_wide_sum(&q.must)).then(|| ctx.scratch.take_wide()),
+        should_wide: (scoring && needs_wide_sum(&q.should)).then(|| ctx.scratch.take_wide()),
         must_written: SelectionMask::new_empty(),
         should_written: SelectionMask::new_empty(),
     };
@@ -9360,8 +9482,13 @@ impl PreparedShardPlan {
         } else {
             query.clone()
         };
-        let plan =
-            lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?;
+        let plan = fold_plan_boosts(
+            lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
+            &mut shard_stats,
+            segments,
+            sec,
+            analyzers,
+        );
         Self::from_lowered(
             plan,
             &mut shard_stats,
@@ -10265,6 +10392,79 @@ fn single_token(
     Ok(Some((first.clone(), toks.len() as u32)))
 }
 
+/// Folds boosts and merges disjunctions of a lowered plan like Lucene's rewrite and weights do.
+fn fold_plan_boosts(
+    plan: Query,
+    shard_stats: &mut ShardStatsView<'_>,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> Query {
+    let noted = std::cell::RefCell::new(Vec::new());
+    let plan = crate::score_fold::fold_boosts(plan, &|m| {
+        let tokens = flatten_match_tokens(m, segments, sec, analyzers)?;
+        noted
+            .borrow_mut()
+            .push((m.field.clone(), m.query.clone(), tokens.clone()));
+        Some(tokens)
+    });
+    for (field, whole, tokens) in noted.into_inner() {
+        shard_stats.note_text_tokens(&field, &whole, &tokens);
+    }
+    plan
+}
+
+/// The distinct tokens of a plain `or` match on a scored text field with the number of their
+/// occurrences, or `None` when the match is more than the disjunction of its terms.
+fn flatten_match_tokens(
+    q: &MatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> Option<Vec<(String, u32)>> {
+    if q.fuzzy.is_some() {
+        return None;
+    }
+    let name = resolve_analyzer_name(q, segments, sec);
+    let toks = analyze_query_tokens_with_pos(analyzers, &name, &q.query).ok()?;
+    if toks.is_empty() || toks.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0) {
+        return None;
+    }
+    // Only a disjunction (one clause is enough) is inlined into the bool around it.
+    if required_text_clauses(q.minimum_should_match.as_ref(), q.operator, toks.len())? > 1 {
+        return None;
+    }
+    let mut uniq: Vec<(String, u32)> = Vec::with_capacity(toks.len());
+    for (t, _) in toks {
+        if let Some(entry) = uniq.iter_mut().find(|(u, _)| *u == t) {
+            entry.1 = entry.1.saturating_add(1);
+        } else {
+            uniq.push((t, 1));
+        }
+    }
+    let mut mapped = false;
+    for seg in segments {
+        let Some(fid) = seg.field_id_by_name(&q.field, sec) else {
+            continue;
+        };
+        mapped = true;
+        let info = seg.field_info(fid, sec)?;
+        let seg_name = q
+            .analyzer
+            .as_deref()
+            .or(info.analyzer.as_deref())
+            .unwrap_or("standard");
+        if seg_name != name
+            || is_constant_score_field_type(&info.field_type)
+            || seg.term_dict(fid, sec).is_none()
+            || seg.postings(fid, sec).is_none()
+        {
+            return None;
+        }
+    }
+    mapped.then_some(uniq)
+}
+
 fn plan_disjunction(
     query: &Query,
     segments: &[&dyn SegmentReader],
@@ -11130,13 +11330,19 @@ pub fn execute_top_k_on_shard(
     } else {
         query.clone()
     };
-    let plan_query = lower_multi_field_queries(
-        optimized_query,
+    let plan_query = fold_plan_boosts(
+        lower_multi_field_queries(
+            optimized_query,
+            &mut shard_stats,
+            segments,
+            sec,
+            options.analyzers,
+        )?,
         &mut shard_stats,
         segments,
         sec,
         options.analyzers,
-    )?;
+    );
     if options.force_strategy != Some(DisjunctionStrategy::Exhaustive)
         && let Some(const_boost) = match_all_constant_boost(&plan_query)
     {
