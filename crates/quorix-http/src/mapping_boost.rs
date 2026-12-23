@@ -51,3 +51,9 @@ pub(crate) fn attach(query: &Query, mapping: &IndexMapping) -> Option<Query> {
         _ => None,
     }
 }
+
+/// The `boost` mapping parameter of one field, when it is not one.
+pub(crate) fn field_boost(mapping: &IndexMapping, path: &str) -> Option<f32> {
+    let boost = quorix_index::field_params(mapping.get_field_path(path)?).boost;
+    (boost.to_bits() != 1.0_f32.to_bits()).then_some(boost)
+}

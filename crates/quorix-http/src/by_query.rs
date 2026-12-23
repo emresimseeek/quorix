@@ -1424,6 +1424,7 @@ fn slice_request(base: &SearchRequest, id: usize, max: usize) -> SearchRequest {
             field: "_id".to_owned(),
             id: id as u32,
             max: max as u32,
+            shards: None,
         })],
         should: Vec::new(),
         must_not: Vec::new(),

@@ -415,7 +415,7 @@ impl SnapshotContextRegistry {
         }
 
         if let Some(ms) = override_ms {
-            entry.keep_alive_ms = ms;
+            entry.keep_alive_ms = entry.keep_alive_ms.max(ms);
         }
         entry.expires_at_ms = now.saturating_add(entry.keep_alive_ms);
 

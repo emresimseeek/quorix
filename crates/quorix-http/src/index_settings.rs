@@ -191,14 +191,14 @@ const KNOWN: &[(&str, bool)] = &[
     ("index.routing_partition_size", false),
     ("index.search.concurrent.max_slice_count", true),
     ("index.search.concurrent_segment_search.enabled", true),
-    ("index.search.concurrent_segment_search.mode", false),
+    ("index.search.concurrent_segment_search.mode", true),
     (
         "index.search.concurrent_segment_search.partition_min_segment_size",
         true,
     ),
     (
         "index.search.concurrent_segment_search.partition_strategy",
-        false,
+        true,
     ),
     ("index.search.default_pipeline", true),
     ("index.search.idle.after", true),
@@ -346,6 +346,7 @@ const LISTS: &[&str] = &[
 /// Settings kept in the index settings as given; the rest are handled where they are parsed.
 const STORED: &[&str] = &[
     "index.hidden",
+    "index.number_of_routing_shards",
     "index.max_result_window",
     "index.max_inner_result_window",
     "index.max_rescore_window",
@@ -529,6 +530,18 @@ fn is_boolean(key: &str) -> bool {
             && !key.starts_with("index.ingestion_source.")
 }
 
+/// Settings that take one of a fixed set of values.
+const ENUM_VALUES: &[(&str, &[&str])] = &[
+    (
+        "index.search.concurrent_segment_search.mode",
+        &["all", "none", "auto"],
+    ),
+    (
+        "index.search.concurrent_segment_search.partition_strategy",
+        &["segment", "balanced", "force"],
+    ),
+];
+
 /// Checks a value like the setting of OpenSearch parses it.
 pub(crate) fn validate_value(key: &str, value: &str) -> QuorixResult<()> {
     let key = full_key(key);
@@ -538,6 +551,14 @@ pub(crate) fn validate_value(key: &str, value: &str) -> QuorixResult<()> {
                 "Failed to parse value [{value}] as only [true] or [false] are allowed."
             ),
         });
+    }
+    if let Some((_, allowed)) = ENUM_VALUES.iter().find(|(k, _)| *k == key) {
+        if !allowed.contains(&value) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("Setting value must be one of [{}]", allowed.join(", ")),
+            });
+        }
+        return Ok(());
     }
     let Some((_, min)) = INT_MIN.iter().find(|(k, _)| *k == key) else {
         return Ok(());
@@ -906,6 +927,31 @@ pub(crate) fn validate_new_index(
                 settings.routing_num_shards
             ),
         });
+    }
+    if let Some(text) = setting(&settings.extra, "number_of_routing_shards") {
+        let shards = settings.number_of_shards;
+        let routing = text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!(
+                    "Failed to parse value [{text}] for setting [index.number_of_routing_shards]"
+                ),
+            })?;
+        if routing < shards {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index.number_of_routing_shards [{routing}] must be >= index.number_of_shards [{shards}]"
+                ),
+            });
+        }
+        if shards == 0 || routing % shards != 0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "the number of source shards [{shards}] must be a factor of [{routing}]"
+                ),
+            });
+        }
     }
     crate::mapping_limits::check_new_mapping(mapping, settings)?;
     index_sort_plan(&settings.extra, Some(mapping))?;

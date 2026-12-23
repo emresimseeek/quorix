@@ -302,7 +302,14 @@ pub(crate) fn expand_match_bool_prefix(
         });
     let mut clauses = position_clauses(&q.field, tokens, |term| match &q.fuzzy {
         Some(fuzzy) => Query::Fuzzy(fuzzy.term(&q.field, &term)),
-        None => plain_term(&q.field, term),
+        None => {
+            let mut leaf = plain_term(&q.field, term);
+            if let Query::Term(t) = &mut leaf {
+                // The `boost` of the mapping applies to the term clauses, not to the prefix.
+                t.boost = q.mapping_boost;
+            }
+            leaf
+        }
     });
     clauses.extend(prefix);
     Ok(combine_clauses(

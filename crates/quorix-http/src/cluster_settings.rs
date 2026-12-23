@@ -352,6 +352,10 @@ fn check_by_key(key: &str, text: &str) -> QuorixResult<()> {
         "cluster.routing.rebalance.enable" => {
             check_enum("rebalance", &["none", "primaries", "replicas", "all"], text)
         }
+        "search_backpressure.mode" => match text.trim() {
+            "disabled" | "monitor_only" | "enforced" => Ok(()),
+            other => Err(illegal(format!("Invalid SearchBackpressureMode: {other}"))),
+        },
         "script.max_compilations_rate" => {
             quorix_search::quorix_painless::ScriptCompilationRateSetting::parse(text)
                 .map(|_| ())
@@ -413,6 +417,12 @@ fn check_value(key: &str, kind: Kind, text: &str) -> QuorixResult<()> {
                 .trim()
                 .parse::<f64>()
                 .map_err(|_| parse_failure(key, text))?;
+            if key.starts_with("search_backpressure.")
+                && (key.ends_with(".cancellation_rate") || key.ends_with(".cancellation_ratio"))
+                && value <= 0.0
+            {
+                return Err(illegal(format!("{key} must be > 0")));
+            }
             bounded(key, text, value, min, max, |v| java_double(*v))
         }
         Kind::Time(min) => check_time(key, text, Some(min)),

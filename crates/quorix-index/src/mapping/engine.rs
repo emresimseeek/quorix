@@ -1354,16 +1354,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             && field.indexed
             && let MappedValue::Text(s) = &val
         {
-            let sayt = generate_search_as_you_type_tokens(s);
-            let p2 = join_path(full_path, "_2gram");
-            let p3 = join_path(full_path, "_3gram");
+            let sayt = generate_search_as_you_type_tokens(
+                s,
+                crate::mapping::schema::field_max_shingle_size(field),
+            );
+            for (i, grams) in sayt.shingles.into_iter().enumerate() {
+                let path = join_path(full_path, &format!("_{}gram", i + 2));
+                for g in grams {
+                    self.record_emitted(&path, MappedValue::Keyword(Cow::Owned(g)));
+                }
+            }
             let pp = join_path(full_path, "_index_prefix");
-            for g in sayt.two_grams {
-                self.record_emitted(&p2, MappedValue::Text(Cow::Owned(g)));
-            }
-            for g in sayt.three_grams {
-                self.record_emitted(&p3, MappedValue::Text(Cow::Owned(g)));
-            }
             for pref in sayt.index_prefixes {
                 self.record_emitted(&pp, MappedValue::Keyword(Cow::Owned(pref)));
             }
@@ -1769,7 +1770,10 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 Ok(Some(MappedValue::Keyword(Cow::Owned(expected.to_owned()))))
             }
-            FieldType::Wildcard | FieldType::FlatObject | FieldType::Completion => {
+            FieldType::Wildcard => Ok(Some(MappedValue::Keyword(
+                self.normalize_keyword(field, self.scalar_as_cow(node)),
+            ))),
+            FieldType::FlatObject | FieldType::Completion => {
                 Ok(Some(MappedValue::Keyword(self.scalar_as_cow(node))))
             }
             FieldType::MatchOnlyText | FieldType::SearchAsYouType => {

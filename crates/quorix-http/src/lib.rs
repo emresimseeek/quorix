@@ -36,6 +36,8 @@ mod doc_checks;
 mod doc_reads;
 mod docvalue_wildcards;
 mod durable_state;
+mod keep_alive_limit;
+mod search_after_dates;
 pub use durable_state::{CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS};
 pub mod engine;
 mod fetch_fields;
@@ -108,6 +110,7 @@ pub mod security_gate;
 mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
+mod slice_shards;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod sm_runner;
 pub mod snapshot_backend;
@@ -121,6 +124,8 @@ mod stats_model;
 mod suggest_parse;
 mod tasks_api;
 pub mod templates_handler;
+mod terms_lookup_body;
+mod terms_lookup_fetch;
 pub mod tls_handler;
 mod total_hits;
 #[cfg(all(

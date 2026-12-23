@@ -39,6 +39,8 @@ pub mod source_mutate;
 pub mod span;
 pub mod specialized;
 pub mod suggest_tokens;
+pub mod terms_lookup;
+mod text_normalize;
 pub mod top_k;
 mod typed_lower;
 pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field, reject_unfit_values};
@@ -83,20 +85,20 @@ pub use dsl::{
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
     HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec,
     IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
-    IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters,
-    KnnQuery, MAX_QUERY_DEPTH, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator,
-    MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch, MltDocRef,
-    MoreLikeThisLike, MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery, MultiMatchType,
-    MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams,
-    NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query,
-    QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
-    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin,
-    ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
-    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, SpanContainingQuery,
-    SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery, SpanNotQuery,
-    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue, TermsQuery,
-    TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid, parse_minimum_should_match,
-    parse_query_dsl, parse_query_dsl_bytes,
+    IntervalPrefixRule, IntervalRegexpRule, IntervalRule, IntervalWildcardRule, IntervalsQuery,
+    KnnMethodParameters, KnnQuery, MAX_QUERY_DEPTH, MatchAllQuery, MatchBoolPrefixQuery,
+    MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery,
+    MinimumShouldMatch, MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause, MsmSimple,
+    MultiMatchQuery, MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery,
+    NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery,
+    PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
+    RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
+    RegexpQuery, ResolvedJoin, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery,
+    ScriptScoreQuery, SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery,
+    SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery,
+    SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue,
+    TermsLookupQuery, TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
+    parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
     DisjunctionStrategy, PreparedShardPlan, QueryExecOptions, QueryExecutionResult,

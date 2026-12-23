@@ -743,6 +743,7 @@ impl<F> CoreHttpHandler<F> {
 
     async fn op_msearch(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let default_expr = ctx.matched.param("index").map(str::to_owned);
+        let error_trace = ctx.query.error_trace;
         let params = ctx.query.extra.clone();
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
@@ -797,7 +798,15 @@ impl<F> CoreHttpHandler<F> {
                 ) {
                     Ok(()) => out.extend_from_slice(&item_out),
                     Err(err) if matches!(err, QuorixError::Parsing { .. }) => return Err(err),
-                    Err(err) => write_msearch_error(&mut out, &err),
+                    Err(QuorixError::IllegalArgument { reason })
+                        if reason.starts_with("[rest_total_hits_as_int] cannot be used") =>
+                    {
+                        return Err(QuorixError::IllegalArgument { reason });
+                    }
+                    Err(err) => {
+                        let trace = error_trace;
+                        write_msearch_error(&mut out, &err, trace);
+                    }
                 }
             }
             out.extend_from_slice(b"]}");
@@ -1177,6 +1186,31 @@ fn validate_query_against_meta(
 ) -> QuorixResult<()> {
     match query {
         Query::CombinedFields(q) => {
+            let mut shared: Option<String> = None;
+            for spec in &q.fields {
+                let name = spec.split('^').next().unwrap_or(spec);
+                if let Some(mapping) = lookup_field_mapping(meta, name)
+                    && !name.contains('*')
+                    && matches!(
+                        mapping.field_type,
+                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+                    )
+                {
+                    let analyzer = quorix_index::field_search_analyzer(mapping)
+                        .or(mapping.analyzer.as_deref())
+                        .unwrap_or("default")
+                        .to_owned();
+                    match &shared {
+                        Some(first) if *first != analyzer => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: "All fields in [combined_fields] query must have the same search analyzer"
+                                    .to_owned(),
+                            });
+                        }
+                        _ => shared = Some(analyzer),
+                    }
+                }
+            }
             for spec in &q.fields {
                 let name = spec.split('^').next().unwrap_or(spec);
                 if name.contains('*') {
@@ -2354,6 +2388,9 @@ pub(crate) fn run_scroll(
     out: &mut Vec<u8>,
 ) -> QuorixResult<()> {
     let started = Instant::now();
+    if let Some(ka) = keep_alive {
+        crate::keep_alive_limit::check_scroll_keep_alive(engine, ka)?;
+    }
     let contexts = engine.search_contexts();
     let cursor = contexts
         .checkout_scroll_and_refresh(scroll_id, keep_alive, sec)?
@@ -2522,6 +2559,8 @@ pub(crate) fn run_search(
             .map(|record| (record.lang, record.source))
     })?;
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
+    let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
+    let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
     // A search option that a shard refuses fails on the shards, after the indices are known.
@@ -2532,6 +2571,9 @@ pub(crate) fn run_search(
     };
     let typed_keys = typed_keys_requested(params);
     let scroll = params.get("scroll");
+    if let Some(ka) = scroll {
+        crate::keep_alive_limit::check_scroll_keep_alive(engine, ka)?;
+    }
     let mut request = hit_request(&parsed);
     if scroll.is_some() {
         request.track_total_hits = quorix_query::TrackTotalHits::Accurate;
@@ -2548,10 +2590,19 @@ pub(crate) fn run_search(
 
     // A point in time brings its own indices and segments.
     let open_scope = match &request.pit {
-        Some(pit) => engine.open_pit_scope(pit, sec)?,
+        Some(pit) => {
+            if let Some(ka) = &pit.keep_alive {
+                crate::keep_alive_limit::check_pit_keep_alive(engine, ka)?;
+            }
+            engine.open_pit_scope(pit, sec)?
+        }
         None => {
             refuse_remote_indices(expr)?;
-            let resolved = engine.resolve_search_targets(expr, ignore, allow)?;
+            let expand_closed = params
+                .get("expand_wildcards")
+                .is_some_and(|v| v.split(',').any(|t| matches!(t.trim(), "closed" | "all")));
+            let resolved =
+                engine.resolve_search_targets_expanding(expr, ignore, allow, expand_closed)?;
             let resolved = engine.searchable_targets(resolved, sec)?;
             let mut opened = engine.open_search_scope(resolved)?;
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);

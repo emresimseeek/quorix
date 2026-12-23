@@ -272,6 +272,8 @@ pub struct FieldCapEntry {
     pub indices: Vec<String>,
     pub non_searchable_indices: Vec<String>,
     pub non_aggregatable_indices: Vec<String>,
+    /// User `meta` entries of the mappings, merged over the indices.
+    pub meta: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Return type of [`SingleNodeEngine::field_caps`].
@@ -1208,6 +1210,7 @@ impl SingleNodeEngine {
             aggregatable_indices: BTreeSet<String>,
             non_aggregatable_indices: BTreeSet<String>,
             metadata_field: bool,
+            meta: BTreeMap<String, BTreeSet<String>>,
         }
 
         let mut merged: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
@@ -1216,7 +1219,8 @@ impl SingleNodeEngine {
         // Metadata fields (present on every index and visible to everyone).
         for (field, ftype, searchable, aggregatable) in build_metadata_fields() {
             let hidden = sec.access.is_none() && !sec.is_field_allowed(field);
-            if hidden || !matches_any_glob(field, field_patterns) {
+            // Without an index there is nothing to describe.
+            if all_indices.is_empty() || hidden || !matches_any_glob(field, field_patterns) {
                 continue;
             }
             let acc = merged
@@ -1299,12 +1303,22 @@ impl SingleNodeEngine {
                 } else {
                     field_type_name(&fm.field_type)
                 };
-                let (searchable, aggregatable) = field_capabilities_for_type(&fm.field_type);
+                let (type_searchable, type_aggregatable) =
+                    field_capabilities_for_type(&fm.field_type);
+                let searchable = type_searchable && fm.indexed;
+                let aggregatable = type_aggregatable && fm.doc_values;
                 let acc = merged
                     .entry(path)
                     .or_default()
                     .entry(ftype.to_owned())
                     .or_default();
+                if let Some(user_meta) = &fm.meta {
+                    for (k, v) in user_meta {
+                        if !k.starts_with("__quorix_") {
+                            acc.meta.entry(k.clone()).or_default().insert(v.clone());
+                        }
+                    }
+                }
                 if searchable {
                     acc.searchable_indices.insert(name.clone());
                 } else {
@@ -1337,8 +1351,9 @@ impl SingleNodeEngine {
                 indices.extend(acc.aggregatable_indices.iter().cloned());
                 indices.extend(acc.non_aggregatable_indices.iter().cloned());
 
-                let searchable = !acc.searchable_indices.is_empty();
-                let aggregatable = !acc.aggregatable_indices.is_empty();
+                // A field is searchable (aggregatable) only when every index agrees.
+                let searchable = acc.non_searchable_indices.is_empty();
+                let aggregatable = acc.non_aggregatable_indices.is_empty();
                 type_map.insert(
                     ftype.clone(),
                     FieldCapEntry {
@@ -1352,6 +1367,7 @@ impl SingleNodeEngine {
                             .non_aggregatable_indices
                             .into_iter()
                             .collect(),
+                        meta: acc.meta,
                     },
                 );
             }
@@ -1518,7 +1534,16 @@ impl SingleNodeEngine {
             sec,
             &analyzers,
         );
-        let matched = explanation.value > 0.0 || matches!(query, Query::MatchAll(_));
+        // Whether the document matches comes from running the query on it, not from the score.
+        let scored = self.coordinator.score_docs(
+            readers,
+            &query,
+            &[(seg_idx, doc_id)],
+            &analyzers,
+            sec,
+            quorix_common::CancellationToken::new(),
+        )?;
+        let matched = scored.first().is_some_and(Option::is_some);
         Ok(ExplainDocResult {
             index: meta.name.clone(),
             id: id.to_owned(),

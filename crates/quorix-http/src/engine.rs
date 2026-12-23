@@ -2825,7 +2825,7 @@ pub struct SingleNodeEngine {
     request_cache: RwLock<RequestCache>,
     pub(crate) cluster_settings: RwLock<ClusterSettings>,
     pub(crate) async_searches: crate::async_search::AsyncSearchStore,
-    coordinator: LocalSearchCoordinator,
+    pub(crate) coordinator: LocalSearchCoordinator,
     pub(crate) pools: Arc<ThreadPoolRegistry>,
     pub(crate) analyzers: Arc<AnalyzerRegistry>,
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
@@ -4728,9 +4728,45 @@ impl SingleNodeEngine {
     /// Validates and persists a composable index template in the metadata WAL.
     pub fn put_index_template(&self, template: IndexTemplate) -> QuorixResult<()> {
         validate_alias_map_filters(&template.template.aliases)?;
+        self.check_template_mapping_limits(&template)?;
         self.store
             .apply_delta_sync(ClusterStateDelta::PutIndexTemplate(template))?;
         Ok(())
+    }
+
+    /// Refuses a template whose composed mapping breaks the mapping limits of its own settings.
+    fn check_template_mapping_limits(&self, template: &IndexTemplate) -> QuorixResult<()> {
+        let Some(pattern) = template.index_patterns.first() else {
+            return Ok(());
+        };
+        let mut state = (*self.store.current_state()).clone();
+        let mut map = (*state.index_templates).clone();
+        map.insert(template.name.clone(), Arc::new(template.clone()));
+        state.index_templates = Arc::new(map);
+        let probe = pattern.replace('*', "x");
+        let Some(resolved) = resolve_template(&state, &probe) else {
+            return Ok(());
+        };
+        if resolved.source_name.as_deref() != Some(template.name.as_str()) {
+            return Ok(());
+        }
+        let invalid = |cause: QuorixError| QuorixError::IllegalArgument {
+            reason: match cause {
+                QuorixError::IllegalArgument { reason } => format!(
+                    "composable template [{}] template after composition is invalid: {reason}",
+                    template.name
+                ),
+                other => other.to_string(),
+            },
+        };
+        let merged = merge_create_index_body(&resolved, b"{}")?;
+        let Ok(mapping) = parse_create_index_mapping(&probe, &merged) else {
+            return Ok(());
+        };
+        let Ok(settings) = parse_create_settings(&merged, self.default_replicas()) else {
+            return Ok(());
+        };
+        crate::mapping_limits::check_new_mapping(&mapping, &settings).map_err(invalid)
     }
 
     /// Deletes a composable index template.
@@ -8802,7 +8838,35 @@ impl SingleNodeEngine {
         ignore_unavailable: bool,
         allow_no_indices: bool,
     ) -> QuorixResult<ResolvedTarget> {
+        self.resolve_search_targets_expanding(expr, ignore_unavailable, allow_no_indices, false)
+    }
+
+    /// Like [`Self::resolve_search_targets`]; a wildcard skips closed indices unless
+    /// `expand_closed` (`expand_wildcards` has `closed` or `all`).
+    pub fn resolve_search_targets_expanding(
+        &self,
+        expr: Option<&str>,
+        ignore_unavailable: bool,
+        allow_no_indices: bool,
+        expand_closed: bool,
+    ) -> QuorixResult<ResolvedTarget> {
         let state = self.store.current_state();
+        let components: Vec<&str> = expr
+            .map(|e| {
+                e.split(',')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wildcard_only = !expand_closed
+            && (components.is_empty()
+                || components.iter().any(|c| c.contains('*') || *c == "_all"));
+        let named = |name: &str| {
+            components.iter().any(|c| {
+                !c.contains('*') && *c != "_all" && (*c == name || state.index_by_name(c).is_none())
+            })
+        };
         let mut resolved = resolve_targets(
             &state,
             expr,
@@ -8811,11 +8875,19 @@ impl SingleNodeEngine {
                 allow_no_indices,
             },
         )?;
+        let had_indices = !resolved.indices.is_empty();
         let mut kept = Vec::with_capacity(resolved.indices.len());
         for name in resolved.indices {
             if let Some(meta) = state.index_by_name(&name) {
                 match crate::indices_ops::check_read_allowed(meta) {
                     Ok(()) => kept.push(name),
+                    Err(err)
+                        if wildcard_only
+                            && crate::indices_ops::is_closed_error(&err)
+                            && !named(&name) =>
+                    {
+                        resolved.index_filters.remove(&name);
+                    }
                     Err(err) if ignore_unavailable && crate::indices_ops::is_closed_error(&err) => {
                         resolved.index_filters.remove(&name);
                     }
@@ -8824,6 +8896,16 @@ impl SingleNodeEngine {
             } else {
                 kept.push(name);
             }
+        }
+        if kept.is_empty()
+            && had_indices
+            && !allow_no_indices
+            && let Some(first) = expr
+        {
+            return Err(QuorixError::IndexNotFound {
+                index: first.to_owned(),
+                index_uuid: Some("_na_".to_owned()),
+            });
         }
         resolved.indices = kept;
         Ok(resolved)
@@ -9243,6 +9325,9 @@ impl SingleNodeEngine {
                 &loaded, &derived,
             ))
         };
+        req.query = self.resolve_terms_lookups(&req.query, sec)?;
+        self.apply_slice_shards(name, &mut req.query);
+        crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;
@@ -9432,6 +9517,7 @@ impl SingleNodeEngine {
                 };
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
+                    q = self.resolve_terms_lookups(&q, sec)?;
                     q = rewrite_query_for_index(&q, &mapping)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
@@ -9633,6 +9719,7 @@ impl SingleNodeEngine {
                 }
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
+                    q = self.resolve_terms_lookups(&q, sec)?;
                     q = rewrite_query_for_index(&q, &mapping)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
@@ -9893,6 +9980,7 @@ impl SingleNodeEngine {
             };
             if let Some(shard) = shards.get(idx_pos) {
                 let mapping = shard.mapping_snapshot.load();
+                q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
             }
             q = self.rewrite_neural_for_search(&q, false)?;
@@ -9958,7 +10046,8 @@ impl SingleNodeEngine {
                 .map(|&(_, segment, doc_id)| (segment - range.start, doc_id))
                 .collect();
             for (name, query) in named_queries {
-                let query = rewrite_query_for_index(query, &mapping)?;
+                let query = self.resolve_terms_lookups(query, sec)?;
+                let query = rewrite_query_for_index(&query, &mapping)?;
                 let query = self.rewrite_neural_for_search(&query, false)?;
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
@@ -10969,6 +11058,7 @@ impl SingleNodeEngine {
                         req.query = wrap_query_with_alias_filters(&req.query, filters)?;
                     }
                 }
+                req.query = self.resolve_terms_lookups(&req.query, sec)?;
                 req.query = rewrite_query_for_index(&req.query, &mapping)?;
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&req.query, &mapping, sec)?;
@@ -12234,7 +12324,7 @@ fn keyword_normalizer_filters(
             } else {
                 format!("{prefix}.{name}")
             };
-            if field.field_type == FieldType::Keyword
+            if matches!(field.field_type, FieldType::Keyword | FieldType::Wildcard)
                 && quorix_index::field_normalizer(field).is_some()
                 && let Some(filters) = quorix_index::field_normalizer_filters(field)
             {
@@ -12329,19 +12419,34 @@ pub(crate) fn annotate_scaled_float_sorts(
 /// Turns the `missing` value of a sort over a `date` field into epoch milliseconds, the way the
 /// field reads its own values.
 pub(crate) fn convert_sort_missing(sort: &mut [quorix_search::SortSpec], mapping: &IndexMapping) {
+    use quorix_search::SortValue;
     for spec in sort {
         let quorix_search::SortField::Field(name) = &spec.field else {
             continue;
         };
-        let quorix_search::SortMissing::Custom(quorix_search::SortValue::Keyword(text)) =
-            &spec.missing
-        else {
+        let quorix_search::SortMissing::Custom(value) = &spec.missing else {
             continue;
         };
-        if lookup_mapping_field(mapping, name).is_some_and(|f| f.field_type == FieldType::Date)
-            && let Some(ms) = quorix_index::mapping::date::parse_explicit_date_str(text)
-        {
-            spec.missing = quorix_search::SortMissing::Custom(quorix_search::SortValue::I64(ms));
+        let Some(field) = lookup_mapping_field(mapping, name) else {
+            continue;
+        };
+        let converted = match (field.field_type, value) {
+            (FieldType::Date, SortValue::Keyword(text)) => {
+                quorix_index::mapping::date::parse_explicit_date_str(text).map(SortValue::I64)
+            }
+            // A boolean column sorts `false` before `true`; numbers and text read as booleans.
+            (FieldType::Boolean, SortValue::I64(n)) => Some(SortValue::Bool(*n != 0)),
+            (FieldType::Boolean, SortValue::U64(n)) => Some(SortValue::Bool(*n != 0)),
+            (FieldType::Boolean, SortValue::F64(n)) => Some(SortValue::Bool(*n != 0.0)),
+            (FieldType::Boolean, SortValue::Keyword(text)) => match text.as_str() {
+                "true" => Some(SortValue::Bool(true)),
+                "false" | "" => Some(SortValue::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(converted) = converted {
+            spec.missing = quorix_search::SortMissing::Custom(converted);
         }
     }
 }
@@ -12360,10 +12465,25 @@ fn is_under_nested_path(mapping: &IndexMapping, path: &str) -> bool {
     false
 }
 
+/// The `search_as_you_type` field that `field` is, or whose `_<n>gram` sub-field it is.
+fn search_as_you_type_parent<'a>(mapping: &IndexMapping, field: &'a str) -> Option<&'a str> {
+    let is_sayt = |path: &str| {
+        lookup_mapping_field(mapping, path)
+            .is_some_and(|f| f.field_type == FieldType::SearchAsYouType)
+    };
+    if is_sayt(field) {
+        return Some(field);
+    }
+    let (parent, suffix) = field.rsplit_once("._")?;
+    let size = suffix.strip_suffix("gram")?;
+    (matches!(size, "2" | "3" | "4") && is_sayt(parent)).then_some(parent)
+}
+
 /// Returns the mapping of `path` when it is a keyword field with a `normalizer`.
 fn normalized_keyword_field<'a>(mapping: &'a IndexMapping, path: &str) -> Option<&'a FieldMapping> {
     lookup_mapping_field(mapping, path).filter(|f| {
-        f.field_type == FieldType::Keyword && quorix_index::field_normalizer(f).is_some()
+        matches!(f.field_type, FieldType::Keyword | FieldType::Wildcard)
+            && quorix_index::field_normalizer(f).is_some()
     })
 }
 
@@ -12669,19 +12789,36 @@ fn rewrite_scaled_and_root_nested_inner(
             {
                 return Ok(term);
             }
-            if q.analyzer.is_none()
-                && let Some(field) = lookup_mapping_field(mapping, &q.field)
-                && let Some(sa) = quorix_index::field_search_analyzer(field)
-            {
-                let mut out = q.clone();
-                out.analyzer = Some(sa.to_owned());
-                return Ok(Query::MatchBoolPrefix(out));
+            let mut out = q.clone();
+            if let Some(field) = lookup_mapping_field(mapping, &q.field) {
+                if q.analyzer.is_none()
+                    && let Some(sa) = quorix_index::field_search_analyzer(field)
+                {
+                    out.analyzer = Some(sa.to_owned());
+                }
+                if let Some(boost) = crate::mapping_boost::field_boost(mapping, &q.field) {
+                    out.mapping_boost *= boost;
+                }
             }
-            Ok(query.clone())
+            Ok(Query::MatchBoolPrefix(out))
         }
         Query::Prefix(q) => {
             if !in_nested && is_under_nested_path(mapping, &q.field) {
                 return Ok(match_none());
+            }
+            if let Some(parent) = search_as_you_type_parent(mapping, &q.field)
+                && (1..=20).contains(&q.value.chars().count())
+            {
+                // A prefix of a `search_as_you_type` field is a term of its `_index_prefix` field.
+                return Ok(Query::ConstantScore(quorix_query::ConstantScoreQuery {
+                    filter: Box::new(Query::Term(quorix_query::TermQuery {
+                        field: format!("{parent}._index_prefix"),
+                        value: quorix_query::TermValue::String(q.value.clone()),
+                        doc_freq: None,
+                        boost: 1.0,
+                    })),
+                    boost: q.boost,
+                }));
             }
             if let Some(f) = normalized_keyword_field(mapping, &q.field) {
                 let mut out = q.clone();
@@ -12703,6 +12840,16 @@ fn rewrite_scaled_and_root_nested_inner(
         }
         Query::Regexp(q) if !in_nested && is_under_nested_path(mapping, &q.field) => {
             Ok(match_none())
+        }
+        Query::Regexp(q)
+            if normalized_keyword_field(mapping, &q.field)
+                .is_some_and(|f| f.field_type == FieldType::Wildcard) =>
+        {
+            // Only a `wildcard` field normalizes the pattern of a regexp query.
+            let f = normalized_keyword_field(mapping, &q.field).expect("checked above");
+            let mut out = q.clone();
+            out.value = quorix_index::normalize_keyword_query_value(f, &q.value).into_owned();
+            Ok(Query::Regexp(out))
         }
         Query::Fuzzy(q) if !in_nested && is_under_nested_path(mapping, &q.field) => {
             Ok(match_none())
@@ -13435,6 +13582,7 @@ fn rewrite_query_aliases(
             }
             Query::Neural(out)
         }
+        Query::TermsLookup(_) => query.clone(),
         Query::Hybrid(q) => {
             let mut out = q.clone();
             out.queries = q
@@ -13480,6 +13628,11 @@ fn rewrite_interval_rule_aliases(
             }
         }
         IntervalRule::Fuzzy(r) => {
+            if let Some(ref mut uf) = r.use_field {
+                *uf = resolve(uf)?;
+            }
+        }
+        IntervalRule::Regexp(r) => {
             if let Some(ref mut uf) = r.use_field {
                 *uf = resolve(uf)?;
             }

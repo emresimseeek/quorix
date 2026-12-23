@@ -21,17 +21,17 @@ use super::ast::{
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HasChildQuery,
     HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule,
-    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRule,
-    IntervalWildcardRule, IntervalsQuery, KnnMethodParameters, KnnQuery, MatchAllQuery,
-    MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery,
-    MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause,
-    MsmSimple, MultiMatchQuery, MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode,
-    NeuralQuery, NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef,
-    PinnedQuery, PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
-    RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
-    RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
-    SimpleQueryStringQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
-    ZeroTermsQuery,
+    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRegexpRule,
+    IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters, KnnQuery,
+    MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery,
+    MatchPhraseQuery, MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike,
+    MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery, MultiMatchType, MultiValueMode,
+    NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams, NeuralSparseQuery,
+    ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query, QueryStringQuery,
+    RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue, RankFeatureFunction,
+    RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode,
+    ScriptQuery, ScriptScoreQuery, SimpleQueryStringQuery, TermQuery, TermValue, TermsLookupQuery,
+    TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery,
 };
 use super::span_ast::{
     SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery,
@@ -509,7 +509,7 @@ impl<'de> QueryParser<'de> {
             "script" => self.parse_script_query()?,
             "script_score" => self.parse_script_score_query(depth + 1)?,
             other => {
-                return Err(self.error(format!("unknown query [{other}]")));
+                return Err(self.error(format!("unknown query [{other}]{}", did_you_mean(other))));
             }
         };
 
@@ -675,9 +675,11 @@ impl<'de> QueryParser<'de> {
         })
     }
 
-    fn parse_terms(&mut self, _depth: usize) -> QuorixResult<Query> {
+    fn parse_terms(&mut self, depth: usize) -> QuorixResult<Query> {
         let mut field: Option<String> = None;
         let mut values: Vec<TermValue> = Vec::new();
+        let mut lookup: Option<TermsLookupQuery> = None;
+        let mut bitmap = false;
         let mut boost = 1.0_f32;
 
         self.for_each_object_field(|this, key| match key {
@@ -689,6 +691,20 @@ impl<'de> QueryParser<'de> {
                 let _ = this.read_string()?;
                 Ok(())
             }
+            "value_type" => {
+                let v = this.read_string()?;
+                bitmap = match v.to_ascii_lowercase().as_str() {
+                    "default" => false,
+                    "bitmap" => true,
+                    other => {
+                        return Err(this.error_at_prev(format!(
+                            "No enum constant ValueType.{}",
+                            other.to_ascii_uppercase()
+                        )));
+                    }
+                };
+                Ok(())
+            }
             other => {
                 if field.is_some() {
                     return Err(this.error(format!(
@@ -696,6 +712,10 @@ impl<'de> QueryParser<'de> {
                     )));
                 }
                 field = Some(other.to_owned());
+                if this.peek_ws() == Some(b'{') {
+                    lookup = Some(this.parse_terms_lookup(other, depth)?);
+                    return Ok(());
+                }
                 this.expect_byte(b'[', "array of values in [terms] query")?;
                 let mut first = true;
                 loop {
@@ -717,8 +737,25 @@ impl<'de> QueryParser<'de> {
             }
         })?;
 
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[terms] query requires a field array"))?;
+        let field = field.ok_or_else(|| {
+            self.error_at_prev(
+                "[terms] query requires a field name, followed by array of terms or a document lookup specification",
+            )
+        })?;
+        if let Some(mut lookup) = lookup {
+            lookup.bitmap = bitmap;
+            lookup.boost = boost;
+            return Ok(Query::TermsLookup(Box::new(lookup)));
+        }
+        if bitmap {
+            let [TermValue::String(encoded)] = values.as_slice() else {
+                return Err(self.error_at_prev(
+                    "Invalid value for bitmap type: Expected a single-element array with a base64 encoded serialized bitmap.",
+                ));
+            };
+            values = crate::terms_lookup::decode_bitmap(encoded)
+                .map_err(|e| self.error_at_prev(e.to_string()))?;
+        }
         if field == "_id" {
             return Ok(Query::Ids(IdsQuery {
                 values: values
@@ -733,6 +770,67 @@ impl<'de> QueryParser<'de> {
             values,
             boost,
         }))
+    }
+
+    fn parse_terms_lookup(&mut self, field: &str, depth: usize) -> QuorixResult<TermsLookupQuery> {
+        let mut index: Option<String> = None;
+        let mut id: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut routing: Option<String> = None;
+        let mut store = false;
+        let mut query: Option<Box<Query>> = None;
+        self.for_each_object_field(|p, key| match key {
+            "index" => {
+                index = Some(p.read_string()?);
+                Ok(())
+            }
+            "id" => {
+                id = Some(p.parse_string_or_scalar_as_string()?);
+                Ok(())
+            }
+            "path" => {
+                path = Some(p.read_string()?);
+                Ok(())
+            }
+            "routing" => {
+                routing = Some(p.parse_string_or_scalar_as_string()?);
+                Ok(())
+            }
+            "store" => {
+                store = p.parse_bool_value()?;
+                Ok(())
+            }
+            "query" => {
+                query = Some(Box::new(p.parse_query_object(depth + 1)?));
+                Ok(())
+            }
+            other => Err(p.error(format!(
+                "[terms] query does not support [{other}] in the lookup specification"
+            ))),
+        })?;
+        let index =
+            index.ok_or_else(|| self.error_at_prev("[terms] query lookup requires [index]"))?;
+        let path =
+            path.ok_or_else(|| self.error_at_prev("[terms] query lookup requires [path]"))?;
+        if id.is_none() && query.is_none() {
+            return Err(self.error_at_prev("[terms] query lookup requires either [id] or [query]"));
+        }
+        if id.is_some() && query.is_some() {
+            return Err(
+                self.error_at_prev("[terms] query lookup cannot specify both [id] and [query]")
+            );
+        }
+        Ok(TermsLookupQuery {
+            field: field.to_owned(),
+            index,
+            id,
+            path,
+            routing,
+            store,
+            query,
+            bitmap: false,
+            boost: 1.0,
+        })
     }
 
     fn parse_ids(&mut self, _depth: usize) -> QuorixResult<Query> {
@@ -1433,6 +1531,7 @@ impl<'de> QueryParser<'de> {
                     analyzer,
                     fuzzy: fuzzy.options(),
                     boost,
+                    mapping_boost: 1.0,
                 }))
             } else {
                 let query = this.parse_string_or_scalar_as_string()?;
@@ -1445,6 +1544,7 @@ impl<'de> QueryParser<'de> {
                     analyzer: None,
                     fuzzy: None,
                     boost: 1.0,
+                    mapping_boost: 1.0,
                 }))
             }
         })
@@ -2232,7 +2332,12 @@ impl<'de> QueryParser<'de> {
             Some(b'{') => {
                 let mut index = None;
                 let mut id = None;
+                let mut artificial: Option<String> = None;
                 self.for_each_object_field(|p, key| match key {
+                    "doc" => {
+                        artificial = Some(p.capture_raw_json_str(depth + 1)?.to_owned());
+                        Ok(())
+                    }
                     "_index" | "index" => {
                         index = Some(p.read_string()?);
                         Ok(())
@@ -2251,10 +2356,12 @@ impl<'de> QueryParser<'de> {
                         "failed to parse More Like This item. unknown field [{other}]"
                     ))),
                 })?;
+                if let Some(source) = artificial {
+                    return Ok(MoreLikeThisLike::Artificial(source));
+                }
                 let id = id.ok_or_else(|| {
                     self.error_at_prev("[more_like_this] document reference requires [_id]")
                 })?;
-                let _ = depth;
                 Ok(MoreLikeThisLike::Doc(MltDocRef { index, id }))
             }
             Some(_) => Err(self.error_at_prev(
@@ -2345,7 +2452,8 @@ impl<'de> QueryParser<'de> {
             ))),
         })?;
         if q.fields.is_empty() {
-            return Err(self.error_at_prev("[more_like_this] query requires [fields]"));
+            // Without `fields` the query reads every field, as OpenSearch does.
+            q.fields.push("*".to_owned());
         }
         if q.like.is_empty() {
             return Err(self.error_at_prev("[more_like_this] query requires [like]"));
@@ -3710,6 +3818,11 @@ impl<'de> QueryParser<'de> {
                     self.parser.read.eat(1);
                 }
                 Some(b'"') if first => {}
+                Some(b'n') => {
+                    return Err(self.error(format!(
+                        "[{query_name}] field name in [fields] cannot be null"
+                    )));
+                }
                 _ => {
                     return Err(self.error(format!(
                         "expected field string or `]` in [{query_name}].fields"
@@ -3717,6 +3830,11 @@ impl<'de> QueryParser<'de> {
                 }
             }
             first = false;
+            if self.peek_ws() == Some(b'n') {
+                return Err(self.error(format!(
+                    "[{query_name}] field name in [fields] cannot be null"
+                )));
+            }
             let spec = self.read_string()?;
             // Validate `field_pattern^boost` syntax eagerly at parse time.
             parse_field_boost_spec(&spec).map_err(|e| match e {
@@ -3740,6 +3858,7 @@ impl<'de> QueryParser<'de> {
         let mut analyzer: Option<String> = None;
         let mut zero_terms_query = ZeroTermsQuery::None;
         let mut boost = 1.0_f32;
+        let mut has_cutoff_frequency = false;
 
         self.for_each_object_field(|this, key| match key {
             "query" => {
@@ -3765,6 +3884,11 @@ impl<'de> QueryParser<'de> {
                         );
                     }
                 };
+                Ok(())
+            }
+            "cutoff_frequency" => {
+                this.parse_f64_value("cutoff_frequency")?;
+                has_cutoff_frequency = true;
                 Ok(())
             }
             "tie_breaker" => {
@@ -3826,6 +3950,9 @@ impl<'de> QueryParser<'de> {
             && fuzzy.fuzziness.is_some()
         {
             return Err(self.error_at_prev(format!("Fuzziness not allowed for type [{name}]")));
+        }
+        if has_cutoff_frequency && query_type == MultiMatchType::BoolPrefix {
+            return Err(self.error_at_prev("[cutoff_frequency] not allowed for type [bool_prefix]"));
         }
         if slop != 0 && query_type == MultiMatchType::BoolPrefix {
             return Err(self.error_at_prev("[slop] not allowed for type [bool_prefix]"));
@@ -4011,6 +4138,16 @@ impl<'de> QueryParser<'de> {
     }
 
     fn parse_bool_value(&mut self) -> QuorixResult<bool> {
+        // A boolean written as the text `"true"` or `"false"` is accepted, like OpenSearch does.
+        if self.peek_ws() == Some(b'"') {
+            return match self.read_string()?.as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(self.error_at_prev(format!(
+                    "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                ))),
+            };
+        }
         match self.skip_ws() {
             Some(b't') => {
                 self.parse_literal_after_first(b"true")?;
@@ -4603,6 +4740,8 @@ fn parse_feature_pivot_string(s: &str) -> Option<f64> {
     }
     let lower = trimmed.to_ascii_lowercase();
     const UNITS: &[(&str, f64)] = &[
+        ("nanos", 1e-6),
+        ("micros", 1e-3),
         ("nmi", 1_852.0),
         ("min", 60_000.0),
         ("km", 1_000.0),
@@ -5030,7 +5169,7 @@ impl<'de> QueryParser<'de> {
             let mut rule: Option<IntervalRule> = None;
             let mut boost = 1.0_f32;
             this.for_each_object_field(|p, key| match key {
-                "match" | "prefix" | "wildcard" | "fuzzy" | "all_of" | "any_of" => {
+                "match" | "prefix" | "wildcard" | "fuzzy" | "regexp" | "all_of" | "any_of" => {
                     if rule.is_some() {
                         return Err(p.error(format!(
                             "[intervals] field [{field}] must contain exactly one rule, found duplicate [{key}]"
@@ -5082,6 +5221,7 @@ impl<'de> QueryParser<'de> {
             "prefix" => self.parse_interval_prefix(),
             "wildcard" => self.parse_interval_wildcard(),
             "fuzzy" => self.parse_interval_fuzzy(),
+            "regexp" => self.parse_interval_regexp(),
             "all_of" => self.parse_interval_all_of(depth),
             "any_of" => self.parse_interval_any_of(depth),
             other => Err(self.error(format!("[intervals] unsupported rule [{other}]"))),
@@ -5092,12 +5232,17 @@ impl<'de> QueryParser<'de> {
         if self.peek_ws() == Some(b'{') {
             let mut query: Option<String> = None;
             let mut max_gaps = -1_i32;
-            let mut ordered = false;
+            let mut ordered: Option<bool> = None;
+            let mut mode: Option<String> = None;
             let mut analyzer: Option<String> = None;
             let mut use_field: Option<String> = None;
             let mut filter: Option<Box<IntervalFilter>> = None;
 
             self.for_each_object_field(|p, key| match key {
+                "mode" => {
+                    mode = Some(p.read_string()?);
+                    Ok(())
+                }
                 "query" => {
                     query = Some(p.parse_string_or_scalar_as_string()?);
                     Ok(())
@@ -5107,7 +5252,7 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "ordered" => {
-                    ordered = p.parse_bool_value()?;
+                    ordered = Some(p.parse_bool_value()?);
                     Ok(())
                 }
                 "analyzer" => {
@@ -5130,10 +5275,12 @@ impl<'de> QueryParser<'de> {
             let query = query.ok_or_else(|| {
                 self.error_at_prev("[intervals.match] requires [query] parameter")
             })?;
+            let (ordered, no_overlap) = self.resolve_interval_mode(ordered, mode.as_deref())?;
             Ok(IntervalRule::Match(IntervalMatchRule {
                 query,
                 max_gaps,
                 ordered,
+                no_overlap,
                 analyzer,
                 use_field,
                 filter,
@@ -5309,7 +5456,8 @@ impl<'de> QueryParser<'de> {
     fn parse_interval_all_of(&mut self, depth: usize) -> QuorixResult<IntervalRule> {
         let mut intervals: Option<Vec<IntervalRule>> = None;
         let mut max_gaps = -1_i32;
-        let mut ordered = false;
+        let mut ordered: Option<bool> = None;
+        let mut mode: Option<String> = None;
         let mut filter: Option<Box<IntervalFilter>> = None;
 
         self.for_each_object_field(|p, key| match key {
@@ -5321,8 +5469,12 @@ impl<'de> QueryParser<'de> {
                 max_gaps = p.parse_i32_value("max_gaps")?;
                 Ok(())
             }
+            "mode" => {
+                mode = Some(p.read_string()?);
+                Ok(())
+            }
             "ordered" => {
-                ordered = p.parse_bool_value()?;
+                ordered = Some(p.parse_bool_value()?);
                 Ok(())
             }
             "filter" => {
@@ -5336,11 +5488,76 @@ impl<'de> QueryParser<'de> {
 
         let intervals = intervals
             .ok_or_else(|| self.error_at_prev("[intervals.all_of] requires [intervals] array"))?;
+        let (ordered, no_overlap) = self.resolve_interval_mode(ordered, mode.as_deref())?;
         Ok(IntervalRule::AllOf(IntervalAllOfRule {
             intervals,
             max_gaps,
             ordered,
+            no_overlap,
             filter,
+        }))
+    }
+
+    /// `ordered` (deprecated) wins over `mode`; the default is `unordered`.
+    fn resolve_interval_mode(
+        &self,
+        ordered: Option<bool>,
+        mode: Option<&str>,
+    ) -> QuorixResult<(bool, bool)> {
+        if let Some(o) = ordered {
+            return Ok((o, false));
+        }
+        match mode {
+            None => Ok((false, false)),
+            Some(m) if m.eq_ignore_ascii_case("ordered") => Ok((true, false)),
+            Some(m) if m.eq_ignore_ascii_case("unordered") => Ok((false, false)),
+            Some(m) if m.eq_ignore_ascii_case("unordered_no_overlap") => Ok((false, true)),
+            Some(m) => Err(self.error_at_prev(format!("no mode can be parsed from ordinal {m}"))),
+        }
+    }
+
+    fn parse_interval_regexp(&mut self) -> QuorixResult<IntervalRule> {
+        let mut pattern: Option<String> = None;
+        let mut flags = RegexpFlags::ALL;
+        let mut case_insensitive = false;
+        let mut use_field: Option<String> = None;
+        let mut max_expansions: Option<usize> = None;
+        self.for_each_object_field(|p, key| match key {
+            "pattern" => {
+                pattern = Some(p.parse_string_or_scalar_as_string()?);
+                Ok(())
+            }
+            "flags" => {
+                let s = p.read_string()?;
+                flags = RegexpFlags::parse(&s)
+                    .ok_or_else(|| p.error_at_prev(format!("invalid [regexp] flags [{s}]")))?;
+                Ok(())
+            }
+            "case_insensitive" => {
+                case_insensitive = p.parse_bool_value()?;
+                Ok(())
+            }
+            "use_field" => {
+                use_field = Some(p.read_string()?);
+                Ok(())
+            }
+            "max_expansions" => {
+                let n = p.parse_i32_value("max_expansions")?;
+                max_expansions = usize::try_from(n).ok().filter(|n| *n > 0);
+                Ok(())
+            }
+            other => Err(p.error(format!(
+                "[intervals.regexp] does not support parameter [{other}]"
+            ))),
+        })?;
+        let pattern = pattern
+            .ok_or_else(|| self.error_at_prev("[intervals.regexp] requires [pattern] parameter"))?;
+        Ok(IntervalRule::Regexp(IntervalRegexpRule {
+            pattern,
+            flags,
+            case_insensitive,
+            use_field,
+            max_expansions,
         }))
     }
 
@@ -6419,6 +6636,148 @@ impl<'de> QueryParser<'de> {
                 ignore_unmapped,
             }))
         }
+    }
+}
+
+const QUERY_NAMES: &[&str] = &[
+    "match_all",
+    "match_none",
+    "term",
+    "terms",
+    "ids",
+    "exists",
+    "prefix",
+    "range",
+    "terms_set",
+    "wildcard",
+    "regexp",
+    "fuzzy",
+    "match",
+    "match_phrase",
+    "match_phrase_prefix",
+    "match_bool_prefix",
+    "multi_match",
+    "combined_fields",
+    "common",
+    "query_string",
+    "simple_query_string",
+    "intervals",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_polygon",
+    "geo_grid",
+    "geo_shape",
+    "shape",
+    "span_term",
+    "span_near",
+    "span_or",
+    "span_not",
+    "span_first",
+    "span_multi",
+    "span_containing",
+    "span_within",
+    "span_field_masking",
+    "bool",
+    "constant_score",
+    "boosting",
+    "dis_max",
+    "function_score",
+    "more_like_this",
+    "pinned",
+    "distance_feature",
+    "rank_feature",
+    "rank_features",
+    "neural",
+    "neural_sparse",
+    "nested",
+    "has_child",
+    "has_parent",
+    "parent_id",
+    "knn",
+    "hybrid",
+    "script",
+    "script_score",
+];
+
+/// `1 - edit distance / longest length` of two names.
+fn name_similarity(a: &str, b: &str) -> f32 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    1.0 - previous[b.len()] as f32 / a.len().max(b.len()).max(1) as f32
+}
+
+/// The ` did you mean ...?` suffix of an unknown query name, empty when nothing is close.
+fn did_you_mean(unknown: &str) -> String {
+    // Names far longer than any query name are not worth comparing.
+    if unknown.len() > 64 {
+        return String::new();
+    }
+    let mut close: Vec<(f32, &str)> = QUERY_NAMES
+        .iter()
+        .map(|name| (name_similarity(unknown, name), *name))
+        .filter(|(score, _)| *score > 0.5)
+        .collect();
+    close.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    match close.as_slice() {
+        [] => String::new(),
+        [(_, only)] => format!(" did you mean [{only}]?"),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, n)| *n).collect();
+            format!(" did you mean any of [{}]?", names.join(", "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod unknown_query_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_query_names_a_close_candidate() {
+        let err = parse_query_dsl(r#"{"boool":{}}"#).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown query [boool] did you mean [bool]?"),
+            "{err}"
+        );
+        let far = parse_query_dsl(r#"{"zzzzzzzz":{}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            far.contains("unknown query [zzzzzzzz]") && !far.contains("did you mean"),
+            "{far}"
+        );
+    }
+
+    #[test]
+    fn boolean_options_accept_their_text_form() {
+        let query = parse_query_dsl(r#"{"term":{"f":{"value":"A","case_insensitive":"true"}}}"#);
+        assert!(query.is_ok());
+        assert!(
+            parse_query_dsl(r#"{"term":{"f":{"value":"A","case_insensitive":"yes"}}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn more_like_this_reads_inline_documents_and_defaults_its_fields() {
+        let query = parse_query_dsl(
+            r#"{"more_like_this":{"like":[{"doc":{"foo":"bar"}},{"_id":"2"}],"unlike":{"_id":"3"}}}"#,
+        )
+        .expect("parses");
+        let Query::MoreLikeThis(mlt) = query else {
+            panic!("more_like_this expected");
+        };
+        assert_eq!(mlt.fields, ["*"]);
+        assert!(matches!(&mlt.like[0], MoreLikeThisLike::Artificial(src) if src.contains("bar")));
+        assert!(matches!(&mlt.like[1], MoreLikeThisLike::Doc(d) if d.id == "2"));
     }
 }
 

@@ -233,11 +233,20 @@ fn specialized_codecs_and_unsigned_long_precision() {
     assert_eq!(extract_wildcard_trigrams("go"), vec!["go".to_owned()]);
 
     // search_as_you_type sub-tokens
-    let sayt = generate_search_as_you_type_tokens("Quick Brown Fox");
-    assert_eq!(sayt.two_grams, vec!["quick brown", "brown fox"]);
-    assert_eq!(sayt.three_grams, vec!["quick brown fox"]);
+    let sayt = generate_search_as_you_type_tokens("Quick Brown Fox", 3);
+    assert_eq!(sayt.shingles[0], vec!["quick brown", "brown fox"]);
+    assert_eq!(sayt.shingles[1], vec!["quick brown fox"]);
     assert!(sayt.index_prefixes.contains(&"q".to_owned()));
     assert!(sayt.index_prefixes.contains(&"quick b".to_owned()));
+    // The last words form shorter shingles that are prefixed too.
+    assert!(sayt.index_prefixes.contains(&"fo".to_owned()));
+    assert!(sayt.index_prefixes.contains(&"brown fo".to_owned()));
+    assert_eq!(
+        generate_search_as_you_type_tokens("a b c d", 2)
+            .shingles
+            .len(),
+        1
+    );
 
     // scaled_float
     assert_eq!(encode_scaled_float(12.345, 100.0), Some(1235));

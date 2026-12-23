@@ -166,6 +166,23 @@ fn parse_usize_param(name: &str, raw: &str) -> QuorixResult<usize> {
     })
 }
 
+fn parse_i64_param(name: &str, raw: &str) -> QuorixResult<i64> {
+    raw.parse::<i64>().map_err(|_| {
+        illegal(format!(
+            "Failed to parse int parameter [{name}] with value [{raw}]"
+        ))
+    })
+}
+
+fn parse_non_negative_param(name: &str, raw: &str) -> QuorixResult<usize> {
+    let n = parse_i64_param(name, raw)?;
+    usize::try_from(n).map_err(|_| {
+        illegal(format!(
+            "[{name}] parameter cannot be negative, found [{n}]"
+        ))
+    })
+}
+
 /// Reads an integer option the way the request parsers of OpenSearch do: numbers lose their
 /// fraction, and text holds any Java double.
 fn int_value(value: &ArenaValue<'_>, name: &str) -> QuorixResult<i32> {
@@ -269,6 +286,11 @@ fn parse_source_value(value: &ArenaValue<'_>) -> QuorixResult<SourceFilter> {
                         )));
                     }
                 }
+            }
+            if let Some(both) = includes.iter().find(|inc| excludes.contains(inc)) {
+                return Err(illegal(format!(
+                    "The same entry [{both}] cannot be both included and excluded in _source."
+                )));
             }
             Ok(SourceFilter::Filtered { includes, excludes })
         }
@@ -652,6 +674,7 @@ fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>>
         field,
         id: u32::try_from(id).unwrap_or(u32::MAX),
         max: u32::try_from(max).unwrap_or(u32::MAX),
+        shards: None,
     }))
 }
 
@@ -1211,13 +1234,23 @@ fn parse_track_total_hits(value: &ArenaValue<'_>) -> QuorixResult<(TrackTotalHit
     match value {
         ArenaValue::Bool(true) => Ok((TrackTotalHits::Accurate, false)),
         ArenaValue::Bool(false) => Ok((TrackTotalHits::Count(1), true)),
-        ArenaValue::Number(n) => Ok((
-            TrackTotalHits::Count(
-                n.as_u64()
-                    .ok_or_else(|| illegal("[track_total_hits] must be a non-negative integer"))?,
-            ),
-            false,
-        )),
+        ArenaValue::Number(n) => {
+            Ok((
+                match n.as_i64() {
+                    Some(-1) => TrackTotalHits::Accurate,
+                    Some(v) if v >= 0 => TrackTotalHits::Count(v as u64),
+                    Some(v) => {
+                        return Err(illegal(format!(
+                            "[track_total_hits] parameter must be positive or equals to -1, got {v}"
+                        )));
+                    }
+                    None => TrackTotalHits::Count(n.as_u64().ok_or_else(|| {
+                        illegal("[track_total_hits] must be a non-negative integer")
+                    })?),
+                },
+                false,
+            ))
+        }
         ArenaValue::Str(text) => parse_track_total_hits_param(text),
         _ => Err(parse_err("[track_total_hits] must be a boolean or integer")),
     }
@@ -1227,14 +1260,16 @@ fn parse_track_total_hits_param(raw: &str) -> QuorixResult<(TrackTotalHits, bool
     match raw {
         "" | "true" => Ok((TrackTotalHits::Accurate, false)),
         "false" => Ok((TrackTotalHits::Count(1), true)),
-        n => Ok((
-            TrackTotalHits::Count(n.parse::<u64>().map_err(|_| {
-                illegal(format!(
-                    "[track_total_hits] must be a boolean or integer, got [{n}]"
-                ))
-            })?),
-            false,
-        )),
+        "-1" => Ok((TrackTotalHits::Accurate, false)),
+        n => match n.parse::<i64>() {
+            Ok(v) if v < 0 => Err(illegal(format!(
+                "[track_total_hits] parameter must be positive or equals to -1, got {v}"
+            ))),
+            Ok(v) => Ok((TrackTotalHits::Count(v as u64), false)),
+            Err(_) => Err(illegal(format!(
+                "[track_total_hits] must be a boolean or integer, got [{n}]"
+            ))),
+        },
     }
 }
 
@@ -1762,10 +1797,22 @@ fn apply_params(
     omit_total: &mut bool,
 ) -> QuorixResult<()> {
     if let Some(v) = params.get("from") {
-        request.from = parse_usize_param("from", v)?;
+        request.from = parse_non_negative_param("from", v)?;
     }
     if let Some(v) = params.get("size") {
-        request.size = parse_usize_param("size", v)?;
+        request.size = parse_non_negative_param("size", v)?;
+    }
+    if let Some(v) = params.get("batched_reduce_size") {
+        let n = parse_i64_param("batched_reduce_size", v)?;
+        if n < 2 {
+            return Err(illegal("batchedReduceSize must be >= 2"));
+        }
+    }
+    if let Some(v) = params.get("pre_filter_shard_size") {
+        let n = parse_i64_param("pre_filter_shard_size", v)?;
+        if n < 1 {
+            return Err(illegal("preFilterShardSize must be >= 1"));
+        }
     }
     if let Some(v) = params.get("sort") {
         request.sort = parse_url_sort(v)?;
@@ -1791,6 +1838,13 @@ fn apply_params(
         || params.contains_key("_source_exclude")
     {
         request.source_filter = source_filter_from_params(params, SourceFilter::All);
+        if let SourceFilter::Filtered { includes, excludes } = &request.source_filter
+            && let Some(both) = includes.iter().find(|inc| excludes.contains(inc))
+        {
+            return Err(illegal(format!(
+                "The same entry [{both}] cannot be both included and excluded in _source."
+            )));
+        }
     }
     if let Some(v) = params.get("stored_fields") {
         request.stored_fields = Some(csv(v));
@@ -2864,13 +2918,52 @@ pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
 }
 
 /// Serializes a per-search `_msearch` error item: `{"error":{...},"status":N}`.
-pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError) {
+pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError, error_trace: bool) {
     let envelope: OpenSearchErrorEnvelope = err.to_envelope();
     out.extend_from_slice(b"{\"error\":");
-    write_fragment(out, &envelope.error);
+    if error_trace && let Ok(mut error) = serde_json::to_value(&envelope.error) {
+        add_stack_traces(&mut error);
+        out.extend_from_slice(error.to_string().as_bytes());
+    } else {
+        write_fragment(out, &envelope.error);
+    }
     out.extend_from_slice(b",\"status\":");
     write_u64(out, u64::from(envelope.status));
     out.push(b'}');
+}
+
+/// Adds a `stack_trace` to an error object and to each of its root causes: the exception class
+/// and message, as a node without a JVM can honestly give them.
+fn add_stack_traces(error: &mut serde_json::Value) {
+    fn trace(entry: &serde_json::Value) -> Option<String> {
+        let kind = entry.get("type")?.as_str()?;
+        let reason = entry.get("reason").and_then(|r| r.as_str()).unwrap_or("");
+        let class: String = kind
+            .split('_')
+            .map(|word| {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            })
+            .collect();
+        let subject = ["index", "resource.id"]
+            .iter()
+            .find_map(|key| entry.get(*key).and_then(|v| v.as_str()))
+            .map(|name| format!("[{name}] "))
+            .unwrap_or_default();
+        Some(format!("{subject}{class}[{reason}]"))
+    }
+    if let Some(text) = trace(error) {
+        error["stack_trace"] = serde_json::Value::String(text);
+    }
+    if let Some(causes) = error.get_mut("root_cause").and_then(|c| c.as_array_mut()) {
+        for cause in causes {
+            if let Some(text) = trace(cause) {
+                cause["stack_trace"] = serde_json::Value::String(text);
+            }
+        }
+    }
 }
 
 /// Writes a signed integer (re-exported helper for handlers).

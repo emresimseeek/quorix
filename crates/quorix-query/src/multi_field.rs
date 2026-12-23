@@ -530,6 +530,7 @@ fn rewrite_multi_match_leaves(
                         analyzer: q.analyzer.clone(),
                         fuzzy: q.fuzzy.clone(),
                         boost: f.boost,
+                        mapping_boost: 1.0,
                     })
                 })
                 .collect();

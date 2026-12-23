@@ -26,7 +26,7 @@ use crate::batch::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMa
 use crate::dsl::{
     BoolQuery, DistanceFeatureQuery, DistanceOrigin, IdsQuery, MoreLikeThisLike, MoreLikeThisQuery,
     PinnedQuery, Query, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, TermQuery,
-    TermValue, TermsQuery,
+    TermValue,
 };
 use crate::exec::{QueryExecOptions, QueryExecutionResult, QueryExecutionStats, ShardStatsView};
 use crate::geo::{GeoDistanceType, GeoPoint, geo_distance_meters};
@@ -424,9 +424,20 @@ pub fn eval_distance_feature_window(
         return Ok(());
     }
 
+    // A `date_nanos` column holds nanoseconds, while origin and pivot of a date are in milliseconds.
+    let scale = if matches!(q.origin, DistanceOrigin::DateMillis(_))
+        && segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.field_type == "date_nanos")
+    {
+        1_000_000.0
+    } else {
+        1.0
+    };
+    let pivot = q.pivot * scale;
     let origin = match q.origin {
         DistanceOrigin::Number(v) => v,
-        DistanceOrigin::DateMillis(ms) => ms as f64,
+        DistanceOrigin::DateMillis(ms) => ms as f64 * scale,
         DistanceOrigin::GeoPoint(_) => return Ok(()),
     };
     let eff_mask = match narrow_by_bkd_presence(segment, fid, sec, base_doc, active_mask, stats)? {
@@ -444,7 +455,7 @@ pub fn eval_distance_feature_window(
             if dist.is_finite() {
                 out_mask.set(rel);
                 if needs_score {
-                    out_scores.0[rel] += distance_feature_score(boost, q.pivot, dist);
+                    out_scores.0[rel] += distance_feature_score(boost, pivot, dist);
                 }
             }
         };
@@ -1006,6 +1017,24 @@ fn collect_mlt_tokens(
                     }
                 }
             }
+            MoreLikeThisLike::Artificial(source) => {
+                let extracted = parse_source_fields(source.as_bytes(), fields)?;
+                for field in fields {
+                    let Some(values) = extracted.get(field) else {
+                        continue;
+                    };
+                    let analyzer = field_analyzers
+                        .get(field)
+                        .map(String::as_str)
+                        .unwrap_or("standard");
+                    for value in values {
+                        let entry = out.entry(field.clone()).or_default();
+                        for tok in analyze_tokens(analyzers, analyzer, value)? {
+                            *entry.entry(tok).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
             MoreLikeThisLike::Doc(doc_ref) => {
                 if let Some(ids) = referenced_ids.as_deref_mut() {
                     ids.push(doc_ref.id.clone());
@@ -1063,6 +1092,20 @@ pub fn rewrite_more_like_this(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<Query> {
+    let expanded_fields: Vec<String>;
+    let q = if q.fields.iter().any(|f| f.contains(['*', '?'])) {
+        expanded_fields =
+            crate::query_string::expand_query_string_fields(&q.fields, None, segments, sec)?
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+        let mut owned = q.clone();
+        owned.fields = expanded_fields;
+        std::borrow::Cow::Owned(owned)
+    } else {
+        std::borrow::Cow::Borrowed(q)
+    };
+    let q = q.as_ref();
     let field_analyzers: HashMap<String, String> = q
         .fields
         .iter()
@@ -1089,7 +1132,7 @@ pub fn rewrite_more_like_this(
         analyzers,
         Some(&mut referenced_ids),
     )?;
-    let mut unlike_map = collect_mlt_tokens(
+    let unlike_map = collect_mlt_tokens(
         &q.unlike,
         &q.fields,
         &field_analyzers,
@@ -1103,7 +1146,12 @@ pub fn rewrite_more_like_this(
     let mut candidates: Vec<(String, String, f64, f32)> = Vec::new();
     for (field, terms) in &like_terms {
         for (term, &tf) in terms {
-            if tf < q.min_term_freq || !mlt_term_allowed(q, &stop, term) {
+            if tf < q.min_term_freq
+                || !mlt_term_allowed(q, &stop, term)
+                || unlike_map
+                    .get(field)
+                    .is_some_and(|skipped| skipped.contains_key(term))
+            {
                 continue;
             }
             let df = live_doc_freq(segments, sec, field, term.as_bytes())?;
@@ -1145,22 +1193,6 @@ pub fn rewrite_more_like_this(
         .collect();
 
     let mut must_not: Vec<Query> = Vec::new();
-    for (field, terms) in unlike_map.drain() {
-        let mut values: Vec<String> = terms
-            .into_keys()
-            .filter(|t| mlt_term_allowed(q, &stop, t))
-            .collect();
-        if values.is_empty() {
-            continue;
-        }
-        values.sort();
-        must_not.push(Query::Terms(TermsQuery {
-            field,
-            values: values.into_iter().map(TermValue::String).collect(),
-            boost: 1.0,
-        }));
-    }
-
     if !q.include && !referenced_ids.is_empty() {
         let mut seen = HashSet::new();
         let mut unique = Vec::new();

@@ -36,6 +36,23 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Reserved `FieldMapping.meta` keys used to persist mapping parameters not present in the
 /// shared `quorix-common` `FieldMapping` struct without changing its on-disk codec.
 pub const FIELD_META_NORMALIZER: &str = "__quorix_normalizer";
+
+/// Reserved meta key holding the `max_shingle_size` of a `search_as_you_type` field.
+pub const FIELD_META_MAX_SHINGLE_SIZE: &str = "__quorix_max_shingle_size";
+
+/// Default `max_shingle_size` of a `search_as_you_type` field.
+pub const DEFAULT_MAX_SHINGLE_SIZE: usize = 3;
+
+/// Returns the `max_shingle_size` of a `search_as_you_type` field.
+#[must_use]
+pub fn field_max_shingle_size(field: &FieldMapping) -> usize {
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(FIELD_META_MAX_SHINGLE_SIZE))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_SHINGLE_SIZE)
+}
 /// Reserved meta key for explicit `date`/`date_nanos` `format`.
 pub const FIELD_META_DATE_FORMAT: &str = "__quorix_date_format";
 /// Reserved meta key for the text `term_vector` parameter (only non-default values are stored).
@@ -1459,7 +1476,8 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             FieldType::Wildcard => Some(field.doc_values),
             _ => (default_dv && !field.doc_values).then_some(false),
         },
-        max_shingle_size: (field.field_type == FieldType::SearchAsYouType).then_some(3),
+        max_shingle_size: (field.field_type == FieldType::SearchAsYouType)
+            .then(|| u32::try_from(field_max_shingle_size(field)).unwrap_or(3)),
         store: (field.stored || field.store == Some(true)).then_some(true),
         ignore_above: field.ignore_above,
         analyzer: if is_completion {
@@ -1933,7 +1951,16 @@ fn build_field_mapping(
 
     // Persist normalizer / date format / search_analyzer in reserved meta keys.
     // Reject incompatible changes against an existing mapping.
+    let max_shingle_text = raw
+        .max_shingle_size
+        .filter(|_| field_type == FieldType::SearchAsYouType)
+        .map(|n| n.to_string());
     for (param, raw_value, meta_key) in [
+        (
+            "max_shingle_size",
+            max_shingle_text.as_deref(),
+            FIELD_META_MAX_SHINGLE_SIZE,
+        ),
         (
             "normalizer",
             raw.normalizer.as_deref(),
@@ -2366,7 +2393,7 @@ fn validate_field_parameters(
     }
 
     if let Some(normalizer) = raw.normalizer.as_deref() {
-        if field_type != FieldType::Keyword {
+        if !matches!(field_type, FieldType::Keyword | FieldType::Wildcard) {
             return Err(mapper_err(
                 index_name,
                 format!(
