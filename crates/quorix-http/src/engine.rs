@@ -8422,7 +8422,30 @@ impl SingleNodeEngine {
         ignore_unavailable: bool,
         allow_no_indices: bool,
     ) -> QuorixResult<ResolvedTarget> {
+        self.resolve_search_targets_expanding(expr, ignore_unavailable, allow_no_indices, false)
+    }
+
+    /// Like [`Self::resolve_search_targets`]; a wildcard skips closed indices unless
+    /// `expand_closed` (`expand_wildcards` has `closed` or `all`).
+    pub fn resolve_search_targets_expanding(
+        &self,
+        expr: Option<&str>,
+        ignore_unavailable: bool,
+        allow_no_indices: bool,
+        expand_closed: bool,
+    ) -> QuorixResult<ResolvedTarget> {
         let state = self.store.current_state();
+        let components: Vec<&str> = expr
+            .map(|e| e.split(',').map(str::trim).filter(|c| !c.is_empty()).collect())
+            .unwrap_or_default();
+        let wildcard_only = !expand_closed
+            && (components.is_empty()
+                || components.iter().any(|c| c.contains('*') || *c == "_all"));
+        let named = |name: &str| {
+            components
+                .iter()
+                .any(|c| !c.contains('*') && *c != "_all" && (*c == name || state.index_by_name(c).is_none()))
+        };
         let mut resolved = resolve_targets(
             &state,
             expr,
@@ -8431,11 +8454,19 @@ impl SingleNodeEngine {
                 allow_no_indices,
             },
         )?;
+        let had_indices = !resolved.indices.is_empty();
         let mut kept = Vec::with_capacity(resolved.indices.len());
         for name in resolved.indices {
             if let Some(meta) = state.index_by_name(&name) {
                 match crate::indices_ops::check_read_allowed(meta) {
                     Ok(()) => kept.push(name),
+                    Err(err)
+                        if wildcard_only
+                            && crate::indices_ops::is_closed_error(&err)
+                            && !named(&name) =>
+                    {
+                        resolved.index_filters.remove(&name);
+                    }
                     Err(err) if ignore_unavailable && crate::indices_ops::is_closed_error(&err) => {
                         resolved.index_filters.remove(&name);
                     }
@@ -8444,6 +8475,16 @@ impl SingleNodeEngine {
             } else {
                 kept.push(name);
             }
+        }
+        if kept.is_empty()
+            && had_indices
+            && !allow_no_indices
+            && let Some(first) = expr
+        {
+            return Err(QuorixError::IndexNotFound {
+                index: first.to_owned(),
+                index_uuid: Some("_na_".to_owned()),
+            });
         }
         resolved.indices = kept;
         Ok(resolved)
@@ -8873,6 +8914,7 @@ impl SingleNodeEngine {
         }
         req.query = self.resolve_terms_lookups(&req.query, sec)?;
         self.apply_slice_shards(name, &mut req.query);
+        crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;

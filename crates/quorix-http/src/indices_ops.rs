@@ -1069,8 +1069,9 @@ impl SingleNodeEngine {
                 indices.extend(acc.aggregatable_indices.iter().cloned());
                 indices.extend(acc.non_aggregatable_indices.iter().cloned());
 
-                let searchable = !acc.searchable_indices.is_empty();
-                let aggregatable = !acc.aggregatable_indices.is_empty();
+                // A field is searchable (aggregatable) only when every index agrees.
+                let searchable = acc.non_searchable_indices.is_empty();
+                let aggregatable = acc.non_aggregatable_indices.is_empty();
                 type_map.insert(
                     ftype.clone(),
                     FieldCapEntry {

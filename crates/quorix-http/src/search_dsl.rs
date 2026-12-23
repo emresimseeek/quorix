@@ -279,6 +279,11 @@ fn parse_source_value(value: &ArenaValue<'_>) -> QuorixResult<SourceFilter> {
                     }
                 }
             }
+            if let Some(both) = includes.iter().find(|inc| excludes.contains(inc)) {
+                return Err(illegal(format!(
+                    "The same entry [{both}] cannot be both included and excluded in _source."
+                )));
+            }
             Ok(SourceFilter::Filtered { includes, excludes })
         }
         _ => Err(parse_err(

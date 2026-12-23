@@ -424,9 +424,20 @@ pub fn eval_distance_feature_window(
         return Ok(());
     }
 
+    // A `date_nanos` column holds nanoseconds, while origin and pivot of a date are in milliseconds.
+    let scale = if matches!(q.origin, DistanceOrigin::DateMillis(_))
+        && segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.field_type == "date_nanos")
+    {
+        1_000_000.0
+    } else {
+        1.0
+    };
+    let pivot = q.pivot * scale;
     let origin = match q.origin {
         DistanceOrigin::Number(v) => v,
-        DistanceOrigin::DateMillis(ms) => ms as f64,
+        DistanceOrigin::DateMillis(ms) => ms as f64 * scale,
         DistanceOrigin::GeoPoint(_) => return Ok(()),
     };
     let eff_mask = match narrow_by_bkd_presence(segment, fid, sec, base_doc, active_mask, stats)? {
@@ -444,7 +455,7 @@ pub fn eval_distance_feature_window(
             if dist.is_finite() {
                 out_mask.set(rel);
                 if needs_score {
-                    out_scores.0[rel] += distance_feature_score(boost, q.pivot, dist);
+                    out_scores.0[rel] += distance_feature_score(boost, pivot, dist);
                 }
             }
         };

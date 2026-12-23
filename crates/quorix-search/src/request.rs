@@ -553,7 +553,9 @@ impl SearchRequest {
             if sf.iter().any(|f| f == "_none_") {
                 return true;
             }
-            if !sf.is_empty() && !sf.iter().any(|f| f == "_source") {
+            if !sf.iter().any(|f| f == "_source")
+                && (!sf.is_empty() || self.source_filter == SourceFilter::All)
+            {
                 return true;
             }
         }

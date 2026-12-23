@@ -2412,7 +2412,11 @@ pub(crate) fn run_search(
         None => {
             let (local_expr, remote) = resolve_search_expression(engine, expr)?;
             remote_cluster = remote;
-            let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
+            let expand_closed = params
+                .get("expand_wildcards")
+                .is_some_and(|v| v.split(',').any(|t| matches!(t.trim(), "closed" | "all")));
+            let resolved =
+                engine.resolve_search_targets_expanding(local_expr, ignore, allow, expand_closed)?;
             let resolved = engine.searchable_targets(resolved, sec)?;
             Arc::new(engine.open_search_scope(resolved)?)
         }

@@ -974,13 +974,30 @@ async fn op_field_caps(
             }
         }
     }
+    let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
+    let index_filter = index_filter_from_body(&ctx.effective_body)?;
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
-    let (indices, caps) = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+    let (indices, mut caps) = blocking(move || {
+        let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        if let Some(query) = index_filter {
+            // An index stays when the filter matches at least one of its documents.
+            let mut kept = Vec::with_capacity(targets.len());
+            for target in targets {
+                let request = quorix_search::CountRequest::new(query.clone());
+                let hits = eng.count_with_security(std::slice::from_ref(&target), &request, &sec)?;
+                if hits.response.count > 0 {
+                    kept.push(target);
+                }
+            }
+            targets = kept;
+        }
         eng.field_caps(&targets, &patterns, &sec)
     })
     .await?;
+    if include_unmapped {
+        add_unmapped_field_caps(&indices, &mut caps);
+    }
 
     let mut out = Vec::with_capacity(512);
     out.extend_from_slice(b"{\"indices\":");
@@ -1004,11 +1021,66 @@ async fn op_field_caps(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+/// The query of the `index_filter` of a field caps body.
+fn index_filter_from_body(body: &[u8]) -> QuorixResult<Option<quorix_query::Query>> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let mut arena = DocArenaPool::new();
+    let Ok(parsed) = parse_document_dedup(body, &mut arena) else {
+        return Ok(None);
+    };
+    let Some(filter) = parsed.root.get("index_filter") else {
+        return Ok(None);
+    };
+    let mut raw = Vec::with_capacity(body.len());
+    crate::json_out::write_arena_value(&mut raw, filter);
+    let text = String::from_utf8(raw)
+        .map_err(|_| QuorixError::Parsing {
+            reason: "[index_filter] must be valid UTF-8".to_owned(),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    quorix_query::parse_query_dsl(&text).map(Some)
+}
+
+/// Adds an `unmapped` type to every field for the indices that do not map it.
+fn add_unmapped_field_caps(
+    indices: &[String],
+    caps: &mut std::collections::BTreeMap<String, std::collections::BTreeMap<String, FieldCapEntry>>,
+) {
+    for types in caps.values_mut() {
+        let mapped: std::collections::BTreeSet<&String> =
+            types.values().flat_map(|entry| entry.indices.iter()).collect();
+        let missing: Vec<String> = indices
+            .iter()
+            .filter(|index| !mapped.contains(index))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            types.insert(
+                "unmapped".to_owned(),
+                FieldCapEntry {
+                    field_type: "unmapped".to_owned(),
+                    searchable: false,
+                    aggregatable: false,
+                    metadata_field: false,
+                    indices: missing,
+                    non_searchable_indices: Vec::new(),
+                    non_aggregatable_indices: Vec::new(),
+                    meta: std::collections::BTreeMap::new(),
+                },
+            );
+        }
+    }
+}
+
 fn write_field_cap_entry(
     out: &mut Vec<u8>,
     ftype: &str,
     entry: &FieldCapEntry,
-    total_indices: usize,
+    _total_indices: usize,
     multiple_types: bool,
 ) {
     write_key(out, ftype);
@@ -1021,15 +1093,19 @@ fn write_field_cap_entry(
     if entry.metadata_field {
         out.extend_from_slice(b",\"metadata_field\":true");
     }
-    if multiple_types || entry.indices.len() < total_indices {
+    if multiple_types {
         out.extend_from_slice(b",\"indices\":");
         write_string_array(out, &entry.indices);
     }
-    if !entry.non_searchable_indices.is_empty() && entry.searchable {
+    if !entry.non_searchable_indices.is_empty()
+        && entry.non_searchable_indices.len() < entry.indices.len()
+    {
         out.extend_from_slice(b",\"non_searchable_indices\":");
         write_string_array(out, &entry.non_searchable_indices);
     }
-    if !entry.non_aggregatable_indices.is_empty() && entry.aggregatable {
+    if !entry.non_aggregatable_indices.is_empty()
+        && entry.non_aggregatable_indices.len() < entry.indices.len()
+    {
         out.extend_from_slice(b",\"non_aggregatable_indices\":");
         write_string_array(out, &entry.non_aggregatable_indices);
     }

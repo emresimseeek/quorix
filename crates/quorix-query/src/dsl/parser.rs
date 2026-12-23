@@ -4697,6 +4697,8 @@ fn parse_feature_pivot_string(s: &str) -> Option<f64> {
     }
     let lower = trimmed.to_ascii_lowercase();
     const UNITS: &[(&str, f64)] = &[
+        ("nanos", 1e-6),
+        ("micros", 1e-3),
         ("nmi", 1_852.0),
         ("min", 60_000.0),
         ("km", 1_000.0),
