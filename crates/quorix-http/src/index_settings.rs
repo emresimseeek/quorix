@@ -345,6 +345,7 @@ const LISTS: &[&str] = &[
 
 /// Settings kept in the index settings as given; the rest are handled where they are parsed.
 const STORED: &[&str] = &[
+    "index.hidden",
     "index.max_result_window",
     "index.max_inner_result_window",
     "index.max_rescore_window",

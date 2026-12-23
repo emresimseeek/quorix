@@ -1823,8 +1823,13 @@ async fn handle_request<H: HttpHandler + ?Sized>(
     } else {
         std::borrow::Cow::Borrowed(parts.uri.path())
     };
-    let matched = match router.match_route(http_method, &route_path) {
-        Ok(m) => MatchedRoute::from_route_match(m),
+    let priority = crate::cluster_extra_handler::match_priority_route(http_method, &route_path);
+    let matched = match priority.map(Ok).unwrap_or_else(|| {
+        router
+            .match_route(http_method, &route_path)
+            .map(MatchedRoute::from_route_match)
+    }) {
+        Ok(m) => m,
         Err(err) => {
             if let Some(extra) =
                 crate::knn_handler::match_knn_extra_route(http_method, parts.uri.path())

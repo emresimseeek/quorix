@@ -663,6 +663,7 @@ impl crate::engine::SingleNodeEngine {
             resolved: scope.resolved.clone(),
             snapshot: Arc::new(snapshot),
             request_derived: Arc::new(request_derived.clone()),
+            stats_groups: scope.stats_groups.clone(),
         })
     }
 }

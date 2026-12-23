@@ -121,16 +121,17 @@ pub struct ColumnDef {
     pub description: &'static str,
     /// Whether this column is emitted by default when `?h=` is omitted.
     pub default_visible: bool,
-    /// Whether sorting compares this column numerically rather than lexically.
+    /// Right-aligned column (numbers and sizes); sorted by value rather than by text.
     pub numeric: bool,
+    /// Name of the request flag that adds a sibling column named `<flag>.<name>`; empty for none.
+    pub sibling: &'static str,
 }
 
 impl ColumnDef {
     /// Returns `true` if `token` matches the column name or any alias (case-insensitive).
     #[must_use]
     pub fn matches_token(&self, token: &str) -> bool {
-        self.name.eq_ignore_ascii_case(token)
-            || self.aliases.iter().any(|a| a.eq_ignore_ascii_case(token))
+        self.name == token || self.aliases.contains(&token)
     }
 }
 
@@ -160,6 +161,34 @@ pub struct TabularOptions {
     pub format: TabularFormat,
     pub max_results: usize,
     pub next_token: Option<String>,
+    /// `ts`: whether the `epoch` and `timestamp` columns are shown.
+    pub ts: bool,
+    /// `pri`: whether the `pri.` sibling of a size column is shown next to it.
+    pub pri: bool,
+    /// `limit`: the number of rows kept after sorting.
+    pub limit: Option<usize>,
+    /// `full_id`: whether node identifiers are written in full.
+    pub full_id: bool,
+}
+
+impl Default for TabularOptions {
+    fn default() -> Self {
+        Self {
+            verbose: false,
+            help: false,
+            headers: None,
+            sort: Vec::new(),
+            bytes: None,
+            time: None,
+            format: TabularFormat::Text,
+            max_results: DEFAULT_LIST_MAX_RESULTS,
+            next_token: None,
+            ts: true,
+            pri: false,
+            limit: None,
+            full_id: false,
+        }
+    }
 }
 
 impl TabularOptions {
@@ -172,6 +201,12 @@ impl TabularOptions {
         let format = negotiate_tabular_format(format_param, headers)?;
         let verbose = parse_flag(extra, "v")?;
         let help = parse_flag(extra, "help")?;
+        let ts = match extra.get("ts") {
+            Some(_) => parse_flag(extra, "ts")?,
+            None => true,
+        };
+        let pri = parse_flag(extra, "pri")?;
+        let full_id = parse_flag(extra, "full_id")?;
         let headers_sel = extra.get("h").map(|raw| {
             raw.split(',')
                 .map(str::trim)
@@ -183,13 +218,26 @@ impl TabularOptions {
             Some(raw) if !raw.trim().is_empty() => parse_sort_specs(raw),
             _ => Vec::new(),
         };
-        let bytes = match extra.get("bytes") {
-            Some(raw) if !raw.trim().is_empty() => Some(ByteUnit::parse(raw)?),
-            _ => None,
-        };
-        let time = match extra.get("time") {
-            Some(raw) if !raw.trim().is_empty() => Some(TimeUnit::parse(raw)?),
-            _ => None,
+        let bytes = extra.get("bytes").and_then(|raw| ByteUnit::parse(raw));
+        let time = extra.get("time").and_then(|raw| TimeUnit::parse(raw));
+        let limit = match extra.get("limit") {
+            None => None,
+            Some(raw) => {
+                let n = raw
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| QuorixError::IllegalArgument {
+                        reason: format!("Failed to parse int parameter [limit] with value [{raw}]"),
+                    })?;
+                if n <= 0 {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Invalid value for 'limit' [{n}]. Must be a positive integer"
+                        ),
+                    });
+                }
+                Some(usize::try_from(n).unwrap_or(usize::MAX))
+            }
         };
         let max_results = match extra.get("max_results").or_else(|| extra.get("size")) {
             Some(raw) if !raw.trim().is_empty() => {
@@ -225,6 +273,10 @@ impl TabularOptions {
             format,
             max_results,
             next_token,
+            ts,
+            pri,
+            limit,
+            full_id,
         })
     }
 }
@@ -275,59 +327,65 @@ pub enum ByteUnit {
     Mb,
     Gb,
     Tb,
+    Pb,
 }
 
 impl ByteUnit {
-    /// Parses a `?bytes=` parameter value (`b`, `k`/`kb`, `m`/`mb`, `g`/`gb`, `t`/`tb`).
-    pub fn parse(raw: &str) -> QuorixResult<Self> {
-        let lower = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "b" => Ok(Self::Bytes),
-            "k" | "kb" => Ok(Self::Kb),
-            "m" | "mb" => Ok(Self::Mb),
-            "g" | "gb" => Ok(Self::Gb),
-            "t" | "tb" => Ok(Self::Tb),
-            _ => Err(QuorixError::IllegalArgument {
-                reason: format!("invalid bytes unit [{raw}]; expected one of b, kb, mb, gb, tb"),
-            }),
+    /// Parses a `?bytes=` parameter value (`b`, `k`/`kb`, `m`/`mb`, `g`/`gb`, `t`/`tb`, `p`/`pb`).
+    /// Any other value selects no unit: sizes are written with their own suffix.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "b" => Some(Self::Bytes),
+            "k" | "kb" => Some(Self::Kb),
+            "m" | "mb" => Some(Self::Mb),
+            "g" | "gb" => Some(Self::Gb),
+            "t" | "tb" => Some(Self::Tb),
+            "p" | "pb" => Some(Self::Pb),
+            _ => None,
         }
     }
 
-    /// Formats `bytes` according to this unit.
+    /// Whole number of this unit in `bytes`, written without a suffix.
     #[must_use]
     pub fn format(self, bytes: u64) -> String {
         match self {
             Self::Bytes => bytes.to_string(),
-            Self::Kb => format!("{}kb", bytes / 1024),
-            Self::Mb => format!("{}mb", bytes / (1024 * 1024)),
-            Self::Gb => format!("{}gb", bytes / (1024 * 1024 * 1024)),
-            Self::Tb => format!("{}tb", bytes / (1024u64 * 1024 * 1024 * 1024)),
+            Self::Kb => (bytes >> 10).to_string(),
+            Self::Mb => (bytes >> 20).to_string(),
+            Self::Gb => (bytes >> 30).to_string(),
+            Self::Tb => (bytes >> 40).to_string(),
+            Self::Pb => (bytes >> 50).to_string(),
         }
     }
 }
 
-/// Formats `bytes` using an explicit unit or automatic human-readable scaling.
+/// One digit after the point, cut off and not rounded, left out when it is zero.
+fn one_decimal(value: f64, suffix: &str) -> String {
+    let text = format!("{value:?}");
+    if text.contains(['e', 'E']) {
+        return format!("{value:.0}{suffix}");
+    }
+    let (whole, fraction) = text.split_once('.').unwrap_or((text.as_str(), "0"));
+    match fraction.chars().next() {
+        Some(digit) if digit != '0' => format!("{whole}.{digit}{suffix}"),
+        _ => format!("{whole}{suffix}"),
+    }
+}
+
+/// Formats `bytes` using an explicit unit or the largest unit that fits (`1.5kb`, `40kb`, `7b`).
 #[must_use]
 pub fn format_bytes(bytes: u64, unit: Option<ByteUnit>) -> String {
     if let Some(u) = unit {
         return u.format(bytes);
     }
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-    let b = bytes as f64;
-    if b >= TB {
-        format!("{:.1}tb", b / TB)
-    } else if b >= GB {
-        format!("{:.1}gb", b / GB)
-    } else if b >= MB {
-        format!("{:.1}mb", b / MB)
-    } else if b >= KB {
-        format!("{:.1}kb", b / KB)
-    } else {
-        format!("{bytes}b")
+    const UNITS: [(u32, &str); 5] = [(50, "pb"), (40, "tb"), (30, "gb"), (20, "mb"), (10, "kb")];
+    for (shift, suffix) in UNITS {
+        if bytes >= 1u64 << shift {
+            return one_decimal(bytes as f64 / (1u64 << shift) as f64, suffix);
+        }
     }
+    format!("{bytes}b")
 }
 
 /// Supported `?time=` unit conversions.
@@ -344,56 +402,73 @@ pub enum TimeUnit {
 
 impl TimeUnit {
     /// Parses a `?time=` parameter value (`nanos`, `micros`, `ms`, `s`, `m`, `h`, `d`).
-    pub fn parse(raw: &str) -> QuorixResult<Self> {
-        let lower = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "nanos" | "ns" => Ok(Self::Nanos),
-            "micros" | "us" => Ok(Self::Micros),
-            "ms" | "millis" => Ok(Self::Millis),
-            "s" | "seconds" => Ok(Self::Seconds),
-            "m" | "minutes" => Ok(Self::Minutes),
-            "h" | "hours" => Ok(Self::Hours),
-            "d" | "days" => Ok(Self::Days),
-            _ => Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "invalid time unit [{raw}]; expected one of nanos, micros, ms, s, m, h, d"
-                ),
-            }),
+    /// Any other value selects no unit.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "nanos" => Some(Self::Nanos),
+            "micros" => Some(Self::Micros),
+            "ms" => Some(Self::Millis),
+            "s" => Some(Self::Seconds),
+            "m" => Some(Self::Minutes),
+            "h" => Some(Self::Hours),
+            "d" => Some(Self::Days),
+            _ => None,
         }
     }
 
-    /// Formats a duration given in milliseconds according to this unit.
+    /// Whole number of this unit in a duration of `nanos`, written without a suffix.
+    #[must_use]
+    pub fn format_nanos(self, nanos: u64) -> String {
+        let divisor: u64 = match self {
+            Self::Nanos => 1,
+            Self::Micros => 1_000,
+            Self::Millis => 1_000_000,
+            Self::Seconds => 1_000_000_000,
+            Self::Minutes => 60_000_000_000,
+            Self::Hours => 3_600_000_000_000,
+            Self::Days => 86_400_000_000_000,
+        };
+        (nanos / divisor).to_string()
+    }
+
+    /// Whole number of this unit in a duration of `ms` milliseconds, written without a suffix.
     #[must_use]
     pub fn format_ms(self, ms: u64) -> String {
-        match self {
-            Self::Nanos => format!("{}nanos", ms.saturating_mul(1_000_000)),
-            Self::Micros => format!("{}micros", ms.saturating_mul(1_000)),
-            Self::Millis => format!("{ms}ms"),
-            Self::Seconds => format!("{}s", ms / 1_000),
-            Self::Minutes => format!("{}m", ms / 60_000),
-            Self::Hours => format!("{}h", ms / 3_600_000),
-            Self::Days => format!("{}d", ms / 86_400_000),
-        }
+        self.format_nanos(ms.saturating_mul(1_000_000))
     }
 }
 
-/// Formats a duration in milliseconds using an explicit unit or automatic scaling.
+/// Formats a duration in nanoseconds the way OpenSearch prints a time value: the largest unit
+/// that fits with one decimal (`1.5s`, `40ms`, `0s`), or the whole unit when one is given.
+#[must_use]
+pub fn format_time_nanos(nanos: u64, unit: Option<TimeUnit>) -> String {
+    if let Some(u) = unit {
+        return u.format_nanos(nanos);
+    }
+    if nanos == 0 {
+        return "0s".to_owned();
+    }
+    const STEPS: [(u64, &str); 6] = [
+        (86_400_000_000_000, "d"),
+        (3_600_000_000_000, "h"),
+        (60_000_000_000, "m"),
+        (1_000_000_000, "s"),
+        (1_000_000, "ms"),
+        (1_000, "micros"),
+    ];
+    for (size, suffix) in STEPS {
+        if nanos >= size {
+            return one_decimal(nanos as f64 / size as f64, suffix);
+        }
+    }
+    format!("{nanos}nanos")
+}
+
+/// Formats a duration in milliseconds, see [`format_time_nanos`].
 #[must_use]
 pub fn format_time_ms(ms: u64, unit: Option<TimeUnit>) -> String {
-    if let Some(u) = unit {
-        return u.format_ms(ms);
-    }
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{}s", ms / 1_000)
-    } else if ms < 3_600_000 {
-        format!("{}m", ms / 60_000)
-    } else if ms < 86_400_000 {
-        format!("{}h", ms / 3_600_000)
-    } else {
-        format!("{}d", ms / 86_400_000)
-    }
+    format_time_nanos(ms.saturating_mul(1_000_000), unit)
 }
 
 /// Glob pattern matching supporting `*` wildcards (no backtracking blowup).
@@ -625,94 +700,134 @@ pub fn paginate_cursor_rows<T>(
 // Column selection, sorting, and rendering
 // ---------------------------------------------------------------------------------------------
 
+/// A column of the answer: its place in the registry and the name it is shown under (the alias
+/// when the request asked for an alias).
+struct Shown {
+    idx: usize,
+    display: String,
+}
+
 fn resolve_columns(
     columns: &[ColumnDef],
     opts: &TabularOptions,
     sec: &SecurityContext,
-) -> Vec<usize> {
-    let mut selected: Vec<usize> = match &opts.headers {
-        Some(requested) if !requested.is_empty() => {
-            let mut indices = Vec::new();
-            for pat in requested {
-                if pat.contains('*') {
-                    for (idx, col) in columns.iter().enumerate() {
-                        if (glob_match(pat, col.name)
-                            || col.aliases.iter().any(|a| glob_match(pat, a)))
-                            && !indices.contains(&idx)
-                        {
-                            indices.push(idx);
+) -> Vec<Shown> {
+    let timed = |name: &str| opts.ts || !matches!(name, "epoch" | "timestamp");
+    let mut shown: Vec<Shown> = Vec::new();
+    match &opts.headers {
+        Some(requested) => {
+            // Wildcards expand to the configured names, plain tokens are kept as they are.
+            let mut order: Vec<&str> = Vec::new();
+            for token in requested {
+                if token.contains('*') {
+                    for column in columns {
+                        let hit = glob_match(token, column.name)
+                            || column.aliases.iter().any(|a| glob_match(token, a));
+                        if hit && !order.contains(&column.name) {
+                            order.push(column.name);
                         }
                     }
-                } else if let Some(idx) = columns.iter().position(|c| c.matches_token(pat))
-                    && !indices.contains(&idx)
-                {
-                    indices.push(idx);
+                } else if !order.contains(&token.as_str()) {
+                    order.push(token.as_str());
                 }
             }
-            if indices.is_empty() {
-                columns
+            for possibility in order {
+                let hit = columns
                     .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.default_visible)
-                    .map(|(i, _)| i)
-                    .collect()
-            } else {
-                indices
+                    .position(|c| c.name == possibility)
+                    .map(|idx| (idx, possibility.to_owned()))
+                    .or_else(|| {
+                        columns
+                            .iter()
+                            .position(|c| c.aliases.contains(&possibility))
+                            .map(|idx| (idx, possibility.to_owned()))
+                    });
+                let Some((idx, display)) = hit else {
+                    continue;
+                };
+                if !timed(columns[idx].name) {
+                    continue;
+                }
+                let sibling = columns[idx].sibling;
+                let sibling_name = format!("{sibling}.{}", columns[idx].name);
+                let sibling_display = format!("{sibling}.{display}");
+                shown.push(Shown { idx, display });
+                if !sibling.is_empty()
+                    && opts.pri
+                    && let Some(at) = columns.iter().position(|c| c.name == sibling_name)
+                {
+                    shown.push(Shown {
+                        idx: at,
+                        display: sibling_display,
+                    });
+                }
             }
         }
-        _ => columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.default_visible)
-            .map(|(i, _)| i)
-            .collect(),
-    };
-
-    if !sec.is_unrestricted() {
-        selected.retain(|&idx| sec.is_field_allowed(columns[idx].name));
+        None => {
+            for (idx, column) in columns.iter().enumerate() {
+                if column.default_visible && timed(column.name) {
+                    shown.push(Shown {
+                        idx,
+                        display: column.name.to_owned(),
+                    });
+                }
+            }
+        }
     }
-    selected
+    if !sec.is_unrestricted() {
+        shown.retain(|s| sec.is_field_allowed(columns[s.idx].name));
+    }
+    shown
 }
 
+/// Value of a size or duration cell as written by the tables (`1.5kb`, `40ms`, `12`), for
+/// ordering rows by what the cell means.
 fn parse_sort_number(s: &str) -> Option<f64> {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed == "-" {
         return None;
     }
-    // Strip trailing unit suffixes for numeric sorting on formatted byte/time/percent columns.
-    let num_part = trimmed
-        .trim_end_matches('%')
-        .trim_end_matches("nanos")
-        .trim_end_matches("micros")
-        .trim_end_matches("ms")
-        .trim_end_matches("tb")
-        .trim_end_matches("gb")
-        .trim_end_matches("mb")
-        .trim_end_matches("kb")
-        .trim_end_matches('b')
-        .trim_end_matches('d')
-        .trim_end_matches('h')
-        .trim_end_matches('m')
-        .trim_end_matches('s')
-        .trim();
-    num_part.parse::<f64>().ok().filter(|v| v.is_finite())
+    let number_end = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(trimmed.len());
+    let (number, unit) = trimmed.split_at(number_end);
+    let value = number.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let scale = match unit {
+        "" | "b" | "nanos" | "%" => 1.0,
+        "kb" => 1024.0,
+        "mb" => 1024.0 * 1024.0,
+        "gb" => 1024.0 * 1024.0 * 1024.0,
+        "tb" => 1024.0f64.powi(4),
+        "pb" => 1024.0f64.powi(5),
+        "micros" => 1_000.0,
+        "ms" => 1_000_000.0,
+        "s" => 1_000_000_000.0,
+        "m" => 60_000_000_000.0,
+        "h" => 3_600_000_000_000.0,
+        "d" => 86_400_000_000_000.0,
+        _ => return None,
+    };
+    Some(value * scale)
 }
 
-fn sort_rows(columns: &[ColumnDef], rows: &mut [Vec<String>], specs: &[SortSpec]) {
-    if specs.is_empty() {
-        return;
+/// Orders `rows` by the sort keys; a key that no column answers to is an error.
+fn sort_rows(
+    columns: &[ColumnDef],
+    rows: &mut [Vec<String>],
+    specs: &[SortSpec],
+) -> QuorixResult<()> {
+    let mut resolved: Vec<(usize, bool, SortDir)> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let idx = columns
+            .iter()
+            .position(|c| c.matches_token(&spec.column))
+            .ok_or_else(|| QuorixError::UnsupportedOperation {
+                reason: format!("Unable to sort by unknown sort key `{}`", spec.column),
+            })?;
+        resolved.push((idx, columns[idx].numeric, spec.dir));
     }
-    let resolved: Vec<(usize, bool, SortDir)> = specs
-        .iter()
-        .filter_map(|spec| {
-            columns
-                .iter()
-                .position(|c| c.matches_token(&spec.column))
-                .map(|idx| (idx, columns[idx].numeric, spec.dir))
-        })
-        .collect();
     if resolved.is_empty() {
-        return;
+        return Ok(());
     }
     rows.sort_by(|a, b| {
         for &(idx, numeric, dir) in &resolved {
@@ -738,6 +853,20 @@ fn sort_rows(columns: &[ColumnDef], rows: &mut [Vec<String>], specs: &[SortSpec]
         }
         Ordering::Equal
     });
+    Ok(())
+}
+
+/// One row of `columns` with the named cells set; every other cell stays empty. Names that
+/// the table does not have are ignored.
+#[must_use]
+pub fn row_of(columns: &[ColumnDef], cells: Vec<(&str, String)>) -> Vec<String> {
+    let mut row = vec![String::new(); columns.len()];
+    for (name, value) in cells {
+        if let Some(at) = columns.iter().position(|c| c.name == name) {
+            row[at] = value;
+        }
+    }
+    row
 }
 
 /// Rendered tabular payload ready to wrap in a Hyper HTTP response.
@@ -747,57 +876,31 @@ pub struct RenderedTable {
     pub body: Vec<u8>,
 }
 
-/// Renders a `?help` table listing column names, aliases, and descriptions.
-pub fn render_help(columns: &[ColumnDef], opts: &TabularOptions) -> QuorixResult<RenderedTable> {
-    let help_cols = [
-        ColumnDef {
-            name: "column",
-            aliases: &["name"],
-            description: "Column name",
-            default_visible: true,
-            numeric: false,
-        },
-        ColumnDef {
-            name: "alias",
-            aliases: &[],
-            description: "Accepted column aliases",
-            default_visible: true,
-            numeric: false,
-        },
-        ColumnDef {
-            name: "description",
-            aliases: &["desc"],
-            description: "Column description",
-            default_visible: true,
-            numeric: false,
-        },
-    ];
-    let rows: Vec<Vec<String>> = columns
-        .iter()
-        .map(|c| {
-            vec![
-                c.name.to_owned(),
-                c.aliases.join(","),
-                c.description.to_owned(),
-            ]
-        })
-        .collect();
-    let mut help_opts = opts.clone();
-    help_opts.help = false;
-    help_opts.headers = None;
-    help_opts.sort.clear();
-    render_table(
-        &help_cols,
-        rows,
-        &help_opts,
-        &SecurityContext::unrestricted(),
-        None,
-    )
+/// Renders a `?help` table: name, aliases and description of every column, padded.
+pub fn render_help(columns: &[ColumnDef], _opts: &TabularOptions) -> QuorixResult<RenderedTable> {
+    let width = |f: &dyn Fn(&ColumnDef) -> usize| columns.iter().map(f).max().unwrap_or(0);
+    let w0 = width(&|c| c.name.chars().count());
+    let w1 = width(&|c| c.aliases.join(",").chars().count());
+    let w2 = width(&|c| c.description.chars().count());
+    let mut out = String::new();
+    for c in columns {
+        let _ = writeln!(
+            out,
+            "{:<w0$} | {:<w1$} | {:<w2$}",
+            c.name,
+            c.aliases.join(","),
+            c.description,
+        );
+    }
+    Ok(RenderedTable {
+        content_type: HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE),
+        body: out.into_bytes(),
+    })
 }
 
 /// Renders a `_cat/*` or `_list/*` table applying `?help`, `&SecurityContext` filtering,
-/// `?s=` multi-column sorting, `?h=` column projection, and `text`/`json`/`yaml`/`cbor`/`smile`
-/// encoding (zero DOM allocation).
+/// `?s=` multi-column sorting, `?limit=`, `?h=` column projection, and `text`/`json`/`yaml`/
+/// `cbor`/`smile` encoding (zero DOM allocation).
 pub fn render_table(
     columns: &[ColumnDef],
     mut rows: Vec<Vec<String>>,
@@ -810,7 +913,10 @@ pub fn render_table(
     }
 
     filter_rows_by_security(sec, columns, &mut rows, index_col);
-    sort_rows(columns, &mut rows, &opts.sort);
+    sort_rows(columns, &mut rows, &opts.sort)?;
+    if let Some(limit) = opts.limit {
+        rows.truncate(limit);
+    }
     let selected = resolve_columns(columns, opts, sec);
 
     match opts.format {
@@ -848,7 +954,7 @@ pub fn render_list_page(
     }
 
     filter_rows_by_security(sec, columns, &mut rows, index_col);
-    sort_rows(columns, &mut rows, &opts.sort);
+    sort_rows(columns, &mut rows, &opts.sort)?;
     let selected = resolve_columns(columns, opts, sec);
 
     match opts.format {
@@ -879,64 +985,98 @@ pub fn render_list_page(
 fn write_rows_json_array(
     out: &mut Vec<u8>,
     columns: &[ColumnDef],
-    selected: &[usize],
+    selected: &[Shown],
     rows: &[Vec<String>],
 ) {
     out.push(b'[');
-    for (ri, row) in rows.iter().enumerate() {
-        if ri > 0 {
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row_idx > 0 {
             out.push(b',');
         }
         out.push(b'{');
-        for (ci, &col_idx) in selected.iter().enumerate() {
-            if ci > 0 {
+        for (pos, shown) in selected.iter().enumerate() {
+            if pos > 0 {
                 out.push(b',');
             }
-            write_key(out, columns[col_idx].name);
-            let val = row.get(col_idx).map_or("", String::as_str);
+            write_key(out, &shown.display);
+            let val = row.get(shown.idx).map_or("", String::as_str);
             write_json_str(out, val);
         }
         out.push(b'}');
     }
     out.push(b']');
+    let _ = columns;
+}
+
+fn pad_cell(out: &mut String, value: &str, width: usize, right: bool, last: bool) {
+    let length = value.chars().count();
+    let left_over = width.saturating_sub(length);
+    if right && left_over > 0 {
+        out.extend(std::iter::repeat_n(' ', left_over));
+        out.push_str(value);
+    } else {
+        out.push_str(value);
+        if !last {
+            out.extend(std::iter::repeat_n(' ', left_over));
+        }
+    }
 }
 
 fn render_text_bytes(
     columns: &[ColumnDef],
-    selected: &[usize],
+    selected: &[Shown],
     rows: &[Vec<String>],
     verbose: bool,
     next_token: Option<&str>,
 ) -> Vec<u8> {
     let mut widths: Vec<usize> = selected
         .iter()
-        .map(|&idx| if verbose { columns[idx].name.len() } else { 0 })
+        .map(|s| {
+            if verbose {
+                s.display.chars().count()
+            } else {
+                0
+            }
+        })
         .collect();
     for row in rows {
-        for (pos, &idx) in selected.iter().enumerate() {
-            if let Some(val) = row.get(idx) {
-                widths[pos] = widths[pos].max(val.len());
+        for (pos, shown) in selected.iter().enumerate() {
+            if let Some(val) = row.get(shown.idx) {
+                widths[pos] = widths[pos].max(val.chars().count());
             }
         }
     }
 
+    let last = selected.len().saturating_sub(1);
     let mut out = String::new();
     if verbose {
-        for (pos, &idx) in selected.iter().enumerate() {
-            if pos > 0 {
+        for (pos, shown) in selected.iter().enumerate() {
+            pad_cell(
+                &mut out,
+                &shown.display,
+                widths[pos],
+                columns[shown.idx].numeric,
+                pos == last,
+            );
+            if pos != last {
                 out.push(' ');
             }
-            let _ = write!(out, "{:<width$}", columns[idx].name, width = widths[pos]);
         }
         out.push('\n');
     }
     for row in rows {
-        for (pos, &idx) in selected.iter().enumerate() {
-            if pos > 0 {
+        for (pos, shown) in selected.iter().enumerate() {
+            let val = row.get(shown.idx).map_or("", String::as_str);
+            pad_cell(
+                &mut out,
+                val,
+                widths[pos],
+                columns[shown.idx].numeric,
+                pos == last,
+            );
+            if pos != last {
                 out.push(' ');
             }
-            let val = row.get(idx).map_or("", String::as_str);
-            let _ = write!(out, "{:<width$}", val, width = widths[pos]);
         }
         out.push('\n');
     }
@@ -950,7 +1090,7 @@ fn render_text_bytes(
 // Column Registries for all 24 _cat/* and 3 _list/* operation groups
 // ---------------------------------------------------------------------------------------------
 
-const fn col(
+pub(crate) const fn col(
     name: &'static str,
     aliases: &'static [&'static str],
     description: &'static str,
@@ -963,6 +1103,25 @@ const fn col(
         description,
         default_visible,
         numeric,
+        sibling: "",
+    }
+}
+
+pub(crate) const fn col_sib(
+    name: &'static str,
+    aliases: &'static [&'static str],
+    description: &'static str,
+    default_visible: bool,
+    numeric: bool,
+    sibling: &'static str,
+) -> ColumnDef {
+    ColumnDef {
+        name,
+        aliases,
+        description,
+        default_visible,
+        numeric,
+        sibling,
     }
 }
 
@@ -1019,345 +1178,7 @@ pub const COLS_CAT_HELP: &[ColumnDef] = &[col(
     false,
 )];
 
-pub const COLS_CAT_ALIASES: &[ColumnDef] = &[
-    col("alias", &["a"], "alias name", true, false),
-    col("index", &["i", "idx"], "index alias points to", true, false),
-    col("filter", &["f"], "filter", true, false),
-    col("routing.index", &["ri"], "index routing", true, false),
-    col("routing.search", &["rs"], "search routing", true, false),
-    col("is_write_index", &["iwi"], "write index flag", true, false),
-];
-
-pub const COLS_CAT_ALLOCATION: &[ColumnDef] = &[
-    col("shards", &["s"], "number of shards on node", true, true),
-    col("disk.indices", &["di"], "disk used by indices", true, true),
-    col("disk.used", &["du"], "disk used", true, true),
-    col("disk.avail", &["da"], "disk available", true, true),
-    col("disk.total", &["dt"], "disk total", true, true),
-    col("disk.percent", &["dp"], "disk used percentage", true, true),
-    col("host", &["h"], "host name", true, false),
-    col("ip", &[], "ip address", true, false),
-    col("node", &["n"], "node name", true, false),
-];
-
-pub const COLS_CAT_CLUSTER_MANAGER: &[ColumnDef] = &[
-    col("id", &[], "node id", true, false),
-    col("host", &["h"], "host name", true, false),
-    col("ip", &[], "ip address", true, false),
-    col("node", &["n"], "node name", true, false),
-];
-
-pub const COLS_CAT_COUNT: &[ColumnDef] = &[
-    col(
-        "epoch",
-        &[],
-        "seconds since 1970-01-01 00:00:00",
-        true,
-        true,
-    ),
-    col("timestamp", &["ts"], "time in HH:MM:SS", true, false),
-    col("count", &["c"], "docs count", true, true),
-];
-
-pub const COLS_CAT_FIELDDATA: &[ColumnDef] = &[
-    col("id", &[], "node id", true, false),
-    col("host", &["h"], "host name", true, false),
-    col("ip", &[], "ip address", true, false),
-    col("node", &["n"], "node name", true, false),
-    col("field", &["f"], "field name", true, false),
-    col("size", &["s"], "fielddata memory size", true, true),
-];
-
-pub const COLS_CAT_HEALTH: &[ColumnDef] = &[
-    col(
-        "epoch",
-        &[],
-        "seconds since 1970-01-01 00:00:00",
-        true,
-        true,
-    ),
-    col("timestamp", &["ts"], "time in HH:MM:SS", true, false),
-    col("cluster", &["cl"], "cluster name", true, false),
-    col("status", &["st"], "health status", true, false),
-    col("node.total", &["nt"], "total number of nodes", true, true),
-    col("node.data", &["nd"], "number of data nodes", true, true),
-    col(
-        "discovered_cluster_manager",
-        &["dcm"],
-        "discovered cluster manager",
-        true,
-        false,
-    ),
-    col("shards", &["t", "sh"], "total active shards", true, true),
-    col("pri", &["p"], "primary shards", true, true),
-    col("relo", &["r"], "relocating shards", true, true),
-    col("init", &["i"], "initializing shards", true, true),
-    col("unassign", &["u"], "unassigned shards", true, true),
-    col("pending_tasks", &["pt"], "pending tasks", true, true),
-    col(
-        "max_task_wait_time",
-        &["mtwt"],
-        "max task wait time",
-        true,
-        true,
-    ),
-    col(
-        "active_shards_percent",
-        &["asp"],
-        "active shards percentage",
-        true,
-        true,
-    ),
-];
-
-pub const COLS_CAT_INDICES: &[ColumnDef] = &[
-    col("health", &["h"], "current health status", true, false),
-    col("status", &["s"], "open/close status", true, false),
-    col("index", &["i", "idx"], "index name", true, false),
-    col("uuid", &["id"], "index uuid", true, false),
-    col("pri", &["p"], "number of primary shards", true, true),
-    col("rep", &["r"], "number of replica shards", true, true),
-    col(
-        "docs.count",
-        &["dc", "docsCount"],
-        "available docs",
-        true,
-        true,
-    ),
-    col(
-        "docs.deleted",
-        &["dd", "docsDeleted"],
-        "deleted docs",
-        true,
-        true,
-    ),
-    col(
-        "store.size",
-        &["ss", "storeSize"],
-        "store size of primaries & replicas",
-        true,
-        true,
-    ),
-    col(
-        "pri.store.size",
-        &["pss"],
-        "store size of primaries",
-        true,
-        true,
-    ),
-];
-
-pub const COLS_CAT_NODEATTRS: &[ColumnDef] = &[
-    col("node", &["n"], "node name", true, false),
-    col("host", &["h"], "host name", true, false),
-    col("ip", &[], "ip address", true, false),
-    col("attr", &["a"], "attribute name", true, false),
-    col("value", &["v"], "attribute value", true, false),
-];
-
-pub const COLS_CAT_NODES: &[ColumnDef] = &[
-    col("ip", &[], "ip address", true, false),
-    col("heap.percent", &["hp"], "used heap ratio", true, true),
-    col(
-        "ram.percent",
-        &["rp"],
-        "used machine memory ratio",
-        true,
-        true,
-    ),
-    col("cpu", &[], "cpu utilization", true, true),
-    col("load_1m", &["l"], "1m load average", true, true),
-    col("load_5m", &[], "5m load average", true, true),
-    col("load_15m", &[], "15m load average", true, true),
-    col("node.role", &["r", "role"], "node roles", true, false),
-    col(
-        "cluster_manager",
-        &["m", "master"],
-        "is cluster manager",
-        true,
-        false,
-    ),
-    col("name", &["n"], "node name", true, false),
-];
-
-pub const COLS_CAT_PENDING_TASKS: &[ColumnDef] = &[
-    col("insertOrder", &["i"], "insert order", true, true),
-    col("timeInQueue", &["t"], "time in queue", true, true),
-    col("priority", &["p"], "task priority", true, false),
-    col("source", &["s"], "task source", true, false),
-];
-
-pub const COLS_CAT_PIT_SEGMENTS: &[ColumnDef] = &[
-    col("index", &["i", "idx"], "index name", true, false),
-    col("shard", &["s"], "shard number", true, true),
-    col("prirep", &["p"], "primary or replica", true, false),
-    col("ip", &[], "ip address", true, false),
-    col("segment", &["seg"], "segment name", true, false),
-    col("generation", &["g"], "segment generation", true, true),
-    col("docs.count", &["dc"], "docs count", true, true),
-    col("docs.deleted", &["dd"], "docs deleted", true, true),
-    col("size", &["sz"], "segment size", true, true),
-    col("size.memory", &["sm"], "segment memory", true, true),
-    col("committed", &["cm"], "committed flag", true, false),
-    col("searchable", &["sr"], "searchable flag", true, false),
-    col("version", &["v"], "segment version", true, false),
-    col("compound", &["cp"], "compound file flag", true, false),
-];
-
-pub const COLS_CAT_PLUGINS: &[ColumnDef] = &[
-    col("name", &["n"], "node name", true, false),
-    col("component", &["c"], "plugin component", true, false),
-    col("version", &["v"], "plugin version", true, false),
-    col(
-        "description",
-        &["d", "desc"],
-        "plugin description",
-        true,
-        false,
-    ),
-];
-
-pub const COLS_CAT_RECOVERY: &[ColumnDef] = &[
-    col("index", &["i", "idx"], "index name", true, false),
-    col("shard", &["s"], "shard number", true, true),
-    col("time", &["t"], "recovery duration", true, true),
-    col("type", &[], "recovery type", true, false),
-    col("stage", &[], "recovery stage", true, false),
-    col("source_host", &["shost"], "source host", true, false),
-    col("source_node", &["snode"], "source node", true, false),
-    col("target_host", &["thost"], "target host", true, false),
-    col("target_node", &["tnode"], "target node", true, false),
-    col("repository", &["r"], "snapshot repository", true, false),
-    col("snapshot", &["sn"], "snapshot name", true, false),
-    col("files", &["f"], "files recovered", true, true),
-    col(
-        "files_recovered",
-        &["fr"],
-        "files recovered count",
-        true,
-        true,
-    ),
-    col("files_percent", &["fp"], "files percent", true, true),
-    col("files_total", &["ft"], "files total", true, true),
-    col("bytes", &["b"], "bytes", true, true),
-    col("bytes_recovered", &["br"], "bytes recovered", true, true),
-    col("bytes_percent", &["bp"], "bytes percent", true, true),
-    col("bytes_total", &["bt"], "bytes total", true, true),
-    col("translog_ops", &["to"], "translog ops", true, true),
-    col(
-        "translog_ops_recovered",
-        &["tor"],
-        "translog ops recovered",
-        true,
-        true,
-    ),
-    col(
-        "translog_ops_percent",
-        &["top"],
-        "translog ops percent",
-        true,
-        true,
-    ),
-];
-
-pub const COLS_CAT_REPOSITORIES: &[ColumnDef] = &[
-    col("id", &[], "repository id", true, false),
-    col("type", &["t"], "repository type", true, false),
-];
-
-pub const COLS_CAT_SEGMENT_REPLICATION: &[ColumnDef] = &[
-    col("shardId", &["s"], "shard id", true, true),
-    col("index", &["i", "idx"], "index name", true, false),
-    col("target_node", &["tn"], "target node", true, false),
-    col("target_host", &["th"], "target host", true, false),
-    col(
-        "checkpoints_behind",
-        &["cb"],
-        "checkpoints behind",
-        true,
-        true,
-    ),
-    col("bytes_behind", &["bb"], "bytes behind", true, true),
-    col("current_lag", &["cl"], "current lag", true, true),
-    col(
-        "last_completed_lag",
-        &["lcl"],
-        "last completed lag",
-        true,
-        true,
-    ),
-    col(
-        "rejected_requests",
-        &["rr"],
-        "rejected requests",
-        true,
-        true,
-    ),
-];
-
-pub const COLS_CAT_SEGMENTS: &[ColumnDef] = COLS_CAT_PIT_SEGMENTS;
-
-pub const COLS_CAT_SHARDS: &[ColumnDef] = &[
-    col("index", &["i", "idx"], "index name", true, false),
-    col("shard", &["s"], "shard number", true, true),
-    col("prirep", &["p"], "primary or replica", true, false),
-    col("state", &["st"], "shard state", true, false),
-    col("docs", &["d", "dc"], "docs count", true, true),
-    col("store", &["sto"], "store size", true, true),
-    col("ip", &[], "ip address", true, false),
-    col("node", &["n"], "node name", true, false),
-];
-
-pub const COLS_CAT_SNAPSHOTS: &[ColumnDef] = &[
-    col("id", &[], "snapshot id", true, false),
-    col("status", &["s"], "snapshot status", true, false),
-    col("start_epoch", &["se"], "start epoch seconds", true, true),
-    col("start_time", &["st"], "start time", true, false),
-    col("end_epoch", &["ee"], "end epoch seconds", true, true),
-    col("end_time", &["et"], "end time", true, false),
-    col("duration", &["dur"], "duration", true, true),
-    col("indices", &["i"], "number of indices", true, true),
-    col(
-        "successful_shards",
-        &["ss"],
-        "successful shards",
-        true,
-        true,
-    ),
-    col("failed_shards", &["fs"], "failed shards", true, true),
-    col("total_shards", &["ts"], "total shards", true, true),
-];
-
-pub const COLS_CAT_TASKS: &[ColumnDef] = &[
-    col("action", &["a"], "task action", true, false),
-    col("task_id", &["id"], "task id", true, false),
-    col("parent_task_id", &["pid"], "parent task id", true, false),
-    col("type", &["t"], "task type", true, false),
-    col("start_time", &["st"], "start epoch millis", true, true),
-    col("timestamp", &["ts"], "timestamp", true, false),
-    col("running_time", &["rt"], "running time", true, true),
-    col("ip", &[], "ip address", true, false),
-    col("node", &["n"], "node name", true, false),
-];
-
-pub const COLS_CAT_TEMPLATES: &[ColumnDef] = &[
-    col("name", &["n"], "template name", true, false),
-    col("index_patterns", &["ip"], "index patterns", true, false),
-    col("order", &["o"], "template priority/order", true, true),
-    col("version", &["v"], "template version", true, true),
-    col("composed_of", &["co"], "component templates", true, false),
-];
-
-pub const COLS_CAT_THREAD_POOL: &[ColumnDef] = &[
-    col("node_name", &["nn", "node"], "node name", true, false),
-    col("name", &["n"], "thread pool name", true, false),
-    col("active", &["a"], "active threads", true, true),
-    col("queue", &["q"], "queued tasks", true, true),
-    col("rejected", &["r"], "rejected tasks", true, true),
-    col("completed", &["c"], "completed tasks", true, true),
-    col("size", &["s"], "current pool size", true, true),
-    col("type", &["t"], "pool type", true, false),
-];
+pub use crate::cat_columns::*;
 
 #[cfg(test)]
 mod tests {
@@ -1447,7 +1268,7 @@ mod tests {
             vec!["c".to_owned(), "10".to_owned()],
         ];
         let specs = parse_sort_specs("docs.count:desc,index:asc");
-        sort_rows(&cols, &mut rows, &specs);
+        sort_rows(&cols, &mut rows, &specs).unwrap();
         assert_eq!(rows[0][0], "a");
         assert_eq!(rows[1][0], "c");
         assert_eq!(rows[2][0], "b");

@@ -74,6 +74,7 @@ mod recovery;
 mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
+mod stats;
 
 pub(crate) use recovery::RecoveryStage;
 
@@ -1338,6 +1339,8 @@ pub(crate) struct IndexShard {
     pub(crate) search_total: AtomicU64,
     pub(crate) refresh_total: AtomicU64,
     pub(crate) flush_total: AtomicU64,
+    /// Times, failures and gauges that the statistics endpoints report.
+    pub(crate) stats: crate::stats_counters::ShardCounters,
 }
 
 impl IndexShard {
@@ -1651,6 +1654,8 @@ pub struct SearchScope {
     pub(crate) snapshot: Arc<TargetSnapshot>,
     /// Derived fields of the request; their overlays are already in the snapshot.
     pub(crate) request_derived: Arc<BTreeMap<String, quorix_index::DerivedFieldSpec>>,
+    /// `stats` groups the request named; its searches are counted under them as well.
+    pub(crate) stats_groups: Vec<String>,
 }
 
 impl std::ops::Deref for SearchScope {
@@ -1711,6 +1716,19 @@ impl SearchScope {
             },
             snapshot: Arc::new(snapshot),
             request_derived: Arc::clone(&self.request_derived),
+            stats_groups: self.stats_groups.clone(),
+        }
+    }
+
+    /// Counts a lookup of the request cache for the shards of the scope.
+    pub(crate) fn note_request_cache(&self, hit: bool) {
+        for shard in &self.snapshot.shards {
+            let counter = if hit {
+                &shard.stats.request_cache_hits
+            } else {
+                &shard.stats.request_cache_misses
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -3739,7 +3757,7 @@ impl SingleNodeEngine {
         self.store.current_state().index_by_name(name).is_some()
     }
 
-    fn list_index_names(&self) -> Vec<String> {
+    pub(crate) fn list_index_names(&self) -> Vec<String> {
         self.indices
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -4124,6 +4142,7 @@ impl SingleNodeEngine {
             search_total: AtomicU64::new(0),
             refresh_total: AtomicU64::new(0),
             flush_total: AtomicU64::new(0),
+            stats: crate::stats_counters::ShardCounters::default(),
         })
     }
 
@@ -5194,6 +5213,7 @@ impl SingleNodeEngine {
     /// Flushes `name` (persists any newly flushed `.qseg` bundles and `commit_<gen>.qmeta`).
     pub fn flush_index(&self, name: &str) -> QuorixResult<()> {
         let shard = self.shard(name)?;
+        let flush_started = Instant::now();
         let needs_compaction = {
             let mut state = Self::lock(&shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
@@ -5201,6 +5221,7 @@ impl SingleNodeEngine {
             // replay them.
             Self::refresh_locked_with(&shard, &mut state, self.persistence.as_deref(), true)?;
             shard.flush_total.fetch_add(1, Ordering::Relaxed);
+            shard.stats.on_flush(flush_started.elapsed());
             Self::background_merge_wanted(&state)
         };
         if needs_compaction {
@@ -5470,6 +5491,7 @@ impl SingleNodeEngine {
     ) -> QuorixResult<()> {
         // The marks are cleared before the cut, so a write that arrives during the refresh sets
         // them again and is not lost; a refresh that leaves work behind or fails restores them.
+        let refresh_started = std::time::Instant::now();
         let had_unrefreshed_writes = shard.has_unrefreshed_writes.swap(false, Ordering::AcqRel);
         let had_idle_refresh_pending = shard.idle_refresh_pending.swap(false, Ordering::AcqRel);
         let deletes_before_cut = shard.delete_total.load(Ordering::Relaxed);
@@ -5482,6 +5504,7 @@ impl SingleNodeEngine {
                     shard.has_unrefreshed_writes.store(true, Ordering::Release);
                 }
                 shard.refresh_total.fetch_add(1, Ordering::Relaxed);
+                shard.stats.on_refresh(refresh_started.elapsed());
                 Ok(())
             }
             Err(err) => {
@@ -6425,6 +6448,7 @@ impl SingleNodeEngine {
             .name(thread_name)
             .spawn(move || {
                 let _guard = CompactionGuard(Arc::clone(&shard_clone));
+                let _watch = stats::MergeWatch::begin(&shard_clone);
                 if let Err(err) =
                     Self::run_background_compaction(&shard_clone, persistence.as_deref())
                 {
@@ -6559,14 +6583,17 @@ impl SingleNodeEngine {
     ) -> QuorixResult<()> {
         let _exclusion = Self::claim_merge_exclusion_from_background(shard)?;
         let persistence = self.persistence.as_deref();
+        let _watch = stats::MergeWatch::begin(shard);
         {
             let mut state = Self::lock(shard);
             if crate::indices_ops::is_index_closed(&state.metadata) {
                 return Ok(());
             }
             if flush {
+                let flush_started = std::time::Instant::now();
                 Self::refresh_locked(shard, &mut state, persistence)?;
                 shard.flush_total.fetch_add(1, Ordering::Relaxed);
+                shard.stats.on_flush(flush_started.elapsed());
             }
         }
         let options =
@@ -7608,6 +7635,7 @@ impl SingleNodeEngine {
         if matches!(mode, WriteMode::Primary { .. }) && !create_only {
             crate::doc_checks::check_append_only(&state.metadata, "INDEX", id)?;
         }
+        let started = std::time::Instant::now();
         // The term is read once per operation.
         let primary_term = match mode {
             WriteMode::Replicated { term, .. } => PrimaryTerm::new(term.max(1)),
@@ -7862,6 +7890,9 @@ impl SingleNodeEngine {
         );
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
         shard.index_total.fetch_add(1, Ordering::Relaxed);
+        shard
+            .stats
+            .on_index(started.elapsed(), canonical.len() as u64);
         Ok(WriteStep::Done(WriteOutcome {
             index: shard.name.clone(),
             id: res.id,
@@ -8030,6 +8061,7 @@ impl SingleNodeEngine {
         concurrency: ConcurrencyCheck,
         persist_wal: bool,
     ) -> QuorixResult<(WriteOutcome, bool)> {
+        let started = std::time::Instant::now();
         let primary_term = PrimaryTerm::new(shard.repl.term());
         let vmap = shard.pool.live_version_map();
         if let Some(entry) = vmap.get(id)
@@ -8072,6 +8104,9 @@ impl SingleNodeEngine {
         state.pending.remove(id);
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
         shard.delete_total.fetch_add(1, Ordering::Relaxed);
+        shard
+            .stats
+            .on_delete(started.elapsed(), id.len() as u64 + 32);
         let seq_no = if res.seq_no.is_assigned() {
             res.seq_no.as_i64()
         } else {
@@ -8493,6 +8528,9 @@ impl SingleNodeEngine {
                 }
             }
         };
+        if outcome.result == WriteResult::Noop {
+            shard.stats.noop_update.fetch_add(1, Ordering::Relaxed);
+        }
         if matches!(outcome.result, WriteResult::Created | WriteResult::Updated) {
             self.record_index_op(
                 batch,
@@ -8552,6 +8590,7 @@ impl SingleNodeEngine {
         refresh: bool,
         sec: &SecurityContext,
     ) -> QuorixResult<Option<DocSnapshot>> {
+        let started = std::time::Instant::now();
         let shard = self.shard(index)?;
         let sec = self.index_security(sec, &shard.name);
         let limited = sec.access.is_some() && !sec.hides_nothing();
@@ -8577,6 +8616,7 @@ impl SingleNodeEngine {
         if limited {
             return self.get_limited_doc(&shard.name, id, &sec);
         }
+        shard.stats.on_get(doc.is_some(), started.elapsed());
         Ok(doc)
     }
 
@@ -8825,6 +8865,7 @@ impl SingleNodeEngine {
             resolved,
             snapshot: Arc::new(snapshot),
             request_derived: Arc::default(),
+            stats_groups: Vec::new(),
         })
     }
 
@@ -9187,6 +9228,25 @@ impl SingleNodeEngine {
             inner.derived.clear();
             return self.search_scope(&wrapped, &inner, sec, force_shard_doc);
         }
+        let started = std::time::Instant::now();
+        let result = self.search_scope_inner(scope, request, sec, force_shard_doc);
+        let took = started.elapsed();
+        let fetched = result.as_ref().is_ok_and(|r| !r.response.hits.is_empty());
+        for shard in &scope.snapshot.shards {
+            shard
+                .stats
+                .on_search(took, result.is_err(), fetched, &scope.stats_groups);
+        }
+        result
+    }
+
+    fn search_scope_inner(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        sec: &SecurityContext,
+        force_shard_doc: bool,
+    ) -> QuorixResult<EngineSearchResult> {
         for shard in &scope.snapshot.shards {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -10299,6 +10359,16 @@ impl SingleNodeEngine {
                             }
                             mapped = Some(field.field_type);
                             fielddata = quorix_index::field_params(field).fielddata;
+                            if fielddata
+                                && matches!(
+                                    field.field_type,
+                                    FieldType::Text
+                                        | FieldType::MatchOnlyText
+                                        | FieldType::SearchAsYouType
+                                )
+                            {
+                                shard.stats.note_fielddata(name);
+                            }
                             break;
                         }
                         // A path below a `flat_object` is a keyword leaf of it.
@@ -10595,6 +10665,13 @@ impl SingleNodeEngine {
                 };
                 let state = Self::lock(&shard);
                 if let Some(fm) = state.metadata.mapping.get_field_path(&field) {
+                    if matches!(
+                        fm.field_type,
+                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+                    ) && quorix_index::field_params(fm).fielddata
+                    {
+                        shard.stats.note_fielddata(&field);
+                    }
                     if matches!(
                         fm.field_type,
                         FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
@@ -11927,6 +12004,10 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
     settings.routing_factor = routing_shards / shards.max(1);
     settings.extra.extend(extra);
     settings.extra.extend(collect_similarity_settings(body));
+    settings
+        .extra
+        .entry("index.creation_date".to_owned())
+        .or_insert_with(|| crate::stats_counters::now_epoch_ms().to_string());
     quorix_index::validate_similarity_settings(&settings.extra)?;
     settings.validate()?;
     Ok(settings)

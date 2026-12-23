@@ -2513,7 +2513,9 @@ pub(crate) fn run_search(
             remote_cluster = remote;
             let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
             let resolved = engine.searchable_targets(resolved, sec)?;
-            Arc::new(engine.open_search_scope(resolved)?)
+            let mut opened = engine.open_search_scope(resolved)?;
+            opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
+            Arc::new(opened)
         }
     };
     let (scope, limited_sec) = engine.scope_for_user(Arc::clone(&open_scope), sec)?;
@@ -2645,8 +2647,12 @@ pub(crate) fn run_search(
     if let Some(ref key) = request_cache_key
         && let Some(cached) = engine.get_request_cache(key)
     {
+        scope.note_request_cache(true);
         out.extend_from_slice(&cached);
         return Ok(());
+    }
+    if request_cache_key.is_some() {
+        scope.note_request_cache(false);
     }
 
     let search_started = Instant::now();
@@ -2704,8 +2710,14 @@ pub(crate) fn run_search(
     result.failures = failures;
     result.shards_total = total_shards;
     if let Some(suggest) = &parsed.suggest {
+        let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =
             engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
+        for shard in &scope.snapshot.shards {
+            shard
+                .stats
+                .on_suggest(suggest_started.elapsed(), &scope.stats_groups);
+        }
         result.suggest_json = Some(suggest_json);
         result.failures.extend(suggest_failures);
     }

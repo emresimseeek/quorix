@@ -240,6 +240,16 @@ pub(crate) async fn hot_threads(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     use std::fmt::Write as _;
+    for (name, max) in [("snapshots", 1_000u64), ("threads", 1_000)] {
+        if let Some(raw) = ctx.query.extra.get(name) {
+            let value = raw.trim().parse::<u64>().ok();
+            if !value.is_some_and(|v| (1..=max).contains(&v)) {
+                return Err(quorix_common::QuorixError::IllegalArgument {
+                    reason: format!("[{name}] must be between 1 and {max}, got [{raw}]"),
+                });
+            }
+        }
+    }
     let view = ClusterView::of(engine);
     let filter = ctx
         .matched

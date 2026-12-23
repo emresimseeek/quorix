@@ -180,7 +180,8 @@ fn need(group: &str) -> Need {
         "tasks.list" | "cat.tasks" => cluster("cluster:monitor/tasks/lists"),
         "tasks.get" => cluster("cluster:monitor/task/get"),
         "tasks.cancel" => cluster("cluster:admin/tasks/cancel"),
-        "wlm.stats" => cluster("cluster:monitor/wlm/stats"),
+        "wlm.stats" | "wlm.list_stats" => cluster("cluster:monitor/wlm/stats"),
+        "cluster.describe_settings" => cluster("cluster:monitor/state"),
         "observability.get_localstats" => cluster("cluster:monitor/observability/stats"),
 
         // Pipelines and snapshots

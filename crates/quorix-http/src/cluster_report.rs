@@ -9,9 +9,14 @@ use hyper::HeaderMap;
 use quorix_common::{ClusterNode, NodeId, ShardRouting, ShardState};
 use serde::Deserialize;
 
+use crate::cat_list::{
+    COLS_CAT_ALLOCATION, COLS_CAT_INDICES, COLS_CAT_NODES, COLS_CAT_RECOVERY, COLS_CAT_SHARDS,
+    row_of,
+};
 use crate::cluster_health::{Status, write_percent};
 use crate::cluster_view::{ClusterView, IndexView, host_of, role_letters};
 use crate::engine::SingleNodeEngine;
+use crate::host_stats::{disk_usage, file_descriptors, load_average, process_rss, total_memory};
 use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
 use crate::node_fanout::{FANOUT_TIMEOUT, get_from_nodes};
 
@@ -184,8 +189,45 @@ pub(crate) async fn gather_copy_sizes(
 
 // ----- _cat rows ----------------------------------------------------------------------------
 
-fn bytes_text(value: u64, unit: impl Fn(u64) -> String) -> String {
-    unit(value)
+/// Milliseconds since the epoch.
+pub(crate) fn now_millis() -> u64 {
+    #[cfg(miri)]
+    {
+        1_700_000_000_000
+    }
+    #[cfg(not(miri))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// Index uuid as OpenSearch prints it: 22 characters of URL-safe base64 without padding.
+pub(crate) fn uuid_base64(uuid: &quorix_common::IndexUuid) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let hex: Vec<u8> = uuid
+        .to_hyphenated_string()
+        .bytes()
+        .filter(|b| *b != b'-')
+        .collect();
+    let digit = |b: u8| char::from(b).to_digit(16).unwrap_or(0) as u8;
+    let bytes: Vec<u8> = hex
+        .chunks(2)
+        .map(|pair| digit(pair[0]) << 4 | pair.get(1).copied().map_or(0, digit))
+        .collect();
+    let mut out = String::with_capacity(22);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        let sextets = chunk.len() + 1;
+        for i in 0..sextets {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3F) as usize]));
+        }
+    }
+    out
 }
 
 /// `_cat/shards`: one row per copy; copies without a node are `UNASSIGNED`.
@@ -199,24 +241,33 @@ pub(crate) fn shard_rows(
     for index in indices {
         for routing in &index.routing {
             let node = routing.node_id.as_ref().and_then(|id| view.node(id));
-            let (docs, store) = match (&routing.node_id, routing.state) {
-                (Some(id), ShardState::Started | ShardState::Relocating) => sizes
-                    .get(&index.name, id)
-                    .map_or((String::new(), String::new()), |s| {
-                        (s.docs.to_string(), bytes_text(s.store, &unit))
-                    }),
-                _ => (String::new(), String::new()),
+            let size = match (&routing.node_id, routing.state) {
+                (Some(id), ShardState::Started | ShardState::Relocating) => {
+                    sizes.get(&index.name, id)
+                }
+                _ => None,
             };
-            rows.push(vec![
-                index.name.clone(),
-                routing.shard_id.as_u32().to_string(),
-                if routing.primary { "p" } else { "r" }.to_owned(),
-                routing.state.as_str().to_owned(),
-                docs,
-                store,
-                node.map_or_else(String::new, |n| host_of(&n.data_addr).to_owned()),
-                node.map_or_else(String::new, |n| n.name.clone()),
-            ]);
+            let mut cells = vec![
+                ("index", index.name.clone()),
+                ("shard", routing.shard_id.as_u32().to_string()),
+                ("prirep", if routing.primary { "p" } else { "r" }.to_owned()),
+                ("state", routing.state.as_str().to_owned()),
+                (
+                    "ip",
+                    node.map_or_else(String::new, |n| host_of(&n.data_addr).to_owned()),
+                ),
+                (
+                    "id",
+                    node.map_or_else(String::new, |n| n.id.as_str().to_owned()),
+                ),
+                ("node", node.map_or_else(String::new, |n| n.name.clone())),
+                ("sync_id", String::new()),
+            ];
+            if let Some(size) = size {
+                cells.push(("docs", size.docs.to_string()));
+                cells.push(("store", unit(size.store)));
+            }
+            rows.push(row_of(COLS_CAT_SHARDS, cells));
         }
     }
     rows
@@ -228,6 +279,7 @@ pub(crate) fn index_rows(
     indices: &[&IndexView],
     sizes: &CopySizes,
     health: &BTreeMap<String, Status>,
+    closed: &std::collections::BTreeSet<String>,
     unit: impl Fn(u64) -> String,
 ) -> Vec<Vec<String>> {
     indices
@@ -235,49 +287,109 @@ pub(crate) fn index_rows(
         .map(|index| {
             let primary = sizes.primary(index);
             let total = sizes.total(&index.name);
-            vec![
-                health
-                    .get(&index.name)
-                    .copied()
-                    .unwrap_or(Status::Red)
-                    .as_str()
-                    .to_owned(),
-                "open".to_owned(),
-                index.name.clone(),
-                index.uuid.to_hyphenated_string(),
-                index.number_of_shards.to_string(),
-                index.number_of_replicas.to_string(),
-                primary.docs.to_string(),
-                primary.deleted.to_string(),
-                unit(total.store),
-                unit(primary.store),
-            ]
+            if closed.contains(&index.name) {
+                return row_of(
+                    COLS_CAT_INDICES,
+                    vec![
+                        ("health", "green".to_owned()),
+                        ("status", "close".to_owned()),
+                        ("index", index.name.clone()),
+                        ("uuid", uuid_base64(&index.uuid)),
+                        ("pri", index.number_of_shards.to_string()),
+                        ("rep", index.number_of_replicas.to_string()),
+                    ],
+                );
+            }
+            let mut cells = vec![
+                (
+                    "health",
+                    health
+                        .get(&index.name)
+                        .copied()
+                        .unwrap_or(Status::Red)
+                        .as_str()
+                        .to_owned(),
+                ),
+                ("status", "open".to_owned()),
+                ("index", index.name.clone()),
+                ("uuid", uuid_base64(&index.uuid)),
+                ("pri", index.number_of_shards.to_string()),
+                ("rep", index.number_of_replicas.to_string()),
+                ("docs.count", primary.docs.to_string()),
+                ("docs.deleted", primary.deleted.to_string()),
+                ("store.size", unit(total.store)),
+                ("pri.store.size", unit(primary.store)),
+                ("dataset.size", unit(total.store)),
+            ];
+            cells.push(("creation.date", String::new()));
+            row_of(COLS_CAT_INDICES, cells)
         })
         .collect()
 }
 
-/// `_cat/nodes`: one row per node.
-pub(crate) fn node_rows(view: &ClusterView, nodes: &[Arc<ClusterNode>]) -> Vec<Vec<String>> {
+/// `_cat/nodes`: one row per node. Numbers of the machine and process are those of this node;
+/// `unit` formats sizes.
+pub(crate) fn node_rows(
+    view: &ClusterView,
+    nodes: &[Arc<ClusterNode>],
+    full_id: bool,
+    unit: impl Fn(u64) -> String,
+) -> Vec<Vec<String>> {
+    let disk = disk_usage();
+    let rss = process_rss();
+    let memory = total_memory();
+    let (fd_open, fd_max) = file_descriptors();
+    let (l1, l5, l15) = load_average();
+    let percent = |part: u64, whole: u64| part.saturating_mul(100).checked_div(whole).unwrap_or(0);
     nodes
         .iter()
         .map(|node| {
-            vec![
-                host_of(&node.data_addr).to_owned(),
-                "0".to_owned(),
-                "0".to_owned(),
-                "0".to_owned(),
-                "0.00".to_owned(),
-                "0.00".to_owned(),
-                "0.00".to_owned(),
-                role_letters(node),
-                match &view.manager {
-                    None => "x",
-                    Some(id) if *id == node.id => "*",
-                    Some(_) => "-",
-                }
-                .to_owned(),
-                node.name.clone(),
-            ]
+            let id = node.id.as_str();
+            let short: String = id.chars().take(4).collect();
+            let manager = match &view.manager {
+                None => "x",
+                Some(m) if *m == node.id => "*",
+                Some(_) => "-",
+            };
+            let port = node.data_addr.rsplit(':').next().unwrap_or("");
+            let port = if port.is_empty() { "-" } else { port };
+            let http = if node.http_addr.is_empty() {
+                format!("{}:9200", host_of(&node.data_addr))
+            } else {
+                node.http_addr.clone()
+            };
+            row_of(
+                COLS_CAT_NODES,
+                vec![
+                    ("id", if full_id { id.to_owned() } else { short }),
+                    ("ip", host_of(&node.data_addr).to_owned()),
+                    ("port", port.to_owned()),
+                    ("http_address", http),
+                    ("version", node.version.clone()),
+                    ("heap.current", unit(rss)),
+                    ("heap.percent", percent(rss, memory).to_string()),
+                    ("heap.max", unit(memory)),
+                    ("ram.current", unit(rss)),
+                    ("ram.percent", percent(rss, memory).to_string()),
+                    ("ram.max", unit(memory)),
+                    ("file_desc.current", fd_open.to_string()),
+                    ("file_desc.percent", percent(fd_open, fd_max).to_string()),
+                    ("file_desc.max", fd_max.to_string()),
+                    ("cpu", "0".to_owned()),
+                    ("load_1m", format!("{l1:.2}")),
+                    ("load_5m", format!("{l5:.2}")),
+                    ("load_15m", format!("{l15:.2}")),
+                    ("node.role", role_letters(node)),
+                    ("node.roles", node.roles.join(",")),
+                    ("cluster_manager", manager.to_owned()),
+                    ("master", manager.to_owned()),
+                    ("name", node.name.clone()),
+                    ("disk.avail", unit(disk.available)),
+                    ("disk.total", unit(disk.total)),
+                    ("disk.used", unit(disk.used())),
+                    ("disk.used_percent", disk.used_percent()),
+                ],
+            )
         })
         .collect()
 }
@@ -290,6 +402,12 @@ pub(crate) fn allocation_rows(
     unit: impl Fn(u64) -> String,
     include_unassigned: bool,
 ) -> Vec<Vec<String>> {
+    let disk = disk_usage();
+    let used = disk.used();
+    let percent = used
+        .saturating_mul(100)
+        .checked_div(disk.total)
+        .unwrap_or(0);
     let mut rows: Vec<Vec<String>> = Vec::new();
     for node in nodes {
         let copies = view
@@ -298,18 +416,20 @@ pub(crate) fn allocation_rows(
             .flat_map(|index| index.routing.iter())
             .filter(|routing| routing.node_id.as_ref() == Some(&node.id))
             .count();
-        let used = unit(sizes.store_on(&node.id));
-        rows.push(vec![
-            copies.to_string(),
-            used.clone(),
-            used,
-            unit(0),
-            unit(0),
-            "0".to_owned(),
-            host_of(&node.data_addr).to_owned(),
-            host_of(&node.data_addr).to_owned(),
-            node.name.clone(),
-        ]);
+        rows.push(row_of(
+            COLS_CAT_ALLOCATION,
+            vec![
+                ("shards", copies.to_string()),
+                ("disk.indices", unit(sizes.store_on(&node.id))),
+                ("disk.used", unit(used)),
+                ("disk.avail", unit(disk.available)),
+                ("disk.total", unit(disk.total)),
+                ("disk.percent", percent.to_string()),
+                ("host", host_of(&node.data_addr).to_owned()),
+                ("ip", host_of(&node.data_addr).to_owned()),
+                ("node", node.name.clone()),
+            ],
+        ));
     }
     if include_unassigned {
         let unassigned = view
@@ -319,17 +439,13 @@ pub(crate) fn allocation_rows(
             .filter(|routing| routing.node_id.is_none())
             .count();
         if unassigned > 0 {
-            rows.push(vec![
-                unassigned.to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                "UNASSIGNED".to_owned(),
-            ]);
+            rows.push(row_of(
+                COLS_CAT_ALLOCATION,
+                vec![
+                    ("shards", unassigned.to_string()),
+                    ("node", "UNASSIGNED".to_owned()),
+                ],
+            ));
         }
     }
     rows
@@ -341,6 +457,7 @@ pub(crate) fn recovery_rows(
     indices: &[&IndexView],
     sizes: &CopySizes,
     active_only: bool,
+    closed: &std::collections::BTreeSet<String>,
     unit: impl Fn(u64) -> String,
     time: &str,
 ) -> Vec<Vec<String>> {
@@ -359,46 +476,75 @@ pub(crate) fn recovery_rows(
             if active_only && done {
                 continue;
             }
-            let bytes = unit(sizes.get(&index.name, &target.id).map_or(0, |s| s.store));
             let (kind, source_host, source_node) = match (routing.primary, primary_node) {
                 (false, Some(source)) => (
                     "peer",
                     host_of(&source.data_addr).to_owned(),
                     source.name.clone(),
                 ),
-                _ => ("existing_store", "n/a".to_owned(), "n/a".to_owned()),
+                _ if closed.contains(&index.name) => {
+                    ("existing_store", "n/a".to_owned(), "n/a".to_owned())
+                }
+                _ => ("empty_store", "n/a".to_owned(), "n/a".to_owned()),
             };
-            let percent = if done { "100.0%" } else { "0.0%" };
-            rows.push(vec![
-                index.name.clone(),
-                routing.shard_id.as_u32().to_string(),
-                time.to_owned(),
-                kind.to_owned(),
-                if done { "done" } else { "index" }.to_owned(),
-                source_host,
-                source_node,
-                host_of(&target.data_addr).to_owned(),
-                target.name.clone(),
-                "n/a".to_owned(),
-                "n/a".to_owned(),
-                "0".to_owned(),
-                "0".to_owned(),
-                "100.0%".to_owned(),
-                "0".to_owned(),
-                bytes.clone(),
-                if done { bytes.clone() } else { unit(0) },
-                percent.to_owned(),
-                bytes,
-                "0".to_owned(),
-                "0".to_owned(),
-                "100.0%".to_owned(),
-            ]);
+            // A new primary starts from nothing: no files or bytes are copied.
+            let empty = kind == "empty_store";
+            let bytes = unit(if empty {
+                0
+            } else {
+                sizes.get(&index.name, &target.id).map_or(0, |s| s.store)
+            });
+            let percent = if done && !empty { "100.0%" } else { "0.0%" };
+            let started = creation_millis(view, index);
+            rows.push(row_of(
+                COLS_CAT_RECOVERY,
+                vec![
+                    ("index", index.name.clone()),
+                    ("shard", routing.shard_id.as_u32().to_string()),
+                    ("time", time.to_owned()),
+                    ("type", kind.to_owned()),
+                    ("stage", if done { "done" } else { "index" }.to_owned()),
+                    ("source_host", source_host),
+                    ("source_node", source_node),
+                    ("target_host", host_of(&target.data_addr).to_owned()),
+                    ("target_node", target.name.clone()),
+                    ("repository", "n/a".to_owned()),
+                    ("snapshot", "n/a".to_owned()),
+                    ("files", "0".to_owned()),
+                    ("files_recovered", "0".to_owned()),
+                    ("files_percent", percent.to_owned()),
+                    ("start_time", crate::cluster_alloc_handler::iso_utc(started)),
+                    ("start_time_millis", started.to_string()),
+                    ("stop_time", crate::cluster_alloc_handler::iso_utc(started)),
+                    ("stop_time_millis", started.to_string()),
+                    ("files_total", "0".to_owned()),
+                    ("bytes", bytes.clone()),
+                    (
+                        "bytes_recovered",
+                        if done { bytes.clone() } else { unit(0) },
+                    ),
+                    ("bytes_percent", percent.to_owned()),
+                    ("bytes_total", bytes),
+                    ("translog_ops", "0".to_owned()),
+                    ("translog_ops_recovered", "0".to_owned()),
+                    ("translog_ops_percent", "100.0%".to_owned()),
+                ],
+            ));
         }
     }
     rows
 }
 
 // ----- _cluster/state -----------------------------------------------------------------------
+
+/// Time the index was created, in milliseconds since the epoch; the start of its first recovery.
+pub(crate) fn creation_millis(view: &ClusterView, index: &IndexView) -> u64 {
+    view.state
+        .index_by_uuid(&index.uuid)
+        .and_then(|meta| meta.settings.extra.get("index.creation_date"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
 
 /// Identifier of one copy, stable while the copy stays on its node.
 pub(crate) fn allocation_id(index: &IndexView, shard: u32, node: &NodeId) -> String {
@@ -832,6 +978,9 @@ mod tests {
         let rows = allocation_rows(&view, view.nodes(), &sizes, |b| b.to_string(), true);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "2");
-        assert_eq!(node_rows(&view, view.nodes())[0][8], "*");
+        assert_eq!(
+            node_rows(&view, view.nodes(), false, |b| b.to_string())[0][8],
+            "*"
+        );
     }
 }

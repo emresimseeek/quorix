@@ -17,7 +17,7 @@ use crate::cat_list::{
     COLS_CAT_INDICES, COLS_CAT_PIT_SEGMENTS, COLS_CAT_REPOSITORIES, COLS_CAT_SEGMENT_REPLICATION,
     COLS_CAT_SEGMENTS, COLS_CAT_SHARDS, COLS_CAT_SNAPSHOTS, COLS_CAT_TASKS, COLS_CAT_TEMPLATES,
     LIST_HELP_PATHS, RenderedTable, TabularOptions, format_bytes, format_time_ms,
-    matches_any_pattern, paginate_cursor_rows, render_list_page, render_table,
+    matches_any_pattern, paginate_cursor_rows, render_list_page, render_table, row_of,
 };
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
@@ -122,12 +122,29 @@ pub async fn dispatch_cat_or_list_with_security(
         }
         "cat.plugins" => cat_cluster::cat_plugins(engine, &opts, sec),
         "cat.recovery" => cat_cluster::cat_recovery(engine, ctx, &opts, sec).await,
-        "cat.repositories" => render_table(COLS_CAT_REPOSITORIES, Vec::new(), &opts, sec, None),
+        "cat.repositories" => {
+            let rows = engine
+                .snapshot_engine()
+                .repositories()
+                .list()
+                .into_iter()
+                .map(|repo| {
+                    row_of(
+                        COLS_CAT_REPOSITORIES,
+                        vec![
+                            ("id", repo.name.clone()),
+                            ("type", repo.repo_type.as_str().to_owned()),
+                        ],
+                    )
+                })
+                .collect();
+            render_table(COLS_CAT_REPOSITORIES, rows, &opts, sec, None)
+        }
         "cat.segment_replication" => op_cat_segment_replication(engine, ctx, &opts, sec).await,
         "cat.segments" => op_cat_segments(engine, ctx, &opts, sec).await,
         "cat.shards" => op_cat_shards(engine, ctx, &opts, sec).await,
-        "cat.snapshots" => render_table(COLS_CAT_SNAPSHOTS, Vec::new(), &opts, sec, None),
-        "cat.tasks" => render_table(COLS_CAT_TASKS, Vec::new(), &opts, sec, None),
+        "cat.snapshots" => op_cat_snapshots(engine, ctx, &opts, sec).await,
+        "cat.tasks" => op_cat_tasks(engine, ctx, &opts, sec),
         "cat.templates" => op_cat_templates(engine, ctx, &opts, sec).await,
         "cat.thread_pool" => cat_cluster::cat_thread_pool(engine, ctx, &opts, sec).await,
         "list.help" => op_list_help(&opts),
@@ -289,28 +306,31 @@ async fn op_cat_fielddata(
     let engine = Arc::clone(engine);
     let rows = blocking(move || {
         let targets = engine.resolve_indices(None, false, true)?;
-        let mut seen = std::collections::BTreeSet::new();
+        // Only fields a sort, aggregation or script loaded into field data are listed.
+        let mut loaded: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for name in targets {
             if !engine.may_search(&user, &name) {
                 continue;
             }
-            let meta = engine.get_index_metadata(&name)?;
-            for field_name in engine.visible_mapping(&user, &meta).fields.keys() {
-                if matches_any_pattern(field_name, fields_filter.as_deref()) {
-                    seen.insert(field_name.clone());
+            let Ok(data) = engine.stats_data(&name, true) else {
+                continue;
+            };
+            for (field, bytes) in data.fielddata {
+                if matches_any_pattern(&field, fields_filter.as_deref()) {
+                    *loaded.entry(field).or_default() += bytes;
                 }
             }
         }
-        Ok(seen
+        Ok(loaded
             .into_iter()
-            .map(|field| {
+            .map(|(field, bytes)| {
                 vec![
                     node_id.clone(),
                     node_host.clone(),
                     node_host.clone(),
                     node_name.clone(),
-                    field.to_owned(),
-                    format_bytes(0, byte_unit),
+                    field,
+                    format_bytes(bytes, byte_unit),
                 ]
             })
             .collect())
@@ -332,24 +352,52 @@ async fn op_cat_segment_replication(
     let byte_unit = opts.bytes;
     let time_unit = opts.time;
     let engine = Arc::clone(engine);
-    let targets = blocking(move || engine.resolve_indices(expr.as_deref(), false, true)).await?;
+    let detailed = ctx
+        .query
+        .extra
+        .get("detailed")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    let columns = if detailed {
+        COLS_CAT_SEGMENT_REPLICATION
+    } else {
+        &COLS_CAT_SEGMENT_REPLICATION[..8]
+    };
+    // Only indices that replicate by segments have a lag to report.
+    let targets = blocking(move || {
+        let names = engine.resolve_indices(expr.as_deref(), false, true)?;
+        let state = engine.metadata_store().current_state();
+        Ok(names
+            .into_iter()
+            .filter(|name| {
+                state.index_by_name(name).is_some_and(|meta| {
+                    meta.settings
+                        .extra
+                        .get("index.replication.type")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("segment"))
+                })
+            })
+            .collect::<Vec<_>>())
+    })
+    .await?;
     let rows = targets
         .into_iter()
         .map(|name| {
-            vec![
-                "0".to_owned(),
-                name,
-                node_name.clone(),
-                node_host.clone(),
-                "0".to_owned(),
-                format_bytes(0, byte_unit),
-                format_time_ms(0, time_unit),
-                format_time_ms(0, time_unit),
-                "0".to_owned(),
-            ]
+            row_of(
+                columns,
+                vec![
+                    ("shardId", format!("[{name}][0]")),
+                    ("target_node", node_name.clone()),
+                    ("target_host", node_host.clone()),
+                    ("checkpoints_behind", "0".to_owned()),
+                    ("bytes_behind", format_bytes(0, byte_unit)),
+                    ("current_lag", format_time_ms(0, time_unit)),
+                    ("last_completed_lag", format_time_ms(0, time_unit)),
+                    ("rejected_requests", "0".to_owned()),
+                ],
+            )
         })
         .collect();
-    render_table(COLS_CAT_SEGMENT_REPLICATION, rows, opts, sec, Some("index"))
+    render_table(columns, rows, opts, sec, Some("index"))
 }
 
 async fn op_cat_segments(
@@ -362,9 +410,27 @@ async fn op_cat_segments(
     let byte_unit = opts.bytes;
     let view = crate::cluster_view::ClusterView::of(engine);
     let local_ip = crate::cluster_view::host_of(&view.local.data_addr).to_owned();
+    let local_id = view.local.id.as_str().to_owned();
     let engine = Arc::clone(engine);
     let items = blocking(move || {
-        let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+        let targets = match expr.as_deref() {
+            Some(_) => {
+                engine
+                    .resolve_search_targets(expr.as_deref(), false, true)?
+                    .indices
+            }
+            None => engine
+                .resolve_indices(None, false, true)?
+                .into_iter()
+                .filter(|name| {
+                    engine
+                        .metadata_store()
+                        .current_state()
+                        .index_by_name(name)
+                        .is_none_or(|m| !crate::indices_ops::is_index_closed(m))
+                })
+                .collect(),
+        };
         let mut out = Vec::new();
         for name in targets {
             for seg in engine.segment_rows(&name)? {
@@ -386,25 +452,176 @@ async fn op_cat_segments(
             } else {
                 "r"
             };
-            vec![
-                name,
-                "0".to_owned(),
-                prirep.to_owned(),
-                local_ip.clone(),
-                format!("_{}", seg.generation),
-                "0".to_owned(),
-                seg.docs_count.to_string(),
-                seg.docs_deleted.to_string(),
-                format_bytes(seg.size_bytes, byte_unit),
-                format_bytes(0, byte_unit),
-                seg.compound.to_string(),
-                seg.search.to_string(),
-                "10.6.0".to_owned(),
-                "true".to_owned(),
-            ]
+            row_of(
+                COLS_CAT_SEGMENTS,
+                vec![
+                    ("index", name),
+                    ("shard", "0".to_owned()),
+                    ("prirep", prirep.to_owned()),
+                    ("ip", local_ip.clone()),
+                    ("id", local_id.clone()),
+                    ("segment", format!("_{}", seg.generation)),
+                    ("generation", seg.generation.to_string()),
+                    ("docs.count", seg.docs_count.to_string()),
+                    ("docs.deleted", seg.docs_deleted.to_string()),
+                    ("size", format_bytes(seg.size_bytes, byte_unit)),
+                    ("size.memory", "0".to_owned()),
+                    ("committed", seg.compound.to_string()),
+                    ("searchable", seg.search.to_string()),
+                    ("version", "10.6.0".to_owned()),
+                    ("compound", "true".to_owned()),
+                ],
+            )
         })
         .collect();
     render_table(COLS_CAT_SEGMENTS, rows, opts, sec, Some("index"))
+}
+
+fn op_cat_tasks(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let local = engine.local_node();
+    let host = crate::cluster_view::host_of(&local.data_addr).to_owned();
+    let port = match local.data_addr.rsplit(':').next() {
+        Some(p) if !p.is_empty() => p.to_owned(),
+        _ => "-".to_owned(),
+    };
+    let detailed = ctx
+        .query
+        .extra
+        .get("detailed")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    // The description and the resource statistics are columns of the detailed table only.
+    let columns = if detailed {
+        COLS_CAT_TASKS
+    } else {
+        &COLS_CAT_TASKS[..COLS_CAT_TASKS.len() - 2]
+    };
+    let rows = crate::tasks_api::current_tasks(ctx)?
+        .into_iter()
+        .map(|task| {
+            let start = task.start_time_in_millis;
+            row_of(
+                columns,
+                vec![
+                    ("id", task.id.to_string()),
+                    ("action", task.action.clone()),
+                    ("task_id", task.task_id()),
+                    (
+                        "parent_task_id",
+                        task.parent_task_id
+                            .clone()
+                            .unwrap_or_else(|| "-".to_owned()),
+                    ),
+                    ("type", task.task_type.clone()),
+                    ("start_time", start.to_string()),
+                    ("timestamp", format_hms_utc(start / 1_000)),
+                    ("running_time_ns", task.running_time_in_nanos.to_string()),
+                    (
+                        "running_time",
+                        crate::cat_list::format_time_nanos(task.running_time_in_nanos, opts.time),
+                    ),
+                    ("node_id", local.id.as_str().to_owned()),
+                    ("ip", host.clone()),
+                    ("port", port.clone()),
+                    ("node", local.name.clone()),
+                    ("version", local.version.clone()),
+                    (
+                        "x_opaque_id",
+                        task.headers
+                            .get("X-Opaque-Id")
+                            .cloned()
+                            .unwrap_or_else(|| "-".to_owned()),
+                    ),
+                    (
+                        "description",
+                        if detailed {
+                            task.description.clone().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    ("resource_stats", String::new()),
+                ],
+            )
+        })
+        .collect();
+    let mut opts = opts.clone();
+    if detailed && opts.headers.is_none() {
+        let mut names: Vec<String> = COLS_CAT_TASKS
+            .iter()
+            .filter(|c| c.default_visible)
+            .map(|c| c.name.to_owned())
+            .collect();
+        names.push("description".to_owned());
+        opts.headers = Some(names);
+    }
+    render_table(columns, rows, &opts, sec, None)
+}
+
+async fn op_cat_snapshots(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let snapshots = engine.snapshot_engine();
+    let ignore_unavailable = ctx
+        .query
+        .extra
+        .get("ignore_unavailable")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    let repos: Vec<String> = match ctx.matched.param("repository") {
+        Some(raw) if raw != "_all" => raw.split(',').map(str::to_owned).collect(),
+        _ => snapshots
+            .repositories()
+            .list()
+            .into_iter()
+            .map(|r| r.name)
+            .collect(),
+    };
+    let mut rows = Vec::new();
+    for repo in repos {
+        let found = match snapshots.get_snapshots(&repo, "_all").await {
+            Ok(found) => found,
+            Err(_) if ignore_unavailable => continue,
+            Err(err) => {
+                return Err(QuorixError::ResourceNotFound {
+                    resource_type: "repository".to_owned(),
+                    resource_id: repo.clone(),
+                    reason: err.to_string(),
+                });
+            }
+        };
+        for snap in found {
+            let start = snap.start_time_in_millis / 1_000;
+            let end = snap.end_time_in_millis / 1_000;
+            let took = snap
+                .end_time_in_millis
+                .saturating_sub(snap.start_time_in_millis);
+            rows.push(row_of(
+                COLS_CAT_SNAPSHOTS,
+                vec![
+                    ("id", snap.snapshot.clone()),
+                    ("status", snap.state.as_str().to_owned()),
+                    ("start_epoch", start.to_string()),
+                    ("start_time", format_hms_utc(start)),
+                    ("end_epoch", end.to_string()),
+                    ("end_time", format_hms_utc(end)),
+                    ("duration", crate::cat_list::format_time_ms(took, opts.time)),
+                    ("indices", snap.indices.len().to_string()),
+                    ("successful_shards", snap.successful_shards.to_string()),
+                    ("failed_shards", snap.failed_shards.to_string()),
+                    ("total_shards", snap.total_shards.to_string()),
+                    ("reason", snap.failures.join(", ")),
+                ],
+            ));
+        }
+    }
+    render_table(COLS_CAT_SNAPSHOTS, rows, opts, sec, None)
 }
 
 async fn op_cat_templates(
@@ -439,7 +656,7 @@ async fn op_cat_templates(
                 format!("[{}]", tpl.index_patterns.join(", ")),
                 tpl.order.to_string(),
                 tpl.version.map_or_else(String::new, |v| v.to_string()),
-                "[]".to_owned(),
+                String::new(),
             ]);
         }
         out.sort_by(|a, b| a[0].cmp(&b[0]));

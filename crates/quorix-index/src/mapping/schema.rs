@@ -54,6 +54,8 @@ pub const TERM_VECTOR_VALUES: [&str; 7] = [
 ];
 /// Reserved meta key for `search_analyzer`.
 pub const FIELD_META_SEARCH_ANALYZER: &str = "__quorix_search_analyzer";
+/// Reserved meta key for `search_quote_analyzer`.
+pub const FIELD_META_SEARCH_QUOTE_ANALYZER: &str = "__quorix_search_quote_analyzer";
 /// Reserved meta key for `derived` field type name.
 pub const FIELD_META_DERIVED_TYPE: &str = "__quorix_derived_type";
 /// Reserved meta key for `derived` script language.
@@ -218,6 +220,16 @@ pub fn field_search_analyzer(field: &FieldMapping) -> Option<&str> {
         .meta
         .as_ref()
         .and_then(|m| m.get(FIELD_META_SEARCH_ANALYZER))
+        .map(String::as_str)
+}
+
+/// Returns the configured `search_quote_analyzer` name for `field`, if any.
+#[must_use]
+pub fn field_search_quote_analyzer(field: &FieldMapping) -> Option<&str> {
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(FIELD_META_SEARCH_QUOTE_ANALYZER))
         .map(String::as_str)
 }
 
@@ -669,6 +681,8 @@ struct RawFieldDef {
     #[serde(default)]
     search_analyzer: Option<String>,
     #[serde(default)]
+    search_quote_analyzer: Option<String>,
+    #[serde(default)]
     coerce: Option<bool>,
     #[serde(default)]
     ignore_malformed: Option<bool>,
@@ -872,6 +886,8 @@ struct RenderedFieldDef<'a> {
     date_format: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     search_analyzer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_quote_analyzer: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coerce: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1333,6 +1349,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             term_vector: None,
             date_format: None,
             search_analyzer: None,
+            search_quote_analyzer: None,
             coerce: None,
             ignore_malformed: None,
             scaling_factor: None,
@@ -1454,6 +1471,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         term_vector: field_term_vector(field),
         date_format: field_date_format(field),
         search_analyzer: field_search_analyzer(field),
+        search_quote_analyzer: field_search_quote_analyzer(field),
         coerce: field.coerce,
         ignore_malformed: field.ignore_malformed,
         scaling_factor: field.scaling_factor,
@@ -1933,6 +1951,11 @@ fn build_field_mapping(
             FIELD_META_SEARCH_ANALYZER,
         ),
         (
+            "search_quote_analyzer",
+            raw.search_quote_analyzer.as_deref(),
+            FIELD_META_SEARCH_QUOTE_ANALYZER,
+        ),
+        (
             "positive_score_impact",
             raw.positive_score_impact
                 .map(|v| if v { "true" } else { "false" }),
@@ -2211,6 +2234,7 @@ fn validate_field_parameters(
             (raw.term_vector.is_some(), "term_vector"),
             (raw.format.is_some(), "format"),
             (raw.search_analyzer.is_some(), "search_analyzer"),
+            (raw.search_quote_analyzer.is_some(), "search_quote_analyzer"),
             (raw.coerce.is_some(), "coerce"),
             (raw.ignore_malformed.is_some(), "ignore_malformed"),
             (raw.fields.is_some(), "fields"),
@@ -2434,6 +2458,20 @@ fn validate_field_parameters(
                 format!("search_analyzer name on field [{full_path}] must not be empty"),
             ));
         }
+    }
+
+    if raw.search_quote_analyzer.is_some()
+        && !matches!(
+            field_type,
+            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+        )
+    {
+        return Err(mapper_err(
+            index_name,
+            format!(
+                "mapping parameter [search_quote_analyzer] is only allowed on text fields, not [{field_type}] field [{full_path}]"
+            ),
+        ));
     }
 
     if field_type == FieldType::ScaledFloat {

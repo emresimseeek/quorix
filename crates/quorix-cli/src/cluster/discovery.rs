@@ -460,6 +460,7 @@ pub fn same_description(a: &ClusterNode, b: &ClusterNode) -> bool {
         && a.http_addr == b.http_addr
         && a.roles == b.roles
         && a.version == b.version
+        && a.attributes == b.attributes
 }
 
 #[cfg(test)]

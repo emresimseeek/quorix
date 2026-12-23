@@ -123,11 +123,11 @@ const fn hex_digit(byte: u8) -> Option<u8> {
 }
 
 /// Parsed global OpenSearch REST query parameters and `X-Opaque-Id` header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalQueryParams {
     /// Pretty-print JSON responses (`?pretty` or `?pretty=true`).
     pub pretty: bool,
-    /// Return human-readable statistical fields (`default: true`).
+    /// Return human-readable statistical fields (`?human`; off unless asked, as in OpenSearch).
     pub human: bool,
     /// Optional `filter_path` include/exclude patterns.
     pub filter_path: Option<Vec<String>>,
@@ -143,22 +143,6 @@ pub struct GlobalQueryParams {
     pub opaque_id: Option<String>,
     /// Remaining endpoint-specific query parameters.
     pub extra: BTreeMap<String, String>,
-}
-
-impl Default for GlobalQueryParams {
-    fn default() -> Self {
-        Self {
-            pretty: false,
-            human: true,
-            filter_path: None,
-            error_trace: false,
-            format: None,
-            source: None,
-            source_content_type: None,
-            opaque_id: None,
-            extra: BTreeMap::new(),
-        }
-    }
 }
 
 impl GlobalQueryParams {
@@ -656,7 +640,7 @@ mod tests {
 
         let defaults = GlobalQueryParams::default();
         assert!(!defaults.pretty);
-        assert!(defaults.human);
+        assert!(!defaults.human);
         assert!(!defaults.error_trace);
 
         assert!(GlobalQueryParams::parse_query_string("pretty=maybe").is_err());

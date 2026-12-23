@@ -52,6 +52,49 @@ const WLM_NODE_STATS_ROUTE: RouteDef = RouteDef {
     param_names: &["node_id"],
 };
 
+const WLM_LIST_ROUTE: RouteDef = RouteDef {
+    id: u16::MAX - 2,
+    method: HttpMethod::Get,
+    path_template: "/_list/wlm_stats",
+    namespace: "wlm",
+    operation_id: "wlm.list_stats.0",
+    operation_group: "wlm.list_stats",
+    tier: 4,
+    param_names: &[],
+};
+
+const DESCRIBE_SETTINGS_ROUTE: RouteDef = RouteDef {
+    id: u16::MAX - 3,
+    method: HttpMethod::Get,
+    path_template: "/_cluster/settings/_describe",
+    namespace: "cluster",
+    operation_id: "cluster.describe_settings.0",
+    operation_group: "cluster.describe_settings",
+    tier: 4,
+    param_names: &[],
+};
+
+/// Routes the pinned OpenAPI table has no entry for and that its wildcard paths would swallow:
+/// they are tried before the table.
+#[must_use]
+pub fn match_priority_route(method: HttpMethod, path: &str) -> Option<MatchedRoute> {
+    if method != HttpMethod::Get {
+        return None;
+    }
+    let route = match path {
+        "/_list/wlm_stats" => &WLM_LIST_ROUTE,
+        "/_cluster/settings/_describe" => &DESCRIBE_SETTINGS_ROUTE,
+        _ => return None,
+    };
+    Some(MatchedRoute {
+        route,
+        params: Vec::new(),
+        allowed_methods: MethodMask::GET,
+        is_cors_preflight: false,
+        is_implicit_head: false,
+    })
+}
+
 /// Matches `GET /_wlm/stats` and `GET /_wlm/{node_id}/stats` as fallback routes after the
 /// static OpenAPI DFA fails to resolve the path.
 #[must_use]
@@ -320,6 +363,8 @@ pub(crate) fn dispatch_cluster_extra(
         "wlm.update_query_group" => Some(op_update_query_group(engine, ctx)),
         "wlm.delete_query_group" => Some(op_delete_query_group(engine, ctx)),
         "wlm.stats" => Some(op_wlm_stats(engine, info, ctx)),
+        "wlm.list_stats" => Some(op_wlm_list_stats(engine, ctx)),
+        "cluster.describe_settings" => Some(op_describe_settings(ctx)),
         _ => None,
     }
 }
@@ -430,7 +475,7 @@ fn op_cluster_state(
     let mut selected_indices: Vec<(String, std::sync::Arc<quorix_common::IndexMetadata>)> =
         Vec::new();
     for (name, uuid) in state.indices_by_name.iter() {
-        if index_selected(name)
+        if index_selected(name.as_str())
             && let Some(meta) = state.index_by_uuid(uuid)
         {
             selected_indices.push((name.to_owned(), std::sync::Arc::clone(meta)));
@@ -473,32 +518,54 @@ fn op_cluster_state(
     if want("metadata") {
         out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
         write_json_str(&mut out, &uuid);
-        out.extend_from_slice(b",\"templates\":{},\"indices\":{");
+        out.extend_from_slice(b",\"cluster_coordination\":{\"term\":1,\"last_committed_config\":[],\"last_accepted_config\":[],\"voting_config_exclusions\":[");
+        for (i, entry) in engine
+            .cluster_admin()
+            .voting_config_exclusions()
+            .iter()
+            .enumerate()
+        {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"node_id\":");
+            write_json_str(&mut out, entry.node_id.as_deref().unwrap_or("_absent_"));
+            out.extend_from_slice(b",\"node_name\":");
+            write_json_str(&mut out, entry.node_name.as_deref().unwrap_or("_absent_"));
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]},\"templates\":{},\"indices\":{");
         for (i, (name, meta)) in selected_indices.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
             write_key(&mut out, name);
-            out.extend_from_slice(b"{\"version\":1,\"routing_num_shards\":");
-            write_u64(&mut out, u64::from(meta.settings.routing_num_shards));
-            out.extend_from_slice(if crate::indices_ops::is_index_closed(meta) {
-                b",\"state\":\"close\",\"settings\":{\"index\":{\"number_of_shards\":".as_slice()
-            } else {
-                b",\"state\":\"open\",\"settings\":{\"index\":{\"number_of_shards\":".as_slice()
-            });
-            write_u64(&mut out, u64::from(meta.settings.number_of_shards));
-            out.extend_from_slice(b",\"number_of_replicas\":");
-            write_u64(&mut out, u64::from(meta.settings.number_of_replicas));
-            out.extend_from_slice(b",\"uuid\":");
-            write_json_str(&mut out, &meta.uuid.to_string());
-            out.extend_from_slice(b"}},\"routing_num_shards\":");
+            out.extend_from_slice(
+                b"{\"version\":1,\"mapping_version\":1,\"settings_version\":1,\"aliases_version\":1,\"routing_num_shards\":",
+            );
             write_u64(&mut out, u64::from(routing_num_shards(&meta.settings)));
+            out.extend_from_slice(b",\"state\":");
+            let closed = crate::indices_ops::is_index_closed(meta);
+            write_json_str(&mut out, if closed { "close" } else { "open" });
+            out.extend_from_slice(b",\"settings\":");
+            crate::admin_handler::write_settings_map(
+                &mut out,
+                &crate::admin_handler::index_settings_to_dotted(meta),
+                false,
+            );
             out.extend_from_slice(b",\"mappings\":");
             let sec = &ctx.security_context;
             if engine.may_search(sec, name) {
                 let mapping = engine.visible_mapping(sec, meta);
                 let mapping_json = quorix_index::render_mapping_json(&mapping)?;
-                out.extend_from_slice(mapping_json.as_bytes());
+                // OpenSearch keeps the mapping below its type name `_doc`.
+                if mapping_json == "{}" {
+                    out.extend_from_slice(b"{}");
+                } else {
+                    out.extend_from_slice(b"{\"_doc\":");
+                    out.extend_from_slice(mapping_json.as_bytes());
+                    out.push(b'}');
+                }
             } else {
                 out.extend_from_slice(b"{}");
             }
@@ -575,7 +642,16 @@ fn op_post_voting_config_exclusions(
             .unwrap_or_default()
     };
     let node_ids = split("node_ids");
-    let node_names = split("node_names");
+    let mut node_names = split("node_names");
+    node_names.extend(split("node_name"));
+    let given = [!node_ids.is_empty(), !node_names.is_empty()];
+    let singular = ctx.query.extra.contains_key("node_name");
+    let plural = ctx.query.extra.contains_key("node_names");
+    if given.iter().filter(|g| **g).count() != 1 || (singular && plural) {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Please set node identifiers correctly. One and only one of [node_name], [node_names] and [node_ids] has to be set".to_owned(),
+        });
+    }
     engine
         .cluster_admin()
         .add_voting_exclusions(&node_ids, &node_names)?;
@@ -781,9 +857,8 @@ fn op_reload_secure_settings(
         let _doc = parse_document_dedup(trimmed, &mut pool)?;
     }
     let node_filter = ctx.matched.param("node_id");
-    let total = crate::cluster_view::ClusterView::of(engine)
-        .resolve_nodes(node_filter)
-        .len() as u64;
+    let nodes = crate::cluster_view::ClusterView::of(engine).resolve_nodes(node_filter);
+    let total = nodes.len() as u64;
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(b"{\"_nodes\":{\"total\":");
     write_u64(&mut out, total);
@@ -791,7 +866,17 @@ fn op_reload_secure_settings(
     write_u64(&mut out, total);
     out.extend_from_slice(b",\"failed\":0},\"cluster_name\":");
     write_json_str(&mut out, &info.cluster_name);
-    out.extend_from_slice(b",\"node_results\":{}}");
+    out.extend_from_slice(b",\"nodes\":{");
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_key(&mut out, node.id.as_str());
+        out.extend_from_slice(b"{\"name\":");
+        write_json_str(&mut out, &node.name);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"}}");
     Ok(ok_json(StatusCode::OK, out))
 }
 
@@ -1313,6 +1398,171 @@ fn op_wlm_stats(
     }
     out.extend_from_slice(b"]}]}");
     Ok(ok_json(StatusCode::OK, out))
+}
+
+/// `GET /_cluster/settings/_describe?settings=a,b.*`.
+fn op_describe_settings(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+    let Some(selectors) = ctx
+        .query
+        .extra
+        .get("settings")
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(QuorixError::IllegalArgument {
+            reason: "the [settings] parameter is required".to_owned(),
+        });
+    };
+    let described = crate::cluster_settings::describe(selectors)?;
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"settings\":{");
+    for (i, item) in described.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_key(&mut out, &item.key);
+        out.extend_from_slice(b"{\"dynamic\":");
+        write_bool(&mut out, item.dynamic);
+        if let Some(default) = item.default {
+            out.extend_from_slice(b",\"default\":");
+            write_json_str(&mut out, default);
+        }
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"}}");
+    Ok(ok_json(StatusCode::OK, out))
+}
+
+const WLM_LIST_HEADERS: [&str; 9] = [
+    "NODE_ID",
+    "WORKLOAD_GROUP_ID",
+    "TOTAL_COMPLETIONS",
+    "TOTAL_REJECTIONS",
+    "TOTAL_CANCELLATIONS",
+    "TOTAL_THROTTLED",
+    "TOTAL_WOULD_THROTTLE",
+    "CPU_USAGE",
+    "MEMORY_USAGE",
+];
+const WLM_LIST_MAX_SIZE: usize = 100;
+const WLM_LIST_DEFAULT_SIZE: usize = 10;
+
+/// `GET /_list/wlm_stats`: one row per workload group, paged.
+fn op_wlm_list_stats(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+    let params = &ctx.query.extra;
+    let sort = params.get("sort").map_or("node_id", String::as_str);
+    if !matches!(sort, "node_id" | "workload_group") {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Invalid value for 'sort'. Allowed: 'node_id', 'workload_group'".to_owned(),
+        });
+    }
+    let descending = match params.get("order").map_or("asc", String::as_str) {
+        "asc" => false,
+        "desc" => true,
+        _ => {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Invalid value for 'order'. Allowed: 'asc', 'desc'".to_owned(),
+            });
+        }
+    };
+    let size = match params.get("size") {
+        None => WLM_LIST_DEFAULT_SIZE,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if (1..=WLM_LIST_MAX_SIZE).contains(&n) => n,
+            _ => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Invalid value for 'size'. Allowed range: 1 to 100".to_owned(),
+                });
+            }
+        },
+    };
+    let offset = match params.get("next_token").filter(|t| !t.is_empty()) {
+        None => 0,
+        Some(token) => match token
+            .strip_prefix("wlm-")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            Some(n) => n,
+            None => {
+                let body = br#"{"error":"Pagination state has changed (e.g., new workload groups added or removed). Please restart pagination from the beginning by omitting the 'next_token' parameter.","details":"Invalid pagination token format"}"#;
+                return Ok(ok_json(StatusCode::BAD_REQUEST, body.to_vec()));
+            }
+        },
+    };
+    let local = engine.local_node();
+    let stats: WlmNodeStats = engine.wlm().node_stats(local.id.as_str());
+    let mut rows: Vec<[String; 9]> = vec![[
+        stats.node_id.clone(),
+        "DEFAULT_WORKLOAD_GROUP".to_owned(),
+        "0".to_owned(),
+        "0".to_owned(),
+        "0".to_owned(),
+        "0".to_owned(),
+        "0".to_owned(),
+        "0.0".to_owned(),
+        "0.0".to_owned(),
+    ]];
+    for group in &stats.query_groups {
+        rows.push([
+            stats.node_id.clone(),
+            group.query_group_id.clone(),
+            group.total_completions.to_string(),
+            group.total_rejections.to_string(),
+            group.total_cancellations.to_string(),
+            "0".to_owned(),
+            "0".to_owned(),
+            format!("{:?}", group.current_usage.cpu),
+            format!("{:?}", group.current_usage.memory),
+        ]);
+    }
+    let key = if sort == "node_id" { 0 } else { 1 };
+    rows.sort_by(|a, b| a[key].cmp(&b[key]).then_with(|| a[1].cmp(&b[1])));
+    if descending {
+        rows.reverse();
+    }
+    let end = (offset + size).min(rows.len());
+    let page = rows.get(offset.min(end)..end).unwrap_or_default();
+    let mut lines: Vec<[String; 9]> = Vec::new();
+    if params.get("v").is_some_and(|v| v.is_empty() || v == "true") {
+        lines.push(WLM_LIST_HEADERS.map(str::to_owned));
+    }
+    lines.extend(page.iter().cloned());
+    let next = (end < rows.len()).then(|| format!("wlm-{end}"));
+    if next.is_none() {
+        let mut footer: [String; 9] = std::array::from_fn(|_| "-".to_owned());
+        footer[0] = "No more pages available".to_owned();
+        lines.push(footer);
+    }
+    let widths: Vec<usize> = (0..9)
+        .map(|c| {
+            lines
+                .iter()
+                .map(|l| l[c].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut text = String::new();
+    for line in &lines {
+        for (c, cell) in line.iter().enumerate() {
+            if c > 0 {
+                text.push_str(" | ");
+            }
+            text.push_str(cell);
+            if c < 8 {
+                text.extend(std::iter::repeat_n(' ', widths[c] - cell.chars().count()));
+            }
+        }
+        text.push('\n');
+    }
+    if let Some(token) = next {
+        text.push_str(&format!("next_token: {token}\n"));
+    }
+    let mut resp = ok_json(StatusCode::OK, text.into_bytes());
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain; charset=UTF-8"),
+    );
+    Ok(resp)
 }
 
 // Silence unused-import warnings for helpers retained for parity with neighboring modules.

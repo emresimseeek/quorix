@@ -1157,6 +1157,10 @@ fn needs_yaml_quoting(s: &str) -> bool {
     if s.is_empty()
         || s.starts_with(' ')
         || s.ends_with(' ')
+        || s == "-"
+        || s == "?"
+        || s.starts_with("- ")
+        || s.starts_with("? ")
         || matches!(
             s,
             "null" | "Null" | "NULL" | "~" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
