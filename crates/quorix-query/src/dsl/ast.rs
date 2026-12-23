@@ -605,6 +605,18 @@ pub struct SliceQuery {
     pub id: u32,
     /// Number of slices.
     pub max: u32,
+    /// The shards of the index that the slice is limited to, when a request names routing.
+    pub shards: Option<ShardSelection>,
+}
+
+/// The documents of the shards `selected`, as OpenSearch would place them in the shards of the
+/// index: a document goes to the shard its routing (or its `_id`) hashes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSelection {
+    /// Numbers of the shards that are searched.
+    pub selected: Vec<u32>,
+    /// How routing values map to shards.
+    pub math: quorix_common::ShardMath,
 }
 
 /// `exists` query.
@@ -2412,6 +2424,9 @@ pub struct MltDocRef {
     pub index: Option<String>,
     /// Document `_id`.
     pub id: String,
+    /// `routing` of the reference: the document is found only when it leads to the shard of
+    /// the document.
+    pub routing: Option<String>,
 }
 
 /// `more_like_this` query configuration. Rewritten into an optimized [`BoolQuery`] over selected
@@ -2448,6 +2463,8 @@ pub struct MoreLikeThisQuery {
     pub analyzer: Option<String>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// How the index places documents in shards, set for an index with several shards.
+    pub shards: Option<quorix_common::ShardMath>,
 }
 
 impl Default for MoreLikeThisQuery {
@@ -2468,6 +2485,7 @@ impl Default for MoreLikeThisQuery {
             include: false,
             analyzer: None,
             boost: 1.0,
+            shards: None,
         }
     }
 }

@@ -55,8 +55,8 @@ pub use metadata::{
     wildcard_match,
 };
 pub use routing::{
-    bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id, double_to_sortable_long,
-    murmurhash3_x86_32, opensearch_routing_hash,
+    ShardMath, bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id,
+    double_to_sortable_long, murmurhash3_x86_32, opensearch_routing_hash,
 };
 pub use security::{
     AccessHandle, AccessPolicy, DlsFilter, FieldMaskingRule, FlsPolicy, IndexRules,

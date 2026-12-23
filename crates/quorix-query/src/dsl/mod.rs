@@ -20,7 +20,7 @@ pub use ast::{
     NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query,
     QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
     RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin,
-    ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
+    ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery, ShardSelection,
     SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, TermQuery, TermValue, TermsQuery,
     TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
 };

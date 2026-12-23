@@ -578,6 +578,43 @@ struct RawMappingBody {
     derived: Option<BTreeMap<String, DerivedFieldSpec>>,
     #[serde(default, rename = "_source")]
     source: Option<RawSourceMapping>,
+    #[serde(default, rename = "_routing")]
+    routing: Option<serde_json::Value>,
+}
+
+/// The `required` parameter of a `_routing` mapping; any other parameter is refused the way
+/// OpenSearch does.
+fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option<bool>> {
+    let refuse = |reason: String| QuorixError::MapperParsing {
+        reason,
+        index: None,
+        caused_by: None,
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some(object) = raw.as_object() else {
+        return Err(refuse("[_routing] must be an object".to_owned()));
+    };
+    let mut required = None;
+    for (key, value) in object {
+        if key != "required" {
+            return Err(refuse(format!(
+                "unknown parameter [{key}] on mapper [_routing] of type [null]"
+            )));
+        }
+        required = Some(match value {
+            serde_json::Value::Bool(flag) => *flag,
+            serde_json::Value::String(text) if text == "true" => true,
+            serde_json::Value::String(text) if text == "false" => false,
+            other => {
+                return Err(refuse(format!(
+                    "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                )));
+            }
+        });
+    }
+    Ok(required)
 }
 
 /// The `_source` object of a mapping; only `enabled` has an effect.
@@ -839,6 +876,11 @@ struct RenderedSource {
 }
 
 #[derive(Debug, Serialize)]
+struct RenderedRouting {
+    required: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct RenderedMappingBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamic: Option<&'a str>,
@@ -850,6 +892,8 @@ struct RenderedMappingBody<'a> {
     numeric_detection: Option<bool>,
     #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
     source: Option<RenderedSource>,
+    #[serde(rename = "_routing", skip_serializing_if = "Option::is_none")]
+    routing: Option<RenderedRouting>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dynamic_templates: Vec<BTreeMap<&'a str, RenderedDynamicTemplateDef<'a>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -990,6 +1034,9 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     if let Some(enabled) = raw.source.and_then(|source| source.enabled) {
         mapping.source_enabled = enabled;
     }
+    if let Some(required) = parse_routing_mapping(raw.routing.as_ref())? {
+        mapping.routing_required = required;
+    }
     if let Some(raw_templates) = raw.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
     }
@@ -1046,6 +1093,9 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
     if let Some(enabled) = body.source.and_then(|source| source.enabled) {
         mapping.source_enabled = enabled;
     }
+    if let Some(required) = parse_routing_mapping(body.routing.as_ref())? {
+        mapping.routing_required = required;
+    }
     if let Some(raw_templates) = body.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
     }
@@ -1100,6 +1150,12 @@ pub fn parse_put_mapping_delta(
         });
     }
 
+    let routing_required = parse_routing_mapping(raw.routing.as_ref())?;
+    if routing_required == Some(false) && existing.routing_required {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Mapper for [_routing] conflicts with existing mapper:\n\tCannot update parameter [required] from [true] to [false]".to_owned(),
+        });
+    }
     // A template with a known name replaces that one; the others are appended.
     let dynamic_templates = match raw.dynamic_templates {
         Some(raw_templates) => {
@@ -1120,6 +1176,7 @@ pub fn parse_put_mapping_delta(
         numeric_detection: raw.numeric_detection,
         dynamic_date_formats: raw.dynamic_date_formats,
         dynamic_templates,
+        routing_required,
     };
     let root = root.changes(existing).then_some(root);
     let with_root = |delta: PutMappingDelta| match root.clone() {
@@ -1318,6 +1375,9 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
         dynamic_date_formats: mapping.dynamic_date_formats.as_deref(),
         numeric_detection: mapping.numeric_detection.then_some(true),
         source: (!mapping.source_enabled).then_some(RenderedSource { enabled: false }),
+        routing: mapping
+            .routing_required
+            .then_some(RenderedRouting { required: true }),
         dynamic_templates,
         derived,
         properties,

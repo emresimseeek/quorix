@@ -120,7 +120,14 @@ pub fn estimate_cost(query: &Query, stats: &dyn QueryCostStats) -> u64 {
     match query {
         Query::MatchNone(_) => 0,
         Query::MatchAll(_) => max_doc,
-        Query::Slice(q) => max_doc / u64::from(q.max.max(1)),
+        Query::Slice(q) => match &q.shards {
+            Some(shards) => {
+                let total =
+                    (shards.math.routing_num_shards / shards.math.routing_factor.max(1)).max(1);
+                max_doc * shards.selected.len() as u64 / u64::from(total)
+            }
+            None => max_doc / u64::from(q.max.max(1)),
+        },
         Query::Ids(q) => stats
             .ids_doc_freq(q.values.len())
             .unwrap_or(q.values.len() as u64),

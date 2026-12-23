@@ -38,6 +38,9 @@ pub(crate) fn eval_slice_window(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
 ) -> QuorixResult<()> {
+    if let Some(shards) = &q.shards {
+        return eval_shard_window(shards, base_doc, active_mask, out_mask, segment);
+    }
     if q.field == "_id" {
         let mut term = Vec::with_capacity(32);
         for (word_idx, &word) in active_mask.as_words().iter().enumerate() {
@@ -112,6 +115,53 @@ pub(crate) fn eval_slice_window(
     // Documents without a value all go to the first slice.
     if q.contains(0) {
         out_mask.or_assign(&missing);
+    }
+    Ok(())
+}
+
+/// Hidden keyword field that holds the routing a document was written with.
+pub const ROUTING_FIELD: &str = "_quorix_routing";
+
+/// The routing the document `doc` of `segment` was written with.
+pub(crate) fn stored_routing(segment: &dyn SegmentReader, doc: u32) -> Option<String> {
+    let sec = SecurityContext::unrestricted();
+    let fid = segment.field_id_by_name(ROUTING_FIELD, &sec)?;
+    let terms = segment.doc_values(fid, &sec)?.doc_terms(doc).ok()?;
+    String::from_utf8(terms.into_iter().next()?).ok()
+}
+
+/// Selects the documents of `active_mask` that sit in one of the selected shards.
+fn eval_shard_window(
+    shards: &crate::dsl::ShardSelection,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    segment: &dyn SegmentReader,
+) -> QuorixResult<()> {
+    // The routing of a document is internal: it is read whatever the security rules hide.
+    let sec = SecurityContext::unrestricted();
+    let routing_values = segment
+        .field_id_by_name(ROUTING_FIELD, &sec)
+        .and_then(|fid| segment.doc_values(fid, &sec));
+    for (word_idx, &word) in active_mask.as_words().iter().enumerate() {
+        let mut rest = word;
+        while rest != 0 {
+            let rel = word_idx * 64 + rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let doc = base_doc + rel as u32;
+            let Some(id) = segment.primary_id_for_doc(doc, &sec) else {
+                continue;
+            };
+            let routing = routing_values
+                .as_ref()
+                .and_then(|dv| dv.doc_terms(doc).ok())
+                .and_then(|terms| terms.into_iter().next())
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let shard = shards.math.doc_shard(id, routing.as_deref());
+            if shards.selected.contains(&shard) {
+                out_mask.set(rel);
+            }
+        }
     }
     Ok(())
 }
