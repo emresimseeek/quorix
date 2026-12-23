@@ -31,9 +31,13 @@ struct ShardTerm {
 }
 
 /// Replaces a multi-term query with a scoring rewrite mode by the terms it matches.
+///
+/// The terms come from `segments`, their frequencies from `stats_segments`, which holds the
+/// segments of all indices of a search when their statistics are shared.
 pub(crate) fn rewrite_to_terms(
     query: Query,
     segments: &[&dyn SegmentReader],
+    stats_segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
 ) -> QuorixResult<Query> {
     let (field, rewrite, boost) = match &query {
@@ -62,7 +66,12 @@ pub(crate) fn rewrite_to_terms(
         return Ok(query);
     }
 
-    let terms = matching_terms(&query, field, size, segments, sec)?;
+    let mut terms = matching_terms(&query, field, size, segments, sec)?;
+    if stats_segments.len() != segments.len() {
+        for term in &mut terms {
+            term.doc_freq = shared_doc_freq(field, &term.text, stats_segments, sec)?;
+        }
+    }
     if size.is_none() && terms.len() > MAX_CLAUSES {
         return Err(QuorixError::IllegalArgument {
             reason: format!("too_many_clauses: maxClauseCount is set to {MAX_CLAUSES}"),
@@ -106,6 +115,28 @@ pub(crate) fn rewrite_to_terms(
             ..BoolQuery::default()
         }),
     })
+}
+
+/// Documents of `segments` that hold `term` in `field`.
+fn shared_doc_freq(
+    field: &str,
+    term: &str,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<u64> {
+    let mut total = 0_u64;
+    for segment in segments {
+        let Some(dict) = segment
+            .field_id_by_name(field, sec)
+            .and_then(|fid| segment.term_dict(fid, sec))
+        else {
+            continue;
+        };
+        if let Some(meta) = dict.seek_exact(term.as_bytes())? {
+            total = total.saturating_add(u64::from(meta.doc_freq));
+        }
+    }
+    Ok(total)
 }
 
 /// Terms of the shard that `query` matches: the best `size` ones, or up to one more than

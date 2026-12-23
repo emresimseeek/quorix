@@ -155,6 +155,9 @@ pub struct ShardStatsView<'a> {
     seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
     /// Tokens of analyzed query texts, which constant-scored segments do not look up.
     text_tokens: std::collections::HashSet<(String, Vec<u8>)>,
+    /// Segments whose mapping decides the similarity of a field, when the statistics come from
+    /// more indices than the ones that are scored.
+    similarity_segments: Vec<&'a dyn SegmentReader>,
 }
 
 impl std::fmt::Debug for ShardStatsView<'_> {
@@ -198,7 +201,21 @@ impl<'a> ShardStatsView<'a> {
             field_stats: FastHashMap::new(),
             seg_term_metas: FastHashMap::new(),
             text_tokens: std::collections::HashSet::new(),
+            similarity_segments: Vec::new(),
         }
+    }
+
+    /// Takes the similarity of every field from `segments` instead of the statistics segments.
+    #[must_use]
+    fn with_similarity_from(
+        mut self,
+        segments: &[&'a dyn SegmentReader],
+        stats_segments: &[&dyn SegmentReader],
+    ) -> Self {
+        if segments.len() != stats_segments.len() {
+            self.similarity_segments = segments.to_vec();
+        }
+        self
     }
 
     /// Returns aggregated shard-level [`ShardFieldStats`] for `field`, caching the result.
@@ -208,11 +225,30 @@ impl<'a> ShardStatsView<'a> {
         }
         let mut per_seg = Vec::with_capacity(self.segments.len());
         let mut similarity = crate::bm25::FieldSimilarity::default();
+        let mut similarity_set = false;
+        let own = if self.similarity_segments.is_empty() {
+            &self.segments
+        } else {
+            &self.similarity_segments
+        };
+        for seg in own {
+            if let Some(fid) = seg.field_id_by_name(field, self.sec) {
+                similarity_set = true;
+                if let Some(text) = seg
+                    .field_info(fid, self.sec)
+                    .and_then(|info| info.similarity.as_deref())
+                {
+                    similarity = crate::bm25::FieldSimilarity::from_segment_string(text);
+                }
+                break;
+            }
+        }
         for seg in &self.segments {
             if let Some(fid) = seg.field_id_by_name(field, self.sec)
                 && let Some(stats) = seg.field_bm25_stats(fid, self.sec)
             {
-                if per_seg.is_empty()
+                if !similarity_set
+                    && per_seg.is_empty()
                     && let Some(text) = seg
                         .field_info(fid, self.sec)
                         .and_then(|info| info.similarity.as_deref())
@@ -1103,9 +1139,9 @@ fn materialize_fast_set(
     }
 }
 
-/// The segments whose terms a multi-term query expands to: the ones that give the statistics, so
-/// that indices searched with shared statistics rank the same terms and frequencies.
-fn expansion_segments<'s, 'a>(
+/// The segments of all indices of a search whose statistics are shared, else the segments
+/// that are scored.
+fn statistics_segments<'s, 'a>(
     shard_stats: &'s ShardStatsView<'a>,
     segments: &'s [&'a dyn SegmentReader],
 ) -> &'s [&'a dyn SegmentReader] {
@@ -1256,13 +1292,15 @@ fn lower_multi_field_queries(
             }
             crate::multi_term::rewrite_to_terms(
                 lowered,
-                expansion_segments(shard_stats, segments),
+                segments,
+                statistics_segments(shard_stats, segments),
                 sec,
             )
         }
         Query::Regexp(_) | Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(
             query,
-            expansion_segments(shard_stats, segments),
+            segments,
+            statistics_segments(shard_stats, segments),
             sec,
         ),
         Query::MoreLikeThis(ref q) => {
@@ -7141,7 +7179,11 @@ fn eval_fuzzy_window(
     if let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
         && (rejects_term_pattern_queries(&fi.field_type) || fi.field_type == "wildcard")
     {
-        return Err(term_pattern_type_error("fuzzy", &q.field, &fi.field_type));
+        return Err(QuorixError::query_creation_failed(term_pattern_type_error(
+            "fuzzy",
+            &q.field,
+            &fi.field_type,
+        )));
     }
     let (Some(dict), Some(postings)) = (
         ctx.segment.term_dict(fid, ctx.sec),
@@ -7212,9 +7254,11 @@ fn eval_range_window(
                 if let RangeBound::Included(crate::dsl::RangeValue::Keyword(s))
                 | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(s)) = bound
                 {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!("failed to create query: For input string: \"{s}\""),
-                    });
+                    return Err(QuorixError::query_creation_failed(
+                        QuorixError::IllegalArgument {
+                            reason: format!("For input string: \"{s}\""),
+                        },
+                    ));
                 }
             }
         } else if matches!(fi.field_type.as_str(), "date" | "date_nanos") {
@@ -9400,22 +9444,20 @@ fn eval_ip_term_dict_range_window(
             RangeBound::Unbounded => Ok(None),
             RangeBound::Included(v) => {
                 let s = v.as_keyword_string();
-                let addr: std::net::IpAddr =
-                    s.parse().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to create query: '{s}' is not an IP string literal."
-                        ),
-                    })?;
+                let addr: std::net::IpAddr = s.parse().map_err(|_| {
+                    QuorixError::query_creation_failed(QuorixError::IllegalArgument {
+                        reason: format!("'{s}' is not an IP string literal."),
+                    })
+                })?;
                 Ok(Some((quorix_index::encode_ip_key(addr), true)))
             }
             RangeBound::Excluded(v) => {
                 let s = v.as_keyword_string();
-                let addr: std::net::IpAddr =
-                    s.parse().map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to create query: '{s}' is not an IP string literal."
-                        ),
-                    })?;
+                let addr: std::net::IpAddr = s.parse().map_err(|_| {
+                    QuorixError::query_creation_failed(QuorixError::IllegalArgument {
+                        reason: format!("'{s}' is not an IP string literal."),
+                    })
+                })?;
                 Ok(Some((quorix_index::encode_ip_key(addr), false)))
             }
         }
@@ -9521,7 +9563,8 @@ impl PreparedShardPlan {
         analyzers: &AnalyzerRegistry,
         options: QueryExecOptions,
     ) -> QuorixResult<Self> {
-        let mut shard_stats = ShardStatsView::from_segments(stats_segments, sec);
+        let mut shard_stats = ShardStatsView::from_segments(stats_segments, sec)
+            .with_similarity_from(segments, stats_segments);
         let optimized = if options.enable_cbo {
             optimize_query(query.clone(), &shard_stats)
         } else {
@@ -11369,7 +11412,8 @@ pub fn execute_top_k_on_shard(
     let mut collector = TopKCollector::new(k, options.track_total_hits);
     let mut merged_result: Option<(Vec<TopKHit>, TotalHits, Option<f32>)> = None;
     let mut shard_stats =
-        ShardStatsView::from_segments(options.stats_segments.unwrap_or(segments), sec);
+        ShardStatsView::from_segments(options.stats_segments.unwrap_or(segments), sec)
+            .with_similarity_from(segments, options.stats_segments.unwrap_or(segments));
     let optimized_query = if options.enable_cbo {
         optimize_query(query.clone(), &shard_stats)
     } else {

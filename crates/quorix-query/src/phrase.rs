@@ -1197,6 +1197,12 @@ fn compute_phrase_scoring<'a>(
 
     let avgdl = compute_avgdl(field_stats.sum_total_term_freq, field_stats.doc_count);
     let lut = Bm25NormLut::from_params(field_stats.similarity.params(bm25), avgdl);
+    // A boolean similarity weighs a phrase with its boost alone; the legacy one scales the weight.
+    let total_idf = if field_stats.similarity.is_boolean() {
+        1.0
+    } else {
+        total_idf * f64::from(field_stats.similarity.boost_factor())
+    };
     (total_idf, lut, segment.norms(fid, sec))
 }
 

@@ -963,3 +963,78 @@ async fn fuzzy_terms_share_the_statistics_of_all_indices() {
     }
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_that_is_no_value_of_the_field_fails_the_query() {
+    let n = node().await;
+    let mapping = r#"{"mappings":{"properties":{"n":{"type":"integer"},"b":{"type":"boolean"},
+        "ip":{"type":"ip"}}}}"#;
+    let (st, v) = n.call("PUT", "/typed", mapping).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Messages recorded from OpenSearch 3.10.1.
+    let cases = [
+        (
+            json!({"term": {"n": "zzz"}}),
+            "failed to create query: For input string: \"zzz\"",
+        ),
+        (
+            json!({"match": {"n": "zzz"}}),
+            "failed to create query: For input string: \"zzz\"",
+        ),
+        (
+            json!({"terms": {"n": ["1", "zzz"]}}),
+            "failed to create query: For input string: \"zzz\"",
+        ),
+        (
+            json!({"match_phrase": {"b": "zzz"}}),
+            "failed to create query: Can't parse boolean value [zzz], expected [true] or [false]",
+        ),
+        (
+            json!({"match": {"ip": "zzz"}}),
+            "failed to create query: 'zzz' is not an IP string literal.",
+        ),
+    ];
+    for (query, reason) in cases {
+        let body = json!({"query": query}).to_string();
+        let (st, v) = n.call("POST", "/typed/_search", &body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["root_cause"][0]["type"], "query_shard_exception");
+        assert_eq!(v["error"]["root_cause"][0]["reason"], reason, "{v}");
+    }
+    // A lenient match leaves the field out instead.
+    let body = r#"{"query":{"match":{"n":{"query":"zzz","lenient":true}}}}"#;
+    let (st, v) = n.call("POST", "/typed/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["hits"]["total"]["value"], 0);
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boolean_similarity_scores_phrases_with_the_boost_alone() {
+    let n = node().await;
+    for (index, similarity) in [("sim_bm25", "BM25"), ("sim_bool", "boolean")] {
+        let mapping = format!(
+            r#"{{"settings":{{"number_of_shards":1}},"mappings":{{"properties":{{"t":{{"type":"text","similarity":"{similarity}"}}}}}}}}"#
+        );
+        let (st, v) = n.call("PUT", &format!("/{index}"), &mapping).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let bulk = "{\"index\":{\"_id\":\"1\"}}\n{\"t\":\"delta delta\"}\n{\"index\":{\"_id\":\"2\"}}\n{\"t\":\"alpha beta\"}\n";
+        let (st, v) = n
+            .call("POST", &format!("/{index}/_bulk?refresh=true"), bulk)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    for search_type in ["query_then_fetch", "dfs_query_then_fetch"] {
+        let body = r#"{"query":{"match_phrase":{"t":"delta delta"}},"_source":false}"#;
+        let path = format!("/sim_bm25,sim_bool/_search?search_type={search_type}");
+        let (st, v) = n.call("POST", &path, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        for hit in v["hits"]["hits"].as_array().expect("hits") {
+            if hit["_index"] == "sim_bool" {
+                assert_eq!(hit["_score"], 1.0, "{search_type}: {v}");
+            }
+        }
+        assert_eq!(v["hits"]["total"]["value"], 2, "{v}");
+    }
+    n.shutdown().await;
+}

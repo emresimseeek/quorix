@@ -24,9 +24,11 @@ pub fn encode_term_value(val: &TermValue, scaling_factor: f64) -> QuorixResult<T
         TermValue::Uint(v) => *v as f64,
         TermValue::String(s) => parse_java_f64(s)?,
         TermValue::Bool(b) => {
-            return Err(quorix_common::QuorixError::IllegalArgument {
-                reason: format!("failed to create query: For input string: \"{b}\""),
-            });
+            return Err(quorix_common::QuorixError::query_creation_failed(
+                quorix_common::QuorixError::IllegalArgument {
+                    reason: format!("For input string: \"{b}\""),
+                },
+            ));
         }
     };
     Ok(encode_scaled_float(numeric, scaling_factor).map_or_else(|| val.clone(), TermValue::Int))

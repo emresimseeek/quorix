@@ -230,6 +230,60 @@ pub(crate) fn text_fits_field(
     }
 }
 
+/// Fails a text query whose text is no value of a numeric, boolean or ip field, as OpenSearch
+/// does when it builds the query for that index.
+fn reject_unfit_text(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    let (field, texts): (&str, Vec<&str>) = match query {
+        Query::Term(q) => match &q.value {
+            TermValue::String(text) => (&q.field, vec![text.as_str()]),
+            _ => return Ok(()),
+        },
+        Query::Terms(q) => (
+            &q.field,
+            q.values
+                .iter()
+                .filter_map(|v| match v {
+                    TermValue::String(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Query::Match(q) if !q.lenient && q.fuzzy.is_none() => (&q.field, vec![q.query.as_str()]),
+        Query::MatchPhrase(q) => (&q.field, vec![q.query.as_str()]),
+        _ => return Ok(()),
+    };
+    let Some(kind) = field_type_of(field, segments, sec) else {
+        return Ok(());
+    };
+    let reason = |text: &str| -> Option<String> {
+        if text_fits_field(field, text, segments, sec) {
+            return None;
+        }
+        let shown = text.trim();
+        if is_numeric_type(&kind) {
+            Some(format!("For input string: \"{shown}\""))
+        } else {
+            match kind.as_str() {
+                "boolean" => Some(format!(
+                    "Can't parse boolean value [{shown}], expected [true] or [false]"
+                )),
+                "ip" => Some(format!("'{shown}' is not an IP string literal.")),
+                _ => None,
+            }
+        }
+    };
+    match texts.iter().find_map(|text| reason(text)) {
+        Some(reason) => Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument { reason },
+        )),
+        None => Ok(()),
+    }
+}
+
 fn is_date_type(field_type: &str) -> bool {
     matches!(field_type, "date" | "date_nanos")
 }
@@ -457,6 +511,7 @@ pub(crate) fn lower_typed_leaf(
     if let Some(lowered) = lower_range_field_leaf(&query, segments, sec)? {
         return Ok(lowered);
     }
+    reject_unfit_text(&query, segments, sec)?;
     match &query {
         Query::Term(q) => {
             let Some(field_type) = field_type_of(&q.field, segments, sec) else {

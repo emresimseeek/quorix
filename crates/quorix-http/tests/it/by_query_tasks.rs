@@ -468,3 +468,34 @@ async fn stored_scripts_and_unknown_fields() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["type"], "x_content_parse_exception", "{body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_item_names_its_cause_without_root_causes() {
+    let node = start_node().await;
+    seed(&node, "src", 3).await;
+    let (status, _) = send(
+        &node,
+        Method::POST,
+        "/_reindex?refresh=true",
+        json!({"source": {"index": "src"}, "dest": {"index": "dst", "version_type": "external"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/_reindex",
+        json!({"source": {"index": "src"}, "dest": {"index": "dst", "version_type": "external"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let failures = body["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 3, "{body}");
+    for failure in failures {
+        assert_eq!(
+            failure["cause"]["type"],
+            "version_conflict_engine_exception"
+        );
+        assert!(failure["cause"].get("root_cause").is_none(), "{failure}");
+    }
+}

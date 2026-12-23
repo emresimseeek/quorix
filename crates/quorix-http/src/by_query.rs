@@ -1279,6 +1279,10 @@ fn failure(index: &str, id: Option<&str>, err: &QuorixError) -> (Value, u16) {
     let envelope = err.to_envelope();
     let status = envelope.status;
     let mut cause = serde_json::to_value(&envelope.error).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut cause {
+        // A failure item names its cause only; the root cause list belongs to error responses.
+        map.remove("root_cause");
+    }
     if status == 409
         && let Value::Object(map) = &mut cause
     {

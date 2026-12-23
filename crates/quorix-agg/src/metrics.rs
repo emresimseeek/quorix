@@ -1277,13 +1277,31 @@ fn accumulate_unary_batch(
             }
             return Ok(());
         }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
+        let name = match acc {
+            AnyMetricAccumulator::Avg(_) => "avg",
+            AnyMetricAccumulator::Sum(_) => "sum",
+            AnyMetricAccumulator::Min(_) => "min",
+            AnyMetricAccumulator::Max(_) => "max",
+            AnyMetricAccumulator::Stats(_) => "stats",
+            AnyMetricAccumulator::ExtendedStats(_) => "extended_stats",
+            _ => "",
+        };
+        let field_type = segment
+            .field_id_by_name(&spec.field, sec)
+            .and_then(|fid| segment.field_info(fid, sec))
+            .map(|info| info.field_type.clone());
+        let reason = match field_type {
+            Some(field_type) if !name.is_empty() => format!(
+                "Field [{}] of type [{field_type}] is not supported for aggregation [{name}]",
+                spec.field
+            ),
+            _ => format!(
                 "field [{}] has non-numeric Doc Values kind [{:?}]",
                 spec.field,
                 dv.column_kind()
             ),
-        });
+        };
+        return Err(QuorixError::IllegalArgument { reason });
     }
 
     if !acc.render_settled() {

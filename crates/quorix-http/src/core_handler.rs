@@ -1041,11 +1041,11 @@ fn validate_query_against_meta(
                             raw.parse::<f64>().is_err()
                         };
                         if is_numeric_field(mapping.field_type) && unparsable {
-                            return Err(QuorixError::IllegalArgument {
-                                reason: format!(
-                                    "failed to create query: For input string: \"{raw}\""
-                                ),
-                            });
+                            return Err(QuorixError::query_creation_failed(
+                                QuorixError::IllegalArgument {
+                                    reason: format!("For input string: \"{raw}\""),
+                                },
+                            ));
                         }
                         if matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
                             && !raw.chars().any(|c| c.is_ascii_digit())

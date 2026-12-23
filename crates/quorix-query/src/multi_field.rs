@@ -391,9 +391,11 @@ pub fn check_numeric_fields_accept_text(
             })
         });
         if numeric == Some(true) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("failed to create query: For input string: \"{}\"", q.query),
-            });
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: format!("For input string: \"{}\"", q.query),
+                },
+            ));
         }
     }
     Ok(())

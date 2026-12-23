@@ -66,18 +66,18 @@ impl<'a> From<&'a TermValue> for Lit<'a> {
 }
 
 fn number_format_error(text: &str) -> QuorixError {
-    QuorixError::IllegalArgument {
-        reason: format!("failed to create query: For input string: \"{text}\""),
-    }
+    QuorixError::query_creation_failed(QuorixError::IllegalArgument {
+        reason: format!("For input string: \"{text}\""),
+    })
 }
 
 fn non_finite_error(family: FloatFamily, shown: &str) -> QuorixError {
-    QuorixError::IllegalArgument {
+    QuorixError::query_creation_failed(QuorixError::IllegalArgument {
         reason: format!(
-            "failed to create query: [{}] supports only finite values, but got [{shown}]",
+            "[{}] supports only finite values, but got [{shown}]",
             family.name()
         ),
-    }
+    })
 }
 
 /// Validates the Java floating point literal grammar (decimal form only) and returns the text
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn invalid_literals_fail_like_opensearch() {
         let msg = |r: QuorixResult<f64>| match r {
-            Err(QuorixError::IllegalArgument { reason }) => reason,
+            Err(QuorixError::QueryShard { reason, .. }) => reason,
             other => panic!("expected an error, got {other:?}"),
         };
         assert_eq!(
