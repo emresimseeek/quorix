@@ -560,6 +560,22 @@ fn parse_action_with_parser<'de>(
                             _ => pipeline = None,
                         }
                     }
+                    // Any other scalar counts as its text: `{"_id": 1}` is the id `1`.
+                    Some(b'-' | b'0'..=b'9' | b't' | b'f') => {
+                        parser.read.backward(1);
+                        let before = parser.offset();
+                        parser
+                            .skip_one(true)
+                            .map_err(|err| sonic_parsing_error(payload, &err))?;
+                        let text = trim_json_scalar(&payload[before..parser.offset()]);
+                        let text = Some(Cow::Borrowed(text));
+                        match key_slot {
+                            1 => index = text,
+                            2 => id = text,
+                            3 => routing = text,
+                            _ => pipeline = text,
+                        }
+                    }
                     Some(_) => {
                         return Err(parsing_error(
                             payload,
@@ -778,6 +794,29 @@ mod tests {
         assert!(seen[2].5);
         assert_eq!(seen[3].0, BulkOp::Update);
         assert!(seen[3].5);
+    }
+
+    #[test]
+    fn numbers_and_booleans_in_the_metadata_count_as_text() {
+        let mut pool = DocArenaPool::new();
+        let payload = b"{\"index\":{\"_index\":\"i\",\"_id\": 1,\"routing\":-2.50}}\n{}\n\
+{\"index\":{\"_id\":true,\"_index\":\"i\"}}\n{}\n";
+        let mut seen = Vec::new();
+        parse_bulk_ndjson_stream(payload, &mut pool, |action, _| {
+            seen.push((
+                action.id.as_deref().map(str::to_owned),
+                action.routing.as_deref().map(str::to_owned),
+            ));
+            Ok(())
+        })
+        .expect("parse");
+        assert_eq!(
+            seen,
+            [
+                (Some("1".to_owned()), Some("-2.50".to_owned())),
+                (Some("true".to_owned()), None)
+            ]
+        );
     }
 
     #[test]

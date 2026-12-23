@@ -52,7 +52,9 @@ fn validate_repo_location(
             "[{name}] location [{location}] must not contain parent directory traversal ('..')"
         )));
     }
-    let normalized = normalize_path_allowing_missing(raw).map_err(|e| {
+    // A relative location lies below the first allowed root.
+    let below_root = allowed_roots[0].join(raw);
+    let normalized = normalize_path_allowing_missing(&below_root).map_err(|e| {
         RepositoryError::Invalid(format!(
             "[{name}] failed to resolve location [{location}]: {e}"
         ))
@@ -679,6 +681,15 @@ impl RepositoryRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_location_lies_below_the_first_allowed_root() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("root");
+        let roots = [base.clone()];
+        let root = validate_repo_location("r", "quorix-no-such/daily", &roots).expect("location");
+        assert_eq!(root, base.join("quorix-no-such/daily"));
+        assert!(validate_repo_location("r", "../outside", &roots).is_err());
+    }
 
     #[test]
     fn fs_repo_enforces_path_repo_allowlist_and_blocks_traversal() {

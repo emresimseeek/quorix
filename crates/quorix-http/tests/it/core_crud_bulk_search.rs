@@ -714,7 +714,7 @@ async fn mget_docs_and_ids_with_per_doc_filtering_and_errors() {
     n.call("PUT", "/m2/_doc/9", r#"{"z":9}"#).await;
 
     let by_ids = n
-        .call("POST", "/m1/_mget", r#"{"ids":["1","2","nope"]}"#)
+        .call("POST", "/m1/_mget", r#"{"ids":[1,"2","nope"]}"#)
         .await;
     assert_eq!(by_ids.status, StatusCode::OK);
     let b = by_ids.json();

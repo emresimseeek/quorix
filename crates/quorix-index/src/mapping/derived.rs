@@ -86,8 +86,40 @@ pub enum DerivedParamValue {
     Object(BTreeMap<String, DerivedParamValue>),
 }
 
+/// A script as it may be written: its source alone or an object.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DerivedScriptInput {
+    Source(String),
+    Object {
+        source: String,
+        #[serde(default = "default_painless_lang")]
+        lang: String,
+        #[serde(default)]
+        params: BTreeMap<String, DerivedParamValue>,
+    },
+}
+
+impl From<DerivedScriptInput> for DerivedScriptDef {
+    fn from(input: DerivedScriptInput) -> Self {
+        match input {
+            DerivedScriptInput::Source(source) => Self::painless(source),
+            DerivedScriptInput::Object {
+                source,
+                lang,
+                params,
+            } => Self {
+                source,
+                lang,
+                params,
+            },
+        }
+    }
+}
+
 /// Inline script definition nested inside a `derived` field definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "DerivedScriptInput")]
 pub struct DerivedScriptDef {
     /// Inline Painless script calling `emit(...)`.
     pub source: String,
@@ -240,4 +272,17 @@ pub fn parse_derived_mappings_from_body(
         spec.validate(name)?;
     }
     Ok(derived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DerivedScriptDef;
+
+    #[test]
+    fn a_plain_string_is_the_source_of_the_script() {
+        let short: DerivedScriptDef = sonic_rs::from_str(r#""emit(1)""#).expect("string");
+        let long: DerivedScriptDef = sonic_rs::from_str(r#"{"source":"emit(1)"}"#).expect("object");
+        assert_eq!(short, DerivedScriptDef::painless("emit(1)"));
+        assert_eq!(short, long);
+    }
 }

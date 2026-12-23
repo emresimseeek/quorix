@@ -482,9 +482,12 @@ fn op_cluster_state(
     out.extend_from_slice(b",\"state_uuid\":");
     write_json_str(&mut out, &info.cluster_uuid);
 
-    if want("master_node") {
-        out.extend_from_slice(b",\"master_node\":");
-        write_json_str(&mut out, node_id_str);
+    for key in ["master_node", "cluster_manager_node"] {
+        if want(key) {
+            out.push(b',');
+            write_key(&mut out, key);
+            write_json_str(&mut out, node_id_str);
+        }
     }
     if want("nodes") {
         out.extend_from_slice(b",\"nodes\":{");

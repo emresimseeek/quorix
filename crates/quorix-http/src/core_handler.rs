@@ -3580,11 +3580,12 @@ fn execute_mget(
                             caused_by: None,
                         });
                     };
-                    let id = obj.get("_id").and_then(ArenaValue::as_str).ok_or_else(|| {
-                        QuorixError::ActionRequestValidation {
+                    let id = obj
+                        .get("_id")
+                        .and_then(ArenaValue::scalar_text)
+                        .ok_or_else(|| QuorixError::ActionRequestValidation {
                             reason: "Validation Failed: 1: id is missing;".to_owned(),
-                        }
-                    })?;
+                        })?;
                     let mut filter = None;
                     if let Some(v) = obj.get("_source") {
                         filter = Some(match v {
@@ -3653,11 +3654,11 @@ fn execute_mget(
             }
             ("ids", ArenaValue::Array(items)) => {
                 for item in items.iter() {
-                    let id = item
-                        .as_str()
-                        .ok_or_else(|| QuorixError::ActionRequestValidation {
-                            reason: "Validation Failed: 1: id is missing;".to_owned(),
-                        })?;
+                    let id =
+                        item.scalar_text()
+                            .ok_or_else(|| QuorixError::ActionRequestValidation {
+                                reason: "Validation Failed: 1: id is missing;".to_owned(),
+                            })?;
                     specs.push(MgetSpec {
                         index: None,
                         id: id.to_owned(),

@@ -136,6 +136,18 @@ impl<'a> ArenaValue<'a> {
         }
     }
 
+    /// The text of a scalar as it was written; `None` for `null`, arrays and objects.
+    #[inline]
+    pub fn scalar_text(&self) -> Option<&'a str> {
+        match self {
+            Self::Str(s) => Some(*s),
+            Self::Number(n) => Some(n.as_raw_str()),
+            Self::Bool(true) => Some("true"),
+            Self::Bool(false) => Some("false"),
+            _ => None,
+        }
+    }
+
     /// Returns a slice of array elements if this value is [`Self::Array`].
     #[inline]
     pub fn as_array(&self) -> Option<&[ArenaValue<'a>]> {
