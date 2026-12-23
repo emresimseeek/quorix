@@ -599,7 +599,7 @@ pub(super) fn parse_timezone(bytes: &[u8], start: usize) -> Option<(i64, usize)>
 #[must_use]
 pub fn parse_date_literal_bounds(input: &str) -> Option<(i128, i128)> {
     const NS_PER_MS: i128 = 1_000_000;
-    let text = input.trim();
+    let text = input;
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -750,6 +750,9 @@ mod tests {
         assert_eq!(parse_date_literal_bounds("2021-13"), None);
         assert_eq!(parse_date_literal_bounds("2021-02-30"), None);
         assert_eq!(parse_date_literal_bounds("quick"), None);
+        for blank in ["2021-02-03 ", " 2021-02-03", " 1612347060000"] {
+            assert_eq!(parse_date_literal_bounds(blank), None, "{blank}");
+        }
     }
 
     #[test]

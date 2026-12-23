@@ -33,7 +33,7 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 pub fn parse_date_format_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
     format
         .split("||")
-        .find_map(|alternative| single_format_bounds(input.trim(), alternative.trim()))
+        .find_map(|alternative| single_format_bounds(input, alternative.trim()))
 }
 
 /// Formats that are read by name and not by pattern letters.
@@ -1291,9 +1291,11 @@ mod tests {
 mod zone_tests {
     use super::*;
 
+    /// Start of the minute that `input` names; the formats here have no seconds, so the bounds
+    /// cover that whole minute.
     fn millis(input: &str, format: &str) -> Option<i64> {
         let (lo, hi) = parse_date_format_bounds(input, format)?;
-        assert_eq!(lo, hi, "{input} with {format}");
+        assert_eq!(hi - lo, 60 * NS_PER_SECOND - 1, "{input} with {format}");
         i64::try_from(lo / NS_PER_MS).ok()
     }
 
