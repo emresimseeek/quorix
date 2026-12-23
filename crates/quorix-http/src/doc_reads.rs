@@ -39,6 +39,18 @@ impl ReadParams {
         })
     }
 
+    /// Applies the routing of the alias the read names and refuses a read without routing where
+    /// the mapping requires one.
+    pub(crate) fn prepare(
+        &mut self,
+        engine: &SingleNodeEngine,
+        index: &str,
+        id: &str,
+    ) -> QuorixResult<()> {
+        self.routing = engine.read_routing(index, self.routing.as_deref())?;
+        engine.check_routing_given(index, id, self.routing.as_deref())
+    }
+
     /// The document as this read sees it: `None` when the routing sends the read to another
     /// shard than the one holding the document, an error when the version differs.
     pub(crate) fn visible(
@@ -459,11 +471,12 @@ pub(crate) fn execute_mget(
         let (Some(index), Some(id)) = (item.index.as_deref(), item.id.as_deref()) else {
             continue;
         };
-        let reads = ReadParams {
+        let mut reads = ReadParams {
             routing: item.routing.clone(),
             version: item.version,
         };
         let found = crate::access::check_expression(engine, sec, index, &[MGET_SHARD])
+            .and_then(|()| reads.prepare(engine, index, id))
             .and_then(|()| engine.get_doc_with_security(index, id, realtime, refresh, sec))
             .and_then(|snap| match snap {
                 Some(snap) => reads.visible(engine, snap),

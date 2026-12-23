@@ -722,7 +722,12 @@ pub(crate) fn write_state_nodes(out: &mut Vec<u8>, view: &ClusterView) {
 }
 
 /// Body of `_search_shards`: for every shard the started copies, and the nodes they are on.
-pub(crate) fn write_search_shards(out: &mut Vec<u8>, view: &ClusterView, indices: &[&IndexView]) {
+pub(crate) fn write_search_shards(
+    out: &mut Vec<u8>,
+    view: &ClusterView,
+    indices: &[&IndexView],
+    selected: &std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
+) {
     let mut used: Vec<&NodeId> = Vec::new();
     let mut shards = Vec::new();
     shards.push(b'[');
@@ -735,6 +740,13 @@ pub(crate) fn write_search_shards(out: &mut Vec<u8>, view: &ClusterView, indices
                 .iter()
                 .position(|r| r.shard_id != shard)
                 .map_or(index.routing.len(), |len| at + len);
+            if selected
+                .get(&index.name)
+                .is_some_and(|shards| !shards.contains(&shard.as_u32()))
+            {
+                at = end;
+                continue;
+            }
             if !first_group {
                 shards.push(b',');
             }

@@ -434,6 +434,8 @@ impl<F> CoreHttpHandler<F> {
         let sec = ctx.security_context.clone();
         let engine2 = Arc::clone(&engine);
         let snap = blocking(move || {
+            let mut reads = reads;
+            reads.prepare(&engine, &i2, &d2)?;
             match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
                 Some(snap) => reads.visible(&engine, snap),
                 None => Ok(None),
@@ -488,6 +490,8 @@ impl<F> CoreHttpHandler<F> {
         let sec = ctx.security_context.clone();
         let engine2 = Arc::clone(&engine);
         let snap = blocking(move || {
+            let mut reads = reads;
+            reads.prepare(&engine, &i2, &d2)?;
             match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
                 Some(snap) => reads.visible(&engine, snap),
                 None => Ok(None),
@@ -718,7 +722,8 @@ impl<F> CoreHttpHandler<F> {
         let body = blocking(move || {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
             let allow = param_bool(&params, "allow_no_indices", true)?;
-            let resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
+            let mut resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
+            engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
             let parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
             let scope = Arc::new(engine.open_search_scope(resolved)?);
@@ -1970,7 +1975,7 @@ impl SearchRun<'_> {
             sec,
             allow_partial,
         } = *self;
-        let started_with = engine.shard_total(&scope.indices);
+        let started_with = engine.shard_total_of(&scope.resolved);
         engine.require_embedding_provider(&request.query)?;
         for clause in &request.rescore {
             engine.require_embedding_provider(&clause.query)?;
@@ -2378,7 +2383,10 @@ pub(crate) fn run_scroll(
             reason: format!("No search context found for id [{scroll_id}]"),
         })?;
     let mut result = if cursor.exhausted {
-        suggest_only_result(started.elapsed(), engine.shard_total(&state.scope.indices))
+        suggest_only_result(
+            started.elapsed(),
+            engine.shard_total_of(&state.scope.resolved),
+        )
     } else {
         let mut request = cursor.request;
         request.search_after = cursor.last_sort_values.clone();
@@ -2565,7 +2573,8 @@ pub(crate) fn run_search(
             let (local_expr, remote) = resolve_search_expression(engine, expr)?;
             remote_cluster = remote;
             let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
-            let resolved = engine.searchable_targets(resolved, sec)?;
+            let mut resolved = engine.searchable_targets(resolved, sec)?;
+            engine.restrict_search_routing(&mut resolved, local_expr, params)?;
             let mut opened = engine.open_search_scope(resolved)?;
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
             Arc::new(opened)
@@ -2575,7 +2584,7 @@ pub(crate) fn run_search(
     let sec = &limited_sec;
     let allow_partial = allow_partial_results(engine, params)?;
     let total_indices = scope.indices.len();
-    let total_shards = engine.shard_total(&scope.indices);
+    let total_shards = engine.shard_total_of(&scope.resolved);
     if let Some(err) = options_error {
         let failures = scope
             .indices
@@ -2853,7 +2862,7 @@ pub(crate) fn run_search(
                 indices: scope.indices.clone(),
                 search_type: "query_then_fetch".to_owned(),
                 node_id: engine.local_node().id.as_str().to_owned(),
-                total_shards: u64::from(engine.shard_total(&scope.indices).max(1)),
+                total_shards: u64::from(engine.shard_total_of(&scope.resolved).max(1)),
                 source,
                 measurements: quorix_plugins::QueryMeasurements {
                     latency_ns: elapsed_ns.max(1),
@@ -3572,6 +3581,7 @@ fn execute_bulk(
                 && !missing_required_alias
                 && preprocessed[idx].is_none()
                 && matches!(item.op, BulkOp::Index | BulkOp::Create)
+                && item.routing.is_none()
                 && item_index.is_some();
             if eligible {
                 let index = item_index.expect("eligible index present");

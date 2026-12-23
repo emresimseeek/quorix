@@ -695,7 +695,9 @@ fn string_list(value: &Value, name: &str) -> QuorixResult<Vec<String>> {
 }
 
 /// Search parameters of the URL that shape the query of the source read.
-const SEARCH_PARAMS: [&str; 7] = [
+const SEARCH_PARAMS: [&str; 9] = [
+    "routing",
+    "preference",
     "q",
     "df",
     "default_operator",
@@ -1273,7 +1275,8 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
         plan.ignore_unavailable,
         plan.allow_no_indices,
     )?;
-    let resolved = engine.searchable_targets(resolved, sec)?;
+    let mut resolved = engine.searchable_targets(resolved, sec)?;
+    engine.restrict_search_routing(&mut resolved, Some(&plan.source_expr), &plan.search_params)?;
     if let Some(dest) = &plan.dest {
         let target = engine
             .resolve_search_targets(Some(&dest.index), true, true)
@@ -1424,6 +1427,7 @@ fn slice_request(base: &SearchRequest, id: usize, max: usize) -> SearchRequest {
             field: "_id".to_owned(),
             id: id as u32,
             max: max as u32,
+            shards: None,
         })],
         should: Vec::new(),
         must_not: Vec::new(),

@@ -283,10 +283,12 @@ fn op_search_shards(
 ) -> QuorixResult<Resp> {
     let requested = ctx.matched.param("index");
     let names = engine.resolve_indices(requested, false, true)?;
+    let mut resolved = engine.resolve_search_targets(requested, false, true)?;
+    engine.restrict_search_routing(&mut resolved, requested, &ctx.query.extra)?;
     let view = crate::cluster_view::ClusterView::of(engine);
     let indices = view.select(Some(&names));
     let mut out = Vec::with_capacity(512);
-    crate::cluster_report::write_search_shards(&mut out, &view, &indices);
+    crate::cluster_report::write_search_shards(&mut out, &view, &indices, &resolved.index_shards);
     Ok(crate::server::json_response(
         StatusCode::OK,
         hyper::body::Bytes::from(out),

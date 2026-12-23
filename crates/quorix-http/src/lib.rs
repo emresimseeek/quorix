@@ -97,6 +97,7 @@ pub mod replication;
 ))]
 pub(crate) mod rollup_runner;
 pub mod router;
+mod routing_ops;
 pub mod sax;
 pub mod scripts_handler;
 pub mod search_dsl;

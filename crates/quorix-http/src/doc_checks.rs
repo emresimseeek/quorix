@@ -47,13 +47,7 @@ pub(crate) fn misrouted(
     stored_routing: Option<&str>,
     request_routing: Option<&str>,
 ) -> bool {
-    if meta.settings.number_of_shards <= 1 || stored_routing == request_routing {
-        return false;
-    }
-    let shard = |routing: Option<&str>| {
-        quorix_cluster::routing::compute_index_doc_shard_id(meta, id, routing).ok()
-    };
-    shard(stored_routing) != shard(request_routing)
+    crate::routing_ops::misrouted(meta, id, stored_routing, request_routing)
 }
 
 /// A write with `require_alias=true` may only name an alias.
