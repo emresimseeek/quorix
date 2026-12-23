@@ -662,7 +662,7 @@ fn parse_refresh_interval_ms(raw: &str) -> QuorixResult<u64> {
             .trim()
             .parse::<u64>()
             .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse refresh_interval [{raw}]"),
+                reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
             });
     }
     if let Some(num) = s.strip_suffix('s') {
@@ -671,7 +671,7 @@ fn parse_refresh_interval_ms(raw: &str) -> QuorixResult<u64> {
             .parse::<u64>()
             .map(|v| v.saturating_mul(1000))
             .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse refresh_interval [{raw}]"),
+                reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
             });
     }
     if let Some(num) = s.strip_suffix('m') {
@@ -680,11 +680,11 @@ fn parse_refresh_interval_ms(raw: &str) -> QuorixResult<u64> {
             .parse::<u64>()
             .map(|v| v.saturating_mul(60_000))
             .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse refresh_interval [{raw}]"),
+                reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
             });
     }
     s.parse::<u64>().map_err(|_| QuorixError::IllegalArgument {
-        reason: format!("failed to parse refresh_interval [{raw}]"),
+        reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
     })
 }
 
@@ -734,7 +734,13 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             ("number_of_replicas", Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
                 let n = s.parse::<u32>().map_err(|_| QuorixError::IllegalArgument {
-                    reason: format!("failed to parse value [{s}] for [index.number_of_replicas]"),
+                    reason: if s.parse::<i64>().is_ok_and(|v| v < 0) {
+                        format!(
+                            "Failed to parse value [{s}] for setting [index.number_of_replicas] must be >= 0"
+                        )
+                    } else {
+                        format!("Failed to parse value [{s}] for setting [index.number_of_replicas]")
+                    },
                 })?;
                 update.number_of_replicas = Some(n);
             }
@@ -1107,20 +1113,50 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_delete(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = required_param(ctx, "index")?;
-        let ignore_unavailable = param_bool(&ctx.query.extra, "ignore_unavailable", false)?;
-        let allow_no_indices = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
+        let opts = crate::index_expr::options_of(
+            ctx,
+            quorix_index::IndicesOptions {
+                expand_closed: true,
+                ignore_aliases: true,
+                allow_data_streams: false,
+                ..quorix_index::IndicesOptions::strict_expand_open()
+            },
+        )?;
         let engine = Arc::clone(&self.engine);
         blocking(move || {
             engine.fail_destructive(&expr)?;
             let state = engine.metadata_store().current_state();
-            let targets = quorix_index::resolve_delete_targets(
-                &state,
-                &expr,
-                quorix_index::TargetOptions {
-                    ignore_unavailable,
-                    allow_no_indices,
-                },
-            )?;
+            if !opts.ignore_unavailable {
+                for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    if part.contains('*')
+                        || part == "_all"
+                        || state.indices_by_name.contains_key(part)
+                    {
+                        continue;
+                    }
+                    if state.alias(part).is_none() {
+                        continue;
+                    }
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "The provided expression [{part}] matches an alias, specify the corresponding concrete indices instead."
+                        ),
+                    });
+                }
+            }
+            let targets = quorix_index::resolve_indices_with(&state, Some(&expr), &opts)?;
+            for ds in state.data_streams.values() {
+                if let Some(index) = ds.current_write_index()
+                    && targets.iter().any(|name| name == index)
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "index [{index}] is the write index for data stream [{}] and cannot be deleted",
+                            ds.name
+                        ),
+                    });
+                }
+            }
             // All or nothing: a block on one index keeps the others too.
             for meta in targets.iter().filter_map(|name| state.index_by_name(name)) {
                 crate::indices_ops::check_delete_index_allowed(meta)?;
@@ -1139,14 +1175,16 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_exists(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = required_param(ctx, "index")?;
+        let opts = crate::index_expr::options_of(ctx, crate::index_expr::open_and_closed())?;
         let engine = Arc::clone(&self.engine);
-        let exists = blocking(
-            move || match engine.resolve_indices(Some(&expr), false, false) {
-                Ok(targets) => Ok(!targets.is_empty()),
+        let exists = blocking(move || {
+            let state = engine.metadata_store().current_state();
+            match quorix_index::resolve_indices_with(&state, Some(&expr), &opts) {
+                Ok(_) => Ok(true),
                 Err(QuorixError::IndexNotFound { .. }) => Ok(false),
                 Err(err) => Err(err),
-            },
-        )
+            }
+        })
         .await?;
         Ok(empty(if exists {
             StatusCode::OK
@@ -1352,15 +1390,23 @@ impl<F> AdminHttpHandler<F> {
         });
         let mut out = Vec::with_capacity(metas.len() * 192 + 16);
         out.push(b'{');
-        for (i, meta) in metas.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            write_key(&mut out, &meta.name);
+        let mut first = true;
+        for meta in &metas {
             let filtered: BTreeMap<String, String> = index_settings_to_dotted(meta)
                 .into_iter()
                 .filter(|(k, _)| matches_any_pattern(k, name_filter.as_deref()))
                 .collect();
+            if name_filter.is_some()
+                && filtered.is_empty()
+                && defaults.as_ref().is_none_or(BTreeMap::is_empty)
+            {
+                continue;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            write_key(&mut out, &meta.name);
             out.extend_from_slice(b"{\"settings\":");
             write_settings_map(&mut out, &filtered, flat_settings);
             if let Some(defs) = &defaults {
@@ -1391,6 +1437,16 @@ impl<F> AdminHttpHandler<F> {
                 expr.as_deref(),
                 &opts,
             )?;
+            let prepared = |name: &str| -> QuorixResult<IndexSettingsUpdate> {
+                let mut update = update.clone();
+                if preserve_existing {
+                    drop_existing_settings(&mut update, &*engine.get_index_metadata(name)?);
+                }
+                Ok(update)
+            };
+            for name in &targets {
+                engine.check_settings_update(name, prepared(name)?)?;
+            }
             for name in targets {
                 let mut update = update.clone();
                 if preserve_existing {
@@ -1612,6 +1668,8 @@ impl<F> AdminHttpHandler<F> {
             });
         }
         let wait = crate::cluster_health::HealthWait::parse(&ctx.query.extra, expr.is_some())?;
+        let index_options =
+            crate::index_expr::options_of(ctx, crate::index_expr::open_and_closed())?;
         let store = Arc::clone(self.engine.metadata_store());
         let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
         let engine = Arc::clone(&self.engine);
@@ -1619,7 +1677,11 @@ impl<F> AdminHttpHandler<F> {
         let probe = || {
             let (names, missing) = match expr.as_deref() {
                 None => (None, false),
-                Some(expr) => match engine.resolve_indices(Some(expr), false, true) {
+                Some(expr) => match quorix_index::resolve_indices_with(
+                    &engine.metadata_store().current_state(),
+                    Some(expr),
+                    &index_options,
+                ) {
                     Ok(names) => (Some(names), false),
                     Err(_) => (Some(Vec::new()), true),
                 },

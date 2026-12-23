@@ -27,6 +27,8 @@ pub struct IndicesOptions {
     pub ignore_aliases: bool,
     /// An alias may name more than one index.
     pub allow_aliases_to_multiple_indices: bool,
+    /// Data stream names are accepted and stand for their backing indices.
+    pub allow_data_streams: bool,
 }
 
 impl IndicesOptions {
@@ -41,6 +43,7 @@ impl IndicesOptions {
             expand_hidden: false,
             ignore_aliases: false,
             allow_aliases_to_multiple_indices: true,
+            allow_data_streams: true,
         }
     }
 
@@ -141,6 +144,9 @@ fn concrete_of(state: &ClusterState, name: &str, opts: &IndicesOptions) -> Optio
                 .collect(),
         );
     }
+    if !opts.allow_data_streams {
+        return None;
+    }
     state.data_stream(name).map(|ds| {
         ds.backing_indices
             .iter()
@@ -193,7 +199,7 @@ fn expand_pattern(
         }
     }
     for ds in state.data_streams.values() {
-        if !wildcard_match(pattern, &ds.name) {
+        if !opts.allow_data_streams || !wildcard_match(pattern, &ds.name) {
             continue;
         }
         matched = true;
@@ -257,7 +263,7 @@ pub fn resolve_indices_with(
                 reason: "must not start with '_'.".to_owned(),
             });
         }
-        let is_pattern = name.contains('*');
+        let is_pattern = name.contains('*') || name == "_all";
         if !is_pattern {
             if !add && let Some(found) = concrete_of(state, name, opts) {
                 for index in found {

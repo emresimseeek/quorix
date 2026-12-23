@@ -258,6 +258,7 @@ fn action_options() -> IndicesOptions {
     IndicesOptions {
         allow_no_indices: false,
         ignore_aliases: true,
+        allow_data_streams: false,
         ..IndicesOptions::strict_expand_open()
     }
 }
@@ -471,6 +472,7 @@ fn find_aliases(state: &ClusterState, ctx: &HttpRequestContext) -> QuorixResult<
     let opts = IndicesOptions {
         expand_closed: true,
         expand_hidden: true,
+        allow_data_streams: false,
         ..IndicesOptions::strict_expand_open()
     }
     .with_params(|name| ctx.query.extra.get(name).cloned())?;

@@ -493,9 +493,47 @@ pub(crate) fn unknown_setting(key: &str) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }
 
+/// Whether the value of the setting is a boolean.
+fn is_boolean(key: &str) -> bool {
+    const BOOLEANS: &[&str] = &[
+        "index.hidden",
+        "index.read_only",
+        "index.read_only_allow_delete",
+        "index.mapping.coerce",
+        "index.mapping.ignore_malformed",
+        "index.merge.scheduler.auto_throttle",
+        "index.query.parse.allow_unmapped_fields",
+        "index.query_string.lenient",
+        "index.load_fixed_bitset_filters_eagerly",
+        "index.optimize_auto_generated_id",
+        "index.translog.read_forward",
+        "index.verified_before_close",
+        "index.search.throttled",
+        "index.requests.cache.enable",
+        "index.queries.cache.everything",
+        "index.indexing.slowlog.reformat",
+    ];
+    BOOLEANS.contains(&key)
+        || key.starts_with("index.blocks.")
+        || key.ends_with(".enabled")
+            && !key.starts_with("index.analysis.")
+            && !key.starts_with("index.similarity.")
+            && !key.starts_with("index.routing.")
+            && !key.starts_with("index.plugins.")
+            && !key.starts_with("index.opendistro.")
+            && !key.starts_with("index.ingestion_source.")
+}
+
 /// Checks a value like the setting of OpenSearch parses it.
 pub(crate) fn validate_value(key: &str, value: &str) -> QuorixResult<()> {
     let key = full_key(key);
+    if is_boolean(&key) && !matches!(value, "true" | "false" | "null") {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Failed to parse value [{value}] as only [true] or [false] are allowed."
+            ),
+        });
+    }
     let Some((_, min)) = INT_MIN.iter().find(|(k, _)| *k == key) else {
         return Ok(());
     };
@@ -581,6 +619,23 @@ pub(crate) fn flatten_settings(
     let mut out = Vec::new();
     walk("", settings, &mut out);
     out
+}
+
+/// Checks the `settings` of a template: every key must be an index setting and every value
+/// must parse.
+pub(crate) fn validate_template_settings(settings: Option<&serde_json::Value>) -> QuorixResult<()> {
+    let Some(object) = settings.and_then(serde_json::Value::as_object) else {
+        return Ok(());
+    };
+    for (key, value) in flatten_settings(object) {
+        if !is_known(&key) {
+            return Err(unknown_setting(&key));
+        }
+        if !value.is_null() {
+            validate_value(&key, &json_text(&value))?;
+        }
+    }
+    Ok(())
 }
 
 /// Validates the settings of a create request and keeps the ones the engine applies in `extra`.
@@ -1016,5 +1071,35 @@ mod tests {
         assert_eq!(limit(&extra, "max_terms_count", 65_536), 65_536);
         extra.insert("max_terms_count".to_owned(), "7".to_owned());
         assert_eq!(limit(&extra, "index.max_terms_count", 65_536), 7);
+    }
+
+    #[test]
+    fn boolean_settings_accept_only_true_and_false() {
+        assert!(validate_value("index.blocks.write", "true").is_ok());
+        assert!(validate_value("hidden", "false").is_ok());
+        assert!(validate_value("index.hidden", "null").is_ok());
+        for key in [
+            "index.blocks.write",
+            "hidden",
+            "index.merge_on_flush.enabled",
+        ] {
+            let err = validate_value(key, "maybe").unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("only [true] or [false] are allowed")
+            );
+        }
+        assert!(validate_value("index.refresh_interval", "5s").is_ok());
+    }
+
+    #[test]
+    fn template_settings_must_name_known_settings() {
+        let ok = serde_json::json!({"index": {"number_of_replicas": 0}, "refresh_interval": "1s"});
+        assert!(validate_template_settings(Some(&ok)).is_ok());
+        let unknown = serde_json::json!({"index.bogus": 1});
+        assert!(validate_template_settings(Some(&unknown)).is_err());
+        let bad_value = serde_json::json!({"index.hidden": "zz"});
+        assert!(validate_template_settings(Some(&bad_value)).is_err());
+        assert!(validate_template_settings(None).is_ok());
     }
 }

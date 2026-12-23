@@ -27,18 +27,14 @@ pub fn format_backing_index_name(stream_name: &str, _epoch_ms: i64, generation: 
 pub fn format_rollover_alias_index_name(old_index: &str) -> QuorixResult<String> {
     let Some(dash_pos) = old_index.rfind('-') else {
         return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "index name [{old_index}] does not match pattern '^.*-\\d+$' required for rollover"
-            ),
+            reason: format!("index name [{old_index}] does not match pattern '^.*-\\d+$'"),
         });
     };
     let (prefix, suffix_with_dash) = old_index.split_at(dash_pos);
     let digits = &suffix_with_dash[1..];
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "index name [{old_index}] does not match pattern '^.*-\\d+$' required for rollover"
-            ),
+            reason: format!("index name [{old_index}] does not match pattern '^.*-\\d+$'"),
         });
     }
     let current: u64 = digits.parse().map_err(|_| QuorixError::IllegalArgument {

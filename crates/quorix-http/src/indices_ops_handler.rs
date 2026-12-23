@@ -459,10 +459,32 @@ pub async fn dispatch_indices_extended(
 
 async fn op_close(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let index = required_param(ctx, "index")?;
+    let opts = crate::index_expr::options_of(
+        ctx,
+        quorix_index::IndicesOptions {
+            allow_data_streams: false,
+            ..quorix_index::IndicesOptions::strict_expand_open()
+        },
+    )?;
     let eng = Arc::clone(engine);
     let targets = blocking(move || {
         eng.fail_destructive(&index)?;
-        let targets = eng.resolve_indices(Some(&index), false, false)?;
+        let state = eng.metadata_store().current_state();
+        let targets = quorix_index::resolve_indices_with(&state, Some(&index), &opts)?;
+        let write_indices: Vec<&str> = state
+            .data_streams
+            .values()
+            .filter_map(|ds| ds.current_write_index())
+            .filter(|write| targets.iter().any(|name| name == write))
+            .collect();
+        if !write_indices.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "cannot close the following data stream write indices [{}]",
+                    write_indices.join(",")
+                ),
+            });
+        }
         for name in &targets {
             eng.close_index(name)?;
         }
@@ -489,6 +511,7 @@ async fn op_open(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         quorix_index::IndicesOptions {
             expand_closed: true,
             expand_open: false,
+            allow_data_streams: false,
             ..quorix_index::IndicesOptions::strict_expand_open()
         },
     )?;
@@ -960,6 +983,10 @@ async fn op_resolve_index(
         }
         out.extend_from_slice(b",\"attributes\":");
         write_str_slice_array(&mut out, &idx.attributes);
+        if let Some(stream) = &idx.data_stream {
+            out.extend_from_slice(b",\"data_stream\":");
+            write_json_str(&mut out, stream);
+        }
         out.push(b'}');
     }
     out.extend_from_slice(b"],\"aliases\":[");

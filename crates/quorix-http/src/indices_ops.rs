@@ -194,6 +194,7 @@ pub struct ResolvedIndexInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedIndexEntry {
     pub name: String,
+    pub data_stream: Option<String>,
     pub attributes: Vec<&'static str>,
     pub aliases: Vec<String>,
 }
@@ -536,6 +537,9 @@ impl ResizeRequest {
 
 /// `IndexMetadata.getRoutingFactor` of OpenSearch; `Ok(())` when one count divides the other.
 fn routing_factor(source: u32, target: u32) -> QuorixResult<()> {
+    if source == target {
+        return Ok(());
+    }
     let (small, large, word) = if source < target {
         (source, target, "factor")
     } else {
@@ -874,14 +878,14 @@ impl SingleNodeEngine {
             TransformMode::Clone if target_shards != src_shards => {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
-                        "the number of target shards [{target_shards}] must be the same as the number of source shards [{src_shards}]"
+                        "the number of target shards ({target_shards}) must be the same as the number of source shards ({src_shards})"
                     ),
                 });
             }
-            TransformMode::Shrink if target_shards == 0 || target_shards >= src_shards => {
+            TransformMode::Shrink if target_shards == 0 || target_shards > src_shards => {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
-                        "the number of target shards [{target_shards}] must be less than the number of source shards [{src_shards}]"
+                        "the number of target shards [{target_shards}] must be less that the number of source shards [{src_shards}]"
                     ),
                 });
             }
@@ -919,6 +923,15 @@ impl SingleNodeEngine {
                 reason: "cannot provide index.number_of_routing_shards on resize".to_owned(),
             });
         }
+        let state = self.store.current_state();
+        if let Some(existing) = state.index_by_name(target) {
+            return Err(QuorixError::ResourceAlreadyExists {
+                reason: format!("index [{target}/{}] already exists", existing.uuid),
+                resource_type: "index_or_alias".to_owned(),
+                resource_id: target.to_owned(),
+                index_uuid: Some(existing.uuid.to_string()),
+            });
+        }
         if !has_index_block(&src_meta, "write")
             && !has_index_block(&src_meta, "read_only")
             && !has_index_block(&src_meta, "read_only_allow_delete")
@@ -929,12 +942,15 @@ impl SingleNodeEngine {
                 ),
             });
         }
-        if self.exists_index(target) {
-            return Err(QuorixError::ResourceAlreadyExists {
-                reason: format!("index [{target}/_na_] already exists"),
-                resource_type: "index_already_exists_exception".to_owned(),
-                resource_id: target.to_owned(),
-                index_uuid: None,
+        if mode == TransformMode::Shrink && src_shards == 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "can't shrink an index with only one shard".to_owned(),
+            });
+        }
+        if state.alias(target).is_some() {
+            return Err(QuorixError::InvalidIndexName {
+                index: target.to_owned(),
+                reason: format!("Invalid index name [{target}], already exists as alias"),
             });
         }
 
@@ -996,12 +1012,11 @@ impl SingleNodeEngine {
         let mut successful = 0u64;
         for name in targets {
             let shard = self.shard(name)?;
-            {
-                let state = Self::lock(&shard);
-                if is_index_closed(&state.metadata) {
-                    continue;
-                }
-            }
+            let state = Self::lock(&shard);
+            check_not_closed(&state.metadata)?;
+        }
+        for name in targets {
+            let shard = self.shard(name)?;
             self.forcemerge_shard(&shard, max_num_segments, only_expunge_deletes, flush)?;
             successful += 1;
         }
@@ -1068,7 +1083,7 @@ impl SingleNodeEngine {
             }
             let mut attributes = vec![if closed { "closed" } else { "open" }];
             if hidden {
-                attributes.push("hidden");
+                attributes.insert(0, "hidden");
             }
             let mut index_aliases: Vec<String> = state
                 .aliases
@@ -1078,6 +1093,11 @@ impl SingleNodeEngine {
                 .collect();
             index_aliases.sort();
             indices.push(ResolvedIndexEntry {
+                data_stream: state
+                    .data_streams
+                    .values()
+                    .find(|ds| ds.backing_indices.contains(idx_name))
+                    .map(|ds| ds.name.clone()),
                 name: idx_name.clone(),
                 attributes,
                 aliases: index_aliases,
@@ -1087,7 +1107,12 @@ impl SingleNodeEngine {
 
         let mut aliases = Vec::new();
         for (alias_name, bindings) in state.aliases.iter() {
-            if matches(alias_name) {
+            let hidden = !bindings.is_empty()
+                && bindings
+                    .values()
+                    .all(|definition| definition.is_hidden == Some(true));
+            let named = patterns.iter().any(|p| p == alias_name);
+            if matches(alias_name) && (named || opts.expand_hidden || !hidden) {
                 let mut targets: Vec<String> = bindings.keys().cloned().collect();
                 targets.sort();
                 aliases.push(ResolvedAliasEntry {

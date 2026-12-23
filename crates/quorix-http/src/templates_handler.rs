@@ -181,6 +181,7 @@ fn parse_template_body(val: Option<&Value>) -> QuorixResult<TemplateBody> {
             caused_by: None,
         });
     };
+    crate::index_settings::validate_template_settings(obj.get("settings"))?;
     if let Some(mappings) = obj.get("mappings") {
         quorix_index::mapping::validate_template_mapping_dates(mappings)?;
     }
@@ -462,6 +463,67 @@ fn matches_filter(name: &str, filter: Option<&str>) -> bool {
         .any(|p| wildcard_match(p, name))
 }
 
+/// A lookup by name that finds nothing answers `404`; one without a name never does.
+fn lookup_status(ctx: &HttpRequestContext, nothing_found: bool) -> StatusCode {
+    if nothing_found && ctx.matched.param("name").is_some() {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    }
+}
+
+fn missing_template(name: &str) -> QuorixError {
+    QuorixError::ResourceNotFound {
+        resource_type: "index_template".to_owned(),
+        resource_id: name.to_owned(),
+        reason: format!("__index_template_missing__: index_template [{name}] missing"),
+    }
+}
+
+fn as_missing(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::ResourceNotFound {
+            resource_type,
+            resource_id,
+            reason,
+        } => QuorixError::ResourceNotFound {
+            resource_type,
+            resource_id,
+            reason: format!("__index_template_missing__: {reason}"),
+        },
+        other => other,
+    }
+}
+
+/// The templates a delete request names: patterns expand over the existing names and must
+/// match something.
+fn expand_delete_names(requested: &str, existing: &[String]) -> QuorixResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for part in requested
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if part.contains('*') {
+            let before = out.len();
+            out.extend(
+                existing
+                    .iter()
+                    .filter(|name| wildcard_match(part, name))
+                    .cloned(),
+            );
+            if out.len() == before {
+                return Err(missing_template(part));
+            }
+        } else {
+            out.push(part.to_owned());
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|name| seen.insert(name.clone()));
+    Ok(out)
+}
+
 fn is_exact_name(filter: Option<&str>) -> bool {
     match filter {
         None => false,
@@ -558,7 +620,8 @@ async fn op_get_component_template(
         .iter()
         .map(|tpl| component_template_to_value(tpl, flat))
         .collect();
-    ok_json_value(StatusCode::OK, &json!({ "component_templates": items }))
+    let status = lookup_status(ctx, items.is_empty());
+    ok_json_value(status, &json!({ "component_templates": items }))
 }
 
 async fn op_delete_component_template(
@@ -568,20 +631,19 @@ async fn op_delete_component_template(
     let name = required_param(ctx, "name")?;
     let engine = Arc::clone(engine);
     blocking(move || {
-        engine
-            .delete_component_template(&name)
-            .map_err(|err| match err {
-                QuorixError::ResourceNotFound {
-                    resource_type,
-                    resource_id,
-                    reason,
-                } => QuorixError::ResourceNotFound {
-                    resource_type,
-                    resource_id,
-                    reason: format!("__index_template_missing__: {reason}"),
-                },
-                other => other,
-            })
+        let existing: Vec<String> = engine
+            .metadata_store()
+            .current_state()
+            .component_templates
+            .keys()
+            .cloned()
+            .collect();
+        for name in expand_delete_names(&name, &existing)? {
+            engine
+                .delete_component_template(&name)
+                .map_err(as_missing)?;
+        }
+        Ok(())
     })
     .await?;
     ack_ok()
@@ -595,8 +657,9 @@ async fn op_exists_component_template(
     let exists = engine
         .metadata_store()
         .current_state()
-        .component_template(&name)
-        .is_some();
+        .component_templates
+        .keys()
+        .any(|existing| matches_filter(existing, Some(&name)));
     Ok(empty(if exists {
         StatusCode::OK
     } else {
@@ -631,6 +694,20 @@ async fn op_put_index_template(
             });
         }
         let map = parse_body_object(&body)?;
+        if !map.contains_key("index_patterns") {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Required [index_patterns]".to_owned(),
+            });
+        }
+        if map
+            .get("priority")
+            .and_then(Value::as_i64)
+            .is_some_and(|priority| priority < 0)
+        {
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: index template priority must be >= 0;".to_owned(),
+            });
+        }
         let template = IndexTemplate {
             name: name.clone(),
             index_patterns: parse_string_list(map.get("index_patterns"), "index_patterns")?,
@@ -681,7 +758,8 @@ async fn op_get_index_template(
         .iter()
         .map(|tpl| index_template_to_value(tpl, flat))
         .collect();
-    ok_json_value(StatusCode::OK, &json!({ "index_templates": items }))
+    let status = lookup_status(ctx, items.is_empty());
+    ok_json_value(status, &json!({ "index_templates": items }))
 }
 
 async fn op_delete_index_template(
@@ -691,20 +769,17 @@ async fn op_delete_index_template(
     let name = required_param(ctx, "name")?;
     let engine = Arc::clone(engine);
     blocking(move || {
-        engine
-            .delete_index_template(&name)
-            .map_err(|err| match err {
-                QuorixError::ResourceNotFound {
-                    resource_type,
-                    resource_id,
-                    reason,
-                } => QuorixError::ResourceNotFound {
-                    resource_type,
-                    resource_id,
-                    reason: format!("__index_template_missing__: {reason}"),
-                },
-                other => other,
-            })
+        let existing: Vec<String> = engine
+            .metadata_store()
+            .current_state()
+            .index_templates
+            .keys()
+            .cloned()
+            .collect();
+        for name in expand_delete_names(&name, &existing)? {
+            engine.delete_index_template(&name).map_err(as_missing)?;
+        }
+        Ok(())
     })
     .await?;
     ack_ok()
@@ -718,8 +793,9 @@ async fn op_exists_index_template(
     let exists = engine
         .metadata_store()
         .current_state()
-        .index_template(&name)
-        .is_some();
+        .index_templates
+        .keys()
+        .any(|existing| matches_filter(existing, Some(&name)));
     Ok(empty(if exists {
         StatusCode::OK
     } else {
@@ -733,6 +809,11 @@ fn simulated_template(name: &str, body: &[u8]) -> QuorixResult<Option<IndexTempl
         return Ok(None);
     }
     let map = parse_body_object(body)?;
+    if !map.contains_key("index_patterns") {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Required [index_patterns]".to_owned(),
+        });
+    }
     Ok(Some(IndexTemplate {
         name: name.to_owned(),
         index_patterns: parse_string_list(map.get("index_patterns"), "index_patterns")?,
@@ -882,6 +963,7 @@ async fn op_put_legacy_template(
                 reason: "Validation Failed: 1: index patterns are missing;".to_owned(),
             });
         }
+        crate::index_settings::validate_template_settings(map.get("settings"))?;
         if let Some(mappings) = map.get("mappings") {
             quorix_index::mapping::validate_template_mapping_dates(mappings)?;
         }
@@ -913,14 +995,7 @@ async fn op_get_legacy_template(
         .cloned()
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    if entries.is_empty() && is_exact_name(filter.as_deref()) {
-        let missing = filter.unwrap_or_default();
-        return Err(QuorixError::ResourceNotFound {
-            resource_type: "index_template".to_owned(),
-            resource_id: missing.clone(),
-            reason: format!("index_template_missing_exception: [{missing}] missing"),
-        });
-    }
+    let status = lookup_status(ctx, entries.is_empty());
     let mut out = Map::new();
     for tpl in entries {
         out.insert(
@@ -928,7 +1003,7 @@ async fn op_get_legacy_template(
             legacy_template_to_value(&tpl, flat_settings(ctx)),
         );
     }
-    ok_json_value(StatusCode::OK, &Value::Object(out))
+    ok_json_value(status, &Value::Object(out))
 }
 
 async fn op_delete_legacy_template(
@@ -938,20 +1013,17 @@ async fn op_delete_legacy_template(
     let name = required_param(ctx, "name")?;
     let engine = Arc::clone(engine);
     blocking(move || {
-        engine
-            .delete_legacy_template(&name)
-            .map_err(|err| match err {
-                QuorixError::ResourceNotFound {
-                    resource_type,
-                    resource_id,
-                    reason,
-                } => QuorixError::ResourceNotFound {
-                    resource_type,
-                    resource_id,
-                    reason: format!("__index_template_missing__: {reason}"),
-                },
-                other => other,
-            })
+        let existing: Vec<String> = engine
+            .metadata_store()
+            .current_state()
+            .legacy_templates
+            .keys()
+            .cloned()
+            .collect();
+        for name in expand_delete_names(&name, &existing)? {
+            engine.delete_legacy_template(&name).map_err(as_missing)?;
+        }
+        Ok(())
     })
     .await?;
     ack_ok()
@@ -965,8 +1037,9 @@ async fn op_exists_legacy_template(
     let exists = engine
         .metadata_store()
         .current_state()
-        .legacy_template(&name)
-        .is_some();
+        .legacy_templates
+        .keys()
+        .any(|existing| matches_filter(existing, Some(&name)));
     Ok(empty(if exists {
         StatusCode::OK
     } else {

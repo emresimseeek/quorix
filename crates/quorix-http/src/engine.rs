@@ -2246,32 +2246,41 @@ fn random_score_salt(index: &str, shard: u32) -> i32 {
 pub fn validate_index_name(name: &str) -> QuorixResult<()> {
     let invalid = |reason: &str| QuorixError::InvalidIndexName {
         index: name.to_owned(),
-        reason: reason.to_owned(),
+        reason: format!("Invalid index name [{name}], {reason}"),
     };
-    if name.is_empty() {
-        return Err(invalid("must not be empty"));
-    }
-    if name == "." || name == ".." {
-        return Err(invalid("must not be '.' or '..'"));
-    }
-    if name.len() > 255 {
-        return Err(invalid("index name is too long, (255 bytes max)"));
-    }
-    if name.starts_with(['_', '-', '+']) {
-        return Err(invalid("must not start with '_', '-', or '+'"));
-    }
-    if name.chars().any(|c| c.is_uppercase()) {
-        return Err(invalid("must be lowercase"));
-    }
     if name.chars().any(|c| {
         matches!(
             c,
-            '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' | ',' | '#' | ':'
+            '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' | ','
         )
     }) {
         return Err(invalid(
             "must not contain the following characters [ , \", *, \\, <, |, ,, >, /, ?]",
         ));
+    }
+    if name.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if name.contains('#') {
+        return Err(invalid("must not contain '#'"));
+    }
+    if name.contains(':') {
+        return Err(invalid("must not contain ':'"));
+    }
+    if name.starts_with(['_', '-', '+']) {
+        return Err(invalid("must not start with '_', '-', or '+'"));
+    }
+    if name.len() > 255 {
+        return Err(invalid(&format!(
+            "index name is too long, ({} > 255)",
+            name.len()
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(invalid("must not be '.' or '..'"));
+    }
+    if name.chars().any(|c| c.is_uppercase()) {
+        return Err(invalid("must be lowercase"));
     }
     Ok(())
 }
@@ -4568,6 +4577,12 @@ impl SingleNodeEngine {
             });
         }
 
+        if state.index_by_name(target).is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "rollover target is a [concrete index] but one of [alias,data_stream] was expected"
+                    .to_owned(),
+            });
+        }
         Err(QuorixError::IllegalArgument {
             reason: format!("rollover target [{target}] does not exist"),
         })
@@ -4657,7 +4672,22 @@ impl SingleNodeEngine {
                 AliasAction::Add {
                     alias, definition, ..
                 } => {
-                    validate_alias_filter(definition.filter.as_deref())?;
+                    if definition
+                        .index_routing
+                        .as_deref()
+                        .is_some_and(|routing| routing.contains(','))
+                    {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "alias [{alias}] has several index routing values associated with it"
+                            ),
+                        });
+                    }
+                    validate_alias_filter(definition.filter.as_deref()).map_err(|_| {
+                        QuorixError::IllegalArgument {
+                            reason: format!("failed to parse filter for alias [{alias}]"),
+                        }
+                    })?;
                     let removed = actions
                         .iter()
                         .any(|a| matches!(a, AliasAction::RemoveIndex { index } if index == alias));
@@ -4723,8 +4753,27 @@ impl SingleNodeEngine {
     pub fn update_settings(
         &self,
         name: &str,
-        mut update: IndexSettingsUpdate,
+        update: IndexSettingsUpdate,
     ) -> QuorixResult<Arc<IndexMetadata>> {
+        let (meta, update) = self.checked_settings_update(name, update)?;
+        self.apply_settings_update(name, meta, update)
+    }
+
+    /// Checks an update of the settings of `name` without applying it, so that a request over
+    /// several indices can refuse before it changes any of them.
+    pub(crate) fn check_settings_update(
+        &self,
+        name: &str,
+        update: IndexSettingsUpdate,
+    ) -> QuorixResult<()> {
+        self.checked_settings_update(name, update).map(|_| ())
+    }
+
+    fn checked_settings_update(
+        &self,
+        name: &str,
+        mut update: IndexSettingsUpdate,
+    ) -> QuorixResult<(Arc<IndexMetadata>, IndexSettingsUpdate)> {
         if let Some(value) = update.extra.remove("translog.durability") {
             update
                 .extra
@@ -4810,6 +4859,15 @@ impl SingleNodeEngine {
         if !only_block_or_state {
             crate::indices_ops::check_metadata_write_allowed(&meta)?;
         }
+        Ok((meta, update))
+    }
+
+    fn apply_settings_update(
+        &self,
+        name: &str,
+        meta: Arc<IndexMetadata>,
+        update: IndexSettingsUpdate,
+    ) -> QuorixResult<Arc<IndexMetadata>> {
         let prev_refresh_ms = meta.settings.refresh_interval_ms;
         let next_refresh_opt = update.refresh_interval_ms;
         self.store

@@ -283,7 +283,32 @@ async fn op_delete_data_stream(
 ) -> QuorixResult<Resp> {
     let name = required_param(ctx, "name")?;
     let engine = Arc::clone(engine);
-    blocking(move || engine.delete_data_stream(&name)).await?;
+    blocking(move || {
+        let state = engine.metadata_store().current_state();
+        let mut names: Vec<String> = Vec::new();
+        for part in name.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if part.contains('*') || part == "_all" {
+                names.extend(
+                    state
+                        .data_streams
+                        .keys()
+                        .filter(|existing| {
+                            part == "_all" || quorix_common::wildcard_match(part, existing)
+                        })
+                        .cloned(),
+                );
+            } else if state.data_streams.contains_key(part) {
+                names.push(part.to_owned());
+            }
+        }
+        names.sort();
+        names.dedup();
+        for stream in &names {
+            engine.delete_data_stream(stream)?;
+        }
+        Ok(())
+    })
+    .await?;
     ack_ok()
 }
 
@@ -304,6 +329,9 @@ async fn op_rollover(
     let target = required_param(ctx, "alias")?;
     let new_index = ctx.matched.param("new_index").map(str::to_owned);
     let dry_run = param_bool(&ctx.query.extra, "dry_run", false)?;
+    if let Some(raw) = ctx.query.extra.get("wait_for_active_shards") {
+        crate::cluster_health::parse_active_shards(raw)?;
+    }
     let (conditions, create_body) = parse_rollover_body(&ctx.effective_body)?;
     let engine = Arc::clone(engine);
     let outcome = blocking(move || {

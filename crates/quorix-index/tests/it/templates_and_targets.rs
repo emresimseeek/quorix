@@ -502,3 +502,92 @@ fn template_patterns_overlap_by_their_shortest_name() {
         &set(&["metrics-*"])
     ));
 }
+
+#[test]
+fn all_in_a_list_expands_and_takes_exclusions() {
+    let store = indices_store(&["a1", "a2", "b1"], &[]);
+    let state = store.current_state();
+    let strict = quorix_index::IndicesOptions::strict_expand_open();
+    assert_eq!(
+        quorix_index::resolve_indices_with(&state, Some("_all,-a*"), &strict).unwrap(),
+        ["b1"]
+    );
+    assert_eq!(
+        quorix_index::resolve_indices_with(&state, Some("a1,_all"), &strict).unwrap(),
+        ["a1", "a2", "b1"]
+    );
+}
+
+#[test]
+fn aliases_with_bad_names_are_refused_and_upper_case_is_fine() {
+    let store = indices_store(&["a1"], &[]);
+    let add = |alias: &str| {
+        store.apply_delta_sync(ClusterStateDelta::UpdateAliases {
+            actions: vec![AliasAction::Add {
+                index: "a1".to_owned(),
+                alias: alias.to_owned(),
+                definition: AliasDefinition::default(),
+            }],
+        })
+    };
+    assert!(add("Upper").is_ok());
+    for bad in ["_x", "-x", "a,b", "a b", "a#b", "a:b", "wild*", "a/b", ""] {
+        assert!(add(bad).is_err(), "alias name [{bad}] must be refused");
+    }
+}
+
+#[test]
+fn a_template_used_by_a_data_stream_cannot_be_deleted() {
+    let store = make_store();
+    let template = |name: &str, patterns: &[&str], data_stream: Option<DataStreamSpec>| {
+        ClusterStateDelta::PutIndexTemplate(IndexTemplate {
+            name: name.to_owned(),
+            index_patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
+            priority: 200,
+            composed_of: Vec::new(),
+            template: TemplateBody::default(),
+            version: None,
+            meta_json: None,
+            allow_auto_create: None,
+            data_stream,
+        })
+    };
+    store
+        .apply_delta_sync(template(
+            "ds-template",
+            &["ds-*"],
+            Some(DataStreamSpec::default()),
+        ))
+        .unwrap();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateDataStream {
+            data_stream: quorix_common::DataStreamMetadata {
+                name: "ds-one".to_owned(),
+                timestamp_field: "@timestamp".to_owned(),
+                generation: 1,
+                backing_indices: vec![".ds-ds-one-000001".to_owned()],
+                template: "ds-template".to_owned(),
+                hidden: false,
+                allow_custom_routing: false,
+                created_at_ms: 0,
+            },
+            backing_uuid: IndexUuid::from_bytes([10u8; 16]),
+            settings: IndexSettings::new(1, 0),
+            mapping: Default::default(),
+            shards: Vec::new(),
+        })
+        .unwrap();
+    let delete = ClusterStateDelta::DeleteIndexTemplate {
+        name: "ds-template".to_owned(),
+    };
+    let err = store.apply_delta_sync(delete).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("in use by a data streams [ds-one]")
+    );
+
+    // A template without patterns is accepted, as OpenSearch does.
+    store
+        .apply_delta_sync(template("empty", &[], None))
+        .unwrap();
+}

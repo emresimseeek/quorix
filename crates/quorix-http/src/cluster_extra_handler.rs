@@ -12,7 +12,7 @@ use hyper::{Response, StatusCode};
 use quorix_cluster::{
     FollowerReplication, QueryGroup, QueryGroupStats, ResiliencyMode, ResourceLimits, WlmNodeStats,
 };
-use quorix_common::{QuorixError, QuorixResult, wildcard_match};
+use quorix_common::{QuorixError, QuorixResult};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::SingleNodeEngine;
@@ -406,22 +406,26 @@ fn op_cluster_state(
     let want = |name: &str| metrics.contains(&"_all") || metrics.contains(&name);
 
     let index_filter = ctx.matched.param("index");
-    let filter_parts: Vec<&str> = index_filter
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let index_selected = |name: &str| {
-        filter_parts.is_empty()
-            || filter_parts.iter().any(|pattern| {
-                *pattern == "_all" || *pattern == name || wildcard_match(pattern, name)
-            })
-    };
-
     let view = crate::cluster_view::ClusterView::of(engine);
+    let chosen: Option<std::collections::BTreeSet<String>> = match index_filter {
+        Some(expr) if !expr.trim().is_empty() => {
+            let opts = crate::index_expr::options_of(
+                ctx,
+                quorix_index::IndicesOptions {
+                    ignore_unavailable: true,
+                    ..quorix_index::IndicesOptions::strict_expand_open()
+                },
+            )?;
+            Some(
+                quorix_index::resolve_indices_with(&view.state, Some(expr), &opts)?
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
+    let index_selected = |name: &str| chosen.as_ref().is_none_or(|set| set.contains(name));
+
     let state = Arc::clone(&view.state);
     let mut selected_indices: Vec<(String, std::sync::Arc<quorix_common::IndexMetadata>)> =
         Vec::new();
@@ -476,9 +480,11 @@ fn op_cluster_state(
             write_key(&mut out, name);
             out.extend_from_slice(b"{\"version\":1,\"routing_num_shards\":");
             write_u64(&mut out, u64::from(meta.settings.routing_num_shards));
-            out.extend_from_slice(
-                b",\"state\":\"open\",\"settings\":{\"index\":{\"number_of_shards\":",
-            );
+            out.extend_from_slice(if crate::indices_ops::is_index_closed(meta) {
+                b",\"state\":\"close\",\"settings\":{\"index\":{\"number_of_shards\":".as_slice()
+            } else {
+                b",\"state\":\"open\",\"settings\":{\"index\":{\"number_of_shards\":".as_slice()
+            });
             write_u64(&mut out, u64::from(meta.settings.number_of_shards));
             out.extend_from_slice(b",\"number_of_replicas\":");
             write_u64(&mut out, u64::from(meta.settings.number_of_replicas));
@@ -493,7 +499,14 @@ fn op_cluster_state(
             } else {
                 out.extend_from_slice(b"{}");
             }
-            out.extend_from_slice(b",\"aliases\":[]");
+            out.extend_from_slice(b",\"aliases\":[");
+            for (n, alias) in state.aliases_for_index(name).keys().enumerate() {
+                if n > 0 {
+                    out.push(b',');
+                }
+                write_json_str(&mut out, alias);
+            }
+            out.push(b']');
             if let Some(index) = view.index(name) {
                 crate::cluster_report::write_term_and_sync(&mut out, index);
             }
