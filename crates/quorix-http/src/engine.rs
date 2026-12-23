@@ -13399,8 +13399,10 @@ fn rewrite_interval_rule_aliases(
             if let Some(ref mut uf) = r.use_field {
                 *uf = resolve(uf)?;
             }
-            if let Some(ref mut f) = r.filter {
-                rewrite_interval_rule_aliases(f.rule_mut(), resolve)?;
+            if let Some(ref mut f) = r.filter
+                && let Some(inner) = f.rule_mut()
+            {
+                rewrite_interval_rule_aliases(inner, resolve)?;
             }
         }
         IntervalRule::Prefix(r) => {
@@ -13422,16 +13424,20 @@ fn rewrite_interval_rule_aliases(
             for child in &mut r.intervals {
                 rewrite_interval_rule_aliases(child, resolve)?;
             }
-            if let Some(ref mut f) = r.filter {
-                rewrite_interval_rule_aliases(f.rule_mut(), resolve)?;
+            if let Some(ref mut f) = r.filter
+                && let Some(inner) = f.rule_mut()
+            {
+                rewrite_interval_rule_aliases(inner, resolve)?;
             }
         }
         IntervalRule::AnyOf(r) => {
             for child in &mut r.intervals {
                 rewrite_interval_rule_aliases(child, resolve)?;
             }
-            if let Some(ref mut f) = r.filter {
-                rewrite_interval_rule_aliases(f.rule_mut(), resolve)?;
+            if let Some(ref mut f) = r.filter
+                && let Some(inner) = f.rule_mut()
+            {
+                rewrite_interval_rule_aliases(inner, resolve)?;
             }
         }
     }

@@ -78,6 +78,9 @@ const DESCRIBE_SETTINGS_ROUTE: RouteDef = RouteDef {
 /// they are tried before the table.
 #[must_use]
 pub fn match_priority_route(method: HttpMethod, path: &str) -> Option<MatchedRoute> {
+    if let Some(m) = crate::script_context_api::match_script_context_route(method, path) {
+        return Some(m);
+    }
     if method != HttpMethod::Get {
         return None;
     }

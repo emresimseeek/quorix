@@ -2480,7 +2480,7 @@ pub(crate) fn run_search(
             .map(|record| (record.lang, record.source))
     })?;
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
-    let parsed =
+    let mut parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
     // A search option that a shard refuses fails on the shards, after the indices are known.
     let options_error = match validate_search_options(&parsed, expr, params) {
@@ -2584,7 +2584,9 @@ pub(crate) fn run_search(
         .map(|p| quorix_search::PipelineExecutionTelemetry::new(&p.id));
 
     if let Some(ref pipeline) = active_pipeline {
+        crate::pipeline_source::export(&parsed, &mut request);
         pipeline.execute_request_processors(&mut request, telemetry.as_mut())?;
+        crate::pipeline_source::import(&mut parsed, &request);
         pipeline.execute_phase_results_processors(&mut request, telemetry.as_mut())?;
         for proc in &pipeline.phase_results_processors {
             match proc {

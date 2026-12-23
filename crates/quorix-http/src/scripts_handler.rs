@@ -59,6 +59,7 @@ pub async fn dispatch_scripts(
         "get_script" => Some(op_get_script(engine, ctx)),
         "delete_script" => Some(op_delete_script(engine, ctx)),
         "scripts_painless_execute" => Some(op_execute_script(engine, ctx)),
+        "scripts_painless_context" => Some(crate::script_context_api::op_painless_context(ctx)),
         _ => None,
     }
 }

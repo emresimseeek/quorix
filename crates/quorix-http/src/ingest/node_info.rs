@@ -102,7 +102,10 @@ pub fn search_pipelines_json() -> Vec<u8> {
             "phase_results_processors",
             &["normalization-processor", "score-ranker-processor"],
         ),
-        ("request_processors", &["filter_query", "oversample"]),
+        (
+            "request_processors",
+            &["filter_query", "oversample", "script"],
+        ),
         (
             "response_processors",
             &[
