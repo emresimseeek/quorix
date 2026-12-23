@@ -13,6 +13,7 @@ use crate::ism::policy::{
     ActionOptions, IsmConditions, IsmTransition, cron_next_after_ms, format_duration_ms,
     format_size_bytes,
 };
+use crate::job_user::act_as;
 
 const STATUS_COMPLETED: &str = "completed";
 const STATUS_NOT_MET: &str = "condition_not_met";
@@ -561,39 +562,46 @@ impl IsmEngine {
                     continue;
                 }
             }
-            let Some(metrics) = self.backend.metrics(&index) else {
+            let Some(created_at_ms) = self.backend.creation_time_ms(&index) else {
                 continue;
             };
-            if metrics.deleted {
-                continue;
-            }
             let mut st = self.lock_state();
-            let mut best: Option<(u32, String, String)> = None;
+            let mut found: Vec<(u32, String)> = Vec::new();
             for (policy_id, policy) in &st.policies {
-                for template in &policy.ism_template {
-                    if !template.matches(&index) {
-                        continue;
-                    }
-                    let changed_at = template
-                        .last_updated_time_ms
-                        .unwrap_or(policy.last_updated_time_ms);
-                    if metrics.created_at_ms > 0 && metrics.created_at_ms < changed_at {
-                        continue;
-                    }
-                    if best.as_ref().is_none_or(|(p, _, _)| template.priority > *p) {
-                        best = Some((
-                            template.priority,
-                            policy_id.clone(),
-                            policy.default_state.clone(),
-                        ));
-                    }
+                let best = policy
+                    .ism_template
+                    .iter()
+                    .filter(|template| template.matches(&index))
+                    .filter(|template| {
+                        let changed_at = template
+                            .last_updated_time_ms
+                            .unwrap_or(policy.last_updated_time_ms);
+                        created_at_ms == 0 || created_at_ms >= changed_at
+                    })
+                    .map(|template| template.priority)
+                    .max();
+                if let Some(priority) = best {
+                    found.push((priority, policy_id.clone()));
                 }
             }
-            if let Some((_, policy_id, state)) = best {
-                st.managed.insert(
-                    index.clone(),
-                    ManagedIndex::new(index.clone(), index, policy_id, state, now_ms),
-                );
+            // The highest priority first; a policy whose user may not manage the index is
+            // passed over.
+            found.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let chosen = found.into_iter().find_map(|(_, policy_id)| {
+                let user = st.policy_users.get(&policy_id).cloned();
+                if user
+                    .as_ref()
+                    .is_some_and(|user| !self.backend.user_may_manage(user, &index))
+                {
+                    return None;
+                }
+                let state = st.policies.get(&policy_id)?.default_state.clone();
+                Some((policy_id, state, user))
+            });
+            if let Some((policy_id, state, user)) = chosen {
+                let mut job = ManagedIndex::new(index.clone(), index, policy_id, state, now_ms);
+                job.user = user;
+                st.managed.insert(job.index_name.clone(), job);
                 attached += 1;
             }
         }
@@ -618,7 +626,11 @@ impl IsmEngine {
             settings.jitter,
             key,
         );
-        let removed = self.run_job(&mut m, policy.as_ref(), now_ms, persist);
+        // Every action of the job runs with the rights of its user.
+        let removed = {
+            let _acting = act_as(m.user.clone().as_ref());
+            self.run_job(&mut m, policy.as_ref(), now_ms, persist)
+        };
         let mut st = self.lock_state();
         if removed {
             if st.managed.get(key).is_some_and(|cur| {
@@ -995,7 +1007,8 @@ impl IsmEngine {
                         None,
                     );
                 };
-                if let Some(age) = metrics.rollover_age_ms {
+                // Only a rollover of the alias of this action counts, not one of another alias.
+                if let Some(age) = self.backend.rollover_age_for_alias_ms(&target, &alias) {
                     m.rt.rolled_over = true;
                     m.rt.rolled_over_at_ms
                         .get_or_insert_with(|| now.saturating_sub(age));

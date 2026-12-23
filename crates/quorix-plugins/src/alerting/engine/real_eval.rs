@@ -248,8 +248,24 @@ impl AlertingEngine {
     #[must_use]
     pub fn dry_run_real_json(&self, id: &str) -> Option<JsonValue> {
         let monitor = self.get_monitor(id)?;
+        Some(self.dry_run_monitor_json(&monitor))
+    }
+
+    /// Evaluates a monitor that is not stored, without any side effect, and returns the document
+    /// that `_execute` answers: the OpenSearch form for a monitor of that form, the own form
+    /// otherwise.
+    #[must_use]
+    pub fn dry_run_inline_json(&self, monitor: &Monitor) -> JsonValue {
+        if monitor.real.is_some() {
+            self.dry_run_monitor_json(monitor)
+        } else {
+            self.dry_run_monitor_definition(monitor).to_json()
+        }
+    }
+
+    fn dry_run_monitor_json(&self, monitor: &Monitor) -> JsonValue {
         let now = self.clock.now_unix_ms();
-        let eval = self.evaluate_monitor(&monitor, now, 0);
+        let eval = self.evaluate_monitor(monitor, now, 0);
         let report = MonitorRunReport {
             monitor_id: monitor.id.clone(),
             workflow_id: None,
@@ -266,13 +282,13 @@ impl AlertingEngine {
             error: eval.error,
             raw_results: eval.raw_results,
             outcomes: eval.outcomes,
-            monitor_name: monitor.name,
+            monitor_name: monitor.name.clone(),
             period_start_ms: eval.period_start_ms,
             period_end_ms: eval.period_end_ms,
             real: true,
             action_runs: Vec::new(),
         };
-        Some(report.to_real_json())
+        report.to_real_json()
     }
 
     /// What the engine remembers about the runs of `id`.

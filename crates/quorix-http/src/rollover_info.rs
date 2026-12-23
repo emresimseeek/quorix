@@ -46,11 +46,19 @@ fn infos(meta: &IndexMetadata) -> impl Iterator<Item = (&str, Value)> {
     })
 }
 
-/// Latest rollover time of the index in epoch milliseconds.
-pub(crate) fn rolled_over_at_ms(meta: &IndexMetadata) -> Option<u64> {
+/// Oldest rollover time of the index in epoch milliseconds, as the index management plugin
+/// takes it for `min_rollover_age`.
+pub(crate) fn oldest_rollover_ms(meta: &IndexMetadata) -> Option<u64> {
     infos(meta)
         .filter_map(|(_, info)| info.get("time")?.as_u64())
-        .max()
+        .min()
+}
+
+/// Rollover time of the index away from `alias` in epoch milliseconds.
+pub(crate) fn rolled_over_from_ms(meta: &IndexMetadata, alias: &str) -> Option<u64> {
+    infos(meta)
+        .find(|(name, _)| *name == alias)
+        .and_then(|(_, info)| info.get("time")?.as_u64())
 }
 
 /// Appends `,"rollover_info":{...}` when the index has rolled over; nothing otherwise.

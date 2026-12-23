@@ -233,6 +233,34 @@ pub(crate) fn force_merge(
     .map(|_| ())
 }
 
+/// Shrinks `source` into `target` on the node that holds the primary of `source`. `body` is the
+/// body of the shrink request.
+pub(crate) fn shrink_remote(
+    engine: &SingleNodeEngine,
+    source: &str,
+    target: &str,
+    body: &str,
+) -> Result<(), String> {
+    let state = engine.metadata_store().current_state();
+    let primary = state
+        .index_by_name(source)
+        .and_then(|meta| meta.allocation.primary.clone())
+        .ok_or_else(|| format!("no primary shard of [{source}] is assigned"))?;
+    let path = format!(
+        "/{}/_shrink/{}",
+        encode_expression(source),
+        encode_expression(target)
+    );
+    let unrestricted = SecurityContext::unrestricted();
+    send(
+        engine,
+        source,
+        Some(&primary),
+        job_request("POST", path, body.as_bytes().to_vec(), &unrestricted),
+    )
+    .map(|_| ())
+}
+
 /// Deletes at most `max_docs` documents of `expression` that match `body` (`{"query": ...}`).
 pub(crate) fn delete_by_query(
     engine: &SingleNodeEngine,

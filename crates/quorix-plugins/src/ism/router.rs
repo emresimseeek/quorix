@@ -11,6 +11,7 @@ use super::engine::{
 };
 use super::json::{JsonValue, parse_json};
 use super::policy::IsmPolicy;
+use crate::job_user::JobUser;
 use crate::router::{
     OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest, PluginResponse,
     PluginRoute, PluginRouter,
@@ -60,6 +61,9 @@ pub const ISM_API_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/_opendistro/_ism/retry/{index}"),
     ("POST", "/_opendistro/_refresh_search_analyzers/{index}"),
 ];
+
+/// Action that the permission of a user to manage an index with a policy is checked with.
+pub const MANAGED_INDEX_ACTION: &str = "indices:admin/opensearch/ism/managedindex";
 
 fn operation_id(method: &str, path: &str) -> String {
     let mut normalized = String::with_capacity(path.len());
@@ -204,7 +208,7 @@ impl IsmPluginRouter {
             return error_response(403, "security_exception", &reason);
         }
         if path.starts_with("/_plugins/_sm/") {
-            return self.sm_engine.handle_request(&req);
+            return self.sm_engine.handle_request_as(&req, JobUser::of(sec));
         }
         let op = match parse_operation(&method, &path, &req.path_params) {
             Ok(op) => op,
@@ -212,9 +216,9 @@ impl IsmPluginRouter {
         };
         match op {
             IsmOp::ListPolicies => self.handle_list_policies(),
-            IsmOp::PutPolicyNoId => self.handle_put_policy(None, &req),
+            IsmOp::PutPolicyNoId => self.handle_put_policy(None, &req, sec),
             IsmOp::GetPolicy(id) => self.handle_get_policy(&id),
-            IsmOp::PutPolicy(id) => self.handle_put_policy(Some(&id), &req),
+            IsmOp::PutPolicy(id) => self.handle_put_policy(Some(&id), &req, sec),
             IsmOp::DeletePolicy(id) => self.handle_delete_policy(&id, &req),
             IsmOp::ExistsPolicy(id) => {
                 if self.engine.get_policy(&id).is_some() {
@@ -223,11 +227,11 @@ impl IsmPluginRouter {
                     PluginResponse::json(404, Vec::new())
                 }
             }
-            IsmOp::Add(index) => self.handle_add(index, &req),
+            IsmOp::Add(index) => self.handle_add(index, &req, sec),
             IsmOp::Remove(index) => self.handle_remove(index, &req),
-            IsmOp::ChangePolicy(index) => self.handle_change_policy(index, &req),
+            IsmOp::ChangePolicy(index) => self.handle_change_policy(index, &req, sec),
             IsmOp::Explain(index) => self.handle_explain(index),
-            IsmOp::Retry(index) => self.handle_retry(index, &req),
+            IsmOp::Retry(index) => self.handle_retry(index, &req, sec),
             IsmOp::RefreshAnalyzers(index) => self.handle_refresh_analyzers(&index),
         }
     }
@@ -243,7 +247,12 @@ impl IsmPluginRouter {
         json_response(200, &body)
     }
 
-    fn handle_put_policy(&self, path_id: Option<&str>, req: &PluginRequest) -> PluginResponse {
+    fn handle_put_policy(
+        &self,
+        path_id: Option<&str>,
+        req: &PluginRequest,
+        sec: &SecurityContext,
+    ) -> PluginResponse {
         let parsed_body = match parse_json_body(&req.body) {
             Ok(value) => value,
             Err(reason) => return error_response(400, "parsing_exception", &reason),
@@ -277,10 +286,13 @@ impl IsmPluginRouter {
             Ok(policy) => policy,
             Err(reason) => return error_response(400, "parsing_exception", &reason),
         };
-        match self
-            .engine
-            .put_policy(&policy_id, policy, if_seq_no, if_primary_term)
-        {
+        match self.engine.put_policy_as(
+            &policy_id,
+            policy,
+            if_seq_no,
+            if_primary_term,
+            JobUser::of(sec),
+        ) {
             Ok(result) => {
                 let status = if result.created { 201 } else { 200 };
                 json_response(status, &result.policy.to_envelope_json())
@@ -326,7 +338,12 @@ impl IsmPluginRouter {
         }
     }
 
-    fn handle_add(&self, path_index: Option<String>, req: &PluginRequest) -> PluginResponse {
+    fn handle_add(
+        &self,
+        path_index: Option<String>,
+        req: &PluginRequest,
+        sec: &SecurityContext,
+    ) -> PluginResponse {
         let body = match parse_json_body(&req.body) {
             Ok(value) => value,
             Err(reason) => return error_response(400, "parsing_exception", &reason),
@@ -342,7 +359,9 @@ impl IsmPluginRouter {
             Ok(indices) => indices,
             Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
         };
-        let result = self.engine.attach_policy(&indices, &policy_id);
+        let result = self
+            .engine
+            .attach_policy_as(&indices, &policy_id, Some(sec));
         json_response(200, &result.to_json())
     }
 
@@ -363,6 +382,7 @@ impl IsmPluginRouter {
         &self,
         path_index: Option<String>,
         req: &PluginRequest,
+        sec: &SecurityContext,
     ) -> PluginResponse {
         let body = match parse_json_body(&req.body) {
             Ok(value) => value,
@@ -379,6 +399,9 @@ impl IsmPluginRouter {
             Ok(indices) => indices,
             Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
         };
+        if let Some(denied) = self.denied_index(sec, &indices) {
+            return denied;
+        }
         let mut include = Vec::new();
         if let Some(items) = body.get("include") {
             let Some(array) = items.as_array() else {
@@ -422,8 +445,28 @@ impl IsmPluginRouter {
             include,
             immediate,
         };
-        let result = self.engine.change_policy(&indices, &request);
+        let result = self.engine.change_policy_as(&indices, &request, Some(sec));
         json_response(200, &result.to_json())
+    }
+
+    /// The answer for a requester who may not manage one of `indices`, as OpenSearch gives it.
+    fn denied_index(&self, sec: &SecurityContext, indices: &[String]) -> Option<PluginResponse> {
+        let backend = self.engine.backend();
+        indices
+            .iter()
+            .any(|index| !backend.may_manage(sec, index))
+            .then(|| {
+                error_response(
+                    403,
+                    "security_exception",
+                    &format!(
+                        "User doesn't have required index permissions on one or more requested indices: no permissions for [{}] and User [name={}, backend_roles=[{}], requestedTenant=null]",
+                        MANAGED_INDEX_ACTION,
+                        sec.principal.username,
+                        sec.principal.backend_roles.join(", ")
+                    ),
+                )
+            })
     }
 
     fn handle_explain(&self, index: Option<String>) -> PluginResponse {
@@ -431,7 +474,12 @@ impl IsmPluginRouter {
         json_response(200, &body)
     }
 
-    fn handle_retry(&self, path_index: Option<String>, req: &PluginRequest) -> PluginResponse {
+    fn handle_retry(
+        &self,
+        path_index: Option<String>,
+        req: &PluginRequest,
+        sec: &SecurityContext,
+    ) -> PluginResponse {
         let body = match parse_json_body(&req.body) {
             Ok(value) => value,
             Err(reason) => return error_response(400, "parsing_exception", &reason),
@@ -440,6 +488,9 @@ impl IsmPluginRouter {
             Ok(indices) => indices,
             Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
         };
+        if let Some(denied) = self.denied_index(sec, &indices) {
+            return denied;
+        }
         let result = self.engine.retry_indices(&indices);
         json_response(200, &result.to_json())
     }
