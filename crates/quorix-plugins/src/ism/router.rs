@@ -9,7 +9,7 @@ use quorix_common::{BoxFuture, OpenSearchErrorEnvelope, QuorixError, SecurityCon
 use super::engine::{
     ChangePolicyRequest, IncludeStateFilter, IsmEngine, parse_json_body, parse_policy_json,
 };
-use super::json::JsonValue;
+use super::json::{JsonValue, parse_json};
 use super::policy::IsmPolicy;
 use crate::router::{
     OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest, PluginResponse,
@@ -145,13 +145,24 @@ impl PluginRouter for IsmPluginRouter {
     }
 
     fn export_state(&self) -> Option<String> {
-        Some(self.engine.export_state())
+        let mut root = parse_json(&self.engine.export_state()).ok()?;
+        root.insert("sm", JsonValue::string(self.sm_engine.export_state()));
+        Some(root.to_json_string())
     }
 
     fn import_state(&self, state: &str) -> Result<(), QuorixError> {
         self.engine
             .import_state(state)
-            .map_err(|reason| QuorixError::IllegalArgument { reason })
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        if let Some(sm) = parse_json(state)
+            .ok()
+            .and_then(|v| v.get_str("sm").map(str::to_owned))
+        {
+            self.sm_engine
+                .import_state(&sm)
+                .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        }
+        Ok(())
     }
 
     fn routes(&self) -> Vec<PluginRoute> {
