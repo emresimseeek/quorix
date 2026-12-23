@@ -288,7 +288,7 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
                         "buckets_path": "total",
                         "window": 2,
                         "shift": 1,
-                        "script": "sum"
+                        "script": "MovingFunctions.sum(values)"
                     }
                 },
                 "mov_min": {
@@ -312,7 +312,7 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
                         "buckets_path": "total",
                         "window": 2,
                         "shift": 1,
-                        "script": "MovingFunctions.stdDev(values)"
+                        "script": "MovingFunctions.stdDev(values, MovingFunctions.unweightedAvg(values))"
                     }
                 },
                 "mov_ewma": {
@@ -320,7 +320,7 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
                         "buckets_path": "total",
                         "window": 3,
                         "shift": 1,
-                        "script": { "source": "MovingFunctions.ewma(values)", "params": { "alpha": 0.5 } }
+                        "script": { "source": "MovingFunctions.ewma(values, params.alpha)", "params": { "alpha": 0.5 } }
                     }
                 },
                 "mov_holt": {
@@ -328,7 +328,7 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
                         "buckets_path": "total",
                         "window": 3,
                         "shift": 1,
-                        "script": { "source": "MovingFunctions.holt(values)", "params": { "alpha": 0.5, "beta": 0.2 } }
+                        "script": { "source": "MovingFunctions.holt(values, params.alpha, params.beta)", "params": { "alpha": 0.5, "beta": 0.2 } }
                     }
                 },
                 "mov_lwa": {
@@ -437,8 +437,8 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
     }
     match &buckets[3].sub_aggs["mov_lwa"] {
         AggResult::Pipeline(PipelineResult::Value { value, .. }) => {
-            // (1*40 + 2*80) / 3 = 200 / 3
-            assert_approx(value.unwrap(), 200.0 / 3.0, 1e-9, "mov_lwa[3]");
+            // The total weight starts at one as in OpenSearch: (1*40 + 2*80) / (1 + 1 + 2)
+            assert_approx(value.unwrap(), 50.0, 1e-9, "mov_lwa[3]");
         }
         other => panic!("unexpected mov_lwa[3]: {other:?}"),
     }
@@ -451,7 +451,8 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
     }
     match &buckets[3].sub_aggs["mov_holt"] {
         AggResult::Pipeline(PipelineResult::Value { value, .. }) => {
-            assert!(value.unwrap().is_finite());
+            // The value OpenSearch 3.10.1 returns for the window [20,40,80].
+            assert_approx(value.unwrap(), 56.0, 1e-9, "mov_holt[3]");
         }
         other => panic!("unexpected mov_holt[3]: {other:?}"),
     }
@@ -747,25 +748,67 @@ fn invalid_cyclic_and_unsupported_pipelines_return_aggregation_execution_error()
         }
     }
 
-    // Custom Painless script in moving_fn returns AggregationExecution
-    let custom_script_json = r#"{
+    // A moving_fn script that does not compile: `MovingFunctions` has no one-argument `ewma` or
+    // `stdDev`, and a bare function name is an unknown symbol.
+    for script in [
+        "MovingFunctions.ewma(values)",
+        "MovingFunctions.stdDev(values)",
+        "sum",
+    ] {
+        let err = run_moving_fn(&seg, script).expect_err(script);
+        assert_eq!(err.status_code(), 400, "{script}");
+        assert_eq!(err.error_type(), "script_exception", "{script}");
+    }
+}
+
+/// Runs `script` as a `moving_fn` with window 2 over the daily sums of `sales`.
+fn run_moving_fn(
+    seg: &Arc<dyn SegmentReader>,
+    script: &str,
+) -> Result<Vec<Option<f64>>, QuorixError> {
+    let json = r#"{
         "by_day": {
             "date_histogram": { "field": "ts", "calendar_interval": "day" },
             "aggs": {
                 "s": { "sum": { "field": "sales" } },
-                "m": {
-                    "moving_fn": {
-                        "buckets_path": "s",
-                        "window": 2,
-                        "script": "double x = 0; for (v in values) { x += v; } return x;"
-                    }
-                }
+                "m": { "moving_fn": { "buckets_path": "s", "window": 2, "script": "SCRIPT" } }
             }
         }
-    }"#;
-    let err = parse_aggs(custom_script_json).expect_err("custom script should be rejected");
-    assert!(matches!(err, QuorixError::AggregationExecution { .. }));
-    assert_eq!(err.error_type(), "aggregation_execution_exception");
+    }"#
+    .replace("SCRIPT", script);
+    let res = execute_aggs(
+        &parse_aggs(&json)?,
+        &[Arc::clone(seg)],
+        &SecurityContext::unrestricted(),
+        None,
+    )?;
+    let AggResult::DateHistogram(DateHistogramResult::Unkeyed { buckets }) = &res["by_day"] else {
+        panic!("unexpected by_day: {:?}", res["by_day"]);
+    };
+    Ok(buckets
+        .iter()
+        .map(|b| match &b.sub_aggs["m"] {
+            AggResult::Pipeline(PipelineResult::Value { value, .. }) => *value,
+            other => panic!("unexpected m: {other:?}"),
+        })
+        .collect())
+}
+
+#[test]
+fn moving_fn_runs_a_custom_script_over_each_window() {
+    let seg = build_segment(
+        8,
+        vec![Some(10.0), Some(20.0), Some(40.0), Some(80.0)],
+        (0..4).map(|day| Some(BASE_DAY_MS + day * DAY_MS)).collect(),
+        vec![Some("a"); 4],
+    );
+    // The window ends before the current bucket; the first one is empty and the script still runs.
+    let values = run_moving_fn(
+        &seg,
+        "double x = 0; for (v in values) { x += v; } return x;",
+    )
+    .expect("custom script");
+    assert_eq!(values, [Some(0.0), Some(10.0), Some(30.0), Some(60.0)]);
 }
 
 #[test]

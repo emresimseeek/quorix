@@ -653,7 +653,8 @@ mod tests {
     #[test]
     fn unknown_keys_come_in_the_order_of_a_java_hash_map() {
         let keys: Vec<String> = ["host", "weird", "badkey"].map(str::to_owned).to_vec();
-        assert_eq!(java_hash_order(&keys), ["weird", "badkey", "host"]);
+        // Buckets 1, 8 and 10 of a table with 16.
+        assert_eq!(java_hash_order(&keys), ["weird", "host", "badkey"]);
     }
 
     #[test]
@@ -696,5 +697,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("[weird,badkey]"));
+        // `hosd` falls into the same bucket as `host`.
+        let err = parse_remote(
+            &json!({"host": "http://h:9200", "badkey": 2, "hosd": 3, "weird": 1}),
+            &mut Map::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[weird,hosd,badkey]"));
     }
 }

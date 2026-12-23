@@ -715,7 +715,7 @@ fn invocation_tracker_promotes_after_thresholds() {
 
 #[test]
 fn params_cannot_be_modified_by_a_script() {
-    let compiled = compile_tier0("params.that = 3; return 1;", ScriptContext::Update)
+    let compiled = compile_tier0("params.that = 3;", ScriptContext::Update)
         .expect("assignment to params compiles");
     let mut arena = ScriptArena::with_default_limits();
     let params = arena.alloc_map().expect("map");
@@ -734,7 +734,7 @@ fn params_cannot_be_modified_by_a_script() {
 
 #[test]
 fn params_cannot_be_emptied_by_a_script() {
-    for source in ["params.remove('a'); return 1;", "params.clear(); return 1;"] {
+    for source in ["params.remove('a');", "params.clear();"] {
         let compiled = compile_tier0(source, ScriptContext::Update).expect("compiles");
         let mut arena = ScriptArena::with_default_limits();
         let params = arena.alloc_map().expect("map");

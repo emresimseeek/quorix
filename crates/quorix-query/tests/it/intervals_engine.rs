@@ -9,9 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{
-    DlsFilter, FieldId, FixedBitset, FlsPolicy, QuorixError, SecurityContext, SegmentUlid,
-};
+use quorix_common::{DlsFilter, FieldId, FixedBitset, FlsPolicy, SecurityContext, SegmentUlid};
 use quorix_index::{
     DlsBitsetProvider, DocValuesSectionWriter, FieldBm25Stats, FieldInfoEntry, FieldInfosProto,
     IndexOptions, NormsWriter, PositionOccurrence, PositionsSectionWriter, PostingInput,
@@ -439,16 +437,42 @@ fn all_eight_relational_filters_exact_boundaries() {
 // ============================================================================
 
 #[test]
-fn dsl_rejects_filter_script_cleanly() {
-    let err = parse_query_dsl(
-        r#"{"intervals":{"body":{"match":{"query":"foo","filter":{"script":{"source":"true"}}}}}}"#,
+fn filter_script_decides_about_each_interval() {
+    let seg = build_segment(&[
+        TestDoc::new(&["quick", "fox"], &["alpha"], "a"),
+        TestDoc::new(&["the", "quick", "fox"], &["beta"], "b"),
+        TestDoc::new(&["the", "quick", "brown", "fox"], &["gamma"], "c"),
+    ]);
+    let sec = SecurityContext::unrestricted();
+    let dsl = |script: &str| {
+        r#"{"intervals":{"body":{"match":{"query":"quick fox","filter":{"script":{"source":"SCRIPT"}}}}}}"#
+            .replace("SCRIPT", script)
+    };
+    let docs = |script: &str| -> Vec<u32> {
+        let mut docs: Vec<u32> = run_dsl(&seg, &dsl(script), &sec)
+            .into_iter()
+            .map(|hit| hit.0)
+            .collect();
+        docs.sort_unstable();
+        docs
+    };
+    assert_eq!(docs("true"), [0, 1, 2]);
+    assert!(docs("false").is_empty());
+    assert_eq!(docs("interval.start > 0"), [1, 2]);
+    assert_eq!(docs("interval.end == 2"), [1]);
+    assert_eq!(docs("interval.gaps == 0"), [0, 1]);
+
+    // A script without a boolean answer is an error, not an empty result.
+    let query = parse_query_dsl(&dsl("interval.start")).expect("parse");
+    let err = execute_query_on_segment(
+        &query,
+        &seg,
+        &sec,
+        &AnalyzerRegistry::with_builtins(),
+        QueryExecOptions::default(),
     )
-    .expect_err("filter.script must be rejected without Painless script support");
-    assert!(matches!(err, QuorixError::Parsing { .. }));
-    assert!(
-        err.to_string().contains("Painless script support"),
-        "unexpected error message: {err}"
-    );
+    .expect_err("the script returns a number");
+    assert_eq!(err.status_code(), 400, "{err:?}");
 }
 
 #[test]

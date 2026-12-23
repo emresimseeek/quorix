@@ -607,7 +607,7 @@ async fn validate_query_explain_and_termvectors_with_fls() {
         StatusCode::CREATED
     );
 
-    // _validate/query valid with explain + rewrite.
+    // _validate/query valid with explain + rewrite: the query text is only in the explanation.
     let v_ok = node
         .send(
             Method::POST,
@@ -618,8 +618,11 @@ async fn validate_query_explain_and_termvectors_with_fls() {
     assert_eq!(v_ok.status, StatusCode::OK);
     let vj = v_ok.json();
     assert_eq!(vj["valid"], true);
-    assert!(vj["rewritten"].is_string());
-    assert_eq!(vj["explanations"][0]["valid"], true);
+    assert!(vj.get("rewritten").is_none(), "{vj}");
+    assert_eq!(
+        vj["explanations"],
+        json!([{"index": "art", "valid": true, "explanation": "body:quick"}])
+    );
 
     // _validate/query invalid query.
     let v_bad = node
