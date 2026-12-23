@@ -21,6 +21,7 @@ pub mod pipeline_script;
 pub mod pit;
 pub mod request;
 pub mod response;
+mod rescore_explain;
 pub mod restricted;
 pub mod scroll;
 pub mod snapshot_registry;

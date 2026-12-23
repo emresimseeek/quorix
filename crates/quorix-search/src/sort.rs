@@ -24,6 +24,19 @@ pub struct SortCandidate {
     pub score: f32,
     /// Extracted sort keys aligned 1:1 with the effective `SortSpec` slice.
     pub sort_keys: Vec<SortValue>,
+    /// What each `rescore` clause did to the score; recorded only for `explain`.
+    pub rescore_trace: Option<Box<[RescoreStep]>>,
+}
+
+/// One `rescore` clause applied to a candidate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RescoreStep {
+    /// Score before the clause.
+    pub first: f32,
+    /// Whether the candidate was among the rescored window.
+    pub in_window: bool,
+    /// Score of the rescore query, when it matched the candidate.
+    pub second: Option<f32>,
 }
 
 /// Validates `search_after` length against the effective sort specification length.
@@ -384,9 +397,15 @@ fn reduce_u64(vals: &[u64], mode: SortMode) -> Option<u64> {
         SortMode::Min => vals.iter().copied().min(),
         SortMode::Max => vals.iter().copied().max(),
         SortMode::Sum => Some(vals.iter().fold(0_u64, |acc, &v| acc.wrapping_add(v))),
+        // OpenSearch adds in 64 bits, wrapping, and divides the wrapped sum.
         SortMode::Avg => {
-            let total: u128 = vals.iter().map(|&v| u128::from(v)).sum();
-            Some(((total as f64 / vals.len() as f64) + 0.5).floor() as u64)
+            let total = vals.iter().fold(0_u64, |acc, &v| acc.wrapping_add(v));
+            let count = vals.len() as u64;
+            if count == 1 {
+                return Some(total);
+            }
+            let (quotient, rest) = (total / count, total % count);
+            Some(quotient + (rest as f64 / count as f64 + 0.5).floor() as u64)
         }
         SortMode::Median => {
             let mut sorted = vals.to_vec();
@@ -395,7 +414,8 @@ fn reduce_u64(vals: &[u64], mode: SortMode) -> Option<u64> {
             Some(if sorted.len() % 2 == 1 {
                 sorted[mid]
             } else {
-                ((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0 + 0.5).floor() as u64
+                let total = sorted[mid - 1].wrapping_add(sorted[mid]);
+                (total >> 1) + (total & 1)
             })
         }
     }
@@ -409,6 +429,15 @@ fn reduce_bool(vals: &[bool], mode: SortMode) -> Option<bool> {
     }
 }
 
+fn sum_ascending(vals: &[f64]) -> f64 {
+    if vals.len() < 2 {
+        return vals.iter().sum();
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+    sorted.iter().sum()
+}
+
 fn reduce_f64_distances(vals: &[f64], mode: SortMode) -> Option<f64> {
     if vals.is_empty() {
         return None;
@@ -416,8 +445,9 @@ fn reduce_f64_distances(vals: &[f64], mode: SortMode) -> Option<f64> {
     match mode {
         SortMode::Min => vals.iter().copied().min_by(|a, b| a.total_cmp(b)),
         SortMode::Max => vals.iter().copied().max_by(|a, b| a.total_cmp(b)),
-        SortMode::Sum => Some(vals.iter().sum::<f64>()),
-        SortMode::Avg => Some(vals.iter().sum::<f64>() / (vals.len() as f64)),
+        // Lucene adds the values in the order a column stores them: ascending.
+        SortMode::Sum => Some(sum_ascending(vals)),
+        SortMode::Avg => Some(sum_ascending(vals) / (vals.len() as f64)),
         SortMode::Median => {
             let mut sorted = vals.to_vec();
             sorted.sort_unstable_by(|a, b| a.total_cmp(b));
@@ -744,6 +774,22 @@ fn shortest_f32_as_f64(v: f64) -> f64 {
 /// Renders a present sort value of a mapped numeric field the way OpenSearch does: 32-bit
 /// precision for `float` / `half_float`, and the decoded double for `scaled_float`.
 fn render_present_sort_value(field_type: &str, spec: &SortSpec, key: &mut SortValue) {
+    // `numeric_type: long` reads the values of a floating point field as whole numbers.
+    if spec.numeric_type.as_deref() == Some("long")
+        && matches!(field_type, "scaled_float" | "float" | "half_float" | "double")
+    {
+        let decoded = match (&*key, spec.scaled_float_factor) {
+            (SortValue::I64(scaled), Some(factor)) if field_type == "scaled_float" => {
+                Some(quorix_index::decode_scaled_float(*scaled, factor))
+            }
+            (SortValue::F64(value), _) => Some(*value),
+            _ => None,
+        };
+        if let Some(value) = decoded {
+            *key = SortValue::I64(value as i64);
+            return;
+        }
+    }
     match (field_type, &*key) {
         ("float" | "half_float", SortValue::F64(v)) => {
             *key = SortValue::F64(shortest_f32_as_f64(*v));
@@ -1307,6 +1353,12 @@ fn format_date_field_value(epoch_millis: i64, format: Option<&str>) -> FieldValu
     }
 }
 
+/// A numeric doc value rendered with a `DecimalFormat` pattern given as `format`.
+fn decimal_docvalue(value: f64, format: Option<&str>) -> Option<FieldValue> {
+    let pattern = format.filter(|f| *f != "use_field_mapping")?;
+    quorix_agg::decimal_format::format_decimal(value, pattern).map(FieldValue::Keyword)
+}
+
 pub fn extract_docvalue_fields(
     segment: &dyn SegmentReader,
     doc_id: u32,
@@ -1357,6 +1409,8 @@ pub fn extract_docvalue_fields(
                     for v in dv.iter_doc_values_i64(doc_id)? {
                         if is_date_nanos {
                             vals.push(format_nanos_field_value(v, effective_format));
+                        } else if let Some(text) = decimal_docvalue(v as f64, effective_format) {
+                            vals.push(text);
                         } else {
                             vals.push(FieldValue::I64(v));
                         }
@@ -1374,7 +1428,7 @@ pub fn extract_docvalue_fields(
                 }
                 ColumnKind::NumericF64 => {
                     for v in dv.iter_doc_values_f64(doc_id)? {
-                        vals.push(FieldValue::F64(v));
+                        vals.push(decimal_docvalue(v, effective_format).unwrap_or(FieldValue::F64(v)));
                     }
                 }
                 ColumnKind::Boolean => {

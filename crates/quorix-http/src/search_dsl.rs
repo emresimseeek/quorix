@@ -553,6 +553,12 @@ fn parse_sort_value(
                                 spec.unmapped_type = Some((*type_name).to_owned());
                             }
                         }
+                        if let Some(numeric_type) = opts.get("numeric_type") {
+                            let ArenaValue::Str(kind) = numeric_type else {
+                                return Err(parse_err("[numeric_type] must be a string"));
+                            };
+                            spec.numeric_type = Some((*kind).to_ascii_lowercase());
+                        }
                         if let Some(nested_val) = opts.get("nested") {
                             let ArenaValue::Object(nested_obj) = nested_val else {
                                 return Err(parse_err("[sort.nested] must be an object"));
@@ -2253,13 +2259,20 @@ where
 // Response formatting
 // ---------------------------------------------------------------------------------------------
 
-fn write_shards(out: &mut Vec<u8>, total: u32, failures: &[quorix_common::ShardSearchFailure]) {
+fn write_shards(
+    out: &mut Vec<u8>,
+    total: u32,
+    skipped: u32,
+    failures: &[quorix_common::ShardSearchFailure],
+) {
     let failed = u32::try_from(failures.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, u64::from(total));
     out.extend_from_slice(b",\"successful\":");
     write_u64(out, u64::from(total.saturating_sub(failed)));
-    out.extend_from_slice(b",\"skipped\":0,\"failed\":");
+    out.extend_from_slice(b",\"skipped\":");
+    write_u64(out, u64::from(skipped));
+    out.extend_from_slice(b",\"failed\":");
     write_u64(out, u64::from(failed));
     if !failures.is_empty() {
         let grouped: Vec<quorix_common::FailedShard> =
@@ -2864,8 +2877,17 @@ pub fn write_search_response(
     if result.terminated_early {
         out.extend_from_slice(b",\"terminated_early\":true");
     }
+    if result.num_reduce_phases != 1 {
+        out.extend_from_slice(b",\"num_reduce_phases\":");
+        write_u64(out, u64::from(result.num_reduce_phases));
+    }
     out.push(b',');
-    write_shards(out, result.shards_total, &result.failures);
+    write_shards(
+        out,
+        result.shards_total,
+        result.shards_skipped,
+        &result.failures,
+    );
     out.extend_from_slice(b",\"hits\":");
     write_hits(out, result, omit_total);
     if let Some(ref aggs_json) = result.aggregations_json {
@@ -2913,7 +2935,7 @@ pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
         out.extend_from_slice(b",\"terminated_early\":true");
     }
     out.push(b',');
-    write_shards(out, result.shards_total, &result.failures);
+    write_shards(out, result.shards_total, 0, &result.failures);
     out.push(b'}');
 }
 

@@ -7,7 +7,7 @@ pub mod advanced_buckets;
 pub mod ast;
 pub mod cardinality;
 pub mod composite;
-pub(crate) mod decimal_format;
+pub mod decimal_format;
 pub mod executor;
 pub(crate) mod field_names;
 mod fixed_local;

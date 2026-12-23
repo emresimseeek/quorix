@@ -28,7 +28,7 @@ use crate::explain::explain_hit;
 use crate::request::{CountRequest, SearchRequest, SortField, SortMissing, SortOrder, SortSpec};
 use crate::response::{CountResponse, SearchHitDocument, SearchResponse, SortValue};
 use crate::sort::{
-    SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels, compare_candidates,
+    RescoreStep, SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels, compare_candidates,
     compare_id_to_key, compare_key_prefix, effective_sort_specs,
     effective_sort_specs_with_shard_doc, extract_docvalue_fields, extract_script_fields,
     extract_window_sort_keys_deferring_ids, is_after_cursor, is_fast_score_only_sort,
@@ -832,6 +832,7 @@ impl LocalSearchCoordinator {
                     } else {
                         vec![SortValue::Score(h.score)]
                     },
+                    rescore_trace: None,
                 })
                 .collect();
             QueryPhase {
@@ -1128,10 +1129,17 @@ impl LocalSearchCoordinator {
                 sec,
                 cancel.clone(),
             )?;
+            let tracing = request.explain;
             for (winner, second) in head.iter_mut().zip(scores) {
+                if tracing {
+                    push_rescore_step(winner, true, second);
+                }
                 winner.score = clause.combine(winner.score, second);
             }
             for winner in tail {
+                if tracing {
+                    push_rescore_step(winner, false, None);
+                }
                 winner.score *= clause.query_weight;
             }
             phase.winners.sort_by(compare_by_score);
@@ -1450,6 +1458,7 @@ impl LocalSearchCoordinator {
                     } else {
                         Vec::new()
                     },
+                    rescore_trace: None,
                 }
             })
             .collect();
@@ -1482,6 +1491,16 @@ impl FetchMode<'static> {
     }
 }
 
+fn push_rescore_step(winner: &mut SortCandidate, in_window: bool, second: Option<f32>) {
+    let mut steps = winner.rescore_trace.take().map_or_else(Vec::new, Vec::from);
+    steps.push(RescoreStep {
+        first: winner.score,
+        in_window,
+        second,
+    });
+    winner.rescore_trace = Some(steps.into_boxed_slice());
+}
+
 fn fetch_hits(
     segments: &[Arc<dyn SegmentReader>],
     request: &SearchRequest,
@@ -1496,6 +1515,23 @@ fn fetch_hits(
         nested_path,
     } = mode;
     let resolve_ids = nested_path.is_none();
+    let rescore_plans = if explain_plan.is_some() && !request.rescore.is_empty() {
+        let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
+        let mut plans = Vec::with_capacity(request.rescore.len());
+        for clause in &request.rescore {
+            let plan = PreparedShardPlan::prepare(
+                &clause.query,
+                &seg_refs,
+                sec,
+                analyzers,
+                QueryExecOptions::default(),
+            )?;
+            plans.push((clause, plan));
+        }
+        plans
+    } else {
+        Vec::new()
+    };
     let return_scores =
         request.sort.is_empty() || sort_needs_score(&request.sort) || request.track_scores;
     let omit_source = request.should_omit_source();
@@ -1613,8 +1649,18 @@ fn fetch_hits(
             )?;
         }
 
-        let explanation =
-            explain_plan.map(|p| explain_hit(p, seg, w.doc_id, w.score, sec, analyzers));
+        let explanation = explain_plan.map(|p| {
+            let steps = w.rescore_trace.as_deref().unwrap_or(&[]);
+            let first_pass = steps.first().map_or(w.score, |step| step.first);
+            let mut explanation = explain_hit(p, seg, w.doc_id, first_pass, sec, analyzers);
+            for (step, (clause, plan)) in steps.iter().zip(&rescore_plans) {
+                let second = step
+                    .second
+                    .map(|score| explain_hit(plan, seg, w.doc_id, score, sec, analyzers));
+                explanation = crate::rescore_explain::wrap(explanation, clause, step, second);
+            }
+            explanation
+        });
 
         hits.push(SearchHitDocument {
             index: request.index_name.clone(),
@@ -1683,6 +1729,7 @@ pub fn rank_inner_docs(
             doc_id: doc.doc_id,
             score: doc.score,
             sort_keys: Vec::new(),
+            rescore_trace: None,
         })
         .collect();
     for ((segment_index, window), positions) in windows {
@@ -2681,6 +2728,7 @@ fn primitive_heap_result(
             doc_id: worst.cand.doc_id,
             score: 0.0,
             sort_keys: vec![worst.cand.key.to_sort_value()],
+            rescore_trace: None,
         })
         .collect();
     SegmentHeapResult {
@@ -2912,6 +2960,7 @@ fn eval_single_segment_sorted<'a>(
                     doc_id,
                     score,
                     sort_keys: key_buf.clone(),
+                    rescore_trace: None,
                 };
                 top.push(cand, sort_specs, k);
             });

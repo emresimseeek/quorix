@@ -5868,7 +5868,7 @@ impl<'de> QueryParser<'de> {
         let clauses = clauses
             .filter(|c| !c.is_empty())
             .ok_or_else(|| self.error_at_prev("span_near must include [clauses]"))?;
-        let slop = slop.ok_or_else(|| self.error_at_prev("span_near must include [slop]"))?;
+        let slop = slop.unwrap_or(0);
         Ok(SpanQuery::Near(SpanNearQuery {
             clauses,
             slop,

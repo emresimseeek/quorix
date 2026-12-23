@@ -159,3 +159,38 @@ pub(crate) fn normalize_missing(
         }
     }
 }
+
+/// A sort over indices that map the field as `unsigned_long` in one and as another type in
+/// another cannot be merged.
+pub(crate) fn check_unsigned_long_mix(
+    engine: &crate::engine::SingleNodeEngine,
+    indices: &[String],
+    sort: &[quorix_search::SortSpec],
+) -> QuorixResult<()> {
+    if indices.len() < 2 {
+        return Ok(());
+    }
+    for spec in sort {
+        let quorix_search::SortField::Field(name) = &spec.field else {
+            continue;
+        };
+        let types: Vec<Option<quorix_common::FieldType>> = indices
+            .iter()
+            .map(|index| engine.field_type_for_targets(std::slice::from_ref(index), name))
+            .collect();
+        let mapped: Vec<quorix_common::FieldType> = types.into_iter().flatten().collect();
+        let unsigned = mapped
+            .iter()
+            .any(|kind| *kind == quorix_common::FieldType::UnsignedLong);
+        if unsigned && mapped.iter().any(|kind| *kind != quorix_common::FieldType::UnsignedLong) {
+            return Err(QuorixError::shard_failed(
+                "query",
+                indices.first().map_or("", String::as_str),
+                QuorixError::IllegalArgument {
+                    reason: "Can't do sort across indices, as a field has [unsigned_long] type in one index, and different type in another index!".to_owned(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}

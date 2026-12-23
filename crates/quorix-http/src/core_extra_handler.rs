@@ -316,16 +316,31 @@ fn op_search_shards(
         let Some((Some(id), Some(max))) = slice else {
             return true;
         };
-        let (id, max, count) = (id as u32, max as u32, index.number_of_shards.max(1));
+        // The slice is applied to the position among the shards that are searched.
+        let mut searched: Vec<u32> = index
+            .routing
+            .iter()
+            .map(|r| r.shard_id.as_u32())
+            .filter(|s| only.as_ref().is_none_or(|only| only.contains(s)))
+            .collect();
+        searched.sort_unstable();
+        searched.dedup();
+        let Some(ordinal) = searched.iter().position(|s| *s == shard) else {
+            return false;
+        };
+        let (id, max, count) = (id as usize, max as usize, searched.len());
         // Same split as a `slice` query: spread over the shards, or the shards over the slices.
         if max >= count {
-            shard == id % count
+            ordinal == id % count
         } else {
-            shard % max == id
+            ordinal % max == id
         }
     };
+    let details = |index: &crate::cluster_view::IndexView| {
+        crate::search_shards_aliases::describe(&view.state, &index.name, requested)
+    };
     let mut out = Vec::with_capacity(512);
-    crate::cluster_report::write_search_shards(&mut out, &view, &indices, &keep);
+    crate::cluster_report::write_search_shards(&mut out, &view, &indices, &keep, &details);
     Ok(crate::server::json_response(
         StatusCode::OK,
         hyper::body::Bytes::from(out),
