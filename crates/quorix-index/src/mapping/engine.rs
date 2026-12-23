@@ -1389,6 +1389,14 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             };
             for (mf_name, mf_def) in &field.sub_fields {
                 let mf_path = join_path(full_path, mf_name);
+                if mf_def.field_type == FieldType::Completion {
+                    // The value of the parent is an input of the completion field.
+                    if let SaxNode::Str(_) = node {
+                        let input = self.scalar_as_cow(node).into_owned();
+                        self.add_completion_input(&mf_path, mf_def, input, 1, Vec::new(), true)?;
+                    }
+                    continue;
+                }
                 let mut mf_ignored = false;
                 let mf_val = if matches!(mf_def.field_type, FieldType::Text | FieldType::Keyword) {
                     if let Some(s) = as_str.clone() {
@@ -2366,6 +2374,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 );
             }
         }
+        // A completion multi-field takes the text of the value, a geohash for instance.
+        let node = self.scratch.nodes[node_idx as usize];
+        if let SaxNode::Str(_) = node {
+            for (name, sub) in &field.sub_fields {
+                if sub.field_type == FieldType::Completion {
+                    let input = self.scalar_as_cow(node).into_owned();
+                    let sub_path = join_path(full_path, name);
+                    self.add_completion_input(&sub_path, sub, input, 1, Vec::new(), true)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2664,7 +2683,46 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             // A plain string replaces an earlier entry of the same input whatever its weight.
             self.completions[slot].entries.retain(|e| e.0 != input);
         }
-        self.completions[slot].entries.push((input, weight, inline));
+        self.completions[slot]
+            .entries
+            .push((input.clone(), weight, inline.clone()));
+        // Multi-fields read the same value: another completion field takes it with its own
+        // contexts, keyword and text fields take a plain input.
+        for (name, sub) in &field.sub_fields {
+            let sub_path = join_path(full_path, name);
+            match sub.field_type {
+                FieldType::Completion => {
+                    let sub_inline = if completion_contexts(sub).is_empty() {
+                        Vec::new()
+                    } else {
+                        inline.clone()
+                    };
+                    self.add_completion_input(
+                        &sub_path,
+                        sub,
+                        input.clone(),
+                        weight,
+                        sub_inline,
+                        plain,
+                    )?;
+                }
+                FieldType::Keyword if plain && (sub.indexed || sub.doc_values) => {
+                    if sub
+                        .ignore_above
+                        .is_none_or(|max| input.len() <= max as usize)
+                    {
+                        self.record_emitted(
+                            &sub_path,
+                            MappedValue::Keyword(Cow::Owned(input.clone())),
+                        );
+                    }
+                }
+                FieldType::Text if plain && sub.indexed => {
+                    self.record_emitted(&sub_path, MappedValue::Text(Cow::Owned(input.clone())));
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 

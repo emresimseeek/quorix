@@ -359,6 +359,27 @@ impl<'a> Run<'a> {
             hit.index = self.index.to_owned();
             if nested.is_some() {
                 hit.id.clone_from(&owner.id);
+                // A nested document has no sequence number of its own: it shows its root's.
+                let wants = |name: &str| request.docvalue_fields.iter().any(|d| d.field == name);
+                if wants("_seq_no") || wants("_primary_term") {
+                    let entry = self.engine.hit_version(self.scope, hit, self.sec);
+                    if let Some(entry) = entry {
+                        if wants("_seq_no") {
+                            hit.fields.insert(
+                                "_seq_no".to_owned(),
+                                vec![quorix_search::FieldValue::I64(entry.seq_no.as_i64())],
+                            );
+                        }
+                        if wants("_primary_term") {
+                            hit.fields.insert(
+                                "_primary_term".to_owned(),
+                                vec![quorix_search::FieldValue::I64(
+                                    i64::try_from(entry.primary_term.as_u64()).unwrap_or(1),
+                                )],
+                            );
+                        }
+                    }
+                }
             }
             if sorted {
                 hit.score = None;
@@ -376,7 +397,11 @@ impl<'a> Run<'a> {
                     .unwrap_or_default();
                 map.insert("_nested".to_owned(), nested_identity(levels, &offsets));
                 if parsed.version {
-                    map.insert("_version".to_owned(), serde_json::json!(1));
+                    let version = self
+                        .engine
+                        .hit_version(self.scope, hit, self.sec)
+                        .map_or(1, |entry| entry.version);
+                    map.insert("_version".to_owned(), serde_json::json!(version));
                 }
             } else {
                 let stored_none = request

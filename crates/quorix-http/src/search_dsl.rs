@@ -2598,10 +2598,12 @@ pub type TopHitsResolver<'a> =
 
 /// Adds what only the search layer can compute (highlights, explanations, script fields,
 /// formatted fields, versions) to the hits of every `top_hits` aggregation. `resolve` gets the
-/// aggregation path, its options and the ids of all its hits.
+/// aggregation path, its options and the ids of all its hits. `inner_hits` tells that the query
+/// has inner hits, which every top hit shows.
 pub fn enrich_top_hits_in_aggregations(
     json: &str,
     tree: &AggTree,
+    inner_hits: bool,
     resolve: &mut TopHitsResolver<'_>,
 ) -> QuorixResult<String> {
     let mut value: serde_json::Value =
@@ -2615,7 +2617,7 @@ pub fn enrich_top_hits_in_aggregations(
     let mut wanted: std::collections::BTreeMap<String, (TopHitsSpec, Vec<String>)> =
         std::collections::BTreeMap::new();
     visit_top_hits(obj, tree, "", &mut |path, spec, agg| {
-        if !spec.needs_search_layer() {
+        if !inner_hits && !spec.needs_search_layer() {
             return;
         }
         let Some(hits) = agg
