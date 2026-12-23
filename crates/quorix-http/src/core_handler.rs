@@ -1222,12 +1222,14 @@ fn validate_query_against_meta(
                         FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
                     )
                 {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to create query: Field [{name}] of type [{}] does not support [combined_fields] queries",
-                            mapping.field_type.as_str()
-                        ),
-                    });
+                    return Err(QuorixError::query_creation_failed(
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Field [{name}] of type [{}] does not support [combined_fields] queries",
+                                mapping.field_type.as_str()
+                            ),
+                        },
+                    ));
                 }
             }
         }

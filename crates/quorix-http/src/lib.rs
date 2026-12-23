@@ -55,6 +55,7 @@ pub mod ingest_handler;
 mod ingest_update;
 pub mod ingestion_handler;
 mod inner_hits;
+mod inner_hits_check;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod ism_jobs;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]

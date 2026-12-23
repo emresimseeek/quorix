@@ -711,6 +711,10 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
         }
     }
     if let QuorixError::Parsing { reason, .. } = err {
+        if reason.starts_with("[bool] adjust_pure_negative doesn't support values of type: ") {
+            retype_envelope(&mut envelope, "x_content_parse_exception");
+            return envelope;
+        }
         if matches!(
             reason.as_str(),
             "request body is required" | "request body or source parameter is required"
@@ -726,7 +730,7 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }
-        if reason.starts_with("failed to parse More Like This item. unknown field [") {
+        if reason.starts_with("failed to parse More Like This item. ") {
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }

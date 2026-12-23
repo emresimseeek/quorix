@@ -511,7 +511,16 @@ fn parse_sort_value(
                         match opts.get("order") {
                             None => {}
                             Some(ArenaValue::Str(order)) => {
-                                spec = spec.with_order(parse_order(order)?);
+                                spec = spec.with_order(parse_order(order).map_err(|_| {
+                                    field_error(
+                                        "field_sort",
+                                        "order",
+                                        &format!(
+                                            "No enum constant org.opensearch.search.sort.SortOrder.{}",
+                                            order.to_ascii_uppercase()
+                                        ),
+                                    )
+                                })?);
                             }
                             Some(_) => {
                                 return Err(field_error(
@@ -1471,6 +1480,9 @@ pub fn parse_search_request_with_limit(
     }
     let limited_total = (total_in_body || params.contains_key("track_total_hits"))
         && request.track_total_hits != TrackTotalHits::Accurate;
+    if has_query {
+        crate::inner_hits_check::check(&request.query, max_clause_count)?;
+    }
     Ok(ParsedSearch {
         request,
         has_query,

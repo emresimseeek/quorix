@@ -12580,6 +12580,19 @@ fn split_keyword_match(mapping: &IndexMapping, out: &mut quorix_query::Query) {
         quorix_query::Query::Match(q) if q.analyzer.is_none() && splits(&q.field) => {
             q.analyzer = Some("whitespace".to_owned());
         }
+        quorix_query::Query::MatchPhrase(q) if q.analyzer.is_none() && splits(&q.field) => {
+            q.analyzer = Some("whitespace".to_owned());
+        }
+        quorix_query::Query::MatchBoolPrefix(q) if q.analyzer.is_none() && splits(&q.field) => {
+            q.analyzer = Some("whitespace".to_owned());
+        }
+        quorix_query::Query::MultiMatch(q)
+            if q.analyzer.is_none()
+                && !q.fields.is_empty()
+                && q.fields.iter().all(|f| splits(f)) =>
+        {
+            q.analyzer = Some("whitespace".to_owned());
+        }
         quorix_query::Query::QueryString(q) if q.analyzer.is_none() => {
             let targets: Vec<&str> = if q.fields.is_empty() {
                 q.default_field.iter().map(String::as_str).collect()
