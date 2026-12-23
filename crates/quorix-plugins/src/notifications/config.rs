@@ -642,7 +642,7 @@ impl NotificationsSsrfPolicy {
 
     fn is_allowed_private(&self, host: &str) -> bool {
         let host = normalize_host(host);
-        self.allowed_private_hosts.iter().any(|h| *h == host)
+        self.allowed_private_hosts.contains(&host)
     }
 
     fn check_deny_list(&self, host: &str) -> QuorixResult<()> {
