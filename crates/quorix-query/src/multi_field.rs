@@ -608,13 +608,18 @@ pub fn rewrite_common_terms(
             low_msm,
             q.boost,
         )),
-        (true, false) => Ok(build_common_group(
-            &q.field,
-            high_freq,
-            q.high_freq_operator,
-            high_msm,
-            q.boost,
-        )),
+        (true, false) => {
+            // With no low-frequency terms the high-frequency ones become a conjunction,
+            // unless a minimum_should_match is given.
+            let operator = if high_msm.is_none() {
+                MatchOperator::And
+            } else {
+                q.high_freq_operator
+            };
+            Ok(build_common_group(
+                &q.field, high_freq, operator, high_msm, q.boost,
+            ))
+        }
         (false, false) => {
             let low_q = build_common_group(&q.field, low_freq, q.low_freq_operator, low_msm, 1.0);
             let high_q =

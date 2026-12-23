@@ -3376,7 +3376,11 @@ fn plan_match_tokens(analyzed: Vec<AnalyzedTerm>, q: &MatchQuery) -> PlannedMatc
             }
         }
         let clause_count = synonym_groups.len();
-        let required = resolve_match_required(q, clause_count);
+        let required = if q.operator == MatchOperator::And {
+            clause_count
+        } else {
+            resolve_match_required(q, clause_count)
+        };
         return PlannedMatchTokens {
             tokens,
             mults,
@@ -7585,7 +7589,12 @@ fn eval_resolved_match_window<'seg>(
     let cursors = &mut ctx.match_cache.resolved_cursors[slot];
     let use_const_score = entry.constant_score;
 
-    match q.operator {
+    let grouped_op = if entry.synonym_groups.is_empty() {
+        q.operator
+    } else {
+        MatchOperator::Or
+    };
+    match grouped_op {
         MatchOperator::And => {
             let mut running_mask = *active_mask;
             let mut dirty_mask = SelectionMask::new_empty();
@@ -8039,7 +8048,12 @@ fn eval_match_window(
     };
 
     let use_const_score = state.constant_score;
-    match q.operator {
+    let grouped_op = if state.synonym_groups.is_empty() {
+        q.operator
+    } else {
+        MatchOperator::Or
+    };
+    match grouped_op {
         MatchOperator::And => {
             let mut running_mask = *active_mask;
             let mut local_scores = ScoreBuffer::new();

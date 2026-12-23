@@ -1273,7 +1273,9 @@ fn require_positions(
     if let Some(fid) = segment.field_id_by_name(field, sec)
         && segment
             .field_info(fid, sec)
-            .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+            .is_some_and(|fi| fi.indexed
+                && (fi.field_type == "match_only_text"
+                    || (fi.field_type == "text" && !fi.has_positions)))
     {
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalArgument {
@@ -1304,7 +1306,9 @@ pub(crate) fn eval_intervals_window(
     if let Some(fid) = segment.field_id_by_name(&q.field, sec)
         && segment
             .field_info(fid, sec)
-            .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+            .is_some_and(|fi| fi.indexed
+                && (fi.field_type == "match_only_text"
+                    || (fi.field_type == "text" && !fi.has_positions)))
     {
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalArgument {

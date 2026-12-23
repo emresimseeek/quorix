@@ -138,7 +138,7 @@ fn explain_query(
                         .and_then(|fid| segment.field_info(fid, sec))
                         .and_then(|fi| fi.analyzer.as_deref())
                 })
-                .unwrap_or("standard");
+                .unwrap_or_else(|| analyzers.default_search_name());
             let mut details = Vec::new();
             // Lucene sums the scores of the clauses in a `double` and narrows once.
             let mut sum = 0.0_f64;
@@ -146,6 +146,10 @@ fn explain_query(
                 vec![q.query.clone()]
             } else if analyzer_name == "whitespace" {
                 q.query.split_whitespace().map(str::to_owned).collect()
+            } else if let Ok(analyzed) =
+                quorix_query::analyze_phrase_tokens(analyzers, analyzer_name, &q.query)
+            {
+                analyzed.into_iter().map(|t| t.term).collect()
             } else {
                 q.query
                     .split(|c: char| !c.is_alphanumeric())
@@ -153,7 +157,6 @@ fn explain_query(
                     .map(|s| s.to_lowercase())
                     .collect()
             };
-            let _ = analyzers;
             for tok in tokens {
                 if let Some(exp) = explain_term(&q.field, &tok, q.boost, plan, segment, doc_id, sec)
                 {
