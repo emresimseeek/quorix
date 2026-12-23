@@ -457,19 +457,17 @@ impl BalancedShardAllocator {
         }
 
         let (can_allocate, allocate_explanation) = if any_yes {
-            (
-                "yes".to_owned(),
-                "can allocate the shard to at least one eligible node".to_owned(),
-            )
+            ("yes".to_owned(), "can allocate the shard".to_owned())
         } else if any_throttle {
             (
                 "throttled".to_owned(),
-                "allocation is throttled on all otherwise eligible nodes".to_owned(),
+                "allocation temporarily throttled".to_owned(),
             )
         } else {
             (
                 "no".to_owned(),
-                "no eligible node can allocate this shard".to_owned(),
+                "cannot allocate because allocation is not permitted to any of the nodes"
+                    .to_owned(),
             )
         };
 

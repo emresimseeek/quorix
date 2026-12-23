@@ -277,6 +277,7 @@ fn op_allocation_explain(
         });
     }
     let include_disk = query_bool(ctx.uri.query(), "include_disk_info", false);
+    let include_yes = query_bool(ctx.uri.query(), "include_yes_decisions", false);
     let mut explanation = engine.shard_allocator().explain_allocation(
         &index,
         shard,
@@ -319,6 +320,7 @@ fn op_allocation_explain(
         &view,
         current.as_ref(),
         include_disk,
+        include_yes,
     );
     Ok(ok_json(StatusCode::OK, out))
 }
@@ -627,6 +629,7 @@ fn write_explanation_json(
     view: &ClusterView,
     current: Option<&(quorix_common::NodeId, ShardAllocationState)>,
     include_disk: bool,
+    include_yes: bool,
 ) {
     use quorix_cluster::DeciderDecision;
     out.push(b'{');
@@ -796,11 +799,16 @@ fn write_explanation_json(
                 write_key(out, "weight_ranking");
                 write_u64(out, rank as u64);
             }
-            if !nd.deciders.is_empty() {
+            // Deciders that agree are listed only on request.
+            let shown: Vec<&quorix_cluster::DeciderResult> = nd
+                .deciders
+                .iter()
+                .filter(|r| include_yes || r.decision != DeciderDecision::Yes)
+                .collect();
+            if !shown.is_empty() {
                 out.push(b',');
                 write_key(out, "deciders");
-                let all: Vec<&quorix_cluster::DeciderResult> = nd.deciders.iter().collect();
-                write_deciders(out, &all);
+                write_deciders(out, &shown);
             }
             out.push(b'}');
         }
