@@ -287,12 +287,13 @@ fn op_reroute(
     // Copies are placed by the cluster from `number_of_replicas`; a command cannot move them.
     let view = ClusterView::of(engine);
     let mut out = Vec::with_capacity(512);
+    let uuid = view.cluster_uuid(&info.cluster_uuid);
     out.extend_from_slice(b"{\"acknowledged\":true,\"state\":{\"cluster_uuid\":");
-    write_json_str(&mut out, &info.cluster_uuid);
+    write_json_str(&mut out, &uuid);
     out.extend_from_slice(b",\"version\":");
     write_u64(&mut out, view.state.state_version);
     out.extend_from_slice(b",\"state_uuid\":");
-    write_json_str(&mut out, &info.cluster_uuid);
+    write_json_str(&mut out, &uuid);
     out.extend_from_slice(b",\"master_node\":");
     match view.manager_node() {
         Some(node) => write_json_str(&mut out, node.id.as_str()),

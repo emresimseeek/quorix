@@ -1646,7 +1646,7 @@ impl<F> AdminHttpHandler<F> {
         out.extend_from_slice(b",\"cluster_name\":");
         write_json_str(&mut out, &self.info.cluster_name);
         out.extend_from_slice(b",\"cluster_uuid\":");
-        write_json_str(&mut out, &self.info.cluster_uuid);
+        write_json_str(&mut out, &view.cluster_uuid(&self.info.cluster_uuid));
         out.extend_from_slice(b",\"timestamp\":");
         write_u64(&mut out, now_epoch_millis());
         out.extend_from_slice(b",\"status\":");
