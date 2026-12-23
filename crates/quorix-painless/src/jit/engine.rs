@@ -140,6 +140,10 @@ impl Tier1JitEngine {
             site.owner == "ScoreHelpers"
                 && (site.method.starts_with("decayGeo")
                     || site.method.starts_with("decayDate")
+                    || site.method.ends_with("TermFreq")
+                    || site.method.ends_with("DocFreq")
+                    || site.method == "termFreq"
+                    || site.method == "docFreq"
                     || site.method == "randomScore")
         }) {
             return Err(jit_compile_error(format!(
@@ -321,6 +325,7 @@ pub(super) fn execute_compiled<'a>(
     ctx.host = std::ptr::addr_of_mut!(runtime).cast();
     let status = invoke(std::ptr::from_mut(&mut ctx));
     ctx.host = std::ptr::null_mut();
+    arena.thaw_maps();
     if status == SCRIPT_OK {
         let value: DefValue = ctx.ret_val;
         let fuel_remaining = ctx.fuel;

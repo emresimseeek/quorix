@@ -1215,6 +1215,45 @@ const OBJECTS_METHODS: &[MethodSig] = &[
     ),
 ];
 
+const MOVING_FUNCTIONS_METHODS: &[MethodSig] = &[
+    sm("max", 1, TypeDesc::Double, &[TypeDesc::Def]),
+    sm("min", 1, TypeDesc::Double, &[TypeDesc::Def]),
+    sm("sum", 1, TypeDesc::Double, &[TypeDesc::Def]),
+    sm("unweightedAvg", 1, TypeDesc::Double, &[TypeDesc::Def]),
+    sm("linearWeightedAvg", 1, TypeDesc::Double, &[TypeDesc::Def]),
+    sm(
+        "stdDev",
+        2,
+        TypeDesc::Double,
+        &[TypeDesc::Def, TypeDesc::Double],
+    ),
+    sm(
+        "ewma",
+        2,
+        TypeDesc::Double,
+        &[TypeDesc::Def, TypeDesc::Double],
+    ),
+    sm(
+        "holt",
+        3,
+        TypeDesc::Double,
+        &[TypeDesc::Def, TypeDesc::Double, TypeDesc::Double],
+    ),
+    sm(
+        "holtWinters",
+        6,
+        TypeDesc::Double,
+        &[
+            TypeDesc::Def,
+            TypeDesc::Double,
+            TypeDesc::Double,
+            TypeDesc::Double,
+            TypeDesc::Int,
+            TypeDesc::Boolean,
+        ],
+    ),
+];
+
 const ARRAYS_METHODS: &[MethodSig] = &[
     sm("asList", 1, TypeDesc::Object("List"), &[TypeDesc::Def]),
     sm("toString", 1, TypeDesc::String, &[TypeDesc::Array]),
@@ -2090,6 +2129,7 @@ const CTX_FIELDS: &[FieldSig] = &[
     field("_version", TypeDesc::Long, false, true),
     field("_now", TypeDesc::Def, false, true),
     field("_ingest", TypeDesc::Def, false, true),
+    field("request_context", TypeDesc::Def, false, true),
 ];
 
 const SCORE_FIELDS: &[FieldSig] = &[
@@ -2286,6 +2326,12 @@ pub static ALLOWLIST_CLASSES: &[ClassSpec] = &[
         constructors: &[],
         fields: &[],
         methods: OBJECTS_METHODS,
+    },
+    ClassSpec {
+        name: "MovingFunctions",
+        constructors: &[],
+        fields: &[],
+        methods: MOVING_FUNCTIONS_METHODS,
     },
     ClassSpec {
         name: "Arrays",

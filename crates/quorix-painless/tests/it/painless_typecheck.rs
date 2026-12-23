@@ -931,9 +931,9 @@ fn collections_arrays_maps_and_indexing_are_typed() {
         &["cannot assign", "String", "int"],
     );
     assert_compile_error(
-        "params.x = 1;",
+        "doc.x = 1;",
         ScriptContext::PainlessTest,
-        &["params", "read-only"],
+        &["doc", "read-only"],
     );
 }
 

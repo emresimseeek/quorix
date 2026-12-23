@@ -116,6 +116,7 @@ pub struct ScriptArena {
     offsets: [u32; SCRIPT_ARENA_MAX_CHUNKS],
     used_bytes: usize,
     max_chunks: usize,
+    frozen_maps: Vec<ChunkHandle>,
 }
 
 impl fmt::Debug for ScriptArena {
@@ -138,6 +139,7 @@ impl Default for ScriptArena {
             offsets: [0; SCRIPT_ARENA_MAX_CHUNKS],
             used_bytes: 0,
             max_chunks: SCRIPT_ARENA_MAX_CHUNKS,
+            frozen_maps: Vec::new(),
         }
     }
 }
@@ -157,6 +159,7 @@ impl ScriptArena {
             offsets: [0; SCRIPT_ARENA_MAX_CHUNKS],
             used_bytes: 0,
             max_chunks,
+            frozen_maps: Vec::new(),
         })
     }
 
@@ -205,12 +208,14 @@ impl ScriptArena {
     /// Resets the arena between documents in O(1), retaining allocated chunk
     /// slabs for zero-allocation reuse on the next document.
     pub fn reset(&mut self) {
+        self.frozen_maps.clear();
         self.active_chunks = 0;
         self.used_bytes = 0;
     }
 
     /// Releases all backing chunk slabs and resets the arena.
     pub fn release_chunks(&mut self) {
+        self.frozen_maps.clear();
         self.chunks.clear();
         self.chunks.shrink_to_fit();
         self.active_chunks = 0;
@@ -753,6 +758,24 @@ impl ScriptArena {
         self.locate_map_entry(map, key).is_some()
     }
 
+    /// Makes `map` unmodifiable: later writes fail with `UnsupportedOperation`.
+    pub fn freeze_map(&mut self, map: ChunkHandle) {
+        if !self.frozen_maps.contains(&map) {
+            self.frozen_maps.push(map);
+        }
+    }
+
+    /// Makes every frozen map writable again.
+    pub fn thaw_maps(&mut self) {
+        self.frozen_maps.clear();
+    }
+
+    /// Returns `true` when `map` was frozen with [`Self::freeze_map`].
+    #[must_use]
+    pub fn is_frozen_map(&self, map: ChunkHandle) -> bool {
+        !self.frozen_maps.is_empty() && self.frozen_maps.contains(&map)
+    }
+
     /// Inserts or updates `(key, value)` using structural key equality.
     ///
     /// Returns `Ok(true)` when a new entry was inserted and `Ok(false)` when an
@@ -763,6 +786,9 @@ impl ScriptArena {
         key: DefValue,
         value: DefValue,
     ) -> Result<bool, ScriptError> {
+        if self.is_frozen_map(map) {
+            return Err(ScriptError::UnsupportedOperation);
+        }
         let Some(agg) = self.read_agg_header(map) else {
             return Err(ScriptError::IllegalState);
         };
@@ -869,6 +895,9 @@ impl ScriptArena {
 
     /// Removes `key` (structural equality), returning its previous value.
     pub fn map_remove(&mut self, map: ChunkHandle, key: &DefValue) -> Option<DefValue> {
+        if self.is_frozen_map(map) {
+            return None;
+        }
         let agg = self.read_agg_header(map)?;
         let mut seg = agg.head;
         while let Some(current) = seg {

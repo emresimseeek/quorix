@@ -42,6 +42,9 @@ pub const ERR_ILLEGAL_STATE_MESSAGE: i32 = 16;
 /// Status code for exceeding a bounded stdlib stream step/element budget.
 pub const ERR_STREAM_LIMIT_EXCEEDED: i32 = 17;
 
+/// Status code for a write to an unmodifiable collection such as `params`.
+pub const ERR_UNSUPPORTED_OPERATION: i32 = 18;
+
 /// A deterministic Painless runtime or ABI-boundary failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptError {
@@ -85,6 +88,8 @@ pub enum ScriptError {
     IllegalArgumentMessage(String),
     /// A runtime invariant was violated, with an explicit OpenSearch-style diagnostic.
     IllegalStateMessage(String),
+    /// A write to an unmodifiable collection (Java `UnsupportedOperationException`).
+    UnsupportedOperation,
     /// A bounded stdlib stream exceeded its configured step or element budget.
     StreamLimitExceeded {
         /// `"steps"` or `"elements"`.
@@ -122,6 +127,7 @@ impl ScriptError {
             Self::IllegalArgumentMessage(_) => ERR_ILLEGAL_ARGUMENT_MESSAGE,
             Self::IllegalStateMessage(_) => ERR_ILLEGAL_STATE_MESSAGE,
             Self::StreamLimitExceeded { .. } => ERR_STREAM_LIMIT_EXCEEDED,
+            Self::UnsupportedOperation => ERR_UNSUPPORTED_OPERATION,
         }
     }
 
@@ -146,6 +152,7 @@ impl ScriptError {
             Self::IllegalArgumentMessage(_) => "illegal argument",
             Self::IllegalStateMessage(_) => "illegal state",
             Self::StreamLimitExceeded { .. } => "stream limit exceeded",
+            Self::UnsupportedOperation => "unsupported operation",
         }
     }
 
@@ -187,6 +194,7 @@ impl ScriptError {
             Self::NumberFormat(_) => "number_format_exception",
             Self::IllegalArgument | Self::IllegalArgumentMessage(_) => "illegal_argument_exception",
             Self::StreamLimitExceeded { .. } => "circuit_breaking_exception",
+            Self::UnsupportedOperation => "unsupported_operation_exception",
             _ => "illegal_state_exception",
         }
     }
@@ -202,6 +210,7 @@ impl ScriptError {
             ),
             Self::CallDepthExceeded => ("stack_overflow_error", String::new()),
             Self::DivisionByZero => ("arithmetic_exception", "/ by zero".to_owned()),
+            Self::UnsupportedOperation => ("unsupported_operation_exception", String::new()),
             other => (other.cause_type(), other.to_string()),
         }
     }
@@ -323,6 +332,7 @@ mod tests {
                 kind: "steps",
                 limit: 1,
             },
+            ScriptError::UnsupportedOperation,
         ];
         let mut codes: Vec<i32> = variants.iter().map(ScriptError::error_code).collect();
         assert!(codes.iter().all(|code| *code != 0));

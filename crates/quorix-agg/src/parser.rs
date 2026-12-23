@@ -3637,11 +3637,14 @@ impl<'a> AggParser<'a> {
         })
     }
 
-    fn parse_moving_fn_script(&mut self, depth: usize) -> QuorixResult<MovingFnBuiltin> {
+    fn parse_moving_fn_script(
+        &mut self,
+        depth: usize,
+    ) -> QuorixResult<(MovingFnBuiltin, Option<quorix_query::ScriptSpec>)> {
         self.check_depth(depth)?;
         let mut source: Option<String> = None;
-        let mut alpha: Option<f64> = None;
-        let mut beta: Option<f64> = None;
+        let mut params = std::collections::BTreeMap::new();
+        let mut lang: Option<String> = None;
 
         match self.peek_ws() {
             Some(b'"') => {
@@ -3667,9 +3670,7 @@ impl<'a> AggParser<'a> {
                     self.expect_colon()?;
                     match k.as_str() {
                         "source" | "inline" => source = Some(self.read_string()?),
-                        "lang" => {
-                            let _ = self.read_string()?;
-                        }
+                        "lang" => lang = Some(self.read_string()?),
                         "params" => {
                             self.expect_byte(b'{', "`{` starting script params")?;
                             let mut p_first = true;
@@ -3688,11 +3689,8 @@ impl<'a> AggParser<'a> {
                                 p_first = false;
                                 let pk = self.read_string()?;
                                 self.expect_colon()?;
-                                match pk.as_str() {
-                                    "alpha" => alpha = Some(self.read_f64_value("alpha")?),
-                                    "beta" => beta = Some(self.read_f64_value("beta")?),
-                                    _ => self.skip_json_value(depth + 2)?,
-                                }
+                                let value = self.parse_script_param(depth + 2)?;
+                                params.insert(pk, value);
                             }
                         }
                         other => {
@@ -3716,11 +3714,19 @@ impl<'a> AggParser<'a> {
             reason: "[moving_fn.script] requires [source]".to_owned(),
         })?;
 
-        MovingFnBuiltin::parse(&src, alpha, beta).ok_or_else(|| QuorixError::AggregationExecution {
-            reason: format!(
-                "Custom Painless script [{src}] is not supported in [moving_fn]; use a built-in MovingFunctions.* function"
-            ),
-        })
+        if params.is_empty()
+            && lang.is_none()
+            && let Some(builtin) = MovingFnBuiltin::parse_plain_call(&src)
+        {
+            return Ok((builtin, None));
+        }
+        let mut spec = quorix_query::ScriptSpec::painless(src);
+        if let Some(lang) = lang {
+            spec.lang = lang;
+        }
+        spec.params = params;
+        spec.validate()?;
+        Ok((MovingFnBuiltin::Sum, Some(spec)))
     }
 
     fn parse_moving_fn_body(&mut self, depth: usize) -> QuorixResult<MovingFnSpec> {
@@ -3731,7 +3737,7 @@ impl<'a> AggParser<'a> {
         let mut format: Option<String> = None;
         let mut window: Option<usize> = None;
         let mut shift = 0_usize;
-        let mut builtin: Option<MovingFnBuiltin> = None;
+        let mut builtin: Option<(MovingFnBuiltin, Option<quorix_query::ScriptSpec>)> = None;
         let mut predict: Option<usize> = None;
         let mut first = true;
         loop {
@@ -3783,7 +3789,7 @@ impl<'a> AggParser<'a> {
             .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [buckets_path]"))?;
         let window = window
             .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [window]"))?;
-        let builtin = builtin
+        let (builtin, custom_script) = builtin
             .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [script]"))?;
         Ok(MovingFnSpec {
             buckets_path,
@@ -3793,7 +3799,7 @@ impl<'a> AggParser<'a> {
             shift,
             builtin,
             predict,
-            custom_script: None,
+            custom_script,
         })
     }
 

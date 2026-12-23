@@ -712,3 +712,22 @@ fn invocation_tracker_promotes_after_thresholds() {
     assert_eq!(tracker.record_docs(1_000), PromotionDecision::StayTier0);
     assert_eq!(tracker.record_doc(), PromotionDecision::RequestPromotion);
 }
+
+#[test]
+fn params_cannot_be_modified_by_a_script() {
+    let compiled = compile_tier0("params.that = 3; return 1;", ScriptContext::Update)
+        .expect("assignment to params compiles");
+    let mut arena = ScriptArena::with_default_limits();
+    let params = arena.alloc_map().expect("map");
+    let inputs = Tier0Inputs::default().with_params(params);
+    let err = Tier0Vm::new()
+        .execute(&compiled, &mut arena, &inputs)
+        .expect_err("params is unmodifiable");
+    assert_eq!(err, ScriptError::UnsupportedOperation);
+    // The map is writable again once the script is done.
+    let handle = params.as_chunk_ref().expect("map handle");
+    let key = arena.alloc_str("k").expect("key");
+    arena
+        .map_insert(handle, key, DefValue::from_i32(1))
+        .expect("host can write after the run");
+}

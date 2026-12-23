@@ -197,6 +197,17 @@ impl Tier0Vm {
         arena: &mut ScriptArena,
         inputs: &Tier0Inputs<'a>,
     ) -> Result<ExecutionOutput, ScriptError> {
+        let result = self.execute_frozen_params(program, arena, inputs);
+        arena.thaw_maps();
+        result
+    }
+
+    fn execute_frozen_params<'a>(
+        &self,
+        program: &CompiledBytecode,
+        arena: &mut ScriptArena,
+        inputs: &Tier0Inputs<'a>,
+    ) -> Result<ExecutionOutput, ScriptError> {
         let vtable = ScriptHelperVtable::default_vtable();
         let mut ctx = ScriptVmCtx::new(arena, &vtable, self.fuel);
         ctx.max_call_depth = self.max_call_depth;
@@ -574,7 +585,15 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             Instruction::LoadGlobal { dst, global } => {
                 let value = match global {
-                    Global::Params => self.inputs.params.map_or(RegValue::Null, from_def),
+                    Global::Params => {
+                        if let Some(params) = self.inputs.params
+                            && params.tag() == ValueTag::Map
+                            && let Some(handle) = params.as_chunk_ref()
+                        {
+                            self.arena.freeze_map(handle);
+                        }
+                        self.inputs.params.map_or(RegValue::Null, from_def)
+                    }
                     Global::Doc => RegValue::DocRoot,
                     Global::Score => RegValue::F32(self.inputs.score),
                     Global::Ctx => self.inputs.ctx.map_or(RegValue::Null, from_def),
@@ -2392,6 +2411,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "Boolean" => self.invoke_boolean_static(&site.method, args),
             "Objects" => self.invoke_objects_static(&site.method, args),
             "Arrays" => self.invoke_arrays_static(&site.method, args),
+            "MovingFunctions" => self.invoke_moving_functions_static(&site.method, args),
             "Collections" => self.invoke_collections_static(&site.method, args),
             "Pattern" => self.invoke_pattern_static(&site.method, args),
             "Instant" => self.invoke_instant_static(&site.method, args),
@@ -2579,6 +2599,30 @@ impl<'a, 'i> Executor<'a, 'i> {
                     _ => score_helpers::DecayShape::Gauss,
                 };
                 score_helpers::decay_value(shape, scale, decay, (diff - offset).max(0.0))
+            }
+            "termFreq" | "totalTermFreq" | "docFreq" | "sumTotalTermFreq" | "sumDocFreq" => {
+                use crate::doc_values_bridge::TermStatistic;
+                let statistic = match method {
+                    "termFreq" => TermStatistic::TermFreq,
+                    "totalTermFreq" => TermStatistic::TotalTermFreq,
+                    "docFreq" => TermStatistic::DocFreq,
+                    "sumTotalTermFreq" => TermStatistic::SumTotalTermFreq,
+                    _ => TermStatistic::SumDocFreq,
+                };
+                let provider = self.inputs.doc_values.ok_or_else(|| {
+                    ScriptError::IllegalStateMessage(format!("{method} needs a document"))
+                })?;
+                let field = self.exact_string(arg_at(args, 0)?)?;
+                let term = if args.len() > 1 {
+                    self.exact_string(arg_at(args, 1)?)?
+                } else {
+                    String::new()
+                };
+                provider
+                    .term_statistic(statistic, &field, &term)
+                    .ok_or_else(|| {
+                        ScriptError::IllegalStateMessage(format!("{method} needs an index"))
+                    })? as f64
             }
             "randomScore" => {
                 let seed = self.to_i32(arg_at(args, 0)?)?;
@@ -3196,6 +3240,49 @@ impl<'a, 'i> Executor<'a, 'i> {
         let handle = list_handle(value)?;
         let items = self.list_items(handle)?;
         Ok((handle, items))
+    }
+
+    fn invoke_moving_functions_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        use crate::moving_functions as mf;
+        let (_, items) = self.arrays_items(arg_at(args, 0)?)?;
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            values.push(self.to_f64(&RegValue::Def(item))?);
+        }
+        let number = |index: usize| self.to_f64(arg_at(args, index)?);
+        let result = match method {
+            "max" => mf::max(&values),
+            "min" => mf::min(&values),
+            "sum" => mf::sum(&values),
+            "unweightedAvg" => mf::unweighted_avg(&values),
+            "linearWeightedAvg" => mf::linear_weighted_avg(&values),
+            "stdDev" => mf::std_dev(&values, number(1)?),
+            "ewma" => mf::ewma(&values, number(1)?),
+            "holt" => mf::holt(&values, number(1)?, number(2)?),
+            "holtWinters" => {
+                let period = number(4)?;
+                let multiplicative = matches!(arg_at(args, 5)?, RegValue::Bool(true));
+                mf::holt_winters(
+                    &values,
+                    number(1)?,
+                    number(2)?,
+                    number(3)?,
+                    if period >= 0.0 { period as usize } else { 0 },
+                    multiplicative,
+                )
+                .map_err(|e| ScriptError::IllegalArgumentMessage(e.0))?
+            }
+            other => {
+                return Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported static method MovingFunctions.{other}"
+                )));
+            }
+        };
+        Ok(RegValue::F64(result))
     }
 
     fn invoke_arrays_static(

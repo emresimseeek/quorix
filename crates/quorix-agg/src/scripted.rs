@@ -314,9 +314,9 @@ pub fn eval_moving_fn_custom_script(
     values: &[f64],
 ) -> QuorixResult<Option<f64>> {
     let mut rewritten = script.clone();
-    rewritten.source = rewrite_identifiers_to_params(&rewritten.source, &["values"], "__mv_");
+    rewritten.source = format!("double[] values = params.__mv_values; {}", rewritten.source);
     let mut compiled = CompiledSearchScript::compile(&rewritten, ScriptContext::Aggs)?;
-    let param_vals = ScriptParam::FloatArray(values.iter().map(|&v| v as f32).collect());
+    let param_vals = ScriptParam::Array(values.iter().map(|&v| ScriptParam::Float(v)).collect());
     let result = compiled.eval_with_params(&[("__mv_values".to_owned(), param_vals)], None)?;
     match result {
         ScriptValue::Null => Ok(None),
@@ -327,7 +327,7 @@ pub fn eval_moving_fn_custom_script(
                     "moving_fn script must return a number, got {other:?}"
                 ))
             })
-            .map(Some),
+            .map(|v| (!v.is_nan()).then_some(v)),
     }
 }
 

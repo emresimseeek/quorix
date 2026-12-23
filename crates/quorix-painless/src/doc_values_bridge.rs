@@ -145,8 +145,30 @@ impl<'a> DocValuesRef<'a> {
     }
 }
 
+/// Index statistics the `score` context reads through `termFreq` and its siblings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermStatistic {
+    /// Frequency of a term in the document being scored.
+    TermFreq,
+    /// Frequency of a term over all documents.
+    TotalTermFreq,
+    /// Term frequencies of a field over all documents.
+    SumTotalTermFreq,
+    /// Number of documents that hold a term.
+    DocFreq,
+    /// Document frequencies of a field over all its terms.
+    SumDocFreq,
+}
+
 /// Provider of zero-copy per-document doc values for one document.
 pub trait DocValuesProvider {
+    /// Value of `statistic` for `field` (and `term` for the term statistics), or `None` when
+    /// the provider has no index behind it.
+    fn term_statistic(&self, statistic: TermStatistic, field: &str, term: &str) -> Option<i64> {
+        let _ = (statistic, field, term);
+        None
+    }
+
     /// Index name used in OpenSearch fielddata-disabled diagnostics.
     fn index_name(&self) -> &str {
         "index"
