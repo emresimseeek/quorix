@@ -3823,6 +3823,7 @@ impl<'de> QueryParser<'de> {
             slop,
             analyzer,
             zero_terms_query,
+            mapping_boosts: Vec::new(),
             boost,
         }))
     }

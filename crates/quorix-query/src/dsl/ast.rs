@@ -1493,6 +1493,8 @@ pub struct MultiMatchQuery {
     /// Whether text that is no value of a field type is an error for that field; by default only
     /// when the fields are named.
     pub lenient: Option<bool>,
+    /// `boost` mapping parameters of the fields, applied to the term clauses made for them.
+    pub mapping_boosts: Vec<(String, f32)>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -1514,6 +1516,7 @@ impl MultiMatchQuery {
             zero_terms_query: ZeroTermsQuery::None,
             fuzzy: None,
             lenient: None,
+            mapping_boosts: Vec::new(),
             boost: 1.0,
         }
     }
@@ -1916,6 +1919,8 @@ pub struct QueryStringQuery {
     pub fuzzy_rewrite: Option<RewriteMode>,
     /// Optional ISO/IANA time zone hint for date ranges.
     pub time_zone: Option<String>,
+    /// `boost` mapping parameters of the fields, applied to the term clauses made for them.
+    pub mapping_boosts: Vec<(String, f32)>,
     /// Optional query name tag (`_name`).
     pub name: Option<String>,
 }
@@ -1968,6 +1973,7 @@ impl QueryStringQuery {
             rewrite: RewriteMode::ConstantScore,
             fuzzy_rewrite: None,
             time_zone: None,
+            mapping_boosts: Vec::new(),
             name: None,
         }
     }
@@ -2037,6 +2043,8 @@ pub struct SimpleQueryStringQuery {
     pub quote_field_suffix: Option<String>,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// `boost` mapping parameters of the fields, applied to the term clauses made for them.
+    pub mapping_boosts: Vec<(String, f32)>,
     /// Optional query name tag (`_name`).
     pub name: Option<String>,
 }
@@ -2067,6 +2075,7 @@ impl SimpleQueryStringQuery {
             minimum_should_match: None,
             quote_field_suffix: None,
             boost: 1.0,
+            mapping_boosts: Vec::new(),
             name: None,
         }
     }

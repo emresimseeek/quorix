@@ -2196,11 +2196,12 @@ pub(crate) fn mapping_rejection_error(index: &str, reason: &MappingRejectionReas
             limit,
             current,
             attempted,
-        } => QuorixError::IllegalArgument {
-            reason: format!(
-                "[index.mapping.total_fields.limit] limit of total fields [{limit}] has been exceeded for index [{index}] (current: {current}, attempted: {attempted})"
-            ),
-        },
+        } => {
+            let _ = (index, current, attempted);
+            QuorixError::IllegalArgument {
+                reason: format!("Limit of total fields [{limit}] has been exceeded"),
+            }
+        }
         other => QuorixError::MapperParsing {
             reason: other.to_string(),
             index: Some(index.to_owned()),
@@ -2215,13 +2216,11 @@ fn normalize_mapping_limit_error(err: QuorixError) -> QuorixError {
         ref index,
         ..
     } = err
-        && reason.contains("limit of total fields")
+        && (reason.contains("limit of total fields") || reason.contains("Limit of nested fields"))
     {
-        let idx = index.as_deref().unwrap_or("<unknown>");
+        let _ = index;
         return QuorixError::IllegalArgument {
-            reason: format!(
-                "[index.mapping.total_fields.limit] limit of total fields has been exceeded for index [{idx}]: {reason}"
-            ),
+            reason: reason.replacen("limit of", "Limit of", 1),
         };
     }
     err
@@ -4659,6 +4658,11 @@ impl SingleNodeEngine {
         let mut delta = parse_put_mapping_delta(name, meta.uuid, &meta.mapping, body)?;
         for group in &delta.groups {
             crate::mapping_limits::check_update(&group.fields, &meta.settings)?;
+            crate::mapping_limits::check_update_nested(
+                &meta.mapping,
+                &group.fields,
+                &meta.settings,
+            )?;
         }
         for group in &mut delta.groups {
             quorix_index::resolve_field_similarities(
@@ -7475,6 +7479,10 @@ impl SingleNodeEngine {
         } else {
             (None, Vec::new())
         };
+        crate::nested_split::check_nested_limit(
+            extracted_nested_children.len(),
+            &state.metadata.settings,
+        )?;
         let parent_input = parent_canonical_owned.as_deref().unwrap_or(canonical);
         let prepared = MappingEngine::new()
             .prepare_document_with_scratch_and_settings(
@@ -9930,6 +9938,19 @@ impl SingleNodeEngine {
                 | quorix_search::SortField::ShardDoc
                 | quorix_search::SortField::Script(_) => {}
                 quorix_search::SortField::GeoDistance(geo) => {
+                    let unsupported = match spec.mode {
+                        quorix_search::SortMode::Sum => Some("sum"),
+                        quorix_search::SortMode::Avg => Some("avg"),
+                        quorix_search::SortMode::Median => Some("median"),
+                        _ => None,
+                    };
+                    if let Some(mode) = unsupported {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "sort_mode [{mode}] isn't supported for sorting by geo distance"
+                            ),
+                        });
+                    }
                     if geo.ignore_unmapped || unmapped_ok.contains(&geo.field) {
                         continue;
                     }
@@ -9964,7 +9985,7 @@ impl SingleNodeEngine {
                     if matches!(name.as_str(), "_id" | "_index" | "_seq_no") {
                         continue;
                     }
-                    if unmapped_ok.contains(name) {
+                    if unmapped_ok.contains(name) && spec.unmapped_type.is_none() {
                         continue;
                     }
                     let mut mapped: Option<FieldType> = None;
@@ -9975,6 +9996,10 @@ impl SingleNodeEngine {
                         };
                         let state = Self::lock(&shard);
                         if let Some(field) = state.metadata.mapping.get_field_path(name) {
+                            // An object has no values to sort on: it counts as unmapped.
+                            if matches!(field.field_type, FieldType::Object | FieldType::Nested) {
+                                continue;
+                            }
                             mapped = Some(field.field_type);
                             fielddata = quorix_index::field_params(field).fielddata;
                             break;
@@ -9986,6 +10011,22 @@ impl SingleNodeEngine {
                             mapped = Some(FieldType::Keyword);
                             break;
                         }
+                    }
+                    if let quorix_search::SortMissing::Custom(missing) = &spec.missing {
+                        let type_name = match (&mapped, &spec.unmapped_type) {
+                            (Some(kind), _) => Some(kind.as_str().to_owned()),
+                            (None, Some(t)) => Some(t.clone()),
+                            _ => None,
+                        };
+                        if let Some(type_name) = type_name {
+                            crate::sort_unmapped::check_numeric_missing(&type_name, missing)?;
+                        }
+                    }
+                    if mapped.is_none()
+                        && let Some(type_name) = &spec.unmapped_type
+                    {
+                        crate::sort_unmapped::check_unmapped_type(type_name)?;
+                        continue;
                     }
                     match mapped {
                         None => {
@@ -10005,8 +10046,21 @@ impl SingleNodeEngine {
                                 ),
                             });
                         }
+                        Some(kind @ (FieldType::GeoPoint | FieldType::GeoShape)) => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: format!(
+                                    "can't sort on {} field without using specific sorting feature, like geo_distance",
+                                    kind.as_str()
+                                ),
+                            });
+                        }
                         Some(FieldType::FlatObject) => {
                             return Err(flat_object_root_doc_values_error(name));
+                        }
+                        Some(FieldType::Binary) => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: "can't sort on binary field".to_owned(),
+                            });
                         }
                         Some(FieldType::Completion) => {
                             return Err(QuorixError::IllegalArgument {
@@ -11569,8 +11623,10 @@ fn date_field_formats(mapping: &IndexMapping) -> BTreeMap<String, String> {
             } else {
                 format!("{prefix}.{name}")
             };
-            if matches!(field.field_type, FieldType::Date | FieldType::DateNanos)
-                && let Some(fmt) = quorix_index::field_date_format(field)
+            if matches!(
+                field.field_type,
+                FieldType::Date | FieldType::DateNanos | FieldType::DateRange
+            ) && let Some(fmt) = quorix_index::field_date_format(field)
             {
                 out.insert(path.clone(), fmt.to_owned());
             }
@@ -11833,6 +11889,9 @@ fn rewrite_scaled_and_root_nested_inner(
     let match_none = || Query::MatchNone(MatchNoneQuery);
     if let Some(answer) = constant_keyword_leaf(query, mapping) {
         return Ok(answer);
+    }
+    if let Some(with_boosts) = crate::mapping_boost::attach(query, mapping) {
+        return Ok(with_boosts);
     }
     match query {
         Query::Term(q) => {

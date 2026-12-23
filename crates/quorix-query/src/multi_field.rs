@@ -407,6 +407,7 @@ pub fn rewrite_multi_match(
     sec: &SecurityContext,
 ) -> QuorixResult<Option<Query>> {
     rewrite_multi_match_leaves(q, segments, sec)?
+        .map(|rewritten| crate::mapping_boost::apply_mapping_boosts(rewritten, &q.mapping_boosts))
         .map(|rewritten| {
             crate::scaled::encode_scaled_leaves(rewritten, segments, sec, is_lenient(q))
         })
@@ -776,9 +777,12 @@ pub fn eval_cross_fields_window(
         return Ok(());
     }
 
-    let fields = expand_fields(&q.fields, &[segment], sec)?;
+    let mut fields = expand_fields(&q.fields, &[segment], sec)?;
     if fields.is_empty() {
         return Ok(());
+    }
+    for f in &mut fields {
+        f.boost *= crate::mapping_boost::boost_of_field(&q.mapping_boosts, &f.name);
     }
 
     let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), &[segment], sec);

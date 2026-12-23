@@ -1,0 +1,53 @@
+//! Hands the `boost` mapping parameters of an index to the query kinds that expand their fields
+//! when they run (`query_string`, `simple_query_string`, `multi_match`).
+
+use quorix_common::{FieldMapping, IndexMapping};
+use quorix_query::Query;
+
+fn collect<'a>(
+    fields: impl Iterator<Item = (&'a String, &'a FieldMapping)>,
+    parent: &str,
+    out: &mut Vec<(String, f32)>,
+) {
+    for (name, field) in fields {
+        let path = if parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent}.{name}")
+        };
+        let boost = quorix_index::field_params(field).boost;
+        if boost.to_bits() != 1.0_f32.to_bits() {
+            out.push((path.clone(), boost));
+        }
+        collect(field.sub_fields.iter(), &path, out);
+    }
+}
+
+/// The fields of `mapping` with a `boost` other than one.
+pub(crate) fn field_boosts(mapping: &IndexMapping) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    collect(mapping.fields.iter(), "", &mut out);
+    out
+}
+
+/// Sets the mapping boosts of a `query_string`, `simple_query_string` or `multi_match` query.
+pub(crate) fn attach(query: &Query, mapping: &IndexMapping) -> Option<Query> {
+    match query {
+        Query::QueryString(q) => {
+            let mut out = q.clone();
+            out.mapping_boosts = field_boosts(mapping);
+            Some(Query::QueryString(out))
+        }
+        Query::SimpleQueryString(q) => {
+            let mut out = q.clone();
+            out.mapping_boosts = field_boosts(mapping);
+            Some(Query::SimpleQueryString(out))
+        }
+        Query::MultiMatch(q) => {
+            let mut out = q.clone();
+            out.mapping_boosts = field_boosts(mapping);
+            Some(Query::MultiMatch(out))
+        }
+        _ => None,
+    }
+}

@@ -125,6 +125,56 @@ pub(crate) fn check_update(added: &[FieldMapping], settings: &IndexSettings) -> 
     walk(fields.into_iter(), "", &limits, &mut nested, &mut total)
 }
 
+fn count_nested<'a>(
+    fields: impl Iterator<Item = (&'a String, &'a FieldMapping)>,
+    parent: &str,
+    stored: Option<&IndexMapping>,
+    only_new: bool,
+    out: &mut usize,
+) {
+    for (name, field) in fields {
+        let path = if parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent}.{name}")
+        };
+        if field.field_type == FieldType::Nested {
+            let known = only_new
+                && stored
+                    .and_then(|m| m.get_field_path(&path))
+                    .is_some_and(|f| f.field_type == FieldType::Nested);
+            if !known {
+                *out += 1;
+            }
+        }
+        count_nested(field.sub_fields.iter(), &path, stored, only_new, out);
+    }
+}
+
+/// Checks that the nested fields of the stored mapping and the new ones of an update stay within
+/// `index.mapping.nested_fields.limit`.
+pub(crate) fn check_update_nested(
+    stored: &IndexMapping,
+    added: &[FieldMapping],
+    settings: &IndexSettings,
+) -> QuorixResult<()> {
+    let limit = limit(
+        &settings.extra,
+        "mapping.nested_fields.limit",
+        DEFAULT_NESTED_FIELDS,
+    );
+    let mut total = 0;
+    count_nested(stored.fields.iter(), "", None, false, &mut total);
+    let fields: Vec<(&String, &FieldMapping)> = added.iter().map(|f| (&f.name, f)).collect();
+    count_nested(fields.into_iter(), "", Some(stored), true, &mut total);
+    if total > limit {
+        return Err(illegal(format!(
+            "Limit of nested fields [{limit}] has been exceeded"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

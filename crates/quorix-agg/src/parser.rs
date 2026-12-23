@@ -2312,6 +2312,16 @@ impl<'a> AggParser<'a> {
         }
     }
 
+    /// Like [`Self::read_date_bound`], but a JSON `null` means no bound.
+    fn read_optional_date_bound(&mut self, field_name: &str) -> QuorixResult<Option<DateBound>> {
+        if self.peek_ws() == Some(b'n') {
+            self.parser.read.eat(1);
+            self.parse_literal_after_first(b"null")?;
+            return Ok(None);
+        }
+        self.read_date_bound(field_name).map(Some)
+    }
+
     fn read_date_bound(&mut self, field_name: &str) -> QuorixResult<DateBound> {
         match self.skip_ws() {
             Some(b'"') => Ok(DateBound::Expression(self.read_string_after_quote()?)),
@@ -2942,8 +2952,8 @@ impl<'a> AggParser<'a> {
                             self.expect_colon()?;
                             match k.as_str() {
                                 "key" => entry_key = Some(self.read_string()?),
-                                "from" => from = Some(self.read_date_bound("from")?),
-                                "to" => to = Some(self.read_date_bound("to")?),
+                                "from" => from = self.read_optional_date_bound("from")?,
+                                "to" => to = self.read_optional_date_bound("to")?,
                                 other => {
                                     return Err(names::nested_unknown_field(
                                         "date_range",

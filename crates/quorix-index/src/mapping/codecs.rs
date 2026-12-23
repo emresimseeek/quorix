@@ -443,9 +443,55 @@ pub struct RangeBoundsSpec {
     pub upper_inclusive: bool,
 }
 
+/// ISO-8601 text of epoch milliseconds, the form in which `date_range` bounds are stored.
+fn iso_from_millis(ms: i64) -> String {
+    let (days, in_day) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let (y, m, d) = crate::star_tree::format::civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        in_day / 3_600_000,
+        in_day / 60_000 % 60,
+        in_day / 1000 % 60,
+        in_day % 1000
+    )
+}
+
 impl RangeBoundsSpec {
+    /// Reads the bounds of a `date_range` value with the `format` of its field and writes them
+    /// back as ISO-8601 text, which every later reader understands.
+    fn with_dates_read_by(&self, format: &str) -> QuorixResult<Self> {
+        let read = |raw: &Option<String>, upper: bool| -> QuorixResult<Option<String>> {
+            let Some(text) = raw else { return Ok(None) };
+            let (lo, hi) = crate::mapping::date_pattern::parse_date_format_bounds(text, format)
+                .ok_or_else(|| QuorixError::MapperParsing {
+                    reason: format!("failed to parse date field [{text}] with format [{format}]"),
+                    index: None,
+                    caused_by: None,
+                })?;
+            let ms = (if upper { hi } else { lo }).div_euclid(1_000_000);
+            Ok(Some(iso_from_millis(i64::try_from(ms).unwrap_or(0))))
+        };
+        Ok(Self {
+            lower: read(&self.lower, false)?,
+            upper: read(&self.upper, true)?,
+            ..self.clone()
+        })
+    }
+
     /// Validates the bounds against `field_type` and returns a canonical summary string.
-    pub fn validate_and_encode(&self, field_type: FieldType) -> QuorixResult<String> {
+    /// `format` is the explicit date format of a `date_range` field.
+    pub fn validate_and_encode(
+        &self,
+        field_type: FieldType,
+        format: Option<&str>,
+    ) -> QuorixResult<String> {
+        if field_type == FieldType::DateRange
+            && let Some(format) = format
+        {
+            return self
+                .with_dates_read_by(format)?
+                .validate_and_encode(field_type, None);
+        }
         let lower_ord = self
             .lower
             .as_deref()

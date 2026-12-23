@@ -611,8 +611,7 @@ pub fn parse_date_literal_bounds(input: &str) -> Option<(i128, i128)> {
         let ns = i128::from(ms) * NS_PER_MS;
         return Some((ns, ns));
     }
-    let year = i64::from(parse_fixed_digits(bytes, 0, 4)?);
-    let mut pos = 4;
+    let (year, mut pos) = read_year(bytes)?;
     let mut month = 1u32;
     let mut day = None;
     let mut hour = (0u32, 23u32);
@@ -698,6 +697,25 @@ pub fn parse_date_literal_bounds(input: &str) -> Option<(i128, i128)> {
     let lo = bound(hour.0, minute.0, second.0, nanos.0)?;
     let hi = bound(hour.1, minute.1, second.1, nanos.1)?;
     Some((lo, hi))
+}
+
+/// Reads the year of an ISO literal: four digits, or an expanded year of 5 to 10 digits with a
+/// sign (`+002024`, `-0001`). Returns the year and the position after it.
+fn read_year(bytes: &[u8]) -> Option<(i64, usize)> {
+    let signed = matches!(bytes.first(), Some(b'+' | b'-'));
+    if !signed {
+        return Some((i64::from(parse_fixed_digits(bytes, 0, 4)?), 4));
+    }
+    let digits = bytes[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let allowed = if bytes[0] == b'+' { 5..=10 } else { 4..=10 };
+    if !allowed.contains(&digits) || bytes.len() == 1 + digits && bytes[0] == b'-' {
+        return None;
+    }
+    let mut year = 0i64;
+    for &b in &bytes[1..=digits] {
+        year = year * 10 + i64::from(b - b'0');
+    }
+    Some((if bytes[0] == b'-' { -year } else { year }, 1 + digits))
 }
 
 fn parse_fixed_digits(bytes: &[u8], start: usize, count: usize) -> Option<u32> {

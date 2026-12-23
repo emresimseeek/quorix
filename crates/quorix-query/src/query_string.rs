@@ -280,6 +280,8 @@ pub struct QueryStringParseOptions {
     pub rewrite: RewriteMode,
     /// Rewrite mode of fuzzy terms.
     pub fuzzy_rewrite: Option<RewriteMode>,
+    /// `boost` mapping parameters handed to blended `cross_fields` clauses.
+    pub mapping_boosts: Vec<(String, f32)>,
 }
 
 impl QueryStringParseOptions {
@@ -322,6 +324,7 @@ impl Default for QueryStringParseOptions {
             quote_field_suffix: None,
             rewrite: RewriteMode::ConstantScore,
             fuzzy_rewrite: None,
+            mapping_boosts: Vec::new(),
         }
     }
 }
@@ -379,7 +382,7 @@ pub fn parse_query_string(
     q: &QueryStringQuery,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
-    _analyzers: &AnalyzerRegistry,
+    analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<Query> {
     let default_fields =
         expand_query_string_fields(&q.fields, q.default_field.as_deref(), segments, sec)?;
@@ -421,8 +424,16 @@ pub fn parse_query_string(
         quote_field_suffix: q.quote_field_suffix.clone(),
         rewrite: q.rewrite,
         fuzzy_rewrite: q.fuzzy_rewrite,
+        mapping_boosts: q.mapping_boosts.clone(),
     };
-    let lowered = parse_query_string_expr(&q.query, &opts)?;
+    let mut lowered = crate::mapping_boost::apply_mapping_boosts(
+        parse_query_string_expr(&q.query, &opts)?,
+        &q.mapping_boosts,
+    );
+    if q.is_lenient() {
+        lowered =
+            crate::phrase_positions::drop_positionless_phrases(lowered, segments, sec, analyzers);
+    }
     crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.is_lenient())
 }
 
@@ -432,7 +443,7 @@ pub fn parse_simple_query_string(
     q: &SimpleQueryStringQuery,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
-    _analyzers: &AnalyzerRegistry,
+    analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<Query> {
     let default_fields = expand_query_string_fields(&q.fields, None, segments, sec)?;
     let opts = SimpleQueryStringParseOptions {
@@ -449,12 +460,15 @@ pub fn parse_simple_query_string(
         lenient: q.is_lenient(),
         boost: q.boost,
     };
-    crate::scaled::encode_scaled_leaves(
+    let mut lowered = crate::mapping_boost::apply_mapping_boosts(
         parse_simple_query_string_infallible(&q.query, &opts),
-        segments,
-        sec,
-        q.is_lenient(),
-    )
+        &q.mapping_boosts,
+    );
+    if q.is_lenient() {
+        lowered =
+            crate::phrase_positions::drop_positionless_phrases(lowered, segments, sec, analyzers);
+    }
+    crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.is_lenient())
 }
 
 // ============================================================================
@@ -1331,6 +1345,7 @@ impl<'a> QsParser<'a> {
                 operator: self.opts.default_operator,
                 analyzer: self.opts.analyzer.clone(),
                 boost,
+                mapping_boosts: self.opts.mapping_boosts.clone(),
                 ..MultiMatchQuery::new(
                     text,
                     fields
