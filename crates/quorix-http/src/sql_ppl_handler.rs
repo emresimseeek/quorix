@@ -763,7 +763,7 @@ fn op_settings_update(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
     ))
 }
 
-fn parse_datasource_record(body: &Value) -> QuorixResult<DatasourceRecord> {
+pub(crate) fn parse_datasource_record(body: &Value) -> QuorixResult<DatasourceRecord> {
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -807,6 +807,14 @@ fn parse_datasource_record(body: &Value) -> QuorixResult<DatasourceRecord> {
     })
 }
 
+fn persist_datasource(engine: &SingleNodeEngine, record: &DatasourceRecord) -> QuorixResult<()> {
+    engine.persist_own_custom(
+        crate::durable_state::KIND_DATASOURCE,
+        &record.name,
+        record.to_stored_json().to_string(),
+    )
+}
+
 fn op_datasource_create(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx)?;
     let record = parse_datasource_record(&body)?;
@@ -814,8 +822,13 @@ fn op_datasource_create(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> 
     engine
         .sql_ppl_service
         .datasources
-        .create(record)
+        .create(record.clone())
         .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+    // The other nodes of a cluster follow the state; a restart reads it back.
+    if let Err(err) = persist_datasource(engine, &record) {
+        engine.sql_ppl_service.datasources.delete(&name);
+        return Err(err);
+    }
     Ok(json_val_response(
         StatusCode::CREATED,
         json!(format!("Created DataSource with name {name}")),
@@ -860,15 +873,22 @@ fn op_datasource_update(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> 
     let body = parse_body_json(ctx)?;
     let record = parse_datasource_record(&body)?;
     let name = record.name.clone();
+    let before = engine.sql_ppl_service.datasources.get(&name);
     engine
         .sql_ppl_service
         .datasources
-        .update(record)
+        .update(record.clone())
         .map_err(|_| QuorixError::ResourceNotFound {
             resource_type: "datasource".to_owned(),
             resource_id: name.clone(),
             reason: format!("Datasource [{name}] not found"),
         })?;
+    if let Err(err) = persist_datasource(engine, &record) {
+        if let Some(before) = before {
+            engine.sql_ppl_service.datasources.upsert(before);
+        }
+        return Err(err);
+    }
     Ok(json_val_response(
         StatusCode::OK,
         json!(format!("Updated DataSource with name {name}")),
@@ -884,6 +904,7 @@ fn op_datasource_delete(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> 
             reason: format!("Datasource [{name}] not found"),
         });
     }
+    engine.remove_own_custom(crate::durable_state::KIND_DATASOURCE, name)?;
     Ok(json_val_response(
         StatusCode::OK,
         json!(format!("Deleted DataSource with name {name}")),
