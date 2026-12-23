@@ -314,7 +314,7 @@ fn query_string_dsl_parses_all_options() {
     assert_eq!(qs.fuzzy_max_expansions, 25);
     assert_eq!(qs.fuzzy_prefix_length, 2);
     assert!(!qs.fuzzy_transpositions);
-    assert!(qs.lenient);
+    assert_eq!(qs.lenient, Some(true));
     assert_eq!(qs.max_determinized_states, 5000);
     assert!(qs.minimum_should_match.is_some());
     assert_eq!(qs.phrase_slop, 2);
@@ -358,7 +358,7 @@ fn simple_query_string_dsl_parses_all_options() {
     assert_eq!(sqs.fuzzy_max_expansions, 30);
     assert_eq!(sqs.fuzzy_prefix_length, 1);
     assert!(!sqs.fuzzy_transpositions);
-    assert!(sqs.lenient);
+    assert_eq!(sqs.lenient, Some(true));
     assert!(sqs.minimum_should_match.is_some());
     assert_eq!(sqs.quote_field_suffix.as_deref(), Some(".exact"));
     assert!((sqs.boost - 1.5).abs() < 1e-6);

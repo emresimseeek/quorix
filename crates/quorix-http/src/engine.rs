@@ -8502,6 +8502,9 @@ impl SingleNodeEngine {
             });
         }
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
+        if scope.segment_range(position).is_empty() {
+            check_values_against_mapping(&req.query, &mapping, sec)?;
+        }
         for clause in &mut req.rescore {
             clause.query = rewrite_query_for_index(&clause.query, &mapping)?;
         }
@@ -8650,6 +8653,9 @@ impl SingleNodeEngine {
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
                     q = rewrite_query_for_index(&q, &mapping)?;
+                    if scope.segment_range(idx_pos).is_empty() {
+                        check_values_against_mapping(&q, &mapping, sec)?;
+                    }
                 }
                 q = self.rewrite_neural_for_search(&q, false)?;
                 if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
@@ -8854,6 +8860,9 @@ impl SingleNodeEngine {
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
                     q = rewrite_query_for_index(&q, &mapping)?;
+                    if scope.segment_range(idx_pos).is_empty() {
+                        check_values_against_mapping(&q, &mapping, sec)?;
+                    }
                 }
                 q = self.rewrite_neural_for_search(&q, false)?;
                 if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
@@ -10074,6 +10083,9 @@ impl SingleNodeEngine {
                     }
                 }
                 req.query = rewrite_query_for_index(&req.query, &mapping)?;
+                if scope.segment_range(position).is_empty() {
+                    check_values_against_mapping(&req.query, &mapping, sec)?;
+                }
                 req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
                 self.coordinator.count(
                     &scope.snapshot.segments[scope.segment_range(position)],
@@ -12097,6 +12109,21 @@ fn rewrite_agg_tree_scaled(
         }
     }
     Ok(out)
+}
+
+/// Fails a query with a value its field cannot take, for an index without segments, where the
+/// execution does not see the mapping. Fields that `sec` hides count as unmapped.
+fn check_values_against_mapping(
+    query: &quorix_query::Query,
+    mapping: &IndexMapping,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    quorix_query::reject_unfit_values(query, &|field| {
+        if !sec.is_field_allowed(field) {
+            return None;
+        }
+        lookup_mapping_field(mapping, field).map(|f| f.field_type.as_str().to_owned())
+    })
 }
 
 pub(crate) fn rewrite_query_for_index(

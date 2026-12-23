@@ -213,21 +213,11 @@ pub(crate) fn text_fits_field(
         return true;
     };
     let text = text.trim();
-    if is_numeric_type(&kind) {
-        return text.parse::<f64>().is_ok();
-    }
     if is_date_type(&kind) {
         let format = mapped_format(field, &kind, segments, sec);
         return exact_leaf(field, &kind, text, format.as_deref(), 1.0).is_some();
     }
-    match kind.as_str() {
-        "boolean" => matches!(text, "true" | "false" | ""),
-        "ip" => {
-            text.parse::<std::net::IpAddr>().is_ok()
-                || quorix_index::IpRange::parse_cidr(text).is_ok()
-        }
-        _ => true,
-    }
+    text_fits_type(&kind, text)
 }
 
 /// Fails a text query whose text is no value of a numeric, boolean or ip field, as OpenSearch
@@ -237,6 +227,39 @@ fn reject_unfit_text(
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
 ) -> QuorixResult<()> {
+    reject_unfit_leaf(query, &|field| field_type_of(field, segments, sec))
+}
+
+/// Applies the check of text values to all clauses of `query` with the field types of a mapping.
+/// An index without segments has no other place that reads the values.
+pub fn reject_unfit_values(
+    query: &Query,
+    type_of: &dyn Fn(&str) -> Option<String>,
+) -> QuorixResult<()> {
+    let all = |queries: &[Query]| {
+        queries
+            .iter()
+            .try_for_each(|clause| reject_unfit_values(clause, type_of))
+    };
+    match query {
+        Query::Bool(q) => {
+            all(&q.must)?;
+            all(&q.filter)?;
+            all(&q.should)?;
+            all(&q.must_not)
+        }
+        Query::DisMax(q) => all(&q.queries),
+        Query::ConstantScore(q) => reject_unfit_values(&q.filter, type_of),
+        Query::Boosting(q) => {
+            reject_unfit_values(&q.positive, type_of)?;
+            reject_unfit_values(&q.negative, type_of)
+        }
+        Query::FunctionScore(q) => reject_unfit_values(&q.query, type_of),
+        _ => reject_unfit_leaf(query, type_of),
+    }
+}
+
+fn reject_unfit_leaf(query: &Query, type_of: &dyn Fn(&str) -> Option<String>) -> QuorixResult<()> {
     let (field, texts): (&str, Vec<&str>) = match query {
         Query::Term(q) => match &q.value {
             TermValue::String(text) => (&q.field, vec![text.as_str()]),
@@ -256,31 +279,35 @@ fn reject_unfit_text(
         Query::MatchPhrase(q) => (&q.field, vec![q.query.as_str()]),
         _ => return Ok(()),
     };
-    let Some(kind) = field_type_of(field, segments, sec) else {
+    let Some(kind) = type_of(field) else {
         return Ok(());
     };
-    let reason = |text: &str| -> Option<String> {
-        if text_fits_field(field, text, segments, sec) {
-            return None;
-        }
-        let shown = text.trim();
-        if is_numeric_type(&kind) {
-            Some(format!("For input string: \"{shown}\""))
-        } else {
-            match kind.as_str() {
-                "boolean" => Some(format!(
-                    "Can't parse boolean value [{shown}], expected [true] or [false]"
-                )),
-                "ip" => Some(format!("'{shown}' is not an IP string literal.")),
-                _ => None,
-            }
-        }
+    let Some(unfit) = texts
+        .iter()
+        .map(|text| text.trim())
+        .find(|text| !text_fits_type(&kind, text))
+    else {
+        return Ok(());
     };
-    match texts.iter().find_map(|text| reason(text)) {
-        Some(reason) => Err(QuorixError::query_creation_failed(
-            QuorixError::IllegalArgument { reason },
-        )),
-        None => Ok(()),
+    let reason = match kind.as_str() {
+        "boolean" => format!("Can't parse boolean value [{unfit}], expected [true] or [false]"),
+        "ip" => format!("'{unfit}' is not an IP string literal."),
+        _ => format!("For input string: \"{unfit}\""),
+    };
+    Err(QuorixError::query_creation_failed(
+        QuorixError::IllegalArgument { reason },
+    ))
+}
+
+/// Whether trimmed `text` is a value of a numeric, boolean or ip type; other types take any text.
+fn text_fits_type(kind: &str, text: &str) -> bool {
+    match kind {
+        "boolean" => matches!(text, "true" | "false" | ""),
+        "ip" => {
+            text.parse::<std::net::IpAddr>().is_ok()
+                || quorix_index::IpRange::parse_cidr(text).is_ok()
+        }
+        _ => !is_numeric_type(kind) || text.parse::<f64>().is_ok(),
     }
 }
 

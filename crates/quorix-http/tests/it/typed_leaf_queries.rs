@@ -246,11 +246,42 @@ async fn single_term_phrases_on_exact_fields_are_constant_score_terms() {
         assert_eq!(hit_ids(&v).len(), 2, "{q}");
         assert!((score(&v, &hit_ids(&v)[0]) - 1.0).abs() < 1e-6, "{q}");
     }
-    assert!(
-        ids(&n, r#"{"query_string":{"query":"bo:\"True\""}}"#)
-            .await
-            .is_empty()
-    );
+    n.shutdown().await;
+}
+
+/// Recorded from OpenSearch 3.10.1: a query string over all fields is lenient by default, one
+/// with a field list is not.
+#[tokio::test]
+async fn query_strings_over_all_fields_skip_text_that_is_no_value() {
+    let n = node().await;
+    seeded(&n).await;
+    for q in [
+        r#"{"query_string":{"query":"bo:\"True\""}}"#,
+        r#"{"query_string":{"query":"bo:zzz"}}"#,
+        r#"{"query_string":{"query":"s:\"zzz\""}}"#,
+        r#"{"query_string":{"query":"ip:zzz"}}"#,
+    ] {
+        assert!(ids(&n, q).await.is_empty(), "{q}");
+    }
+    for (q, reason) in [
+        (
+            r#"{"query_string":{"query":"True","fields":["bo"]}}"#,
+            "failed to create query: Can't parse boolean value [True], expected [true] or [false]",
+        ),
+        (
+            r#"{"query_string":{"query":"s:zzz","lenient":false}}"#,
+            "failed to create query: For input string: \"zzz\"",
+        ),
+        (
+            r#"{"simple_query_string":{"query":"zzz","fields":["s"]}}"#,
+            "failed to create query: For input string: \"zzz\"",
+        ),
+    ] {
+        let body = format!(r#"{{"query":{q}}}"#);
+        let (st, v) = n.call("POST", "/tmp_typed/_search", &body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{q}: {v}");
+        assert_eq!(v["error"]["root_cause"][0]["reason"], reason, "{q}");
+    }
     n.shutdown().await;
 }
 
@@ -391,11 +422,11 @@ async fn queries_that_cannot_be_built_fail_in_the_search_phase() {
     for (q, reason) in [
         (
             r#"{"fuzzy":{"w":"alpha"}}"#,
-            "Can only use fuzzy queries on keyword and text fields - not on [w] which is of type [wildcard]",
+            "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [w] which is of type [wildcard]",
         ),
         (
             r#"{"fuzzy":{"s":"6"}}"#,
-            "Can only use fuzzy queries on keyword and text fields - not on [s] which is of type [short]",
+            "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [s] which is of type [short]",
         ),
         (
             r#"{"multi_match":{"query":"lazy dog","fields":["t*","s*"],"type":"best_fields"}}"#,

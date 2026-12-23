@@ -404,7 +404,7 @@ pub fn parse_query_string(
         fuzzy_max_expansions: q.fuzzy_max_expansions,
         fuzzy_prefix_length: q.fuzzy_prefix_length,
         fuzzy_transpositions: q.fuzzy_transpositions,
-        lenient: q.lenient,
+        lenient: q.is_lenient(),
         max_determinized_states: q.max_determinized_states,
         minimum_should_match: q.minimum_should_match.clone(),
         phrase_slop: q.phrase_slop,
@@ -414,7 +414,7 @@ pub fn parse_query_string(
         fuzzy_rewrite: q.fuzzy_rewrite,
     };
     let lowered = parse_query_string_expr(&q.query, &opts)?;
-    crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.lenient)
+    crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.is_lenient())
 }
 
 /// Parses and lowers a [`SimpleQueryStringQuery`] against `segments` with fail-closed FLS
@@ -437,14 +437,14 @@ pub fn parse_simple_query_string(
         fuzzy_transpositions: q.fuzzy_transpositions,
         minimum_should_match: q.minimum_should_match.clone(),
         quote_field_suffix: q.quote_field_suffix.clone(),
-        lenient: q.lenient,
+        lenient: q.is_lenient(),
         boost: q.boost,
     };
     crate::scaled::encode_scaled_leaves(
         parse_simple_query_string_infallible(&q.query, &opts),
         segments,
         sec,
-        q.lenient,
+        q.is_lenient(),
     )
 }
 

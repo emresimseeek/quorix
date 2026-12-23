@@ -248,7 +248,9 @@ async fn internalusers_crud_patch_hashing_and_atomic_rollback() {
     let alice = &reply.json["alice"];
     assert!(alice.get("password").is_none());
     assert!(!reply.raw.windows(15).any(|w| w == b"s3cret-password"));
-    let hash = alice["hash"].as_str().expect("bcrypt hash");
+    assert_eq!(alice["hash"], "");
+    let stored = store.get_raw("internalusers");
+    let hash = stored["alice"]["hash"].as_str().expect("bcrypt hash");
     assert!(hash.starts_with("$2"));
     assert!(verify_password("s3cret-password", hash).expect("verify bcrypt"));
 
@@ -330,7 +332,9 @@ async fn internalusers_crud_patch_hashing_and_atomic_rollback() {
         .await;
     assert!(reply.json["alice"].get("password").is_none());
     assert!(!String::from_utf8_lossy(&reply.raw).contains("rotated-secret"));
-    let hash = reply.json["alice"]["hash"].as_str().expect("hash");
+    assert_eq!(reply.json["alice"]["hash"], "");
+    let stored = store.get_raw("internalusers");
+    let hash = stored["alice"]["hash"].as_str().expect("hash");
     assert!(verify_password("rotated-secret", hash).expect("verify rotated"));
     assert!(!verify_password("s3cret-password", hash).expect("old password rejected"));
 
@@ -353,7 +357,9 @@ async fn internalusers_crud_patch_hashing_and_atomic_rollback() {
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.json["bob"].get("password").is_none());
     assert!(!String::from_utf8_lossy(&reply.raw).contains("bob-secret"));
-    let hash = reply.json["bob"]["hash"].as_str().expect("hash");
+    assert_eq!(reply.json["bob"]["hash"], "");
+    let stored = store.get_raw("internalusers");
+    let hash = stored["bob"]["hash"].as_str().expect("hash");
     assert!(verify_password("bob-secret", hash).expect("verify bob"));
 
     // DELETE bumps epoch + audit and subsequent GET is a resource 404.

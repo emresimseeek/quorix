@@ -4397,7 +4397,7 @@ impl<'de> QueryParser<'de> {
                         self.parse_bool_literal("query_string fuzzy_transpositions")?;
                 }
                 "lenient" => {
-                    q.lenient = self.parse_bool_literal("query_string lenient")?;
+                    q.lenient = Some(self.parse_bool_literal("query_string lenient")?);
                 }
                 "max_determinized_states" => {
                     q.max_determinized_states =
@@ -4509,7 +4509,7 @@ impl<'de> QueryParser<'de> {
                         self.parse_bool_literal("simple_query_string fuzzy_transpositions")?;
                 }
                 "lenient" => {
-                    q.lenient = self.parse_bool_literal("simple_query_string lenient")?;
+                    q.lenient = Some(self.parse_bool_literal("simple_query_string lenient")?);
                 }
                 "minimum_should_match" => {
                     q.minimum_should_match = Some(self.parse_msm_value()?);

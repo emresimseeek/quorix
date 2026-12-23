@@ -38,7 +38,7 @@ pub mod specialized;
 pub mod suggest_tokens;
 pub mod top_k;
 mod typed_lower;
-pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field};
+pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field, reject_unfit_values};
 
 pub use quorix_analysis::AnalyzerRegistry;
 pub use suggest_tokens::{

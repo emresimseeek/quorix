@@ -1894,8 +1894,9 @@ pub struct QueryStringQuery {
     pub fuzzy_prefix_length: usize,
     /// Whether fuzzy transpositions count as 1 edit (default `true`).
     pub fuzzy_transpositions: bool,
-    /// Whether format/type conversion errors are ignored (default `false`).
-    pub lenient: bool,
+    /// Whether format/type conversion errors are ignored; by default only when all fields are
+    /// searched.
+    pub lenient: Option<bool>,
     /// Maximum determinized DFA states for wildcard/regexp terms (default `10_000`).
     pub max_determinized_states: usize,
     /// Optional `minimum_should_match` constraint.
@@ -1916,7 +1917,24 @@ pub struct QueryStringQuery {
     pub name: Option<String>,
 }
 
+/// Whether a field list stands for all fields: it is empty or has the match-all pattern.
+pub(crate) fn names_all_fields(fields: &[String]) -> bool {
+    fields.is_empty()
+        || fields
+            .iter()
+            .any(|field| field.split('^').next() == Some("*"))
+}
+
 impl QueryStringQuery {
+    /// Whether clauses whose text is no value of their field match nothing instead of failing.
+    #[must_use]
+    pub fn is_lenient(&self) -> bool {
+        self.lenient.unwrap_or_else(|| match &self.default_field {
+            Some(field) => field == "*",
+            None => names_all_fields(&self.fields),
+        })
+    }
+
     /// Creates a new `query_string` query with OpenSearch 3.10.1 defaults.
     #[must_use]
     pub fn new(query: impl Into<String>) -> Self {
@@ -1937,7 +1955,7 @@ impl QueryStringQuery {
             fuzzy_max_expansions: DEFAULT_FUZZY_MAX_EXPANSIONS,
             fuzzy_prefix_length: 0,
             fuzzy_transpositions: true,
-            lenient: false,
+            lenient: None,
             max_determinized_states: DEFAULT_MAX_DETERMINIZED_STATES,
             minimum_should_match: None,
             phrase_slop: 0,
@@ -2005,8 +2023,9 @@ pub struct SimpleQueryStringQuery {
     pub fuzzy_prefix_length: usize,
     /// Whether fuzzy transpositions count as 1 edit (default `true`).
     pub fuzzy_transpositions: bool,
-    /// Whether format/type conversion errors are ignored (default `false`).
-    pub lenient: bool,
+    /// Whether format/type conversion errors are ignored; by default only when all fields are
+    /// searched.
+    pub lenient: Option<bool>,
     /// Optional `minimum_should_match` constraint.
     pub minimum_should_match: Option<MinimumShouldMatch>,
     /// Optional field suffix appended for quoted phrases (e.g. `.exact`).
@@ -2018,6 +2037,13 @@ pub struct SimpleQueryStringQuery {
 }
 
 impl SimpleQueryStringQuery {
+    /// Whether clauses whose text is no value of their field match nothing instead of failing.
+    #[must_use]
+    pub fn is_lenient(&self) -> bool {
+        self.lenient
+            .unwrap_or_else(|| names_all_fields(&self.fields))
+    }
+
     /// Creates a new `simple_query_string` query with OpenSearch 3.10.1 defaults.
     #[must_use]
     pub fn new(query: impl Into<String>) -> Self {
@@ -2032,7 +2058,7 @@ impl SimpleQueryStringQuery {
             fuzzy_max_expansions: DEFAULT_FUZZY_MAX_EXPANSIONS,
             fuzzy_prefix_length: 0,
             fuzzy_transpositions: true,
-            lenient: false,
+            lenient: None,
             minimum_should_match: None,
             quote_field_suffix: None,
             boost: 1.0,

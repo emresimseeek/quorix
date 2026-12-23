@@ -13,6 +13,7 @@ use crate::dsl::{
     Query, RangeBound, RangeValue, TermQuery, TermValue, TermsQuery,
 };
 use crate::float_lit::parse_java_f64;
+use crate::typed_lower::text_fits_field;
 
 /// Encodes a `term`/`terms` literal into the stored long domain of a `scaled_float` field.
 ///
@@ -187,7 +188,8 @@ fn rewrite(
         },
         Query::MatchPhrase(q) => match factor(&q.field, segments, sec) {
             Some(sf) => lenient_leaf(single_token_term(&q.field, &q.query, q.boost, sf), lenient)?,
-            None => None,
+            None => (lenient && !text_fits_field(&q.field, &q.query, segments, sec))
+                .then_some(Query::MatchNone(MatchNoneQuery)),
         },
         Query::Bool(q) => {
             let must = rewrite_all(&q.must, segments, sec, lenient)?;
