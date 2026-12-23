@@ -4,6 +4,7 @@ use crate::engine::SingleNodeEngine;
 use quorix_common::{QuorixError, QuorixResult};
 
 const SETTING: &str = "search.max_keep_alive";
+const PIT_SETTING: &str = "point_in_time.max_keep_alive";
 const DEFAULT_MAX_MS: u64 = 86_400_000;
 
 fn display(ms: u64) -> String {
@@ -26,20 +27,32 @@ fn display(ms: u64) -> String {
     format!("{ms}ms")
 }
 
-/// Refuses a keep alive above the cluster maximum.
+/// Refuses a scroll keep alive above the cluster maximum.
 pub(crate) fn check_scroll_keep_alive(
     engine: &SingleNodeEngine,
     keep_alive: &str,
 ) -> QuorixResult<()> {
+    check_against(engine, SETTING, keep_alive)
+}
+
+/// Refuses a point in time keep alive above `point_in_time.max_keep_alive`.
+pub(crate) fn check_pit_keep_alive(
+    engine: &SingleNodeEngine,
+    keep_alive: &str,
+) -> QuorixResult<()> {
+    check_against(engine, PIT_SETTING, keep_alive)
+}
+
+fn check_against(engine: &SingleNodeEngine, setting: &str, keep_alive: &str) -> QuorixResult<()> {
     let requested = quorix_search::parse_keep_alive(keep_alive)?;
     let max = engine
-        .cluster_setting(SETTING)
+        .cluster_setting(setting)
         .and_then(|raw| quorix_search::parse_keep_alive(&raw).ok())
         .unwrap_or(DEFAULT_MAX_MS);
     if requested > max {
         return Err(QuorixError::IllegalArgument {
             reason: format!(
-                "Keep alive for request ({}) is too large. It must be less than ({}). This limit can be set by changing the [{SETTING}] cluster level setting.",
+                "Keep alive for request ({}) is too large. It must be less than ({}). This limit can be set by changing the [{setting}] cluster level setting.",
                 display(requested),
                 display(max)
             ),

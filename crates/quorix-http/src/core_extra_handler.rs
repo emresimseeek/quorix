@@ -203,6 +203,7 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         .ok_or_else(|| QuorixError::ActionRequestValidation {
             reason: "Validation Failed: 1: keep alive not specified;".to_owned(),
         })?;
+    crate::keep_alive_limit::check_pit_keep_alive(engine, &keep_alive)?;
     let index = ctx.matched.param("index").map(str::to_owned);
     let resolved = engine.resolve_search_targets(index.as_deref(), false, false)?;
     if resolved.indices.is_empty() {
@@ -279,8 +280,52 @@ fn op_search_shards(
     let names = engine.resolve_indices(requested, false, true)?;
     let view = crate::cluster_view::ClusterView::of(engine);
     let indices = view.select(Some(&names));
+    let body = parse_body_json(ctx);
+    let slice = body.get("slice").map(|s| {
+        let read = |key: &str| s.get(key).and_then(Value::as_u64);
+        (read("id"), read("max"))
+    });
+    if let Some((id, max)) = slice {
+        let (Some(id), Some(max)) = (id, max) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[slice] requires [id] and [max]".to_owned(),
+            });
+        };
+        if max < 2 || id >= max {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[slice] needs a [max] of at least 2 and an [id] below it".to_owned(),
+            });
+        }
+    }
+    // `_shards:0,2` limits the answer to those shards.
+    let only: Option<Vec<u32>> = ctx
+        .query
+        .extra
+        .get("preference")
+        .and_then(|p| p.strip_prefix("_shards:"))
+        .map(|list| {
+            list.split(',')
+                .take_while(|part| !part.starts_with('|'))
+                .filter_map(|part| part.trim().parse().ok())
+                .collect()
+        });
+    let keep = |index: &crate::cluster_view::IndexView, shard: u32| {
+        if only.as_ref().is_some_and(|only| !only.contains(&shard)) {
+            return false;
+        }
+        let Some((Some(id), Some(max))) = slice else {
+            return true;
+        };
+        let (id, max, count) = (id as u32, max as u32, index.number_of_shards.max(1));
+        // Same split as a `slice` query: spread over the shards, or the shards over the slices.
+        if max >= count {
+            shard == id % count
+        } else {
+            shard % max == id
+        }
+    };
     let mut out = Vec::with_capacity(512);
-    crate::cluster_report::write_search_shards(&mut out, &view, &indices);
+    crate::cluster_report::write_search_shards(&mut out, &view, &indices, &keep);
     Ok(crate::server::json_response(
         StatusCode::OK,
         hyper::body::Bytes::from(out),

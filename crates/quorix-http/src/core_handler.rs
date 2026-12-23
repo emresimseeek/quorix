@@ -653,6 +653,7 @@ impl<F> CoreHttpHandler<F> {
 
     async fn op_msearch(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let default_expr = ctx.matched.param("index").map(str::to_owned);
+        let error_trace = ctx.query.error_trace;
         let params = ctx.query.extra.clone();
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
@@ -712,7 +713,10 @@ impl<F> CoreHttpHandler<F> {
                     {
                         return Err(QuorixError::IllegalArgument { reason });
                     }
-                    Err(err) => write_msearch_error(&mut out, &err),
+                    Err(err) => {
+                        let trace = error_trace;
+                        write_msearch_error(&mut out, &err, trace);
+                    }
                 }
             }
             out.extend_from_slice(b"]}");
@@ -2403,6 +2407,8 @@ pub(crate) fn run_search(
             .map(|record| (record.lang, record.source))
     })?;
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
+    let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
+    let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
     // A search option that a shard refuses fails on the shards, after the indices are known.
@@ -2433,7 +2439,12 @@ pub(crate) fn run_search(
     // A point in time brings its own indices and segments.
     let mut remote_cluster = None;
     let open_scope = match &request.pit {
-        Some(pit) => engine.open_pit_scope(pit, sec)?,
+        Some(pit) => {
+            if let Some(ka) = &pit.keep_alive {
+                crate::keep_alive_limit::check_pit_keep_alive(engine, ka)?;
+            }
+            engine.open_pit_scope(pit, sec)?
+        }
         None => {
             let (local_expr, remote) = resolve_search_expression(engine, expr)?;
             remote_cluster = remote;

@@ -86,6 +86,7 @@ mod state_follow;
 mod suggest_parse;
 mod tasks_api;
 pub mod templates_handler;
+mod terms_lookup_body;
 mod terms_lookup_fetch;
 pub mod tls_handler;
 mod total_hits;

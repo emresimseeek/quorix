@@ -75,7 +75,7 @@ impl SingleNodeEngine {
         })
     }
 
-    fn fetch_lookup_values(
+    pub(crate) fn fetch_lookup_values(
         &self,
         lookup: &TermsLookupQuery,
         sec: &SecurityContext,
