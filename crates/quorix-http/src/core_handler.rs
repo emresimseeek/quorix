@@ -1949,10 +1949,11 @@ pub(crate) fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
     let mut request = parsed.request.clone();
     request.keep_full_source = parsed.highlight.is_some()
         || !parsed.fetch_fields.is_empty()
-        || request
-            .stored_fields
-            .as_ref()
-            .is_some_and(|f| !f.is_empty());
+        || request.stored_fields.as_ref().is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| !matches!(n.as_str(), "_source" | "_routing" | "_none_" | "_id"))
+        });
     if let Some(collapse) = &parsed.collapse {
         request.collapse = Some(collapse.field.clone());
         if !request

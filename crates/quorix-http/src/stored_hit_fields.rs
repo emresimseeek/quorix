@@ -74,6 +74,11 @@ pub(crate) fn populate(
                 Value::Array(items) => items.iter().filter_map(value_of).collect(),
                 single => value_of(single).into_iter().collect(),
             };
+            // A field that is also a doc value field lists its stored values first.
+            let mut values: Vec<FieldValue> = values;
+            if let Some(existing) = hit.fields.remove(*name) {
+                values.extend(existing);
+            }
             hit.fields.insert((*name).to_owned(), values);
         }
     }

@@ -454,11 +454,9 @@ impl<'a, 'i> Executor<'a, 'i> {
             return err;
         }
         match self.pending_thrown.take() {
-            Some(RegValue::Exception { kind, message }) => match kind.as_str() {
-                "IllegalArgumentException" => ScriptError::IllegalArgumentMessage(message),
-                "IllegalStateException" => ScriptError::IllegalStateMessage(message),
-                _ => err,
-            },
+            Some(RegValue::Exception { kind, message }) => {
+                ScriptError::from_thrown(&kind, message).unwrap_or(err)
+            }
             _ => err,
         }
     }

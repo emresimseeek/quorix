@@ -957,7 +957,9 @@ fn resolve_bucket_metric_value(
                     "buckets_path [{path_raw}] requires [{name}] to be a bucket aggregation"
                 )));
             };
-            let wanted = unquote_bucket_key(&sub_path[0]);
+            let Some(wanted) = quoted_bucket_key(&sub_path[0]) else {
+                return Ok(None);
+            };
             match views.iter().find(|b| bucket_key_matches(&b.key, wanted)) {
                 Some(selected) => resolve_bucket_metric_value(selected, rest, path_raw),
                 None => Ok(None),
@@ -969,27 +971,21 @@ fn resolve_bucket_metric_value(
     }
 }
 
-fn unquote_bucket_key(key: &str) -> &str {
-    let key = key.trim();
-    for quote in ['\'', '"'] {
-        if let Some(inner) = key
-            .strip_prefix(quote)
-            .and_then(|rest| rest.strip_suffix(quote))
-        {
-            return inner;
-        }
-    }
-    key
+/// The key of a `agg['key']` selector; only single quotes select a bucket by key.
+fn quoted_bucket_key(key: &str) -> Option<&str> {
+    key.trim()
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
 }
 
+/// Whether the bucket key written as text is `wanted`, comparing the key as its string form.
 fn bucket_key_matches(key: &BucketKey, wanted: &str) -> bool {
-    if key.as_filter_string() == wanted {
-        return true;
-    }
-    match (key, wanted.parse::<f64>()) {
-        (BucketKey::Integer(v), Ok(w)) => *v as f64 == w,
-        (BucketKey::Float(v), Ok(w)) => *v == w,
-        _ => false,
+    match key {
+        // Java prints a whole double with one decimal.
+        BucketKey::Float(v) if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e7 => {
+            format!("{v:.1}") == wanted
+        }
+        other => other.as_filter_string() == wanted,
     }
 }
 
@@ -2398,16 +2394,18 @@ mod percentile_pick_tests {
 
 #[cfg(test)]
 mod bucket_key_path_tests {
-    use super::{bucket_key_matches, unquote_bucket_key};
+    use super::{bucket_key_matches, quoted_bucket_key};
     use crate::ast::BucketKey;
 
     #[test]
-    fn keys_are_unquoted_and_matched_by_text_or_number() {
-        assert_eq!(unquote_bucket_key("'bcd'"), "bcd");
-        assert_eq!(unquote_bucket_key("\"bcd\""), "bcd");
-        assert_eq!(unquote_bucket_key("bcd"), "bcd");
+    fn only_single_quoted_keys_select_a_bucket_by_its_string_form() {
+        assert_eq!(quoted_bucket_key("'bcd'"), Some("bcd"));
+        assert_eq!(quoted_bucket_key("\"bcd\""), None);
+        assert_eq!(quoted_bucket_key("bcd"), None);
         assert!(bucket_key_matches(&BucketKey::String("bcd".into()), "bcd"));
-        assert!(bucket_key_matches(&BucketKey::Integer(5), "5.0"));
+        assert!(bucket_key_matches(&BucketKey::Integer(5), "5"));
+        assert!(!bucket_key_matches(&BucketKey::Integer(5), "5.0"));
+        assert!(bucket_key_matches(&BucketKey::Float(5.0), "5.0"));
         assert!(!bucket_key_matches(&BucketKey::String("abc".into()), "bcd"));
     }
 }
