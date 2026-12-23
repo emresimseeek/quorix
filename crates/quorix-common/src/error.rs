@@ -314,6 +314,11 @@ impl OpenSearchErrorBody {
     }
 }
 
+/// Error type of a request that found no cluster manager and ran nowhere.
+pub const NO_LEADER_ERROR_TYPE: &str = "cluster_manager_not_discovered_exception";
+/// Error type of a write that reached a node that is not the primary and ran nowhere.
+pub const NOT_PRIMARY_ERROR_TYPE: &str = "illegal_index_shard_state_exception";
+
 /// Why a copy of an index refused or could not take part in replication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationFault {
@@ -697,12 +702,16 @@ impl QuorixError {
             Self::Io { .. } => "io_exception",
             Self::UnavailableShards { .. } => "unavailable_shards_exception",
             Self::ClusterManagerNotDiscovered { .. } | Self::NotLeader { .. } => {
-                "cluster_manager_not_discovered_exception"
+                NO_LEADER_ERROR_TYPE
             }
             Self::NoLocalCopy { .. } => "no_shard_available_action_exception",
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
+            Self::Replication {
+                fault: ReplicationFault::NotPrimary,
+                ..
+            } => NOT_PRIMARY_ERROR_TYPE,
             Self::IllegalState { .. } | Self::Replication { .. } => "illegal_state_exception",
             Self::UnsupportedOperation { .. } => "unsupported_operation_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",

@@ -17,7 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use quorix_common::{BoxFuture, ClusterState, MetadataStore, NodeId, QuorixError};
+use quorix_common::{
+    BoxFuture, ClusterState, MetadataStore, NO_LEADER_ERROR_TYPE, NOT_PRIMARY_ERROR_TYPE, NodeId,
+    QuorixError,
+};
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
 use quorix_index::resolve_template;
@@ -44,15 +47,6 @@ const READ_WAIT: Duration = Duration::from_secs(30);
 const WAIT_SLICE: Duration = Duration::from_millis(500);
 /// Shortest time given to one call to another node.
 const MIN_CALL: Duration = Duration::from_secs(10);
-/// Texts of answers that say a request found no leader and ran nowhere.
-const NOT_RUN_MARKERS: [&str; 5] = [
-    "cluster_manager_not_discovered",
-    "lease expired",
-    "no leader",
-    "not the cluster manager",
-    "is not the primary of",
-];
-
 /// What the choice of a node came to.
 enum Choice {
     Node(NodeId),
@@ -833,8 +827,9 @@ fn is_not_run(answer: &NodeHttpResponse) -> bool {
     if answer.status != 503 {
         return false;
     }
-    let text = String::from_utf8_lossy(&answer.body).to_ascii_lowercase();
-    NOT_RUN_MARKERS.iter().any(|marker| text.contains(marker))
+    let text = String::from_utf8_lossy(&answer.body);
+    let (kind, _) = error_of(&text);
+    kind == NO_LEADER_ERROR_TYPE || kind == NOT_PRIMARY_ERROR_TYPE
 }
 
 /// Requests whose target indices are in the body, which is not read here.
@@ -959,17 +954,20 @@ mod tests {
             503,
             r#"{"error":{"type":"cluster_manager_not_discovered_exception"}}"#
         )));
-        assert!(is_not_run(&answer(503, "raft lease expired")));
         assert!(is_not_run(&answer(
             503,
-            "this node is not the primary of [logs]"
+            r#"{"error":{"type":"illegal_index_shard_state_exception","reason":"x"}}"#
         )));
+        // The words of the reason do not matter, only the type does.
         assert!(!is_not_run(&answer(
             503,
-            "the write was executed on this node but its outcome is unknown"
+            r#"{"error":{"type":"timeout_exception","reason":"no leader, not the cluster manager"}}"#
         )));
-        assert!(!is_not_run(&answer(503, "overloaded")));
-        assert!(!is_not_run(&answer(500, "no leader")));
+        assert!(!is_not_run(&answer(503, "no leader")));
+        assert!(!is_not_run(&answer(
+            500,
+            r#"{"error":{"type":"cluster_manager_not_discovered_exception"}}"#
+        )));
     }
 
     #[test]
