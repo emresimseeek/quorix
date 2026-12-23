@@ -43,6 +43,7 @@ use super::loopback::FORWARD_HEADER;
 use super::service::call_node_http;
 use super::settings::WRITE_TIMEOUT;
 use super::wire::call_error;
+use super::write_gate::check_lease;
 
 /// How long a read looks for a node before the engine of this node answers.
 const READ_WAIT: Duration = Duration::from_secs(30);
@@ -419,6 +420,8 @@ impl ForwardingHandler {
         let deadline = Instant::now() + READ_WAIT;
         let request = node_request(&ctx, Self::call_timeout(deadline));
         let me = self.me().clone();
+        let core = Arc::clone(&self.core);
+        let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
         let outcome = self
             .dispatch(&request, deadline, true, move |state, tried| {
@@ -426,13 +429,20 @@ impl ForwardingHandler {
                 if copies.is_empty() {
                     return Choice::Node(me.clone());
                 }
+                // A node that has not caught up with the cluster yet, or that was cut off from
+                // it, may hold an old copy that its old state still calls in sync; others go
+                // first.
+                let mut skip = tried.to_vec();
+                if !core.is_caught_up() || check_lease(&core, lease).is_err() {
+                    skip.push(me.clone());
+                }
                 let node = read_node(
                     &me,
                     &copies,
                     &state.data_order,
                     rotate,
                     |n| is_present(state, n),
-                    tried,
+                    &skip,
                 );
                 // No node holds every named index: this node's engine decides what to do.
                 Choice::Node(node.unwrap_or_else(|| me.clone()))

@@ -206,7 +206,13 @@ async fn raft_message(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<
         })?;
     let body = body.collect(MAX_RPC_BYTES).await?;
     match core.rpc.handle(kind, &body).await {
-        Ok(answer) => respond_bytes(&respond, &answer).await,
+        Ok(answer) => {
+            if kind == RaftRpcKind::AppendEntries {
+                core.heard_leader
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            respond_bytes(&respond, &answer).await
+        }
         Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Err(NodeCallError::new(
             400,
             "illegal_argument_exception",

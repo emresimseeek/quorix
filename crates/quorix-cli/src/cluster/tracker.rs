@@ -141,8 +141,9 @@ struct Inner {
     suspended_at: u64,
     in_sync: BTreeMap<NodeId, i64>,
     recovering: BTreeMap<NodeId, RecoveringCopy>,
-    /// Copies failed with `CopyFailed` whose state does not show it yet.
-    failed: BTreeSet<NodeId>,
+    /// Copies failed with `CopyFailed`, each with the version of the state that holds the
+    /// failure; until the tracker applied that version the state does not show it yet.
+    failed: BTreeMap<NodeId, u64>,
     /// Copies whose recovery was cancelled after it had started: they may have missed an
     /// operation that was acknowledged, so the state must not list them in sync.
     lost: BTreeSet<NodeId>,
@@ -166,7 +167,7 @@ impl Inner {
             suspended_at: 0,
             in_sync: BTreeMap::new(),
             recovering: BTreeMap::new(),
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
             lost: BTreeSet::new(),
             pending_failures: BTreeSet::new(),
             primary_local: NO_CHECKPOINT,
@@ -205,12 +206,16 @@ impl Inner {
 
     /// Takes the copies of `alloc` over, keeping what is known about the ones that stay.
     fn sync_copies(&mut self, alloc: &IndexAllocation, me: &NodeId) {
-        self.failed.retain(|node| alloc.in_sync.contains(node));
+        // A failure that the applied state holds is over: a copy it lists in sync again has
+        // recovered since, even when this tracker never saw the state in between.
+        let applied = self.state_version;
+        self.failed
+            .retain(|node, until| alloc.in_sync.contains(node) && applied < *until);
         // A copy that lost an operation while its recovery was committed must not count as in
         // sync; it is failed again and recovers from files.
         for node in &alloc.in_sync {
             if self.lost.remove(node) {
-                self.failed.insert(node.clone());
+                self.failed.insert(node.clone(), u64::MAX);
                 self.pending_failures.insert(node.clone());
             }
         }
@@ -218,7 +223,7 @@ impl Inner {
             .retain(|node| alloc.in_sync.contains(node));
         let mut in_sync = BTreeMap::new();
         for node in &alloc.in_sync {
-            if node == me || self.failed.contains(node) {
+            if node == me || self.failed.contains_key(node) {
                 continue;
             }
             let known = self
@@ -605,6 +610,15 @@ impl ShardTracker {
         self.touch(&mut inner);
     }
 
+    /// Notes the version of the state that holds the `CopyFailed` of `node`, committed after the
+    /// tracker found the copy lost.
+    pub fn failure_committed(&self, node: &NodeId, state_version: u64) {
+        let mut inner = self.lock();
+        if let Some(until) = inner.failed.get_mut(node) {
+            *until = state_version;
+        }
+    }
+
     /// Copies that the state lists in sync although they missed an operation: the caller commits
     /// `CopyFailed` for each. Every copy is returned once.
     #[must_use]
@@ -712,11 +726,12 @@ impl ShardTracker {
 
     /// Counts a copy as failed from now on: it gets no operations and does not hold the global
     /// checkpoint back. The state shows it once `CopyFailed` is committed. Returns the new
-    /// global checkpoint when it rose.
-    pub fn mark_failed(&self, node: &NodeId) -> Option<i64> {
+    /// global checkpoint when it rose. `state_version` is the version of the state that holds the
+    /// `CopyFailed` change.
+    pub fn mark_failed(&self, node: &NodeId, state_version: u64) -> Option<i64> {
         let mut inner = self.lock();
         inner.in_sync.remove(node);
-        inner.failed.insert(node.clone());
+        inner.failed.insert(node.clone(), state_version);
         let raised = inner.raise_global();
         self.touch(&mut inner);
         raised
@@ -1037,11 +1052,24 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_failed_and_started_again_between_two_states_is_in_sync_again() {
+        let tracker = active(&["a", "b"], &[]);
+        tracker.mark_failed(&node("b"), 7);
+        // The state before the failure still lists b: it gets no operations.
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 6);
+        assert!(!tracker.targets().in_sync.contains(&node("b")));
+        // CopyFailed (7) and the start of the new recovery (8) were both committed before this
+        // state came: it holds the failure, and b is in sync again.
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert!(tracker.targets().in_sync.contains(&node("b")));
+    }
+
+    #[test]
     fn a_failed_copy_no_longer_holds_the_global_checkpoint_back() {
         let tracker = active(&["a", "b"], &[]);
         tracker.record_primary_checkpoint(20);
         assert_eq!(tracker.global_checkpoint(), 10);
-        assert_eq!(tracker.mark_failed(&node("b")), Some(20));
+        assert_eq!(tracker.mark_failed(&node("b"), 7), Some(20));
         assert!(tracker.targets().in_sync.is_empty());
         // The state that still lists b in sync does not bring it back.
         let alloc = alloc(2, "a", &["a", "b"], &[]);

@@ -1255,7 +1255,9 @@ impl QuicTransport {
             }
             Err(_) => return Err(unsent(NodeCallError::timed_out(false), request)),
         };
-        run_client_call(
+        let connection = lease.connection().clone();
+        let received = connection.stats().udp_rx.datagrams;
+        let result = run_client_call(
             CallRead::Quic(recv),
             CallWrite::Quic(send),
             &self.identity,
@@ -1264,8 +1266,17 @@ impl QuicTransport {
             deadline,
             Box::new((permit, lease)),
         )
-        .await
-        .map_err(|error| CallAttemptError {
+        .await;
+        if let Err(error) = &result
+            && error.status == 408
+            && connection.stats().udp_rx.datagrams == received
+        {
+            // Not one packet came back during the whole call: the peer may have restarted and
+            // no longer knows this connection, which would otherwise live until its idle
+            // timeout. The next call connects anew.
+            connection.close(VarInt::from_u32(0), b"no-answer");
+        }
+        result.map_err(|error| CallAttemptError {
             error,
             request: None,
         })

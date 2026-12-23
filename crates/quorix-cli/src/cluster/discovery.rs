@@ -18,6 +18,7 @@ use super::takeover;
 use super::wire::{
     DiscoverReply, DiscoverRequest, JoinReply, JoinRequest, METHOD_DISCOVER, METHOD_JOIN,
 };
+use super::write_gate::check_lease;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -406,8 +407,8 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
         let state = core.state();
         let current = state.node(&core.node_id);
         let up_to_date = current.is_some_and(|n| same_description(n, &mine) && n.present);
-        if !up_to_date {
-            if core.is_leader() {
+        if core.is_leader() {
+            if !up_to_date {
                 let delta = ClusterStateDelta::NodeJoined { node: mine };
                 if let Err(err) = commit_delta(core, delta).await {
                     core.logger.warn(
@@ -416,8 +417,28 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
                         &[("error", &err.to_string())],
                     );
                 }
-            } else if let Some(leader) = core.leader_node() {
-                let _ = join(core, &leader).await;
+            }
+        } else {
+            let heard = core.heard_leader.load(std::sync::atomic::Ordering::Acquire);
+            // A node that was cut off or frozen may come back to a cluster that dropped it from
+            // the Raft group: it hears no leader and its own entry still looks fine.
+            let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+            let cut_off = check_lease(core, lease).is_err();
+            if !heard || cut_off || !up_to_date {
+                // Until a leader has replicated to this node, the leader of its old vote may be
+                // gone or may not reach it; the seeds say who leads now.
+                let found = if heard && !cut_off {
+                    None
+                } else {
+                    probe_seeds(core)
+                        .await
+                        .found
+                        .iter()
+                        .find_map(|f| f.reply.leader.as_ref().map(|l| l.node.clone()))
+                };
+                if let Some(leader) = found.or_else(|| core.leader_node()) {
+                    let _ = join(core, &leader).await;
+                }
             }
         }
         if tokio::time::Instant::now() >= next_adoption && adoption_due(core) {

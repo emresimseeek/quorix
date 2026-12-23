@@ -114,6 +114,8 @@ pub struct ClusterCore {
     /// node restarted and has not met a leader since. The first leader that finds it set drops
     /// them, as a full restart of the cluster does in OpenSearch.
     pub drop_transient: AtomicBool,
+    /// Set when a leader has replicated to this node since the process started.
+    pub heard_leader: AtomicBool,
     /// Serialises changes of the Raft membership.
     pub membership_lock: tokio::sync::Mutex<()>,
     /// The state directory of the node.
@@ -275,6 +277,7 @@ impl ClusterCore {
             logger,
             shutting_down: AtomicBool::new(false),
             drop_transient: AtomicBool::new(restarted),
+            heard_leader: AtomicBool::new(false),
             membership_lock: tokio::sync::Mutex::new(()),
             state_dir,
             own_cluster_uuid: cluster_uuid,
@@ -351,6 +354,34 @@ impl ClusterCore {
     #[must_use]
     pub fn metrics(&self) -> RaftMetrics<QuorixRaftTypeConfig> {
         self.raft.raft().metrics().borrow_watched().clone()
+    }
+
+    /// `true` when this node has heard from a leader and applied everything it knows to be
+    /// committed. A node that just restarted is not caught up: its state, and so its idea of
+    /// which copies are in sync, may be old.
+    #[must_use]
+    pub fn is_caught_up(&self) -> bool {
+        let metrics = self.metrics();
+        // A restarted node still holds the leader of its last vote, so a leader is only
+        // believed once it has replicated to this node since the start. The commit index it
+        // reported counts, not the one of the local log: a node whose log is behind learns it
+        // before it holds the entries.
+        let leads = metrics.state == openraft::ServerState::Leader;
+        if !leads && !self.heard_leader.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        if leads {
+            // A new leader knows the commit index of its predecessors only after the first
+            // entry of its own term is applied; before that its state may lag.
+            return metrics
+                .last_applied
+                .as_ref()
+                .is_some_and(|id| id.committed_leader_id().term == metrics.current_term);
+        }
+        let bound = metrics.cluster_committed.as_ref().map(|id| id.index);
+        metrics.current_leader.is_some()
+            && bound.is_some()
+            && metrics.last_applied.as_ref().map(|id| id.index) >= bound
     }
 
     /// Raft id of the leader, when known.

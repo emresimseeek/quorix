@@ -190,6 +190,9 @@ impl PreparedDocument<'_> {
     }
 }
 
+/// Highest field id a stored segment may bring into a registry.
+const MAX_STORED_FIELD_ID: u32 = 1 << 20;
+
 /// Deterministic bidirectional registry assigning stable [`FieldId`]s to canonical dotted field
 /// paths (e.g., `"title"`, `"title.keyword"`, `"user.age"`).
 #[derive(Debug, Default, Clone)]
@@ -209,6 +212,35 @@ impl FieldIdRegistry {
     #[must_use]
     pub fn from_mapping(mapping: &IndexMapping) -> Self {
         let mut reg = Self::new();
+        reg.sync_from_mapping(mapping);
+        reg
+    }
+
+    /// Builds a registry that keeps the ids that stored segments already use, then adds the
+    /// fields of `mapping` that have none. Ids are handed out in the order fields are first
+    /// written, which differs from copy to copy and from the alphabetical order of a mapping,
+    /// so the ids of the segments on disk are the only ones that can be trusted. An entry that
+    /// clashes with an earlier one (same id or same name) is left out.
+    #[must_use]
+    pub fn seeded(stored: &[(u32, String)], mapping: &IndexMapping) -> Self {
+        let mut reg = Self::new();
+        let mut taken: BTreeMap<u32, &str> = BTreeMap::new();
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (id, name) in stored {
+            if *id < MAX_STORED_FIELD_ID
+                && !taken.contains_key(id)
+                && !names.contains(name.as_str())
+            {
+                taken.insert(*id, name);
+                names.insert(name);
+            }
+        }
+        let width = taken.keys().next_back().map_or(0, |max| *max as usize + 1);
+        reg.by_id = vec![String::new(); width];
+        for (id, name) in taken {
+            reg.by_id[id as usize] = name.to_owned();
+            reg.by_name.insert(name.to_owned(), FieldId::new(id));
+        }
         reg.sync_from_mapping(mapping);
         reg
     }
@@ -4334,6 +4366,29 @@ mod tests {
         assert_eq!(reg.name_of(FieldId::new(2)), Some("title.keyword"));
         assert_eq!(reg.get_or_assign("extra"), FieldId::new(3));
         assert_eq!(reg.get_or_assign("title"), FieldId::new(1));
+    }
+
+    #[test]
+    fn a_seeded_registry_keeps_the_ids_of_stored_segments() {
+        let mapping = IndexMapping::new().with_fields(BTreeMap::from([
+            ("pad".to_owned(), FieldMapping::new("pad", FieldType::Text)),
+            ("w".to_owned(), FieldMapping::new("w", FieldType::Long)),
+            ("z".to_owned(), FieldMapping::new("z", FieldType::Long)),
+        ]));
+        // The segments were written with `w` first; the mapping alone would say `pad`.
+        let stored = vec![
+            (1, "w".to_owned()),
+            (2, "pad".to_owned()),
+            // Clashes with the entries above and is left out.
+            (1, "pad".to_owned()),
+            (5, "w".to_owned()),
+        ];
+        let reg = FieldIdRegistry::seeded(&stored, &mapping);
+        assert_eq!(reg.get("w"), Some(FieldId::new(1)));
+        assert_eq!(reg.get("pad"), Some(FieldId::new(2)));
+        // A field no segment knows gets an id above every stored one.
+        assert_eq!(reg.get("z"), Some(FieldId::new(3)));
+        assert_eq!(reg.name_of(FieldId::new(2)), Some("pad"));
     }
 
     #[test]

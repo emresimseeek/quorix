@@ -22,12 +22,12 @@ impl Replicator {
             self.runtime.spawn(async move {
                 let term = tracker.term();
                 let deadline = Instant::now() + this.settings.write_timeout;
-                if this
-                    .commit_copy_failed(tracker.uuid(), &node, term, deadline)
+                match this
+                    .commit_copy_failed_at(tracker.uuid(), &node, term, deadline)
                     .await
-                    .is_err()
                 {
-                    tracker.suspend();
+                    Ok(version) => tracker.failure_committed(&node, version),
+                    Err(_) => tracker.suspend(),
                 }
             });
         }
