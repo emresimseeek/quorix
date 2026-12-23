@@ -2833,6 +2833,8 @@ pub struct SingleNodeEngine {
     pub(crate) ism_backend: Arc<crate::ism_live_backend::SingleNodeIsmBackend>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub(crate) ism_engine: Arc<quorix_plugins::IsmEngine>,
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    job_hooks: Arc<crate::alerting_jobs::JobHooks>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
     pub(crate) top_queries_tracker: Arc<quorix_plugins::TopQueriesTracker>,
     pub(crate) snapshot_engine: Arc<quorix_plugins::SnapshotEngine>,
@@ -3236,7 +3238,7 @@ impl SingleNodeEngine {
         persistence: Option<Arc<dyn NodePersistence>>,
     ) -> QuorixResult<Arc<Self>> {
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-        let (ism_clock, clock, ism_backend, ism_engine, plugin_registry) = {
+        let (ism_clock, clock, ism_backend, ism_engine, plugin_registry, job_hooks) = {
             let ism_clock = Arc::new(crate::ism_live_backend::SingleNodeIsmClock::new());
             let clock: Arc<dyn QuorixClock> = Arc::clone(&ism_clock) as Arc<dyn QuorixClock>;
             let ism_backend = Arc::new(crate::ism_live_backend::SingleNodeIsmBackend::new(
@@ -3257,7 +3259,16 @@ impl SingleNodeEngine {
             let plugin_registry = Arc::new(crate::ism_live_backend::compiled_registry_with_ism(
                 ism_router,
             ));
-            (ism_clock, clock, ism_backend, ism_engine, plugin_registry)
+            let job_hooks = crate::alerting_jobs::JobHooks::new();
+            job_hooks.register(&plugin_registry);
+            (
+                ism_clock,
+                clock,
+                ism_backend,
+                ism_engine,
+                plugin_registry,
+                job_hooks,
+            )
         };
         #[cfg(not(any(feature = "all-plugins", feature = "plugin-ism")))]
         let (clock, plugin_registry): (
@@ -3328,6 +3339,8 @@ impl SingleNodeEngine {
             ism_backend: Arc::clone(&ism_backend),
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             ism_engine,
+            #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+            job_hooks: Arc::clone(&job_hooks),
             #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
             top_queries_tracker: Arc::new(quorix_plugins::TopQueriesTracker::default()),
             snapshot_engine: Arc::new(quorix_plugins::SnapshotEngine::default()),
@@ -3341,7 +3354,10 @@ impl SingleNodeEngine {
             started: Instant::now(),
         });
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-        ism_backend.bind(&engine);
+        {
+            ism_backend.bind(&engine);
+            job_hooks.bind(&engine);
+        }
         engine.load_durable_state()?;
         Ok(engine)
     }
@@ -3357,6 +3373,20 @@ impl SingleNodeEngine {
     #[must_use]
     pub fn plugin_registry(&self) -> &Arc<quorix_plugins::PluginRegistry> {
         &self.plugin_registry
+    }
+
+    /// Returns what the scheduled monitors and detectors of this node need.
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    pub(crate) fn job_hooks(&self) -> &Arc<crate::alerting_jobs::JobHooks> {
+        &self.job_hooks
+    }
+
+    /// Runs the monitors, workflows and anomaly detectors that are due at `now_ms`, and returns
+    /// when the round is done. Does nothing on a node that is not the leader or has no jobs.
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    pub fn run_scheduled_jobs(self: &Arc<Self>, now_ms: u64) {
+        crate::alerting_jobs::run_due(self, now_ms);
+        crate::detector_jobs::run_due(self, now_ms);
     }
 
     /// Returns the live ISM engine wired to this node's index/alias state.

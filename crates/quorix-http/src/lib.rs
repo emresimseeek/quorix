@@ -7,6 +7,7 @@ pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
 mod access;
+mod alerting_jobs;
 pub mod admin_handler;
 mod async_search;
 mod by_query;
@@ -20,6 +21,7 @@ mod cluster_report;
 pub mod cluster_service;
 mod cluster_settings;
 mod cluster_view;
+mod detector_jobs;
 pub mod compression;
 pub mod core_extra_handler;
 pub mod core_handler;

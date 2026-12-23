@@ -457,17 +457,6 @@ pub(crate) fn compiled_registry_with_ism(ism_router: Arc<dyn PluginRouter>) -> P
     let registry = PluginRegistry::new();
     registry.register(ism_router);
 
-    #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
-    {
-        registry.register(Arc::new(
-            quorix_plugins::NotificationsPluginRouter::default(),
-        ));
-        registry.register(Arc::new(quorix_plugins::AlertingPluginRouter::default()));
-    }
-
-    #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-    registry.register(Arc::new(quorix_plugins::AdPluginRouter::default()));
-
     #[cfg(any(feature = "all-plugins", feature = "plugin-rollups"))]
     registry.register(Arc::new(
         quorix_plugins::RollupsTransformsPluginRouter::in_memory_default(),
