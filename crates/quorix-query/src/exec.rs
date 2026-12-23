@@ -5267,7 +5267,7 @@ fn eval_function_score_window(
                 let mut bridge = crate::script_exec::SegmentDocValuesBridge::new(
                     ctx.segment,
                     ctx.sec,
-                    &crate::script_exec::extract_doc_field_refs(&script.source),
+                    &crate::script_exec::script_field_refs(script),
                 );
                 let live_count = bridge.live_doc_count();
                 let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(
@@ -5334,7 +5334,7 @@ fn eval_script_query_window(
     out_scores: &mut ScoreBuffer,
     ctx: &mut ExecCtx<'_, '_>,
 ) -> QuorixResult<()> {
-    let field_refs = crate::script_exec::extract_doc_field_refs(&q.script.source);
+    let field_refs = crate::script_exec::script_field_refs(&q.script);
     let mut bridge =
         crate::script_exec::SegmentDocValuesBridge::new(ctx.segment, ctx.sec, &field_refs);
     let live_count = bridge.live_doc_count();
@@ -6794,7 +6794,7 @@ fn eval_terms_set_window(
         }
         required_counts = Some(req);
     } else if let Some(script) = &q.minimum_should_match_script {
-        let field_refs = crate::script_exec::extract_doc_field_refs(&script.source);
+        let field_refs = crate::script_exec::script_field_refs(script);
         let mut bridge =
             crate::script_exec::SegmentDocValuesBridge::new(ctx.segment, ctx.sec, &field_refs);
         let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(

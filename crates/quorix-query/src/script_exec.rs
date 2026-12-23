@@ -506,6 +506,8 @@ pub struct SegmentDocValuesBridge<'a> {
     fields: Vec<BridgeFieldEntry<'a>>,
     current_doc_live: bool,
     current_doc_id: u32,
+    segment: &'a dyn SegmentReader,
+    sec: &'a SecurityContext,
 }
 
 impl<'a> SegmentDocValuesBridge<'a> {
@@ -552,6 +554,8 @@ impl<'a> SegmentDocValuesBridge<'a> {
             fields,
             current_doc_live: false,
             current_doc_id: 0,
+            segment,
+            sec,
         }
     }
 
@@ -690,6 +694,8 @@ impl<'a> SegmentDocValuesBridge<'a> {
             kw_slices: &kw_slices,
             is_live: self.current_doc_live,
             doc_id: self.current_doc_id,
+            segment: self.segment,
+            sec: self.sec,
         };
         f(&view)
     }
@@ -701,9 +707,84 @@ struct DocValuesView<'b, 'a> {
     kw_slices: &'b [Vec<&'b str>],
     is_live: bool,
     doc_id: u32,
+    segment: &'b dyn SegmentReader,
+    sec: &'b SecurityContext,
+}
+
+impl DocValuesView<'_, '_> {
+    /// Statistics of the segment behind the bridge; the term is looked up as written.
+    fn statistic(&self, statistic: quorix_painless::TermStatistic, field: &str, term: &str) -> i64 {
+        use quorix_painless::TermStatistic as S;
+        let Some(field_id) = self.segment.field_id_by_name(field, self.sec) else {
+            return 0;
+        };
+        let to_i64 = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        match statistic {
+            S::SumTotalTermFreq | S::SumDocFreq => {
+                let from_stats = self.segment.field_bm25_stats(field_id, self.sec).map(|s| {
+                    if statistic == S::SumTotalTermFreq {
+                        s.sum_total_term_freq
+                    } else {
+                        s.sum_doc_freq
+                    }
+                });
+                if let Some(total) = from_stats.filter(|total| *total > 0) {
+                    return to_i64(total);
+                }
+                // Fields without recorded statistics (keyword): add up the terms.
+                let Some(dict) = self.segment.term_dict(field_id, self.sec) else {
+                    return 0;
+                };
+                let mut total = 0u64;
+                for (_, meta) in dict.iter_all().flatten() {
+                    total = total.saturating_add(if statistic == S::SumTotalTermFreq {
+                        meta.total_term_freq
+                    } else {
+                        u64::from(meta.doc_freq)
+                    });
+                }
+                to_i64(total)
+            }
+            S::DocFreq | S::TotalTermFreq | S::TermFreq => {
+                let meta = self
+                    .segment
+                    .term_dict(field_id, self.sec)
+                    .and_then(|dict| dict.seek_exact(term.as_bytes()).ok().flatten());
+                let Some(meta) = meta else {
+                    return 0;
+                };
+                match statistic {
+                    S::DocFreq => i64::from(meta.doc_freq),
+                    S::TotalTermFreq => to_i64(meta.total_term_freq),
+                    _ => {
+                        let Some(postings) = self.segment.postings(field_id, self.sec) else {
+                            return 0;
+                        };
+                        let Ok(mut cursor) = postings.open_cursor_from_term_meta(&meta) else {
+                            return 0;
+                        };
+                        if cursor.advance(self.doc_id) == self.doc_id {
+                            i64::from(cursor.freq())
+                        } else {
+                            0
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl DocValuesProvider for DocValuesView<'_, '_> {
+    fn term_statistic(
+        &self,
+        statistic: quorix_painless::TermStatistic,
+        field: &str,
+        term: &str,
+    ) -> Option<i64> {
+        Some(self.statistic(statistic, field, term))
+    }
+
     fn index_name(&self) -> &str {
         self.index_name
     }
@@ -804,6 +885,37 @@ struct VectorHelperCall {
     kind: VectorHelperKind,
     query_param_name: String,
     doc_field_name: String,
+}
+
+/// Fields that `doc[params.<name>]` reads, taken from the string parameters of the script.
+fn param_doc_refs(source: &str, params: &BTreeMap<String, ScriptParam>) -> Vec<String> {
+    const PREFIX: &str = "doc[params.";
+    let mut out = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find(PREFIX) {
+        rest = &rest[at + PREFIX.len()..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if rest[end..].starts_with(']')
+            && let Some(ScriptParam::String(field)) = params.get(&rest[..end])
+        {
+            out.push(field.clone());
+        }
+    }
+    out
+}
+
+/// Field names a script reads, including `doc[params.name]` where the param holds the field.
+#[must_use]
+pub fn script_field_refs(spec: &ScriptSpec) -> Vec<String> {
+    let mut fields = extract_doc_field_refs(&spec.source);
+    for name in param_doc_refs(&spec.source, &spec.params) {
+        if !fields.contains(&name) {
+            fields.push(name);
+        }
+    }
+    fields
 }
 
 /// Extracts `doc['field']`, `doc["field"]` and `doc.field` field names referenced by a Painless source.
@@ -1077,6 +1189,11 @@ impl CompiledSearchScript {
         };
 
         let mut referenced_fields = extract_doc_field_refs(&rewritten_source);
+        for name in param_doc_refs(&rewritten_source, &spec.params) {
+            if !referenced_fields.contains(&name) {
+                referenced_fields.push(name);
+            }
+        }
         for helper in &vector_helpers {
             if !referenced_fields
                 .iter()

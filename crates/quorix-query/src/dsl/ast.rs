@@ -2332,6 +2332,9 @@ pub enum IntervalFilter {
     Overlapping(IntervalRule),
     /// Keeps candidate intervals that do NOT overlap any filter interval.
     NotOverlapping(IntervalRule),
+    /// Keeps candidate intervals for which the script returns `true`; the script reads
+    /// `interval.start`, `interval.end` and `interval.gaps`.
+    Script(crate::script_exec::ScriptSpec),
 }
 
 impl IntervalFilter {
@@ -2347,13 +2350,14 @@ impl IntervalFilter {
             | (Self::NotContaining(a), Self::NotContaining(b))
             | (Self::Overlapping(a), Self::Overlapping(b))
             | (Self::NotOverlapping(a), Self::NotOverlapping(b)) => a.canonical_eq(b),
+            (Self::Script(a), Self::Script(b)) => a == b,
             _ => false,
         }
     }
 
-    /// Returns a reference to the inner filter rule.
+    /// Returns a reference to the inner filter rule (none for a script filter).
     #[must_use]
-    pub const fn rule(&self) -> &IntervalRule {
+    pub const fn rule(&self) -> Option<&IntervalRule> {
         match self {
             Self::After(r)
             | Self::Before(r)
@@ -2362,12 +2366,13 @@ impl IntervalFilter {
             | Self::NotContainedBy(r)
             | Self::NotContaining(r)
             | Self::Overlapping(r)
-            | Self::NotOverlapping(r) => r,
+            | Self::NotOverlapping(r) => Some(r),
+            Self::Script(_) => None,
         }
     }
 
-    /// Returns a mutable reference to the inner filter rule.
-    pub const fn rule_mut(&mut self) -> &mut IntervalRule {
+    /// Returns a mutable reference to the inner filter rule (none for a script filter).
+    pub const fn rule_mut(&mut self) -> Option<&mut IntervalRule> {
         match self {
             Self::After(r)
             | Self::Before(r)
@@ -2376,7 +2381,8 @@ impl IntervalFilter {
             | Self::NotContainedBy(r)
             | Self::NotContaining(r)
             | Self::Overlapping(r)
-            | Self::NotOverlapping(r) => r,
+            | Self::NotOverlapping(r) => Some(r),
+            Self::Script(_) => None,
         }
     }
 }

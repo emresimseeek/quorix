@@ -74,6 +74,8 @@ pub struct CompiledSourceMutator {
     bytecode: CompiledBytecode,
     vm: Tier0Vm,
     arena: ScriptArena,
+    source: String,
+    lang: String,
 }
 
 impl std::fmt::Debug for CompiledSourceMutator {
@@ -108,6 +110,8 @@ impl CompiledSourceMutator {
             bytecode,
             vm: Tier0Vm::new(),
             arena,
+            source: spec.source.clone(),
+            lang: spec.lang.clone(),
         })
     }
 
@@ -188,7 +192,19 @@ impl CompiledSourceMutator {
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
-            .map_err(map_script_err)?;
+            .map_err(|err| match err {
+                quorix_painless::ScriptError::UnsupportedOperation => {
+                    let (kind, reason) = err.java_cause();
+                    quorix_painless::script_failure(
+                        "runtime error",
+                        &self.source,
+                        &self.lang,
+                        None,
+                        Some(quorix_common::CausedBy::new(kind, reason)),
+                    )
+                }
+                other => map_script_err(other),
+            })?;
 
         // Read ctx.op.
         let op = match self.arena.map_get(ctx_handle, &k_op) {

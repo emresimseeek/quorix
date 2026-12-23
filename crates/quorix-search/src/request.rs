@@ -444,6 +444,8 @@ pub struct SearchRequest {
     pub collapse: Option<String>,
     /// Score multipliers of single indices, by index name.
     pub index_boosts: Vec<(String, f32)>,
+    /// Search source fields and state of the `script` request processor.
+    pub pipeline_source: crate::pipeline_script::PipelineSource,
 }
 
 /// How a `rescore` clause combines the first and the second score.
@@ -529,6 +531,7 @@ impl SearchRequest {
             rescore: Vec::new(),
             collapse: None,
             index_boosts: Vec::new(),
+            pipeline_source: crate::pipeline_script::PipelineSource::default(),
         }
     }
 

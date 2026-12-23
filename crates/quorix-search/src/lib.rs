@@ -17,6 +17,7 @@ pub mod explain;
 pub mod neural;
 pub mod percolator;
 pub mod pipeline;
+pub mod pipeline_script;
 pub mod pit;
 pub mod request;
 pub mod response;

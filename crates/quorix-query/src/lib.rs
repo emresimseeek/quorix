@@ -29,6 +29,7 @@ pub mod parallel;
 pub mod phrase;
 mod phrase_positions;
 pub mod query_string;
+pub mod request_script;
 pub mod scaled;
 mod score_fold;
 pub mod scorer;
@@ -176,6 +177,7 @@ pub use query_string::{
     parse_simple_query_string, parse_simple_query_string_flags,
     parse_simple_query_string_infallible, wildcard_match_field,
 };
+pub use request_script::{CompiledRequestScript, RequestScriptState};
 pub use scorer::{
     BlockMaxIterator, BulkAccumScorer, NO_MORE_DOCS, align_window_base, valid_docs_in_window,
     valid_tail_mask, window_end,
