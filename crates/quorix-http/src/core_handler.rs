@@ -914,218 +914,7 @@ fn refuse_remote_indices(expr: Option<&str>) -> QuorixResult<()> {
     }
 }
 
-fn source_field_value<'a>(
-    value: &'a serde_json::Value,
-    path: &str,
-) -> Option<&'a serde_json::Value> {
-    let mut cur = value;
-    for seg in path.split('.') {
-        cur = cur.get(seg)?;
-    }
-    Some(cur)
-}
-
-fn collect_source_string_fields(
-    prefix: &str,
-    value: &serde_json::Value,
-    out: &mut Vec<(String, String)>,
-) {
-    match value {
-        serde_json::Value::String(s) => {
-            if !prefix.is_empty() {
-                out.push((prefix.to_owned(), s.clone()));
-            }
-        }
-        serde_json::Value::Number(n) => {
-            if !prefix.is_empty() {
-                out.push((prefix.to_owned(), n.to_string()));
-            }
-        }
-        serde_json::Value::Bool(b) => {
-            if !prefix.is_empty() {
-                out.push((prefix.to_owned(), b.to_string()));
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_source_string_fields(prefix, item, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                let next = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                collect_source_string_fields(&next, v, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn expand_highlight_request(
-    req: &quorix_query::HighlightRequest,
-    source: &serde_json::Value,
-) -> quorix_query::HighlightRequest {
-    let mut paths = Vec::new();
-    collect_source_string_fields("", source, &mut paths);
-    let mut expanded = req.clone();
-    let keys: Vec<String> = req.fields.keys().cloned().collect();
-    for key in keys {
-        if key.contains('*') || key.contains('?') {
-            let mut matched_fields = Vec::new();
-            for (path, _) in &paths {
-                if quorix_common::wildcard_match(&key, path) {
-                    matched_fields.push(path.clone());
-                }
-            }
-            if let Some(cfg) = expanded.fields.remove(&key) {
-                for path in matched_fields {
-                    expanded.fields.entry(path).or_insert_with(|| cfg.clone());
-                }
-            }
-        }
-    }
-    expanded
-}
-
-pub(crate) fn compute_highlights(
-    engine: &SingleNodeEngine,
-    request: &quorix_query::HighlightRequest,
-    query: &quorix_query::Query,
-    hits: &[quorix_search::SearchHitDocument],
-    extra_sources: &[serde_json::Map<String, serde_json::Value>],
-    sec: &SecurityContext,
-) -> QuorixResult<Vec<Option<serde_json::Map<String, serde_json::Value>>>> {
-    let mut out = Vec::with_capacity(hits.len());
-    for (hit_pos, hit) in hits.iter().enumerate() {
-        let analyzers = engine.analyzers_for_index(&hit.index);
-        let meta = engine.get_index_metadata(&hit.index).ok();
-        let offsets_mapped = |field: &str| {
-            meta.as_ref()
-                .and_then(|m| m.mapping.get_field_path(field))
-                .and_then(quorix_index::field_term_vector)
-                .is_some_and(|tv| tv.contains("offsets"))
-        };
-        let analyzers_of = |field: &str| {
-            let mapping = meta.as_ref().and_then(|m| lookup_field_mapping(m, field))?;
-            let index = mapping.analyzer.clone()?;
-            Some((
-                index,
-                quorix_index::field_search_analyzer(mapping).map(str::to_owned),
-            ))
-        };
-        let mut ctx = quorix_query::HighlightContext::without_segment(&analyzers, sec);
-        ctx.offset_term_vectors = Some(&offsets_mapped);
-        ctx.field_analyzer = Some(&analyzers_of);
-        let Some(source_bytes) = hit.full_source.as_ref().or(hit.source.as_ref()) else {
-            out.push(None);
-            continue;
-        };
-        let Ok(mut source) = serde_json::from_slice::<serde_json::Value>(source_bytes) else {
-            out.push(None);
-            continue;
-        };
-        // Values of derived fields are read like stored fields.
-        if let (Some(extra), Some(object)) = (extra_sources.get(hit_pos), source.as_object_mut()) {
-            for (name, value) in extra {
-                object.entry(name.clone()).or_insert_with(|| value.clone());
-            }
-        }
-        let expanded = expand_highlight_request(request, &source);
-        if expanded.fields.is_empty() {
-            out.push(None);
-            continue;
-        }
-        let limit = engine.index_limit(
-            std::slice::from_ref(&hit.index),
-            "highlight.max_analyzed_offset",
-            crate::index_settings::DEFAULT_MAX_ANALYZED_OFFSET,
-        );
-        let mut cut: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        for (field, cfg) in &expanded.fields {
-            let values: Vec<&str> = match source_field_value(&source, field) {
-                Some(serde_json::Value::String(text)) => vec![text.as_str()],
-                Some(serde_json::Value::Array(items)) => {
-                    items.iter().filter_map(serde_json::Value::as_str).collect()
-                }
-                _ => continue,
-            };
-            if values.is_empty() {
-                continue;
-            }
-            let mut texts = Vec::with_capacity(values.len());
-            for text in values {
-                let per_field = cfg.max_analyzer_offset.or(expanded.max_analyzer_offset);
-                // UTF-16 units never outnumber bytes, so short texts skip the count.
-                let length = if text.len() > limit {
-                    text.encode_utf16().count()
-                } else {
-                    0
-                };
-                let setting_hint = "This maximum can be set by changing the \
-                 [index.highlight.max_analyzed_offset] index level setting.";
-                let kind = expanded.resolve_for_field(field).highlight_type;
-                let analyzes = matches!(
-                    kind,
-                    quorix_query::HighlightType::Plain | quorix_query::HighlightType::Unified
-                );
-                if let Some(max) = per_field.filter(|_| analyzes) {
-                    if max > limit {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "max_analyzer_offset has exceeded [{limit}] - maximum allowed to be \
-                             analyzed for highlighting. {setting_hint} For large texts, indexing \
-                             with offsets or term vectors is recommended!"
-                            ),
-                        });
-                    }
-                    texts.push(quorix_query::truncate_utf16_safe(text, max));
-                    continue;
-                }
-                let analyzed = match kind {
-                    quorix_query::HighlightType::Plain => Some(
-                        "For large texts, indexing with offsets or term vectors, and highlighting \
-                     with unified or fvh highlighter is recommended!",
-                    ),
-                    quorix_query::HighlightType::Unified if !offsets_mapped(field) => Some(
-                        "For large texts, indexing with offsets or term vectors is recommended!",
-                    ),
-                    _ => None,
-                };
-                if let Some(advice) = analyzed
-                    && length > limit
-                {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "The length of [{field}] field of [{}] doc of [{}] index has exceeded \
-                         [{limit}] - maximum allowed to be analyzed for highlighting. \
-                         {setting_hint} {advice}",
-                            hit.id, hit.index
-                        ),
-                    });
-                }
-                texts.push(text);
-            }
-            cut.insert(field.clone(), texts);
-        }
-        let field_values = |field: &str| -> Option<Vec<&str>> { cut.get(field).cloned() };
-        let result = quorix_query::highlight_document_values(field_values, query, &expanded, &ctx)?;
-        if result.is_empty() {
-            out.push(None);
-        } else {
-            let mut extra = serde_json::Map::new();
-            extra.insert(
-                "highlight".to_owned(),
-                serde_json::to_value(&result.fields).unwrap_or_else(|_| serde_json::json!({})),
-            );
-            out.push(Some(extra));
-        }
-    }
-    Ok(out)
-}
+pub(crate) use crate::highlight_hits::compute_highlights;
 
 fn lookup_field_mapping<'a>(
     meta: &'a quorix_common::IndexMetadata,
@@ -2323,6 +2112,7 @@ impl SearchRun<'_> {
                 for key in [
                     "highlight",
                     "fields",
+                    "inner_hits",
                     "_explanation",
                     "_version",
                     "_seq_no",
@@ -2830,7 +2620,8 @@ pub(crate) fn run_search(
     }
     if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
         *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;
-        *json = enrich_top_hits_in_aggregations(json, tree, &mut |_, spec, ids| {
+        let inner_hits = quorix_query::joining::query_has_inner_hits(&request.query);
+        *json = enrich_top_hits_in_aggregations(json, tree, inner_hits, &mut |_, spec, ids| {
             run.top_hits_extras(&request, spec, ids)
         })?;
         if typed_keys {

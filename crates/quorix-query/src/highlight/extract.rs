@@ -8,7 +8,7 @@ use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
 use quorix_index::{PositionOccurrence, SegmentReader};
 
 use crate::automaton::{Dfa, Fuzziness, bounded_edit_distance, compile_regexp, compile_wildcard};
-use crate::dsl::{FuzzyOptions, FuzzyQuery, IntervalRule, Query, SpanQuery};
+use crate::dsl::{FuzzyOptions, FuzzyQuery, IntervalRule, MultiMatchType, Query, SpanQuery};
 use crate::multi_field::parse_field_boost_spec;
 
 use super::utf16::utf16_span_to_byte_range;
@@ -227,6 +227,50 @@ impl ExtractedQueryTerms {
         }
     }
 
+    /// Adds the tokens of a phrase prefix: all but the last are plain terms, the last a prefix.
+    fn push_phrase_prefix(&mut self, toks: Vec<(String, u32, u32, u32)>) {
+        let count = toks.len();
+        for (i, (t, _, _, _)) in toks.into_iter().enumerate() {
+            if i + 1 == count {
+                let id = self.alloc_id();
+                self.prefixes.push((t, id));
+            } else {
+                self.intern_exact(t);
+            }
+        }
+    }
+
+    /// Adds the tokens of a boolean prefix. The last token is a prefix, except on a shingle
+    /// sub-field, where it stays an exact shingle, and on the root field of a
+    /// `search_as_you_type` mapping, where the prefix belongs to its `_index_prefix` sub-field.
+    fn push_bool_prefix(
+        &mut self,
+        toks: Vec<(String, u32, u32, u32)>,
+        field_analyzer: &str,
+        fuzzy: Option<&FuzzyOptions>,
+    ) {
+        let kind = analyzer_kind(field_analyzer);
+        let count = toks.len();
+        for (i, (t, _, _, _)) in toks.into_iter().enumerate() {
+            if i + 1 < count || matches!(kind, AnalyzerKind::Shingle(..)) {
+                self.push_term(t, fuzzy);
+            } else if matches!(kind, AnalyzerKind::Plain(_)) {
+                let id = self.alloc_id();
+                self.prefixes.push((t, id));
+            }
+        }
+    }
+
+    /// Turns the phrases into plain terms: a query on a field the highlighter cannot see
+    /// positions of marks every occurrence of the words.
+    pub(super) fn flatten_phrases(&mut self) {
+        for phrase in std::mem::take(&mut self.phrases) {
+            for token in phrase.tokens {
+                self.free_terms.insert(token);
+            }
+        }
+    }
+
     fn intern_exact(&mut self, term: String) -> usize {
         self.free_terms.insert(term.clone());
         self.intern_phrase_term(term)
@@ -323,10 +367,78 @@ fn field_matches(clause_field: &str, target_field: &str, require_field_match: bo
     if clause_field == target_field {
         return true;
     }
-    parse_field_boost_spec(clause_field).is_ok_and(|p| p.pattern == target_field)
+    parse_field_boost_spec(clause_field).is_ok_and(|p| {
+        p.pattern == target_field
+            || (p.pattern.contains(['*', '?'])
+                && quorix_common::wildcard_match(&p.pattern, target_field))
+    })
+}
+
+/// Prefix of the name of an analyzer that stands for the root field of a `search_as_you_type`
+/// mapping: its prefix queries run on the `_index_prefix` sub-field, so nothing of them
+/// belongs to the root field.
+const SAYT_ROOT_PREFIX: &str = "\u{1}sayt:";
+/// Prefix of the name of the analyzer of a `_<n>gram` sub-field: the shingles of `n` words of
+/// the analyzer that follows.
+const SHINGLE_PREFIX: &str = "\u{1}shingle:";
+
+/// The name of the analyzer of a `search_as_you_type` root field built on `base`.
+#[must_use]
+pub fn sayt_root_analyzer(base: &str) -> String {
+    format!("{SAYT_ROOT_PREFIX}{base}")
+}
+
+/// The name of the analyzer of the `_<size>gram` sub-field of a `search_as_you_type` field.
+#[must_use]
+pub fn shingle_analyzer(size: usize, base: &str) -> String {
+    format!("{SHINGLE_PREFIX}{size}:{base}")
+}
+
+enum AnalyzerKind<'a> {
+    Plain(&'a str),
+    SaytRoot(&'a str),
+    Shingle(usize, &'a str),
+}
+
+fn analyzer_kind(name: &str) -> AnalyzerKind<'_> {
+    if let Some(rest) = name.strip_prefix(SAYT_ROOT_PREFIX) {
+        return AnalyzerKind::SaytRoot(rest);
+    }
+    if let Some(rest) = name.strip_prefix(SHINGLE_PREFIX)
+        && let Some((size, base)) = rest.split_once(':')
+        && let Ok(size) = size.parse::<usize>()
+    {
+        return AnalyzerKind::Shingle(size.max(1), base);
+    }
+    AnalyzerKind::Plain(name)
 }
 
 pub(super) fn analyze_to_tokens(
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> Vec<(String, u32, u32, u32)> {
+    match analyzer_kind(analyzer_name) {
+        AnalyzerKind::Plain(name) | AnalyzerKind::SaytRoot(name) => {
+            analyze_plain(registry, name, text)
+        }
+        AnalyzerKind::Shingle(size, base) => {
+            let tokens = analyze_plain(registry, base, text);
+            if tokens.len() < size {
+                return Vec::new();
+            }
+            tokens
+                .windows(size)
+                .map(|w| {
+                    let joined = w.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(" ");
+                    (joined, w[0].1, w[0].2, w[size - 1].3)
+                })
+                .collect()
+        }
+    }
+}
+
+fn analyze_plain(
     registry: &AnalyzerRegistry,
     analyzer_name: &str,
     text: &str,
@@ -430,8 +542,18 @@ fn extract_query_recursive(
                     .any(|f| field_matches(f, field, require_field_match));
             if matches_any {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
-                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
-                    out.push_term(tok, q.fuzzy.as_ref());
+                let toks = analyze_to_tokens(registry, analyzer, &q.query);
+                match q.query_type {
+                    MultiMatchType::Phrase => out.push_phrase(toks, q.slop),
+                    MultiMatchType::BoolPrefix => {
+                        out.push_bool_prefix(toks, default_analyzer, q.fuzzy.as_ref());
+                    }
+                    MultiMatchType::PhrasePrefix => out.push_phrase_prefix(toks),
+                    _ => {
+                        for (tok, _, _, _) in toks {
+                            out.push_term(tok, q.fuzzy.as_ref());
+                        }
+                    }
                 }
             }
         }
@@ -464,33 +586,20 @@ fn extract_query_recursive(
         Query::MatchPhrasePrefix(q) => {
             if field_matches(&q.field, field, require_field_match) {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
-                let toks = analyze_to_tokens(registry, analyzer, &q.query);
-                for (i, (t, _, _, _)) in toks.iter().enumerate() {
-                    if i + 1 == toks.len() {
-                        let id = out.alloc_id();
-                        out.prefixes.push((t.clone(), id));
-                    } else {
-                        out.intern_exact(t.clone());
-                    }
-                }
+                out.push_phrase_prefix(analyze_to_tokens(registry, analyzer, &q.query));
             }
         }
         Query::MatchBoolPrefix(q) => {
             if field_matches(&q.field, field, require_field_match) {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
                 let toks = analyze_to_tokens(registry, analyzer, &q.query);
-                for (i, (t, _, _, _)) in toks.iter().enumerate() {
-                    if i + 1 == toks.len() {
-                        let id = out.alloc_id();
-                        out.prefixes.push((t.clone(), id));
-                    } else {
-                        out.push_term(t.clone(), q.fuzzy.as_ref());
-                    }
-                }
+                out.push_bool_prefix(toks, default_analyzer, q.fuzzy.as_ref());
             }
         }
         Query::Prefix(q) => {
-            if field_matches(&q.field, field, require_field_match) {
+            if field_matches(&q.field, field, require_field_match)
+                && !matches!(analyzer_kind(default_analyzer), AnalyzerKind::SaytRoot(_))
+            {
                 let id = out.alloc_id();
                 out.prefixes.push((q.value.clone(), id));
             }
