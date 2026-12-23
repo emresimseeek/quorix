@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode};
 
 use serde::{Deserialize, Serialize};
 
+mod chaos;
 mod release_pipeline;
 
 /// Allowed internal dependency edges for all 19 Quorix production/conformance crates.
@@ -210,6 +211,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("cluster-chaos") => match chaos::run(args.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("cluster-chaos failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("verify-release-pipeline") => match release_pipeline::run_verify_release_pipeline() {
             Ok(report) => {
                 println!("{report}");
@@ -229,7 +237,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "Usage: cargo xtask <check-dag | bench-all | bench-check | verify-release-pipeline | ci>"
+                "Usage: cargo xtask <check-dag | bench-all | bench-check | cluster-chaos | verify-release-pipeline | ci>"
             );
             ExitCode::FAILURE
         }
