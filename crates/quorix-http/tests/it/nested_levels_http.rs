@@ -294,5 +294,12 @@ async fn documents_add_fields_below_a_mapped_nested_field() {
         let inner = &value["hits"]["hits"][0]["inner_hits"][path]["hits"]["total"]["value"];
         assert_eq!(*inner, 1, "{path}");
     }
+    // A later object of the same document follows the type that an earlier one gave the field.
+    let doc = r#"{"bare":[{"z":"red"},{"z":7}]}"#;
+    let (status, value) = node.call("PUT", "/nd/_doc/2?refresh=true", doc).await;
+    assert!(status.is_success(), "{value}");
+    let (_, value) = node.call("GET", "/nd/_mapping", "").await;
+    let bare = &value["nd"]["mappings"]["properties"]["bare"]["properties"];
+    assert_eq!(bare["z"]["type"], "text");
     node.shutdown().await;
 }

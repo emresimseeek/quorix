@@ -45,6 +45,8 @@ fn static_entries_are_served_and_never_change() {
         immutable_reason(store.patch_collection("roles", &patch, who)),
         "Resource 'readall' is static."
     );
+    let patch = json!([{"op": "remove", "path": "/readall"}]);
+    immutable_reason(store.patch_collection("roles", &patch, who));
     let patch = json!([{"op": "add", "path": "/description", "value": "x"}]);
     immutable_reason(store.patch_resource("tenants", "global_tenant", &patch, who));
 
@@ -54,6 +56,11 @@ fn static_entries_are_served_and_never_change() {
     store
         .upsert_resource("roles", "mine", json!({"cluster_permissions": []}), who)
         .unwrap();
+    let patch = json!([{"op": "add", "path": "/other", "value": {"cluster_permissions": []}}]);
+    store.patch_collection("roles", &patch, who).unwrap();
+    let stored = store.snapshot()["roles"].clone();
+    assert!(stored.get("other").is_some() && stored.get("mine").is_some());
+    assert!(stored.get("readall").is_none());
 }
 
 #[test]

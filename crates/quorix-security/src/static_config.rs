@@ -45,6 +45,18 @@ pub(crate) fn overlay_static(kind: &str, collection: &mut Value) {
     }
 }
 
+/// Undoes [`overlay_static`]: puts back what `stored` holds under the names of static entries.
+pub(crate) fn remove_static(kind: &str, stored: &Value, collection: &mut Value) {
+    if let Some(map) = collection.as_object_mut() {
+        for name in static_entries(kind).keys() {
+            match stored.get(name) {
+                Some(value) => map.insert(name.clone(), value.clone()),
+                None => map.remove(name),
+            };
+        }
+    }
+}
+
 /// Why `id` of `kind` may not be changed or deleted, given the stored collection.
 pub(crate) fn immutable_reason(kind: &str, stored: &Value, id: &str) -> Option<String> {
     if static_entries(kind).contains_key(id) {
