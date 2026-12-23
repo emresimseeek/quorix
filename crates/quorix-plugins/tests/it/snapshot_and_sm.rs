@@ -640,3 +640,42 @@ fn sm_policy_lifecycle_cas_fencing_and_retention() {
         assert!(sm.get_policy("daily-metrics").is_err());
     });
 }
+
+#[test]
+fn a_manifest_that_cannot_be_read_stops_delete_and_cleanup_before_any_blob_goes() {
+    block_on(async {
+        let (engine, store) = repo_engine(7);
+        let cluster = InMemorySnapshotCluster::new();
+        cluster.put_index(mem_index("logs", &make_files(4)));
+        engine
+            .create_snapshot("sim-repo", "good", &request(), &cluster)
+            .await
+            .expect("good");
+        let blobs = blob_names(&store).await;
+        assert!(!blobs.is_empty());
+
+        // A manifest of another snapshot is damaged: its blobs are unknown, so none may go.
+        store
+            .put_bytes(
+                "manifests/damaged.json",
+                b"{ not json".to_vec(),
+                quorix_storage::PutCasMode::Overwrite,
+            )
+            .await
+            .expect("put");
+        assert!(engine.delete_snapshot("sim-repo", "good").await.is_err());
+        assert!(engine.cleanup_repository("sim-repo").await.is_err());
+        assert_eq!(blob_names(&store).await, blobs);
+
+        // Once the damaged manifest is gone the delete works.
+        store
+            .delete("manifests/damaged.json")
+            .await
+            .expect("delete");
+        engine
+            .delete_snapshot("sim-repo", "good")
+            .await
+            .expect("delete good");
+        assert!(blob_names(&store).await.is_empty());
+    });
+}

@@ -19,10 +19,12 @@ use quorix_storage::{ObjectStoreError, PutCasMode, WAL_FRAME_HEADER_LEN, frame_x
 use crate::router::PluginRegistry;
 use crate::snapshot::data::{
     RestoreSink, ShardFile, SnapshotFileRef, SnapshotShardSource, UploadedIndex, restore_files,
-    upload_shard,
+    upload_shard, verify_blobs_present,
 };
 use crate::snapshot::json::{SnapJson, escape_json, glob_match, parse_snap_json};
-use crate::snapshot::manifest::{SnapshotFailure, SnapshotIndexRecord, SnapshotManifest};
+use crate::snapshot::manifest::{
+    SnapshotDataStream, SnapshotFailure, SnapshotIndexRecord, SnapshotManifest,
+};
 use crate::snapshot::repo::{
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryVerifyResult,
     SnapshotRepository,
@@ -552,6 +554,23 @@ pub struct SnapshotIndexMeta {
     pub shard_count: usize,
 }
 
+/// The data stream a restored index is a backing index of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredDataStream {
+    /// Name of the stream after the optional rename.
+    pub name: String,
+    /// Timestamp field.
+    pub timestamp_field: String,
+    /// Template of the stream.
+    pub template: String,
+    /// Whether the stream is hidden.
+    pub hidden: bool,
+    /// Whether custom routing is allowed.
+    pub allow_custom_routing: bool,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
 /// Everything a backend needs to restore one index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredIndexData {
@@ -571,12 +590,21 @@ pub struct RestoredIndexData {
     pub commit: Vec<u8>,
     /// The files of the commit; the backend reads them with [`restore_files`].
     pub files: Vec<SnapshotFileRef>,
+    /// The stream the index belongs to; the first index of it creates the stream, the next
+    /// ones (oldest first) are added to it.
+    pub data_stream: Option<RestoredDataStream>,
 }
 
 /// Source and sink of the data of the indices of a snapshot.
 pub trait SnapshotClusterBackend: Send + Sync {
     /// The live indices matching `patterns` (empty = all indices).
     fn select_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexMeta>;
+
+    /// The data streams matching `patterns` (empty = all); their backing indices are among
+    /// the ones [`Self::select_indices`] returns.
+    fn select_data_streams(&self, _patterns: &[String]) -> Vec<SnapshotDataStream> {
+        Vec::new()
+    }
 
     /// Copies the files of the committed state of `index` into `repo` (see [`upload_shard`]).
     /// The copy runs on a node that holds a good copy of the index.
@@ -597,6 +625,15 @@ pub trait SnapshotClusterBackend: Send + Sync {
     /// Removes an index that a restore created, when a later step of the restore failed. Never
     /// called for an index that this restore did not create.
     fn discard_restored(&self, _target: &str) {}
+
+    /// Checks that the data stream `name` with the backing indices `backing` can be restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the restore of the stream would fail.
+    fn check_restore_stream(&self, _name: &str, _backing: &[String]) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Checks that `target` can be restored before any index is touched.
     ///
@@ -1142,7 +1179,14 @@ impl SnapshotEngine {
 
     /// Makes the manifests held in memory equal to the ones in the repository (another node
     /// may have written or deleted some); markers of running snapshots are kept.
-    async fn sync_repo(&self, repo: &SnapshotRepository) -> Result<(), SnapshotError> {
+    ///
+    /// With `strict` a manifest that cannot be read is an error: an operation that removes
+    /// blobs must know every snapshot that uses them.
+    async fn sync_repo(
+        &self,
+        repo: &SnapshotRepository,
+        strict: bool,
+    ) -> Result<(), SnapshotError> {
         let listed = repo
             .store
             .list_prefix(&repo.object_key("manifests"))
@@ -1163,17 +1207,28 @@ impl SnapshotEngine {
             .map(|((_, s), _)| s.clone())
             .collect();
         for name in names.difference(&known) {
-            let Ok((bytes, _)) = repo.store.get_bytes(&manifest_object_key(repo, name)).await
-            else {
-                continue;
+            let read = match repo.store.get_bytes(&manifest_object_key(repo, name)).await {
+                Ok((bytes, _)) => SnapshotManifest::from_manifest_json(&bytes),
+                Err(ObjectStoreError::NotFound { .. }) => continue,
+                Err(err) => Err(SnapshotError::Store(err.to_string())),
             };
-            // A manifest that cannot be read does not hide the others.
-            if let Ok(manifest) = SnapshotManifest::from_manifest_json(&bytes) {
-                self.manifests
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry((repo.name.clone(), name.clone()))
-                    .or_insert(manifest);
+            match read {
+                Ok(manifest) => {
+                    self.manifests
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry((repo.name.clone(), name.clone()))
+                        .or_insert(manifest);
+                }
+                // A manifest that cannot be read does not hide the others, but it stops
+                // everything that removes blobs.
+                Err(err) if strict => {
+                    return Err(SnapshotError::Store(format!(
+                        "snapshot [{}:{name}] cannot be read: {err}",
+                        repo.name
+                    )));
+                }
+                Err(_) => {}
             }
         }
         self.manifests
@@ -1212,7 +1267,7 @@ impl SnapshotEngine {
     ) -> Result<RepositoryCleanupResult, SnapshotError> {
         let repo = self.repos.get(repo_name)?;
         let _guard = self.enter(repo_name, true)?;
-        self.sync_repo(&repo).await?;
+        self.sync_repo(&repo, true).await?;
         let referenced = self.referenced_hashes_for_repo(repo_name);
         Ok(self
             .repos
@@ -1267,7 +1322,7 @@ impl SnapshotEngine {
             )));
         }
         let _guard = self.enter(repo_name, false)?;
-        self.sync_repo(&repo).await?;
+        self.sync_repo(&repo, false).await?;
 
         let start_ms = self.clock.now_unix_ms();
         let uuid = self.next_uuid(start_ms);
@@ -1295,6 +1350,7 @@ impl SnapshotEngine {
                     end_time_in_millis: 0,
                     include_global_state: req.include_global_state,
                     indices: Vec::new(),
+                    data_streams: Vec::new(),
                     total_shards: 0,
                     successful_shards: 0,
                     failed_shards: 0,
@@ -1326,6 +1382,15 @@ impl SnapshotEngine {
                 }
             }
         }
+        let data_streams: Vec<SnapshotDataStream> = backend
+            .select_data_streams(&req.indices)
+            .into_iter()
+            .filter(|d| {
+                d.backing_indices
+                    .iter()
+                    .all(|b| metas.iter().any(|m| &m.name == b))
+            })
+            .collect();
         let shard_total: usize = metas.iter().map(|m| m.shard_count).sum();
         if let Some(m) = self
             .manifests
@@ -1412,6 +1477,7 @@ impl SnapshotEngine {
             end_time_in_millis: self.clock.now_unix_ms(),
             include_global_state: req.include_global_state,
             indices: records,
+            data_streams,
             total_shards: shard_total,
             successful_shards: shard_total.saturating_sub(failed_shards),
             failed_shards,
@@ -1527,7 +1593,7 @@ impl SnapshotEngine {
             return Ok(vec![m]);
         }
 
-        self.sync_repo(&repo).await?;
+        self.sync_repo(&repo, false).await?;
         let guard = self
             .manifests
             .read()
@@ -1563,11 +1629,16 @@ impl SnapshotEngine {
             )));
         }
         let _guard = self.enter(repo_name, true)?;
-        self.sync_repo(&repo).await?;
+        self.sync_repo(&repo, true).await?;
         let manifest = self.load_manifest(repo_name, snap_name).await?;
-        repo.store
+        match repo
+            .store
             .delete(&manifest_object_key(&repo, snap_name))
-            .await?;
+            .await
+        {
+            Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
+            Err(err) => return Err(err.into()),
+        }
         self.manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1575,9 +1646,14 @@ impl SnapshotEngine {
         let still_used = self.referenced_hashes_for_repo(repo_name);
         for hash in manifest.referenced_blob_hashes() {
             if !still_used.contains(&hash) {
-                repo.store
+                match repo
+                    .store
                     .delete(&repo.object_key(&format!("blobs/{hash}")))
-                    .await?;
+                    .await
+                {
+                    Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
         Ok(())
@@ -1604,7 +1680,7 @@ impl SnapshotEngine {
             )));
         }
         let _guard = self.enter(repo_name, false)?;
-        self.sync_repo(&repo).await?;
+        self.sync_repo(&repo, false).await?;
         let key = (repo_name.to_owned(), target_snap.to_owned());
         if self
             .manifests
@@ -1664,6 +1740,16 @@ impl SnapshotEngine {
             successful_shards: total - failed,
             failed_shards: failed,
             metadata_json: None,
+            data_streams: source
+                .data_streams
+                .iter()
+                .filter(|d| {
+                    d.backing_indices
+                        .iter()
+                        .all(|b| indices.iter().any(|i| &i.name == b))
+                })
+                .cloned()
+                .collect(),
             indices,
         };
         match repo
@@ -1709,6 +1795,8 @@ impl SnapshotEngine {
         plugin_registry: Option<&PluginRegistry>,
     ) -> Result<RestoreResult, SnapshotError> {
         let repo = self.repos.get(repo_name)?;
+        // Blobs stay while the restore reads them.
+        let _guard = self.enter(repo_name, false)?;
         let manifest = self.load_manifest(repo_name, snap_name).await?;
         if manifest.state == SnapshotState::Failed || manifest.state == SnapshotState::InProgress {
             return Err(SnapshotError::Restore(format!(
@@ -1718,8 +1806,10 @@ impl SnapshotEngine {
         }
 
         let mut selected: Vec<&SnapshotIndexRecord> = Vec::new();
+        let mut chosen: Vec<&SnapshotDataStream> = Vec::new();
         if req.indices.is_empty() {
             selected.extend(manifest.indices.iter());
+            chosen.extend(manifest.data_streams.iter());
         } else {
             for pat in &req.indices {
                 let mut found = false;
@@ -1729,6 +1819,22 @@ impl SnapshotEngine {
                             selected.push(idx);
                         }
                         found = true;
+                    }
+                }
+                // A data stream that is named brings its backing indices along.
+                for ds in &manifest.data_streams {
+                    if glob_match(pat, &ds.name) {
+                        found = true;
+                        if !chosen.iter().any(|c| c.name == ds.name) {
+                            chosen.push(ds);
+                        }
+                        for backing in &ds.backing_indices {
+                            if let Some(idx) = manifest.indices.iter().find(|i| &i.name == backing)
+                                && !selected.iter().any(|m| m.name == idx.name)
+                            {
+                                selected.push(idx);
+                            }
+                        }
                     }
                 }
                 if !found && !req.ignore_unavailable {
@@ -1746,28 +1852,77 @@ impl SnapshotEngine {
         }
         selected.retain(|i| i.failure.is_none());
 
-        let mut targets: Vec<String> = Vec::with_capacity(selected.len());
+        // The restore plan: the indices on their own first, then every stream with its backing
+        // indices, oldest first.
+        let mut plan: Vec<(&SnapshotIndexRecord, Option<&SnapshotDataStream>)> = Vec::new();
+        let in_stream = |name: &str| {
+            chosen
+                .iter()
+                .any(|d| d.backing_indices.iter().any(|b| b == name))
+        };
         for idx in &selected {
-            let target = req.apply_rename(&idx.name);
+            if !in_stream(&idx.name) {
+                plan.push((idx, None));
+            }
+        }
+        for ds in &chosen {
+            for backing in &ds.backing_indices {
+                if let Some(idx) = selected.iter().find(|i| &i.name == backing) {
+                    plan.push((idx, Some(ds)));
+                }
+            }
+        }
+
+        let mut targets: Vec<String> = Vec::with_capacity(plan.len());
+        let mut stream_backing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (idx, stream) in &plan {
+            let (target, stream_target) = match stream {
+                Some(ds) => {
+                    let stream_target = req.apply_rename(&ds.name);
+                    let target = match idx.name.strip_prefix(&format!(".ds-{}", ds.name)) {
+                        Some(suffix) => format!(".ds-{stream_target}{suffix}"),
+                        None => req.apply_rename(&idx.name),
+                    };
+                    (target, Some(stream_target))
+                }
+                None => (req.apply_rename(&idx.name), None),
+            };
             if let Some(why) = invalid_target_name(&target) {
                 return Err(SnapshotError::Invalid(why));
             }
             if targets.contains(&target) {
                 return Err(SnapshotError::Invalid(format!(
                     "indices {:?} are renamed to the same index [{target}]",
-                    selected.iter().map(|i| i.name.as_str()).collect::<Vec<_>>()
+                    plan.iter()
+                        .map(|(i, _)| i.name.as_str())
+                        .collect::<Vec<_>>()
                 )));
             }
-            backend
-                .check_restore_target(&target)
-                .map_err(SnapshotError::Store)?;
+            match stream_target {
+                Some(name) => stream_backing.entry(name).or_default().push(target.clone()),
+                None => backend
+                    .check_restore_target(&target)
+                    .map_err(SnapshotError::Store)?,
+            }
             targets.push(target);
         }
+        for (name, backing) in &stream_backing {
+            if let Some(why) = invalid_target_name(name) {
+                return Err(SnapshotError::Invalid(why));
+            }
+            backend
+                .check_restore_stream(name, backing)
+                .map_err(SnapshotError::Store)?;
+        }
 
-        let mut restored_names: Vec<String> = Vec::with_capacity(selected.len());
+        // Nothing is removed or created before every blob is known to be there.
+        for (idx, _) in &plan {
+            verify_blobs_present(&repo, &idx.files).await?;
+        }
+
+        let mut restored_names: Vec<String> = Vec::with_capacity(plan.len());
         let mut restored_shards = 0usize;
-        for idx in selected {
-            let target_name = req.apply_rename(&idx.name);
+        for ((idx, stream), target_name) in plan.iter().zip(targets) {
             let data = RestoredIndexData {
                 repository: repo_name.to_owned(),
                 snapshot: snap_name.to_owned(),
@@ -1777,6 +1932,14 @@ impl SnapshotEngine {
                 settings_json: adjust_restored_settings(&idx.settings_json, req),
                 commit: idx.commit.clone(),
                 files: idx.files.clone(),
+                data_stream: stream.map(|ds| RestoredDataStream {
+                    name: req.apply_rename(&ds.name),
+                    timestamp_field: ds.timestamp_field.clone(),
+                    template: ds.template.clone(),
+                    hidden: ds.hidden,
+                    allow_custom_routing: ds.allow_custom_routing,
+                    created_at_ms: ds.created_at_ms,
+                }),
             };
             // A failed restore of one index removes that index itself; the ones that this
             // restore finished before are removed here.
@@ -1823,7 +1986,7 @@ impl SnapshotEngine {
             None => self.repos.list(),
         };
         for repo in &repos {
-            self.sync_repo(repo).await?;
+            self.sync_repo(repo, false).await?;
         }
         let named = snap_filter.filter(|f| !f.is_empty() && *f != "_all");
         let guard = self

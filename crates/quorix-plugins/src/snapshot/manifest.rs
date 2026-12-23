@@ -104,6 +104,64 @@ impl SnapshotFailure {
     }
 }
 
+/// A data stream of a snapshot: its definition; its backing indices are indices of the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDataStream {
+    /// Data stream name.
+    pub name: String,
+    /// Timestamp field.
+    pub timestamp_field: String,
+    /// Generation of the last backing index.
+    pub generation: u64,
+    /// Backing indices, oldest first (the last one takes the writes).
+    pub backing_indices: Vec<String>,
+    /// Template the stream was created from.
+    pub template: String,
+    /// Whether the stream is hidden.
+    pub hidden: bool,
+    /// Whether custom routing is allowed.
+    pub allow_custom_routing: bool,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
+impl SnapshotDataStream {
+    fn to_value(&self) -> Value {
+        json!({
+            "name": self.name,
+            "timestamp_field": self.timestamp_field,
+            "generation": self.generation,
+            "backing_indices": self.backing_indices,
+            "template": self.template,
+            "hidden": self.hidden,
+            "allow_custom_routing": self.allow_custom_routing,
+            "created_at_ms": self.created_at_ms,
+        })
+    }
+
+    fn from_value(v: &Value) -> Option<Self> {
+        let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(Self {
+            name: text("name")?,
+            timestamp_field: text("timestamp_field")?,
+            generation: v.get("generation").and_then(Value::as_u64).unwrap_or(1),
+            backing_indices: v
+                .get("backing_indices")?
+                .as_array()?
+                .iter()
+                .filter_map(|b| b.as_str().map(str::to_owned))
+                .collect(),
+            template: text("template").unwrap_or_default(),
+            hidden: v.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+            allow_custom_routing: v
+                .get("allow_custom_routing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            created_at_ms: v.get("created_at_ms").and_then(Value::as_i64).unwrap_or(0),
+        })
+    }
+}
+
 /// Per-index part of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotIndexRecord {
@@ -228,6 +286,8 @@ pub struct SnapshotManifest {
     pub include_global_state: bool,
     /// Captured indices.
     pub indices: Vec<SnapshotIndexRecord>,
+    /// Captured data streams; their backing indices are among `indices`.
+    pub data_streams: Vec<SnapshotDataStream>,
     /// Total shard count.
     pub total_shards: usize,
     /// Successful shard count.
@@ -312,6 +372,11 @@ impl SnapshotManifest {
                 .as_deref()
                 .and_then(|m| serde_json::from_str::<Value>(m).ok()),
             "indices": indices,
+            "data_streams": self
+                .data_streams
+                .iter()
+                .map(SnapshotDataStream::to_value)
+                .collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -365,6 +430,15 @@ impl SnapshotManifest {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
             indices,
+            data_streams: v
+                .get("data_streams")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(SnapshotDataStream::from_value)
+                        .collect()
+                })
+                .unwrap_or_default(),
             total_shards: count("total_shards"),
             successful_shards: count("successful_shards"),
             failed_shards: count("failed_shards"),
@@ -380,6 +454,10 @@ impl SnapshotManifest {
         })
     }
 
+    fn data_stream_names(&self) -> Vec<&str> {
+        self.data_streams.iter().map(|d| d.name.as_str()).collect()
+    }
+
     fn index_names(&self) -> Vec<&str> {
         self.indices.iter().map(|i| i.name.as_str()).collect()
     }
@@ -391,7 +469,7 @@ impl SnapshotManifest {
             "snapshot": self.snapshot,
             "uuid": self.uuid,
             "indices": self.index_names(),
-            "data_streams": [],
+            "data_streams": self.data_stream_names(),
             "state": self.state.as_str(),
         })
         .to_string()
@@ -407,7 +485,7 @@ impl SnapshotManifest {
         o.insert("version_id".into(), json!(137_317_927));
         o.insert("version".into(), json!("3.10.1"));
         o.insert("indices".into(), json!(self.index_names()));
-        o.insert("data_streams".into(), json!([]));
+        o.insert("data_streams".into(), json!(self.data_stream_names()));
         o.insert(
             "include_global_state".into(),
             json!(self.include_global_state),

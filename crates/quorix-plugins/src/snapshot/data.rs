@@ -360,6 +360,46 @@ pub async fn restore_files(
         .map_err(SnapshotError::Store)
 }
 
+/// Checks that every blob of `files` is in the repository with the recorded length, without
+/// reading it. A restore calls this before it removes or creates anything.
+///
+/// # Errors
+///
+/// Returns [`SnapshotError::Store`] for a missing blob and
+/// [`SnapshotError::IntegrityMismatch`] for one of another length.
+pub async fn verify_blobs_present(
+    repo: &SnapshotRepository,
+    files: &[SnapshotFileRef],
+) -> Result<(), SnapshotError> {
+    for file in files {
+        for chunk in &file.chunks {
+            if !is_blob_hash(&chunk.hash) {
+                return Err(SnapshotError::Invalid(format!(
+                    "invalid blob name [{}]",
+                    chunk.hash
+                )));
+            }
+            match repo.store.head(&blob_key(repo, &chunk.hash)).await {
+                Ok(meta) if meta.size == chunk.len => {}
+                Ok(meta) => {
+                    return Err(SnapshotError::IntegrityMismatch {
+                        expected: format!("{} bytes in blob [{}]", chunk.len, chunk.hash),
+                        actual: format!("{} bytes", meta.size),
+                    });
+                }
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    return Err(SnapshotError::Store(format!(
+                        "snapshot blob [{}] of file [{}] is missing from the repository",
+                        chunk.hash, file.name
+                    )));
+                }
+                Err(err) => return Err(SnapshotError::Store(err.to_string())),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The blob hashes of `files`.
 pub fn chunk_hashes(files: &[SnapshotFileRef]) -> impl Iterator<Item = &str> {
     files
