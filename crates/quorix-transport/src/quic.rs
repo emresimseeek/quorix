@@ -1652,7 +1652,9 @@ fn spawn_idle_reaper(pool: Arc<ConnectionPool>, idle_timeout: Duration) {
 /// Subject of the client certificate that the peer proved on `connection`.
 fn quic_peer_subject(connection: &Connection) -> Option<String> {
     let identity = connection.peer_identity()?;
-    let certs = identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()?;
+    let certs = identity
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .ok()?;
     crate::mtls::certificate_subject(certs.first()?.as_ref())
 }
 

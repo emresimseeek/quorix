@@ -123,7 +123,10 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
         return Err(NodeCallError::new(
             403,
             "security_exception",
-            format!("node [{}] is not a member of the cluster", call.peer.node_id),
+            format!(
+                "node [{}] is not a member of the cluster",
+                call.peer.node_id
+            ),
             false,
         ));
     }

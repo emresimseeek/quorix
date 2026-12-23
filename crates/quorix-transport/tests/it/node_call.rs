@@ -773,8 +773,11 @@ async fn a_node_id_stays_with_the_certificate_that_first_used_it() {
         .expect_err("the imposter");
         assert_eq!(err.status, 403, "{kind:?}");
         assert!(!err.may_have_executed);
-        finish(a.call(&b, request(CallClass::Control, "echo", b"again")), 16)
-            .await
-            .expect("the first node keeps its id");
+        finish(
+            a.call(&b, request(CallClass::Control, "echo", b"again")),
+            16,
+        )
+        .await
+        .expect("the first node keeps its id");
     }
 }
