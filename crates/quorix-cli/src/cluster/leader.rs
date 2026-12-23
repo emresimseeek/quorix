@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use quorix_common::{ClusterNode, ClusterStateDelta, NodeId, QuorixError};
@@ -25,6 +26,13 @@ pub fn spawn(core: Arc<ClusterCore>, mut shutdown: watch::Receiver<bool>) -> Joi
         let mut running: Option<JoinHandle<()>> = None;
         loop {
             let leading = core.is_leader() && !core.is_shutting_down();
+            if !leading && core.leader_raft_id().is_some() {
+                // A running cluster has a leader already: its transient settings stay.
+                core.drop_transient.store(false, Ordering::Relaxed);
+            }
+            if leading && core.drop_transient.swap(false, Ordering::Relaxed) {
+                drop_transient_settings(&core).await;
+            }
             if leading && running.as_ref().is_none_or(JoinHandle::is_finished) {
                 core.logger.info("cluster", "leader_tasks_started", &[]);
                 running = Some(tokio::spawn(follower_checks(Arc::clone(&core))));
@@ -44,6 +52,24 @@ pub fn spawn(core: Arc<ClusterCore>, mut shutdown: watch::Receiver<bool>) -> Joi
             task.abort();
         }
     })
+}
+
+/// Removes the transient cluster settings that the stored state still holds after a restart of
+/// the whole cluster.
+async fn drop_transient_settings(core: &ClusterCore) {
+    let delta = ClusterStateDelta::DeleteCustom {
+        kind: quorix_http::KIND_CLUSTER_SETTINGS.to_owned(),
+        id: quorix_http::CLUSTER_SETTINGS_TRANSIENT_ID.to_owned(),
+    };
+    if let Err(err) = commit_delta(core, delta).await {
+        // The next look at leadership tries again.
+        core.drop_transient.store(true, Ordering::Relaxed);
+        core.logger.warn(
+            "cluster",
+            "transient_settings_not_dropped",
+            &[("error", &err.to_string())],
+        );
+    }
 }
 
 /// What the leader knows about the health of one node.
