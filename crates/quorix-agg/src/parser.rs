@@ -2943,11 +2943,8 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let ranges =
-            ranges.ok_or_else(|| self.error_at_prev("[range] aggregation requires [ranges]"))?;
-        if ranges.is_empty() {
-            return Err(self.error_at_prev("[range.ranges] must not be empty"));
-        }
+        // No ranges is refused when a shard builds the aggregation.
+        let ranges = ranges.unwrap_or_default();
         // OpenSearch sorts the ranges by (`from`, `to`) before building buckets; a missing `from`
         // sorts first and a missing `to` last. The sort is stable and uses the IEEE total order.
         let mut ranges = ranges;
@@ -3077,11 +3074,8 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let ranges = ranges
-            .ok_or_else(|| self.error_at_prev("[date_range] aggregation requires [ranges]"))?;
-        if ranges.is_empty() {
-            return Err(self.error_at_prev("[date_range.ranges] must not be empty"));
-        }
+        // No ranges is refused when a shard builds the aggregation.
+        let ranges = ranges.unwrap_or_default();
         Ok(DateRangeSpec {
             field,
             ranges,
@@ -3203,11 +3197,8 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let ranges =
-            ranges.ok_or_else(|| self.error_at_prev("[ip_range] aggregation requires [ranges]"))?;
-        if ranges.is_empty() {
-            return Err(self.error_at_prev("[ip_range.ranges] must not be empty"));
-        }
+        // No ranges is refused when a shard builds the aggregation.
+        let ranges = ranges.unwrap_or_default();
         Ok(IpRangeSpec {
             field,
             ranges,

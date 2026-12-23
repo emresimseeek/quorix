@@ -9,6 +9,7 @@ pub use hyper::{Method, Response, StatusCode};
 mod access;
 pub mod admin_handler;
 mod admin_task;
+mod agg_formats;
 mod alerting_jobs;
 mod alias_api;
 mod async_search;

@@ -326,6 +326,8 @@ const INT_MIN: &[(&str, i64)] = &[
     ("index.highlight.max_analyzed_offset", 1),
     ("index.analyze.max_token_count", 1),
     ("index.mapping.field_name_length.limit", 1),
+    ("index.mapping.total_fields.limit", 0),
+    ("index.mapping.depth.limit", 1),
     ("index.mapping.nested_fields.limit", 0),
     ("index.mapping.nested_objects.limit", 0),
     ("index.query.max_nested_depth", 1),

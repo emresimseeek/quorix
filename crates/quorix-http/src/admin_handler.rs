@@ -773,6 +773,7 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             }
             ("mapping.total_fields.limit", Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
+                crate::index_settings::validate_value("index.mapping.total_fields.limit", &s)?;
                 let n = s
                     .parse::<usize>()
                     .map_err(|_| QuorixError::IllegalArgument {

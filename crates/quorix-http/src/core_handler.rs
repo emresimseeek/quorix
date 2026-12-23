@@ -1634,6 +1634,11 @@ fn validate_search_options(
             "`search_after` cannot be used in a scroll context.",
         ));
     }
+    if request.search_after.is_some() && request.from > 0 {
+        return Err(search_exception(
+            "`from` parameter must be set to 0 when `search_after` is used.",
+        ));
+    }
     if parsed.slice.is_some() && !scroll && !pit {
         return Err(search_exception(
             "`slice` cannot be used outside of a scroll context or PIT context",
@@ -1718,28 +1723,7 @@ pub(crate) fn apply_index_limits(
             "max_docvalue_fields_search",
         ));
     }
-    let limits = crate::search_limits::Limits {
-        terms_count: engine.index_limit(
-            indices,
-            "max_terms_count",
-            crate::index_settings::DEFAULT_MAX_TERMS_COUNT,
-        ),
-        regex_length: engine.index_limit(
-            indices,
-            "max_regex_length",
-            crate::index_settings::DEFAULT_MAX_REGEX_LENGTH,
-        ),
-        inner_result_window: engine.index_limit(
-            indices,
-            "max_inner_result_window",
-            crate::index_settings::DEFAULT_MAX_INNER_RESULT_WINDOW,
-        ),
-        adjacency_filters: engine.index_limit(
-            indices,
-            "max_adjacency_matrix_filters",
-            crate::index_settings::DEFAULT_MAX_ADJACENCY_MATRIX_FILTERS,
-        ),
-    };
+    let limits = crate::search_limits::Limits::of(engine, indices);
     crate::search_limits::check_query(&request.query, &limits)?;
     if let Some(post_filter) = &parsed.post_filter {
         crate::search_limits::check_query(post_filter, &limits)?;
@@ -1782,6 +1766,15 @@ pub(crate) fn apply_index_limits(
     request.max_result_window =
         engine.index_limit(indices, "max_result_window", request.max_result_window);
     let window = request.from.saturating_add(request.size);
+    // Every index checks the page against its own window.
+    if !scroll && window > request.max_result_window {
+        return Err(QuorixError::IllegalArgument {
+            reason: quorix_search::coordinator::result_window_message(
+                request.max_result_window,
+                window,
+            ),
+        });
+    }
     if scroll && window > request.max_result_window {
         return Err(QuorixError::IllegalArgument {
             reason: format!(
@@ -1850,6 +1843,7 @@ pub(crate) fn validate_search_fields(
 ) -> QuorixResult<()> {
     if let Some(aggs) = parsed.aggs.as_ref() {
         engine.validate_agg_fielddata(indices, aggs)?;
+        crate::agg_formats::check_value_formats(engine, indices, aggs)?;
     }
     validate_query_field_types(engine, indices, &request.query)?;
     if !parsed.range_checks.is_empty() {

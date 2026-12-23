@@ -2170,6 +2170,7 @@ impl DiscoveredFields {
         group: &DocMappingGroup,
     ) -> QuorixResult<()> {
         let refused = |reason| mapping_rejection_error(index, &reason);
+        crate::mapping_limits::check_dynamic(&group.fields, &metadata.settings)?;
         let mapping = self.mapping.get_or_insert_with(|| metadata.mapping.clone());
         let (fields, _, _) = stage_mapping_group(
             group,
@@ -7777,6 +7778,7 @@ impl SingleNodeEngine {
             if matches!(mode, WriteMode::Replicated { replica: true, .. }) {
                 return Err(replica::mapping_missing_error(&shard.name));
             }
+            crate::mapping_limits::check_dynamic(&group.fields, &state.metadata.settings)?;
             return Ok(WriteStep::Mapping(group));
         }
 
@@ -11021,6 +11023,9 @@ impl SingleNodeEngine {
         for (position, shard) in scope.snapshot.shards.iter().enumerate() {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
             let part = (|| {
+                let limits =
+                    crate::search_limits::Limits::of(self, std::slice::from_ref(&shard.name));
+                crate::search_limits::check_query(&request.query, &limits)?;
                 if !allow_expensive {
                     let index = std::slice::from_ref(&shard.name);
                     let string_field = |field: &str| self.field_is_string(index, field);

@@ -3,14 +3,25 @@
 
 use quorix_common::{QuorixError, QuorixResult};
 
-use crate::ast::{AggKind, AggTree, CompositeSourceSpec};
+use crate::ast::{AggKind, AggTree, CompositeSourceSpec, MetricAggSpec};
 
 /// Fails with the reason OpenSearch gives when a date format of `tree` cannot be built.
 ///
 /// # Errors
 /// `illegal_argument_exception` for the first format that is no name and no valid pattern.
 pub fn check_date_formats(tree: &AggTree) -> QuorixResult<()> {
-    for spec in tree.aggs.values() {
+    for (name, spec) in &tree.aggs {
+        let no_ranges = match &spec.kind {
+            AggKind::Range(s) => s.ranges.is_empty(),
+            AggKind::DateRange(s) => s.ranges.is_empty(),
+            AggKind::IpRange(s) => s.ranges.is_empty(),
+            _ => false,
+        };
+        if no_ranges {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("No [ranges] specified for the [{name}] aggregation"),
+            });
+        }
         let format = match &spec.kind {
             AggKind::DateHistogram(s) => {
                 if s.fixed_interval.is_none() && s.calendar_interval.is_none() {
@@ -37,6 +48,51 @@ pub fn check_date_formats(tree: &AggTree) -> QuorixResult<()> {
         check_date_formats(&spec.sub_aggs)?;
     }
     Ok(())
+}
+
+/// The `(field, format)` pairs of the aggregations that print their values with a `format` the
+/// field type decides on: a date pattern for date fields, a number pattern for the others.
+#[must_use]
+pub fn value_formats(tree: &AggTree) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    collect_value_formats(tree, &mut out);
+    out
+}
+
+fn collect_value_formats(tree: &AggTree, out: &mut Vec<(String, String)>) {
+    for spec in tree.aggs.values() {
+        let own = spec
+            .value_sources
+            .iter()
+            .find(|v| v.slot == 0)
+            .and_then(|v| v.format.clone());
+        match &spec.kind {
+            AggKind::Terms(s) => {
+                if let Some(format) = own {
+                    out.push((s.field.clone(), format));
+                }
+            }
+            AggKind::Metric(metric) => {
+                let field_spec = match metric {
+                    MetricAggSpec::Avg(s)
+                    | MetricAggSpec::Sum(s)
+                    | MetricAggSpec::Min(s)
+                    | MetricAggSpec::Max(s)
+                    | MetricAggSpec::ValueCount(s)
+                    | MetricAggSpec::Stats(s) => Some(s),
+                    MetricAggSpec::ExtendedStats(s) => Some(&s.field_spec),
+                    _ => None,
+                };
+                if let Some(s) = field_spec
+                    && let Some(format) = &s.format
+                {
+                    out.push((s.field.clone(), format.clone()));
+                }
+            }
+            _ => {}
+        }
+        collect_value_formats(&spec.sub_aggs, out);
+    }
 }
 
 fn check(format: Option<&str>) -> QuorixResult<()> {
@@ -77,5 +133,22 @@ mod tests {
         )
         .expect("the request reads");
         assert!(check_date_formats(&bad).is_err());
+    }
+
+    #[test]
+    fn empty_ranges_fail_and_value_formats_are_collected() {
+        let empty = parse_aggs(r#"{"r":{"date_range":{"field":"d","ranges":[]}}}"#)
+            .expect("the request reads");
+        let reason = check_date_formats(&empty).expect_err("no ranges");
+        assert_eq!(
+            reason.formatted_reason(),
+            "No [ranges] specified for the [r] aggregation"
+        );
+        let tree = parse_aggs(r#"{"a":{"min":{"field":"d","format":"yyyy"}}}"#)
+            .expect("the request reads");
+        assert_eq!(
+            super::value_formats(&tree),
+            vec![("d".to_owned(), "yyyy".to_owned())]
+        );
     }
 }

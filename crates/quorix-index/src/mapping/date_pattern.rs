@@ -105,26 +105,71 @@ fn single_format_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
     match format {
         "epoch_millis" => epoch_bounds(input, 6),
         "epoch_second" => epoch_bounds(input, 9),
+        "date_optional_time" => iso_literal_bounds(input).or_else(|| {
+            lenient_optional_time_text(input).and_then(|text| iso_literal_bounds(&text))
+        }),
         "strict_date_optional_time"
-        | "date_optional_time"
         | "strict_date_optional_time_nanos"
         | "iso8601"
-        | "rfc3339_lenient" => {
-            let digits_only = input.bytes().all(|b| b.is_ascii_digit());
-            if (digits_only && input.len() != 4)
-                || (input.starts_with('-')
-                    && !input
-                        .as_bytes()
-                        .get(5)
-                        .is_some_and(|b| matches!(b, b'-' | b'T')))
-            {
-                None
-            } else {
-                parse_date_literal_bounds(input)
-            }
-        }
+        | "rfc3339_lenient" => iso_literal_bounds(input),
         _ => pattern_bounds(input, format),
     }
+}
+
+fn iso_literal_bounds(input: &str) -> Option<(i128, i128)> {
+    let digits_only = input.bytes().all(|b| b.is_ascii_digit());
+    if (digits_only && input.len() != 4)
+        || (input.starts_with('-')
+            && !input
+                .as_bytes()
+                .get(5)
+                .is_some_and(|b| matches!(b, b'-' | b'T')))
+    {
+        None
+    } else {
+        parse_date_literal_bounds(input)
+    }
+}
+
+/// `date_optional_time` reads years of one to five digits and months, days, hours, minutes and
+/// seconds of one or two digits. This writes the text out in full, the way the strict reader
+/// takes it.
+fn lenient_optional_time_text(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let digits = |from: usize, max: usize| {
+        bytes[from..]
+            .iter()
+            .take(max)
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut pos = usize::from(bytes.first() == Some(&b'-'));
+    out.push_str(&input[..pos]);
+    let year = digits(pos, 5);
+    if year == 0 {
+        return None;
+    }
+    if year == 5 && pos == 0 {
+        out.push('+');
+    }
+    let _ = write!(out, "{:0>4}", &input[pos..pos + year]);
+    pos += year;
+    // Each field opens with its separator and has one or two digits.
+    for separator in *b"--T::" {
+        if bytes.get(pos) != Some(&separator) {
+            break;
+        }
+        let width = digits(pos + 1, 2);
+        if width == 0 {
+            return None;
+        }
+        out.push(char::from(separator));
+        let _ = write!(out, "{:0>2}", &input[pos + 1..pos + 1 + width]);
+        pos += 1 + width;
+    }
+    out.push_str(&input[pos..]);
+    Some(out)
 }
 
 /// Bounds of an epoch number whose unit has `digits` decimal digits below it in nanoseconds. The
@@ -201,6 +246,7 @@ fn format_with_zone(ns: i128, zone: PrintZone, format: &str) -> Option<String> {
     } else {
         zone
     };
+    let mut named = false;
     let pattern = match format {
         ""
         | "strict_date_optional_time"
@@ -210,12 +256,17 @@ fn format_with_zone(ns: i128, zone: PrintZone, format: &str) -> Option<String> {
         "epoch_millis" => return Some(epoch_text(ns, 6)),
         "epoch_second" => return Some(epoch_text(ns, 9)),
         _ => match named_pattern(base, strict) {
-            Some(pattern) => pattern,
+            Some(pattern) => {
+                named = true;
+                pattern
+            }
             None if is_name => return None,
             None => format.to_owned(),
         },
     };
-    Some(Printer::new(ns, zone).print(&pattern))
+    let mut printer = Printer::new(ns, zone);
+    printer.named = named;
+    Some(printer.print(&pattern))
 }
 
 /// The zone an instant is printed in.
@@ -258,6 +309,8 @@ struct Printer {
     ns_of_day: i64,
     offset_seconds: i32,
     zone: PrintZone,
+    /// The pattern is the one of a named format, which counts proleptic years.
+    named: bool,
 }
 
 impl Printer {
@@ -275,6 +328,7 @@ impl Printer {
             ns_of_day: i64::try_from(local.rem_euclid(NS_PER_DAY)).unwrap_or_default(),
             offset_seconds,
             zone,
+            named: false,
         }
     }
 
@@ -329,14 +383,24 @@ impl Printer {
             'y' | 'u' | 'Y' => {
                 let year = if letter == 'Y' {
                     self.week().0
+                } else if letter == 'y' && !self.named {
+                    // The year of the era counts years before the year 1 upwards from 1.
+                    if self.year >= 1 {
+                        self.year
+                    } else {
+                        1 - self.year
+                    }
                 } else {
                     self.year
                 };
                 if count != 2 {
+                    let digits = format!("{:0count$}", year.unsigned_abs());
                     if year < 0 {
                         out.push('-');
+                    } else if count >= 4 && digits.len() > count {
+                        out.push('+');
                     }
-                    let _ = write!(out, "{:0count$}", year.unsigned_abs());
+                    out.push_str(&digits);
                     return;
                 }
                 year.rem_euclid(100)
@@ -510,11 +574,21 @@ fn compile_format(format: &str) -> Option<Vec<Item>> {
     compile(&pattern, &mut 0, style, false)
 }
 
+/// Named formats that OpenSearch builds from several parsers: the epoch formats and the ones with
+/// a date and a time, which accept the time with or without its optional parts.
+fn has_several_parsers(format: &str) -> bool {
+    let name = format.strip_prefix("strict_").unwrap_or(format);
+    matches!(name, "epoch_second" | "epoch_millis" | "epoch_micros")
+        || (!name.starts_with("date_optional_time")
+            && (name.ends_with("time") || name.ends_with("time_no_millis"))
+            && named_pattern(name, false).is_some())
+}
+
 /// Why `format` cannot read `input`, in the words of the Java formatter that OpenSearch asks.
 #[must_use]
 pub fn date_text_failure(input: &str, format: &str) -> String {
     let format = canonical_date_format(format);
-    if format.contains("||") {
+    if format.contains("||") || has_several_parsers(format.trim()) {
         return "Failed to parse with all enclosed parsers".to_owned();
     }
     let mut fields = Fields::default();
@@ -596,6 +670,8 @@ fn named_pattern(name: &str, strict: bool) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
     Year,
+    /// Year of the era, written `y`: the year 0 does not exist and there is no sign.
+    YearOfEra,
     ShortYear,
     WeekYear,
     Month,
@@ -701,6 +777,7 @@ fn compile(pattern: &[char], pos: &mut usize, style: Style, nested: bool) -> Opt
 fn compile_part(letter: char, count: usize, style: Style) -> Option<Item> {
     let part = match (letter, count) {
         ('y' | 'u', 2) => Part::ShortYear,
+        ('y', _) if !style.named => Part::YearOfEra,
         ('y' | 'u', _) => Part::Year,
         ('Y', _) => Part::WeekYear,
         ('M' | 'L', 1 | 2) => Part::Month,
@@ -731,7 +808,7 @@ fn compile_part(letter: char, count: usize, style: Style) -> Option<Item> {
         _ => return None,
     };
     let (min, max) = match (part, count) {
-        (Part::Year | Part::WeekYear, 1) => (1, 9),
+        (Part::Year | Part::YearOfEra | Part::WeekYear, 1) => (1, 9),
         (Part::DayOfYear, 1) => (1, 3),
         (Part::Fraction, _) | (Part::Weekday, _) | (Part::Quarter, _) => (count, count),
         (_, 1) => (1, 2),
@@ -959,20 +1036,32 @@ fn read_part(
         }
         _ => {}
     }
-    let mut end = pos;
+    // The proleptic year may carry a minus sign.
+    let negative = part == Part::Year && input.get(pos) == Some(&b'-');
+    let start = pos + usize::from(negative);
+    let mut end = start;
     let mut value = 0_u32;
-    while end - pos < max
+    while end - start < max
         && let Some(digit) = input.get(end).filter(|b| b.is_ascii_digit())
     {
         value = value * 10 + u32::from(digit - b'0');
         end += 1;
     }
-    if end - pos < min {
+    if end - start < min {
         return None;
     }
     let within = |limit: u32| (value <= limit).then_some(Some(value));
     match part {
-        Part::Year => fields.year = Some(i64::from(value)),
+        Part::Year => {
+            let year = i64::from(value);
+            fields.year = Some(if negative { -year } else { year });
+        }
+        Part::YearOfEra => {
+            if value == 0 {
+                return None;
+            }
+            fields.year = Some(i64::from(value));
+        }
         Part::ShortYear => fields.year = Some(2_000 + i64::from(value)),
         Part::WeekYear => fields.week_year = Some(i64::from(value)),
         Part::Month => fields.month = within(12)?,
@@ -1567,6 +1656,25 @@ mod format_name_tests {
             format_epoch_millis_at_offset(MARCH_2021, 0, "basicDate").as_deref(),
             Some("20210307")
         );
+    }
+
+    #[test]
+    fn lenient_optional_time_pads_short_parts() {
+        assert!(parse_date_format_bounds("21-3-7", "date_optional_time").is_some());
+        assert!(parse_date_format_bounds("21-3-7", "strict_date_optional_time").is_none());
+    }
+
+    #[test]
+    fn year_of_era_refuses_year_zero_and_proleptic_year_allows_it() {
+        assert!(parse_date_format_bounds("0000-01-01", "yyyy-MM-dd").is_none());
+        assert!(parse_date_format_bounds("-0001-01-01", "uuuu-MM-dd").is_some());
+    }
+
+    #[test]
+    fn several_parser_formats_fail_with_the_enclosed_parsers_text() {
+        assert!(has_several_parsers("epoch_millis"));
+        assert!(!has_several_parsers("yyyy"));
+        assert!(date_text_failure("x", "epoch_millis").contains("all enclosed parsers"));
     }
 
     #[test]

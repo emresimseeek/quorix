@@ -1408,6 +1408,23 @@ impl SingleNodeEngine {
                         })
                         .collect()
                 };
+                // The limits of every index apply to the query as they do to a search.
+                let expensive_errors: Vec<Option<String>> = targets
+                    .iter()
+                    .zip(expensive_errors)
+                    .map(|(idx, failure)| {
+                        failure.or_else(|| {
+                            let limits =
+                                crate::search_limits::Limits::of(self, std::slice::from_ref(idx));
+                            crate::search_limits::check_query(&query, &limits)
+                                .err()
+                                .map(|e| match e {
+                                    QuorixError::QueryShard { reason, .. } => reason,
+                                    other => other.to_string(),
+                                })
+                        })
+                    })
+                    .collect();
                 let all_valid = expensive_errors.iter().all(Option::is_none);
                 let explanations = if explain || rewrite {
                     targets

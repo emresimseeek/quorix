@@ -80,13 +80,24 @@ fn read_agg_spec(spec: &DedupObject<'_>) -> Option<RangeCheck> {
     let ArenaValue::Str(field) = spec.get("field")? else {
         return None;
     };
-    // Number bounds of an aggregation are doubles in milliseconds, which no format reads.
     let mut check = read_spec(field, spec, false);
     if let Some(ArenaValue::Array(ranges)) = spec.get("ranges") {
         for range in ranges.iter() {
             if let ArenaValue::Object(range) = range {
                 let one = read_spec(field, range, false);
                 check.bounds.extend(one.bounds);
+                // A number is read as the text of its whole part, with the format.
+                for key in ["from", "to"] {
+                    if let Some(ArenaValue::Number(n)) = range.get(key) {
+                        let raw = n.as_raw_str();
+                        let whole = if raw.contains(['.', 'e', 'E']) {
+                            raw.parse::<f64>().ok().map(|v| (v as i64).to_string())
+                        } else {
+                            Some(raw.to_owned())
+                        };
+                        check.bounds.extend(whole);
+                    }
+                }
             }
         }
     }

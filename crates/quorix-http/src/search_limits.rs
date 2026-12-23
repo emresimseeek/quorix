@@ -13,6 +13,35 @@ pub(crate) struct Limits {
     pub adjacency_filters: usize,
 }
 
+impl Limits {
+    /// The limits that hold on `indices`: the smallest of the ones they set.
+    pub(crate) fn of(engine: &crate::engine::SingleNodeEngine, indices: &[String]) -> Self {
+        use crate::index_settings as defaults;
+        Self {
+            terms_count: engine.index_limit(
+                indices,
+                "max_terms_count",
+                defaults::DEFAULT_MAX_TERMS_COUNT,
+            ),
+            regex_length: engine.index_limit(
+                indices,
+                "max_regex_length",
+                defaults::DEFAULT_MAX_REGEX_LENGTH,
+            ),
+            inner_result_window: engine.index_limit(
+                indices,
+                "max_inner_result_window",
+                defaults::DEFAULT_MAX_INNER_RESULT_WINDOW,
+            ),
+            adjacency_filters: engine.index_limit(
+                indices,
+                "max_adjacency_matrix_filters",
+                defaults::DEFAULT_MAX_ADJACENCY_MATRIX_FILTERS,
+            ),
+        }
+    }
+}
+
 fn illegal(reason: String) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }

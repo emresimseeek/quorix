@@ -316,7 +316,11 @@ pub fn parse_dynamic_date_with_formats(input: &str, formats: &[String]) -> Optio
 
 fn parse_single_date_format(input: &str, fmt: &str) -> Option<i64> {
     match fmt {
-        "strict_date_optional_time" | "date_optional_time" => parse_strict_iso_date(input),
+        "strict_date_optional_time" => parse_strict_iso_date(input),
+        "date_optional_time" => parse_strict_iso_date(input).or_else(|| {
+            super::date_pattern::parse_date_format_bounds(input, fmt)
+                .and_then(|(lo, _)| i64::try_from(lo.div_euclid(1_000_000)).ok())
+        }),
         "strict_date_optional_time_nanos" => parse_strict_iso_date(input),
         "strict_date" => {
             if input.len() != 10 {
