@@ -2840,6 +2840,22 @@ impl RequestCache {
         self.entries.clear();
         self.order.clear();
     }
+
+    /// Bytes the cached answers of the searches that touch the index `uuid` hold, keys included;
+    /// an entry over several indices is shared equally.
+    pub(crate) fn bytes_of(&self, uuid: IndexUuid) -> u64 {
+        let mut total = 0u64;
+        for (key, value) in &self.entries {
+            let owners = key.shard_generations.len() as u64;
+            if owners == 0 || !key.shard_generations.iter().any(|(id, _)| *id == uuid) {
+                continue;
+            }
+            let size = (key.body.len() + key.query_params.len() + key.principal_id.len()) as u64
+                + value.len() as u64;
+            total = total.saturating_add(size / owners);
+        }
+        total
+    }
 }
 
 /// Real single-node engine managing live indices, mappings, settings, and shard segments.
@@ -2849,6 +2865,9 @@ pub struct SingleNodeEngine {
     pub(crate) indices: RwLock<BTreeMap<String, Arc<IndexShard>>>,
     filter_cache: RwLock<FilterCache>,
     request_cache: RwLock<RequestCache>,
+    /// Cluster state version (shifted left by one, plus one when an index has the rollup setting)
+    /// that the last scan of the indices for the rollup setting saw; zero before the first scan.
+    pub(crate) rollup_flag_seen: AtomicU64,
     pub(crate) cluster_settings: RwLock<ClusterSettings>,
     pub(crate) allocation: crate::allocation::Ledger,
     pub(crate) async_searches: crate::async_search::AsyncSearchStore,
@@ -3444,6 +3463,7 @@ impl SingleNodeEngine {
             snapshot_engine: Arc::new(quorix_plugins::SnapshotEngine::default()),
             filter_cache: RwLock::new(FilterCache::default()),
             request_cache: RwLock::new(RequestCache::default()),
+            rollup_flag_seen: AtomicU64::new(0),
             indexing_buffer_bytes: indexing_buffer_bytes.max(1024 * 1024),
             write_budget: quorix_index::NodeWriteBudget::new(
                 indexing_buffer_bytes.max(1024 * 1024),
@@ -8984,6 +9004,7 @@ impl SingleNodeEngine {
             return self.get_limited_doc(&shard.name, id, &sec);
         }
         shard.stats.on_get(doc.is_some(), started.elapsed());
+        self.pools().pool(PoolKind::Get).note_inline();
         Ok(doc)
     }
 
@@ -9366,6 +9387,13 @@ impl SingleNodeEngine {
         cache.insert(key, value);
     }
 
+    pub(crate) fn request_cache_bytes_of(&self, uuid: IndexUuid) -> u64 {
+        self.request_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .bytes_of(uuid)
+    }
+
     pub(crate) fn clear_request_cache(&self) {
         let mut cache = self
             .request_cache
@@ -9696,6 +9724,10 @@ impl SingleNodeEngine {
             shard
                 .stats
                 .on_search(took, result.is_err(), fetched, &scope.stats_groups);
+        }
+        let search_pool = self.pools().pool(PoolKind::Search);
+        for _ in &scope.snapshot.shards {
+            search_pool.note_inline();
         }
         result
     }

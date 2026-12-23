@@ -107,6 +107,7 @@ impl SmHost for LiveSmHost {
         indices: &str,
         include_global_state: bool,
     ) -> Result<(), String> {
+        crate::job_user::check_cluster(&self.engine, "cluster:admin/snapshot/create")?;
         create_snapshot(
             &self.engine,
             repository,
@@ -117,6 +118,7 @@ impl SmHost for LiveSmHost {
     }
 
     fn list_snapshots(&self, repository: &str) -> Result<Vec<SmSnapshotInfo>, String> {
+        crate::job_user::check_cluster(&self.engine, "cluster:admin/snapshot/get")?;
         let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
         let manifests = handle
             .block_on(
@@ -136,6 +138,7 @@ impl SmHost for LiveSmHost {
     }
 
     fn delete_snapshots(&self, repository: &str, names: &[String]) -> Result<(), String> {
+        crate::job_user::check_cluster(&self.engine, "cluster:admin/snapshot/delete")?;
         let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
         for name in names {
             handle

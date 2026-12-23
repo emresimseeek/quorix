@@ -22,4 +22,4 @@ pub use policy::{
     cron_matches_utc, cron_next_after_ms, format_duration_ms, format_size_bytes, glob_matches,
     parse_duration_ms, parse_size_bytes,
 };
-pub use router::{ISM_API_OPERATIONS, IsmPluginRouter};
+pub use router::{ISM_API_OPERATIONS, IsmPluginRouter, MANAGED_INDEX_ACTION};

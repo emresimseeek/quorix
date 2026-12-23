@@ -578,6 +578,11 @@ impl BoundedCpuPool {
         }
     }
 
+    /// Counts a task that ran on the thread of its caller instead of a worker of the pool.
+    pub fn note_inline(&self) {
+        self.shared.completed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Attempts to enqueue a fire-and-forget task without blocking the caller.
     ///
     /// Immediately rejects with HTTP `429 rejected_execution_exception` if the bounded queue
@@ -866,6 +871,15 @@ mod tests {
         assert_eq!(stats.completed, 1);
         assert!(!stats.to_string().is_empty());
         assert!(!format!("{pool:?}").is_empty());
+    }
+
+    #[test]
+    fn inline_tasks_count_as_completed() {
+        let pool = BoundedCpuPool::new(PoolKind::Get, PoolConfig::new(1, 2).expect("config"))
+            .expect("spawn get pool");
+        pool.note_inline();
+        pool.note_inline();
+        assert_eq!(pool.stats().completed, 2);
     }
 
     #[cfg(not(miri))]

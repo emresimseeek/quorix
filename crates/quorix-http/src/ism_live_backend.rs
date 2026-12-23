@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use quorix_common::{AliasAction, IndexSettingsUpdate, QuorixClock, SystemClock};
+use quorix_common::{AliasAction, IndexSettingsUpdate, QuorixClock, SecurityContext, SystemClock};
 use quorix_index::RolloverConditions;
 use quorix_plugins::scheduler::InMemoryJobLockStore;
 use quorix_plugins::{
@@ -16,6 +16,9 @@ use quorix_plugins::{
 
 use crate::engine::SingleNodeEngine;
 use crate::indices_ops::{has_index_block, is_index_closed};
+use crate::job_user::check_index;
+
+const SETTINGS_UPDATE: &str = "indices:admin/settings/update";
 
 /// Adjustable clock used by the live ISM engine so tests can deterministically advance time.
 #[derive(Debug)]
@@ -272,7 +275,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
                 .data_stream_owning_backing_index(&target)
                 .map(|stream| stream.name.clone()),
             created_at_ms,
-            rollover_age_ms: crate::rollover_info::rolled_over_at_ms(&meta)
+            rollover_age_ms: crate::rollover_info::oldest_rollover_ms(&meta)
                 .map(|at| self.clock.now_unix_ms().saturating_sub(at)),
         })
     }
@@ -287,6 +290,8 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| RolloverCasConflict::BackendError {
                 reason: "live ISM backend is not bound to an engine".to_owned(),
             })?;
+        check_index(&engine, "indices:admin/rollover", alias_or_index)
+            .map_err(|reason| RolloverCasConflict::BackendError { reason })?;
         let _rollover_guard = self
             .rollover_lock
             .lock()
@@ -388,6 +393,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, SETTINGS_UPDATE, &target)?;
         let update = if read_only {
             IndexSettingsUpdate::default().set_extra("index.blocks.write", "true")
         } else {
@@ -405,6 +411,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, SETTINGS_UPDATE, &target)?;
         engine
             .update_settings(
                 &target,
@@ -420,6 +427,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, "indices:admin/forcemerge", &target)?;
         crate::job_access::force_merge(&engine, &target, max_num_segments)
     }
 
@@ -435,6 +443,8 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .index_by_name(&target)
             .cloned()
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, "indices:admin/resize", &target)?;
+        check_index(&engine, SETTINGS_UPDATE, &target)?;
         let template = request
             .target_index_name_template
             .as_deref()
@@ -462,6 +472,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         if engine.exists_index(&new_name) {
             return Ok(new_name);
         }
+        check_index(&engine, "indices:admin/create", &new_name)?;
         engine
             .update_settings(
                 &target,
@@ -472,9 +483,14 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             "{{\"settings\":{{\"index.number_of_shards\":{shards},\"index.number_of_replicas\":{}}}}}",
             meta.settings.number_of_replicas
         );
-        engine
-            .shrink_index(&target, &new_name, body.as_bytes())
-            .map_err(|err| err.to_string())?;
+        if crate::job_access::is_local(&engine, &target, crate::job_access::Access::Write) {
+            engine
+                .shrink_index(&target, &new_name, body.as_bytes())
+                .map_err(|err| err.to_string())?;
+        } else {
+            // The copies sit on other nodes: the node of the primary shrinks the index.
+            crate::job_access::shrink_remote(&engine, &target, &new_name, &body)?;
+        }
         Ok(new_name)
     }
 
@@ -482,6 +498,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let engine = self
             .engine()
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        crate::job_user::check_cluster(&engine, "cluster:admin/snapshot/create")?;
         crate::ism_jobs::create_snapshot(&engine, repository, snapshot, index, false)
     }
 
@@ -507,6 +524,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, SETTINGS_UPDATE, &target)?;
         let mut update = IndexSettingsUpdate::default();
         for (kind, values) in [
             ("require", &allocation.require),
@@ -529,6 +547,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, SETTINGS_UPDATE, &target)?;
         engine
             .update_settings(
                 &target,
@@ -544,6 +563,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, "indices:admin/aliases", &target)?;
         let mut actions = Vec::new();
         for op in ops {
             for alias in &op.aliases {
@@ -583,6 +603,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, "indices:admin/open", &target)?;
         engine.open_index(&target).map_err(|err| err.to_string())
     }
 
@@ -592,6 +613,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, "indices:admin/close", &target)?;
         engine.close_index(&target).map_err(|err| err.to_string())
     }
 
@@ -601,6 +623,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
+        check_index(&engine, "indices:admin/delete", &target)?;
         engine.delete_index(&target).map_err(|err| err.to_string())
     }
 
@@ -608,6 +631,8 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let engine = self
             .engine()
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        check_index(&engine, "indices:admin/aliases", old_index)?;
+        check_index(&engine, "indices:admin/aliases", new_index)?;
         let state = engine.metadata_store().current_state();
         let aliases = state.aliases_for_index(old_index);
         if aliases.is_empty() {
@@ -633,6 +658,44 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         engine
             .update_aliases(actions)
             .map_err(|err| err.to_string())
+    }
+
+    fn rollover_age_for_alias_ms(&self, index: &str, alias: &str) -> Option<u64> {
+        let engine = self.engine()?;
+        let state = engine.metadata_store().current_state();
+        let meta = state.index_by_name(index)?;
+        crate::rollover_info::rolled_over_from_ms(meta, alias)
+            .map(|at| self.clock.now_unix_ms().saturating_sub(at))
+    }
+
+    fn creation_time_ms(&self, index: &str) -> Option<u64> {
+        let engine = self.engine()?;
+        if !engine.exists_index(index) {
+            return None;
+        }
+        Some(
+            engine
+                .shard(index)
+                .map(|shard| shard.created_at_ms)
+                .ok()
+                .or_else(|| crate::job_access::created_at_ms(&engine, index))
+                .unwrap_or(0),
+        )
+    }
+
+    fn may_manage(&self, sec: &SecurityContext, index: &str) -> bool {
+        let Some(engine) = self.engine() else {
+            return false;
+        };
+        let names = engine.access_names(index);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        sec.allows_index(quorix_plugins::MANAGED_INDEX_ACTION, &names)
+    }
+
+    fn user_may_manage(&self, user: &quorix_plugins::JobUser, index: &str) -> bool {
+        self.engine().is_some_and(|engine| {
+            crate::job_user::may_index(&engine, user, quorix_plugins::MANAGED_INDEX_ACTION, index)
+        })
     }
 
     fn list_indices(&self) -> Vec<String> {

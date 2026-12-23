@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use quorix_common::{NodeId, QuorixClock, QuorixError, QuorixResult, SystemClock};
+use quorix_common::{NodeId, QuorixClock, QuorixError, QuorixResult, SecurityContext, SystemClock};
+
+use crate::job_user::{JobUser, act_as};
 
 use super::json::{JsonValue, parse_json};
 use super::policy::{AliasOp, IsmAction, IsmPolicy};
@@ -424,6 +426,32 @@ pub trait IsmClusterBackend: Send + Sync {
     /// Lists candidate concrete index names for `ism_template` auto-attachment.
     fn list_indices(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// When `index` was created, in milliseconds since the epoch; `None` when it does not exist
+    /// (any more). Cheap: no statistics are read, so it is safe for indices that sit on other
+    /// nodes.
+    fn creation_time_ms(&self, index: &str) -> Option<u64> {
+        self.metrics(index)
+            .filter(|metrics| !metrics.deleted)
+            .map(|metrics| metrics.created_at_ms)
+    }
+
+    /// How long ago `index` rolled over away from `alias`; `None` when it never did. A rollover
+    /// of another alias does not count.
+    fn rollover_age_for_alias_ms(&self, index: &str, _alias: &str) -> Option<u64> {
+        self.metrics(index)
+            .and_then(|metrics| metrics.rollover_age_ms)
+    }
+
+    /// Whether the requester `sec` may manage `index` with a policy.
+    fn may_manage(&self, _sec: &SecurityContext, _index: &str) -> bool {
+        true
+    }
+
+    /// Whether `user`, who owns a policy, may manage `index` with it.
+    fn user_may_manage(&self, _user: &JobUser, _index: &str) -> bool {
+        true
     }
 }
 
@@ -1160,6 +1188,8 @@ struct ManagedIndex {
     step_start_time_ms: Option<u64>,
     rolled_over_to: Option<String>,
     rollover_expected_generation: Option<u64>,
+    /// The user whose rights every action of the job runs with.
+    user: Option<JobUser>,
     rt: runner::RunMeta,
 }
 
@@ -1193,6 +1223,9 @@ impl ManagedIndex {
             "rollover_expected_generation",
             opt_u64(self.rollover_expected_generation),
         );
+        if let Some(user) = &self.user {
+            o.insert("user", JsonValue::string(user.to_text()));
+        }
         o.insert("rt", self.rt.to_json());
         o
     }
@@ -1221,6 +1254,7 @@ impl ManagedIndex {
             step_start_time_ms: v.get_u64("step_start_time_ms"),
             rolled_over_to: opt_str("rolled_over_to"),
             rollover_expected_generation: v.get_u64("rollover_expected_generation"),
+            user: v.get_str("user").and_then(JobUser::from_text),
             rt: v
                 .get("rt")
                 .map(runner::RunMeta::from_json)
@@ -1252,6 +1286,7 @@ impl ManagedIndex {
             step_start_time_ms: None,
             rolled_over_to: None,
             rollover_expected_generation: None,
+            user: None,
             rt: runner::RunMeta::at_attach(now_ms),
         }
     }
@@ -1260,6 +1295,8 @@ impl ManagedIndex {
 #[derive(Default)]
 struct EngineState {
     policies: BTreeMap<String, IsmPolicy>,
+    /// The user who created or last changed each policy.
+    policy_users: BTreeMap<String, JobUser>,
     managed: BTreeMap<String, ManagedIndex>,
     analyzer_refresh_counts: BTreeMap<String, u64>,
     /// Last job the runner served; the next round starts after it.
@@ -1408,6 +1445,9 @@ impl IsmEngine {
             entry.insert("seq_no", JsonValue::u64(policy.seq_no));
             entry.insert("primary_term", JsonValue::u64(policy.primary_term));
             entry.insert("policy", policy.to_policy_json());
+            if let Some(user) = state.policy_users.get(&policy.policy_id) {
+                entry.insert("user", JsonValue::string(user.to_text()));
+            }
             policies.push(entry);
         }
         let managed: Vec<JsonValue> = state.managed.values().map(ManagedIndex::to_json).collect();
@@ -1422,6 +1462,7 @@ impl IsmEngine {
     pub fn import_state(&self, raw: &str) -> Result<(), String> {
         let root = parse_json(raw)?;
         let mut policies = BTreeMap::new();
+        let mut policy_users = BTreeMap::new();
         for entry in root
             .get("policies")
             .and_then(JsonValue::as_array)
@@ -1431,6 +1472,9 @@ impl IsmEngine {
             let mut policy = IsmPolicy::from_json_with_id(doc, None, 0)?;
             policy.seq_no = entry.get_u64("seq_no").unwrap_or(0);
             policy.primary_term = entry.get_u64("primary_term").unwrap_or(1);
+            if let Some(user) = entry.get_str("user").and_then(JobUser::from_text) {
+                policy_users.insert(policy.policy_id.clone(), user);
+            }
             policies.insert(policy.policy_id.clone(), policy);
         }
         let mut managed = BTreeMap::new();
@@ -1444,6 +1488,7 @@ impl IsmEngine {
         }
         let mut state = self.lock_state();
         state.policies = policies;
+        state.policy_users = policy_users;
         state.managed = managed;
         Ok(())
     }
@@ -1509,9 +1554,26 @@ impl IsmEngine {
     pub fn put_policy(
         &self,
         id: &str,
+        policy: IsmPolicy,
+        if_seq_no: Option<u64>,
+        if_primary_term: Option<u64>,
+    ) -> QuorixResult<PutPolicyResult> {
+        self.put_policy_as(id, policy, if_seq_no, if_primary_term, None)
+    }
+
+    /// Like [`Self::put_policy`]; `user` is stored with the policy, and the jobs that it attaches
+    /// through an `ism_template` run with the rights of that user.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::put_policy`].
+    pub fn put_policy_as(
+        &self,
+        id: &str,
         mut policy: IsmPolicy,
         if_seq_no: Option<u64>,
         if_primary_term: Option<u64>,
+        user: Option<JobUser>,
     ) -> QuorixResult<PutPolicyResult> {
         let mut state = self.lock_state();
         let now = self.clock.now_unix_ms();
@@ -1561,7 +1623,17 @@ impl IsmEngine {
         }
         policy.last_updated_time_ms = now;
         state.policies.insert(id.to_owned(), policy.clone());
-        self.auto_attach_locked(&mut state, now);
+        match user {
+            Some(user) => {
+                state.policy_users.insert(id.to_owned(), user);
+            }
+            None => {
+                state.policy_users.remove(id);
+            }
+        }
+        if !self.is_native() {
+            self.auto_attach_locked(&mut state, now);
+        }
         Ok(PutPolicyResult { policy, created })
     }
 
@@ -1624,12 +1696,26 @@ impl IsmEngine {
             });
         }
         state.policies.remove(id);
+        state.policy_users.remove(id);
         Ok(existing)
     }
 
     /// Attaches `policy_id` to `indices`.
     #[must_use]
     pub fn attach_policy(&self, indices: &[String], policy_id: &str) -> BatchResult {
+        self.attach_policy_as(indices, policy_id, None)
+    }
+
+    /// Like [`Self::attach_policy`] for a request of `requester`: indices that the requester may
+    /// not manage are left out, and the actions of the jobs run with the rights of the requester.
+    #[must_use]
+    pub fn attach_policy_as(
+        &self,
+        indices: &[String],
+        policy_id: &str,
+        requester: Option<&SecurityContext>,
+    ) -> BatchResult {
+        let user = requester.and_then(JobUser::of);
         let mut state = self.lock_state();
         let mut result = BatchResult::default();
         let Some(policy) = state.policies.get(policy_id).cloned() else {
@@ -1643,6 +1729,11 @@ impl IsmEngine {
         };
         let now = self.clock.now_unix_ms();
         for index in indices {
+            if let Some(sec) = requester
+                && !self.backend.may_manage(sec, index)
+            {
+                continue;
+            }
             let Some(metrics) = self.backend.metrics(index) else {
                 result.push_failure(index.clone(), "index not found");
                 continue;
@@ -1677,16 +1768,15 @@ impl IsmEngine {
                 );
                 continue;
             }
-            state.managed.insert(
+            let mut job = ManagedIndex::new(
                 index.clone(),
-                ManagedIndex::new(
-                    index.clone(),
-                    target,
-                    policy_id.to_owned(),
-                    policy.default_state.clone(),
-                    now,
-                ),
+                target,
+                policy_id.to_owned(),
+                policy.default_state.clone(),
+                now,
             );
+            job.user.clone_from(&user);
+            state.managed.insert(index.clone(), job);
             result.updated_indices += 1;
         }
         result
@@ -1710,6 +1800,19 @@ impl IsmEngine {
     /// Changes the policy (and optionally state) for `indices`.
     #[must_use]
     pub fn change_policy(&self, indices: &[String], request: &ChangePolicyRequest) -> BatchResult {
+        self.change_policy_as(indices, request, None)
+    }
+
+    /// Like [`Self::change_policy`] for a request of `requester`, whose rights the jobs run with
+    /// from then on.
+    #[must_use]
+    pub fn change_policy_as(
+        &self,
+        indices: &[String],
+        request: &ChangePolicyRequest,
+        requester: Option<&SecurityContext>,
+    ) -> BatchResult {
+        let user = requester.and_then(JobUser::of);
         let mut result = BatchResult::default();
         let now = self.clock.now_unix_ms();
         {
@@ -1758,6 +1861,7 @@ impl IsmEngine {
                     target_policy.default_state.clone()
                 };
                 let mut updated = managed;
+                updated.user.clone_from(&user);
                 updated.policy_id = request.policy_id.clone();
                 updated.current_state = next_state;
                 updated.action_index = 0;
@@ -1777,7 +1881,7 @@ impl IsmEngine {
                 result.updated_indices += 1;
             }
         }
-        if request.immediate && result.updated_indices > 0 {
+        if request.immediate && result.updated_indices > 0 && !self.is_native() {
             let _ = self.tick_at(now);
         }
         result
@@ -1847,25 +1951,37 @@ impl IsmEngine {
             .unwrap_or(0)
     }
 
-    fn choose_template(state: &EngineState, index_name: &str) -> Option<(String, String)> {
-        let mut best: Option<(u32, String, String)> = None;
+    /// The policy an `ism_template` picks for `index_name`: the highest priority first, and a
+    /// policy whose user may not manage the index is passed over.
+    fn choose_template(
+        &self,
+        state: &EngineState,
+        index_name: &str,
+    ) -> Option<(String, String, Option<JobUser>)> {
+        let mut found: Vec<(u32, &String, &IsmPolicy)> = Vec::new();
         for (policy_id, policy) in &state.policies {
-            for template in &policy.ism_template {
-                if template.matches(index_name) {
-                    let replace = best
-                        .as_ref()
-                        .is_none_or(|(priority, _, _)| template.priority > *priority);
-                    if replace {
-                        best = Some((
-                            template.priority,
-                            policy_id.clone(),
-                            policy.default_state.clone(),
-                        ));
-                    }
-                }
+            let best = policy
+                .ism_template
+                .iter()
+                .filter(|template| template.matches(index_name))
+                .map(|template| template.priority)
+                .max();
+            if let Some(priority) = best {
+                found.push((priority, policy_id, policy));
             }
         }
-        best.map(|(_, policy_id, default_state)| (policy_id, default_state))
+        found.sort_by_key(|a| std::cmp::Reverse(a.0));
+        found.into_iter().find_map(|(_, policy_id, policy)| {
+            let user = state.policy_users.get(policy_id);
+            if user.is_some_and(|user| !self.backend.user_may_manage(user, index_name)) {
+                return None;
+            }
+            Some((
+                policy_id.clone(),
+                policy.default_state.clone(),
+                user.cloned(),
+            ))
+        })
     }
 
     fn auto_attach_locked(&self, state: &mut EngineState, now_ms: u64) -> usize {
@@ -1884,19 +2000,21 @@ impl IsmEngine {
             {
                 continue;
             }
-            let Some(metrics) = self.backend.metrics(&index) else {
-                continue;
-            };
-            if metrics.deleted {
+            if self.backend.creation_time_ms(&index).is_none() {
                 continue;
             }
-            let Some((policy_id, default_state)) = Self::choose_template(state, &index) else {
+            let Some((policy_id, default_state, user)) = self.choose_template(state, &index) else {
                 continue;
             };
-            state.managed.insert(
+            let mut job = ManagedIndex::new(
                 index.clone(),
-                ManagedIndex::new(index.clone(), index, policy_id, default_state, now_ms),
+                index.clone(),
+                policy_id,
+                default_state,
+                now_ms,
             );
+            job.user = user;
+            state.managed.insert(index, job);
             attached += 1;
         }
         attached
@@ -1923,6 +2041,7 @@ impl IsmEngine {
             let Some(mut managed) = state.managed.remove(&key) else {
                 continue;
             };
+            let _acting = act_as(managed.user.as_ref());
             let Some(policy) = state.policies.get(&managed.policy_id).cloned() else {
                 managed.failed = true;
                 managed.failure_reason =
@@ -1986,13 +2105,15 @@ impl IsmEngine {
                             managed.action_start_time_ms = None;
                             managed.step = None;
                             managed.step_start_time_ms = None;
-                            extras.push(ManagedIndex::new(
+                            let mut next = ManagedIndex::new(
                                 outcome.new_index.clone(),
                                 outcome.new_index.clone(),
                                 managed.policy_id.clone(),
                                 policy.default_state.clone(),
                                 now_ms,
-                            ));
+                            );
+                            next.user.clone_from(&managed.user);
+                            extras.push(next);
                         } else {
                             let mut old_entry = managed.clone();
                             old_entry.index_name = outcome.old_index.clone();
@@ -2435,20 +2556,20 @@ impl IsmEngine {
         if state.managed.contains_key(index_name) {
             return false;
         }
-        let Some((policy_id, default_state)) = Self::choose_template(&state, index_name) else {
+        let Some((policy_id, default_state, user)) = self.choose_template(&state, index_name)
+        else {
             return false;
         };
         let now = self.clock.now_unix_ms();
-        state.managed.insert(
+        let mut job = ManagedIndex::new(
             index_name.to_owned(),
-            ManagedIndex::new(
-                index_name.to_owned(),
-                index_name.to_owned(),
-                policy_id,
-                default_state,
-                now,
-            ),
+            index_name.to_owned(),
+            policy_id,
+            default_state,
+            now,
         );
+        job.user = user;
+        state.managed.insert(index_name.to_owned(), job);
         true
     }
 }

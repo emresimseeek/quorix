@@ -283,6 +283,7 @@ enum AlertingOp {
     DeleteMonitor(String),
     SearchMonitors,
     DryRunMonitor(String),
+    ExecuteInline,
     ExecuteMonitor(String),
     AcknowledgeMonitorAlerts(String),
     ListMonitorAlerts,
@@ -350,6 +351,7 @@ impl AlertingPluginRouter {
             AlertingOp::DeleteMonitor(id) => self.handle_delete_monitor(&id, &req, sec),
             AlertingOp::SearchMonitors => self.handle_search_monitors(&req),
             AlertingOp::DryRunMonitor(id) => self.handle_dry_run_monitor(&id, &req, sec),
+            AlertingOp::ExecuteInline => self.handle_execute_inline(&req, sec),
             AlertingOp::ExecuteMonitor(id) => self.handle_execute_monitor(&id, &req, sec),
             AlertingOp::AcknowledgeMonitorAlerts(id) => {
                 self.handle_acknowledge_alerts(Some(&id), None, &req)
@@ -609,6 +611,26 @@ impl AlertingPluginRouter {
             "resource_not_found_exception",
             &format!("monitor [{id}] not found"),
         )
+    }
+
+    /// `POST /monitors/_execute`: runs the monitor in the body once without storing it.
+    fn handle_execute_inline(&self, req: &PluginRequest, sec: &SecurityContext) -> PluginResponse {
+        let body = match parse_json_body(&req.body) {
+            Ok(value) => value,
+            Err(reason) => return error_response(400, "parsing_exception", &reason),
+        };
+        if body
+            .as_object()
+            .is_none_or(|members| !members.contains_key("name"))
+        {
+            return alerting_error("Monitor name is null");
+        }
+        let now = self.engine.clock_now_ms();
+        let monitor = match Monitor::from_request(None, &body, sec, now) {
+            Ok(monitor) => monitor,
+            Err(reason) => return error_response(400, "parsing_exception", &reason),
+        };
+        json_response(200, &self.engine.dry_run_inline_json(&monitor))
     }
 
     fn handle_execute_monitor(
@@ -1338,6 +1360,7 @@ fn parse_operation(
         ("DELETE", ["monitors"]) => AlertingOp::DeleteAllMonitors,
         ("GET" | "POST", ["monitors", "_search"]) => AlertingOp::SearchMonitors,
         ("GET", ["monitors", "alerts"]) => AlertingOp::ListMonitorAlerts,
+        ("POST", ["monitors", "_execute"]) => AlertingOp::ExecuteInline,
         ("POST", ["monitors", "_execute", _]) => AlertingOp::DryRunMonitor(param("monitor_id", 2)),
         ("POST", ["monitors", _, "_execute"]) => AlertingOp::ExecuteMonitor(param("monitor_id", 1)),
         ("POST", ["monitors", _, "_acknowledge", "alerts"]) => {
@@ -1440,6 +1463,28 @@ fn parse_operation(
         }
     };
     Ok(op)
+}
+
+/// The error of the alerting plugin for a monitor that cannot be parsed.
+fn alerting_error(reason: &str) -> PluginResponse {
+    let mut cause = JsonValue::object();
+    cause.insert("type", JsonValue::string("alerting_exception"));
+    cause.insert("reason", JsonValue::string(reason));
+    let mut caused_by = JsonValue::object();
+    caused_by.insert("type", JsonValue::string("exception"));
+    caused_by.insert(
+        "reason",
+        JsonValue::string(format!("java.lang.IllegalArgumentException: {reason}")),
+    );
+    let mut error = JsonValue::object();
+    error.insert("root_cause", JsonValue::Array(vec![cause]));
+    error.insert("type", JsonValue::string("alerting_exception"));
+    error.insert("reason", JsonValue::string(reason));
+    error.insert("caused_by", caused_by);
+    let mut body = JsonValue::object();
+    body.insert("error", error);
+    body.insert("status", JsonValue::u64(400));
+    json_response(400, &body)
 }
 
 fn json_response(status: u16, value: &JsonValue) -> PluginResponse {

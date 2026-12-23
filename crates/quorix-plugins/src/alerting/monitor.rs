@@ -44,7 +44,9 @@ impl MonitorType {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "query_level_monitor" | "query_level" | "query" => Some(Self::QueryLevel),
+            "query_level_monitor" | "cluster_metrics_monitor" | "query_level" | "query" => {
+                Some(Self::QueryLevel)
+            }
             "bucket_level_monitor" | "bucket_level" | "bucket" => Some(Self::BucketLevel),
             "doc_level_monitor" | "document_level_monitor" | "document_level" | "document" => {
                 Some(Self::DocumentLevel)

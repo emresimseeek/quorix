@@ -187,6 +187,8 @@ pub struct SmExtra {
     pub indices_raw: String,
     /// `snapshot_config.include_global_state` (default `true`).
     pub include_global_state: Option<bool>,
+    /// The user who created or last changed the policy; the workflows run with their rights.
+    pub user: Option<crate::job_user::JobUser>,
 }
 
 /// Snapshot Management policy definition.
@@ -297,6 +299,7 @@ impl SmPolicy {
             include_global_state: snap_cfg
                 .and_then(|c| c.get("include_global_state"))
                 .and_then(SnapJson::as_bool),
+            user: None,
         };
 
         let del_cond = val.get("deletion").and_then(|d| d.get("condition"));
@@ -883,6 +886,16 @@ impl SmEngine {
     /// Dispatches an HTTP-agnostic `/_plugins/_sm/*` request.
     #[must_use]
     pub fn handle_request(&self, req: &PluginRequest) -> PluginResponse {
+        self.handle_request_as(req, None)
+    }
+
+    /// Like [`Self::handle_request`]; a policy that the request writes keeps `user`.
+    #[must_use]
+    pub fn handle_request_as(
+        &self,
+        req: &PluginRequest,
+        user: Option<crate::job_user::JobUser>,
+    ) -> PluginResponse {
         let method = req.method.to_ascii_uppercase();
         let path = req.path.trim_end_matches('/');
         let now = self.clock.now_unix_ms();
@@ -944,7 +957,10 @@ impl SmEngine {
                         Err(e) => sm_error_response(&e),
                     },
                     "POST" => match SmPolicy::from_json(name, &req.body, now) {
-                        Ok(policy) => match self.create_policy(policy) {
+                        Ok(mut policy) => match self.create_policy({
+                            policy.extra.user = user;
+                            policy
+                        }) {
                             Ok(created) => {
                                 PluginResponse::json(201, created.to_json().into_bytes())
                             }
@@ -953,7 +969,8 @@ impl SmEngine {
                         Err(msg) => sm_error_response(&SmError::Invalid(msg)),
                     },
                     "PUT" => match SmPolicy::from_json(name, &req.body, now) {
-                        Ok(policy) => {
+                        Ok(mut policy) => {
+                            policy.extra.user = user;
                             let updated = self.put_policy(policy);
                             PluginResponse::json(200, updated.to_json().into_bytes())
                         }

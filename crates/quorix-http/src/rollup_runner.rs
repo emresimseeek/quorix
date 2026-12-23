@@ -109,7 +109,7 @@ fn run_job(
         engine,
         &job.creator,
         &job.target_index,
-        &layout::target_index_body(job)["mappings"],
+        &layout::target_index_body(job),
     )?;
     let rounding = date_dimension(job).and_then(Rounding::of);
     let date_field = layout::date_source_field(job).map(str::to_owned);

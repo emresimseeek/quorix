@@ -330,6 +330,8 @@ impl SmEngine {
             };
             (rec.policy.clone(), rec.rt.clone(), rec.history.clone())
         };
+        // Both workflows run with the rights of the user of the policy.
+        let _acting = crate::job_user::act_as(policy.extra.user.as_ref());
         let before = (
             rt.creation.trigger_ms,
             rt.creation.retries,
@@ -601,6 +603,7 @@ impl SmEngine {
                     .and_then(|v| v.get("sm_policy").cloned())
                     .unwrap_or_default();
                 serde_json::json!({
+                    "user": rec.policy.extra.user.as_ref().map(crate::job_user::JobUser::to_value),
                     "name": rec.policy.name,
                     "seq_no": rec.policy.seq_no,
                     "primary_term": rec.policy.primary_term,
@@ -641,6 +644,7 @@ impl SmEngine {
             policy.primary_term = item["primary_term"].as_u64().unwrap_or(1);
             policy.last_updated_time_ms = item["last_updated"].as_u64().unwrap_or(0);
             policy.extra.enabled_time_ms = item["enabled_time"].as_u64().unwrap_or(0);
+            policy.extra.user = crate::job_user::JobUser::from_value(&item["user"]);
             if let Some(prefix) = item["prefix"].as_str() {
                 prefix.clone_into(&mut policy.snapshot_prefix);
             }

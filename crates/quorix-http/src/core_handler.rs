@@ -1846,6 +1846,7 @@ impl SearchRun<'_> {
         result.failures = failures;
         result.shards_total = started_with;
         let scope = &kept_scope;
+        let fetch_started = std::time::Instant::now();
         let run = SearchRun { scope, ..*self };
         let last_sort_values = result.response.hits.last().map(|h| h.sort.clone());
         for hit in &mut result.response.hits {
@@ -1957,6 +1958,12 @@ impl SearchRun<'_> {
             .stored_fields
             .as_deref()
             .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_");
+        if hit_count > 0 {
+            let took = fetch_started.elapsed();
+            for shard in &scope.snapshot.shards {
+                shard.stats.on_fetch(took, &scope.stats_groups);
+            }
+        }
         Ok(SearchPage {
             result,
             last_sort_values,
@@ -2628,6 +2635,9 @@ pub(crate) fn run_search(
         && active_pipeline.is_none()
         && status.is_none()
         && !body_has_dynamic_token
+        // The answer of a rollup search is repaired after the search; the body that the cache
+        // would key on is the rewritten one, which several searches share.
+        && rollup.body.is_none()
         && sec.dls.is_unrestricted()
         && sec.fls.is_unrestricted()
         && sec.masking.is_empty();

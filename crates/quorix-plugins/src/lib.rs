@@ -4,6 +4,7 @@
 
 #[cfg(any(feature = "plugin-alerting", feature = "plugin-rollups"))]
 mod creator_state;
+pub mod job_user;
 pub mod router;
 pub mod scheduler;
 pub mod snapshot;
@@ -61,6 +62,8 @@ pub use alerting::{
 };
 
 #[cfg(feature = "plugin-ism")]
+pub use ism::MANAGED_INDEX_ACTION;
+#[cfg(feature = "plugin-ism")]
 pub use ism::{
     ActionBackoff, ActionOptions, AliasOp, AllocationSettings, BatchResult, ChangePolicyRequest,
     CronCondition, DEFAULT_ISM_SCHEMA_VERSION, FailedIndex, ISM_API_OPERATIONS, InMemoryIndexState,
@@ -72,6 +75,7 @@ pub use ism::{
     parse_duration_ms, parse_json, parse_json_body, parse_policy_json, parse_size_bytes,
     policy_ids, rollover_job_id,
 };
+pub use job_user::{ActingGuard, JobUser, act_as, acting_user};
 
 #[cfg(feature = "plugin-alerting")]
 pub use notifications::{

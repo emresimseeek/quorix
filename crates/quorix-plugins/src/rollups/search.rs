@@ -47,6 +47,18 @@ pub struct SearchPlan {
     /// Histograms that the search wants ordered by document count; `true` is ascending. The
     /// engine cannot order them by a sub-aggregation, so the answer is sorted afterwards.
     pub count_order: BTreeMap<String, bool>,
+    /// Bucket aggregations with a `min_doc_count` above one. The rollup documents are fewer than
+    /// the original ones, so the minimum applies to the repaired counts after the search.
+    pub min_doc_count: BTreeMap<String, u64>,
+}
+
+/// The source fields of the terms dimensions of `job`.
+fn job_terms(job: &RollupJob) -> Vec<String> {
+    job.dimensions
+        .iter()
+        .filter(|dimension| matches!(dimension, RollupDimension::Terms { .. }))
+        .map(|dimension| dimension.source_field().to_owned())
+        .collect()
 }
 
 fn job_uses(job: &RollupJob) -> Vec<FieldUse> {
@@ -101,7 +113,7 @@ fn each_clause<'a>(
     }
 }
 
-fn query_uses(query: &Value, out: &mut Vec<FieldUse>) -> Result<(), String> {
+fn query_uses(query: &Value, terms: &[String], out: &mut Vec<FieldUse>) -> Result<(), String> {
     let Some((name, inner)) = single_entry(query) else {
         return Ok(());
     };
@@ -131,28 +143,46 @@ fn query_uses(query: &Value, out: &mut Vec<FieldUse>) -> Result<(), String> {
             }
         }
         "match_all" => {}
+        "query_string" => {
+            let fields = super::query_string::used_fields(inner, terms);
+            if fields.is_empty() {
+                return Err(
+                    "Can't parse query_string query without sourceIndex mappings!".to_owned(),
+                );
+            }
+            for field in fields {
+                push_use(
+                    out,
+                    FieldUse {
+                        metric: false,
+                        field,
+                        kind: "terms".to_owned(),
+                    },
+                );
+            }
+        }
         "bool" => {
             for part in ["must", "must_not", "should", "filter"] {
                 if let Some(clauses) = inner.get(part) {
-                    each_clause(clauses, |clause| query_uses(clause, out))?;
+                    each_clause(clauses, |clause| query_uses(clause, terms, out))?;
                 }
             }
         }
         "boosting" => {
             for part in ["positive", "negative"] {
                 if let Some(clause) = inner.get(part) {
-                    query_uses(clause, out)?;
+                    query_uses(clause, terms, out)?;
                 }
             }
         }
         "constant_score" => {
             if let Some(clause) = inner.get("filter") {
-                query_uses(clause, out)?;
+                query_uses(clause, terms, out)?;
             }
         }
         "dis_max" => {
             if let Some(clauses) = inner.get("queries") {
-                each_clause(clauses, |clause| query_uses(clause, out))?;
+                each_clause(clauses, |clause| query_uses(clause, terms, out))?;
             }
         }
         "match_phrase" => {
@@ -356,6 +386,7 @@ fn rewrite_query(query: &Value, job: &RollupJob) -> Value {
     let rewritten = match name.as_str() {
         "term" | "terms" | "match_phrase" => renamed("terms"),
         "range" => renamed(UNKNOWN),
+        "query_string" => super::query_string::rewrite(inner, job, &job_terms(job)),
         "bool" => {
             let mut out = inner.as_object().cloned().unwrap_or_default();
             for part in ["must", "must_not", "should", "filter"] {
@@ -453,6 +484,18 @@ fn rewrite_order(
     }
 }
 
+/// Takes a `min_doc_count` above one out of the parameters: it is applied to the counts of the
+/// original documents after the search.
+fn defer_min_doc_count(params: &mut Map<String, Value>, name: &str, plan: &mut SearchPlan) {
+    let Some(minimum) = params.get("min_doc_count").and_then(Value::as_u64) else {
+        return;
+    };
+    if minimum > 1 {
+        params.insert("min_doc_count".to_owned(), json!(1));
+        plan.min_doc_count.insert(name.to_owned(), minimum);
+    }
+}
+
 fn rewrite_aggs(
     aggs: &Map<String, Value>,
     job: &RollupJob,
@@ -489,6 +532,7 @@ fn rewrite_aggs(
                     json!(dimension_target(job, &field, kind)),
                 );
                 rewrite_order(&mut params, kind, name, &hidden_docs, plan);
+                defer_min_doc_count(&mut params, name, plan);
                 rewritten.insert(kind.to_owned(), Value::Object(params));
             }
             "date_histogram" => {
@@ -508,6 +552,7 @@ fn rewrite_aggs(
                 params.remove("timezone");
                 params.insert("time_zone".to_owned(), json!(zone));
                 rewrite_order(&mut params, kind, name, &hidden_docs, plan);
+                defer_min_doc_count(&mut params, name, plan);
                 rewritten.insert(kind.to_owned(), Value::Object(params));
             }
             "sum" => {
@@ -580,8 +625,9 @@ pub fn plan_search(jobs: &[RollupJob], body: &Value) -> Result<SearchPlan, Strin
         ));
     }
     let mut uses = Vec::new();
+    let terms: Vec<String> = jobs.iter().flat_map(job_terms).collect();
     if let Some(query) = body.get("query") {
-        query_uses(query, &mut uses)?;
+        query_uses(query, &terms, &mut uses)?;
     }
     let aggs = body
         .get("aggs")
@@ -594,6 +640,7 @@ pub fn plan_search(jobs: &[RollupJob], body: &Value) -> Result<SearchPlan, Strin
         body: body.clone(),
         integer_aggs: BTreeSet::new(),
         count_order: BTreeMap::new(),
+        min_doc_count: BTreeMap::new(),
     };
     if uses.is_empty() {
         return Ok(plan);
@@ -710,6 +757,19 @@ fn repair(node: &mut Value, plan: &SearchPlan) {
             }
             for value in map.values_mut() {
                 repair(value, plan);
+            }
+            for (name, minimum) in &plan.min_doc_count {
+                let Some(Value::Array(buckets)) =
+                    map.get_mut(name).and_then(|entry| entry.get_mut("buckets"))
+                else {
+                    continue;
+                };
+                buckets.retain(|bucket| {
+                    bucket
+                        .get("doc_count")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|count| count >= *minimum)
+                });
             }
             for (name, ascending) in &plan.count_order {
                 let Some(Value::Array(buckets)) =
@@ -835,5 +895,45 @@ mod tests {
             plan_search(&[job()], &query).unwrap_err(),
             "The match query is currently not supported in rollups"
         );
+    }
+
+    #[test]
+    fn min_doc_count_applies_to_the_original_documents() {
+        let body = json!({"size": 0, "aggs": {"k": {"terms": {"field": "k", "min_doc_count": 3}}}});
+        let plan = plan_search(&[job()], &body).unwrap();
+        assert_eq!(plan.body["aggs"]["k"]["terms"]["min_doc_count"], 1);
+        assert_eq!(plan.min_doc_count.get("k"), Some(&3));
+        let mut answer = json!({"k": {"sum_other_doc_count": 0, "buckets": [
+            {"key": "a", "doc_count": 1, "k__rollup_docs": {"value": 4.0}},
+            {"key": "b", "doc_count": 1, "k__rollup_docs": {"value": 2.0}}]},
+            "__rollup_level_total": {"value": 6.0}});
+        repair_aggregations(&mut answer, &plan);
+        let buckets = answer["k"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0]["doc_count"], 4);
+        assert_eq!(answer["k"]["sum_other_doc_count"], 0);
+    }
+
+    #[test]
+    fn query_string_reads_and_renames_the_fields_of_the_rollup() {
+        let body = json!({"size": 0, "query": {"query_string": {"query": "k:a1 OR k:a2"}}});
+        let plan = plan_search(&[job()], &body).unwrap();
+        assert_eq!(
+            plan.body["query"]["bool"]["must"][0]["query_string"]["query"],
+            "k.terms:a1 OR k.terms:a2"
+        );
+        let listed = json!({"size": 0, "query": {"query_string": {
+            "query": "a1", "fields": ["k^2"], "default_field": "k"}}});
+        let plan = plan_search(&[job()], &listed).unwrap();
+        let inner = &plan.body["query"]["bool"]["must"][0]["query_string"];
+        assert_eq!(inner["fields"][0], "k.terms^2");
+        assert_eq!(inner["default_field"], "k.terms");
+        let unknown = json!({"size": 0, "query": {"query_string": {"query": "other:a1"}}});
+        assert_eq!(
+            plan_search(&[job()], &unknown).unwrap_err(),
+            "Could not find a rollup job that can answer this query because [missing field other]"
+        );
+        let bare = json!({"size": 0, "query": {"query_string": {"query": "a1"}}});
+        assert!(plan_search(&[job()], &bare).is_err());
     }
 }
