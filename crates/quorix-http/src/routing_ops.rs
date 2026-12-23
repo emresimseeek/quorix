@@ -348,6 +348,127 @@ pub(crate) fn resolve_search_routing(
     (!routings.is_empty()).then_some(routings)
 }
 
+/// Rewrites the shorthand `term` of an alias filter the way OpenSearch prints a query.
+fn printed_filter(filter: Value) -> Value {
+    let Some(term) = filter.get("term").and_then(Value::as_object) else {
+        return filter;
+    };
+    let Some((field, value)) = term.iter().next().filter(|_| term.len() == 1) else {
+        return filter;
+    };
+    if value.is_object() {
+        return filter;
+    }
+    json!({"term": {field: {"value": value, "boost": 1.0}}})
+}
+
+/// What `_search_shards` tells about the aliases a request names: for each index the aliases and
+/// their filter. An index that the request names itself has neither.
+pub(crate) fn search_shards_aliases(
+    state: &ClusterState,
+    expr: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let raw = expr.map_or("", str::trim);
+    if raw.is_empty() || raw == "_all" {
+        return BTreeMap::new();
+    }
+    let explicit: BTreeSet<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.contains('*'))
+        .collect();
+    let mut plain: BTreeSet<String> = BTreeSet::new();
+    // Indices that a pattern matched are searched whole: their aliases show, but no filter.
+    let mut whole: BTreeSet<String> = BTreeSet::new();
+    let mut named: BTreeMap<String, (BTreeSet<String>, Vec<Option<String>>)> = BTreeMap::new();
+    for item in expand(state, raw) {
+        match item {
+            Named::Index(index) if explicit.contains(index.as_str()) => {
+                plain.insert(index);
+            }
+            Named::Index(index) => {
+                whole.insert(index);
+            }
+            Named::Alias(alias) => {
+                for (index, def) in state.alias(&alias).into_iter().flat_map(|b| b.iter()) {
+                    let entry = named.entry(index.clone()).or_default();
+                    entry.0.insert(alias.clone());
+                    entry.1.push(def.filter.clone());
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (index, (aliases, filters)) in named {
+        if plain.contains(&index) {
+            continue;
+        }
+        let mut body = json!({"aliases": aliases});
+        if !whole.contains(&index) && filters.iter().all(Option::is_some) {
+            let mut parsed: Vec<Value> = filters
+                .iter()
+                .flatten()
+                .filter_map(|raw| serde_json::from_str(raw).ok())
+                .collect();
+            parsed.dedup();
+            let filter = match parsed.len() {
+                0 => None,
+                1 => parsed.pop().map(printed_filter),
+                _ => Some(json!({"bool": {
+                    "should": parsed.into_iter().map(printed_filter).collect::<Vec<_>>(),
+                    "adjust_pure_negative": true,
+                    "boost": 1.0,
+                }})),
+            };
+            if let (Some(filter), Some(object)) = (filter, body.as_object_mut()) {
+                object.insert("filter".to_owned(), filter);
+            }
+        }
+        out.insert(index, body);
+    }
+    out
+}
+
+/// Limits the shards of `resolved` to those that the slice `id` of `max` reads: slices go to the
+/// shards first, and a shard takes no part in a slice that is not its own.
+pub(crate) fn restrict_by_slice(
+    state: &ClusterState,
+    resolved: &mut ResolvedTarget,
+    id: u32,
+    max: u32,
+) {
+    if max == 0 {
+        return;
+    }
+    for name in &resolved.indices {
+        let Some(meta) = state.index_by_name(name) else {
+            continue;
+        };
+        let total = meta.settings.number_of_shards.max(1);
+        let searched: Vec<u32> = match resolved.index_shards.get(name) {
+            Some(selected) => selected.iter().copied().collect(),
+            None => (0..total).collect(),
+        };
+        let count = searched.len() as u32;
+        let kept: BTreeSet<u32> = searched
+            .iter()
+            .enumerate()
+            .filter(|(ordinal, _)| {
+                let ordinal = *ordinal as u32;
+                if max >= count {
+                    id % count.max(1) == ordinal
+                } else {
+                    ordinal % max == id
+                }
+            })
+            .map(|(_, shard)| *shard)
+            .collect();
+        if kept.len() as u32 != total {
+            resolved.index_shards.insert(name.clone(), kept);
+        }
+    }
+}
+
 /// Whether an alias named by `expr` carries a search routing.
 fn names_search_routing(state: &ClusterState, expr: Option<&str>) -> bool {
     let has_routing = |name: &str| {
@@ -492,6 +613,23 @@ mod tests {
         for id in ["1", "2", "3", "4", "5", "6", "7", "8"] {
             assert!(all.contains(&partitioned.doc_shard(id, Some("k"))));
         }
+    }
+
+    #[test]
+    fn a_partitioned_index_needs_required_routing_only_when_mappings_are_given() {
+        assert!(has_mappings(br#"{"mappings":{}}"#));
+        assert!(!has_mappings(br#"{"settings":{}}"#));
+        assert!(!has_mappings(b"not json"));
+    }
+
+    #[test]
+    fn an_alias_filter_prints_the_term_shorthand_in_full() {
+        assert_eq!(
+            printed_filter(json!({"term": {"f": "v"}})),
+            json!({"term": {"f": {"value": "v", "boost": 1.0}}})
+        );
+        let range = json!({"range": {"n": {"gte": 1}}});
+        assert_eq!(printed_filter(range.clone()), range);
     }
 
     #[test]

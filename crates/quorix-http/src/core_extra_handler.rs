@@ -285,10 +285,38 @@ fn op_search_shards(
     let names = engine.resolve_indices(requested, false, true)?;
     let mut resolved = engine.resolve_search_targets(requested, false, true)?;
     engine.restrict_search_routing(&mut resolved, requested, &ctx.query.extra)?;
+    if let Ok(body) = serde_json::from_slice::<Value>(&ctx.effective_body)
+        && let Some(slice) = body.get("slice")
+    {
+        let number = |key: &str| {
+            slice
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        if let (Some(id), Some(max)) = (number("id"), number("max")) {
+            crate::routing_ops::restrict_by_slice(
+                &engine.metadata_store().current_state(),
+                &mut resolved,
+                id,
+                max,
+            );
+        }
+    }
     let view = crate::cluster_view::ClusterView::of(engine);
     let indices = view.select(Some(&names));
     let mut out = Vec::with_capacity(512);
-    crate::cluster_report::write_search_shards(&mut out, &view, &indices, &resolved.index_shards);
+    let aliases = crate::routing_ops::search_shards_aliases(
+        &engine.metadata_store().current_state(),
+        requested,
+    );
+    crate::cluster_report::write_search_shards(
+        &mut out,
+        &view,
+        &indices,
+        &resolved.index_shards,
+        &aliases,
+    );
     Ok(crate::server::json_response(
         StatusCode::OK,
         hyper::body::Bytes::from(out),

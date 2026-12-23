@@ -727,6 +727,7 @@ pub(crate) fn write_search_shards(
     view: &ClusterView,
     indices: &[&IndexView],
     selected: &std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
+    aliases: &std::collections::BTreeMap<String, serde_json::Value>,
 ) {
     let mut used: Vec<&NodeId> = Vec::new();
     let mut shards = Vec::new();
@@ -803,7 +804,10 @@ pub(crate) fn write_search_shards(
             out.push(b',');
         }
         write_key(out, &index.name);
-        out.extend_from_slice(b"{}");
+        match aliases.get(&index.name) {
+            Some(body) => out.extend_from_slice(body.to_string().as_bytes()),
+            None => out.extend_from_slice(b"{}"),
+        }
     }
     out.extend_from_slice(b"},\"shards\":");
     out.extend_from_slice(&shards);
