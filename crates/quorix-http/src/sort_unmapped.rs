@@ -91,11 +91,15 @@ pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> Quo
     if fits {
         return Ok(());
     }
+    let reason = format!("For input string: \"{text}\"");
     Err(QuorixError::Typed {
         status: 400,
         error_type: "number_format_exception".to_owned(),
-        reason: format!("For input string: \"{text}\""),
-        caused_by: None,
+        reason: reason.clone(),
+        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+            "number_format_exception",
+            reason,
+        ))),
     })
 }
 

@@ -32,20 +32,6 @@ fn names_field(fields: &[String]) -> bool {
         .any(|f| f.split_once('^').map_or(f.as_str(), |(name, _)| name) == FIELD)
 }
 
-/// Removes the backslashes of a wildcard value written for a literal.
-fn unescape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            out.extend(chars.next());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 struct Rewriter<'a> {
     matches: Matcher<'a>,
     lower: Lowerer<'a>,
@@ -94,7 +80,7 @@ impl Rewriter<'_> {
                 Some(constant(hit, q.boost))
             }
             Query::Wildcard(q) if q.field == FIELD => {
-                let hit = (self.matches)(&unescape(&q.value), q.case_insensitive)?;
+                let hit = (self.matches)(&q.value, q.case_insensitive)?;
                 Some(constant(hit, q.boost))
             }
             Query::Match(q) if q.field == FIELD => {
@@ -495,10 +481,5 @@ mod tests {
     #[test]
     fn a_query_without_the_field_is_not_touched() {
         assert!(run(&term("k", "a", 1.0)).is_none());
-    }
-
-    #[test]
-    fn unescape_keeps_the_escaped_character() {
-        assert_eq!(unescape(r"a\*b\\c"), r"a*b\c");
     }
 }

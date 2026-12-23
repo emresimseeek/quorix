@@ -920,6 +920,10 @@ fn resolve_field_analyzer(
             return name.clone();
         }
     }
+    // A keyword field keeps a text as one term.
+    if crate::typed_lower::field_type_of(field, segments, sec).as_deref() == Some("keyword") {
+        return "keyword".to_owned();
+    }
     "standard".to_owned()
 }
 

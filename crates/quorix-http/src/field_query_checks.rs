@@ -51,6 +51,13 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 cause: None,
             });
         }
+        Query::MatchPhrasePrefix(q) if q.field == "_index" => {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: "Can only use phrase prefix queries on text fields - not on [_index] which is of type [_index]".to_owned(),
+                },
+            ));
+        }
         Query::Fuzzy(q) if q.field == "_index" => {
             return Err(QuorixError::query_creation_failed(
                 QuorixError::IllegalArgument {
