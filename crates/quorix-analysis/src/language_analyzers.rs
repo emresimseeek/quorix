@@ -6,7 +6,7 @@ use quorix_common::{QuorixError, QuorixResult};
 use crate::extra_tokenizers::{PatternTokenizer, ThaiTokenizer};
 use crate::filters::stopwords_intl::{
     ARABIC_STOP_WORDS, ARMENIAN_STOP_WORDS, BASQUE_STOP_WORDS, BENGALI_STOP_WORDS,
-    BRAZILIAN_STOP_WORDS, BULGARIAN_STOP_WORDS, CATALAN_STOP_WORDS, CZECH_STOP_WORDS,
+    BRAZILIAN_STOP_WORDS, BULGARIAN_STOP_WORDS, CATALAN_STOP_WORDS, CJK_STOP_WORDS, CZECH_STOP_WORDS,
     DANISH_STOP_WORDS, DUTCH_STOP_WORDS, ESTONIAN_STOP_WORDS, FINNISH_STOP_WORDS,
     GALICIAN_STOP_WORDS, GREEK_STOP_WORDS, HINDI_STOP_WORDS, HUNGARIAN_STOP_WORDS,
     INDONESIAN_STOP_WORDS, IRISH_STOP_WORDS, ITALIAN_STOP_WORDS, LATVIAN_STOP_WORDS,
@@ -14,12 +14,14 @@ use crate::filters::stopwords_intl::{
     ROMANIAN_STOP_WORDS, RUSSIAN_STOP_WORDS, SORANI_STOP_WORDS, SPANISH_STOP_WORDS,
     SWEDISH_STOP_WORDS, THAI_STOP_WORDS,
 };
+use crate::filters::extra::BufferStemFilter;
+use crate::filters::lucene_stem;
 use crate::filters::{
-    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter, BengaliNormalizationFilter,
+    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter,
     CATALAN_ARTICLES, CjkBigramFilter, CjkWidthFilter, DEFAULT_FRENCH_ARTICLES,
     DUTCH_STEMMER_OVERRIDES, DecimalDigitFilter, ElisionFilter, FRENCH_STOP_WORDS,
-    FingerprintFilter, GERMAN_STOP_WORDS, GermanNormalizationFilter, HindiNormalizationFilter,
-    IRISH_ARTICLES, ITALIAN_ARTICLES, IcuLowercaseFilter, IndicNormalizationFilter,
+    FingerprintFilter, GERMAN_STOP_WORDS, GermanNormalizationFilter,
+    IRISH_ARTICLES, ITALIAN_ARTICLES, IcuLowercaseFilter,
     KeywordMarkerFilter, PersianNormalizationFilter, PorterStemFilter, SoraniNormalizationFilter,
     StemmerFilter, StemmerOverrideFilter, TURKISH_STOP_WORDS, ZeroWidthSpacesCharFilter,
 };
@@ -77,6 +79,7 @@ pub fn lookup_intl_stop_words(name: &str) -> Option<&'static [&'static str]> {
         "_brazilian_" => Some(BRAZILIAN_STOP_WORDS),
         "_bulgarian_" => Some(BULGARIAN_STOP_WORDS),
         "_catalan_" => Some(CATALAN_STOP_WORDS),
+        "_cjk_" => Some(CJK_STOP_WORDS),
         "_czech_" => Some(CZECH_STOP_WORDS),
         "_danish_" => Some(DANISH_STOP_WORDS),
         "_dutch_" => Some(DUTCH_STOP_WORDS),
@@ -114,7 +117,7 @@ pub fn default_stop_words_for_language(
     english: &'static [&'static str],
 ) -> &'static [&'static str] {
     match lang {
-        "english" | "cjk" => english,
+        "english" => english,
         other => lookup_intl_stop_words(&format!("_{other}_")).unwrap_or(&[]),
     }
 }
@@ -202,7 +205,9 @@ pub fn build_language_analyzer(
                 .token_filter(DecimalDigitFilter::new())
                 .token_filter(ArabicNormalizationFilter::new())
                 .token_filter(PersianNormalizationFilter::new());
-            Ok(push_stop_words(b, stopwords).build())
+            let b = push_stop_words(b, stopwords);
+            let b = push_stem_exclusion(b, stem_exclusion)?;
+            Ok(push_stemmer(b, "persian")?.build())
         }
         "cjk" => {
             let b = Analyzer::builder(StandardTokenizer::new())
@@ -295,21 +300,21 @@ pub fn build_language_analyzer(
         "hindi" => {
             let b = Analyzer::builder(StandardTokenizer::new())
                 .token_filter(IcuLowercaseFilter::root())
-                .token_filter(DecimalDigitFilter::new())
-                .token_filter(IndicNormalizationFilter::new())
-                .token_filter(HindiNormalizationFilter::new());
+                .token_filter(DecimalDigitFilter::new());
+            let b = push_stem_exclusion(b, stem_exclusion)?
+                .token_filter(BufferStemFilter::new(lucene_stem::indic_normalize))
+                .token_filter(BufferStemFilter::new(lucene_stem::hindi_normalize));
             let b = push_stop_words(b, stopwords);
-            let b = push_stem_exclusion(b, stem_exclusion)?;
             Ok(push_stemmer(b, "hindi")?.build())
         }
         "bengali" => {
             let b = Analyzer::builder(StandardTokenizer::new())
                 .token_filter(IcuLowercaseFilter::root())
-                .token_filter(DecimalDigitFilter::new())
-                .token_filter(IndicNormalizationFilter::new())
-                .token_filter(BengaliNormalizationFilter::new());
+                .token_filter(DecimalDigitFilter::new());
+            let b = push_stem_exclusion(b, stem_exclusion)?
+                .token_filter(BufferStemFilter::new(lucene_stem::indic_normalize))
+                .token_filter(BufferStemFilter::new(lucene_stem::bengali_normalize));
             let b = push_stop_words(b, stopwords);
-            let b = push_stem_exclusion(b, stem_exclusion)?;
             Ok(push_stemmer(b, "bengali")?.build())
         }
         "sorani" => {

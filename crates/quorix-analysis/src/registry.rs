@@ -22,13 +22,21 @@ use crate::extra_tokenizers::{
     SimplePatternTokenizer, ThaiTokenizer, TokenCharClass, UaxUrlEmailTokenizer,
 };
 pub use crate::filters::stopwords::{FRENCH_STOP_WORDS, GERMAN_STOP_WORDS, TURKISH_STOP_WORDS};
+use crate::filters::extra::{
+    BoxedFilter, BufferStemFilter, ClassicTokenFilter, CommonGramsFilter, ConditionFilter,
+    DelimitedPayloadFilter, DelimitedTermFreqFilter, DictionaryDecompounderFilter, MinHashFilter,
+    MultiplexerFilter, ScandinavianFoldingFilter, ScandinavianNormalizationFilter,
+    SerbianNormalizationFilter, StrStemFilter, TypeAsPayloadFilter, UppercaseFilter,
+};
+use crate::filters::lucene_stem;
+use crate::filters::script_expr::ScriptExpr;
 use crate::filters::{
-    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter, BengaliNormalizationFilter,
+    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter,
     CaseLanguage, CjkBigramFilter, CjkWidthFilter, DEFAULT_FINGERPRINT_MAX_OUTPUT_SIZE,
     DEFAULT_FINGERPRINT_SEPARATOR, DEFAULT_FRENCH_ARTICLES, DecimalDigitFilter, EdgeNGramSide,
     EdgeNGramTokenFilter, ElisionFilter, FingerprintFilter, FlattenGraphFilter,
-    GermanNormalizationFilter, HindiNormalizationFilter, IcuFoldingFilter, IcuLowercaseFilter,
-    IcuNormalizerFilter, IcuTransformFilter, IndicNormalizationFilter, KStemFilter,
+    GermanNormalizationFilter, IcuFoldingFilter, IcuLowercaseFilter,
+    IcuNormalizerFilter, IcuTransformFilter, KStemFilter,
     KeepTypesFilter, KeepTypesMode, KeepWordsFilter, KeywordMarkerFilter, KeywordRepeatFilter,
     LengthFilter, LimitTokenCountFilter, NGramTokenFilter, NormalizationForm,
     PatternCaptureGroupFilter, PatternReplaceTokenFilter, PersianNormalizationFilter,
@@ -55,6 +63,9 @@ use crate::tokenizers::{
     validate_buffer_size, validate_max_token_length,
 };
 use crate::utf16::{OffsetCorrector, utf8_to_utf16_len};
+
+type FilterMaker = fn() -> BoxedFilter;
+type BufferStemFn = fn(&mut [char], usize) -> usize;
 
 /// Default `position_increment_gap` between elements of multi-value text arrays in OpenSearch.
 pub const DEFAULT_POSITION_INCREMENT_GAP: u32 = 100;
@@ -99,12 +110,12 @@ pub enum StopWordsConfig {
 /// Resolves a [`StopWordsConfig`] into concrete stop-word strings.
 ///
 /// Supports all 35 Lucene 10 / OpenSearch 3.10.1 `_<lang>_` presets (including `"_english_"`,
-/// `"_turkish_"`, `"_german_"`, `"_french_"`, `"_cjk_"` -> `_english_`), `"_none_"` (empty list),
+/// `"_turkish_"`, `"_german_"`, `"_french_"`, `"_cjk_"`), `"_none_"` (empty list),
 /// and literal word arrays. Unknown sentinels return [`QuorixError::IllegalArgument`].
 pub fn resolve_stop_words(config: &StopWordsConfig) -> QuorixResult<Vec<String>> {
     match config {
         StopWordsConfig::Named(name) => match name.as_str() {
-            "_english_" | "_cjk_" => {
+            "_english_" => {
                 Ok(ENGLISH_STOP_WORDS.iter().map(|w| (*w).to_owned()).collect())
             }
             "_none_" => Ok(Vec::new()),
@@ -389,6 +400,8 @@ enum AnalyzerExplainMeta {
         tokenizer_name: String,
         implicit_lowercase: bool,
         token_filter_names: Vec<String>,
+        /// Per token filter: whether it carries a keyword attribute (stemmers and markers).
+        token_filter_kinds: Vec<bool>,
     },
 }
 
@@ -445,6 +458,7 @@ impl AnalyzerRegistry {
             default_overridden: false,
         };
         registry.register_builtin_factories();
+        registry.register_extra_token_filters();
         registry.register_builtin_analyzers();
         registry
     }
@@ -694,15 +708,15 @@ impl AnalyzerRegistry {
         );
         self.register_token_filter_factory(
             "indic_normalization",
-            Arc::new(|_params| Ok(Box::new(IndicNormalizationFilter::new()))),
+            Arc::new(|_params| Ok(Box::new(BufferStemFilter::new(lucene_stem::indic_normalize)))),
         );
         self.register_token_filter_factory(
             "hindi_normalization",
-            Arc::new(|_params| Ok(Box::new(HindiNormalizationFilter::new()))),
+            Arc::new(|_params| Ok(Box::new(BufferStemFilter::new(lucene_stem::hindi_normalize)))),
         );
         self.register_token_filter_factory(
             "bengali_normalization",
-            Arc::new(|_params| Ok(Box::new(BengaliNormalizationFilter::new()))),
+            Arc::new(|_params| Ok(Box::new(BufferStemFilter::new(lucene_stem::bengali_normalize)))),
         );
         self.register_token_filter_factory(
             "sorani_normalization",
@@ -724,6 +738,84 @@ impl AnalyzerRegistry {
                     "fingerprint filter",
                 )?;
                 Ok(Box::new(FingerprintFilter::new(sep, max_output_size)))
+            }),
+        );
+    }
+
+    fn register_extra_token_filters(&mut self) {
+        let simple: [(&str, FilterMaker); 7] = [
+            ("uppercase", || Box::new(UppercaseFilter)),
+            ("classic", || Box::new(ClassicTokenFilter)),
+            ("scandinavian_folding", || Box::new(ScandinavianFoldingFilter)),
+            ("scandinavian_normalization", || {
+                Box::new(ScandinavianNormalizationFilter)
+            }),
+            ("serbian_normalization", || Box::new(SerbianNormalizationFilter)),
+            ("type_as_payload", || Box::new(TypeAsPayloadFilter)),
+            ("persian_stem", || {
+                Box::new(BufferStemFilter::new(lucene_stem::persian_stem))
+            }),
+        ];
+        for (name, make) in simple {
+            self.register_token_filter_factory(name, Arc::new(move |_params| Ok(make())));
+        }
+        let buffer: [(&str, BufferStemFn); 2] = [
+            ("arabic_stem", lucene_stem::arabic_stem),
+            ("czech_stem", lucene_stem::czech_stem),
+        ];
+        for (name, stem) in buffer {
+            self.register_token_filter_factory(
+                name,
+                Arc::new(move |_params| Ok(Box::new(BufferStemFilter::new(stem)))),
+            );
+        }
+        self.register_token_filter_factory(
+            "brazilian_stem",
+            Arc::new(|_params| Ok(Box::new(StrStemFilter::new(lucene_stem::brazilian_stem)))),
+        );
+        for (name, lang) in [
+            ("dutch_stem", SnowballLanguage::Dutch),
+            ("french_stem", SnowballLanguage::French),
+            ("german_stem", SnowballLanguage::German),
+            ("russian_stem", SnowballLanguage::Russian),
+        ] {
+            self.register_token_filter_factory(
+                name,
+                Arc::new(move |_params| Ok(Box::new(SnowballStemmerFilter::new(lang)))),
+            );
+        }
+        self.register_token_filter_factory("common_grams", Arc::new(build_common_grams_filter));
+        self.register_token_filter_factory(
+            "dictionary_decompounder",
+            Arc::new(build_dictionary_decompounder),
+        );
+        self.register_token_filter_factory(
+            "hyphenation_decompounder",
+            Arc::new(|params| {
+                if !params.contains_key("hyphenation_patterns_path") {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "hyphenation_patterns_path is a required setting.".to_owned(),
+                    });
+                }
+                Err(QuorixError::IllegalArgument {
+                    reason: "hyphenation pattern files are not available".to_owned(),
+                })
+            }),
+        );
+        self.register_token_filter_factory("min_hash", Arc::new(build_min_hash_filter));
+        self.register_token_filter_factory(
+            "delimited_payload",
+            Arc::new(|params| {
+                let delimiter = delimiter_param(params, "delimited_payload filter")?.unwrap_or('|');
+                Ok(Box::new(DelimitedPayloadFilter::new(delimiter)))
+            }),
+        );
+        self.register_token_filter_factory(
+            "delimited_term_freq",
+            Arc::new(|params| {
+                let delimiter =
+                    delimiter_param(params, "delimited_term_freq filter")?.unwrap_or('|');
+                Ok(Box::new(DelimitedTermFreqFilter::new(delimiter)))
             }),
         );
     }
@@ -983,7 +1075,9 @@ impl AnalyzerRegistry {
         name: impl Into<String>,
         config: ComponentConfig,
     ) -> QuorixResult<()> {
-        let _ = self.instantiate_token_filter(&config.component_type, &config.params)?;
+        if !matches!(config.component_type.as_str(), "condition" | "multiplexer") {
+            let _ = self.instantiate_token_filter(&config.component_type, &config.params)?;
+        }
         self.named_token_filters.insert(name.into(), config);
         Ok(())
     }
@@ -1457,6 +1551,11 @@ impl AnalyzerRegistry {
                 tokenizer_name: config.tokenizer.clone(),
                 implicit_lowercase,
                 token_filter_names: config.filter.clone(),
+                token_filter_kinds: config
+                    .filter
+                    .iter()
+                    .map(|name| self.filter_has_keyword_attribute(name))
+                    .collect(),
             },
         })
     }
@@ -1483,11 +1582,19 @@ impl AnalyzerRegistry {
         let mut token_filters =
             Vec::with_capacity(tf_specs.len() + usize::from(implicit_lowercase));
         let mut token_filter_names = Vec::with_capacity(tf_specs.len());
+        let mut token_filter_kinds = Vec::with_capacity(tf_specs.len());
         if let Some(implicit) = built_tok.implicit_filter {
             token_filters.push(implicit);
         }
         for spec in tf_specs {
             let (name, filter) = self.resolve_token_filter_spec(spec)?;
+            token_filter_kinds.push(match spec {
+                ComponentSpec::Name(n) => self.filter_has_keyword_attribute(n),
+                ComponentSpec::Inline(map) => map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(kind_has_keyword_attribute),
+            });
             token_filter_names.push(name);
             token_filters.push(filter);
         }
@@ -1509,8 +1616,77 @@ impl AnalyzerRegistry {
                 tokenizer_name,
                 implicit_lowercase,
                 token_filter_names,
+                token_filter_kinds,
             },
         })
+    }
+
+    fn filter_has_keyword_attribute(&self, name: &str) -> bool {
+        let kind = self
+            .named_token_filters
+            .get(name)
+            .map_or(name, |cfg| cfg.component_type.as_str());
+        kind_has_keyword_attribute(kind)
+    }
+
+    fn resolve_chain(
+        &self,
+        names: &[String],
+        owner: &str,
+    ) -> QuorixResult<Vec<BoxedFilter>> {
+        if names.len() > 64 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("too many filters provided to tokenfilter [{owner}]"),
+            });
+        }
+        names
+            .iter()
+            .map(|name| {
+                if matches!(name.as_str(), "condition" | "multiplexer")
+                    && !self.named_token_filters.contains_key(name)
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("Token filter [{name}] cannot be used inside [{owner}]"),
+                    });
+                }
+                self.resolve_named_token_filter(name).map_err(|_| {
+                    QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Multiplexing filter [{owner}] refers to undefined tokenfilter [{name}]"
+                        ),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn build_condition_filter(&self, params: &Map<String, Value>) -> QuorixResult<BoxedFilter> {
+        let source = script_source_param(params, "condition")?;
+        let names = parse_string_array_param(params, "filter", "condition filter")?
+            .unwrap_or_default();
+        if names.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Empty list of filters provided to tokenfilter [condition]".to_owned(),
+            });
+        }
+        let chain = self.resolve_chain(&names, "condition")?;
+        Ok(Box::new(ConditionFilter::new(ScriptExpr::parse(source)?, chain)))
+    }
+
+    fn build_multiplexer_filter(&self, params: &Map<String, Value>) -> QuorixResult<BoxedFilter> {
+        let names = parse_string_array_param(params, "filters", "multiplexer filter")?
+            .unwrap_or_default();
+        let preserve = parse_bool_param(params, "preserve_original", true, "multiplexer filter")?;
+        let mut chains = Vec::with_capacity(names.len());
+        for entry in &names {
+            let parts: Vec<String> = entry
+                .split(',')
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            chains.push(self.resolve_chain(&parts, "multiplexer")?);
+        }
+        Ok(Box::new(MultiplexerFilter::new(chains, preserve)))
     }
 
     fn resolve_char_filter_spec(
@@ -1522,7 +1698,7 @@ impl AnalyzerRegistry {
             ComponentSpec::Inline(map) => {
                 let component_type = extract_inline_type(map, "char_filter")?;
                 let filter = self.instantiate_char_filter(component_type, map)?;
-                Ok((component_type.to_owned(), filter))
+                Ok((format!("__anonymous__{component_type}"), filter))
             }
         }
     }
@@ -1536,7 +1712,7 @@ impl AnalyzerRegistry {
             ComponentSpec::Inline(map) => {
                 let component_type = extract_inline_type(map, "tokenizer")?;
                 let tok = self.instantiate_tokenizer(component_type, map)?;
-                Ok((component_type.to_owned(), tok))
+                Ok((format!("__anonymous__{component_type}"), tok))
             }
         }
     }
@@ -1550,7 +1726,7 @@ impl AnalyzerRegistry {
             ComponentSpec::Inline(map) => {
                 let component_type = extract_inline_type(map, "filter")?;
                 let filter = self.instantiate_token_filter(component_type, map)?;
-                Ok((component_type.to_owned(), filter))
+                Ok((format!("__anonymous__{component_type}"), filter))
             }
         }
     }
@@ -1613,6 +1789,11 @@ impl AnalyzerRegistry {
         component_type: &str,
         params: &Map<String, Value>,
     ) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
+        match component_type {
+            "condition" => return self.build_condition_filter(params),
+            "multiplexer" => return self.build_multiplexer_filter(params),
+            _ => {}
+        }
         let Some(factory) = self.token_filter_factories.get(component_type) else {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("Unknown filter type [{component_type}]"),
@@ -1636,6 +1817,21 @@ impl Tokenizer for BoxedTokenizer {
     fn trailing_pos_inc(&self, input: &str, cursor: &TokenizerCursor) -> u32 {
         self.0.trailing_pos_inc(input, cursor)
     }
+}
+
+/// Token filters whose Lucene implementation registers a keyword attribute on the stream.
+fn kind_has_keyword_attribute(kind: &str) -> bool {
+    matches!(
+        kind,
+        "keyword_marker"
+            | "keyword_repeat"
+            | "snowball"
+            | "porter_stem"
+            | "kstem"
+            | "stemmer"
+            | "stemmer_override"
+            | "hunspell"
+    ) || kind.ends_with("_stem")
 }
 
 fn extract_inline_type<'a>(map: &'a Map<String, Value>, kind: &str) -> QuorixResult<&'a str> {
@@ -2492,18 +2688,105 @@ fn build_phonetic_token_filter(
     )))
 }
 
+fn script_source_param<'a>(params: &'a Map<String, Value>, owner: &str) -> QuorixResult<&'a str> {
+    match params.get("script") {
+        Some(Value::String(source)) => Ok(source.as_str()),
+        Some(Value::Object(script)) => {
+            if script.contains_key("id") {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Cannot use stored scripts in tokenfilter [{owner}]"),
+                });
+            }
+            script
+                .get("source")
+                .or_else(|| script.get("inline"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("tokenfilter [{owner}] requires a script [source]"),
+                })
+        }
+        _ => Err(QuorixError::IllegalArgument {
+            reason: format!("tokenfilter [{owner}] requires a [script]"),
+        }),
+    }
+}
+
+fn delimiter_param(params: &Map<String, Value>, ctx: &str) -> QuorixResult<Option<char>> {
+    match parse_str_param(params, "delimiter", ctx)? {
+        None => Ok(None),
+        Some(s) if s.chars().count() == 1 => Ok(s.chars().next()),
+        Some(_) => Err(QuorixError::IllegalArgument {
+            reason: "delimiter must be a one char value".to_owned(),
+        }),
+    }
+}
+
+fn word_list_param(
+    params: &Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> QuorixResult<Option<Vec<String>>> {
+    if let Some(words) = parse_string_array_param(params, key, ctx)? {
+        return Ok(Some(words));
+    }
+    if let Some(path) = parse_str_param(params, &format!("{key}_path"), ctx)? {
+        return load_stopwords_from_path(path).map(Some);
+    }
+    Ok(None)
+}
+
+fn build_common_grams_filter(
+    params: &Map<String, Value>,
+) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
+    let words = word_list_param(params, "common_words", "common_grams filter")?.ok_or_else(|| {
+        QuorixError::IllegalArgument {
+            reason: "common_grams requires either `common_words` or `common_words_path` to be configured".to_owned(),
+        }
+    })?;
+    let ignore_case = parse_bool_param(params, "ignore_case", false, "common_grams filter")?;
+    Ok(Box::new(CommonGramsFilter::new(&words, ignore_case)))
+}
+
+fn build_dictionary_decompounder(
+    params: &Map<String, Value>,
+) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
+    let ctx = "dictionary_decompounder filter";
+    let words = word_list_param(params, "word_list", ctx)?.ok_or_else(|| QuorixError::IllegalArgument {
+        reason: "word_list must be provided for [dictionary_decompounder], either as a path to a file, or directly".to_owned(),
+    })?;
+    Ok(Box::new(DictionaryDecompounderFilter::new(
+        &words,
+        parse_usize_param(params, "min_word_size", 5, ctx)?,
+        parse_usize_param(params, "min_subword_size", 2, ctx)?,
+        parse_usize_param(params, "max_subword_size", 15, ctx)?,
+        parse_bool_param(params, "only_longest_match", false, ctx)?,
+        parse_bool_param(params, "ignore_case", false, ctx)?,
+    )))
+}
+
+fn build_min_hash_filter(
+    params: &Map<String, Value>,
+) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
+    let ctx = "min_hash filter";
+    let hash_count = parse_usize_param(params, "hash_count", 1, ctx)?;
+    let bucket_count = parse_usize_param(params, "bucket_count", 512, ctx)?;
+    let hash_set_size = parse_usize_param(params, "hash_set_size", 1, ctx)?;
+    let with_rotation = parse_bool_param(params, "with_rotation", hash_set_size == 1, ctx)?;
+    Ok(Box::new(MinHashFilter::new(
+        hash_count,
+        bucket_count,
+        hash_set_size,
+        with_rotation,
+    )?))
+}
+
 fn build_predicate_token_filter(
     params: &Map<String, Value>,
 ) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
-    let source = parse_str_param(params, "script", "predicate_token_filter")?
-        .or(parse_str_param(
-            params,
-            "expression",
-            "predicate_token_filter",
-        )?)
-        .ok_or_else(|| QuorixError::IllegalArgument {
-            reason: "predicate_token_filter requires [script] or [expression]".to_owned(),
-        })?;
+    let source = match params.get("expression") {
+        Some(Value::String(expression)) => expression.as_str(),
+        _ => script_source_param(params, "predicate_token_filter")?,
+    };
     Ok(Box::new(PredicateTokenFilter::from_expression(source)?))
 }
 
@@ -2581,6 +2864,7 @@ fn execute_tokens(entry: &AnalyzerEntry, input_slices: &[&str]) -> Vec<AnalyzeTo
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_explain_token(
     text: &str,
     start_offset: u32,
@@ -2589,6 +2873,8 @@ fn build_explain_token(
     position: u32,
     pos_len: u32,
     requested_attrs: &[String],
+    term_freq: u32,
+    keyword: Option<bool>,
 ) -> ExplainToken {
     let all = requested_attrs.is_empty();
     let wants = |attr: &str| all || requested_attrs.iter().any(|a| a == attr);
@@ -2600,8 +2886,8 @@ fn build_explain_token(
         position,
         bytes: wants("bytes").then(|| format_lucene_bytes(text)),
         position_length: wants("positionLength").then_some(pos_len),
-        term_frequency: wants("termFrequency").then_some(1),
-        keyword: None,
+        term_frequency: wants("termFrequency").then_some(term_freq),
+        keyword: keyword.filter(|_| wants("keyword")),
     }
 }
 
@@ -2611,6 +2897,7 @@ fn collect_explain_from_stages(
     pos_inc_gap: u32,
     offset_gap: u32,
     requested_attrs: &[String],
+    show_keyword: bool,
 ) -> Vec<ExplainToken> {
     let mut out = Vec::new();
     let mut position = -1i64;
@@ -2621,7 +2908,7 @@ fn collect_explain_from_stages(
             position += i64::from(pos_inc_gap);
             offset_base = offset_base.saturating_add(offset_gap);
         }
-        for tok in buf.iter_tokens() {
+        for (tok, is_keyword, term_freq) in buf.iter_tokens_full() {
             position += i64::from(tok.pos_inc);
             let pos = u32::try_from(position.max(0)).unwrap_or(u32::MAX);
             out.push(build_explain_token(
@@ -2632,6 +2919,8 @@ fn collect_explain_from_stages(
                 pos,
                 tok.pos_len,
                 requested_attrs,
+                term_freq,
+                show_keyword.then_some(is_keyword),
             ));
         }
         position += i64::from(*trailing);
@@ -2670,6 +2959,8 @@ fn execute_explain(
                         pos,
                         tok.pos_len,
                         requested_attrs,
+                        1,
+                        None,
                     ));
                 }
                 position += i64::from(pipeline.trailing_pos_inc());
@@ -2692,6 +2983,7 @@ fn execute_explain(
             tokenizer_name,
             implicit_lowercase,
             token_filter_names,
+            token_filter_kinds,
         } => {
             let char_filters = entry.analyzer.char_filters();
             let mut current_texts: Vec<String> =
@@ -2755,11 +3047,18 @@ fn execute_explain(
                     entry.position_increment_gap,
                     entry.position_offset_gap,
                     requested_attrs,
+                    false,
                 ),
             };
 
             let mut tokenfilter_details = Vec::with_capacity(explicit_filters.len());
-            for (tf, tf_name) in explicit_filters.iter().zip(token_filter_names.iter()) {
+            let mut show_keyword = false;
+            for (idx, (tf, tf_name)) in explicit_filters
+                .iter()
+                .zip(token_filter_names.iter())
+                .enumerate()
+            {
+                show_keyword |= token_filter_kinds.get(idx).copied().unwrap_or(false);
                 let mut next_stages = Vec::with_capacity(current_stages.len());
                 for (src_buf, trailing) in &current_stages {
                     let mut dst_buf = TokenBuffer::new();
@@ -2775,6 +3074,7 @@ fn execute_explain(
                         entry.position_increment_gap,
                         entry.position_offset_gap,
                         requested_attrs,
+                        show_keyword,
                     ),
                 });
                 current_stages = next_stages;

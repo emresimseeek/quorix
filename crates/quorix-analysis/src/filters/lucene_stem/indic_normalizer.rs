@@ -1,0 +1,153 @@
+//! Indic script normalization after Lucene's `IndicNormalizer`.
+
+use super::delete;
+
+/// Script block start and flag for the nine supported scripts.
+const SCRIPTS: [(u32, u32); 9] = [
+    (0x0900, 1),
+    (0x0980, 2),
+    (0x0A00, 4),
+    (0x0A80, 8),
+    (0x0B00, 16),
+    (0x0B80, 32),
+    (0x0C00, 64),
+    (0x0C80, 128),
+    (0x0D00, 256),
+];
+
+/// Decomposition rows: first, second and optional third character offset (0xFF is the zero width
+/// joiner), the composed character offset and the scripts it applies to.
+const DECOMPOSITIONS: &[(u32, u32, i32, u32, u32)] = &[
+    (0x05, 0x3E, 0x45, 0x11, 9),
+    (0x05, 0x3E, 0x46, 0x12, 1),
+    (0x05, 0x3E, 0x47, 0x13, 9),
+    (0x05, 0x3E, 0x48, 0x14, 9),
+    (0x05, 0x3E, -1, 0x06, 31),
+    (0x05, 0x45, -1, 0x72, 1),
+    (0x05, 0x45, -1, 0x0D, 8),
+    (0x05, 0x46, -1, 0x04, 1),
+    (0x05, 0x47, -1, 0x0F, 8),
+    (0x05, 0x48, -1, 0x10, 12),
+    (0x05, 0x49, -1, 0x11, 9),
+    (0x05, 0x4A, -1, 0x12, 1),
+    (0x05, 0x4B, -1, 0x13, 9),
+    (0x05, 0x4C, -1, 0x14, 13),
+    (0x06, 0x45, -1, 0x11, 9),
+    (0x06, 0x46, -1, 0x12, 1),
+    (0x06, 0x47, -1, 0x13, 9),
+    (0x06, 0x48, -1, 0x14, 9),
+    (0x07, 0x57, -1, 0x08, 256),
+    (0x09, 0x41, -1, 0x0A, 1),
+    (0x09, 0x57, -1, 0x0A, 288),
+    (0x0E, 0x46, -1, 0x10, 256),
+    (0x0F, 0x45, -1, 0x0D, 1),
+    (0x0F, 0x46, -1, 0x0E, 1),
+    (0x0F, 0x47, -1, 0x10, 1),
+    (0x0F, 0x57, -1, 0x10, 16),
+    (0x12, 0x3E, -1, 0x13, 256),
+    (0x12, 0x4C, -1, 0x14, 192),
+    (0x12, 0x55, -1, 0x13, 64),
+    (0x12, 0x57, -1, 0x14, 288),
+    (0x13, 0x57, -1, 0x14, 16),
+    (0x15, 0x3C, -1, 0x58, 1),
+    (0x16, 0x3C, -1, 0x59, 5),
+    (0x17, 0x3C, -1, 0x5A, 5),
+    (0x1C, 0x3C, -1, 0x5B, 5),
+    (0x21, 0x3C, -1, 0x5C, 19),
+    (0x22, 0x3C, -1, 0x5D, 19),
+    (0x23, 0x4D, 0xFF, 0x7A, 256),
+    (0x24, 0x4D, 0xFF, 0x4E, 2),
+    (0x28, 0x3C, -1, 0x29, 1),
+    (0x28, 0x4D, 0xFF, 0x7B, 256),
+    (0x2B, 0x3C, -1, 0x5E, 5),
+    (0x2F, 0x3C, -1, 0x5F, 3),
+    (0x2C, 0x41, 0x41, 0x0B, 64),
+    (0x30, 0x3C, -1, 0x31, 1),
+    (0x30, 0x4D, 0xFF, 0x7C, 256),
+    (0x32, 0x4D, 0xFF, 0x7D, 256),
+    (0x33, 0x3C, -1, 0x34, 1),
+    (0x33, 0x4D, 0xFF, 0x7E, 256),
+    (0x35, 0x41, -1, 0x2E, 64),
+    (0x3E, 0x45, -1, 0x49, 9),
+    (0x3E, 0x46, -1, 0x4A, 1),
+    (0x3E, 0x47, -1, 0x4B, 9),
+    (0x3E, 0x48, -1, 0x4C, 9),
+    (0x3F, 0x55, -1, 0x40, 128),
+    (0x41, 0x41, -1, 0x42, 4),
+    (0x46, 0x3E, -1, 0x4A, 288),
+    (0x46, 0x42, 0x55, 0x4B, 128),
+    (0x46, 0x42, -1, 0x4A, 128),
+    (0x46, 0x46, -1, 0x48, 256),
+    (0x46, 0x55, -1, 0x47, 192),
+    (0x46, 0x56, -1, 0x48, 192),
+    (0x46, 0x57, -1, 0x4C, 288),
+    (0x47, 0x3E, -1, 0x4B, 306),
+    (0x47, 0x57, -1, 0x4C, 18),
+    (0x4A, 0x55, -1, 0x4B, 128),
+    (0x72, 0x3F, -1, 0x07, 4),
+    (0x72, 0x40, -1, 0x08, 4),
+    (0x72, 0x47, -1, 0x0F, 4),
+    (0x73, 0x41, -1, 0x09, 4),
+    (0x73, 0x42, -1, 0x0A, 4),
+    (0x73, 0x4B, -1, 0x13, 4),
+];
+
+fn script_of(c: char) -> Option<(u32, u32)> {
+    let code = u32::from(c);
+    SCRIPTS
+        .iter()
+        .copied()
+        .find(|(base, _)| code >= *base && code < base + 0x80)
+}
+
+fn compose(ch0: u32, base: u32, flag: u32, text: &mut [char], pos: usize, mut len: usize) -> usize {
+    if pos + 1 >= len {
+        return len;
+    }
+    let Some((base1, _)) = script_of(text[pos + 1]) else {
+        return len;
+    };
+    if base1 != base {
+        return len;
+    }
+    let ch1 = u32::from(text[pos + 1]) - base;
+    let mut ch2: i32 = -1;
+    if pos + 2 < len {
+        if text[pos + 2] == '\u{200D}' {
+            ch2 = 0xFF;
+        } else if let Some((base2, _)) = script_of(text[pos + 2])
+            && base2 == base1
+        {
+            ch2 = i32::try_from(u32::from(text[pos + 2]) - base).unwrap_or(-1);
+        }
+    }
+    for &(first, second, third, result, flags) in DECOMPOSITIONS {
+        if first == ch0 && flags & flag != 0 && second == ch1 && (third < 0 || third == ch2) {
+            text[pos] = char::from_u32(base + result).unwrap_or(text[pos]);
+            len = delete(text, pos + 1, len);
+            if third >= 0 {
+                len = delete(text, pos + 1, len);
+            }
+            return len;
+        }
+    }
+    len
+}
+
+/// Composes the decomposed Indic sequences of `text[..len]` and returns the new length.
+pub fn indic_normalize(text: &mut [char], mut len: usize) -> usize {
+    let mut i = 0;
+    while i < len {
+        if let Some((base, flag)) = script_of(text[i]) {
+            let ch = u32::from(text[i]) - base;
+            if DECOMPOSITIONS
+                .iter()
+                .any(|&(first, _, _, _, flags)| first == ch && flags & flag != 0)
+            {
+                len = compose(ch, base, flag, text, i, len);
+            }
+        }
+        i += 1;
+    }
+    len
+}

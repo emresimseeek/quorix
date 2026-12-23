@@ -17,6 +17,7 @@ struct StagedToken {
     pos_len: u32,
     kind: TokenKind,
     is_keyword: bool,
+    term_freq: u32,
 }
 
 /// Reusable staging buffer holding token text in a contiguous arena alongside metadata records.
@@ -185,7 +186,33 @@ impl TokenBuffer {
             pos_len,
             kind,
             is_keyword,
+            term_freq: 1,
         });
+    }
+
+    /// Sets the term frequency of the most recently staged token.
+    pub fn set_last_term_freq(&mut self, term_freq: u32) {
+        if let Some(last) = self.tokens.last_mut() {
+            last.term_freq = term_freq;
+        }
+    }
+
+    /// Iterates over staged tokens with their `is_keyword` flag and term frequency.
+    pub fn iter_tokens_full(&self) -> impl Iterator<Item = (TokenRef<'_>, bool, u32)> {
+        self.tokens.iter().map(|tok| {
+            (
+                TokenRef {
+                    text: &self.text_arena[tok.text_start..tok.text_end],
+                    start_utf16: tok.start_utf16,
+                    end_utf16: tok.end_utf16,
+                    pos_inc: tok.pos_inc,
+                    pos_len: tok.pos_len,
+                    kind: tok.kind,
+                },
+                tok.is_keyword,
+                tok.term_freq,
+            )
+        })
     }
 
     /// Non-consumingly iterates over all staged tokens.
@@ -375,6 +402,11 @@ impl<'a> TokenEmitter<'a> {
             false,
         );
         self.emitted += 1;
+    }
+
+    /// Sets the term frequency of the token emitted last.
+    pub fn set_last_term_freq(&mut self, term_freq: u32) {
+        self.buffer.set_last_term_freq(term_freq);
     }
 
     /// Returns the number of tokens emitted through this sink during the current filter call.

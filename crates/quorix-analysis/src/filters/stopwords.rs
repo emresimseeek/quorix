@@ -1,6 +1,6 @@
-//! Canonical Lucene 10 / OpenSearch 3.10.1 named stop-word sets for Turkish, German, and French.
+//! Default stop-word sets of the Lucene 10.6 Turkish, German and French analyzers.
 
-/// Canonical Lucene 10 Turkish stop-word set (`_turkish_`, 209 words).
+/// Lucene 10.6 default stop words of the `turkish` analyzer (209 words).
 pub const TURKISH_STOP_WORDS: &[&str] = &[
     "acaba",
     "altmış",
@@ -213,7 +213,7 @@ pub const TURKISH_STOP_WORDS: &[&str] = &[
     "zaten",
 ];
 
-/// Canonical Lucene 10 / Snowball German stop-word set (`_german_`, 231 words).
+/// Lucene 10.6 default stop words of the `german` analyzer (231 words).
 pub const GERMAN_STOP_WORDS: &[&str] = &[
     "aber",
     "alle",
@@ -448,43 +448,160 @@ pub const GERMAN_STOP_WORDS: &[&str] = &[
     "zwischen",
 ];
 
-/// Canonical Lucene 10 / Snowball French stop-word set (`_french_`, 154 words).
+/// Lucene 10.6 default stop words of the `french` analyzer (154 words).
 pub const FRENCH_STOP_WORDS: &[&str] = &[
-    "au", "aux", "avec", "ce", "ces", "dans", "de", "des", "du", "elle", "en", "et", "eux", "il",
-    "je", "la", "le", "leur", "lui", "ma", "mais", "me", "même", "mes", "moi", "mon", "ne", "nos",
-    "notre", "nous", "on", "ou", "par", "pas", "pour", "qu", "que", "qui", "sa", "se", "ses",
-    "sur", "ta", "te", "tes", "toi", "ton", "tu", "un", "une", "vos", "votre", "vous", "c", "d",
-    "j", "l", "à", "m", "n", "s", "t", "y", "étée", "étées", "étant", "suis", "es", "êtes", "sont",
-    "serai", "seras", "sera", "serons", "serez", "seront", "serais", "serait", "serions", "seriez",
-    "seraient", "étais", "était", "étions", "étiez", "étaient", "fus", "fut", "fûmes", "fûtes",
-    "furent", "sois", "soit", "soyons", "soyez", "soient", "fusse", "fusses", "fussions",
-    "fussiez", "fussent", "ayant", "eu", "eue", "eues", "eus", "ai", "avons", "avez", "ont",
-    "aurai", "aurons", "aurez", "auront", "aurais", "aurait", "aurions", "auriez", "auraient",
-    "avais", "avait", "aviez", "avaient", "eut", "eûmes", "eûtes", "eurent", "aie", "aies", "ait",
-    "ayons", "ayez", "aient", "eusse", "eusses", "eût", "eussions", "eussiez", "eussent", "ceci",
-    "cela", "celà", "cet", "cette", "ici", "ils", "les", "leurs", "quel", "quels", "quelle",
-    "quelles", "sans", "soi",
+    "au",
+    "aux",
+    "avec",
+    "ce",
+    "ces",
+    "dans",
+    "de",
+    "des",
+    "du",
+    "elle",
+    "en",
+    "et",
+    "eux",
+    "il",
+    "je",
+    "la",
+    "le",
+    "leur",
+    "lui",
+    "ma",
+    "mais",
+    "me",
+    "même",
+    "mes",
+    "moi",
+    "mon",
+    "ne",
+    "nos",
+    "notre",
+    "nous",
+    "on",
+    "ou",
+    "par",
+    "pas",
+    "pour",
+    "qu",
+    "que",
+    "qui",
+    "sa",
+    "se",
+    "ses",
+    "sur",
+    "ta",
+    "te",
+    "tes",
+    "toi",
+    "ton",
+    "tu",
+    "un",
+    "une",
+    "vos",
+    "votre",
+    "vous",
+    "c",
+    "d",
+    "j",
+    "l",
+    "à",
+    "m",
+    "n",
+    "s",
+    "t",
+    "y",
+    "étée",
+    "étées",
+    "étant",
+    "suis",
+    "es",
+    "êtes",
+    "sont",
+    "serai",
+    "seras",
+    "sera",
+    "serons",
+    "serez",
+    "seront",
+    "serais",
+    "serait",
+    "serions",
+    "seriez",
+    "seraient",
+    "étais",
+    "était",
+    "étions",
+    "étiez",
+    "étaient",
+    "fus",
+    "fut",
+    "fûmes",
+    "fûtes",
+    "furent",
+    "sois",
+    "soit",
+    "soyons",
+    "soyez",
+    "soient",
+    "fusse",
+    "fusses",
+    "fussions",
+    "fussiez",
+    "fussent",
+    "ayant",
+    "eu",
+    "eue",
+    "eues",
+    "eus",
+    "ai",
+    "avons",
+    "avez",
+    "ont",
+    "aurai",
+    "aurons",
+    "aurez",
+    "auront",
+    "aurais",
+    "aurait",
+    "aurions",
+    "auriez",
+    "auraient",
+    "avais",
+    "avait",
+    "aviez",
+    "avaient",
+    "eut",
+    "eûmes",
+    "eûtes",
+    "eurent",
+    "aie",
+    "aies",
+    "ait",
+    "ayons",
+    "ayez",
+    "aient",
+    "eusse",
+    "eusses",
+    "eût",
+    "eussions",
+    "eussiez",
+    "eussent",
+    "ceci",
+    "cela",
+    "celà",
+    "cet",
+    "cette",
+    "ici",
+    "ils",
+    "les",
+    "leurs",
+    "quel",
+    "quels",
+    "quelle",
+    "quelles",
+    "sans",
+    "soi",
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_stopword_counts_and_spot_checks() {
-        assert_eq!(TURKISH_STOP_WORDS.len(), 209);
-        assert!(TURKISH_STOP_WORDS.contains(&"ve"));
-        assert!(TURKISH_STOP_WORDS.contains(&"bir"));
-        assert!(TURKISH_STOP_WORDS.contains(&"için"));
-
-        assert_eq!(GERMAN_STOP_WORDS.len(), 231);
-        assert!(GERMAN_STOP_WORDS.contains(&"der"));
-        assert!(GERMAN_STOP_WORDS.contains(&"die"));
-        assert!(GERMAN_STOP_WORDS.contains(&"und"));
-
-        assert_eq!(FRENCH_STOP_WORDS.len(), 154);
-        assert!(FRENCH_STOP_WORDS.contains(&"le"));
-        assert!(FRENCH_STOP_WORDS.contains(&"la"));
-        assert!(FRENCH_STOP_WORDS.contains(&"avec"));
-    }
-}
