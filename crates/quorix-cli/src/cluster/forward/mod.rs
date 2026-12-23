@@ -9,8 +9,11 @@ mod cursor_ids;
 mod fanout;
 mod http_parts;
 mod json_scan;
+mod merge;
 pub(crate) mod placement;
+mod split;
 mod table;
+mod tasks;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -101,6 +104,11 @@ impl ForwardingHandler {
         let group = ctx.matched.route.operation_group;
         if group == "info" {
             return self.info(ctx).await;
+        }
+        if group == "tasks.list"
+            || (group == "tasks.cancel" && ctx.matched.param("task_id").is_none())
+        {
+            return self.tasks_all(ctx).await;
         }
         let query = ctx.uri.query().map(str::to_owned);
         let has_scroll = query_value(query.as_deref(), "scroll").is_some();
@@ -391,6 +399,11 @@ impl ForwardingHandler {
         cursor: Option<IdKind>,
     ) -> Response<FullBytesBody> {
         let group = ctx.matched.route.operation_group;
+        if cursor.is_none()
+            && let Some(response) = self.read_split(&ctx, indices.as_deref()).await
+        {
+            return response;
+        }
         let expr = match indices {
             Some(expr) => Some(expr),
             None if group == "reindex" => match reindex_sources(&ctx.body) {

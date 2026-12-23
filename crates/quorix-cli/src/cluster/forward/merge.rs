@@ -1,0 +1,831 @@
+//! Putting the answers of several nodes together when each node searched only some of the
+//! indices of a request: hits, totals, sort order, aggregations, counts and field capabilities.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+/// Default number of hits of a search.
+const DEFAULT_SIZE: usize = 10;
+/// What a sort value that is not there counts as.
+static NULL: Value = Value::Null;
+/// Default cap of the total of hits.
+const DEFAULT_TOTAL_CAP: u64 = 10_000;
+
+/// How many hits a request skips and returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Window {
+    pub from: usize,
+    pub size: usize,
+}
+
+/// What the request asked for the total of hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TotalHits {
+    /// No total.
+    Off,
+    /// Exact total.
+    Exact,
+    /// Exact up to this many.
+    UpTo(u64),
+}
+
+fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == key).then_some(v)
+    })
+}
+
+fn as_usize(value: &Value) -> Option<usize> {
+    value.as_u64().and_then(|n| usize::try_from(n).ok())
+}
+
+/// `from` and `size` of a search: the URL wins over the body.
+pub(super) fn window_of(query: &str, body: &Value) -> Window {
+    let from = param(query, "from")
+        .and_then(|v| v.parse().ok())
+        .or_else(|| body.get("from").and_then(as_usize))
+        .unwrap_or(0);
+    let size = param(query, "size")
+        .and_then(|v| v.parse().ok())
+        .or_else(|| body.get("size").and_then(as_usize))
+        .unwrap_or(DEFAULT_SIZE);
+    Window { from, size }
+}
+
+/// `track_total_hits` of a search: the URL wins over the body.
+pub(super) fn total_hits_of(query: &str, body: &Value) -> TotalHits {
+    let raw: Option<Value> = param(query, "track_total_hits")
+        .map(|v| match v {
+            "true" | "" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            other => other.parse::<u64>().map_or(Value::Null, Value::from),
+        })
+        .or_else(|| body.get("track_total_hits").cloned());
+    match raw {
+        Some(Value::Bool(true)) => TotalHits::Exact,
+        Some(Value::Bool(false)) => TotalHits::Off,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map_or(TotalHits::UpTo(DEFAULT_TOTAL_CAP), TotalHits::UpTo),
+        _ => TotalHits::UpTo(DEFAULT_TOTAL_CAP),
+    }
+}
+
+/// One key of the sort of a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SortKey {
+    pub descending: bool,
+    pub missing_first: bool,
+}
+
+/// The keys of the `sort` of a body; empty when it has none.
+pub(super) fn sort_keys(body: &Value) -> Vec<SortKey> {
+    let entries: Vec<&Value> = match body.get("sort") {
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(other) => vec![other],
+        None => return Vec::new(),
+    };
+    entries
+        .into_iter()
+        .map(|entry| {
+            let (name, options) = match entry {
+                Value::String(name) => (name.as_str(), None),
+                Value::Object(map) => match map.iter().next() {
+                    Some((name, options)) => (name.as_str(), Some(options)),
+                    None => ("", None),
+                },
+                _ => ("", None),
+            };
+            let order = match options {
+                Some(Value::String(order)) => Some(order.as_str()),
+                Some(Value::Object(inner)) => inner.get("order").and_then(Value::as_str),
+                _ => None,
+            };
+            let descending = match order {
+                Some(order) => order.eq_ignore_ascii_case("desc"),
+                None => name == "_score",
+            };
+            let missing_first = matches!(
+                options
+                    .and_then(|o| o.get("missing"))
+                    .and_then(Value::as_str),
+                Some("_first")
+            );
+            SortKey {
+                descending,
+                missing_first,
+            }
+        })
+        .collect()
+}
+
+fn compare_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => x
+                .as_f64()
+                .partial_cmp(&y.as_f64())
+                .unwrap_or(Ordering::Equal),
+        },
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => a.to_string().cmp(&b.to_string()),
+    }
+}
+
+/// Compares the sort values of two hits.
+fn compare_sort(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+    for (i, key) in keys.iter().enumerate() {
+        let (x, y) = (a.get(i).unwrap_or(&NULL), b.get(i).unwrap_or(&NULL));
+        let order = match (x.is_null(), y.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => {
+                if key.missing_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if key.missing_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (false, false) => {
+                let order = compare_values(x, y);
+                if key.descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            }
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+fn score_of(hit: &Value) -> Option<f64> {
+    hit.get("_score").and_then(Value::as_f64)
+}
+
+fn count_of(object: &Value, key: &str) -> u64 {
+    object.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Adds the shard counts of `answers` and the extra failures.
+fn merge_shard_counts(answers: &[Value], failed: &[Value], failed_shards: u64) -> Value {
+    let mut total = 0;
+    let mut successful = 0;
+    let mut skipped = 0;
+    let mut failed_count = failed_shards;
+    let mut failures: Vec<Value> = failed.to_vec();
+    for answer in answers {
+        let Some(shards) = answer.get("_shards") else {
+            continue;
+        };
+        total += count_of(shards, "total");
+        successful += count_of(shards, "successful");
+        skipped += count_of(shards, "skipped");
+        failed_count += count_of(shards, "failed");
+        if let Some(list) = shards.get("failures").and_then(Value::as_array) {
+            failures.extend(list.iter().cloned());
+        }
+    }
+    let mut out = json!({
+        "total": total + failed_shards,
+        "successful": successful,
+        "skipped": skipped,
+        "failed": failed_count,
+    });
+    if !failures.is_empty() {
+        out["failures"] = Value::Array(failures);
+    }
+    out
+}
+
+/// The sum of the totals of the answers, capped as the request asks.
+fn merge_total(answers: &[Value], track: TotalHits) -> Option<Value> {
+    if track == TotalHits::Off {
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut relation = "eq";
+    let mut plain = false;
+    for answer in answers {
+        match answer.pointer("/hits/total") {
+            Some(Value::Number(n)) => {
+                plain = true;
+                sum += n.as_u64().unwrap_or(0);
+            }
+            Some(object) => {
+                sum += count_of(object, "value");
+                if object.get("relation").and_then(Value::as_str) == Some("gte") {
+                    relation = "gte";
+                }
+            }
+            None => {}
+        }
+    }
+    if let TotalHits::UpTo(cap) = track
+        && sum > cap
+    {
+        sum = cap;
+        relation = "gte";
+    }
+    Some(if plain {
+        json!(sum)
+    } else {
+        json!({"value": sum, "relation": relation})
+    })
+}
+
+/// Merges search answers: hits in the order of the request cut to `window`, the total, the
+/// shard counts, the largest score and the aggregations. `spec` is the `aggs` of the request.
+pub(super) fn merge_search(
+    answers: &[Value],
+    body: &Value,
+    query: &str,
+    failed: &[Value],
+    failed_shards: u64,
+) -> Result<Value, String> {
+    let window = window_of(query, body);
+    let keys = sort_keys(body);
+    let mut hits: Vec<(usize, &Value)> = Vec::new();
+    for (slot, answer) in answers.iter().enumerate() {
+        if let Some(list) = answer.pointer("/hits/hits").and_then(Value::as_array) {
+            hits.extend(list.iter().map(|hit| (slot, hit)));
+        }
+    }
+    let sort_of = |hit: &Value| -> Vec<Value> {
+        hit.get("sort")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    hits.sort_by(|(sa, a), (sb, b)| {
+        let by_sort = if keys.is_empty() {
+            Ordering::Equal
+        } else {
+            compare_sort(&keys, &sort_of(a), &sort_of(b))
+        };
+        by_sort
+            .then_with(|| {
+                if keys.is_empty() {
+                    let (x, y) = (score_of(a), score_of(b));
+                    match (x, y) {
+                        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    }
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .then(sa.cmp(sb))
+    });
+    let page: Vec<Value> = hits
+        .into_iter()
+        .skip(window.from)
+        .take(window.size)
+        .map(|(_, hit)| hit.clone())
+        .collect();
+    let max_score = answers
+        .iter()
+        .filter_map(|a| a.pointer("/hits/max_score").and_then(Value::as_f64))
+        .fold(None, |best: Option<f64>, s| {
+            Some(best.map_or(s, |b| b.max(s)))
+        });
+    let mut hits_out = Map::new();
+    if let Some(total) = merge_total(answers, total_hits_of(query, body)) {
+        hits_out.insert("total".to_owned(), total);
+    }
+    hits_out.insert(
+        "max_score".to_owned(),
+        max_score.map_or(Value::Null, |s| json!(s)),
+    );
+    hits_out.insert("hits".to_owned(), Value::Array(page));
+    let mut out = Map::new();
+    out.insert(
+        "took".to_owned(),
+        json!(
+            answers
+                .iter()
+                .map(|a| count_of(a, "took"))
+                .max()
+                .unwrap_or(0)
+        ),
+    );
+    out.insert(
+        "timed_out".to_owned(),
+        json!(
+            answers
+                .iter()
+                .any(|a| a.get("timed_out").and_then(Value::as_bool) == Some(true))
+        ),
+    );
+    if answers
+        .iter()
+        .any(|a| a.get("terminated_early").and_then(Value::as_bool) == Some(true))
+    {
+        out.insert("terminated_early".to_owned(), json!(true));
+    }
+    out.insert(
+        "_shards".to_owned(),
+        merge_shard_counts(answers, failed, failed_shards),
+    );
+    out.insert("hits".to_owned(), Value::Object(hits_out));
+    if let Some(spec) = body.get("aggs").or_else(|| body.get("aggregations")) {
+        let parts: Vec<&Value> = answers
+            .iter()
+            .filter_map(|a| a.get("aggregations"))
+            .collect();
+        out.insert("aggregations".to_owned(), merge_aggs(spec, &parts)?);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Merges count answers.
+pub(super) fn merge_count(answers: &[Value], failed: &[Value], failed_shards: u64) -> Value {
+    json!({
+        "count": answers.iter().map(|a| count_of(a, "count")).sum::<u64>(),
+        "_shards": merge_shard_counts(answers, failed, failed_shards),
+    })
+}
+
+/// Merges field capability answers: the fields of all answers, a type that two answers share
+/// is searchable and aggregatable only if both say so.
+pub(super) fn merge_field_caps(answers: &[Value]) -> Value {
+    let mut indices: Vec<Value> = Vec::new();
+    // field -> type -> (entry, indices of the answers that have it)
+    let mut fields: BTreeMap<String, BTreeMap<String, (Value, Vec<Value>)>> = BTreeMap::new();
+    for answer in answers {
+        let own: Vec<Value> = answer
+            .get("indices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for name in &own {
+            if !indices.contains(name) {
+                indices.push(name.clone());
+            }
+        }
+        let Some(map) = answer.get("fields").and_then(Value::as_object) else {
+            continue;
+        };
+        for (field, types) in map {
+            let Some(types) = types.as_object() else {
+                continue;
+            };
+            for (kind, entry) in types {
+                let slot = fields
+                    .entry(field.clone())
+                    .or_default()
+                    .entry(kind.clone())
+                    .or_insert_with(|| (entry.clone(), Vec::new()));
+                for flag in ["searchable", "aggregatable"] {
+                    let both = slot.0.get(flag).and_then(Value::as_bool).unwrap_or(true)
+                        && entry.get(flag).and_then(Value::as_bool).unwrap_or(true);
+                    if let Some(object) = slot.0.as_object_mut() {
+                        object.insert(flag.to_owned(), json!(both));
+                    }
+                }
+                slot.1.extend(own.iter().cloned());
+            }
+        }
+    }
+    let mut out_fields = Map::new();
+    for (field, types) in fields {
+        let conflict = types.len() > 1;
+        let mut by_type = Map::new();
+        for (kind, (mut entry, own)) in types {
+            if conflict
+                && entry.get("indices").is_none()
+                && let Some(object) = entry.as_object_mut()
+            {
+                object.insert("indices".to_owned(), Value::Array(own));
+            }
+            by_type.insert(kind, entry);
+        }
+        out_fields.insert(field, Value::Object(by_type));
+    }
+    json!({"indices": indices, "fields": out_fields})
+}
+
+// ----- aggregations -----------------------------------------------------------------------
+
+fn agg_type(def: &Value) -> Option<&str> {
+    def.as_object()?
+        .keys()
+        .map(String::as_str)
+        .find(|k| !matches!(*k, "aggs" | "aggregations" | "meta"))
+}
+
+fn sub_spec(def: &Value) -> Value {
+    def.get("aggs")
+        .or_else(|| def.get("aggregations"))
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The request with every `avg` asked as `stats`, which can be added up; `merge_aggs` turns
+/// the answer back into an average.
+pub(super) fn avg_as_stats(spec: &mut Value) {
+    let Some(map) = spec.as_object_mut() else {
+        return;
+    };
+    for def in map.values_mut() {
+        let Some(object) = def.as_object_mut() else {
+            continue;
+        };
+        if let Some(options) = object.remove("avg") {
+            object.insert("stats".to_owned(), options);
+        }
+        for key in ["aggs", "aggregations"] {
+            if let Some(sub) = object.get_mut(key) {
+                avg_as_stats(sub);
+            }
+        }
+    }
+}
+
+fn number_value(x: f64) -> Value {
+    serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
+}
+
+fn merge_aggs(spec: &Value, answers: &[&Value]) -> Result<Value, String> {
+    let mut out = Map::new();
+    let Some(spec) = spec.as_object() else {
+        return Ok(Value::Object(out));
+    };
+    for (name, def) in spec {
+        let parts: Vec<&Value> = answers.iter().filter_map(|a| a.get(name)).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let kind = agg_type(def).ok_or_else(|| format!("aggregation [{name}] has no type"))?;
+        out.insert(name.clone(), merge_one(kind, def, &parts)?);
+    }
+    Ok(Value::Object(out))
+}
+
+fn values<'a>(parts: &[&'a Value]) -> Vec<&'a Value> {
+    parts
+        .iter()
+        .filter_map(|p| p.get("value"))
+        .filter(|v| !v.is_null())
+        .collect()
+}
+
+fn merge_one(kind: &str, def: &Value, parts: &[&Value]) -> Result<Value, String> {
+    let cmp = |a: &&Value, b: &&Value| {
+        a.as_f64()
+            .partial_cmp(&b.as_f64())
+            .unwrap_or(Ordering::Equal)
+    };
+    Ok(match kind {
+        "min" => json!({"value": values(parts).into_iter().min_by(cmp).cloned()}),
+        "max" => json!({"value": values(parts).into_iter().max_by(cmp).cloned()}),
+        "sum" => {
+            json!({"value": number_value(values(parts).iter().filter_map(|v| v.as_f64()).sum())})
+        }
+        "value_count" => {
+            json!({"value": values(parts).iter().filter_map(|v| v.as_u64()).sum::<u64>()})
+        }
+        "avg" | "stats" => {
+            let count: u64 = parts.iter().map(|p| count_of(p, "count")).sum();
+            let sum: f64 = parts
+                .iter()
+                .filter_map(|p| p.get("sum").and_then(Value::as_f64))
+                .sum();
+            let avg = (count > 0).then(|| sum / count as f64);
+            if kind == "avg" {
+                json!({"value": avg.map(number_value)})
+            } else {
+                let min = parts
+                    .iter()
+                    .filter_map(|p| p.get("min").filter(|v| !v.is_null()))
+                    .min_by(cmp)
+                    .cloned();
+                let max = parts
+                    .iter()
+                    .filter_map(|p| p.get("max").filter(|v| !v.is_null()))
+                    .max_by(cmp)
+                    .cloned();
+                json!({"count": count, "min": min, "max": max,
+                    "avg": avg.map(number_value), "sum": number_value(sum)})
+            }
+        }
+        "filter" | "global" | "missing" => {
+            let mut out = parts[0].clone();
+            merge_bucket_into(&mut out, &sub_spec(def), parts)?;
+            out
+        }
+        "terms" => merge_terms(def, parts)?,
+        "histogram" | "date_histogram" | "range" | "date_range" | "filters" => {
+            merge_keyed(kind, def, parts)?
+        }
+        other => {
+            return Err(format!(
+                "the aggregation type [{other}] cannot be combined over indices that live on different nodes"
+            ));
+        }
+    })
+}
+
+/// Sets `doc_count` of `target` to the sum over `parts` and merges the sub-aggregations.
+fn merge_bucket_into(target: &mut Value, subs: &Value, parts: &[&Value]) -> Result<(), String> {
+    let merged = merge_aggs(subs, parts)?;
+    let Some(object) = target.as_object_mut() else {
+        return Ok(());
+    };
+    object.insert(
+        "doc_count".to_owned(),
+        json!(parts.iter().map(|p| count_of(p, "doc_count")).sum::<u64>()),
+    );
+    if let Value::Object(map) = merged {
+        object.extend(map);
+    }
+    Ok(())
+}
+
+/// Buckets of an answer with their keys; a keyed object and an array both work.
+fn entries(part: &Value) -> Vec<(String, &Value)> {
+    match part.get("buckets") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (
+                    b.get("key").map_or_else(|| i.to_string(), Value::to_string),
+                    b,
+                )
+            })
+            .collect(),
+        Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Merged buckets in the order in which their keys first appear, and the shape of the first.
+fn merge_buckets(def: &Value, parts: &[&Value]) -> Result<Vec<(String, Value)>, String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for part in parts {
+        for (key, bucket) in entries(part) {
+            if !groups.contains_key(&key) {
+                order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(bucket);
+        }
+    }
+    let subs = sub_spec(def);
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        let group = &groups[&key];
+        let mut bucket = group[0].clone();
+        merge_bucket_into(&mut bucket, &subs, group)?;
+        out.push((key, bucket));
+    }
+    Ok(out)
+}
+
+fn buckets_shape(first: &Value, merged: Vec<(String, Value)>) -> Value {
+    if first.get("buckets").is_some_and(Value::is_object) {
+        Value::Object(merged.into_iter().collect())
+    } else {
+        Value::Array(merged.into_iter().map(|(_, b)| b).collect())
+    }
+}
+
+fn merge_keyed(kind: &str, def: &Value, parts: &[&Value]) -> Result<Value, String> {
+    let mut merged = merge_buckets(def, parts)?;
+    if matches!(kind, "histogram" | "date_histogram") {
+        merged.sort_by(|(_, a), (_, b)| {
+            compare_values(a.get("key").unwrap_or(&NULL), b.get("key").unwrap_or(&NULL))
+        });
+    }
+    let mut out = parts[0].clone();
+    if let Some(object) = out.as_object_mut() {
+        object.insert("buckets".to_owned(), buckets_shape(parts[0], merged));
+    }
+    Ok(out)
+}
+
+fn merge_terms(def: &Value, parts: &[&Value]) -> Result<Value, String> {
+    let options = def.get("terms").cloned().unwrap_or_default();
+    let size = options
+        .get("size")
+        .and_then(as_usize)
+        .unwrap_or(DEFAULT_SIZE);
+    let order = match options.get("order") {
+        None => ("_count", true),
+        Some(spec) => {
+            let first = match spec {
+                Value::Array(list) => list.first(),
+                other => Some(other),
+            };
+            let pair = first
+                .and_then(Value::as_object)
+                .and_then(|m| m.iter().next())
+                .and_then(|(k, v)| v.as_str().map(|d| (k.as_str(), d)));
+            match pair {
+                Some((key @ ("_count" | "_key"), dir)) => (key, dir.eq_ignore_ascii_case("desc")),
+                _ => {
+                    return Err(
+                        "a terms aggregation that is ordered by a sub-aggregation cannot be combined over indices that live on different nodes"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    };
+    let mut merged = merge_buckets(def, parts)?;
+    merged.sort_by(|(_, a), (_, b)| {
+        let by_key = compare_values(a.get("key").unwrap_or(&NULL), b.get("key").unwrap_or(&NULL));
+        let by_count = count_of(a, "doc_count").cmp(&count_of(b, "doc_count"));
+        match order {
+            ("_key", desc) => {
+                if desc {
+                    by_key.reverse()
+                } else {
+                    by_key
+                }
+            }
+            (_, desc) => {
+                let primary = if desc { by_count.reverse() } else { by_count };
+                primary.then(by_key)
+            }
+        }
+    });
+    let dropped: u64 = merged
+        .iter()
+        .skip(size)
+        .map(|(_, b)| count_of(b, "doc_count"))
+        .sum();
+    merged.truncate(size);
+    let mut out = parts[0].clone();
+    if let Some(object) = out.as_object_mut() {
+        object.insert("buckets".to_owned(), buckets_shape(parts[0], merged));
+        object.insert(
+            "sum_other_doc_count".to_owned(),
+            json!(
+                parts
+                    .iter()
+                    .map(|p| count_of(p, "sum_other_doc_count"))
+                    .sum::<u64>()
+                    + dropped
+            ),
+        );
+        object.insert(
+            "doc_count_error_upper_bound".to_owned(),
+            json!(
+                parts
+                    .iter()
+                    .map(|p| count_of(p, "doc_count_error_upper_bound"))
+                    .sum::<u64>()
+            ),
+        );
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(total: u64, hits: &[(f64, i64)]) -> Value {
+        let list: Vec<Value> = hits
+            .iter()
+            .map(|(score, key)| json!({"_id": key.to_string(), "_score": score, "sort": [key]}))
+            .collect();
+        json!({"took": 3, "timed_out": false,
+            "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+            "hits": {"total": {"value": total, "relation": "eq"}, "max_score": null, "hits": list}})
+    }
+
+    fn ids(merged: &Value) -> Vec<String> {
+        merged["hits"]["hits"]
+            .as_array()
+            .map(|l| {
+                l.iter()
+                    .map(|h| h["_id"].as_str().unwrap_or("").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn hits_follow_the_sort_and_the_window_and_totals_add_up() {
+        let a = answer(3, &[(1.0, 1), (1.0, 4), (1.0, 7)]);
+        let b = answer(2, &[(1.0, 2), (1.0, 3)]);
+        let body = json!({"sort": [{"n": "asc"}], "from": 1, "size": 3});
+        let merged = merge_search(&[a.clone(), b.clone()], &body, "", &[], 0).expect("merged");
+        assert_eq!(ids(&merged), ["2", "3", "4"]);
+        assert_eq!(merged["hits"]["total"]["value"], 5);
+        assert_eq!(merged["_shards"]["total"], 2);
+        let desc = json!({"sort": [{"n": {"order": "desc"}}], "size": 2});
+        let merged = merge_search(&[a, b], &desc, "", &[], 0).expect("merged");
+        assert_eq!(ids(&merged), ["7", "4"]);
+    }
+
+    #[test]
+    fn without_a_sort_the_score_decides_and_the_url_overrides_the_body() {
+        let a = answer(2, &[(3.0, 1), (1.0, 2)]);
+        let b = answer(1, &[(2.0, 3)]);
+        let merged = merge_search(&[a, b], &json!({"size": 10}), "size=2", &[], 0).expect("merged");
+        assert_eq!(ids(&merged), ["1", "3"]);
+    }
+
+    #[test]
+    fn the_total_is_capped_unless_it_is_tracked_exactly() {
+        let a = answer(9_000, &[]);
+        let b = answer(9_000, &[]);
+        let capped = merge_search(&[a.clone(), b.clone()], &json!({}), "", &[], 0).expect("merged");
+        assert_eq!(
+            capped["hits"]["total"],
+            json!({"value": 10000, "relation": "gte"})
+        );
+        let exact =
+            merge_search(&[a, b], &json!({"track_total_hits": true}), "", &[], 0).expect("merged");
+        assert_eq!(exact["hits"]["total"]["value"], 18_000);
+    }
+
+    #[test]
+    fn missing_sort_values_come_last_in_both_directions() {
+        let keys = sort_keys(&json!({"sort": [{"n": "desc"}]}));
+        assert_eq!(
+            compare_sort(&keys, &[Value::Null], &[json!(5)]),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn aggregations_are_added_up() {
+        let spec = json!({
+            "by": {"terms": {"field": "k", "size": 2}, "aggs": {"s": {"sum": {"field": "n"}}}},
+            "avg_n": {"avg": {"field": "n"}},
+            "lo": {"min": {"field": "n"}},
+            "hits": {"value_count": {"field": "n"}}
+        });
+        let mut node_spec = spec.clone();
+        avg_as_stats(&mut node_spec);
+        assert!(node_spec["avg_n"].get("stats").is_some());
+        let a = json!({
+            "by": {"doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": [
+                {"key": "x", "doc_count": 2, "s": {"value": 3.0}},
+                {"key": "y", "doc_count": 1, "s": {"value": 1.0}}]},
+            "avg_n": {"count": 3, "min": 1.0, "max": 2.0, "avg": 1.0, "sum": 3.0},
+            "lo": {"value": 4.0}, "hits": {"value": 3}
+        });
+        let b = json!({
+            "by": {"doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": [
+                {"key": "y", "doc_count": 5, "s": {"value": 10.0}},
+                {"key": "z", "doc_count": 1, "s": {"value": 2.0}}]},
+            "avg_n": {"count": 1, "min": 9.0, "max": 9.0, "avg": 9.0, "sum": 9.0},
+            "lo": {"value": 2.0}, "hits": {"value": 1}
+        });
+        let merged = merge_aggs(&spec, &[&a, &b]).expect("merged");
+        assert_eq!(merged["by"]["buckets"][0]["key"], "y");
+        assert_eq!(merged["by"]["buckets"][0]["doc_count"], 6);
+        assert_eq!(merged["by"]["buckets"][0]["s"]["value"], 11.0);
+        assert_eq!(merged["by"]["buckets"][1]["key"], "x");
+        assert_eq!(merged["by"]["sum_other_doc_count"], 1);
+        assert_eq!(merged["avg_n"]["value"], 3.0);
+        assert_eq!(merged["lo"]["value"], 2.0);
+        assert_eq!(merged["hits"]["value"], 4);
+    }
+
+    #[test]
+    fn an_aggregation_that_cannot_be_added_up_is_refused() {
+        let spec = json!({"c": {"cardinality": {"field": "k"}}});
+        let a = json!({"c": {"value": 3}});
+        assert!(merge_aggs(&spec, &[&a, &a]).is_err());
+    }
+
+    #[test]
+    fn counts_and_field_caps_are_put_together() {
+        let a = json!({"count": 2, "_shards": {"total": 1, "successful": 1, "failed": 0}});
+        let b = json!({"count": 5, "_shards": {"total": 1, "successful": 1, "failed": 0}});
+        let merged = merge_count(&[a, b], &[], 1);
+        assert_eq!(merged["count"], 7);
+        assert_eq!(merged["_shards"]["total"], 3);
+        assert_eq!(merged["_shards"]["failed"], 1);
+        let x = json!({"indices": ["i1"], "fields": {"f": {"keyword": {"type": "keyword", "searchable": true, "aggregatable": true}}}});
+        let y = json!({"indices": ["i2"], "fields": {"f": {"keyword": {"type": "keyword", "searchable": true, "aggregatable": false}},
+            "g": {"long": {"type": "long", "searchable": true, "aggregatable": true}}}});
+        let merged = merge_field_caps(&[x, y]);
+        assert_eq!(merged["indices"], json!(["i1", "i2"]));
+        assert_eq!(merged["fields"]["f"]["keyword"]["aggregatable"], false);
+        assert!(merged["fields"]["g"]["long"].is_object());
+    }
+}
