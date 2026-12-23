@@ -22,7 +22,9 @@ use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::engine::{RefreshPolicy, SearchScope, SingleNodeEngine, WriteOptions, WriteResult};
+use crate::engine::{
+    RefreshPolicy, SearchScope, SingleNodeEngine, WalBatchMap, WriteOptions, WriteResult,
+};
 use crate::server::HttpRequestContext;
 
 /// Node that runs every task of this process.
@@ -1273,6 +1275,8 @@ struct BatchResult {
     failures: Vec<(Value, u16)>,
     dest_indices: BTreeSet<String>,
     requests: usize,
+    /// WAL records of the documents written so far (see [`run_worker`]).
+    wal: WalBatchMap,
 }
 
 fn failure(index: &str, id: Option<&str>, err: &QuorixError) -> (Value, u16) {
@@ -1372,7 +1376,9 @@ impl Writer<'_> {
             user: Some(self.sec.clone()),
             ..Default::default()
         };
-        let result = self.engine.delete_doc(&doc.index, &doc.id, &opts);
+        let result =
+            self.engine
+                .delete_doc_with_wal_batch(&doc.index, &doc.id, &opts, Some(&mut batch.wal));
         self.record(result, &doc.index, Some(&doc.id), batch, true);
         Ok(())
     }
@@ -1422,7 +1428,12 @@ impl Writer<'_> {
                 user: Some(self.sec.clone()),
                 ..Default::default()
             };
-            let result = self.engine.delete_doc(&doc.index, &doc.id, &opts);
+            let result = self.engine.delete_doc_with_wal_batch(
+                &doc.index,
+                &doc.id,
+                &opts,
+                Some(&mut batch.wal),
+            );
             self.record(result, &doc.index, Some(&doc.id), batch, true);
             return Ok(());
         }
@@ -1434,9 +1445,13 @@ impl Writer<'_> {
             user: Some(self.sec.clone()),
             ..Default::default()
         };
-        let result = self
-            .engine
-            .index_doc(&doc.index, Some(&doc.id), &source, &opts);
+        let result = self.engine.index_doc_with_wal_batch(
+            &doc.index,
+            Some(&doc.id),
+            &source,
+            &opts,
+            Some(&mut batch.wal),
+        );
         self.record(result, &doc.index, Some(&doc.id), batch, false);
         Ok(())
     }
@@ -1505,7 +1520,10 @@ impl Writer<'_> {
                 ..Default::default()
             };
             let result = match id.as_deref() {
-                Some(id) => self.engine.delete_doc(&index, id, &opts),
+                Some(id) => {
+                    self.engine
+                        .delete_doc_with_wal_batch(&index, id, &opts, Some(&mut batch.wal))
+                }
                 None => Err(illegal("delete requires an id")),
             };
             self.record(result, &index, id.as_deref(), batch, true);
@@ -1529,7 +1547,13 @@ impl Writer<'_> {
             );
         }
         opts.version = version.and_then(|v| u64::try_from(v).ok());
-        let result = self.engine.index_doc(&index, id.as_deref(), &source, &opts);
+        let result = self.engine.index_doc_with_wal_batch(
+            &index,
+            id.as_deref(),
+            &source,
+            &opts,
+            Some(&mut batch.wal),
+        );
         self.record(result, &index, id.as_deref(), batch, false);
         Ok(())
     }
@@ -1616,12 +1640,20 @@ fn run_worker(
             None => page.docs.len(),
         };
         let mut batch = BatchResult::default();
+        let mut written = Ok(());
         for doc in &page.docs[..take] {
             if worker.cancel.is_cancelled() {
                 break;
             }
-            writer.write_doc(doc, &mut batch)?;
+            written = writer.write_doc(doc, &mut batch);
+            if written.is_err() {
+                break;
+            }
         }
+        // One write of the log per page, as for `_bulk`. Also after an error: the documents
+        // before it are written.
+        engine.flush_wal_batch(std::mem::take(&mut batch.wal))?;
+        written?;
         outcome.dest_indices.append(&mut batch.dest_indices);
         last_requests = batch.requests;
         if !batch.failures.is_empty() {

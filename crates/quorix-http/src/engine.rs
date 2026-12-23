@@ -6809,6 +6809,19 @@ impl SingleNodeEngine {
         source: &[u8],
         opts: &WriteOptions,
     ) -> QuorixResult<WriteOutcome> {
+        self.index_doc_with_wal_batch(index, id, source, opts, None)
+    }
+
+    /// [`Self::index_doc`] that leaves the WAL record in `wal_batch`; the caller writes the batch
+    /// with [`Self::flush_wal_batch`] before it reports the document as written.
+    pub(crate) fn index_doc_with_wal_batch(
+        &self,
+        index: &str,
+        id: Option<&str>,
+        source: &[u8],
+        opts: &WriteOptions,
+        mut wal_batch: Option<&mut WalBatchMap>,
+    ) -> QuorixResult<WriteOutcome> {
         let effective_create_only = opts.create_only || id.is_none();
         for attempt in 0..=MAX_STALE_WRITE_INDEX_RETRIES {
             let target = self.resolve_write_target(index, effective_create_only)?;
@@ -6825,7 +6838,8 @@ impl SingleNodeEngine {
                 let mut state = Self::lock(&shard);
                 canonical_source(&mut state.arena, source)?
             };
-            match self.execute_write_target(&target, id, &canonical, opts, None) {
+            match self.execute_write_target(&target, id, &canonical, opts, wal_batch.as_deref_mut())
+            {
                 Err(err) if err.is_retryable() && attempt < MAX_STALE_WRITE_INDEX_RETRIES => {
                     continue;
                 }

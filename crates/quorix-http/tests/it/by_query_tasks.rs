@@ -6,17 +6,21 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::CONTENT_TYPE;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
-use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
+use quorix_common::{
+    BreakerLimits, CircuitBreakerRegistry, IndexUuid, LocalWalMetadataStore, QuorixResult,
+    SegmentUlid, ThreadPoolRegistry,
+};
 use quorix_http::{
-    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
-    UnifiedHttpHandler,
+    DEFAULT_INDEXING_BUFFER_BYTES, FullBytesBody, HttpServerConfig, NodePersistence,
+    QuorixHttpServer, ServerHandle, SingleNodeEngine, UnifiedHttpHandler, WalBatchEntry,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -50,6 +54,10 @@ fn breakers() -> CircuitBreakerRegistry {
 }
 
 async fn start_node() -> Node {
+    start_node_with(SingleNodeEngine::new().expect("engine")).await
+}
+
+async fn start_node_with(engine: Arc<SingleNodeEngine>) -> Node {
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));
@@ -58,7 +66,6 @@ async fn start_node() -> Node {
         .await
         .expect("bind");
     let addr = server.local_addr();
-    let engine = SingleNodeEngine::new().expect("engine");
     let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info));
     let handle = server.start(handler);
     Node {
@@ -498,4 +505,116 @@ async fn a_failure_item_names_its_cause_without_root_causes() {
         );
         assert!(failure["cause"].get("root_cause").is_none(), "{failure}");
     }
+}
+
+/// Counts how the log is written: records alone, and records per batch.
+#[derive(Default)]
+struct LogCounter {
+    alone: AtomicUsize,
+    batches: Mutex<Vec<usize>>,
+}
+
+impl NodePersistence for LogCounter {
+    fn on_index_created(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_index_deleted(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+        _seq_no: u64,
+        _primary_term: u64,
+        _op_is_delete: bool,
+        _doc_id: &str,
+        _canonical_source: &[u8],
+    ) -> QuorixResult<()> {
+        self.alone.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn on_wal_records_batch(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+        _primary_term: u64,
+        records: Vec<WalBatchEntry>,
+    ) -> QuorixResult<()> {
+        self.batches.lock().expect("batches").push(records.len());
+        Ok(())
+    }
+
+    fn on_segment_flushed(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+        _ulid: SegmentUlid,
+        _doc_count: u32,
+        _qseg_bytes: &[u8],
+        _file_xxh3_128: u128,
+        _active_segments: &[(SegmentUlid, u32, u64, u128)],
+        _max_seq_no: u64,
+        _primary_term: u64,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_segments_replaced(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+        _active_segments: &[(SegmentUlid, u32, u64, u128)],
+        _max_seq_no: u64,
+        _primary_term: u64,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn every_page_is_one_write_of_the_log() {
+    let log = Arc::new(LogCounter::default());
+    let engine = SingleNodeEngine::with_store_and_persistence(
+        Arc::new(LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([7; 16]),
+            "by-query-log",
+        )),
+        Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools")),
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        Some(Arc::clone(&log) as Arc<dyn NodePersistence>),
+    )
+    .expect("engine");
+    let node = start_node_with(engine).await;
+    seed(&node, "src", 25).await;
+    let taken = || std::mem::take(&mut *log.batches.lock().expect("batches"));
+    taken();
+
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/_reindex?refresh=true",
+        json!({"source": {"index": "src", "size": 10}, "dest": {"index": "dst"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(taken(), [10, 10, 5]);
+
+    let update = json!({"script": {"source": "if (ctx._source.keep) { ctx.op = 'delete' }"}});
+    let path = "/dst/_update_by_query?refresh=true&scroll_size=20";
+    let (status, body) = send(&node, Method::POST, path, update).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 13, "{body}");
+    assert_eq!(taken(), [20, 5]);
+
+    let path = "/dst/_delete_by_query?scroll_size=8";
+    let query = json!({"query": {"match_all": {}}});
+    let (status, body) = send(&node, Method::POST, path, query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 12, "{body}");
+    assert_eq!(taken(), [8, 4]);
+    assert_eq!(log.alone.load(Ordering::SeqCst), 0);
 }
