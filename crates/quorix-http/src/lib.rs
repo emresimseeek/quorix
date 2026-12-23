@@ -31,6 +31,7 @@ mod field_query_checks;
 pub mod filter_path;
 pub mod handshake;
 mod index_settings;
+mod plugin_index_settings;
 pub mod indices_ops;
 pub mod indices_ops_handler;
 pub mod ingest;

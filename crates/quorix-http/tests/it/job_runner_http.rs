@@ -182,3 +182,91 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
 
     handle.shutdown_handle().shutdown();
 }
+
+#[tokio::test]
+async fn an_ism_rollover_created_over_http_moves_the_write_alias() {
+    let limit = 256 * 1024 * 1024;
+    let breakers = CircuitBreakerRegistry::with_batch_size(
+        BreakerLimits {
+            parent: limit,
+            request: limit,
+            in_flight_requests: limit,
+            fielddata: limit,
+            knn: limit,
+            script: limit,
+        },
+        0,
+    );
+    let engine = SingleNodeEngine::new().expect("engine");
+    let config = HttpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_header_read_timeout(Duration::from_secs(5));
+    let info = config.handshake.clone();
+    let server = QuorixHttpServer::bind(config, breakers)
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let handle = server.start(Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info)));
+
+    let (status, _) = send(
+        addr,
+        Method::PUT,
+        "/_cluster/settings",
+        r#"{"persistent":{"plugins.index_state_management.job_interval":1,"plugins.index_state_management.jitter":0}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = send(
+        addr,
+        Method::PUT,
+        "/_plugins/_ism/policies/roll",
+        r#"{"policy":{"description":"d","default_state":"hot","states":[
+            {"name":"hot","actions":[{"rollover":{"min_doc_count":2}}],"transitions":[]}]}}"#,
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let (status, _) = send(
+        addr,
+        Method::PUT,
+        "/logs-000001",
+        r#"{"settings":{"plugins.index_state_management.rollover_alias":"logs"},
+            "aliases":{"logs":{"is_write_index":true}}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for id in ["1", "2"] {
+        let (status, _) = send(
+            addr,
+            Method::PUT,
+            &format!("/logs-000001/_doc/{id}?refresh=true"),
+            r#"{"a":1}"#,
+        )
+        .await;
+        assert!(status.is_success());
+    }
+    let (_, added) = send(
+        addr,
+        Method::POST,
+        "/_plugins/_ism/add/logs-000001",
+        r#"{"policy_id":"roll"}"#,
+    )
+    .await;
+    assert_eq!(added["updated_indices"], 1, "{added}");
+
+    let start = now_ms();
+    // Plans the job, initialises it, then runs the rollover step.
+    for minute in 0..3 {
+        run_jobs(&engine, start + minute * 60_000).await;
+    }
+    let (_, alias) = send(addr, Method::GET, "/_alias/logs", "").await;
+    assert_eq!(
+        alias["logs-000002"]["aliases"]["logs"]["is_write_index"], true,
+        "{alias}"
+    );
+    assert_eq!(
+        alias["logs-000001"]["aliases"]["logs"]["is_write_index"], false,
+        "{alias}"
+    );
+
+    handle.shutdown_handle().shutdown();
+}

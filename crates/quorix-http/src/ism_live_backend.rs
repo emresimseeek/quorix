@@ -227,6 +227,23 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let index_age_ms = self.clock.now_unix_ms().saturating_sub(shard.created_at_ms);
         let size_bytes = stats.store_size_bytes;
         let primary_shards = u64::from(meta.settings.number_of_shards.max(1));
+        let rollover_alias = setting_of(
+            &meta,
+            &[
+                "index.plugins.index_state_management.rollover_alias",
+                "index.opendistro.index_state_management.rollover_alias",
+                "plugins.index_state_management.rollover_alias",
+            ],
+        );
+        // An index addressed by its own name is the write index of its rollover alias when the
+        // alias points at it.
+        let alias_write_index = alias_write_index.or_else(|| {
+            rollover_alias
+                .as_deref()
+                .and_then(|alias| state.write_index_for_alias(alias))
+                .filter(|write_index| *write_index == target)
+                .map(str::to_owned)
+        });
         let read_only = has_index_block(&meta, "write")
             || has_index_block(&meta, "read_only")
             || has_index_block(&meta, "read_only_allow_delete");
@@ -246,14 +263,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             snapshots: Vec::new(),
             notifications: Vec::new(),
             index_uuid: meta.uuid.to_string(),
-            rollover_alias: setting_of(
-                &meta,
-                &[
-                    "index.plugins.index_state_management.rollover_alias",
-                    "index.opendistro.index_state_management.rollover_alias",
-                    "plugins.index_state_management.rollover_alias",
-                ],
-            ),
+            rollover_alias,
             data_stream: state
                 .data_stream_owning_backing_index(&target)
                 .map(|stream| stream.name.clone()),
