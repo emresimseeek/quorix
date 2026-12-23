@@ -592,6 +592,8 @@ struct GroupCommitShared<S: StorageIo> {
     writer_notify: Notify,
     space_notify: Notify,
     closed: AtomicBool,
+    /// The writer task is over: nobody takes a request from the queue any more.
+    ended: AtomicBool,
     active_wal_gen: AtomicU64,
     last_committed_lsn: AtomicU64,
     has_committed_lsn: AtomicBool,
@@ -607,6 +609,23 @@ struct GroupCommitShared<S: StorageIo> {
 }
 
 impl<S: StorageIo> GroupCommitShared<S> {
+    /// Queues a request for the writer task; gives it back when the queue is full.
+    fn submit(&self, req: AppendRequest) -> Result<(), AppendRequest> {
+        self.queue.push(req)?;
+        self.writer_notify.notify_one();
+        // The end of the task sets the flag before it empties the queue, and here the push comes
+        // before the look at the flag. So one of the two sees the request in every order.
+        if self.ended.load(Ordering::SeqCst) {
+            self.refuse_queued();
+        }
+        Ok(())
+    }
+
+    /// Drops the queued requests, which answers their senders with the closed error.
+    fn refuse_queued(&self) {
+        while self.queue.pop().is_some() {}
+    }
+
     fn stats(&self) -> GroupCommitStats {
         GroupCommitStats {
             batches_committed: self.batches_committed.load(Ordering::Relaxed),
@@ -694,6 +713,7 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
             writer_notify: Notify::new(),
             space_notify: Notify::new(),
             closed: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             active_wal_gen: AtomicU64::new(writer.current_wal_gen()),
             last_committed_lsn: AtomicU64::new(initial_lsn.unwrap_or(0)),
             has_committed_lsn: AtomicBool::new(initial_lsn.is_some()),
@@ -709,7 +729,9 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
         });
 
         let task_shared = Arc::clone(&shared);
+        let end = WriterEnd(Arc::clone(&shared));
         let writer_handle = tokio::spawn(async move {
+            let _end = end;
             run_group_commit_loop(
                 writer,
                 task_shared,
@@ -750,11 +772,8 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
             if self.shared.closed.load(Ordering::Acquire) {
                 return Err(closed_error());
             }
-            match self.shared.queue.push(req) {
-                Ok(()) => {
-                    self.shared.writer_notify.notify_one();
-                    break;
-                }
+            match self.shared.submit(req) {
+                Ok(()) => break,
                 Err(returned) => {
                     req = returned;
                 }
@@ -767,11 +786,8 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
             if self.shared.closed.load(Ordering::Acquire) {
                 return Err(closed_error());
             }
-            match self.shared.queue.push(req) {
-                Ok(()) => {
-                    self.shared.writer_notify.notify_one();
-                    break;
-                }
+            match self.shared.submit(req) {
+                Ok(()) => break,
                 Err(returned) => {
                     req = returned;
                     notified.await;
@@ -808,7 +824,7 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
             payload,
             reply,
         };
-        if self.shared.queue.push(req).is_err() {
+        if self.shared.submit(req).is_err() {
             self.shared
                 .rejected_requests
                 .fetch_add(1, Ordering::Relaxed);
@@ -816,7 +832,6 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
                 reason: "WAL group-commit queue is full".to_owned(),
             });
         }
-        self.shared.writer_notify.notify_one();
         rx.await.unwrap_or_else(|_| Err(closed_error()))
     }
 
@@ -913,6 +928,19 @@ fn can_coalesce(
         && batch_payload_len
             .checked_add(next.payload.len())
             .is_some_and(|total| total <= max_batch_payload)
+}
+
+/// Marks the end of the writer task, also when the task is aborted or panics: the requests that it
+/// leaves behind are refused, else their senders would wait for ever.
+struct WriterEnd<S: StorageIo>(Arc<GroupCommitShared<S>>);
+
+impl<S: StorageIo> Drop for WriterEnd<S> {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.ended.store(true, Ordering::SeqCst);
+        self.0.refuse_queued();
+        self.0.space_notify.notify_waiters();
+    }
 }
 
 async fn run_group_commit_loop<S: StorageIo + 'static>(
@@ -1428,6 +1456,80 @@ mod tests {
             assert_eq!(replay.entries[0].frame_count, receipt.frame_count);
             assert_eq!(replay.into_records(), vec![big]);
             assert_eq!(buf_pool.stats().checked_out, 0);
+        });
+    }
+
+    async fn small_wal(io: &Arc<MemStorageIo>) -> Arc<GroupCommitWal<MemStorageIo>> {
+        let pool = WalSegmentPool::new(
+            Arc::clone(io),
+            AlignedBufPool::with_capacity(4),
+            PathBuf::from("/wal"),
+            WalSegmentPoolConfig::default().with_segment_size((WAL_BLOCK_SIZE * 4) as u64),
+        )
+        .expect("pool");
+        let config = GroupCommitConfig::new([0x66; 16])
+            .with_segment_size((WAL_BLOCK_SIZE * 4) as u64)
+            .with_max_frame_bytes(WAL_BLOCK_SIZE)
+            .with_queue_capacity(1)
+            .with_max_linger(Duration::ZERO);
+        Arc::new(
+            GroupCommitWal::open(Arc::new(pool), config)
+                .await
+                .expect("wal"),
+        )
+    }
+
+    #[test]
+    fn an_aborted_writer_answers_running_queued_and_blocked_requests() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let wal = small_wal(&io).await;
+            let gate = io.arm_next_write_pause();
+            let append = |seq| {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append(1, make_record(seq, 1, "doc", b"{}".to_vec()))
+                        .await
+                })
+            };
+            let running = append(0);
+            gate.wait_paused().await;
+            let queued = append(1);
+            while wal.shared.queue.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // The queue holds one request, so this one waits for space.
+            let blocked = append(2);
+            tokio::task::yield_now().await;
+
+            wal.writer_handle.as_ref().expect("writer").abort();
+            for request in [running, queued, blocked] {
+                assert!(request.await.expect("task").is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_that_is_queued_after_the_writer_ended_is_refused() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let wal = small_wal(&io).await;
+            wal.writer_handle.as_ref().expect("writer").abort();
+            while !wal.shared.ended.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            // A sender that looked at `closed` before the end pushes now.
+            let (record_count, payload) =
+                encode_batch(&[make_record(0, 1, "doc", b"{}".to_vec())]).expect("encode");
+            let (reply, rx) = oneshot::channel();
+            let request = AppendRequest {
+                term: 1,
+                record_count,
+                payload,
+                reply,
+            };
+            assert!(wal.shared.submit(request).is_ok());
+            assert!(rx.await.is_err(), "the request is dropped, not kept");
         });
     }
 

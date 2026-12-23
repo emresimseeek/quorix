@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+pub use hyper::body::Bytes;
 pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
@@ -9,12 +10,16 @@ mod access;
 pub mod admin_handler;
 mod async_search;
 mod by_query;
+mod cat_cluster;
 pub mod cat_list;
 pub mod cat_list_handler;
 pub mod cluster_alloc_handler;
 pub mod cluster_extra_handler;
+mod cluster_health;
+mod cluster_report;
 pub mod cluster_service;
 mod cluster_settings;
+mod cluster_view;
 pub mod compression;
 pub mod core_extra_handler;
 pub mod core_handler;
@@ -44,11 +49,17 @@ pub mod ml_handler;
 pub mod mustache;
 mod nested_split;
 pub mod neural_handler;
+mod node_fanout;
+mod nodes_report;
+mod operation_permits;
 pub mod otlp_tracer;
 pub mod params;
 pub mod pprof_handler;
 mod rank_eval;
+pub mod recovery;
 pub mod remote_store_handler;
+pub mod remote_write;
+pub mod replication;
 pub mod router;
 pub mod sax;
 pub mod scripts_handler;
@@ -63,6 +74,7 @@ pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;
 pub mod sql_ppl_handler;
+mod state_follow;
 mod suggest_parse;
 mod tasks_api;
 pub mod templates_handler;
@@ -89,8 +101,8 @@ pub use engine::{
     DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS, DataStreamStats, DocSnapshot,
     EngineCountResult, EngineMetadataStore, EngineSearchResult, IndexStats, IndexSummary,
     MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodePersistence, NodeStats, RefreshPolicy,
-    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry,
-    WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
+    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry, WalOp,
+    WalOpKind, WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
 };
 pub use filter_path::{FilterPath, filter_json_response, format_json_pretty};
 pub use handshake::{
@@ -126,6 +138,14 @@ pub use pprof_handler::{
 pub use quorix_plugins::AD_API_OPERATIONS;
 #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
 pub use quorix_plugins::ALERTING_API_OPERATIONS;
+pub use recovery::{
+    CommitPin, MAX_RECOVERY_BUFFER_BYTES, MAX_RECOVERY_READ_BYTES, RecoveredIndexData,
+    RecoveryFile, RecoverySource, RecoveryStore, RecoveryTarget,
+};
+pub use replication::{
+    Checkpoints, CopyFailure, OpBatch, OpKind, ReplicaCheckpoints, ReplicatedOp, ReplicationHook,
+    ShardAck, WritePermit,
+};
 pub use router::{
     CORE_ROUTE_COUNT, HttpMethod, MAX_PATH_DEPTH, MAX_PATH_PARAMS, MethodMask, NAMESPACE_COUNT,
     OPENAPI_ROUTES, OPENAPI_SPEC_SHA256, OPERATION_COUNT, PathParam, PathParams, PriorityDfaRouter,

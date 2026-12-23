@@ -318,6 +318,18 @@ pub struct IndexOpResult {
     /// Total `.qseg` bytes of every segment flushed by this write; `auto_flushed` carries only
     /// the last of them when one write flushed several buffers.
     pub auto_flushed_bytes: u64,
+    /// `true` when the operation came from another copy or the WAL and the document already
+    /// had a newer sequence number: nothing was changed.
+    pub stale: bool,
+}
+
+/// Sequence number and version that an operation of another copy or of the WAL brings along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicatedStamp {
+    /// Sequence number assigned by the primary.
+    pub seq_no: SeqNo,
+    /// Version assigned by the primary; `None` when the log did not keep it.
+    pub version: Option<u64>,
 }
 
 /// Snapshot telemetry for a [`DwptPool`].
@@ -430,6 +442,8 @@ pub struct DwptPool {
     docs_deleted: AtomicU64,
     auto_id_fast_path_ops: AtomicU64,
     doc_lock_acquisitions: AtomicU64,
+    /// Sequence numbers consumed by failed writes, waiting to be recorded as no-ops.
+    burned_seq_nos: Mutex<Vec<SeqNo>>,
     auto_flushes: AtomicU64,
     manual_refreshes: AtomicU64,
 }
@@ -536,6 +550,7 @@ impl DwptPool {
             docs_deleted: AtomicU64::new(0),
             auto_id_fast_path_ops: AtomicU64::new(0),
             doc_lock_acquisitions: AtomicU64::new(0),
+            burned_seq_nos: Mutex::new(Vec::new()),
             auto_flushes: AtomicU64::new(0),
             manual_refreshes: AtomicU64::new(0),
         })
@@ -724,7 +739,7 @@ impl DwptPool {
     /// Indexes `doc` through the lock-free per-thread DWPT write path, triggering automatic flush
     /// of the largest DWPT whenever `total_buffered_bytes >= flush_threshold_bytes`.
     pub fn index_document(&self, doc: &DwptDocument<'_>) -> QuorixResult<IndexOpResult> {
-        self.index_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
+        self.index_document_internal::<fn(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>>(
             doc,
             &[],
             None,
@@ -739,7 +754,7 @@ impl DwptPool {
         doc: &DwptDocument<'_>,
         nested_children: &[crate::dwpt::NestedChild<'_>],
     ) -> QuorixResult<IndexOpResult> {
-        self.index_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
+        self.index_document_internal::<fn(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>>(
             doc,
             nested_children,
             None,
@@ -756,52 +771,100 @@ impl DwptPool {
         pre_wal: F,
     ) -> QuorixResult<IndexOpResult>
     where
-        F: FnOnce(SeqNo, PrimaryTerm) -> QuorixResult<()>,
+        F: FnOnce(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>,
     {
         self.index_document_internal(doc, nested_children, None, Some(pre_wal))
     }
 
-    /// Indexes `doc` after invoking `pre_wal(seq_no, primary_term)` **before** mutating the
-    /// in-memory `LiveVersionMap` or DWPT buffer. A failed pre-commit hook leaves memory untouched.
+    /// Indexes `doc` after invoking `pre_wal(seq_no, primary_term, version)` **before** mutating
+    /// the in-memory `LiveVersionMap` or DWPT buffer. The version is the one the write gets: it
+    /// was validated under the `docIdLock` that stays held until the commit. A failed pre-commit
+    /// hook leaves memory untouched.
     pub fn index_document_with_pre_wal<F>(
         &self,
         doc: &DwptDocument<'_>,
         pre_wal: F,
     ) -> QuorixResult<IndexOpResult>
     where
-        F: FnOnce(SeqNo, PrimaryTerm) -> QuorixResult<()>,
+        F: FnOnce(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>,
     {
         self.index_document_internal(doc, &[], None, Some(pre_wal))
     }
 
-    /// Replays a WAL document under its original `seq_no` without allocating a new sequence.
-    pub fn replay_document(
+    /// Applies a document of another copy or of the WAL with exactly its sequence number (and
+    /// version when known), without validating preconditions and without a new sequence number.
+    pub fn apply_replicated_document(
         &self,
         doc: &DwptDocument<'_>,
-        seq_no: SeqNo,
+        stamp: ReplicatedStamp,
     ) -> QuorixResult<IndexOpResult> {
-        self.index_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
+        self.index_document_internal::<fn(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>>(
             doc,
             &[],
-            Some(seq_no),
+            Some(stamp),
             None,
         )
     }
 
-    /// Replays a WAL document with contiguous nested child documents under its original `seq_no`.
+    /// [`Self::apply_replicated_document`] with contiguous nested child documents.
     #[allow(clippy::type_complexity)]
-    pub fn replay_document_with_nested_children(
+    pub fn apply_replicated_document_with_nested_children(
         &self,
         doc: &DwptDocument<'_>,
         nested_children: &[crate::dwpt::NestedChild<'_>],
-        seq_no: SeqNo,
+        stamp: ReplicatedStamp,
     ) -> QuorixResult<IndexOpResult> {
-        self.index_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
+        self.index_document_internal::<fn(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>>(
             doc,
             nested_children,
-            Some(seq_no),
+            Some(stamp),
             None,
         )
+    }
+
+    /// Applies a delete of another copy or of the WAL under the `docIdLock` of the id.
+    pub fn apply_replicated_delete(
+        &self,
+        id: &str,
+        primary_term: PrimaryTerm,
+        stamp: ReplicatedStamp,
+        previous_version: u64,
+        segment_location: Option<(SegmentUlid, u32)>,
+    ) -> QuorixResult<Option<DeleteOpResult>> {
+        let _lock = self.doc_locks.lock(id);
+        self.doc_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+        let _in_flight = self.begin_op();
+        let applied = self.live_version_map.apply_replicated_delete(
+            id,
+            primary_term,
+            stamp.seq_no,
+            stamp.version,
+            previous_version,
+            segment_location,
+        )?;
+        if applied.is_some() {
+            self.docs_deleted.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(applied)
+    }
+
+    /// Takes the sequence numbers that writes consumed without an operation (a failed WAL
+    /// append or commit after the number was allocated). The caller records them as no-ops.
+    pub fn take_burned_seq_nos(&self) -> Vec<SeqNo> {
+        std::mem::take(
+            &mut *self
+                .burned_seq_nos
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn burn_seq_no(&self, seq_no: SeqNo) {
+        self.burned_seq_nos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(seq_no);
+        self.live_version_map.mark_seq_no_completed(seq_no);
     }
 
     #[allow(clippy::type_complexity)]
@@ -809,11 +872,11 @@ impl DwptPool {
         &self,
         doc: &DwptDocument<'_>,
         nested_children: &[crate::dwpt::NestedChild<'_>],
-        forced_seq_no: Option<SeqNo>,
+        forced: Option<ReplicatedStamp>,
         pre_wal: Option<F>,
     ) -> QuorixResult<IndexOpResult>
     where
-        F: FnOnce(SeqNo, PrimaryTerm) -> QuorixResult<()>,
+        F: FnOnce(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>,
     {
         if doc.op_type == DocOpType::Delete {
             return Err(QuorixError::IllegalArgument {
@@ -834,17 +897,21 @@ impl DwptPool {
         // validation and the commit below, so an id that was unknown now stays unknown and the
         // commit skips the lookup in the published segments.
         let mut presence = Presence::Unknown;
+        let mut probed_version = 1;
         let _doc_lock = if is_auto_fast_path {
             None
         } else {
             let guard = self.doc_locks.lock(&id_string);
             self.doc_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
-            let (_, _, probed) = self.live_version_map.validate_write_probe(
-                &id_string,
-                doc.op_type,
-                doc.concurrency,
-            )?;
-            presence = probed;
+            if forced.is_none() {
+                let (version, _, probed) = self.live_version_map.validate_write_probe(
+                    &id_string,
+                    doc.op_type,
+                    doc.concurrency,
+                )?;
+                presence = probed;
+                probed_version = version;
+            }
             Some(guard)
         };
 
@@ -855,26 +922,31 @@ impl DwptPool {
         let dwpt = checkout.buffer_mut();
         dwpt.validate_document(doc)?;
 
-        let committed = if let Some(seq_no) = forced_seq_no {
-            if is_auto_fast_path {
-                self.live_version_map.commit_auto_generated_with_seq_no(
-                    id_string.clone(),
-                    doc.primary_term,
-                    seq_no,
-                )?
-            } else {
-                self.live_version_map.commit_write_with_seq_no(
-                    &id_string,
-                    doc.op_type,
-                    doc.concurrency,
-                    doc.primary_term,
-                    seq_no,
-                    presence,
-                )?
-            }
+        let committed = if let Some(stamp) = forced {
+            let committed = self.live_version_map.commit_replicated_write(
+                &id_string,
+                doc.primary_term,
+                stamp.seq_no,
+                stamp.version,
+                presence,
+            )?;
+            let Some(committed) = committed else {
+                self.live_version_map.mark_seq_no_completed(stamp.seq_no);
+                return Ok(IndexOpResult {
+                    id: id_string,
+                    seq_no: stamp.seq_no,
+                    primary_term: doc.primary_term,
+                    version: stamp.version.unwrap_or(0),
+                    result: IndexResultKind::Updated,
+                    auto_flushed: pre_flushed,
+                    auto_flushed_bytes,
+                    stale: true,
+                });
+            };
+            committed
         } else if let Some(pre_wal) = pre_wal {
             let seq_no = self.live_version_map.allocate_seq_no()?;
-            let committed = pre_wal(seq_no, doc.primary_term).and_then(|()| {
+            let committed = pre_wal(seq_no, doc.primary_term, probed_version).and_then(|()| {
                 if is_auto_fast_path {
                     self.live_version_map.commit_auto_generated_with_seq_no(
                         id_string.clone(),
@@ -893,11 +965,14 @@ impl DwptPool {
                 }
             });
             match committed {
-                Ok(committed) => committed,
+                Ok(committed) => {
+                    debug_assert_eq!(committed.version, probed_version);
+                    committed
+                }
                 Err(err) => {
                     // The number is consumed without an operation; completing it keeps the
                     // checkpoint from stalling behind a hole.
-                    self.live_version_map.mark_seq_no_completed(seq_no);
+                    self.burn_seq_no(seq_no);
                     return Err(err);
                 }
             }
@@ -944,9 +1019,14 @@ impl DwptPool {
                     .mark_seq_no_completed(committed.seq_no);
             }
             Err(err) => {
-                // Mark seq_no completed so checkpoint cannot stall on a failed local append.
-                self.live_version_map
-                    .mark_seq_no_completed(committed.seq_no);
+                // The number is consumed without an operation: completing it keeps the
+                // checkpoint from stalling, and the caller records it as a no-op.
+                if forced.is_some() {
+                    self.live_version_map
+                        .mark_seq_no_completed(committed.seq_no);
+                } else {
+                    self.burn_seq_no(committed.seq_no);
+                }
                 drop(checkout);
                 drop(_doc_lock);
                 return Err(err);
@@ -983,6 +1063,7 @@ impl DwptPool {
             result: committed.result,
             auto_flushed,
             auto_flushed_bytes,
+            stale: false,
         })
     }
 
@@ -993,7 +1074,7 @@ impl DwptPool {
         primary_term: PrimaryTerm,
         concurrency: ConcurrencyCheck,
     ) -> QuorixResult<DeleteOpResult> {
-        self.delete_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
+        self.delete_document_internal::<fn(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>>(
             id,
             primary_term,
             concurrency,
@@ -1002,8 +1083,8 @@ impl DwptPool {
         .map(|(res, _)| res)
     }
 
-    /// Executes a delete after invoking `pre_wal(seq_no, primary_term)` before any in-memory
-    /// version-map mutation when the delete allocates a sequence number.
+    /// Executes a delete after invoking `pre_wal(seq_no, primary_term, version)` before any
+    /// in-memory version-map mutation when the delete allocates a sequence number.
     pub fn delete_document_with_pre_wal<F>(
         &self,
         id: &str,
@@ -1012,7 +1093,7 @@ impl DwptPool {
         pre_wal: F,
     ) -> QuorixResult<DeleteOpResult>
     where
-        F: FnOnce(SeqNo, PrimaryTerm) -> QuorixResult<()>,
+        F: FnOnce(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>,
     {
         self.delete_document_internal(id, primary_term, concurrency, Some(pre_wal))
             .map(|(res, _)| res)
@@ -1026,7 +1107,7 @@ impl DwptPool {
         pre_wal: Option<F>,
     ) -> QuorixResult<(DeleteOpResult, bool)>
     where
-        F: FnOnce(SeqNo, PrimaryTerm) -> QuorixResult<()>,
+        F: FnOnce(SeqNo, PrimaryTerm, u64) -> QuorixResult<()>,
     {
         // Registered before the sequence number is allocated and kept until the tombstone is
         // recorded, so a commit cannot claim the delete as covered in between.
@@ -1038,9 +1119,12 @@ impl DwptPool {
         self.doc_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         let _in_flight = self.begin_op();
         let res = if let Some(pre_wal) = pre_wal {
-            if self.live_version_map.delete_needs_seq_no(id, concurrency)? {
+            if let Some(version) = self
+                .live_version_map
+                .delete_version_if_sequenced(id, concurrency)?
+            {
                 let seq_no = self.live_version_map.allocate_seq_no()?;
-                let deleted = pre_wal(seq_no, primary_term).and_then(|()| {
+                let deleted = pre_wal(seq_no, primary_term, version).and_then(|()| {
                     self.live_version_map.delete_with_reserved_seq(
                         id,
                         primary_term,
@@ -1051,7 +1135,7 @@ impl DwptPool {
                 match deleted {
                     Ok(deleted) => deleted,
                     Err(err) => {
-                        self.live_version_map.mark_seq_no_completed(seq_no);
+                        self.burn_seq_no(seq_no);
                         return Err(err);
                     }
                 }
@@ -1080,8 +1164,14 @@ impl DwptPool {
     /// Read this before looking at which segments were flushed, never after: a flush that ends
     /// in between then still counts as in flight and merely lowers the result.
     pub fn unflushed_floor(&self) -> i64 {
-        // Read first: a sequence number allocated later is above it and never claimed.
-        let mut floor = self.live_version_map.max_seq_no().as_i64();
+        // Read first: a sequence number allocated later is above it and never claimed. A number
+        // that is not completed (an operation of another copy that has not arrived yet) holds
+        // the floor, because its operation will be logged and applied later.
+        let mut floor = self
+            .live_version_map
+            .max_seq_no()
+            .as_i64()
+            .min(self.live_version_map.local_checkpoint().as_i64());
         let state = self
             .pool_state
             .lock()
@@ -2216,7 +2306,7 @@ mod tests {
             "an idle buffer is not flushed yet"
         );
         let mut observed = None;
-        pool.index_document_with_pre_wal(&user_doc("b", b"{}"), |seq_no, _| {
+        pool.index_document_with_pre_wal(&user_doc("b", b"{}"), |seq_no, _, _| {
             assert_eq!(seq_no.as_i64(), 1);
             // The buffer holding seq 0 is checked out by this very write, so nothing may be
             // claimed as flushed. A refresh cannot run here: its cut waits for every checkout.
@@ -2241,7 +2331,7 @@ mod tests {
             "a",
             PrimaryTerm::INITIAL,
             ConcurrencyCheck::None,
-            |seq_no, _| {
+            |seq_no, _, _| {
                 assert_eq!(seq_no.as_i64(), 1);
                 observed = Some(pool.settled_seq_no());
                 Ok(())
@@ -2349,13 +2439,17 @@ mod tests {
     #[test]
     fn failed_pre_wal_does_not_leave_a_hole_in_the_checkpoint() {
         let (pool, _sink) = test_pool(32 * 1024 * 1024, 1);
-        let failed = pool.index_document_with_pre_wal(&user_doc("x", b"{}"), |_, _| {
+        let failed = pool.index_document_with_pre_wal(&user_doc("x", b"{}"), |_, _, _| {
             Err(QuorixError::Io {
                 reason: "simulated WAL failure".to_owned(),
                 caused_by: None,
             })
         });
         assert!(failed.is_err());
+        assert_eq!(
+            pool.take_burned_seq_nos(),
+            vec![SeqNo::from_raw(0).unwrap()]
+        );
         index_filler(&pool, "y", 16);
         assert_eq!(pool.live_version_map().local_checkpoint().as_i64(), 1);
     }

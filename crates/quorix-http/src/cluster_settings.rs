@@ -24,6 +24,7 @@ pub(crate) const ALLOW_EXPENSIVE_QUERIES: &str = "search.allow_expensive_queries
 pub(crate) const DEFAULT_SEARCH_TIMEOUT: &str = "search.default_search_timeout";
 pub(crate) const MAX_OPEN_SCROLL_CONTEXT: &str = "search.max_open_scroll_context";
 pub(crate) const MAX_SHARDS_PER_NODE: &str = "cluster.max_shards_per_node";
+const DEFAULT_REPLICAS: &str = "cluster.default_number_of_replicas";
 const MAX_SHARDS_PER_CLUSTER: &str = "cluster.routing.allocation.total_shards_limit";
 const MAX_REMOTE_SHARDS_PER_NODE: &str = "cluster.max_remote_capable_shards_per_node";
 const MAX_REMOTE_SHARDS_PER_CLUSTER: &str =
@@ -594,17 +595,34 @@ pub(crate) fn defaults(settings: &ClusterSettings, cluster_name: &str) -> BTreeM
     out
 }
 
+/// The persistent settings of a stored document as this version reads them: entries that are
+/// unknown or invalid are kept under the `archived.` prefix, where a request can remove them.
+/// Every node gets the same result, so an update may start from it.
+pub(crate) fn archive_unreadable(stored: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    stored
+        .into_iter()
+        .map(|(key, raw)| {
+            if key.starts_with(ARCHIVED_PREFIX) {
+                let value = given(&raw).canonical();
+                return (key, value);
+            }
+            match lookup(&key).map(|known| validated(&key, known, &raw)) {
+                Some(Ok(value)) => (key, value),
+                _ => (format!("{ARCHIVED_PREFIX}{key}"), given(&raw).canonical()),
+            }
+        })
+        .collect()
+}
+
 impl SingleNodeEngine {
     /// Validates and applies a settings update: transient settings first, then persistent ones,
-    /// all or nothing. With `durable` false the settings come from the persisted state, and
-    /// entries that are unknown or invalid are kept under the `archived.` prefix.
+    /// all or nothing.
     pub(crate) fn apply_cluster_settings(
         &self,
         persistent: &[(String, Option<String>)],
         transient: &[(String, Option<String>)],
-        durable: bool,
     ) -> QuorixResult<ClusterSettings> {
-        self.update_cluster_settings_with_changes(persistent, transient, durable)
+        self.update_cluster_settings_with_changes(persistent, transient)
             .map(|update| update.settings)
     }
 
@@ -612,74 +630,90 @@ impl SingleNodeEngine {
         &self,
         persistent: &[(String, Option<String>)],
         transient: &[(String, Option<String>)],
-        durable: bool,
     ) -> QuorixResult<SettingsUpdate> {
-        let mut guard = self
-            .cluster_settings
-            .write()
+        // One writer at a time; readers and the state follower never take this lock, so it may be
+        // held while the change travels through the cluster.
+        let _serial = self
+            .follow
+            .settings_writer
+            .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let state = self.store.current_state();
+        let (base_persistent, base_transient) = crate::state_follow::settings_in_state(&state)?;
         let mut transient_changes = BTreeMap::new();
         let mut persistent_changes = BTreeMap::new();
-        let mut next = ClusterSettings::default();
-        if durable {
-            next.transient = merge(
+        let next = ClusterSettings {
+            transient: merge(
                 "transient",
-                &guard.transient,
+                &base_transient,
                 transient,
                 &mut transient_changes,
-            )?;
-            next.persistent = merge(
+            )?,
+            persistent: merge(
                 "persistent",
-                &guard.persistent,
+                &base_persistent,
                 persistent,
                 &mut persistent_changes,
+            )?,
+        };
+        check_shard_limits(&next.persistent)?;
+        check_shard_limits(&next.transient)?;
+        use crate::durable_state::{
+            CLUSTER_SETTINGS_PERSISTENT_ID, CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS,
+            cluster_settings_to_json,
+        };
+        if next.persistent != base_persistent {
+            self.persist_custom(
+                KIND_CLUSTER_SETTINGS,
+                CLUSTER_SETTINGS_PERSISTENT_ID,
+                cluster_settings_to_json(&next.persistent),
             )?;
-        } else {
-            next.persistent = guard.persistent.clone();
-            for (key, raw) in persistent {
-                let Some(raw) = raw else { continue };
-                if key.starts_with(ARCHIVED_PREFIX) {
-                    next.persistent.insert(key.clone(), given(raw).canonical());
-                    continue;
-                }
-                match lookup(key).map(|known| validated(key, known, raw)) {
-                    Some(Ok(value)) => {
-                        next.persistent.insert(key.clone(), value);
-                    }
-                    _ => {
-                        next.persistent
-                            .insert(format!("{ARCHIVED_PREFIX}{key}"), given(raw).canonical());
-                    }
-                }
+        }
+        if next.transient != base_transient {
+            if next.transient.is_empty() {
+                self.remove_custom(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_TRANSIENT_ID)?;
+            } else {
+                self.persist_custom(
+                    KIND_CLUSTER_SETTINGS,
+                    CLUSTER_SETTINGS_TRANSIENT_ID,
+                    cluster_settings_to_json(&next.transient),
+                )?;
             }
         }
-        if durable {
-            check_shard_limits(&next.persistent)?;
-            check_shard_limits(&next.transient)?;
-        }
-        if durable && next.persistent != guard.persistent {
-            // Transient settings are intentionally not durable; only the persistent map is.
-            self.persist_custom(
-                crate::durable_state::KIND_CLUSTER_SETTINGS,
-                crate::durable_state::CLUSTER_SETTINGS_PERSISTENT_ID,
-                crate::durable_state::cluster_settings_to_json(&next.persistent),
-            )?;
-        }
-        let before = std::mem::replace(&mut *guard, next);
-        let snapshot = guard.clone();
-        drop(guard);
-        self.apply_runtime_settings(&before, &snapshot, !durable);
         Ok(SettingsUpdate {
-            settings: snapshot,
+            settings: next,
             persistent: persistent_changes,
             transient: transient_changes,
         })
     }
 
+    /// Makes the settings of the cluster state the settings of this node.
+    pub(crate) fn install_cluster_settings(
+        &self,
+        persistent: BTreeMap<String, String>,
+        transient: BTreeMap<String, String>,
+    ) {
+        let mut guard = self
+            .cluster_settings
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let next = ClusterSettings {
+            persistent,
+            transient,
+        };
+        if *guard == next {
+            return;
+        }
+        let before = std::mem::replace(&mut *guard, next);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.apply_runtime_settings(&before, &snapshot);
+    }
+
     /// Hands the settings that live in other components over to them. Only the settings whose
-    /// value changed are written, unless `all` is set.
-    fn apply_runtime_settings(&self, before: &ClusterSettings, after: &ClusterSettings, all: bool) {
-        let changed = |key: &str| all || effective_text(before, key) != effective_text(after, key);
+    /// value changed are written.
+    fn apply_runtime_settings(&self, before: &ClusterSettings, after: &ClusterSettings) {
+        let changed = |key: &str| effective_text(before, key) != effective_text(after, key);
         let flag = |key: &str, default: bool| {
             effective_text(after, key)
                 .and_then(|text| text.trim().parse::<bool>().ok())
@@ -801,6 +835,17 @@ impl SingleNodeEngine {
         }
     }
 
+    /// Replicas of a new index that names no number: `cluster.default_number_of_replicas`.
+    pub(crate) fn default_replicas(&self) -> u32 {
+        let settings = self
+            .cluster_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        effective_i64(&settings, DEFAULT_REPLICAS)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1)
+    }
+
     /// `ShardLimitValidator#checkShardLimit` for `new_shards` shards that would be opened. The
     /// node is the only data node.
     pub(crate) fn check_shard_limit(&self, names: &[&str], new_shards: u64) -> QuorixResult<()> {
@@ -854,23 +899,18 @@ impl SingleNodeEngine {
         use quorix_common::FieldType;
         targets
             .iter()
-            .filter_map(|index| self.shard(index).ok())
-            .any(|shard| {
-                let state = Self::lock(&shard);
-                state
-                    .metadata
-                    .mapping
-                    .get_field_path(field)
-                    .is_some_and(|mapping| {
-                        matches!(
-                            mapping.field_type,
-                            FieldType::Text
-                                | FieldType::Keyword
-                                | FieldType::MatchOnlyText
-                                | FieldType::Wildcard
-                                | FieldType::SearchAsYouType
-                        )
-                    })
+            .filter_map(|index| self.index_metadata_from_state(index).ok())
+            .any(|meta| {
+                meta.mapping.get_field_path(field).is_some_and(|mapping| {
+                    matches!(
+                        mapping.field_type,
+                        FieldType::Text
+                            | FieldType::Keyword
+                            | FieldType::MatchOnlyText
+                            | FieldType::Wildcard
+                            | FieldType::SearchAsYouType
+                    )
+                })
             })
     }
 
@@ -1027,17 +1067,19 @@ mod tests {
     #[test]
     fn replayed_settings_that_cannot_be_read_are_archived() {
         let engine = SingleNodeEngine::new().expect("engine");
-        let stored = vec![
-            ("search.max_buckets".to_owned(), Some("\"1234\"".to_owned())),
-            ("gone.setting".to_owned(), Some("\"x\"".to_owned())),
-            (
-                "cluster.max_shards_per_node".to_owned(),
-                Some("0".to_owned()),
-            ),
-        ];
-        let settings = engine
-            .apply_cluster_settings(&stored, &[], false)
-            .expect("replay");
+        let stored = BTreeMap::from([
+            ("search.max_buckets".to_owned(), "\"1234\"".to_owned()),
+            ("gone.setting".to_owned(), "\"x\"".to_owned()),
+            ("cluster.max_shards_per_node".to_owned(), "0".to_owned()),
+        ]);
+        engine
+            .persist_custom(
+                crate::durable_state::KIND_CLUSTER_SETTINGS,
+                crate::durable_state::CLUSTER_SETTINGS_PERSISTENT_ID,
+                crate::durable_state::cluster_settings_to_json(&stored),
+            )
+            .expect("stored");
+        let settings = engine.cluster_settings();
         let keys: Vec<&str> = settings.persistent.keys().map(String::as_str).collect();
         assert_eq!(
             keys,

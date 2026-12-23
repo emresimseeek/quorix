@@ -1,0 +1,414 @@
+//! Two engines over one metadata store: one writes, the other follows.
+
+use std::sync::Arc;
+
+use quorix_common::{
+    ClusterStateDelta, LocalWalMetadataStore, NodeId, QuorixError, ThreadPoolRegistry,
+};
+use serde_json::json;
+
+use crate::cluster_service::{StandaloneCluster, unknown_node};
+use crate::engine::{
+    DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore, SingleNodeEngine, WriteOptions, fresh_uuid,
+};
+use crate::scripts_handler::StoredScriptRecord;
+
+const PIPELINE: &str =
+    r#"{"request_processors":[{"filter_query":{"filter":{"term":{"category":"tech"}}}}]}"#;
+
+struct Pair {
+    a: Arc<SingleNodeEngine>,
+    b: Arc<SingleNodeEngine>,
+    id_a: NodeId,
+    id_b: NodeId,
+}
+
+fn engine_on(store: &Arc<LocalWalMetadataStore>, id: &NodeId) -> Arc<SingleNodeEngine> {
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_local(Arc::clone(store)),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(id.clone())));
+    engine
+}
+
+fn pair() -> Pair {
+    let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "follow"));
+    let id_a: NodeId = "node-a".parse().expect("node id");
+    let id_b: NodeId = "node-b".parse().expect("node id");
+    for id in [&id_a, &id_b] {
+        let node = (*unknown_node(id.clone())).clone();
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined { node })
+            .expect("join");
+    }
+    Pair {
+        a: engine_on(&store, &id_a),
+        b: engine_on(&store, &id_b),
+        id_a,
+        id_b,
+    }
+}
+
+impl Pair {
+    /// The engines of the node that holds the primary and of the other node.
+    fn by_primary(&self, index: &str) -> (&Arc<SingleNodeEngine>, &Arc<SingleNodeEngine>) {
+        let primary = self
+            .a
+            .index_metadata_from_state(index)
+            .expect("metadata")
+            .allocation
+            .primary
+            .clone();
+        if primary.as_ref() == Some(&self.id_a) {
+            (&self.a, &self.b)
+        } else {
+            assert_eq!(primary.as_ref(), Some(&self.id_b));
+            (&self.b, &self.a)
+        }
+    }
+}
+
+fn script(id: &str) -> StoredScriptRecord {
+    StoredScriptRecord {
+        id: id.to_owned(),
+        lang: "painless".to_owned(),
+        source: "doc['x'].value * 2".to_owned(),
+        context: None,
+        options: std::collections::BTreeMap::new(),
+    }
+}
+
+const TWO_COPIES: &[u8] = br#"{"settings":{"number_of_replicas":1}}"#;
+
+#[test]
+fn a_node_without_a_copy_serves_metadata_and_refuses_documents() {
+    let p = pair();
+    p.a.create_index("logs", TWO_COPIES).expect("create");
+    let (primary, other) = p.by_primary("logs");
+    other.apply_cluster_state().expect("follow");
+
+    let uuid = primary.get_index_metadata("logs").expect("meta").uuid;
+    assert!(primary.has_local_copy(uuid));
+    assert!(!other.has_local_copy(uuid));
+    assert_eq!(
+        other.pending_recoveries(),
+        vec![(uuid, "logs".to_owned(), 1)]
+    );
+    assert!(primary.pending_recoveries().is_empty());
+
+    assert!(other.exists_index("logs"));
+    assert_eq!(other.list_indices().len(), 1);
+    assert!(matches!(
+        other.shard("logs"),
+        Err(QuorixError::NoLocalCopy { .. })
+    ));
+    assert!(matches!(
+        other.shard("missing"),
+        Err(QuorixError::IndexNotFound { .. })
+    ));
+    assert!(matches!(
+        other.index_doc("logs", None, br#"{"a":1}"#, &WriteOptions::default()),
+        Err(QuorixError::NoLocalCopy { .. })
+    ));
+    let meta = other.index_metadata_from_state("logs").expect("metadata");
+    assert_eq!(meta.settings.number_of_replicas, 1);
+    assert_eq!(meta.allocation.in_sync.len(), 1);
+    assert_eq!(meta.allocation.recovering.len(), 1);
+}
+
+#[test]
+fn metadata_changes_from_the_node_without_a_copy_reach_the_copy() {
+    let p = pair();
+    p.a.create_index("logs", TWO_COPIES).expect("create");
+    let (primary, other) = p.by_primary("logs");
+
+    other
+        .update_mapping("logs", br#"{"properties":{"title":{"type":"keyword"}}}"#)
+        .expect("mapping");
+    other
+        .update_settings(
+            "logs",
+            quorix_common::IndexSettingsUpdate {
+                refresh_interval_ms: Some(5_000),
+                ..quorix_common::IndexSettingsUpdate::default()
+            },
+        )
+        .expect("settings");
+    other
+        .update_aliases(vec![quorix_common::AliasAction::Add {
+            index: "logs".to_owned(),
+            alias: "all-logs".to_owned(),
+            definition: quorix_common::AliasDefinition::default(),
+        }])
+        .expect("alias");
+
+    primary.apply_cluster_state().expect("follow");
+    let shard = primary.shard("logs").expect("shard");
+    {
+        let guard = SingleNodeEngine::lock(&shard);
+        assert!(guard.metadata.mapping.get_field_path("title").is_some());
+        assert_eq!(guard.metadata.settings.refresh_interval_ms, 5_000);
+    }
+    assert!(primary.shard("all-logs").is_ok());
+    assert!(matches!(
+        other.shard("all-logs"),
+        Err(QuorixError::NoLocalCopy { .. })
+    ));
+}
+
+#[test]
+fn deleting_an_index_removes_the_local_copy() {
+    let p = pair();
+    p.a.create_index("logs", TWO_COPIES).expect("create");
+    let (primary, other) = p.by_primary("logs");
+    let uuid = primary.get_index_metadata("logs").expect("meta").uuid;
+
+    other.delete_index("logs").expect("delete");
+    assert!(primary.has_local_copy(uuid), "not followed yet");
+    primary.apply_cluster_state().expect("follow");
+    assert!(!primary.has_local_copy(uuid));
+    assert!(!primary.exists_index("logs"));
+    assert!(matches!(
+        primary.shard("logs"),
+        Err(QuorixError::IndexNotFound { .. })
+    ));
+}
+
+#[test]
+fn a_node_that_left_keeps_its_copy_until_the_state_places_it_elsewhere() {
+    let p = pair();
+    p.a.create_index("logs", TWO_COPIES).expect("create");
+    let (primary, other) = p.by_primary("logs");
+    let meta = primary.get_index_metadata("logs").expect("meta");
+    let (uuid, term) = (meta.uuid, meta.allocation.primary_term);
+    let (me, peer) = if Arc::ptr_eq(primary, &p.a) {
+        (&p.id_a, &p.id_b)
+    } else {
+        (&p.id_b, &p.id_a)
+    };
+    let commit = |delta| {
+        other
+            .metadata_store()
+            .apply_delta_sync(delta)
+            .expect("delta");
+    };
+    commit(ClusterStateDelta::CopyStarted {
+        index_uuid: uuid,
+        node_id: peer.clone(),
+        primary_term: term,
+    });
+    commit(ClusterStateDelta::NodeLeft {
+        node_id: me.clone(),
+    });
+    primary.apply_cluster_state().expect("follow");
+    assert!(
+        primary.has_local_copy(uuid),
+        "the leaving node still flushes it"
+    );
+
+    // Back with a copy that is not wanted any more: now it goes.
+    other
+        .update_settings(
+            "logs",
+            quorix_common::IndexSettingsUpdate {
+                number_of_replicas: Some(0),
+                ..quorix_common::IndexSettingsUpdate::default()
+            },
+        )
+        .expect("settings");
+    let node = (*unknown_node(me.clone())).clone();
+    commit(ClusterStateDelta::NodeJoined { node });
+    let meta = primary.index_metadata_from_state("logs").expect("meta");
+    let listed = meta.allocation.in_sync.contains(me) || meta.allocation.recovering.contains(me);
+    primary.apply_cluster_state().expect("follow");
+    assert_eq!(primary.has_local_copy(uuid), listed);
+}
+
+#[test]
+fn a_new_index_with_one_copy_is_created_only_on_its_primary() {
+    let p = pair();
+    p.b.create_index("solo", br#"{"settings":{"number_of_replicas":0}}"#)
+        .expect("create");
+    p.a.apply_cluster_state().expect("follow");
+    let uuid = p.a.get_index_metadata("solo").expect("meta").uuid;
+    let (primary, other) = p.by_primary("solo");
+    assert!(primary.has_local_copy(uuid));
+    assert!(!other.has_local_copy(uuid));
+    assert!(other.pending_recoveries().is_empty());
+}
+
+#[test]
+fn documents_of_the_state_reach_the_other_node() {
+    let p = pair();
+    p.a.put_stored_script(script("s1")).expect("script");
+    p.a.put_search_pipeline(
+        quorix_search::SearchPipelineDefinition::parse("p1", PIPELINE.as_bytes()).expect("parse"),
+    )
+    .expect("pipeline");
+    p.a.try_update_cluster_settings(
+        &[("search.max_buckets".to_owned(), Some("1234".to_owned()))],
+        &[(
+            "indices.query.bool.max_clause_count".to_owned(),
+            Some("77".to_owned()),
+        )],
+    )
+    .expect("settings");
+    p.a.security_config_store()
+        .upsert_resource(
+            "internalusers",
+            "bob",
+            json!({"password": "Bob-Passw0rd!"}),
+            "t",
+        )
+        .expect("user");
+    p.a.apply_cluster_state().expect("own follow");
+
+    assert!(p.b.get_stored_script("s1").is_none());
+    p.b.apply_cluster_state().expect("follow");
+    assert!(p.b.get_stored_script("s1").is_some());
+    assert!(p.b.get_search_pipeline("p1").is_some());
+    let settings = p.b.cluster_settings();
+    assert_eq!(
+        settings
+            .persistent
+            .get("search.max_buckets")
+            .map(String::as_str),
+        Some("\"1234\"")
+    );
+    assert_eq!(
+        settings
+            .transient
+            .get("indices.query.bool.max_clause_count")
+            .map(String::as_str),
+        Some("\"77\"")
+    );
+    assert!(
+        p.b.security_config_store()
+            .get_raw("internalusers")
+            .get("bob")
+            .is_some()
+    );
+
+    assert!(p.a.delete_stored_script("s1").expect("delete"));
+    p.a.delete_search_pipeline("p1").expect("delete");
+    p.b.apply_cluster_state().expect("follow");
+    assert!(p.b.get_stored_script("s1").is_none());
+    assert!(p.b.get_search_pipeline("p1").is_none());
+}
+
+#[test]
+fn settings_are_changed_from_the_state_not_from_memory() {
+    let p = pair();
+    p.a.try_update_cluster_settings(
+        &[("search.max_buckets".to_owned(), Some("10".to_owned()))],
+        &[],
+    )
+    .expect("first");
+    // The other node did not follow yet: its change must not undo the first one.
+    p.b.try_update_cluster_settings(
+        &[(
+            "indices.query.bool.max_clause_count".to_owned(),
+            Some("20".to_owned()),
+        )],
+        &[],
+    )
+    .expect("second");
+    let settings = p.b.cluster_settings();
+    assert_eq!(settings.persistent.len(), 2);
+}
+
+#[test]
+fn transient_settings_do_not_survive_a_restart_of_a_lone_node() {
+    let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "lone"));
+    let pools = || Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let first = SingleNodeEngine::with_store_and_persistence(
+        Arc::clone(&store),
+        pools(),
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    first
+        .try_update_cluster_settings(
+            &[],
+            &[(
+                "indices.query.bool.max_clause_count".to_owned(),
+                Some("5".to_owned()),
+            )],
+        )
+        .expect("transient");
+    assert_eq!(first.cluster_settings().transient.len(), 1);
+    let second = SingleNodeEngine::with_store_and_persistence(
+        store,
+        pools(),
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    assert!(second.cluster_settings().transient.is_empty());
+}
+
+#[test]
+fn parallel_dynamic_mappings_meet_a_following_node_without_deadlock() {
+    let p = pair();
+    p.a.create_index("grow", b"").expect("create");
+    let (primary, other) = p.by_primary("grow");
+    let writers = 4;
+    let docs = 6;
+    std::thread::scope(|scope| {
+        for w in 0..writers {
+            let primary = Arc::clone(primary);
+            scope.spawn(move || {
+                for d in 0..docs {
+                    let source = format!(r#"{{"f_{w}_{d}":{d}}}"#);
+                    primary
+                        .index_doc("grow", None, source.as_bytes(), &WriteOptions::default())
+                        .expect("write");
+                }
+            });
+        }
+        let follower = Arc::clone(primary);
+        scope.spawn(move || {
+            for _ in 0..50 {
+                follower.apply_cluster_state().expect("follow");
+            }
+        });
+    });
+    other.apply_cluster_state().expect("follow");
+    let meta = other.get_index_metadata("grow").expect("meta");
+    for w in 0..writers {
+        for d in 0..docs {
+            assert!(meta.mapping.get_field_path(&format!("f_{w}_{d}")).is_some());
+        }
+    }
+}
+
+#[test]
+fn k_nn_models_follow_the_state() {
+    let p = pair();
+    let model = crate::knn_handler::KnnModelRecord {
+        model_id: "m1".to_owned(),
+        state: "created".to_owned(),
+        description: String::new(),
+        space_type: "l2".to_owned(),
+        dimension: 8,
+        method_name: "ivf".to_owned(),
+        engine: "quorix".to_owned(),
+        training_index: "train".to_owned(),
+        training_field: "vec".to_owned(),
+        timestamp_ms: 7,
+        model_blob_size_in_bytes: 0,
+    };
+    p.a.register_knn_model(model.clone()).expect("register");
+    assert!(p.b.register_knn_model(model.clone()).is_err());
+    p.b.apply_cluster_state().expect("follow");
+    assert_eq!(p.b.get_knn_model("m1").expect("model"), model);
+    p.b.delete_knn_model("m1").expect("delete");
+    p.a.apply_cluster_state().expect("follow");
+    assert!(p.a.get_knn_model("m1").is_err());
+}

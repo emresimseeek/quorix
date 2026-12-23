@@ -1,0 +1,380 @@
+//! `_cat` tables that describe the cluster: health, nodes, shards, allocation, indices,
+//! recovery, cluster manager, node attributes, thread pools and plugins. Everything is read from
+//! the cluster state; sizes of copies on other nodes are asked from those nodes.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use quorix_common::{ClusterNode, QuorixError, QuorixResult, SecurityContext};
+
+use crate::cat_list::{
+    COLS_CAT_ALLOCATION, COLS_CAT_CLUSTER_MANAGER, COLS_CAT_HEALTH, COLS_CAT_INDICES,
+    COLS_CAT_NODEATTRS, COLS_CAT_NODES, COLS_CAT_PENDING_TASKS, COLS_CAT_PLUGINS,
+    COLS_CAT_RECOVERY, COLS_CAT_THREAD_POOL, RenderedTable, TabularOptions, format_bytes,
+    format_time_ms, is_index_allowed, matches_any_pattern, render_table,
+};
+use crate::cluster_health::Status;
+use crate::cluster_report::{
+    CopySizes, allocation_rows, gather_copy_sizes, index_rows, local_sizes, node_rows,
+    percent_text, recovery_rows, shard_rows,
+};
+use crate::cluster_view::{ClusterView, IndexView, host_of};
+use crate::engine::SingleNodeEngine;
+use crate::server::HttpRequestContext;
+
+async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
+where
+    T: Send + 'static,
+    Fun: FnOnce() -> QuorixResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => Err(QuorixError::Internal {
+            reason: format!("engine task failed: {err}"),
+            caused_by: None,
+        }),
+    }
+}
+
+fn epoch_secs() -> u64 {
+    #[cfg(not(miri))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+    #[cfg(miri)]
+    {
+        1_700_000_000
+    }
+}
+
+fn hms(epoch_secs: u64) -> String {
+    let day = epoch_secs % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
+/// Names the path expression selects, limited to what the listing user may see.
+async fn selected_names(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<String>> {
+    let expr = ctx.matched.param("index").map(str::to_owned);
+    let engine = Arc::clone(engine);
+    let names = blocking(move || engine.resolve_indices(expr.as_deref(), false, true)).await?;
+    Ok(names
+        .into_iter()
+        .filter(|name| is_index_allowed(sec, name))
+        .collect())
+}
+
+fn views<'a>(view: &'a ClusterView, names: &[String]) -> Vec<&'a IndexView> {
+    view.select(Some(names))
+}
+
+/// `_cat/health`.
+pub(crate) fn cat_health(
+    engine: &SingleNodeEngine,
+    cluster_name: &str,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let health = ClusterView::of(engine).health(None);
+    let now = epoch_secs();
+    let c = &health.counts;
+    let row = vec![
+        now.to_string(),
+        hms(now),
+        cluster_name.to_owned(),
+        health.status.as_str().to_owned(),
+        health.number_of_nodes.to_string(),
+        health.number_of_data_nodes.to_string(),
+        health.manager_discovered.to_string(),
+        c.active.to_string(),
+        c.active_primary.to_string(),
+        c.relocating.to_string(),
+        c.initializing.to_string(),
+        c.unassigned.to_string(),
+        "0".to_owned(),
+        "-".to_owned(),
+        percent_text(c.active_percent()),
+    ];
+    render_table(COLS_CAT_HEALTH, vec![row], opts, sec, None)
+}
+
+/// `_cat/nodes`.
+pub(crate) fn cat_nodes(
+    engine: &SingleNodeEngine,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let view = ClusterView::of(engine);
+    let rows = node_rows(&view, view.nodes());
+    render_table(COLS_CAT_NODES, rows, opts, sec, None)
+}
+
+/// `_cat/cluster_manager` and `_cat/master`.
+pub(crate) fn cat_cluster_manager(
+    engine: &SingleNodeEngine,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let view = ClusterView::of(engine);
+    let rows = view
+        .manager_node()
+        .map(|node| {
+            vec![
+                node.id.as_str().to_owned(),
+                host_of(&node.data_addr).to_owned(),
+                host_of(&node.data_addr).to_owned(),
+                node.name.clone(),
+            ]
+        })
+        .into_iter()
+        .collect();
+    render_table(COLS_CAT_CLUSTER_MANAGER, rows, opts, sec, None)
+}
+
+/// `_cat/nodeattrs`.
+pub(crate) fn cat_nodeattrs(
+    engine: &SingleNodeEngine,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let view = ClusterView::of(engine);
+    let mut rows = Vec::new();
+    for node in view.nodes() {
+        let host = host_of(&node.data_addr).to_owned();
+        if node.attributes.is_empty() {
+            rows.push(vec![
+                node.name.clone(),
+                host.clone(),
+                host.clone(),
+                "xpack.installed".to_owned(),
+                "false".to_owned(),
+            ]);
+        }
+        for (key, value) in &node.attributes {
+            rows.push(vec![
+                node.name.clone(),
+                host.clone(),
+                host.clone(),
+                key.clone(),
+                value.clone(),
+            ]);
+        }
+    }
+    render_table(COLS_CAT_NODEATTRS, rows, opts, sec, None)
+}
+
+/// `_cat/plugins`: the plugins of this build, listed for every node.
+pub(crate) fn cat_plugins(
+    engine: &SingleNodeEngine,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let view = ClusterView::of(engine);
+    let plugins = engine.plugin_registry().list_plugins();
+    let mut rows = Vec::new();
+    for node in view.nodes() {
+        for plugin in &plugins {
+            rows.push(vec![
+                node.name.clone(),
+                plugin.component.clone(),
+                plugin.version.clone(),
+                plugin.description.clone(),
+            ]);
+        }
+    }
+    render_table(COLS_CAT_PLUGINS, rows, opts, sec, None)
+}
+
+/// `_cat/pending_tasks`: the cluster state changes are applied at once, nothing waits.
+pub(crate) fn cat_pending_tasks(
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    render_table(COLS_CAT_PENDING_TASKS, Vec::new(), opts, sec, None)
+}
+
+/// `_cat/thread_pool`: the pools of this node, under the name of the node.
+pub(crate) async fn cat_thread_pool(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let filter = ctx.matched.param("thread_pool_patterns").map(str::to_owned);
+    let node_name = engine.local_node().name.clone();
+    let engine = Arc::clone(engine);
+    let pools = blocking(move || Ok(engine.node_stats().thread_pools)).await?;
+    let rows = pools
+        .into_iter()
+        .filter(|p| matches_any_pattern(&p.name, filter.as_deref()))
+        .map(|p| {
+            vec![
+                node_name.clone(),
+                p.name,
+                p.active.to_string(),
+                p.queue.to_string(),
+                p.rejected.to_string(),
+                p.completed.to_string(),
+                p.threads.to_string(),
+                "fixed".to_owned(),
+            ]
+        })
+        .collect();
+    render_table(COLS_CAT_THREAD_POOL, rows, opts, sec, None)
+}
+
+/// `_cat/allocation`, `_cat/allocation/{node_id}`.
+pub(crate) async fn cat_allocation(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let view = ClusterView::of(engine);
+    let filter = ctx.matched.param("node_id").map(str::to_owned);
+    let nodes: Vec<Arc<ClusterNode>> = match &filter {
+        None => view.nodes().to_vec(),
+        Some(raw) => view.resolve_nodes(Some(raw)),
+    };
+    let all: Vec<&IndexView> = view.select(None);
+    let visible: Vec<&IndexView> = all
+        .into_iter()
+        .filter(|index| is_index_allowed(sec, &index.name))
+        .collect();
+    let sizes = gather_copy_sizes(engine, &view, &visible, &ctx.headers).await;
+    let unit = opts.bytes;
+    let rows = allocation_rows(
+        &view,
+        &nodes,
+        &sizes,
+        |bytes| format_bytes(bytes, unit),
+        filter.is_none(),
+    );
+    render_table(COLS_CAT_ALLOCATION, rows, opts, sec, None)
+}
+
+/// `_cat/shards`, `_cat/shards/{index}` and the rows of `_list/shards`.
+pub(crate) async fn shard_table_rows(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<Vec<String>>> {
+    let names = selected_names(engine, ctx, sec).await?;
+    let view = ClusterView::of(engine);
+    let indices = views(&view, &names);
+    let sizes = gather_copy_sizes(engine, &view, &indices, &ctx.headers).await;
+    let unit = opts.bytes;
+    Ok(shard_rows(&view, &indices, &sizes, |b| {
+        format_bytes(b, unit)
+    }))
+}
+
+/// `_cat/indices`, `_cat/indices/{index}` and the rows of `_list/indices`.
+pub(crate) async fn index_table_rows(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<Vec<String>>> {
+    let names = selected_names(engine, ctx, sec).await?;
+    let view = ClusterView::of(engine);
+    let indices = views(&view, &names);
+    let sizes = gather_copy_sizes(engine, &view, &indices, &ctx.headers).await;
+    let health: BTreeMap<String, Status> = view
+        .health(Some(&names))
+        .indices
+        .into_iter()
+        .map(|index| (index.name, index.status))
+        .collect();
+    let unit = opts.bytes;
+    Ok(index_rows(&indices, &sizes, &health, |b| {
+        format_bytes(b, unit)
+    }))
+}
+
+/// `_cat/indices` asked by another node: only the copies this node holds, in the columns
+/// `index`, `docs.count`, `docs.deleted`, `store.size`.
+pub(crate) async fn local_index_sizes(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let names: Vec<String> = ctx
+        .matched
+        .param("index")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let engine = Arc::clone(engine);
+    let found = blocking(move || Ok(local_sizes(&engine, &names))).await?;
+    let unit = opts.bytes;
+    let rows = found
+        .into_iter()
+        .map(|(name, size)| {
+            vec![
+                "green".to_owned(),
+                "open".to_owned(),
+                name,
+                String::new(),
+                String::new(),
+                String::new(),
+                size.docs.to_string(),
+                size.deleted.to_string(),
+                format_bytes(size.store, unit),
+                format_bytes(size.store, unit),
+            ]
+        })
+        .collect();
+    render_table(COLS_CAT_INDICES, rows, opts, sec, Some("index"))
+}
+
+/// Whether the request came from another node and wants local values only.
+pub(crate) fn is_local_only(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> bool {
+    engine.cluster().is_node_call(
+        ctx.headers
+            .get(crate::cluster_service::NODE_CALL_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
+/// `_cat/recovery`.
+pub(crate) async fn cat_recovery(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let names = selected_names(engine, ctx, sec).await?;
+    let active_only = ctx
+        .query
+        .extra
+        .get("active_only")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    let view = ClusterView::of(engine);
+    let indices = views(&view, &names);
+    let sizes: CopySizes = gather_copy_sizes(engine, &view, &indices, &ctx.headers).await;
+    let unit = opts.bytes;
+    let time = format_time_ms(0, opts.time);
+    let rows = recovery_rows(
+        &view,
+        &indices,
+        &sizes,
+        active_only,
+        |b| format_bytes(b, unit),
+        &time,
+    );
+    render_table(COLS_CAT_RECOVERY, rows, opts, sec, Some("index"))
+}

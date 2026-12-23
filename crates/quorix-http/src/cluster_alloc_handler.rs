@@ -4,18 +4,18 @@
 //! Uses streaming `parse_document_dedup` SAX parsing and `json_out` writers with zero JSON DOM
 //! allocations.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 use quorix_cluster::{
-    AllocationExplanation, AllocationFilter, NodeAllocationInfo, RerouteCommand, RerouteRequest,
-    ShardPlacement,
+    AllocationExplanation, AllocationFilter, NodeAllocationInfo, RerouteCommand,
+    ShardAllocationState, ShardPlacement,
 };
-use quorix_common::{NodeId, QuorixError, QuorixResult};
+use quorix_common::{QuorixError, QuorixResult, ShardState};
 
+use crate::cluster_view::ClusterView;
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
 use crate::json_out::{write_bool, write_i64, write_json_str, write_key, write_u64};
@@ -37,7 +37,7 @@ pub(crate) async fn dispatch_cluster_alloc(
         "dangling_indices.list_dangling_indices" => Some(op_list_dangling(engine)),
         "dangling_indices.import_dangling_index" => Some(op_import_dangling(engine, ctx)),
         "dangling_indices.delete_dangling_index" => Some(op_delete_dangling(engine, ctx)),
-        "cluster.allocation_explain" => Some(op_allocation_explain(engine, info, ctx)),
+        "cluster.allocation_explain" => Some(op_allocation_explain(engine, ctx)),
         "cluster.reroute" => Some(op_reroute(engine, info, ctx)),
         _ => None,
     }
@@ -98,51 +98,53 @@ fn arena_bool(obj: &DedupObject<'_>, key: &str) -> Option<bool> {
     }
 }
 
-fn snapshot_single_node(
+/// Nodes and copies as the cluster state holds them.
+fn snapshot_of_cluster(
     engine: &SingleNodeEngine,
-    info: &NodeHandshakeInfo,
+    view: &ClusterView,
 ) -> (Vec<NodeAllocationInfo>, Vec<ShardPlacement>) {
-    let node_id = NodeId::new(info.name.clone())
-        .unwrap_or_else(|_| NodeId::new("quorix-node-1").expect("static node id"));
     let stats = engine.node_stats();
     let total = 100u64 * 1024 * 1024 * 1024;
-    let used = stats.store_size_bytes.min(total);
-    let free = total.saturating_sub(used);
-    let ratio = used as f64 / total as f64;
-
-    let nodes = vec![NodeAllocationInfo {
-        node_id: node_id.clone(),
-        name: info.name.clone(),
-        attributes: BTreeMap::new(),
-        disk_usage_ratio: ratio,
-        total_disk_bytes: total,
-        free_disk_bytes: free,
-        is_data_node: true,
-    }];
-
-    let index_names: Vec<String> = engine
-        .indices
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .keys()
-        .cloned()
+    let nodes = view
+        .nodes()
+        .iter()
+        .map(|node| {
+            let used = if node.id == view.local.id {
+                stats.store_size_bytes.min(total)
+            } else {
+                0
+            };
+            NodeAllocationInfo {
+                node_id: node.id.clone(),
+                name: node.name.clone(),
+                attributes: node.attributes.clone(),
+                disk_usage_ratio: used as f64 / total as f64,
+                total_disk_bytes: total,
+                free_disk_bytes: total - used,
+                is_data_node: node.is_data(),
+            }
+        })
         .collect();
     let mut placements = Vec::new();
-    for name in index_names {
-        let shards = engine
-            .get_index_metadata(&name)
-            .map_or(1, |m| m.settings.number_of_shards.max(1));
-        for shard_id in 0..shards {
+    for index in view.indices() {
+        for routing in &index.routing {
+            let Some(node) = &routing.node_id else {
+                continue;
+            };
             placements.push(ShardPlacement {
-                index: name.clone(),
-                shard_id,
-                primary: true,
-                node_id: node_id.clone(),
-                state: quorix_cluster::ShardAllocationState::Started,
+                index: index.name.clone(),
+                shard_id: routing.shard_id.as_u32(),
+                primary: routing.primary,
+                node_id: node.clone(),
+                state: match routing.state {
+                    ShardState::Started => ShardAllocationState::Started,
+                    ShardState::Initializing => ShardAllocationState::Initializing,
+                    ShardState::Relocating => ShardAllocationState::Relocating,
+                    ShardState::Unassigned => ShardAllocationState::Unassigned,
+                },
             });
         }
     }
-
     (nodes, placements)
 }
 
@@ -208,17 +210,26 @@ fn op_delete_dangling(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
 
 fn op_allocation_explain(
     engine: &SingleNodeEngine,
-    info: &NodeHandshakeInfo,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
-    let (nodes, placements) = snapshot_single_node(engine, info);
+    let view = ClusterView::of(engine);
+    let (nodes, placements) = snapshot_of_cluster(engine, &view);
 
-    let mut index = placements
-        .first()
-        .map(|p| p.index.clone())
-        .unwrap_or_else(|| "default".to_owned());
-    let mut shard = placements.first().map_or(0, |p| p.shard_id);
-    let mut primary = true;
+    // Without a request body the first copy that has no node is explained, else the first copy.
+    let unassigned = view.indices().iter().find_map(|index| {
+        index
+            .routing
+            .iter()
+            .find(|r| r.node_id.is_none())
+            .map(|r| (index.name.clone(), r.shard_id.as_u32(), r.primary))
+    });
+    let (mut index, mut shard, mut primary) = unassigned
+        .or_else(|| {
+            placements
+                .first()
+                .map(|p| (p.index.clone(), p.shard_id, p.primary))
+        })
+        .unwrap_or_else(|| ("default".to_owned(), 0, true));
 
     if !ctx.body.is_empty() {
         let mut pool = DocArenaPool::new();
@@ -273,44 +284,80 @@ fn op_reroute(
         }
     }
 
-    let (nodes, placements) = snapshot_single_node(engine, info);
-    let req = RerouteRequest {
-        commands,
-        dry_run,
-        retry_failed,
-        explain,
-    };
-    let resp = engine.shard_allocator().reroute(
-        &req,
-        &nodes,
-        &placements,
-        &AllocationFilter::default(),
-    )?;
-
-    let mut out = Vec::with_capacity(256);
-    out.push(b'{');
-    write_key(&mut out, "acknowledged");
-    write_bool(&mut out, resp.acknowledged);
+    // Copies are placed by the cluster from `number_of_replicas`; a command cannot move them.
+    let view = ClusterView::of(engine);
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(b"{\"acknowledged\":true,\"state\":{\"cluster_uuid\":");
+    write_json_str(&mut out, &info.cluster_uuid);
+    out.extend_from_slice(b",\"version\":");
+    write_u64(&mut out, view.state.state_version);
+    out.extend_from_slice(b",\"state_uuid\":");
+    write_json_str(&mut out, &info.cluster_uuid);
+    out.extend_from_slice(b",\"master_node\":");
+    match view.manager_node() {
+        Some(node) => write_json_str(&mut out, node.id.as_str()),
+        None => out.extend_from_slice(b"null"),
+    }
     out.push(b',');
-    write_key(&mut out, "dry_run");
-    write_bool(&mut out, resp.dry_run);
+    crate::cluster_report::write_blocks(&mut out, &view);
     out.push(b',');
-    write_key(&mut out, "state");
-    out.extend_from_slice(b"{\"routing_table\":{\"indices\":{}}}");
+    crate::cluster_report::write_state_nodes(&mut out, &view);
+    let indices = view.select(None);
+    out.push(b',');
+    crate::cluster_report::write_routing_table(&mut out, &indices);
+    out.push(b',');
+    crate::cluster_report::write_routing_nodes(&mut out, &view, &indices);
+    out.push(b'}');
     if explain {
-        out.push(b',');
-        write_key(&mut out, "explanations");
-        out.push(b'[');
-        for (i, ex) in resp.explanations.iter().enumerate() {
+        out.extend_from_slice(b",\"explanations\":[");
+        for (i, command) in commands.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            write_explanation_json(&mut out, ex);
+            write_command_explanation(&mut out, command);
         }
         out.push(b']');
     }
     out.push(b'}');
+    let _ = (dry_run, retry_failed);
     Ok(ok_json(StatusCode::OK, out))
+}
+
+fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
+    let (name, index, shard, nodes): (&str, &str, u32, Vec<&str>) = match command {
+        RerouteCommand::Move {
+            index,
+            shard,
+            from_node,
+            to_node,
+        } => ("move", index, *shard, vec![from_node, to_node]),
+        RerouteCommand::Cancel {
+            index, shard, node, ..
+        } => ("cancel", index, *shard, vec![node]),
+        RerouteCommand::AllocateReplica { index, shard, node } => {
+            ("allocate_replica", index, *shard, vec![node])
+        }
+        RerouteCommand::AllocateStalePrimary {
+            index, shard, node, ..
+        } => ("allocate_stale_primary", index, *shard, vec![node]),
+        RerouteCommand::AllocateEmptyPrimary {
+            index, shard, node, ..
+        } => ("allocate_empty_primary", index, *shard, vec![node]),
+    };
+    out.extend_from_slice(b"{\"command\":");
+    write_json_str(out, name);
+    out.extend_from_slice(b",\"parameters\":{\"index\":");
+    write_json_str(out, index);
+    out.extend_from_slice(b",\"shard\":");
+    write_u64(out, u64::from(shard));
+    out.extend_from_slice(b",\"nodes\":[");
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_json_str(out, node);
+    }
+    out.extend_from_slice(b"]},\"decisions\":[{\"decider\":\"placement\",\"decision\":\"NO\",\"explanation\":\"copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of moving copies\"}]}");
 }
 
 fn parse_reroute_command(cmd_obj: &DedupObject<'_>) -> QuorixResult<RerouteCommand> {

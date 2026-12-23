@@ -38,6 +38,7 @@ use crate::node_call::{
     NodeCallError, NodeCallRequest, NodeCallResponse, NodeCallServer, PeerCallLimits,
     run_client_call, serve_node_call,
 };
+use crate::port_socket::PortSocket;
 use crate::proto_codec::{
     HelloRequest, HelloResponse, SegmentFetchRequest, TransportSearchRequest, decode_message,
     encode_message,
@@ -586,6 +587,8 @@ pub struct QuicTransport {
     bulk_pool: Arc<ConnectionPool>,
     control_endpoint: Endpoint,
     data_endpoint: Endpoint,
+    control_socket: Arc<PortSocket>,
+    data_socket: Arc<PortSocket>,
     control_addr: SocketAddr,
     data_addr: SocketAddr,
     client_configs: [quinn::ClientConfig; 3],
@@ -680,6 +683,9 @@ fn quinn_client_config(
     config.transport_config(transport);
     Ok(config)
 }
+
+/// Longest wait for the peers to confirm that the connections are closed.
+const CLOSE_WAIT: Duration = Duration::from_millis(500);
 
 fn bind_udp_socket(
     ip: IpAddr,
@@ -916,17 +922,25 @@ impl QuicTransport {
         let data_socket = bind_udp_socket(config.bind_ip, config.data_port, &config)?;
 
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-        let control_endpoint = Endpoint::new(
+        let port_socket = |socket| {
+            runtime
+                .wrap_udp_socket(socket)
+                .and_then(PortSocket::new)
+                .map_err(|err| io_error(format!("failed to register a UDP socket: {err}")))
+        };
+        let control_socket = port_socket(control_socket)?;
+        let data_socket = port_socket(data_socket)?;
+        let control_endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(control_server),
-            control_socket,
+            Arc::clone(&control_socket) as _,
             Arc::clone(&runtime),
         )
         .map_err(|err| io_error(format!("failed to create Plane 0 QUIC endpoint: {err}")))?;
-        let data_endpoint = Endpoint::new(
+        let data_endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(data_server),
-            data_socket,
+            Arc::clone(&data_socket) as _,
             runtime,
         )
         .map_err(|err| io_error(format!("failed to create Plane 1/2 QUIC endpoint: {err}")))?;
@@ -991,6 +1005,8 @@ impl QuicTransport {
             bulk_pool: Arc::clone(&bulk_pool),
             control_endpoint: control_endpoint.clone(),
             data_endpoint: data_endpoint.clone(),
+            control_socket,
+            data_socket,
             control_addr,
             data_addr,
             client_configs: [control_client, search_client, bulk_client],
@@ -1473,6 +1489,16 @@ impl QuicTransport {
         self.control_endpoint
             .close(VarInt::from_u32(0), b"shutdown");
         self.data_endpoint.close(VarInt::from_u32(0), b"shutdown");
+        // Lets the peers see the close; bounded, because a peer may be gone.
+        let _ = tokio::time::timeout(CLOSE_WAIT, async {
+            tokio::join!(
+                self.control_endpoint.wait_idle(),
+                self.data_endpoint.wait_idle()
+            )
+        })
+        .await;
+        self.control_socket.release();
+        self.data_socket.release();
     }
 
     fn peer_address(&self, peer: &NodeId, plane: Plane) -> QuorixResult<SocketAddr> {

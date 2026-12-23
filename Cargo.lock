@@ -4446,6 +4446,8 @@ name = "quorix-cli"
 version = "1.0.0"
 dependencies = [
  "mimalloc",
+ "openraft",
+ "prost",
  "quorix-cluster",
  "quorix-common",
  "quorix-http",

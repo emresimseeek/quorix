@@ -36,6 +36,29 @@ fn empty() -> ClusterState {
     ClusterState::empty(IndexUuid::from_bytes([7; 16]), "placement")
 }
 
+#[test]
+fn a_cluster_gets_its_uuid_once() {
+    let uuid = IndexUuid::from_bytes([9; 16]);
+    let named = step(
+        &ClusterState::empty(IndexUuid::NIL, "placement"),
+        ClusterStateDelta::SetClusterUuid { cluster_uuid: uuid },
+    );
+    assert_eq!(named.cluster_uuid, uuid);
+    let again = named
+        .apply_delta_pure(ClusterStateDelta::SetClusterUuid { cluster_uuid: uuid })
+        .expect("the same uuid");
+    assert!(!again.mutated);
+    for refused in [IndexUuid::from_bytes([8; 16]), IndexUuid::NIL] {
+        assert!(
+            named
+                .apply_delta_pure(ClusterStateDelta::SetClusterUuid {
+                    cluster_uuid: refused
+                })
+                .is_err()
+        );
+    }
+}
+
 fn step(state: &ClusterState, delta: ClusterStateDelta) -> ClusterState {
     let transition = state.apply_delta_pure(delta).expect("delta applies");
     assert!(transition.mutated, "delta was expected to change the state");

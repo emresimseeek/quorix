@@ -1,0 +1,1021 @@
+//! The replication side of the engine: collecting the operations of a primary, replicating them,
+//! applying them on a copy, checkpoints, the operations that are kept for the other copies, and
+//! the restart that replays the WAL.
+
+use super::*;
+use crate::operation_permits::EXCLUSIVE_WAIT;
+use crate::replication::{Checkpoints, ReplicaCheckpoints};
+use quorix_common::ReplicationFault;
+
+/// Documents of a replicated batch that one pool task applies.
+const REPLICA_CHUNK_OPS: usize = 256;
+
+/// Most holes that [`SingleNodeEngine::fill_gaps`] closes in one call.
+const MAX_FILLED_HOLES: usize = 1 << 20;
+
+pub(super) fn mapping_missing_error(index: &str) -> QuorixError {
+    QuorixError::Replication {
+        fault: ReplicationFault::MappingMissing,
+        reason: format!("the mapping of [{index}] on this copy lacks a field of the operation"),
+    }
+}
+
+pub(super) fn no_local_copy_error(uuid: &IndexUuid) -> QuorixError {
+    QuorixError::NoLocalCopy {
+        index: uuid.to_hyphenated_string(),
+    }
+}
+
+fn seq_of(seq_no: u64) -> QuorixResult<SeqNo> {
+    SeqNo::new(seq_no)
+}
+
+/// One operation of a replicated batch together with its prepared document.
+struct ReplicaItem {
+    op: ReplicatedOp,
+    prepared: Option<PreparedDocument<'static>>,
+}
+
+/// What applying one operation did.
+struct Applied {
+    seq_no: u64,
+    id: String,
+    is_delete: bool,
+    stale: bool,
+    auto_flushed_bytes: u64,
+    /// `_source` of an index operation, for the real-time get until the next refresh.
+    source: Option<Bytes>,
+    routing: Option<String>,
+}
+
+impl SingleNodeEngine {
+    // ----- hook, term, checkpoints ---------------------------------------------------------
+
+    /// Installs the hook that replicates the operations of this node's primaries. May be called
+    /// once. Retained operations of indices that existed before start with their current
+    /// maximum sequence number.
+    pub fn set_replication_hook(&self, hook: Arc<dyn ReplicationHook>) -> QuorixResult<()> {
+        self.replication_hook
+            .set(hook)
+            .map_err(|_| QuorixError::IllegalState {
+                reason: "a replication hook is installed already".to_owned(),
+            })?;
+        let shards: Vec<Arc<IndexShard>> = self
+            .indices
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for shard in shards {
+            if shard.repl.global().is_none() {
+                let max = shard.pool.live_version_map().max_seq_no().as_i64();
+                shard.repl.lock_retained().forget_through(max);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn shard_by_uuid(&self, uuid: &IndexUuid) -> QuorixResult<Arc<IndexShard>> {
+        self.indices
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|shard| shard.uuid == *uuid)
+            .cloned()
+            .ok_or_else(|| no_local_copy_error(uuid))
+    }
+
+    /// Raises the primary term of the index; a lower term is ignored. The term is persisted
+    /// with the next commit. Returns the term the index has afterwards.
+    pub fn set_primary_term(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<u64> {
+        let shard = self.shard_by_uuid(uuid)?;
+        self.raise_shard_term(&shard, term)?;
+        Ok(shard.repl.term())
+    }
+
+    /// Raises the term of the shard. A raise waits for the applies of replicated operations
+    /// that run (they hold the operation permit shared) and keeps new ones out meanwhile, so no
+    /// batch of an older term is applied after this returned.
+    fn raise_shard_term(&self, shard: &IndexShard, term: u64) -> QuorixResult<()> {
+        if shard.repl.term() >= term {
+            return Ok(());
+        }
+        let Some(_alone) = shard.repl.permits.acquire_exclusive(EXCLUSIVE_WAIT) else {
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "the primary term of [{}] could not be raised: operations are still being applied",
+                    shard.name
+                ),
+            });
+        };
+        if shard.repl.raise_term(term) {
+            self.persist_checkpoints(shard);
+        }
+        Ok(())
+    }
+
+    fn persist_checkpoints(&self, shard: &IndexShard) {
+        if let Some(p) = &self.persistence {
+            // The values are written with the next commit; a failure here only delays that.
+            let _ = p.on_checkpoints(
+                &shard.name,
+                shard.uuid,
+                shard.repl.term(),
+                shard.repl.global(),
+            );
+        }
+    }
+
+    /// Local checkpoint, global checkpoint, highest sequence number and primary term of the
+    /// copy of `uuid`.
+    pub fn checkpoints(&self, uuid: &IndexUuid) -> QuorixResult<Checkpoints> {
+        let shard = self.shard_by_uuid(uuid)?;
+        let vmap = shard.pool.live_version_map();
+        Ok(Checkpoints {
+            local: vmap.local_checkpoint().as_i64(),
+            global: shard.repl.global().unwrap_or(-1),
+            max_seq_no: vmap.max_seq_no().as_i64(),
+            primary_term: shard.repl.term(),
+        })
+    }
+
+    /// Raises the global checkpoint, never above the local one. The operations up to it are
+    /// no longer kept. The value is persisted with the next commit.
+    pub fn set_global_checkpoint(&self, uuid: &IndexUuid, global: i64) -> QuorixResult<()> {
+        let shard = self.shard_by_uuid(uuid)?;
+        let local = shard.pool.live_version_map().local_checkpoint().as_i64();
+        let global = global.min(local);
+        if let Some(raised) = shard.repl.raise_global(global) {
+            shard.repl.lock_retained().forget_through(raised);
+            self.persist_checkpoints(&shard);
+        }
+        Ok(())
+    }
+
+    /// The operations above `seq_no` that this copy keeps (all of them above the global
+    /// checkpoint), in sequence order. Fails when `seq_no` is below what is still kept.
+    pub fn ops_above(&self, uuid: &IndexUuid, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
+        let shard = self.shard_by_uuid(uuid)?;
+        let retained = shard.repl.lock_retained();
+        retained.above(seq_no)
+    }
+
+    /// A page of [`Self::ops_above`]: at most `max_bytes` of operations (one at least), and
+    /// whether more follow. Only the page is copied.
+    pub fn ops_page_above(
+        &self,
+        uuid: &IndexUuid,
+        seq_no: i64,
+        max_bytes: usize,
+    ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
+        let shard = self.shard_by_uuid(uuid)?;
+        let retained = shard.repl.lock_retained();
+        retained.above_page(seq_no, max_bytes)
+    }
+
+    /// A new primary closes every hole up to its highest sequence number with a no-op of
+    /// `term`, writes them to its log, and returns them for the other copies.
+    pub fn fill_gaps(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<Vec<ReplicatedOp>> {
+        let shard = self.shard_by_uuid(uuid)?;
+        self.raise_shard_term(&shard, term)?;
+        let term = shard.repl.term();
+        let vmap = shard.pool.live_version_map();
+        let holes = vmap.missing_seq_nos(MAX_FILLED_HOLES);
+        let ops: Vec<ReplicatedOp> = holes
+            .iter()
+            .map(|seq| ReplicatedOp::no_op(u64::try_from(seq.as_i64()).unwrap_or(0), term))
+            .collect();
+        self.append_wal_ops(&shard, term, &ops)?;
+        for hole in holes {
+            vmap.note_seq_no(hole);
+            vmap.mark_seq_no_completed(hole);
+        }
+        let mut retained = shard.repl.lock_retained();
+        for op in &ops {
+            retained.insert(op.clone());
+        }
+        Ok(ops)
+    }
+
+    // ----- primary side --------------------------------------------------------------------
+
+    /// Asks the hook for permission to write to `shard` as primary, once per request and index.
+    /// The permit stays in `batch` until the operations were replicated.
+    pub(super) fn begin_primary_write(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        opts: &WriteOptions,
+    ) -> QuorixResult<()> {
+        let Some(hook) = self.replication_hook.get() else {
+            return Ok(());
+        };
+        if batch.permits.contains_key(&shard.name) {
+            return Ok(());
+        }
+        let permit = hook.begin_write(
+            &shard.uuid,
+            &shard.name,
+            opts.wait_for_active_shards
+                .as_deref()
+                .or(batch.wait_for_active_shards.as_deref()),
+        )?;
+        // A copy that was asked by a newer primary has a higher term: this node is deposed and
+        // nothing was executed yet.
+        if shard.repl.term() > permit.term {
+            return Err(QuorixError::Replication {
+                fault: ReplicationFault::NotPrimary,
+                reason: format!(
+                    "this node is not the primary of [{}]: it serves term [{}] and the shard knows term [{}]",
+                    shard.name,
+                    permit.term,
+                    shard.repl.term()
+                ),
+            });
+        }
+        self.raise_shard_term(shard, permit.term)?;
+        batch.permits.insert(shard.name.clone(), permit);
+        Ok(())
+    }
+
+    /// Notes an index or create operation of the primary: its WAL record when the `_bulk`
+    /// group commit appends it later, and the operation for the other copies.
+    pub(super) fn record_index_op(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        outcome: &WriteOutcome,
+        source: &[u8],
+        routing: Option<&str>,
+        defer_wal: bool,
+    ) {
+        if self.wants_op_record(defer_wal) {
+            let source = Bytes::copy_from_slice(source);
+            self.record_index_op_bytes(batch, shard, outcome, &source, routing, defer_wal);
+        }
+    }
+
+    /// [`Self::record_index_op`] for a source that is shared already.
+    pub(super) fn record_index_op_bytes(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        outcome: &WriteOutcome,
+        source: &Bytes,
+        routing: Option<&str>,
+        defer_wal: bool,
+    ) {
+        if !self.wants_op_record(defer_wal)
+            || !matches!(outcome.result, WriteResult::Created | WriteResult::Updated)
+        {
+            return;
+        }
+        let op = ReplicatedOp {
+            seq_no: u64::try_from(outcome.seq_no).unwrap_or(0),
+            primary_term: outcome.primary_term,
+            version: outcome.version,
+            id: outcome.id.clone(),
+            kind: OpKind::Index {
+                source: source.clone(),
+                routing: routing.map(str::to_owned),
+            },
+        };
+        self.record_op(batch, shard, op, defer_wal);
+    }
+
+    /// Notes a delete that took a sequence number.
+    pub(super) fn record_delete_op(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        outcome: &WriteOutcome,
+        defer_wal: bool,
+    ) {
+        if !self.wants_op_record(defer_wal) {
+            return;
+        }
+        let op = ReplicatedOp {
+            seq_no: u64::try_from(outcome.seq_no).unwrap_or(0),
+            primary_term: outcome.primary_term,
+            version: outcome.version,
+            id: outcome.id.clone(),
+            kind: OpKind::Delete,
+        };
+        self.record_op(batch, shard, op, defer_wal);
+    }
+
+    fn wants_op_record(&self, defer_wal: bool) -> bool {
+        (defer_wal && self.persistence.is_some()) || self.replication_hook.get().is_some()
+    }
+
+    fn record_op(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        op: ReplicatedOp,
+        defer_wal: bool,
+    ) {
+        if defer_wal && self.persistence.is_some() {
+            let entry = batch
+                .wal
+                .entry(shard.name.clone())
+                .or_insert_with(|| (shard.uuid, op.primary_term.max(1), Vec::new()));
+            entry.1 = entry.1.max(op.primary_term.max(1));
+            entry.2.push(wal_entry(&op));
+        }
+        if self.replication_hook.get().is_some() {
+            shard.repl.lock_retained().insert(op.clone());
+            batch
+                .ops
+                .entry(shard.name.clone())
+                .or_insert_with(|| (shard.uuid, Vec::new()))
+                .1
+                .push(op);
+        }
+    }
+
+    /// Takes the sequence numbers that failed writes consumed: they go to the WAL as no-ops
+    /// and, on a replicated index, are queued for the other copies.
+    pub(super) fn record_burned_seq_nos(&self, shard: &IndexShard) {
+        for seq in shard.pool.take_burned_seq_nos() {
+            let op =
+                ReplicatedOp::no_op(u64::try_from(seq.as_i64()).unwrap_or(0), shard.repl.term());
+            if let Some(p) = &self.persistence {
+                // The record of the failed write may be in the log already; the no-op that
+                // follows it wins at replay. A log that cannot take it fails the next write.
+                let _ = p.on_wal_record(&shard.name, shard.uuid, &wal_entry(&op).as_op());
+            }
+            if self.replication_hook.get().is_some() {
+                shard.repl.lock_retained().insert(op.clone());
+                shard.repl.lock_noops().push(op);
+                self.pending_noops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Sends the collected operations of a request to the other copies, one batch per index, and
+    /// releases the permits. The result of an index is its [`ShardAck`] or the error of the
+    /// replication. A node without a hook returns an empty map.
+    pub(crate) fn replicate_batch(&self, batch: WriteBatch) -> BatchAcks {
+        let Some(hook) = self.replication_hook.get() else {
+            return BatchAcks::new();
+        };
+        let WriteBatch {
+            mut ops,
+            permits,
+            refresh,
+            ..
+        } = batch;
+        if self.pending_noops.load(Ordering::Acquire) > 0 {
+            let shards: Vec<Arc<IndexShard>> = self
+                .indices
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for shard in shards {
+                let noops = std::mem::take(&mut *shard.repl.lock_noops());
+                if noops.is_empty() {
+                    continue;
+                }
+                self.pending_noops.fetch_sub(noops.len(), Ordering::AcqRel);
+                ops.entry(shard.name.clone())
+                    .or_insert_with(|| (shard.uuid, Vec::new()))
+                    .1
+                    .extend(noops);
+            }
+        }
+        let mut acks = BatchAcks::new();
+        for (index, (uuid, mut list)) in ops {
+            if list.is_empty() {
+                continue;
+            }
+            list.sort_by_key(|op| op.seq_no);
+            let primary_term = list.iter().map(|op| op.primary_term).max().unwrap_or(1);
+            acks.insert(
+                index.clone(),
+                hook.replicate(OpBatch {
+                    index,
+                    uuid,
+                    primary_term,
+                    ops: list,
+                    refresh,
+                }),
+            );
+        }
+        drop(permits);
+        acks
+    }
+
+    /// Completes a write that is not part of a `_bulk`: replicates its operations and gives the
+    /// outcome the answer of the copies, or the error of the replication.
+    pub(super) fn finish_single_write(
+        &self,
+        mut batch: WriteBatch,
+        result: QuorixResult<WriteOutcome>,
+        refresh: bool,
+    ) -> QuorixResult<WriteOutcome> {
+        batch.refresh |= refresh;
+        let acks = self.replicate_batch(batch);
+        let mut outcome = result?;
+        match acks.get(&outcome.index) {
+            Some(Ok(ack)) => outcome.shards = ack.clone(),
+            Some(Err(err)) => return Err(err.clone()),
+            None => {}
+        }
+        Ok(outcome)
+    }
+
+    // ----- copy side ------------------------------------------------------------------------
+
+    /// Appends `ops` to the WAL of `shard` in one batch that is durable when it returns.
+    fn append_wal_ops(
+        &self,
+        shard: &IndexShard,
+        term: u64,
+        ops: &[ReplicatedOp],
+    ) -> QuorixResult<()> {
+        let Some(p) = &self.persistence else {
+            return Ok(());
+        };
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let records: Vec<WalBatchEntry> = ops.iter().map(wal_entry).collect();
+        if shard.translog_async.load(Ordering::Relaxed) {
+            p.on_wal_records_batch_async(&shard.name, shard.uuid, term, records)
+        } else {
+            p.on_wal_records_batch(&shard.name, shard.uuid, term, records)
+        }
+    }
+
+    /// Applies operations of the primary to the copy of `uuid`.
+    ///
+    /// A term below the one the copy knows is refused; a higher one is taken over. The batch is
+    /// appended to the WAL (durable according to `index.translog.durability`) and then applied
+    /// with exactly the sequence number, term and version it carries. An operation that is not
+    /// above the sequence number stored for its id changes nothing but completes its number, so
+    /// the same batch twice, or batches in another order, give the same result. A field that the
+    /// mapping of the copy lacks fails the call before anything is written; the caller waits for
+    /// the cluster state and repeats.
+    ///
+    /// A copy that is being recovered only keeps the operations (see
+    /// [`crate::RecoveryTarget::buffer_ops`]) and answers with checkpoints of `-1`.
+    pub fn apply_replicated_ops(
+        &self,
+        uuid: &IndexUuid,
+        primary_term: u64,
+        ops: Vec<ReplicatedOp>,
+        refresh: bool,
+    ) -> QuorixResult<ReplicaCheckpoints> {
+        match self.buffer_if_recovering(uuid, primary_term, ops, refresh) {
+            Ok(answer) => answer,
+            Err(ops) => self.apply_replicated_now(uuid, primary_term, ops, refresh),
+        }
+    }
+
+    pub(super) fn apply_replicated_now(
+        &self,
+        uuid: &IndexUuid,
+        primary_term: u64,
+        ops: Vec<ReplicatedOp>,
+        refresh: bool,
+    ) -> QuorixResult<ReplicaCheckpoints> {
+        let shard = self.shard_by_uuid(uuid)?;
+        let term = ops
+            .iter()
+            .map(|op| op.primary_term)
+            .max()
+            .unwrap_or(0)
+            .max(primary_term);
+        // A newer term is taken over before the permit is taken: the raise waits for the applies
+        // that run, and the check below then sees every later raise.
+        self.raise_shard_term(&shard, term)?;
+        // The check of the term and the apply are one step under the shared permit.
+        let _permit = shard.repl.permits.acquire_shared();
+        let known = shard.repl.term();
+        if primary_term < known {
+            return Err(QuorixError::Replication {
+                fault: ReplicationFault::StalePrimaryTerm {
+                    known,
+                    got: primary_term,
+                },
+                reason: format!(
+                    "operations of primary term [{primary_term}] reached a copy that knows term [{known}]"
+                ),
+            });
+        }
+        let vmap = shard.pool.live_version_map();
+
+        // What is complete here is not applied again; the rest runs in sequence order.
+        let done_through = vmap.local_checkpoint().as_i64();
+        let mut ops: Vec<ReplicatedOp> = ops
+            .into_iter()
+            .filter(|op| i64::try_from(op.seq_no).is_ok_and(|seq| seq > done_through))
+            .collect();
+        ops.sort_by_key(|op| op.seq_no);
+        ops.dedup_by_key(|op| op.seq_no);
+
+        if !ops.is_empty() {
+            let (items, sequential) = self.prepare_replica_items(&shard, ops)?;
+            let wal_ops: Vec<ReplicatedOp> = items.iter().map(|item| item.op.clone()).collect();
+            self.append_wal_ops(&shard, term, &wal_ops)?;
+            // The operations are in the log now, so a restart applies them even when this call
+            // fails halfway; a copy that is promoted later must hand them out in either case.
+            if self.replication_hook.get().is_some() {
+                let mut retained = shard.repl.lock_retained();
+                for op in wal_ops {
+                    retained.insert(op);
+                }
+            }
+            if sequential {
+                self.apply_items_in_order(&shard, items)?;
+            } else {
+                self.apply_replica_items(&shard, items)?;
+            }
+        }
+        if refresh {
+            let needs_compaction = {
+                let mut state = Self::lock(&shard);
+                Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())?;
+                Self::background_merge_wanted(&state)
+            };
+            if needs_compaction {
+                self.maybe_spawn_background_compaction(&shard);
+            }
+        }
+        Ok(ReplicaCheckpoints {
+            local_checkpoint: vmap.local_checkpoint().as_i64(),
+            max_seq_no: vmap.max_seq_no().as_i64(),
+        })
+    }
+
+    /// Prepares the documents of `ops` against the mapping of the copy. Nothing is written. The
+    /// flag tells that the index needs [`Self::apply_items_in_order`].
+    fn prepare_replica_items(
+        &self,
+        shard: &Arc<IndexShard>,
+        ops: Vec<ReplicatedOp>,
+    ) -> QuorixResult<(Vec<ReplicaItem>, bool)> {
+        let (mapping, settings, registry) = {
+            let mut state = Self::lock(shard);
+            let cluster = self.store.current_state();
+            if cluster
+                .index_by_uuid(&shard.uuid)
+                .is_some_and(|current| !Arc::ptr_eq(&state.metadata, current))
+            {
+                self.sync_metadata(shard, &mut state)?;
+            }
+            let registry = shard
+                .registry
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            (
+                shard.mapping_snapshot.load_full(),
+                state.metadata.settings.clone(),
+                registry,
+            )
+        };
+        let sequential = mapping_has_join_or_nested_fields(&mapping);
+        let engine = MappingEngine::new();
+        let mut scratch = MappingScratch::new();
+        let mut items = Vec::with_capacity(ops.len());
+        for op in ops {
+            let prepared = match &op.kind {
+                OpKind::Index { source, .. } if !sequential => {
+                    let prepared = engine
+                        .prepare_document_with_scratch_and_settings(
+                            &shard.name,
+                            &mapping,
+                            &settings,
+                            0,
+                            source,
+                            &mut scratch,
+                        )
+                        .map_err(normalize_mapping_limit_error)?;
+                    if prepared.discovered_delta.is_some()
+                        || resolve_dwpt_fields_snapshot(&registry, &prepared).is_none()
+                    {
+                        return Err(mapping_missing_error(&shard.name));
+                    }
+                    Some(prepared.into_owned())
+                }
+                _ => None,
+            };
+            items.push(ReplicaItem { op, prepared });
+        }
+        Ok((items, sequential))
+    }
+
+    /// Applies the operations of an index with nested or join fields one by one under the shard
+    /// lock: such documents need the sequential write path.
+    fn apply_items_in_order(
+        &self,
+        shard: &Arc<IndexShard>,
+        items: Vec<ReplicaItem>,
+    ) -> QuorixResult<()> {
+        let vmap = shard.pool.live_version_map();
+        for item in items {
+            let op = item.op;
+            let seq_no = seq_of(op.seq_no)?;
+            let term = op.primary_term.max(1);
+            let stamp = ReplicatedStamp {
+                seq_no,
+                version: (op.version > 0).then_some(op.version),
+            };
+            match &op.kind {
+                OpKind::Index { source, routing } => {
+                    let mut guard = Self::lock(shard);
+                    self.write_locked_inner(
+                        shard,
+                        &mut guard,
+                        Some(&op.id),
+                        source,
+                        routing.as_deref(),
+                        false,
+                        ConcurrencyCheck::None,
+                        WriteMode::Replicated {
+                            stamp,
+                            term,
+                            replica: true,
+                        },
+                    )?;
+                }
+                OpKind::Delete => {
+                    let applied = shard.pool.apply_replicated_delete(
+                        &op.id,
+                        PrimaryTerm::new(term),
+                        stamp,
+                        0,
+                        None,
+                    )?;
+                    if applied.is_some() {
+                        let mut state = Self::lock(shard);
+                        state.pending.remove(&op.id);
+                        shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                        shard.delete_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                OpKind::NoOp => {
+                    vmap.note_seq_no(seq_no);
+                    vmap.mark_seq_no_completed(seq_no);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies prepared operations: big batches on the write pool, the rest here, then one
+    /// short lock for the real-time `_source` bookkeeping.
+    fn apply_replica_items(
+        &self,
+        shard: &Arc<IndexShard>,
+        mut items: Vec<ReplicaItem>,
+    ) -> QuorixResult<()> {
+        let registry = Arc::new(
+            shard
+                .registry
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        );
+        let mut chunks: Vec<Vec<ReplicaItem>> = Vec::new();
+        while items.len() > REPLICA_CHUNK_OPS {
+            let rest = items.split_off(REPLICA_CHUNK_OPS);
+            chunks.push(std::mem::replace(&mut items, rest));
+        }
+        chunks.push(items);
+
+        enum Part {
+            Pooled(quorix_common::TaskHandle<QuorixResult<Vec<Applied>>>),
+            Ready(QuorixResult<Vec<Applied>>),
+        }
+        let pool = self.pools.pool(PoolKind::Write);
+        let last = chunks.len() - 1;
+        let mut parts = Vec::with_capacity(chunks.len());
+        let mut own = Vec::new();
+        for (position, chunk) in chunks.into_iter().enumerate() {
+            if position == last {
+                own.push(chunk);
+                continue;
+            }
+            let worker_shard = Arc::clone(shard);
+            let worker_registry = Arc::clone(&registry);
+            let handed = std::sync::Arc::new(Mutex::new(Some(chunk)));
+            let task = Arc::clone(&handed);
+            match pool.try_execute(move || {
+                let chunk = task
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                    .unwrap_or_default();
+                apply_replica_chunk(&worker_shard, &worker_registry, chunk)
+            }) {
+                Ok(handle) => parts.push(Part::Pooled(handle)),
+                Err(_) => {
+                    // The pool is full: this thread takes the chunk.
+                    let chunk = handed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                        .unwrap_or_default();
+                    own.push(chunk);
+                }
+            }
+        }
+        for chunk in own {
+            parts.push(Part::Ready(apply_replica_chunk(shard, &registry, chunk)));
+        }
+        let mut applied: Vec<Applied> = Vec::new();
+        let mut failure: Option<QuorixError> = None;
+        for part in parts {
+            let result = match part {
+                Part::Ready(result) => result,
+                Part::Pooled(handle) => handle
+                    .wait()
+                    .unwrap_or_else(|_| Err(internal("replica apply worker panicked"))),
+            };
+            match result {
+                Ok(done) => applied.extend(done),
+                Err(err) => failure = Some(failure.unwrap_or(err)),
+            }
+        }
+        self.settle_applied(shard, &applied);
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Updates the real-time `_source` of documents that the applied operations changed.
+    fn settle_applied(&self, shard: &Arc<IndexShard>, applied: &[Applied]) {
+        let vmap = shard.pool.live_version_map();
+        let mut sorted: Vec<&Applied> = applied.iter().filter(|a| !a.stale).collect();
+        sorted.sort_by_key(|a| a.seq_no);
+        if sorted.is_empty() {
+            return;
+        }
+        let needs_compaction = {
+            let mut state = Self::lock(shard);
+            let mut flushed = false;
+            let mut indexed = 0u64;
+            let mut deleted = 0u64;
+            for done in sorted {
+                state.store_size_bytes = state
+                    .store_size_bytes
+                    .saturating_add(done.auto_flushed_bytes);
+                flushed |= done.auto_flushed_bytes > 0;
+                if done.is_delete {
+                    deleted += 1;
+                    state.pending.remove(&done.id);
+                } else {
+                    indexed += 1;
+                    let current = vmap.get(&done.id).is_some_and(|entry| {
+                        !entry.deleted
+                            && entry.segment_ulid.is_none()
+                            && u64::try_from(entry.seq_no.as_i64()).ok() == Some(done.seq_no)
+                    });
+                    if current && let Some(source) = &done.source {
+                        state.pending.insert(
+                            done.id.clone(),
+                            PendingDoc {
+                                source: Bytes::copy_from_slice(source),
+                                routing: done.routing.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            if indexed + deleted > 0 {
+                shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                shard.index_total.fetch_add(indexed, Ordering::Relaxed);
+                shard.delete_total.fetch_add(deleted, Ordering::Relaxed);
+            }
+            flushed && Self::background_merge_wanted(&state)
+        };
+        if needs_compaction {
+            self.maybe_spawn_background_compaction(shard);
+        }
+    }
+}
+
+impl SingleNodeEngine {
+    // ----- restart --------------------------------------------------------------------------
+
+    /// Finishes the recovery of an index whose segments were restored: takes over the primary
+    /// term and global checkpoint of the last commit, replays the operations of the WAL above
+    /// the commit, and keeps the operations above the global checkpoint for the other copies.
+    ///
+    /// `ops` are the records of the WAL files that were kept, in the order of the log. Of
+    /// several records with one sequence number the last wins (a no-op after the record of a
+    /// write that failed). A record whose version is `0` comes from an older release: its
+    /// version is recomputed. With `complete_holes` the holes that remain (numbers taken and
+    /// never logged before a crash) count as completed; only a node that has no other copy may
+    /// ask for it, because on a copy a hole is an operation that has not arrived yet.
+    pub fn finish_recovery(
+        &self,
+        index: &str,
+        committed_max_seq_no: i64,
+        primary_term: u64,
+        global_checkpoint: Option<i64>,
+        ops: Vec<ReplicatedOp>,
+        complete_holes: bool,
+    ) -> QuorixResult<()> {
+        let shard = self.shard(index)?;
+        let vmap = shard.pool.live_version_map();
+        shard.repl.raise_term(primary_term.max(1));
+        let mut by_seq: BTreeMap<u64, ReplicatedOp> = BTreeMap::new();
+        for op in ops {
+            shard.repl.raise_term(op.primary_term);
+            by_seq.insert(op.seq_no, op);
+        }
+        vmap.advance_seq_no(
+            u64::try_from(committed_max_seq_no.saturating_add(1).max(0)).unwrap_or(0),
+        );
+        {
+            let mut retained = shard.repl.lock_retained();
+            match global_checkpoint {
+                Some(global) => {
+                    shard.repl.raise_global(global);
+                    retained.forget_through(global);
+                    for op in by_seq.values() {
+                        if i64::try_from(op.seq_no).is_ok_and(|seq| seq > global) {
+                            retained.insert(op.clone());
+                        }
+                    }
+                }
+                None => {
+                    let top = by_seq
+                        .keys()
+                        .next_back()
+                        .map_or(committed_max_seq_no, |seq| {
+                            i64::try_from(*seq)
+                                .unwrap_or(i64::MAX)
+                                .max(committed_max_seq_no)
+                        });
+                    retained.forget_through(top);
+                }
+            }
+        }
+        for op in by_seq.into_values() {
+            if i64::try_from(op.seq_no).is_ok_and(|seq| seq > committed_max_seq_no) {
+                self.replay_op(&shard, &op)?;
+            }
+        }
+        if complete_holes {
+            vmap.complete_holes();
+        }
+        Ok(())
+    }
+
+    /// Replays one operation of the WAL into a restored shard without logging it again.
+    fn replay_op(&self, shard: &Arc<IndexShard>, op: &ReplicatedOp) -> QuorixResult<()> {
+        let vmap = shard.pool.live_version_map();
+        let seq_no = seq_of(op.seq_no)?;
+        let term = op.primary_term.max(1);
+        let stamp = ReplicatedStamp {
+            seq_no,
+            version: (op.version > 0).then_some(op.version),
+        };
+        let mut guard = Self::lock(shard);
+        let seg_entry = Self::latest_recovered_segment_entry(&guard, &op.id);
+        let in_segment = seg_entry.is_some_and(|(_, _, _, seg_seq)| seg_seq >= seq_no.as_i64());
+        match &op.kind {
+            OpKind::NoOp => {
+                vmap.note_seq_no(seq_no);
+                vmap.mark_seq_no_completed(seq_no);
+            }
+            _ if in_segment => {
+                vmap.note_seq_no(seq_no);
+                vmap.mark_seq_no_completed(seq_no);
+            }
+            OpKind::Delete => {
+                let previous_version = vmap
+                    .get(&op.id)
+                    .map_or(0, |entry| entry.version)
+                    .max(seg_entry.map_or(0, |(_, _, version, _)| version));
+                let segment_location = seg_entry.map(|(ulid, doc_id, _, _)| (ulid, doc_id));
+                let applied = shard.pool.apply_replicated_delete(
+                    &op.id,
+                    PrimaryTerm::new(term),
+                    stamp,
+                    previous_version,
+                    segment_location,
+                )?;
+                if applied.is_some() {
+                    guard.pending.remove(&op.id);
+                    shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                    shard.delete_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            OpKind::Index { source, routing } => {
+                self.write_locked_inner(
+                    shard,
+                    &mut guard,
+                    Some(&op.id),
+                    source,
+                    routing.as_deref(),
+                    false,
+                    ConcurrencyCheck::None,
+                    WriteMode::Replicated {
+                        stamp,
+                        term,
+                        replica: false,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The WAL record of an operation.
+pub(super) fn wal_entry(op: &ReplicatedOp) -> WalBatchEntry {
+    let (kind, routing, source) = match &op.kind {
+        OpKind::Index { source, routing } => (WalOpKind::Index, routing.clone(), source.clone()),
+        OpKind::Delete => (WalOpKind::Delete, None, Bytes::new()),
+        OpKind::NoOp => (WalOpKind::NoOp, None, Bytes::new()),
+    };
+    WalBatchEntry {
+        seq_no: op.seq_no,
+        primary_term: op.primary_term,
+        version: op.version,
+        kind,
+        routing,
+        doc_id: op.id.clone(),
+        canonical_source: source,
+    }
+}
+
+/// Applies one chunk of a replicated batch on a pool thread or the calling thread.
+fn apply_replica_chunk(
+    shard: &IndexShard,
+    registry: &FieldIdRegistry,
+    items: Vec<ReplicaItem>,
+) -> QuorixResult<Vec<Applied>> {
+    let _write = shard.pool.begin_write();
+    let vmap = shard.pool.live_version_map();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let ReplicaItem { op, prepared } = item;
+        let seq_no = seq_of(op.seq_no)?;
+        let term = PrimaryTerm::new(op.primary_term.max(1));
+        let stamp = ReplicatedStamp {
+            seq_no,
+            version: (op.version > 0).then_some(op.version),
+        };
+        match &op.kind {
+            OpKind::Index { source, routing } => {
+                let prepared = prepared.ok_or_else(|| mapping_missing_error(&shard.name))?;
+                let fields = resolve_dwpt_fields_snapshot(registry, &prepared)
+                    .ok_or_else(|| mapping_missing_error(&shard.name))?;
+                let doc = DwptDocument {
+                    id: DocumentId::user_provided(&op.id)?,
+                    op_type: DocOpType::Index,
+                    concurrency: ConcurrencyCheck::None,
+                    primary_term: term,
+                    fields: &fields,
+                    raw_source: source,
+                };
+                let res = shard.pool.apply_replicated_document(&doc, stamp)?;
+                out.push(Applied {
+                    seq_no: op.seq_no,
+                    id: op.id.clone(),
+                    is_delete: false,
+                    stale: res.stale,
+                    auto_flushed_bytes: res.auto_flushed_bytes,
+                    source: Some(source.clone()),
+                    routing: routing.clone(),
+                });
+            }
+            OpKind::Delete => {
+                let res = shard
+                    .pool
+                    .apply_replicated_delete(&op.id, term, stamp, 0, None)?;
+                out.push(Applied {
+                    seq_no: op.seq_no,
+                    id: op.id,
+                    is_delete: true,
+                    stale: res.is_none(),
+                    auto_flushed_bytes: 0,
+                    source: None,
+                    routing: None,
+                });
+            }
+            OpKind::NoOp => {
+                vmap.note_seq_no(seq_no);
+                vmap.mark_seq_no_completed(seq_no);
+                out.push(Applied {
+                    seq_no: op.seq_no,
+                    id: String::new(),
+                    is_delete: false,
+                    stale: true,
+                    auto_flushed_bytes: 0,
+                    source: None,
+                    routing: None,
+                });
+            }
+        }
+    }
+    Ok(out)
+}

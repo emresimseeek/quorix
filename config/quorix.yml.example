@@ -20,6 +20,32 @@ http.port: 9200
 transport.port: 9300
 transport.control_port: 9301
 
+# Cluster. A node runs alone unless discovery.seed_hosts or
+# cluster.initial_cluster_manager_nodes is set (and discovery.type is not single-node).
+# A seed host is host or host:port; the port is the transport.control_port of that node
+# (default 9301). Names are resolved at every try, the node's own address is ignored.
+# discovery.seed_hosts:
+#   - node-a.example.net:9301
+#   - node-b.example.net
+# The node named first in the sorted list founds a new cluster; use the same list on every node
+# and only for the first start of a cluster.
+# cluster.initial_cluster_manager_nodes:
+#   - node-a
+#   - node-b
+#   - node-c
+# Address other nodes use to reach this one (default: the bind address, else the address that
+# leads to the first seed host).
+# transport.publish_host: node-a.example.net
+# transport.bind_host: 0.0.0.0
+# Failure detection by the cluster manager and the time a missing node keeps its place before
+# its copies are placed elsewhere.
+# cluster.fault_detection.follower_check.interval: 1s
+# cluster.fault_detection.follower_check.timeout: 10s
+# cluster.fault_detection.follower_check.retry_count: 3
+# index.unassigned.node_left.delayed_timeout: 60s
+# Between nodes: set transport.ssl.* for mutual TLS. Without it the traffic is encrypted but
+# peers are not authenticated, which is refused when security is enabled.
+
 path.data:
   - /var/lib/quorix/data
 path.logs: /var/log/quorix

@@ -473,7 +473,9 @@ async fn forcemerge_clear_cache_recovery_segments_shard_stores_resolve_and_upgra
 
     let stores = node.send(Method::GET, "/ops-1/_shard_stores", "").await;
     assert_eq!(stores.status, StatusCode::OK);
-    assert!(stores.json()["indices"]["ops-1"]["shards"]["0"]["stores"].is_object());
+    let copies = stores.json()["indices"]["ops-1"]["shards"]["0"]["stores"].clone();
+    assert_eq!(copies.as_array().map(Vec::len), Some(1), "{copies}");
+    assert_eq!(copies[0]["allocation"], "primary");
 
     let resolved = node.send(Method::GET, "/_resolve/index/ops*", "").await;
     assert_eq!(resolved.status, StatusCode::OK);

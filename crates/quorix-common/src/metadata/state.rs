@@ -2160,6 +2160,12 @@ pub enum ClusterStateDelta {
         /// Document identifier within the kind.
         id: String,
     },
+    /// Names the cluster: replaces the nil uuid a new replicated state starts with. The same uuid
+    /// again changes nothing; another one is refused, a cluster never changes its uuid.
+    SetClusterUuid {
+        /// The uuid of the cluster.
+        cluster_uuid: IndexUuid,
+    },
     /// Registers or updates a node and marks it present. Applying it again changes nothing.
     NodeJoined {
         /// Node description; `present` is forced to `true`.
@@ -2350,6 +2356,9 @@ impl ClusterState {
             ClusterStateDelta::DeleteCustom { kind, id } => self.apply_delete_custom(kind, id),
             ClusterStateDelta::NodeJoined { node } => self.apply_node_joined(node),
             ClusterStateDelta::NodeLeft { node_id } => self.apply_node_left(node_id),
+            ClusterStateDelta::SetClusterUuid { cluster_uuid } => {
+                self.apply_set_cluster_uuid(cluster_uuid)
+            }
             ClusterStateDelta::NodeReleased { node_id } => self.apply_node_released(node_id),
             ClusterStateDelta::CopyStarted {
                 index_uuid,
@@ -3839,6 +3848,41 @@ impl ClusterState {
         let mut next = (*self.custom).clone();
         next.insert(key, Arc::new(value.clone()));
         self.custom_transition(next, ClusterStateDelta::PutCustom { kind, id, value })
+    }
+
+    fn apply_set_cluster_uuid(&self, cluster_uuid: IndexUuid) -> QuorixResult<StateTransition> {
+        let delta = ClusterStateDelta::SetClusterUuid { cluster_uuid };
+        if cluster_uuid.is_nil() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "the cluster uuid must not be nil".to_owned(),
+            });
+        }
+        if self.cluster_uuid == cluster_uuid {
+            return Ok(self.unchanged_transition(delta));
+        }
+        if !self.cluster_uuid.is_nil() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "the cluster already has the uuid [{}]",
+                    self.cluster_uuid.to_hyphenated_string()
+                ),
+            });
+        }
+        let next_state_version = self.next_state_version()?;
+        let mut next_state = self.clone();
+        next_state.state_version = next_state_version;
+        next_state.cluster_uuid = cluster_uuid;
+        Ok(StateTransition {
+            next_state,
+            canonical_delta: delta,
+            outcome: ApplyOutcome {
+                state_version: next_state_version,
+                mapping_version: None,
+                security_epoch: self.security_epoch,
+                rejected_groups: Vec::new(),
+            },
+            mutated: true,
+        })
     }
 
     fn apply_delete_custom(&self, kind: String, id: String) -> QuorixResult<StateTransition> {

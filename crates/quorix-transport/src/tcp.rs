@@ -395,6 +395,8 @@ pub struct TcpTransport {
     capabilities_cache: Mutex<HashMap<NodeId, PeerCapabilities>>,
     mux_config: MuxConfig,
     shutdown_tx: watch::Sender<bool>,
+    /// The accept loops; each owns its listener.
+    accept_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     identity: HelloIdentity,
     call_limits: Mutex<HashMap<NodeId, Arc<PeerCallLimits>>>,
     next_generation: AtomicU64,
@@ -651,7 +653,7 @@ impl TcpTransport {
         let control_ctx = Arc::clone(&context);
         let control_server = Arc::clone(&control_server_tls);
         let mut control_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        let accept_control = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
@@ -687,7 +689,7 @@ impl TcpTransport {
         let data_ctx = Arc::clone(&context);
         let data_server = Arc::clone(&data_server_tls);
         let mut data_shutdown = shutdown_rx;
-        tokio::spawn(async move {
+        let accept_data = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
@@ -751,6 +753,7 @@ impl TcpTransport {
             capabilities_cache: Mutex::new(HashMap::new()),
             mux_config,
             shutdown_tx,
+            accept_tasks: Mutex::new(vec![accept_control, accept_data]),
             identity,
             call_limits: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
@@ -1068,6 +1071,16 @@ impl TcpTransport {
         self.search_pool.stop_all().await;
         self.bulk_pool.stop_all().await;
         let _ = self.shutdown_tx.send(true);
+        // The ports are free once the accept loops have dropped their listeners.
+        let tasks = std::mem::take(
+            &mut *self
+                .accept_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 
     fn peer_address(&self, peer: &NodeId, plane: Plane) -> QuorixResult<SocketAddr> {

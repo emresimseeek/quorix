@@ -1,0 +1,1011 @@
+//! Runs every HTTP request on the node that holds what it needs.
+//!
+//! The handler sits in front of the engine's handler. A request that this node can answer goes
+//! straight to the engine; another goes to the right node, which runs it with its own engine
+//! and is never asked to forward it again.
+
+mod bulk;
+mod cursor_ids;
+mod fanout;
+mod http_parts;
+mod json_scan;
+pub(crate) mod placement;
+mod table;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use quorix_common::{BoxFuture, ClusterState, MetadataStore, NodeId, QuorixError};
+use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
+use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
+use quorix_index::resolve_template;
+use quorix_transport::NodeCallError;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use self::cursor_ids::{IdKind, request_ids, split, strip_request, task_node};
+use self::http_parts::{
+    node_request, parse_duration, percent_encode, prefix_local, query_value, replace_path_id,
+    to_response,
+};
+use self::placement::{WriteTarget, copies_of, copy_holders, read_node, write_index, write_target};
+use self::table::{Plan, RequestView, answer_cursor, decide};
+use super::core::ClusterCore;
+use super::loopback::FORWARD_HEADER;
+use super::service::call_node_http;
+use super::settings::WRITE_TIMEOUT;
+use super::wire::call_error;
+
+/// How long a read looks for a node before the engine of this node answers.
+const READ_WAIT: Duration = Duration::from_secs(30);
+/// Longest pause between two looks at the cluster state while a request waits.
+const WAIT_SLICE: Duration = Duration::from_millis(500);
+/// Shortest time given to one call to another node.
+const MIN_CALL: Duration = Duration::from_secs(10);
+/// Texts of answers that say a request found no leader and ran nowhere.
+const NOT_RUN_MARKERS: [&str; 5] = [
+    "cluster_manager_not_discovered",
+    "lease expired",
+    "no leader",
+    "not the cluster manager",
+    "is not the primary of",
+];
+
+/// What the choice of a node came to.
+enum Choice {
+    Node(NodeId),
+    Wait,
+}
+
+/// What running a request on a chosen node came to.
+enum Outcome {
+    /// This node runs it.
+    Local,
+    /// Another node ran it.
+    Remote(NodeId, NodeHttpResponse),
+    /// No node could; this is the answer.
+    Failed(Response<FullBytesBody>),
+}
+
+/// The forwarding handler.
+pub struct ForwardingHandler {
+    inner: Arc<dyn HttpHandler>,
+    core: Arc<ClusterCore>,
+    rotate: AtomicUsize,
+}
+
+impl ForwardingHandler {
+    /// Puts forwarding in front of `inner`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn HttpHandler>, core: Arc<ClusterCore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            core,
+            rotate: AtomicUsize::new(0),
+        })
+    }
+
+    fn me(&self) -> &NodeId {
+        &self.core.node_id
+    }
+
+    fn is_forwarded(&self, ctx: &HttpRequestContext) -> bool {
+        super::service::is_node_call(
+            &self.core,
+            ctx.headers
+                .get(FORWARD_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        )
+    }
+
+    async fn route(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        if self.is_forwarded(&ctx) {
+            return self.inner.handle(ctx).await;
+        }
+        let group = ctx.matched.route.operation_group;
+        if group == "info" {
+            return self.info(ctx).await;
+        }
+        let query = ctx.uri.query().map(str::to_owned);
+        let has_scroll = query_value(query.as_deref(), "scroll").is_some();
+        let mut plan = {
+            let view = RequestView {
+                group,
+                method: ctx.method.as_str(),
+                index: ctx.matched.param("index"),
+            };
+            decide(&view)
+        };
+        if matches!(plan, Plan::Read { .. })
+            && let Some(kind) = body_cursor(group, &ctx)
+        {
+            plan = Plan::Cursor { kind };
+        }
+        let answers = answer_cursor(group, &plan, has_scroll);
+        match plan {
+            Plan::Local => self.run_local(ctx, answers).await,
+            Plan::Leader => self.to_leader(ctx, query.as_deref()).await,
+            Plan::Primary { target } => self.to_primary(ctx, &target).await,
+            Plan::Bulk => self.bulk(ctx).await,
+            Plan::FanOut { indices } => self.fan_out(ctx, indices).await,
+            Plan::Read { indices, .. } => self.read(ctx, indices, answers).await,
+            Plan::Cursor { kind } => self.cursor(ctx, kind).await,
+            Plan::Task => self.task(ctx).await,
+        }
+    }
+
+    async fn run_local(
+        &self,
+        ctx: HttpRequestContext,
+        cursor: Option<IdKind>,
+    ) -> Response<FullBytesBody> {
+        let response = self.inner.handle(ctx).await;
+        match cursor {
+            Some(kind) => prefix_local(response, kind, self.me()),
+            None => response,
+        }
+    }
+
+    /// Root answer: in a cluster it shows the uuid of the cluster state.
+    async fn info(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        let response = self.inner.handle(ctx).await;
+        if !self.core.has_cluster() || !response.status().is_success() {
+            return response;
+        }
+        let uuid = match self.core.cluster_uuid_text() {
+            text if text.is_empty() => "_na_".to_owned(),
+            text => text,
+        };
+        let (mut parts, body) = response.into_parts();
+        let bytes = body.into_bytes();
+        let new = std::str::from_utf8(&bytes).ok().and_then(|text| {
+            json_scan::replace_strings(text, |found| {
+                (found.path.as_slice() == ["cluster_uuid"] && found.value != uuid)
+                    .then(|| uuid.clone())
+            })
+        });
+        match new {
+            Some(text) => {
+                parts.headers.remove("content-length");
+                Response::from_parts(parts, FullBytesBody::new(text.into_bytes()))
+            }
+            None => Response::from_parts(parts, FullBytesBody::new(bytes)),
+        }
+    }
+
+    fn deadline(query: Option<&str>, keys: &[&str], default: Duration) -> Instant {
+        let wait = keys
+            .iter()
+            .find_map(|key| query_value(query, key).and_then(parse_duration))
+            .unwrap_or(default);
+        Instant::now() + wait
+    }
+
+    fn unavailable(reason: impl Into<String>) -> Response<FullBytesBody> {
+        error_response(&QuorixError::ServiceUnavailable {
+            reason: reason.into(),
+        })
+    }
+
+    /// Waits for a change of the cluster state, at most a slice; `false` when the deadline passed.
+    async fn wait_change(&self, deadline: Instant) -> bool {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let mut changes = self.core.raft.subscribe();
+        let slice = (deadline - now).min(WAIT_SLICE);
+        tokio::select! {
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(slice) => {}
+        }
+        true
+    }
+
+    fn call_timeout(deadline: Instant) -> Duration {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(MIN_CALL)
+    }
+
+    /// Finds a node for the request with `choose` and runs the request there, until it ran or
+    /// the deadline passed.
+    async fn dispatch(
+        &self,
+        request: &NodeHttpRequest,
+        deadline: Instant,
+        read: bool,
+        mut choose: impl FnMut(&ClusterState, &[NodeId]) -> Choice,
+    ) -> Outcome {
+        let mut tried: Vec<NodeId> = Vec::new();
+        loop {
+            let state = self.core.state();
+            let node = match choose(&state, &tried) {
+                Choice::Node(node) => node,
+                Choice::Wait => {
+                    tried.clear();
+                    if !self.wait_change(deadline).await {
+                        return Outcome::Failed(Self::unavailable(
+                            "no node can run the request now; the cluster has no node for it",
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if node == *self.me() {
+                if !read {
+                    self.core.wait_primaries_applied(deadline).await;
+                }
+                return Outcome::Local;
+            }
+            let mut call = request.clone();
+            call.timeout = Self::call_timeout(deadline);
+            match call_node_http(&self.core, &node, call).await {
+                Ok(answer) if is_not_run(&answer) => {
+                    if !self.wait_change(deadline).await {
+                        return Outcome::Remote(node, answer);
+                    }
+                }
+                Ok(answer) => return Outcome::Remote(node, answer),
+                Err(err) if read => {
+                    tried.push(node);
+                    if Instant::now() >= deadline {
+                        return Outcome::Failed(error_response(&call_error(&err)));
+                    }
+                }
+                Err(err) if !err.may_have_executed => {
+                    if !self.wait_change(deadline).await {
+                        return Outcome::Failed(error_response(&call_error(&err)));
+                    }
+                }
+                Err(err) => return Outcome::Failed(error_response(&call_error(&err))),
+            }
+        }
+    }
+
+    async fn finish(
+        &self,
+        ctx: HttpRequestContext,
+        outcome: Outcome,
+        cursor: Option<IdKind>,
+    ) -> Response<FullBytesBody> {
+        match outcome {
+            Outcome::Local => self.run_local(ctx, cursor).await,
+            Outcome::Remote(node, answer) => to_response(answer, cursor.map(|kind| (kind, &node))),
+            Outcome::Failed(response) => response,
+        }
+    }
+
+    async fn to_leader(
+        &self,
+        ctx: HttpRequestContext,
+        query: Option<&str>,
+    ) -> Response<FullBytesBody> {
+        let deadline = Self::deadline(
+            query,
+            &["cluster_manager_timeout", "master_timeout"],
+            self.core.settings.manager_timeout,
+        );
+        let request = node_request(&ctx, Self::call_timeout(deadline));
+        let core = Arc::clone(&self.core);
+        let outcome = self
+            .dispatch(&request, deadline, false, move |_, _| {
+                match core.leader_id() {
+                    Some(leader) => Choice::Node(leader),
+                    None => Choice::Wait,
+                }
+            })
+            .await;
+        self.finish(ctx, outcome, None).await
+    }
+
+    async fn to_primary(&self, ctx: HttpRequestContext, target: &str) -> Response<FullBytesBody> {
+        let query = ctx.uri.query().map(str::to_owned);
+        let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
+        if matches!(ctx.matched.route.operation_group, "index" | "create")
+            && let Some(response) = self.ensure_index(&ctx, target, deadline).await
+        {
+            return response;
+        }
+        let request = node_request(&ctx, Self::call_timeout(deadline));
+        let me = self.me().clone();
+        let name = target.to_owned();
+        let outcome = self
+            .dispatch(&request, deadline, false, move |state, _| {
+                match write_target(state, &name, |n| is_present(state, n)) {
+                    WriteTarget::Primary { node, .. } => Choice::Node(node),
+                    WriteTarget::Unassigned { .. } => Choice::Wait,
+                    // The engine of this node reports what is wrong with the name.
+                    WriteTarget::Missing | WriteTarget::Ambiguous => Choice::Node(me.clone()),
+                }
+            })
+            .await;
+        self.finish(ctx, outcome, None).await
+    }
+
+    /// Creates a missing index at the cluster manager before a write to it is routed.
+    /// Returns an answer only when the creation was refused.
+    async fn ensure_index(
+        &self,
+        ctx: &HttpRequestContext,
+        name: &str,
+        deadline: Instant,
+    ) -> Option<Response<FullBytesBody>> {
+        let state = self.core.state();
+        if write_index(&state, name).is_some()
+            || name.is_empty()
+            || name.starts_with(['_', '-', '+'])
+        {
+            return None;
+        }
+        if name.contains(['*', ',', '/', ' ', '?', '#']) {
+            return None;
+        }
+        let data_stream = resolve_template(&state, name).is_some_and(|t| t.data_stream.is_some());
+        let path = if data_stream {
+            format!("/_data_stream/{}", percent_encode(name))
+        } else {
+            format!("/{}", percent_encode(name))
+        };
+        let mut request = node_request(ctx, Self::call_timeout(deadline));
+        request.method = "PUT".to_owned();
+        request.path = path;
+        request.body = Default::default();
+        request.headers.retain(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "content-type" | "content-length"
+            )
+        });
+        let core = Arc::clone(&self.core);
+        let outcome = self
+            .dispatch(&request, deadline, false, move |_, _| {
+                match core.leader_id() {
+                    Some(leader) => Choice::Node(leader),
+                    None => Choice::Wait,
+                }
+            })
+            .await;
+        let answer = match outcome {
+            Outcome::Local => match call_node_http(&self.core, self.me(), request).await {
+                Ok(answer) => answer,
+                Err(err) => return Some(error_response(&call_error(&err))),
+            },
+            Outcome::Remote(_, answer) => answer,
+            Outcome::Failed(response) => return Some(response),
+        };
+        let exists = answer.status == 400
+            && String::from_utf8_lossy(&answer.body).contains("resource_already_exists");
+        if !(200..300).contains(&answer.status) && !exists {
+            return Some(to_response(answer, None));
+        }
+        // The write is routed by this node's state; wait until it shows the index.
+        while write_index(&self.core.state(), name).is_none() {
+            if !self.wait_change(deadline).await {
+                break;
+            }
+        }
+        None
+    }
+
+    async fn read(
+        &self,
+        ctx: HttpRequestContext,
+        indices: Option<String>,
+        cursor: Option<IdKind>,
+    ) -> Response<FullBytesBody> {
+        let group = ctx.matched.route.operation_group;
+        let expr = match indices {
+            Some(expr) => Some(expr),
+            None if group == "reindex" => match reindex_sources(&ctx.body) {
+                Some(expr) => Some(expr),
+                None => return self.run_local(ctx, cursor).await,
+            },
+            None if BODY_TARGETED.contains(&group) => return self.run_local(ctx, cursor).await,
+            None => None,
+        };
+        let deadline = Instant::now() + READ_WAIT;
+        let request = node_request(&ctx, Self::call_timeout(deadline));
+        let me = self.me().clone();
+        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+        let outcome = self
+            .dispatch(&request, deadline, true, move |state, tried| {
+                let copies = copies_of(state, expr.as_deref());
+                if copies.is_empty() {
+                    return Choice::Node(me.clone());
+                }
+                let node = read_node(
+                    &me,
+                    &copies,
+                    &state.data_order,
+                    rotate,
+                    |n| is_present(state, n),
+                    tried,
+                );
+                // No node holds every named index: this node's engine decides what to do.
+                Choice::Node(node.unwrap_or_else(|| me.clone()))
+            })
+            .await;
+        self.finish(ctx, outcome, cursor).await
+    }
+
+    async fn fan_out(
+        &self,
+        ctx: HttpRequestContext,
+        indices: Option<String>,
+    ) -> Response<FullBytesBody> {
+        let state = self.core.state();
+        let copies = copies_of(&state, indices.as_deref());
+        let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
+        let holders = copy_holders(&copies, &all, |n| is_present(&state, n));
+        let me = self.me().clone();
+        if holders.iter().all(|n| *n == me) {
+            return self.run_local(ctx, None).await;
+        }
+        let request = node_request(&ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let mut calls = JoinSet::new();
+        for node in holders.iter().filter(|n| **n != me) {
+            let core = Arc::clone(&self.core);
+            let node = node.clone();
+            let request = request.clone();
+            calls.spawn(async move { call_node_http(&core, &node, request).await });
+        }
+        let mut answers: Vec<NodeHttpResponse> = Vec::new();
+        let mut local_answer: Option<Response<FullBytesBody>> = None;
+        if holders.contains(&me) {
+            local_answer = Some(self.inner.handle(ctx).await);
+        }
+        let mut last_error: Option<NodeCallError> = None;
+        while let Some(joined) = calls.join_next().await {
+            match joined {
+                Ok(Ok(answer)) => answers.push(answer),
+                Ok(Err(err)) => last_error = Some(err),
+                Err(_) => {}
+            }
+        }
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let mut template: Option<Response<FullBytesBody>> = None;
+        if let Some(local) = local_answer {
+            let (parts, body) = local.into_parts();
+            bodies.push(body.into_bytes().to_vec());
+            template = Some(Response::from_parts(parts, FullBytesBody::empty()));
+        }
+        let mut first_status = template.as_ref().map(|t| t.status().as_u16());
+        for answer in &answers {
+            bodies.push(answer.body.to_vec());
+            first_status.get_or_insert(answer.status);
+        }
+        if bodies.is_empty() {
+            return match last_error {
+                Some(err) => error_response(&call_error(&err)),
+                None => Self::unavailable("no node answered"),
+            };
+        }
+        let refs: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+        match fanout::merge_shards(&refs) {
+            Some(merged) => match template {
+                Some(t) => {
+                    let (mut parts, _) = t.into_parts();
+                    parts.headers.remove("content-length");
+                    Response::from_parts(parts, FullBytesBody::new(merged))
+                }
+                None => {
+                    let status = first_status.unwrap_or(200);
+                    let first = answers.into_iter().next();
+                    match first {
+                        Some(a) => to_response(
+                            NodeHttpResponse {
+                                status,
+                                headers: a.headers,
+                                body: merged.into(),
+                            },
+                            None,
+                        ),
+                        None => Self::unavailable("no node answered"),
+                    }
+                }
+            },
+            // Not an answer with shard counts: the first answer stands.
+            None => match (template, answers.into_iter().next()) {
+                (Some(t), _) => {
+                    let (parts, _) = t.into_parts();
+                    Response::from_parts(parts, FullBytesBody::new(bodies.swap_remove(0)))
+                }
+                (None, Some(a)) => to_response(a, None),
+                (None, None) => Self::unavailable("no node answered"),
+            },
+        }
+    }
+
+    async fn task(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        let id = ctx.matched.param("task_id").map(str::to_owned);
+        let target = id
+            .as_deref()
+            .and_then(task_node)
+            .and_then(|n| NodeId::new(n).ok())
+            .filter(|n| n != self.me() && self.core.state().node(n).is_some());
+        let Some(node) = target else {
+            return self.run_local(ctx, None).await;
+        };
+        let request = node_request(&ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        match call_node_http(&self.core, &node, request).await {
+            Ok(answer) => to_response(answer, None),
+            Err(err) => error_response(&call_error(&err)),
+        }
+    }
+
+    async fn cursor(&self, ctx: HttpRequestContext, kind: IdKind) -> Response<FullBytesBody> {
+        let path_id = ctx
+            .matched
+            .param("scroll_id")
+            .or_else(|| ctx.matched.param("id"))
+            .map(str::to_owned);
+        let body_text = std::str::from_utf8(&ctx.body).ok().map(str::to_owned);
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(path) = &path_id {
+            ids.extend(path.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+        }
+        if let Some(text) = &body_text {
+            ids.extend(request_ids(text, kind));
+        }
+        // Ids by node; an id without prefix or with a node that is not here belongs to this node.
+        let mut by_node: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        {
+            let state = self.core.state();
+            for id in &ids {
+                let owner = split(id)
+                    .and_then(|(node, rest)| NodeId::new(node).ok().map(|n| (n, rest)))
+                    .filter(|(n, _)| *n == *self.me() || state.node(n).is_some());
+                match owner {
+                    Some((node, rest)) => by_node.entry(node).or_default().push(rest.to_owned()),
+                    None => by_node
+                        .entry(self.me().clone())
+                        .or_default()
+                        .push(id.clone()),
+                }
+            }
+        }
+        let only_here = by_node.keys().all(|n| n == self.me());
+        let none_prefixed = ids.iter().all(|id| split(id).is_none());
+        if by_node.is_empty() || (only_here && none_prefixed) {
+            return self.run_local(ctx, Some(kind)).await;
+        }
+        let deadline = Instant::now() + READ_WAIT;
+        let base = node_request(&ctx, Self::call_timeout(deadline));
+        let mut calls: Vec<(NodeId, NodeHttpRequest)> = Vec::new();
+        for (node, stripped) in &by_node {
+            let mut request = base.clone();
+            if let Some(path) = &path_id {
+                request.path = replace_path_id(&request.path, path, &stripped.join(","));
+            }
+            if let Some(text) = &body_text {
+                if by_node.len() == 1 {
+                    if let (Some(new), _) = strip_request(text, kind) {
+                        request.body = new.into_bytes().into();
+                    }
+                } else if path_id.is_none() {
+                    request.body = ids_body(kind, stripped).into_bytes().into();
+                }
+            }
+            calls.push((node.clone(), request));
+        }
+        let mut set = JoinSet::new();
+        for (node, request) in calls {
+            let core = Arc::clone(&self.core);
+            set.spawn(async move {
+                let result = call_node_http(&core, &node, request).await;
+                (node, result)
+            });
+        }
+        let mut answers: Vec<(NodeId, NodeHttpResponse)> = Vec::new();
+        let mut failure: Option<NodeCallError> = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((node, Ok(answer))) => answers.push((node, answer)),
+                Ok((_, Err(err))) => failure = Some(err),
+                Err(_) => {}
+            }
+        }
+        if answers.len() == 1 && failure.is_none() {
+            let (node, answer) = answers.swap_remove(0);
+            return to_response(answer, Some((kind, &node)));
+        }
+        if answers.is_empty() {
+            return match failure {
+                Some(err) => error_response(&call_error(&err)),
+                None => Self::unavailable("no node answered"),
+            };
+        }
+        match merge_cursor_answers(
+            kind,
+            &answers.iter().map(|(_, a)| a).collect::<Vec<_>>(),
+            failure.is_some(),
+        ) {
+            Some(answer) => to_response(answer, None),
+            None => {
+                let (node, answer) = answers.swap_remove(0);
+                to_response(answer, Some((kind, &node)))
+            }
+        }
+    }
+
+    async fn bulk(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        let query = ctx.uri.query().map(str::to_owned);
+        let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
+        let body = ctx.body.clone();
+        let Ok(text) = std::str::from_utf8(&body) else {
+            return self.run_local(ctx, None).await;
+        };
+        let path_index = ctx.matched.param("index").map(str::to_owned);
+        let Some(actions) = bulk::parse_actions(text, path_index.as_deref()) else {
+            return self.run_local(ctx, None).await;
+        };
+        if actions.is_empty() {
+            return self.run_local(ctx, None).await;
+        }
+        let mut creates: Vec<&str> = actions
+            .iter()
+            .filter(|a| matches!(a.op, "index" | "create"))
+            .filter_map(|a| a.index.as_deref())
+            .collect();
+        creates.sort_unstable();
+        creates.dedup();
+        for name in creates {
+            if let Some(response) = self.ensure_index(&ctx, name, deadline).await {
+                return response;
+            }
+        }
+        {
+            let state = self.core.state();
+            let all_here = actions.iter().all(
+                |a| matches!(self.bulk_target(&state, a), BulkTarget::Node(n) if n == *self.me()),
+            );
+            if all_here {
+                self.core.wait_primaries_applied(deadline).await;
+                return self.run_local(ctx, None).await;
+            }
+        }
+        self.bulk_split(&ctx, text, &actions, deadline).await
+    }
+
+    fn bulk_target(&self, state: &ClusterState, action: &bulk::Action) -> BulkTarget {
+        let Some(name) = action.index.as_deref() else {
+            return BulkTarget::Node(self.me().clone());
+        };
+        match write_target(state, name, |n| is_present(state, n)) {
+            WriteTarget::Primary { node, .. } => BulkTarget::Node(node),
+            WriteTarget::Unassigned { .. } => BulkTarget::Unassigned,
+            // The engine of this node answers with the error item for the action.
+            WriteTarget::Missing | WriteTarget::Ambiguous => BulkTarget::Node(self.me().clone()),
+        }
+    }
+
+    async fn bulk_split(
+        &self,
+        ctx: &HttpRequestContext,
+        text: &str,
+        actions: &[bulk::Action],
+        deadline: Instant,
+    ) -> Response<FullBytesBody> {
+        let base = node_request(ctx, Self::call_timeout(deadline));
+        let mut pending: Vec<usize> = (0..actions.len()).collect();
+        let mut items: Vec<Option<String>> = vec![None; actions.len()];
+        let mut took = 0u64;
+        while !pending.is_empty() && Instant::now() < deadline {
+            let state = self.core.state();
+            let mut groups: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+            let mut waiting = false;
+            for &p in &pending {
+                match self.bulk_target(&state, &actions[p]) {
+                    BulkTarget::Node(node) => groups.entry(node).or_default().push(p),
+                    BulkTarget::Unassigned => waiting = true,
+                }
+            }
+            let mut set = JoinSet::new();
+            for (node, positions) in groups {
+                let mut request = base.clone();
+                request.body = bulk::assemble(text, actions, &positions)
+                    .into_bytes()
+                    .into();
+                request.timeout = Self::call_timeout(deadline);
+                let core = Arc::clone(&self.core);
+                set.spawn(async move {
+                    let result = call_node_http(&core, &node, request).await;
+                    (positions, result)
+                });
+            }
+            let mut retry = waiting;
+            while let Some(joined) = set.join_next().await {
+                let Ok((positions, result)) = joined else {
+                    retry = true;
+                    continue;
+                };
+                match settle_group(actions, &positions, result) {
+                    Settled::Done { answered, took: t } => {
+                        took = took.max(t);
+                        for (p, item) in positions.iter().zip(answered) {
+                            items[*p] = Some(item);
+                        }
+                    }
+                    Settled::Failed(list) => {
+                        for (p, item) in positions.iter().zip(list) {
+                            items[*p] = Some(item);
+                        }
+                    }
+                    Settled::Retry => retry = true,
+                }
+            }
+            pending.retain(|p| items[*p].is_none());
+            if retry && !pending.is_empty() && !self.wait_change(deadline).await {
+                break;
+            }
+        }
+        for p in pending {
+            items[p] = Some(bulk::failed_item(
+                &actions[p],
+                503,
+                "unavailable_shards_exception",
+                "the primary shard is not available",
+            ));
+        }
+        let list: Vec<String> = items.into_iter().flatten().collect();
+        let body = bulk::merge(took, &list);
+        to_response(
+            NodeHttpResponse {
+                status: 200,
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/json; charset=UTF-8".to_owned(),
+                )],
+                body: body.into_bytes().into(),
+            },
+            None,
+        )
+    }
+}
+
+enum BulkTarget {
+    Node(NodeId),
+    Unassigned,
+}
+
+enum Settled {
+    Done { answered: Vec<String>, took: u64 },
+    Failed(Vec<String>),
+    Retry,
+}
+
+fn settle_group(
+    actions: &[bulk::Action],
+    positions: &[usize],
+    result: Result<NodeHttpResponse, NodeCallError>,
+) -> Settled {
+    let failed = |status: u16, kind: &str, reason: &str| {
+        Settled::Failed(
+            positions
+                .iter()
+                .filter_map(|p| actions.get(*p))
+                .map(|a| bulk::failed_item(a, status, kind, reason))
+                .collect(),
+        )
+    };
+    match result {
+        Ok(answer) if is_not_run(&answer) => Settled::Retry,
+        Ok(answer) => {
+            let text = String::from_utf8_lossy(&answer.body);
+            if let Some(parsed) = bulk::parse_answer(&text)
+                && parsed.items.len() == positions.len()
+            {
+                return Settled::Done {
+                    answered: parsed.items.iter().map(|s| (*s).to_owned()).collect(),
+                    took: parsed.took,
+                };
+            }
+            let (kind, reason) = error_of(&text);
+            failed(answer.status.max(400), &kind, &reason)
+        }
+        Err(err) if !err.may_have_executed => Settled::Retry,
+        Err(err) => failed(err.status.max(500), &err.error_type, &err.reason),
+    }
+}
+
+/// Type and reason of an OpenSearch error body.
+fn error_of(text: &str) -> (String, String) {
+    let (mut kind, mut reason) = (None, None);
+    json_scan::scan_strings(text, |found| match found.path.as_slice() {
+        ["error", "type"] if kind.is_none() => kind = Some(found.value.to_owned()),
+        ["error", "reason"] if reason.is_none() => reason = Some(found.value.to_owned()),
+        _ => {}
+    });
+    (
+        kind.unwrap_or_else(|| "forwarded_request_failed_exception".to_owned()),
+        reason.unwrap_or_else(|| "the node did not answer the request".to_owned()),
+    )
+}
+
+fn is_present(state: &ClusterState, node: &NodeId) -> bool {
+    state.node(node).is_some_and(|n| n.present)
+}
+
+fn is_not_run(answer: &NodeHttpResponse) -> bool {
+    if answer.status != 503 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&answer.body).to_ascii_lowercase();
+    NOT_RUN_MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+/// Requests whose target indices are in the body, which is not read here.
+const BODY_TARGETED: [&str; 5] = [
+    "msearch",
+    "msearch_template",
+    "mget",
+    "mtermvectors",
+    "sql.query",
+];
+
+fn reindex_sources(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    json_scan::scan_strings(text, |found| {
+        if matches!(
+            found.path.as_slice(),
+            ["source", "index"] | ["source", "index", "[]"]
+        ) {
+            names.push(found.value.to_owned());
+        }
+    });
+    (!names.is_empty()).then(|| names.join(","))
+}
+
+/// A cursor id in the body of a request that the table sends to a node by its target.
+fn body_cursor(group: &str, ctx: &HttpRequestContext) -> Option<IdKind> {
+    let kind = match group {
+        "search" => IdKind::Pit,
+        "sql.query" | "ppl.query" => IdKind::Sql,
+        _ => return None,
+    };
+    let text = std::str::from_utf8(&ctx.body).ok()?;
+    request_ids(text, kind)
+        .iter()
+        .any(|id| split(id).is_some())
+        .then_some(kind)
+}
+
+fn ids_body(kind: IdKind, ids: &[String]) -> String {
+    let key = match kind {
+        IdKind::Pit => "pit_id",
+        _ => "scroll_id",
+    };
+    let list: Vec<String> = ids
+        .iter()
+        .map(|id| format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!("{{\"{key}\":[{}]}}", list.join(","))
+}
+
+/// Merges the answers of nodes that each closed some of the cursors of a request.
+fn merge_cursor_answers(
+    kind: IdKind,
+    answers: &[&NodeHttpResponse],
+    some_failed: bool,
+) -> Option<NodeHttpResponse> {
+    use serde_json::{Value, json};
+    let first = answers.first()?;
+    let parsed: Vec<Value> = answers
+        .iter()
+        .filter_map(|a| serde_json::from_slice(&a.body).ok())
+        .collect();
+    let body = match kind {
+        IdKind::Scroll => {
+            let freed: u64 = parsed.iter().filter_map(|v| v["num_freed"].as_u64()).sum();
+            let all = !some_failed
+                && parsed
+                    .iter()
+                    .all(|v| v["succeeded"].as_bool().unwrap_or(false));
+            json!({"succeeded": all, "num_freed": freed})
+        }
+        IdKind::Pit => {
+            let pits: Vec<Value> = parsed
+                .iter()
+                .filter_map(|v| v["pits"].as_array().cloned())
+                .flatten()
+                .collect();
+            json!({"pits": pits})
+        }
+        _ => return None,
+    };
+    let status = answers
+        .iter()
+        .map(|a| a.status)
+        .find(|s| !(200..300).contains(s))
+        .unwrap_or(200);
+    Some(NodeHttpResponse {
+        status,
+        headers: first.headers.clone(),
+        body: serde_json::to_vec(&body).ok()?.into(),
+    })
+}
+
+impl HttpHandler for ForwardingHandler {
+    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
+        Box::pin(self.route(ctx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reindex_sources_come_from_the_body() {
+        let one = br#"{"source":{"index":"a"},"dest":{"index":"b"}}"#;
+        assert_eq!(reindex_sources(one).as_deref(), Some("a"));
+        let many = br#"{"source":{"index":["a","b"]},"dest":{"index":"c"}}"#;
+        assert_eq!(reindex_sources(many).as_deref(), Some("a,b"));
+        assert_eq!(reindex_sources(b"{}"), None);
+    }
+
+    #[test]
+    fn answers_that_found_no_leader_are_retried_and_others_are_not() {
+        let answer = |status, body: &str| NodeHttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.to_owned().into_bytes().into(),
+        };
+        assert!(is_not_run(&answer(
+            503,
+            r#"{"error":{"type":"cluster_manager_not_discovered_exception"}}"#
+        )));
+        assert!(is_not_run(&answer(503, "raft lease expired")));
+        assert!(is_not_run(&answer(
+            503,
+            "this node is not the primary of [logs]"
+        )));
+        assert!(!is_not_run(&answer(
+            503,
+            "the write was executed on this node but its outcome is unknown"
+        )));
+        assert!(!is_not_run(&answer(503, "overloaded")));
+        assert!(!is_not_run(&answer(500, "no leader")));
+    }
+
+    #[test]
+    fn a_failed_group_gives_one_item_per_action() {
+        let actions = bulk::parse_actions(
+            "{\"index\":{\"_index\":\"a\"}}\n{}\n{\"delete\":{\"_index\":\"a\",\"_id\":\"1\"}}\n",
+            None,
+        )
+        .expect("actions");
+        let err = NodeCallError::new(500, "node_disconnected_exception", "gone", true);
+        match settle_group(&actions, &[0, 1], Err(err)) {
+            Settled::Failed(list) => assert_eq!(list.len(), 2),
+            _ => panic!("expected failed items"),
+        }
+        let unreachable = NodeCallError::new(503, "node_not_connected_exception", "down", false);
+        assert!(matches!(
+            settle_group(&actions, &[0], Err(unreachable)),
+            Settled::Retry
+        ));
+    }
+
+    #[test]
+    fn scroll_answers_merge_to_one() {
+        let one = NodeHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"succeeded":true,"num_freed":2}"#.to_vec().into(),
+        };
+        let two = NodeHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"succeeded":true,"num_freed":3}"#.to_vec().into(),
+        };
+        let merged = merge_cursor_answers(IdKind::Scroll, &[&one, &two], false).expect("merged");
+        let value: serde_json::Value = serde_json::from_slice(&merged.body).expect("json");
+        assert_eq!(value["num_freed"], 5);
+        assert_eq!(value["succeeded"], true);
+    }
+}

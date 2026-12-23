@@ -237,7 +237,7 @@ async fn cluster_allocation_explain_and_reroute_http() {
     assert_eq!(reroute.status, StatusCode::OK);
     let rj = reroute.json();
     assert_eq!(rj["acknowledged"], true);
-    assert_eq!(rj["dry_run"], true);
+    assert!(rj["state"]["routing_table"]["indices"]["orders"].is_object());
 
     node.shutdown().await;
 }

@@ -1,0 +1,517 @@
+//! Replication, recovery and promotion between three nodes in one process, on real sockets and
+//! files, with links that the test cuts, holds and releases. Every order is played by hand: the
+//! tests wait for states and for held calls, never for time.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use quorix_cli::cluster::repl_wire::{PREFIX_RECOVERY, PREFIX_REPLICA};
+use quorix_cli::cluster::replicator::ReplicationSettings;
+use quorix_cli::cluster::write_gate::check_lease;
+use quorix_cli::http_request;
+use quorix_http::WriteOptions;
+
+use super::cluster_support::{Cluster, Kind, NAMES, wait_for};
+
+fn others(cluster: &Cluster, not: &str) -> Vec<&'static str> {
+    cluster
+        .alive()
+        .into_iter()
+        .filter(|name| *name != not)
+        .collect()
+}
+
+fn ids(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{prefix}{i}")).collect()
+}
+
+/// A writer that puts documents through one node until it is told to stop; it records the ids
+/// of the writes that were acknowledged.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    acked: Arc<Mutex<Vec<String>>>,
+    count: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Writer {
+    fn start(addr: SocketAddr, tag: &'static str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let acked = Arc::new(Mutex::new(Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn({
+            let (stop, acked, count) = (Arc::clone(&stop), Arc::clone(&acked), Arc::clone(&count));
+            async move {
+                let mut i = 0usize;
+                while !stop.load(Ordering::Acquire) {
+                    let id = format!("{tag}-{i}");
+                    let body = format!(r#"{{"n":{i}}}"#);
+                    let reply =
+                        http_request(addr, "PUT", &format!("/orders/_doc/{id}"), &body).await;
+                    if reply.is_ok_and(|r| r.status == 200 || r.status == 201) {
+                        acked.lock().unwrap_or_else(|p| p.into_inner()).push(id);
+                        count.fetch_add(1, Ordering::AcqRel);
+                    }
+                    i += 1;
+                }
+            }
+        });
+        Self {
+            stop,
+            acked,
+            count,
+            task,
+        }
+    }
+
+    fn acked(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    async fn finish(self) -> Vec<String> {
+        self.stop.store(true, Ordering::Release);
+        self.task.await.expect("writer");
+        let acked = self.acked.lock().unwrap_or_else(|p| p.into_inner());
+        acked.clone()
+    }
+}
+
+async fn wait_acked(writers: &[&Writer], at_least: usize) {
+    wait_for("acknowledged writes", || async {
+        writers.iter().map(|w| w.acked()).sum::<usize>() >= at_least
+    })
+    .await;
+}
+
+/// Every write reaches every in-sync copy before it is acknowledged, and the answer says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_write_is_on_every_copy_and_the_answer_counts_them() {
+    let cluster = Cluster::start("shards").await;
+    cluster.create("a", "orders", 2).await;
+    cluster.wait_in_sync("orders", 3).await;
+    cluster.wait_health("a", "orders", "green").await;
+
+    let mut written = Vec::new();
+    for (i, via) in NAMES.iter().cycle().take(9).enumerate() {
+        let id = format!("d{i}");
+        let reply = cluster
+            .http(via, "PUT", &format!("/orders/_doc/{id}"), r#"{"n":1}"#)
+            .await;
+        assert!(reply.status == 200 || reply.status == 201, "{}", reply.body);
+        let shards = &reply.json().expect("json")["_shards"];
+        assert_eq!(shards["total"], 3, "{}", reply.body);
+        assert_eq!(shards["successful"], 3, "{}", reply.body);
+        assert_eq!(shards["failed"], 0, "{}", reply.body);
+        written.push(id);
+    }
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "orders", &written), 9);
+    cluster.shutdown().await;
+}
+
+/// The primary goes away while writers run: nothing acknowledged is lost, the old primary
+/// comes back as a copy and all three agree on every document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loss_of_the_primary_under_writers_loses_no_acknowledged_write() {
+    let mut cluster = Cluster::start("failover").await;
+    cluster.create("a", "orders", 2).await;
+    let old = cluster.wait_in_sync("orders", 3).await;
+    let survivors = others(&cluster, old);
+    let writers: Vec<Writer> = survivors
+        .iter()
+        .map(|name| Writer::start(cluster.node(name).local_addr(), name))
+        .collect();
+    let refs: Vec<&Writer> = writers.iter().collect();
+    wait_acked(&refs, 20).await;
+
+    cluster.stop(old).await;
+    let old_id = cluster.id(old);
+    wait_for("a new primary with two copies in sync", || async {
+        survivors.iter().all(|name| {
+            cluster
+                .allocation(name, "orders")
+                .is_some_and(|(_, alloc)| {
+                    alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
+                })
+        })
+    })
+    .await;
+    let after_promotion = refs.iter().map(|w| w.acked()).sum::<usize>();
+    wait_acked(&refs, after_promotion + 20).await;
+
+    let mut acked = Vec::new();
+    for writer in writers {
+        acked.extend(writer.finish().await);
+    }
+    assert_eq!(
+        cluster.assert_copies_equal(&survivors, "orders", &acked),
+        acked.len(),
+        "an acknowledged write is missing"
+    );
+
+    cluster.restart(old).await;
+    cluster.wait_formed().await;
+    cluster.wait_in_sync("orders", 3).await;
+    assert_eq!(
+        cluster.assert_copies_equal(&NAMES, "orders", &acked),
+        acked.len()
+    );
+    cluster.shutdown().await;
+}
+
+/// A primary that is cut off from the others refuses writes; the others promote a copy and
+/// go on; after the cut ends the old primary is a copy again and holds nothing it refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_cut_off_from_the_cluster_refuses_writes() {
+    let cluster = Cluster::start("cut").await;
+    cluster.create("a", "ledger", 2).await;
+    let old = cluster.wait_in_sync("ledger", 3).await;
+    let rest = others(&cluster, old);
+    assert!(cluster.put(rest[0], "ledger", "before", "{}").await);
+
+    for name in &rest {
+        cluster.net.cut_both(&cluster.id(old), &cluster.id(name));
+    }
+    let core = cluster.node(old).cluster_core().expect("core");
+    let lease = ReplicationSettings::for_core(core).lease;
+    wait_for("the lease of the old primary ended", || async {
+        check_lease(core, lease).is_err()
+    })
+    .await;
+    let refused = cluster.http(old, "PUT", "/ledger/_doc/refused", "{}").await;
+    assert!(
+        refused.status >= 400,
+        "the cut-off primary acknowledged a write: {} {}",
+        refused.status,
+        refused.body
+    );
+
+    let old_id = cluster.id(old);
+    wait_for("a new primary among the others", || async {
+        rest.iter().all(|name| {
+            cluster
+                .allocation(name, "ledger")
+                .is_some_and(|(_, alloc)| {
+                    alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
+                })
+        })
+    })
+    .await;
+    assert!(cluster.put(rest[1], "ledger", "after", "{}").await);
+
+    cluster.net.lift_all();
+    cluster.wait_in_sync("ledger", 3).await;
+    let all = [
+        "before".to_owned(),
+        "after".to_owned(),
+        "refused".to_owned(),
+    ];
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "ledger", &all), 2);
+    for name in NAMES {
+        assert!(cluster.doc_on(name, "ledger", "refused").is_none());
+    }
+    cluster.shutdown().await;
+}
+
+/// A copy that answers late holds the write back; the write is not acknowledged before the copy
+/// has it, and nothing is lost when the copy answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_copy_holds_the_acknowledgement_back() {
+    let cluster = Cluster::start("slow").await;
+    cluster.create("a", "orders", 2).await;
+    let primary = cluster.wait_in_sync("orders", 3).await;
+    let slow = others(&cluster, primary)[0];
+
+    cluster.net.set(
+        &cluster.id(primary),
+        &cluster.id(slow),
+        PREFIX_REPLICA,
+        Kind::Hold,
+    );
+    let addr = cluster.node(primary).local_addr();
+    let write =
+        tokio::spawn(
+            async move { http_request(addr, "PUT", "/orders/_doc/slow", r#"{"n":1}"#).await },
+        );
+    cluster
+        .net
+        .wait_held(&cluster.id(slow), PREFIX_REPLICA)
+        .await;
+    // The held call cannot reach the copy, so the copy has nothing yet. Whether the write is
+    // finished by now depends on the deadline of the call, which is not a thing to assert.
+    assert!(
+        cluster.doc_on(slow, "orders", "slow").is_none(),
+        "the held call reached the copy"
+    );
+
+    cluster
+        .net
+        .lift(&cluster.id(primary), &cluster.id(slow), PREFIX_REPLICA);
+    let reply = write.await.expect("write task").expect("reply");
+    // The call to the copy has its own deadline. A write that ran into it is answered with the
+    // copy failed; one that is answered with all copies successful is on every copy, and the
+    // copy could only have it after the call was let through.
+    if reply.status == 200 || reply.status == 201 {
+        let shards = &reply.json().expect("json")["_shards"];
+        if shards["failed"] == 0 {
+            assert_eq!(shards["successful"], 3, "{}", reply.body);
+            let one = ["slow".to_owned()];
+            assert_eq!(cluster.assert_copies_equal(&NAMES, "orders", &one), 1);
+        }
+    }
+    cluster.shutdown().await;
+}
+
+/// Copies are added while a writer updates and deletes: the new copies end up equal to the
+/// primary, deleted documents included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_under_writes_with_updates_and_deletes_ends_equal() {
+    let cluster = Cluster::start("recover").await;
+    cluster.create("a", "stream", 0).await;
+    let primary = cluster.wait_in_sync("stream", 1).await;
+    let addr = cluster.node(primary).local_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicUsize::new(0));
+    let writer = tokio::spawn({
+        let (stop, done) = (Arc::clone(&stop), Arc::clone(&done));
+        async move {
+            let mut i = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                let id = i % 40;
+                let reply = if i % 7 == 6 {
+                    http_request(
+                        addr,
+                        "DELETE",
+                        &format!("/stream/_doc/k{}", (i * 3) % 40),
+                        "",
+                    )
+                    .await
+                } else {
+                    http_request(
+                        addr,
+                        "PUT",
+                        &format!("/stream/_doc/k{id}"),
+                        &format!(r#"{{"n":{i}}}"#),
+                    )
+                    .await
+                };
+                let reply = reply.expect("write request");
+                assert!(reply.status < 500, "{}: {}", reply.status, reply.body);
+                done.fetch_add(1, Ordering::AcqRel);
+                i += 1;
+            }
+        }
+    });
+    wait_for("writes before the recovery", || async {
+        assert!(!writer.is_finished(), "a write was refused");
+        done.load(Ordering::Acquire) >= 60
+    })
+    .await;
+    let settings = cluster
+        .http(
+            primary,
+            "PUT",
+            "/stream/_settings",
+            r#"{"index":{"number_of_replicas":2}}"#,
+        )
+        .await;
+    assert_eq!(settings.status, 200, "{}", settings.body);
+    cluster.wait_in_sync("stream", 3).await;
+    let seen = done.load(Ordering::Acquire);
+    wait_for("writes after the recovery", || async {
+        assert!(!writer.is_finished(), "a write was refused");
+        done.load(Ordering::Acquire) >= seen + 30
+    })
+    .await;
+    stop.store(true, Ordering::Release);
+    writer.await.expect("writer");
+
+    let all = ids("k", 40);
+    assert!(cluster.assert_copies_equal(&NAMES, "stream", &all) > 0);
+    cluster.shutdown().await;
+}
+
+/// An index that is deleted and created again under the same name while a copy of the old one
+/// waits for its recovery: the old recovery ends and the new index recovers cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recreated_index_does_not_inherit_a_waiting_recovery() {
+    let cluster = Cluster::start("ghost").await;
+    cluster.create("a", "ghost", 0).await;
+    let primary = cluster.wait_in_sync("ghost", 1).await;
+    assert!(cluster.put(primary, "ghost", "old", r#"{"v":"old"}"#).await);
+
+    for name in others(&cluster, primary) {
+        cluster.net.set(
+            &cluster.id(name),
+            &cluster.id(primary),
+            PREFIX_RECOVERY,
+            Kind::Hold,
+        );
+    }
+    let raised = cluster
+        .http(
+            primary,
+            "PUT",
+            "/ghost/_settings",
+            r#"{"index":{"number_of_replicas":1}}"#,
+        )
+        .await;
+    assert_eq!(raised.status, 200, "{}", raised.body);
+    cluster
+        .net
+        .wait_held(&cluster.id(primary), PREFIX_RECOVERY)
+        .await;
+
+    let gone = cluster.http(primary, "DELETE", "/ghost", "").await;
+    assert_eq!(gone.status, 200, "{}", gone.body);
+    cluster.create(primary, "ghost", 0).await;
+    let fresh = cluster.wait_in_sync("ghost", 1).await;
+    assert!(cluster.put(fresh, "ghost", "new", r#"{"v":"new"}"#).await);
+    cluster.net.lift_all();
+
+    let raised = cluster
+        .http(
+            fresh,
+            "PUT",
+            "/ghost/_settings",
+            r#"{"index":{"number_of_replicas":1}}"#,
+        )
+        .await;
+    assert_eq!(raised.status, 200, "{}", raised.body);
+    cluster.wait_in_sync("ghost", 2).await;
+    let both = ["old".to_owned(), "new".to_owned()];
+    let alive = cluster.alive();
+    let holders: Vec<&str> = alive
+        .iter()
+        .copied()
+        .filter(|name| {
+            cluster
+                .allocation(name, "ghost")
+                .is_some_and(|(_, a)| a.in_sync.contains(&cluster.id(name)))
+        })
+        .collect();
+    assert_eq!(holders.len(), 2);
+    assert_eq!(cluster.assert_copies_equal(&holders, "ghost", &both), 1);
+    for name in &holders {
+        assert!(cluster.doc_on(name, "ghost", "old").is_none());
+    }
+    cluster.shutdown().await;
+}
+
+/// All nodes stop and start again: every acknowledged document is there and the copies agree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_restart_keeps_every_acknowledged_write() {
+    let mut cluster = Cluster::start("restart").await;
+    cluster.create("a", "orders", 2).await;
+    cluster.wait_in_sync("orders", 3).await;
+    let written = ids("w", 30);
+    for (i, id) in written.iter().enumerate() {
+        let via = NAMES[i % 3];
+        assert!(
+            cluster
+                .put(via, "orders", id, &format!(r#"{{"n":{i}}}"#))
+                .await
+        );
+    }
+    for name in NAMES.iter().rev() {
+        cluster.stop(name).await;
+    }
+    for name in NAMES {
+        cluster.restart(name).await;
+    }
+    cluster.wait_formed().await;
+    cluster.wait_in_sync("orders", 3).await;
+    assert_eq!(
+        cluster.assert_copies_equal(&NAMES, "orders", &written),
+        written.len()
+    );
+    cluster.shutdown().await;
+}
+
+/// A single write made through the engine of a node that is not the primary runs on the
+/// primary with its original options and reaches every copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_engine_write_on_a_node_that_is_not_the_primary_runs_on_the_primary() {
+    let cluster = Cluster::start("remote").await;
+    cluster.create("a", "orders", 2).await;
+    let primary = cluster.wait_in_sync("orders", 3).await;
+    let via = others(&cluster, primary)[0];
+    let engine = Arc::clone(cluster.node(via).engine().expect("engine"));
+
+    let put = {
+        let engine = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || {
+            engine.index_doc(
+                "orders",
+                Some("r1"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+            )
+        })
+        .await
+        .expect("join")
+        .expect("indexed")
+    };
+    let (_, alloc) = cluster.allocation(via, "orders").expect("index");
+    assert_eq!(put.primary_term, alloc.primary_term);
+    assert_eq!(put.shards.successful, 3);
+    let one = ["r1".to_owned()];
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "orders", &one), 1);
+
+    // A create of an id that exists is refused by the primary's own rules.
+    let again = tokio::task::spawn_blocking({
+        let engine = Arc::clone(&engine);
+        move || {
+            let opts = WriteOptions {
+                create_only: true,
+                ..WriteOptions::default()
+            };
+            engine.index_doc("orders", Some("r1"), br#"{"n":2}"#, &opts)
+        }
+    })
+    .await
+    .expect("join");
+    assert!(again.is_err(), "the create over an existing document ran");
+
+    let deleted = tokio::task::spawn_blocking(move || {
+        engine.delete_doc("orders", "r1", &WriteOptions::default())
+    })
+    .await
+    .expect("join")
+    .expect("deleted");
+    assert!(deleted.seq_no > put.seq_no);
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "orders", &one), 0);
+    cluster.shutdown().await;
+}
+
+/// Health goes yellow when a copy is lost, red when the only copy is lost, and green again when
+/// the node is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_follows_the_loss_and_the_return_of_a_node() {
+    let mut cluster = Cluster::start("health").await;
+    cluster.create("a", "solo", 0).await;
+    cluster.create("a", "trio", 2).await;
+    let solo_primary = cluster.wait_in_sync("solo", 1).await;
+    cluster.wait_in_sync("trio", 3).await;
+    assert!(cluster.put(solo_primary, "solo", "x", "{}").await);
+    cluster.wait_health("a", "solo", "green").await;
+    cluster.wait_health("a", "trio", "green").await;
+
+    cluster.stop(solo_primary).await;
+    let survivor = others(&cluster, solo_primary)[0];
+    cluster.wait_health(survivor, "solo", "red").await;
+    cluster.wait_health(survivor, "trio", "yellow").await;
+
+    cluster.restart(solo_primary).await;
+    cluster.wait_formed().await;
+    cluster.wait_in_sync("trio", 3).await;
+    cluster.wait_health(survivor, "solo", "green").await;
+    cluster.wait_health(survivor, "trio", "green").await;
+    let one = ["x".to_owned()];
+    assert_eq!(
+        cluster.assert_copies_equal(&[solo_primary], "solo", &one),
+        1
+    );
+    cluster.shutdown().await;
+}

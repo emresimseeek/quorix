@@ -1,0 +1,609 @@
+//! Promotion of a node to primary.
+//!
+//! When the applied state names this node primary for a term above the one it serves (a
+//! failover, a planned hand-over, or a restart of the primary: the tracker is gone), the primary
+//! does not write before the promotion ended:
+//!
+//! 1. `set_primary_term(term)` takes the operation permit alone, so a batch of the old primary
+//!    that passed its term check is applied before it returns and every later one is refused.
+//! 2. Every other in-sync copy is asked for its checkpoints (the question also raises the term of
+//!    the copy, so it refuses the old primary from now on) and for its operations above the
+//!    highest global checkpoint any copy knows. What is missing here is applied page by page. A
+//!    copy that does not answer, or no longer keeps what is asked, is failed with `CopyFailed`.
+//! 3. `fill_gaps` closes the holes below the highest sequence number (also after the restart of
+//!    a primary without other copies: its own holes would hold the checkpoints back), then every
+//!    copy gets what it lacks, and the answers are awaited.
+//! 4. The tracker is activated from the state that was read after the failures were committed.
+//!
+//! Writes that arrive meanwhile wait in `begin_write`. A planned hand-over ends the old primary
+//! when it applies the state: its tracker becomes `Idle`, and a write of it that ran but was not
+//! confirmed gets an error that says so.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use quorix_common::{
+    IndexAllocation, IndexUuid, MetadataStore, NodeId, QuorixError, QuorixResult, ReplicationFault,
+};
+use quorix_http::{ReplicatedOp, SingleNodeEngine};
+use tokio::runtime::Handle;
+use tokio::task::{AbortHandle, JoinError, JoinSet};
+use tokio::time::Instant;
+
+use super::apply_frames::{ApplyHead, send_frames, split_frames};
+use super::core::ClusterCore;
+use super::repl_calls::{CopyCallError, call_checkpoints, call_ops};
+use super::repl_wire::{CheckpointsReply, CheckpointsRequest, IndexRef, OpsRequest, ops_from_wire};
+use super::replicator::{ReplicationSettings, Replicator};
+use super::resync::{next_page, promoted_checkpoint, start_checkpoint};
+use super::tracker::{Phase, ShardTracker, StateEffect, TrackerRefusal, Trackers};
+
+/// Most bytes of operations that one `replica.ops` answer carries during a promotion.
+const OPS_PAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// First pause before a failed promotion is tried again, and the longest one.
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+const RETRY_LONGEST: Duration = Duration::from_secs(5);
+/// Longest pause between two looks at the state while the tracker waits for a newer one.
+const STATE_SLICE: Duration = Duration::from_millis(250);
+/// How often the activation reads the state again when a newer state arrived meanwhile.
+const ACTIVATE_TRIES: usize = 40;
+
+/// What a promotion did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionOutcome {
+    /// Term the node serves now.
+    pub term: u64,
+    /// Copies that were failed because they did not answer or could not catch up.
+    pub failed_copies: Vec<NodeId>,
+    /// Operations that were sent to copies that lacked them.
+    pub operations_resent: usize,
+    /// Global checkpoint after the promotion.
+    pub global_checkpoint: i64,
+}
+
+/// Why reading the operations of a copy stopped.
+enum Pull {
+    /// The copy failed: it is failed in the state and the promotion goes on.
+    Copy(QuorixError),
+    /// This node cannot go on (it was overtaken, or its own engine failed): the attempt ends.
+    Local(QuorixError),
+}
+
+/// What sending the missing operations to one copy came to.
+enum Sent {
+    Reached(i64),
+    HigherTerm,
+    Failed(QuorixError),
+}
+
+/// A copy that stays in sync, with the local checkpoint it reported last.
+#[derive(Debug, Clone)]
+struct Survivor {
+    node: NodeId,
+    local: i64,
+}
+
+/// Runs the promotions of this node.
+pub struct Promoter {
+    pub core: Arc<ClusterCore>,
+    pub engine: Arc<SingleNodeEngine>,
+    pub trackers: Arc<Trackers>,
+    pub replicator: Arc<Replicator>,
+    pub runtime: Handle,
+    pub settings: ReplicationSettings,
+    /// The promotion that runs for an index: its term and the way to stop it.
+    running: Mutex<HashMap<IndexUuid, (u64, AbortHandle)>>,
+}
+
+impl Promoter {
+    /// Creates the promoter.
+    #[must_use]
+    pub fn new(
+        core: Arc<ClusterCore>,
+        engine: Arc<SingleNodeEngine>,
+        replicator: Arc<Replicator>,
+        runtime: Handle,
+        settings: ReplicationSettings,
+    ) -> Arc<Self> {
+        let trackers = Arc::clone(replicator.trackers());
+        Arc::new(Self {
+            core,
+            engine,
+            trackers,
+            replicator,
+            runtime,
+            settings,
+            running: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Reacts to what a new state meant for each tracker: starts a promotion task for every
+    /// [`StateEffect::NeedsPromotion`] (a task for an index runs once at a time; a newer term
+    /// replaces it), and ends the writes of an index with [`StateEffect::Deposed`]. Called by
+    /// the follower of the cluster state after the engine applied the state.
+    pub fn on_effects(self: &Arc<Self>, effects: Vec<(Arc<ShardTracker>, StateEffect)>) {
+        for (tracker, effect) in effects {
+            match effect {
+                StateEffect::NeedsPromotion { term } => self.start(&tracker, term),
+                StateEffect::Deposed => self.stop(&tracker.uuid()),
+                StateEffect::Updated { global_checkpoint } => {
+                    if let Some(global) = global_checkpoint {
+                        let _ = self.engine.set_global_checkpoint(&tracker.uuid(), global);
+                    }
+                    self.replicator.spawn_stale_failures(&tracker);
+                    self.replicator.spawn_checkpoint_sync(&tracker);
+                }
+                StateEffect::Unchanged => {}
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IndexUuid, (u64, AbortHandle)>> {
+        self.running.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn start(self: &Arc<Self>, tracker: &Arc<ShardTracker>, term: u64) {
+        let uuid = tracker.uuid();
+        let mut running = self.lock();
+        if let Some((running_term, handle)) = running.get(&uuid) {
+            if *running_term >= term && !handle.is_finished() {
+                return;
+            }
+            handle.abort();
+        }
+        let this = Arc::clone(self);
+        let tracker = Arc::clone(tracker);
+        let task = self.runtime.spawn(async move {
+            this.run(&tracker, term).await;
+        });
+        running.insert(uuid, (term, task.abort_handle()));
+    }
+
+    fn stop(&self, uuid: &IndexUuid) {
+        if let Some((_, handle)) = self.lock().remove(uuid) {
+            handle.abort();
+        }
+    }
+
+    fn forget(&self, uuid: &IndexUuid, term: u64) {
+        let mut running = self.lock();
+        if running.get(uuid).is_some_and(|(t, _)| *t == term) {
+            running.remove(uuid);
+        }
+    }
+
+    /// Promotes until it worked or the state wants something else.
+    async fn run(&self, tracker: &Arc<ShardTracker>, term: u64) {
+        let mut pause = RETRY_FIRST;
+        while self.still_wanted(tracker, term) {
+            match self.promote(tracker, term).await {
+                Ok(outcome) => {
+                    self.core.logger.info(
+                        "promotion",
+                        "promoted",
+                        &[
+                            ("index", tracker.name()),
+                            ("term", &outcome.term.to_string()),
+                            ("failed_copies", &outcome.failed_copies.len().to_string()),
+                            ("operations_resent", &outcome.operations_resent.to_string()),
+                            ("global_checkpoint", &outcome.global_checkpoint.to_string()),
+                        ],
+                    );
+                    break;
+                }
+                Err(err) => {
+                    self.core.logger.warn(
+                        "promotion",
+                        "attempt_failed",
+                        &[
+                            ("index", tracker.name()),
+                            ("term", &term.to_string()),
+                            ("error", &err.to_string()),
+                        ],
+                    );
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(RETRY_LONGEST);
+                }
+            }
+        }
+        self.forget(&tracker.uuid(), term);
+    }
+
+    fn still_wanted(&self, tracker: &ShardTracker, term: u64) -> bool {
+        tracker.phase() == Phase::Promoting
+            && tracker.wanted_term() == term
+            && !self.core.is_shutting_down()
+            && self.core.state().index_by_uuid(&tracker.uuid()).is_some()
+    }
+
+    /// Runs the promotion of `tracker` for `term` and activates the tracker at its end.
+    pub async fn promote(
+        &self,
+        tracker: &Arc<ShardTracker>,
+        term: u64,
+    ) -> QuorixResult<PromotionOutcome> {
+        let uuid = tracker.uuid();
+        let (alloc, version) = self.allocation(&uuid, term)?;
+        self.with_engine(move |engine| engine.set_primary_term(&uuid, term))
+            .await?;
+        let mut failed: Vec<(NodeId, QuorixError)> = Vec::new();
+
+        // 2. The other in-sync copies: checkpoints first, which also raises their term.
+        let own = self
+            .with_engine(move |engine| engine.checkpoints(&uuid))
+            .await?;
+        let others: Vec<NodeId> = alloc
+            .in_sync
+            .iter()
+            .filter(|node| **node != self.core.node_id)
+            .cloned()
+            .collect();
+        let (mut survivors, unreachable) = self
+            .ask_checkpoints(tracker, &others, term, version)
+            .await?;
+        failed.extend(unreachable);
+        let known: Vec<i64> = survivors
+            .iter()
+            .map(|(_, reply)| reply.global_checkpoint)
+            .collect();
+        let started_from = start_checkpoint(own.global, &known);
+
+        // What the copies hold above that checkpoint is applied here.
+        let mut broken: Vec<NodeId> = Vec::new();
+        for (node, _) in &survivors {
+            match self
+                .pull_operations(node, tracker, term, started_from)
+                .await
+            {
+                Ok(()) => {}
+                Err(Pull::Local(err)) => return Err(err),
+                Err(Pull::Copy(err)) => {
+                    failed.push((node.clone(), err));
+                    broken.push(node.clone());
+                }
+            }
+        }
+        survivors.retain(|(node, _)| !broken.contains(node));
+
+        // 3. Close the holes, then give every copy what it lacks.
+        self.with_engine(move |engine| engine.fill_gaps(&uuid, term))
+            .await?;
+        let mine = self
+            .with_engine(move |engine| engine.checkpoints(&uuid))
+            .await?;
+        let (reached, resent, lagging) = self
+            .resend(tracker, &survivors, term, version, started_from)
+            .await?;
+        failed.extend(lagging);
+
+        // 4. Failures are committed before the copy list is read for the activation.
+        let failed_nodes = self.commit_failures(&uuid, term, &failed).await?;
+        let copy_locals: Vec<i64> = reached.iter().map(|copy| copy.local).collect();
+        let global = promoted_checkpoint(started_from, mine.local, &copy_locals);
+        self.activate(tracker, term, &failed_nodes, mine.local, global, &reached)
+            .await?;
+        self.replicator.raise_engine_global(tracker).await;
+        self.replicator.spawn_checkpoint_sync(tracker);
+        Ok(PromotionOutcome {
+            term,
+            failed_copies: failed_nodes,
+            operations_resent: resent,
+            global_checkpoint: tracker.global_checkpoint(),
+        })
+    }
+
+    /// The allocation of the index in the applied state, when it still names this node primary
+    /// for `term`.
+    fn allocation(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<(IndexAllocation, u64)> {
+        let state = self.core.state();
+        let meta = state
+            .index_by_uuid(uuid)
+            .ok_or_else(|| QuorixError::IndexNotFound {
+                index: uuid.to_string(),
+                index_uuid: Some(uuid.to_string()),
+            })?;
+        let alloc = &meta.allocation;
+        if alloc.primary.as_ref() != Some(&self.core.node_id) || alloc.primary_term != term {
+            return Err(superseded(&meta.name));
+        }
+        Ok((alloc.clone(), state.state_version))
+    }
+
+    /// Runs `work` with the engine on a blocking thread.
+    async fn with_engine<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&SingleNodeEngine) -> QuorixResult<T> + Send + 'static,
+    ) -> QuorixResult<T> {
+        let engine = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || work(&engine))
+            .await
+            .map_err(join_error)?
+    }
+
+    /// Asks every copy for its checkpoints. Returns the copies that answered and, with the
+    /// reason, those that did not. A copy that knows a higher term ends the promotion.
+    async fn ask_checkpoints(
+        &self,
+        tracker: &ShardTracker,
+        nodes: &[NodeId],
+        term: u64,
+        version: u64,
+    ) -> QuorixResult<(Vec<(NodeId, CheckpointsReply)>, Vec<(NodeId, QuorixError)>)> {
+        let request = Arc::new(CheckpointsRequest {
+            index: Some(IndexRef::new(&tracker.uuid(), tracker.name())),
+            primary_term: term,
+            state_version: version,
+            sender: self.core.node_id.to_string(),
+        });
+        let mut set = JoinSet::new();
+        for node in nodes {
+            let network = Arc::clone(&self.core.network);
+            let (node, request) = (node.clone(), Arc::clone(&request));
+            let timeout = self.settings.copy_call_timeout;
+            set.spawn_on(
+                async move {
+                    let result = call_checkpoints(&network, &node, &request, timeout).await;
+                    (node, result)
+                },
+                &self.runtime,
+            );
+        }
+        let mut answered = Vec::new();
+        let mut failed = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let (node, result) = joined.map_err(join_error)?;
+            match result {
+                Ok(reply) => answered.push((node, reply)),
+                Err(err) if err.is_higher_term() => return Err(superseded(tracker.name())),
+                Err(err) => failed.push((node, err.into_error())),
+            }
+        }
+        Ok((answered, failed))
+    }
+
+    /// Reads the operations that `node` holds above `above` and applies them here.
+    async fn pull_operations(
+        &self,
+        node: &NodeId,
+        tracker: &ShardTracker,
+        term: u64,
+        above: i64,
+    ) -> Result<(), Pull> {
+        let mut cursor = above;
+        loop {
+            let request = OpsRequest {
+                index: Some(IndexRef::new(&tracker.uuid(), tracker.name())),
+                primary_term: term,
+                above_seq_no: cursor,
+                max_bytes: OPS_PAGE_BYTES,
+            };
+            let reply = call_ops(
+                &self.core.network,
+                node,
+                &request,
+                self.settings.copy_call_timeout,
+            )
+            .await
+            .map_err(|err| {
+                if err.is_higher_term() {
+                    Pull::Local(superseded(tracker.name()))
+                } else {
+                    Pull::Copy(copy_error(&err))
+                }
+            })?;
+            let ops = ops_from_wire(reply.ops)
+                .map_err(|err| Pull::Copy(QuorixError::IllegalState { reason: err.reason }))?;
+            let next = next_page(cursor, &ops, reply.more).map_err(Pull::Copy)?;
+            if !ops.is_empty() {
+                self.apply_here(&tracker.uuid(), term, ops)
+                    .await
+                    .map_err(Pull::Local)?;
+            }
+            match next {
+                Some(next) => cursor = next,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Applies operations of another copy here. A field that the mapping lacks waits for the
+    /// next state, up to the time of a call to a copy.
+    async fn apply_here(
+        &self,
+        uuid: &IndexUuid,
+        term: u64,
+        ops: Vec<ReplicatedOp>,
+    ) -> QuorixResult<()> {
+        let mut versions = self.core.raft.subscribe();
+        let deadline = Instant::now() + self.settings.copy_call_timeout;
+        loop {
+            let (engine, uuid, batch) = (Arc::clone(&self.engine), *uuid, ops.clone());
+            let applied = tokio::task::spawn_blocking(move || {
+                engine.apply_replicated_ops(&uuid, term, batch, false)
+            })
+            .await
+            .map_err(join_error)?;
+            match applied {
+                Ok(_) => return Ok(()),
+                Err(QuorixError::Replication {
+                    fault: ReplicationFault::MappingMissing,
+                    ..
+                }) if Instant::now() < deadline => {
+                    let _ = tokio::time::timeout_at(deadline, versions.changed()).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Sends every copy the operations above its local checkpoint. Returns the copies that
+    /// confirmed with their checkpoints, the number of operations sent, and the copies that
+    /// failed with the reason.
+    async fn resend(
+        &self,
+        tracker: &ShardTracker,
+        copies: &[(NodeId, CheckpointsReply)],
+        term: u64,
+        version: u64,
+        started_from: i64,
+    ) -> QuorixResult<(Vec<Survivor>, usize, Vec<(NodeId, QuorixError)>)> {
+        let uuid = tracker.uuid();
+        let mut failed = Vec::new();
+        let mut reached = Vec::new();
+        let mut set = JoinSet::new();
+        let mut resent = 0usize;
+        let head = Arc::new(ApplyHead {
+            index: IndexRef::new(&uuid, tracker.name()),
+            primary_term: term,
+            state_version: version,
+            global_checkpoint: started_from,
+            refresh: false,
+            sender: self.core.node_id.to_string(),
+        });
+        for (node, reply) in copies {
+            let local = reply.local_checkpoint;
+            let ops = self
+                .with_engine(move |engine| engine.ops_above(&uuid, local))
+                .await;
+            let ops = match ops {
+                Ok(ops) => ops,
+                // The copy needs more than is kept: it recovers from files.
+                Err(err) => {
+                    failed.push((node.clone(), err));
+                    continue;
+                }
+            };
+            if ops.is_empty() {
+                reached.push(Survivor {
+                    node: node.clone(),
+                    local,
+                });
+                continue;
+            }
+            resent += ops.len();
+            let frames = Arc::new(split_frames(&ops, self.settings.max_apply_bytes));
+            let network = Arc::clone(&self.core.network);
+            let (node, head) = (node.clone(), Arc::clone(&head));
+            let timeout = self.settings.copy_call_timeout;
+            set.spawn_on(
+                async move {
+                    let sent = match send_frames(&network, &node, &head, &frames, timeout).await {
+                        Ok(reply) if reply.buffered => {
+                            Sent::Failed(QuorixError::ServiceUnavailable {
+                                reason: "the copy is still being recovered".to_owned(),
+                            })
+                        }
+                        Ok(reply) => Sent::Reached(reply.local_checkpoint),
+                        Err(err) if err.is_higher_term() => Sent::HigherTerm,
+                        Err(err) => Sent::Failed(copy_error(&err)),
+                    };
+                    (node, sent)
+                },
+                &self.runtime,
+            );
+        }
+        while let Some(joined) = set.join_next().await {
+            let (node, sent) = joined.map_err(join_error)?;
+            match sent {
+                Sent::Reached(local) => reached.push(Survivor { node, local }),
+                Sent::HigherTerm => return Err(superseded(tracker.name())),
+                Sent::Failed(err) => failed.push((node, err)),
+            }
+        }
+        Ok((reached, resent, failed))
+    }
+
+    /// Commits `CopyFailed` for every copy of `failed` and waits until this node sees the
+    /// result. Returns the nodes.
+    async fn commit_failures(
+        &self,
+        uuid: &IndexUuid,
+        term: u64,
+        failed: &[(NodeId, QuorixError)],
+    ) -> QuorixResult<Vec<NodeId>> {
+        let deadline = Instant::now() + self.settings.write_timeout;
+        let mut nodes = Vec::new();
+        let mut newest = 0;
+        for (node, error) in failed {
+            self.core.logger.warn(
+                "promotion",
+                "copy_failed",
+                &[
+                    ("index", &uuid.to_string()),
+                    ("node", node.as_str()),
+                    ("error", &error.to_string()),
+                ],
+            );
+            let version = self
+                .replicator
+                .commit_copy_failed_at(*uuid, node, term, deadline)
+                .await?;
+            newest = newest.max(version);
+            nodes.push(node.clone());
+        }
+        if newest > 0 {
+            self.core
+                .raft
+                .wait_for_state_version(newest, self.settings.write_timeout)
+                .await?;
+        }
+        Ok(nodes)
+    }
+
+    /// Activates the tracker from a state that is not older than what the tracker has seen.
+    async fn activate(
+        &self,
+        tracker: &ShardTracker,
+        term: u64,
+        failed: &[NodeId],
+        primary_local: i64,
+        global: i64,
+        reached: &[Survivor],
+    ) -> QuorixResult<()> {
+        let mut versions = self.core.raft.subscribe();
+        for _ in 0..ACTIVATE_TRIES {
+            let (mut alloc, version) = self.allocation(&tracker.uuid(), term)?;
+            // A failure that the state does not show yet must not bring the copy back.
+            alloc.in_sync.retain(|node| !failed.contains(node));
+            match tracker.activate(term, &alloc, version, primary_local, global) {
+                Ok(()) => {
+                    tracker.record_primary_checkpoint(primary_local);
+                    for copy in reached {
+                        tracker.record_checkpoint(&copy.node, copy.local);
+                    }
+                    return Ok(());
+                }
+                Err(TrackerRefusal::Superseded) if tracker.wanted_term() == term => {
+                    // The tracker has a newer state than the one read: read it again.
+                    let _ = tokio::time::timeout(STATE_SLICE, versions.changed()).await;
+                }
+                Err(refusal) => return Err(refusal.into_error(tracker.name())),
+            }
+        }
+        Err(superseded(tracker.name()))
+    }
+}
+
+fn join_error(err: JoinError) -> QuorixError {
+    QuorixError::Internal {
+        reason: format!("a promotion task failed: {err}"),
+        caused_by: None,
+    }
+}
+
+/// The error of a promotion that the state overtook.
+fn superseded(index: &str) -> QuorixError {
+    QuorixError::Replication {
+        fault: ReplicationFault::NotPrimary,
+        reason: format!("the promotion of [{index}] was overtaken by a newer cluster state"),
+    }
+}
+
+/// The error of a call to a copy, as the reason to fail that copy.
+fn copy_error(err: &CopyCallError) -> QuorixError {
+    match err {
+        CopyCallError::Fault(fault) => fault.clone().into_error(),
+        CopyCallError::Transport(call) => super::wire::call_error(call),
+    }
+}

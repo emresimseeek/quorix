@@ -48,12 +48,12 @@ use quorix_index::{
     DwptDocument, DwptFieldValue, DwptFlushSink, DwptPool, DwptPoolConfig, FieldIdRegistry,
     IndexResultKind, LiveDocs, MappingEngine, MappingScratch, MergeSegmentInput, PreparedDocument,
     PublishedIdLookup, PublishedVersion, QsegReader, QsegSegmentReader, QsegWriteSummary,
-    QsegWriter, ResolvedTarget, RolloverConditions, RolloverIndexStats, SegmentMergeInfo,
-    SegmentReader, TargetOptions, TieredMergePolicy, VersionType, evaluate_rollover_conditions,
-    format_backing_index_name, format_rollover_alias_index_name, is_valid_timestamp_i64,
-    is_valid_timestamp_str, merge_create_index_body, parse_create_index_mapping,
-    parse_put_mapping_delta, resolve_field_alias, resolve_targets, resolve_template,
-    validate_data_stream_template,
+    QsegWriter, ReplicatedStamp, ResolvedTarget, RolloverConditions, RolloverIndexStats,
+    SegmentMergeInfo, SegmentReader, TargetOptions, TieredMergePolicy, VersionType,
+    evaluate_rollover_conditions, format_backing_index_name, format_rollover_alias_index_name,
+    is_valid_timestamp_i64, is_valid_timestamp_str, merge_create_index_body,
+    parse_create_index_mapping, parse_put_mapping_delta, resolve_field_alias, resolve_targets,
+    resolve_template, validate_data_stream_template,
 };
 use quorix_query::{BoolQuery, Query, TotalHits, TotalHitsRelation, parse_query_dsl};
 use quorix_search::{
@@ -62,8 +62,19 @@ use quorix_search::{
 };
 
 use crate::json_out::write_arena_value;
+use crate::recovery::{CommitPin, RecoveredIndexData, RecoveryStore};
+use crate::replication::{
+    OpBatch, OpKind, ReplicatedOp, ReplicationHook, ShardAck, ShardReplication, WritePermit,
+};
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_document_dedup};
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
+
+mod recovery;
+mod replica;
+#[cfg(test)]
+mod replica_permit_tests;
+
+pub(crate) use recovery::RecoveryStage;
 
 /// Default per-shard indexing buffer ceiling (`256 MiB`, i.e. `~64 MiB` per active DWPT).
 pub const DEFAULT_INDEXING_BUFFER_BYTES: usize = 256 * 1024 * 1024;
@@ -127,6 +138,21 @@ pub struct DataStreamStats {
     pub maximum_timestamp: i64,
 }
 
+/// How a write enters the shard.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteMode {
+    /// A write of this node's primary. `persist_wal` appends the WAL record before the memory
+    /// changes; without it the caller queues the record for a group commit.
+    Primary { persist_wal: bool },
+    /// An operation of the WAL or of another copy with exactly its sequence number and version.
+    /// A copy (`replica`) never changes the mapping.
+    Replicated {
+        stamp: ReplicatedStamp,
+        term: u64,
+        replica: bool,
+    },
+}
+
 enum WriteTarget {
     Index {
         name: String,
@@ -139,7 +165,35 @@ enum WriteTarget {
     },
 }
 
-pub(crate) type WalBatchMap = BTreeMap<String, (IndexUuid, u64, Vec<WalBatchEntry>)>;
+/// What a WAL record stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalOpKind {
+    /// Index or create a document.
+    Index,
+    /// Delete a document.
+    Delete,
+    /// A sequence number without an operation.
+    NoOp,
+}
+
+/// One operation as the WAL stores it.
+#[derive(Debug, Clone, Copy)]
+pub struct WalOp<'a> {
+    /// Sequence number.
+    pub seq_no: u64,
+    /// Primary term.
+    pub primary_term: u64,
+    /// Document version after the operation.
+    pub version: u64,
+    /// What the operation does.
+    pub kind: WalOpKind,
+    /// Routing key of the request.
+    pub routing: Option<&'a str>,
+    /// Document `_id`.
+    pub id: &'a str,
+    /// Canonical `_source` (empty for a delete or a no-op).
+    pub source: &'a [u8],
+}
 
 /// Single WAL record queued for batched group-commit persistence via
 /// [`NodePersistence::on_wal_records_batch`].
@@ -149,13 +203,52 @@ pub struct WalBatchEntry {
     pub seq_no: u64,
     /// Assigned primary term.
     pub primary_term: u64,
-    /// `true` for delete tombstones, `false` for index/create writes.
-    pub op_is_delete: bool,
+    /// Document version after the operation.
+    pub version: u64,
+    /// What the operation does.
+    pub kind: WalOpKind,
+    /// Routing key of the request.
+    pub routing: Option<String>,
     /// Document `_id`.
     pub doc_id: String,
     /// Canonical JSON `_source` bytes (empty for deletes), shared zero-copy with `_bulk` inputs.
     pub canonical_source: Bytes,
 }
+
+impl WalBatchEntry {
+    /// The record as a [`WalOp`].
+    #[must_use]
+    pub fn as_op(&self) -> WalOp<'_> {
+        WalOp {
+            seq_no: self.seq_no,
+            primary_term: self.primary_term,
+            version: self.version,
+            kind: self.kind,
+            routing: self.routing.as_deref(),
+            id: &self.doc_id,
+            source: &self.canonical_source,
+        }
+    }
+}
+
+/// What a write request collects while it runs: the WAL records of a `_bulk` whose group
+/// commit comes at the end, the operations to replicate, and the permits to write as primary.
+#[derive(Default)]
+pub(crate) struct WriteBatch {
+    /// WAL records per index: `(uuid, term, records)`.
+    pub(crate) wal: BTreeMap<String, (IndexUuid, u64, Vec<WalBatchEntry>)>,
+    /// Operations to replicate per index.
+    pub(crate) ops: BTreeMap<String, (IndexUuid, Vec<ReplicatedOp>)>,
+    /// Permits of the indices written so far, kept until their operations were replicated.
+    pub(crate) permits: BTreeMap<String, WritePermit>,
+    /// Some write of the request asked for a refresh.
+    pub(crate) refresh: bool,
+    /// `wait_for_active_shards` of the request, for the writes that carry none of their own.
+    pub(crate) wait_for_active_shards: Option<String>,
+}
+
+/// Outcome of the replication of the operations of one index.
+pub(crate) type BatchAcks = BTreeMap<String, QuorixResult<ShardAck>>;
 
 /// `max_seq_no` of a commit that must not claim any sequence number as covered: nothing is
 /// known to be in the flushed segments (and persisted deletes) yet, so the WAL keeps everything.
@@ -171,18 +264,14 @@ pub trait NodePersistence: Send + Sync {
     /// Called after an index is deleted from cluster metadata.
     fn on_index_deleted(&self, index: &str, uuid: IndexUuid) -> QuorixResult<()>;
 
+    /// Whether this node already has files of the index. An index with files is recovered from
+    /// them, never created empty.
+    fn has_local_data(&self, _index: &str, _uuid: IndexUuid) -> bool {
+        false
+    }
+
     /// Called synchronously before a write/delete returns OK so the WAL append is durable.
-    #[allow(clippy::too_many_arguments)]
-    fn on_wal_record(
-        &self,
-        index: &str,
-        uuid: IndexUuid,
-        seq_no: u64,
-        primary_term: u64,
-        op_is_delete: bool,
-        doc_id: &str,
-        canonical_source: &[u8],
-    ) -> QuorixResult<()>;
+    fn on_wal_record(&self, index: &str, uuid: IndexUuid, op: &WalOp<'_>) -> QuorixResult<()>;
 
     /// Called to durably persist a batch of WAL records for a single index in one group commit.
     ///
@@ -196,21 +285,25 @@ pub trait NodePersistence: Send + Sync {
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
         for rec in records {
-            let term = if rec.primary_term > 0 {
-                rec.primary_term
-            } else {
-                primary_term
-            };
-            self.on_wal_record(
-                index,
-                uuid,
-                rec.seq_no,
-                term,
-                rec.op_is_delete,
-                &rec.doc_id,
-                rec.canonical_source.as_ref(),
-            )?;
+            let mut op = rec.as_op();
+            if op.primary_term == 0 {
+                op.primary_term = primary_term;
+            }
+            self.on_wal_record(index, uuid, &op)?;
         }
+        Ok(())
+    }
+
+    /// Tells the persistence the primary term and global checkpoint of a replicated index. They
+    /// go into the next commit, and the WAL files that hold operations above the global
+    /// checkpoint are kept. `None`: no global checkpoint was set yet.
+    fn on_checkpoints(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+        _primary_term: u64,
+        _global_checkpoint: Option<i64>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -387,6 +480,39 @@ pub trait NodePersistence: Send + Sync {
         Ok(())
     }
 
+    /// Pins the files of the newest commit of an index against merge and deletion until the
+    /// returned value is dropped, so that another node can copy them.
+    fn pin_commit(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<Box<dyn CommitPin>> {
+        Err(QuorixError::IllegalState {
+            reason: "this persistence cannot serve the files of an index".to_owned(),
+        })
+    }
+
+    /// Starts the replacement of the copy of an index by received files: a new directory next to
+    /// the live one. Dropping the store before [`Self::install_recovered`] removes it.
+    fn begin_recovery(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+    ) -> QuorixResult<Box<dyn RecoveryStore>> {
+        Err(QuorixError::IllegalState {
+            reason: "this persistence cannot receive the files of an index".to_owned(),
+        })
+    }
+
+    /// Replaces the live directory of an index by the sealed new one (a crash at any moment
+    /// leaves one of the two, and a restart finishes a swap that was started), forgets the
+    /// open log of the old copy and opens the new one. Safe to repeat.
+    fn install_recovered(
+        &self,
+        _index: &str,
+        _uuid: IndexUuid,
+    ) -> QuorixResult<RecoveredIndexData> {
+        Err(QuorixError::IllegalState {
+            reason: "this persistence cannot receive the files of an index".to_owned(),
+        })
+    }
+
     /// Deletes retired `.qseg` segment files from disk after compaction commits a replacement.
     fn on_segments_retired(
         &self,
@@ -457,6 +583,8 @@ pub struct WriteOptions {
     pub pipeline: Option<String>,
     /// User of the request: needs permission for the index that a pipeline sends a document to.
     pub user: Option<SecurityContext>,
+    /// `wait_for_active_shards` of the request, checked by the replication hook before the write.
+    pub wait_for_active_shards: Option<String>,
 }
 
 impl WriteOptions {
@@ -549,6 +677,8 @@ pub struct WriteOutcome {
     pub primary_term: u64,
     /// `true` when a refresh was executed as part of this write.
     pub forced_refresh: bool,
+    /// Copies that took part in the write.
+    pub shards: ShardAck,
 }
 
 impl WriteOutcome {
@@ -1152,8 +1282,6 @@ pub(crate) struct ShardState {
     pub(crate) commit_pending: bool,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
-    /// Routing of the write that holds the shard lock; join indices keep it with the document.
-    pub(crate) routing_hint: Option<String>,
 }
 
 pub(crate) struct IndexShard {
@@ -1199,6 +1327,8 @@ pub(crate) struct IndexShard {
     /// discards its output instead of publishing it.
     pub(crate) merges_stopped: Arc<AtomicBool>,
     pub(crate) translog_async: AtomicBool,
+    /// Primary term, global checkpoint and the operations that are kept for the other copies.
+    pub(crate) repl: ShardReplication,
     pub(crate) index_total: AtomicU64,
     pub(crate) delete_total: AtomicU64,
     pub(crate) search_total: AtomicU64,
@@ -1261,6 +1391,17 @@ impl BulkIndexInput<'_> {
             concurrency: self.concurrency,
         }
     }
+}
+
+/// Most mapping changes one document write commits before it gives up.
+const MAPPING_RETRIES: usize = 8;
+
+/// Result of one attempt to write a document.
+enum WriteStep {
+    /// The document is indexed.
+    Done(WriteOutcome),
+    /// The document needs these new fields in the mapping first.
+    Mapping(DocMappingGroup),
 }
 
 /// Per-document result of the bulk fast path.
@@ -1349,7 +1490,7 @@ fn run_bulk_worker(
                 DocOpType::Index
             },
             concurrency: input.concurrency,
-            primary_term: PrimaryTerm::INITIAL,
+            primary_term: PrimaryTerm::new(shard.repl.term()),
             fields: &fields,
             raw_source: &input.source,
         };
@@ -1368,6 +1509,7 @@ fn run_bulk_worker(
                         seq_no: res.seq_no.as_i64(),
                         primary_term: res.primary_term.as_u64(),
                         forced_refresh: false,
+                        shards: ShardAck::single(),
                     },
                     auto_flushed_bytes,
                 });
@@ -2656,10 +2798,20 @@ pub struct SingleNodeEngine {
     pub(crate) embedding_provider: RwLock<Option<Arc<dyn quorix_query::EmbeddingProvider>>>,
     pub(crate) neural_provider: RwLock<Option<Arc<dyn quorix_search::NeuralInferenceProvider>>>,
     pub(crate) dangling_indices: Arc<quorix_cluster::DanglingIndicesManager>,
+    /// Sends the operations of this node's primaries to the other copies; unset on a node
+    /// that runs alone.
+    pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
+    /// Sends a write that this node may not run as non-primary to the primary.
+    pub(crate) remote_writer: std::sync::OnceLock<Arc<dyn crate::remote_write::RemoteWriter>>,
+    /// No-ops of failed writes that no replication took along yet.
+    pub(crate) pending_noops: AtomicUsize,
+    /// Copies that are being recovered: the operations that reached them meanwhile.
+    recoveries: Mutex<HashMap<IndexUuid, recovery::RecoveryEntry>>,
     pub(crate) remote_clusters: Arc<RemoteClusterRegistry>,
     pub(crate) ccr_replication: Arc<CcrReplicationManager>,
     pub(crate) wlm: Arc<WlmManager>,
     cluster: RwLock<Arc<dyn crate::cluster_service::ClusterService>>,
+    pub(crate) follow: crate::state_follow::FollowState,
     pub(crate) cluster_admin: Arc<crate::cluster_extra_handler::ClusterAdminState>,
     pub(crate) shard_allocator: Arc<quorix_cluster::BalancedShardAllocator>,
     pub(crate) watermark_monitor: Arc<quorix_cluster::WatermarkMonitor>,
@@ -3062,6 +3214,11 @@ impl SingleNodeEngine {
         indexing_buffer_bytes: usize,
         persistence: Option<Arc<dyn NodePersistence>>,
     ) -> QuorixResult<Arc<Self>> {
+        // A node that runs alone forgets its transient settings when it restarts.
+        store.apply_delta_sync(ClusterStateDelta::DeleteCustom {
+            kind: crate::durable_state::KIND_CLUSTER_SETTINGS.to_owned(),
+            id: crate::durable_state::CLUSTER_SETTINGS_TRANSIENT_ID.to_owned(),
+        })?;
         Self::with_engine_store_and_persistence(
             EngineMetadataStore::from_local(store),
             pools,
@@ -3135,12 +3292,17 @@ impl SingleNodeEngine {
             embedding_provider: RwLock::new(None),
             neural_provider: RwLock::new(None),
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
+            replication_hook: std::sync::OnceLock::new(),
+            remote_writer: std::sync::OnceLock::new(),
+            recoveries: Mutex::new(HashMap::new()),
+            pending_noops: AtomicUsize::new(0),
             remote_clusters: Arc::new(RemoteClusterRegistry::new()),
             ccr_replication: Arc::new(CcrReplicationManager::new()),
             wlm: Arc::new(WlmManager::new()),
             cluster: RwLock::new(Arc::new(
                 crate::cluster_service::StandaloneCluster::unnamed(),
             )),
+            follow: crate::state_follow::FollowState::default(),
             cluster_admin: Arc::new(crate::cluster_extra_handler::ClusterAdminState::new()),
             shard_allocator: Arc::new(quorix_cluster::BalancedShardAllocator::default()),
             watermark_monitor: Arc::new(quorix_cluster::WatermarkMonitor::default()),
@@ -3334,7 +3496,7 @@ impl SingleNodeEngine {
             .data_stream(index)
             .and_then(|ds| ds.current_write_index())
             .unwrap_or(index);
-        let Ok(shard) = self.shard(target_idx) else {
+        let Ok(meta) = self.index_metadata_from_state(target_idx) else {
             return (
                 override_pipeline
                     .filter(|p| *p != "_none")
@@ -3342,19 +3504,8 @@ impl SingleNodeEngine {
                 None,
             );
         };
-        let guard = Self::lock(&shard);
-        let default_p = guard
-            .metadata
-            .settings
-            .extra
-            .get("index.default_pipeline")
-            .cloned();
-        let final_p = guard
-            .metadata
-            .settings
-            .extra
-            .get("index.final_pipeline")
-            .cloned();
+        let default_p = meta.settings.extra.get("index.default_pipeline").cloned();
+        let final_p = meta.settings.extra.get("index.final_pipeline").cloned();
         let initial = match override_pipeline {
             Some("_none") => None,
             Some(p) => Some(p.to_owned()),
@@ -3405,6 +3556,20 @@ impl SingleNodeEngine {
         Ok(current)
     }
 
+    /// Shards searched when a request covers `indices`: the sum of their `number_of_shards`.
+    pub(crate) fn shard_total(&self, indices: &[String]) -> u32 {
+        let state = self.store.current_state();
+        let total: u64 = indices
+            .iter()
+            .map(|name| {
+                state
+                    .index_by_name(name)
+                    .map_or(1, |meta| u64::from(meta.settings.number_of_shards.max(1)))
+            })
+            .sum();
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
+
     /// The cluster this node belongs to.
     #[must_use]
     pub fn cluster(&self) -> Arc<dyn crate::cluster_service::ClusterService> {
@@ -3414,6 +3579,7 @@ impl SingleNodeEngine {
     /// Connects the engine to its cluster. Called once at start, before the node serves requests.
     pub fn set_cluster(&self, cluster: Arc<dyn crate::cluster_service::ClusterService>) {
         *self.cluster.write().unwrap_or_else(|p| p.into_inner()) = cluster;
+        crate::by_query::register_local_node(&self.local_node());
     }
 
     /// This node as the cluster state describes it.
@@ -3453,19 +3619,72 @@ impl SingleNodeEngine {
         }
         // Resolve unique alias target (for single-index reads / writes).
         let state = self.store.current_state();
+        let mut target = name;
         if let Some(bindings) = state.alias(name) {
             if bindings.len() == 1 {
-                if let Some(idx_name) = bindings.keys().next()
-                    && let Some(shard) = self
+                if let Some(idx_name) = bindings.keys().next() {
+                    if let Some(shard) = self
                         .indices
                         .read()
                         .unwrap_or_else(|p| p.into_inner())
                         .get(idx_name)
                         .cloned()
-                {
-                    return Ok(shard);
+                    {
+                        return Ok(shard);
+                    }
+                    target = idx_name;
                 }
             } else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "alias [{name}] has more than one index associated with it [{}], can't execute a single index op",
+                        bindings.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                });
+            }
+        }
+        if state.index_by_name(target).is_some() {
+            return Err(QuorixError::NoLocalCopy {
+                index: target.to_owned(),
+            });
+        }
+        Err(QuorixError::IndexNotFound {
+            index: name.to_owned(),
+            index_uuid: Some("_na_".to_owned()),
+        })
+    }
+
+    /// [`Self::shard`] for a write, called outside all engine locks. A new index is in the
+    /// cluster state a moment before its copy is open here (a rollover makes it the write index
+    /// at once), so a copy that is missing is looked for again after the engine followed the
+    /// state.
+    fn shard_to_write(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
+        match self.shard(name) {
+            Err(QuorixError::NoLocalCopy { .. }) => {
+                self.apply_cluster_state()?;
+                self.shard(name)
+            }
+            found => found,
+        }
+    }
+
+    /// Metadata of an index, or of the one index an alias points to, from the cluster state.
+    /// Works on every node, whether it holds a copy or not.
+    pub(crate) fn index_metadata_from_state(&self, name: &str) -> QuorixResult<Arc<IndexMetadata>> {
+        let state = self.store.current_state();
+        if let Some(meta) = state.index_by_name(name) {
+            return Ok(Arc::clone(meta));
+        }
+        if let Some(bindings) = state.alias(name) {
+            if bindings.len() == 1
+                && let Some(meta) = bindings
+                    .keys()
+                    .next()
+                    .and_then(|index| state.index_by_name(index))
+            {
+                return Ok(Arc::clone(meta));
+            }
+            if bindings.len() > 1 {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "alias [{name}] has more than one index associated with it [{}], can't execute a single index op",
@@ -3499,10 +3718,7 @@ impl SingleNodeEngine {
     /// Returns `true` when `name` exists.
     #[must_use]
     pub fn exists_index(&self, name: &str) -> bool {
-        self.indices
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(name)
+        self.store.current_state().index_by_name(name).is_some()
     }
 
     fn list_index_names(&self) -> Vec<String> {
@@ -3629,7 +3845,7 @@ impl SingleNodeEngine {
             None => body.to_vec(),
         };
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
-        let mut settings = parse_create_settings(&merged_body)?;
+        let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -3673,8 +3889,7 @@ impl SingleNodeEngine {
         settings: IndexSettings,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         crate::index_settings::validate_new_index(name, &mapping, &settings)?;
-        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = indices.get(name) {
+        if let Some(existing) = self.store.current_state().index_by_name(name) {
             return Err(QuorixError::ResourceAlreadyExists {
                 resource_type: "index_or_alias".to_owned(),
                 resource_id: name.to_owned(),
@@ -3699,20 +3914,15 @@ impl SingleNodeEngine {
                 shards: Vec::new(),
             })
             .map_err(normalize_mapping_limit_error)?;
-        let state = self.store.current_state();
-        let metadata = state
+        self.apply_cluster_state()?;
+        self.store
+            .current_state()
             .index_by_uuid(&uuid)
             .cloned()
-            .ok_or_else(|| internal("created index missing from cluster state"))?;
-        let shard = Arc::new(self.build_shard(name, uuid, Arc::clone(&metadata))?);
-        if let Some(p) = &self.persistence {
-            p.on_index_created(name, uuid)?;
-        }
-        indices.insert(name.to_owned(), shard);
-        Ok(metadata)
+            .ok_or_else(|| internal("created index missing from cluster state"))
     }
 
-    fn build_shard(
+    pub(crate) fn build_shard(
         &self,
         name: &str,
         uuid: IndexUuid,
@@ -3861,7 +4071,6 @@ impl SingleNodeEngine {
                 durable_seq_floor: -1,
                 commit_pending: false,
                 last_live_docs_commit: Instant::now(),
-                routing_hint: None,
             }),
             readers,
             has_unrefreshed_writes: std::sync::atomic::AtomicBool::new(false),
@@ -3877,6 +4086,7 @@ impl SingleNodeEngine {
             force_merges_waiting: AtomicUsize::new(0),
             merges_stopped: Arc::new(AtomicBool::new(false)),
             translog_async: AtomicBool::new(translog_async),
+            repl: ShardReplication::new(),
             index_total: AtomicU64::new(0),
             delete_total: AtomicU64::new(0),
             search_total: AtomicU64::new(0),
@@ -3887,36 +4097,19 @@ impl SingleNodeEngine {
 
     /// Deletes an index and all of its segments.
     pub fn delete_index(&self, name: &str) -> QuorixResult<()> {
-        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-        let Some(shard) = indices.get(name) else {
+        let state = self.store.current_state();
+        let Some(meta) = state.index_by_name(name) else {
             return Err(QuorixError::IndexNotFound {
                 index: name.to_owned(),
                 index_uuid: Some("_na_".to_owned()),
             });
         };
-        self.index_analyzers
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(name);
-        let meta = self
-            .store
-            .current_state()
-            .index_by_uuid(&shard.uuid)
-            .cloned();
-        if let Some(meta) = meta.as_deref() {
-            crate::indices_ops::check_delete_index_allowed(meta)?;
-        }
+        crate::indices_ops::check_delete_index_allowed(meta)?;
         self.store
             .apply_delta_sync(ClusterStateDelta::DeleteIndex {
-                index_uuid: shard.uuid,
+                index_uuid: meta.uuid,
             })?;
-        let uuid = shard.uuid;
-        shard.stop_merges();
-        if let Some(p) = &self.persistence {
-            p.on_index_deleted(name, uuid)?;
-        }
-        indices.remove(name);
-        Ok(())
+        self.apply_cluster_state()
     }
 
     /// Restores an index from recovered metadata and on-disk `.qseg` files using an mmap-backed
@@ -4037,21 +4230,6 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    /// Seeds the shard's in-memory sequence counter strictly above `max_committed_seq_no`.
-    ///
-    /// After recovery restores `.qseg` segments and replays trailing WAL records, the next write
-    /// must receive `seq_no > max(committed_max_seq_no, replayed_max_seq_no)` to preserve
-    /// openSearch optimistic-concurrency and anti-entropy invariants across crashes.
-    pub fn advance_index_seq_no(&self, index: &str, min_next_seq_no: u64) -> QuorixResult<()> {
-        let shard = self.shard(index)?;
-        let _state = Self::lock(&shard);
-        shard
-            .pool
-            .live_version_map()
-            .advance_seq_no(min_next_seq_no);
-        Ok(())
-    }
-
     fn latest_recovered_segment_entry(
         state: &ShardState,
         id: &str,
@@ -4069,71 +4247,6 @@ impl SingleNodeEngine {
         best
     }
 
-    /// Replays a single durable WAL record into an already-restored index without re-appending
-    /// to [`NodePersistence`].
-    pub fn replay_wal_record(
-        &self,
-        index: &str,
-        seq_no: u64,
-        primary_term: u64,
-        op_is_delete: bool,
-        doc_id: &str,
-        canonical_source: &[u8],
-    ) -> QuorixResult<()> {
-        let shard = self.shard(index)?;
-        let mut guard = Self::lock(&shard);
-        let seq_i = i64::try_from(seq_no).unwrap_or(i64::MAX);
-        let record_seq = SeqNo::new(seq_no)?;
-        let vmap = shard.pool.live_version_map();
-
-        if let Some(entry) = vmap.get(doc_id)
-            && entry.seq_no.as_i64() >= seq_i
-        {
-            vmap.advance_seq_no(seq_no.saturating_add(1));
-            return Ok(());
-        }
-        let seg_entry = Self::latest_recovered_segment_entry(&guard, doc_id);
-        if let Some((_, _, _, seg_seq)) = seg_entry
-            && seg_seq >= seq_i
-        {
-            vmap.advance_seq_no(seq_no.saturating_add(1));
-            return Ok(());
-        }
-
-        let term = PrimaryTerm::new(primary_term.max(1));
-        if op_is_delete {
-            let previous_version = vmap
-                .get(doc_id)
-                .map_or(0, |entry| entry.version)
-                .max(seg_entry.map_or(0, |(_, _, version, _)| version));
-            let segment_location = seg_entry.map(|(ulid, doc_id, _, _)| (ulid, doc_id));
-            let _ = vmap.apply_replay_delete(
-                doc_id,
-                term,
-                record_seq,
-                previous_version,
-                segment_location,
-            )?;
-            guard.pending.remove(doc_id);
-            shard.has_unrefreshed_writes.store(true, Ordering::Release);
-            shard.delete_total.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        } else {
-            let _ = self.write_locked_inner(
-                &shard,
-                &mut guard,
-                Some(doc_id),
-                canonical_source,
-                false,
-                ConcurrencyCheck::None,
-                term,
-                false,
-                Some(record_seq),
-            )?;
-            Ok(())
-        }
-    }
-
     fn ensure_index(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
         if let Some(target) = self.resolve_write_alias_target(name)? {
             return self.shard(&target);
@@ -4146,6 +4259,9 @@ impl SingleNodeEngine {
             .cloned()
         {
             return Ok(shard);
+        }
+        if self.exists_index(name) {
+            return self.shard(name);
         }
         self.check_auto_create(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);
@@ -4172,7 +4288,6 @@ impl SingleNodeEngine {
     pub fn create_data_stream(&self, name: &str) -> QuorixResult<Arc<DataStreamMetadata>> {
         validate_index_name(name)?;
         let now_ms = current_unix_millis_i64();
-        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
         let state = self.store.current_state();
         if state.data_stream(name).is_some() {
             return Err(QuorixError::ResourceAlreadyExists {
@@ -4190,7 +4305,7 @@ impl SingleNodeEngine {
         let merged_body = merge_create_index_body(&resolved, b"")?;
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         ensure_timestamp_field_mapping(&mut mapping, &timestamp_field);
-        let mut settings = parse_create_settings(&merged_body)?;
+        let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -4220,17 +4335,9 @@ impl SingleNodeEngine {
                 shards: Vec::new(),
             })
             .map_err(normalize_mapping_limit_error)?;
-        let next_state = self.store.current_state();
-        let idx_meta = next_state
-            .index_by_uuid(&backing_uuid)
-            .cloned()
-            .ok_or_else(|| internal("created data stream backing index missing"))?;
-        let shard = Arc::new(self.build_shard(&backing_name, backing_uuid, idx_meta)?);
-        if let Some(p) = &self.persistence {
-            p.on_index_created(&backing_name, backing_uuid)?;
-        }
-        indices.insert(backing_name, shard);
-        next_state
+        self.apply_cluster_state()?;
+        self.store
+            .current_state()
             .data_stream(name)
             .cloned()
             .ok_or_else(|| internal("created data stream missing from cluster state"))
@@ -4252,32 +4359,19 @@ impl SingleNodeEngine {
 
     /// Deletes a data stream and all of its backing indices atomically.
     pub fn delete_data_stream(&self, name: &str) -> QuorixResult<()> {
-        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
         let state = self.store.current_state();
-        let Some(ds) = state.data_stream(name).cloned() else {
+        if state.data_stream(name).is_none() {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: "data_stream".to_owned(),
                 resource_id: name.to_owned(),
                 reason: format!("no such data stream [{name}]"),
             });
-        };
+        }
         self.store
             .apply_delta_sync(ClusterStateDelta::DeleteDataStream {
                 name: name.to_owned(),
             })?;
-        for backing in &ds.backing_indices {
-            if let Some(shard) = indices.remove(backing) {
-                shard.stop_merges();
-                self.index_analyzers
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(backing);
-                if let Some(p) = &self.persistence {
-                    let _ = p.on_index_deleted(backing, shard.uuid);
-                }
-            }
-        }
-        Ok(())
+        self.apply_cluster_state()
     }
 
     /// Computes stats for all data streams matching `pattern`.
@@ -4348,7 +4442,7 @@ impl SingleNodeEngine {
             };
             let mut mapping = parse_create_index_mapping(&new_backing_index, &merged_body)?;
             ensure_timestamp_field_mapping(&mut mapping, &ds.timestamp_field);
-            let mut settings = parse_create_settings(&merged_body)?;
+            let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
             quorix_index::resolve_field_similarities(
                 &new_backing_index,
                 mapping.fields.values_mut(),
@@ -4359,9 +4453,8 @@ impl SingleNodeEngine {
                 .insert("index.hidden".to_owned(), "true".to_owned());
             let new_backing_uuid = fresh_uuid();
 
-            // Critical section: holds `indices.write()` so no concurrent writer holding
-            // `indices.read()` can commit to the old backing index after `generation` advances.
-            let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
+            // The generation check inside the state change fences writers of the old backing
+            // index; no engine lock is held while the change travels through the cluster.
             self.store
                 .apply_delta_sync(ClusterStateDelta::RolloverDataStream {
                     name: ds.name.clone(),
@@ -4373,17 +4466,7 @@ impl SingleNodeEngine {
                     shards: Vec::new(),
                 })
                 .map_err(normalize_mapping_limit_error)?;
-            let next_state = self.store.current_state();
-            let idx_meta = next_state
-                .index_by_uuid(&new_backing_uuid)
-                .cloned()
-                .ok_or_else(|| internal("rolled-over backing index missing from cluster state"))?;
-            let shard =
-                Arc::new(self.build_shard(&new_backing_index, new_backing_uuid, idx_meta)?);
-            if let Some(p) = &self.persistence {
-                p.on_index_created(&new_backing_index, new_backing_uuid)?;
-            }
-            indices.insert(new_backing_index.clone(), shard);
+            self.apply_cluster_state()?;
 
             return Ok(RolloverOutcome {
                 acknowledged: true,
@@ -4536,7 +4619,6 @@ impl SingleNodeEngine {
 
     /// Atomically validates and commits a batch of alias `add`/`remove`/`remove_index` actions.
     pub fn update_aliases(&self, actions: Vec<AliasAction>) -> QuorixResult<()> {
-        let mut removed_indices: Vec<String> = Vec::new();
         let state = self.store.current_state();
         for action in &actions {
             match action {
@@ -4555,56 +4637,32 @@ impl SingleNodeEngine {
                         });
                     }
                 }
-                AliasAction::RemoveIndex { index } => {
-                    removed_indices.push(index.clone());
-                }
-                AliasAction::Remove { .. } => {}
+                AliasAction::RemoveIndex { .. } | AliasAction::Remove { .. } => {}
             }
         }
         self.store
             .apply_delta_sync(ClusterStateDelta::UpdateAliases { actions })?;
-        if !removed_indices.is_empty() {
-            let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-            for name in removed_indices {
-                if let Some(shard) = indices.remove(&name) {
-                    shard.stop_merges();
-                    self.index_analyzers
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&name);
-                    if let Some(p) = &self.persistence {
-                        let _ = p.on_index_deleted(&name, shard.uuid);
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.apply_cluster_state()
     }
 
     /// Returns the current [`IndexMetadata`] of `name`.
     pub fn get_index_metadata(&self, name: &str) -> QuorixResult<Arc<IndexMetadata>> {
-        let shard = self.shard(name)?;
-        self.store
-            .current_state()
-            .index_by_uuid(&shard.uuid)
-            .cloned()
-            .ok_or_else(|| internal("index missing from cluster state"))
+        self.index_metadata_from_state(name)
     }
 
     /// Applies a `PUT /{index}/_mapping` body as a canonical `PutMappingDelta`.
     pub fn update_mapping(&self, name: &str, body: &[u8]) -> QuorixResult<Arc<IndexMetadata>> {
-        let shard = self.shard(name)?;
-        let mut state = Self::lock(&shard);
-        crate::indices_ops::check_metadata_write_allowed(&state.metadata)?;
-        let mut delta = parse_put_mapping_delta(name, shard.uuid, &state.metadata.mapping, body)?;
+        let meta = self.index_metadata_from_state(name)?;
+        crate::indices_ops::check_metadata_write_allowed(&meta)?;
+        let mut delta = parse_put_mapping_delta(name, meta.uuid, &meta.mapping, body)?;
         for group in &delta.groups {
-            crate::mapping_limits::check_update(&group.fields, &state.metadata.settings)?;
+            crate::mapping_limits::check_update(&group.fields, &meta.settings)?;
         }
         for group in &mut delta.groups {
             quorix_index::resolve_field_similarities(
                 name,
                 group.fields.iter_mut(),
-                &state.metadata.settings.extra,
+                &meta.settings.extra,
             )?;
         }
         let outcome = self
@@ -4613,8 +4671,17 @@ impl SingleNodeEngine {
         if let Some(rej) = outcome.rejected_groups.first() {
             return Err(mapping_rejection_error(name, &rej.reason));
         }
-        self.sync_metadata(&shard, &mut state)?;
-        Ok(Arc::clone(&state.metadata))
+        self.apply_cluster_state()?;
+        self.current_index_metadata(&meta)
+    }
+
+    /// The current state's metadata of the index that `meta` describes.
+    fn current_index_metadata(&self, meta: &IndexMetadata) -> QuorixResult<Arc<IndexMetadata>> {
+        self.store
+            .current_state()
+            .index_by_uuid(&meta.uuid)
+            .cloned()
+            .ok_or_else(|| internal("index missing from cluster state"))
     }
 
     /// Applies a dynamic settings update.
@@ -4655,9 +4722,8 @@ impl SingleNodeEngine {
         if let Some(Some(raw)) = update.extra.get("index.gc_deletes") {
             parse_gc_deletes_ms(raw)?;
         }
-        let shard = self.shard(name)?;
-        let mut state = Self::lock(&shard);
-        if !crate::indices_ops::is_index_closed(&state.metadata) {
+        let meta = self.index_metadata_from_state(name)?;
+        if !crate::indices_ops::is_index_closed(&meta) {
             let static_keys: Vec<String> = update
                 .extra
                 .keys()
@@ -4675,8 +4741,8 @@ impl SingleNodeEngine {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "Can't update non dynamic settings [[{rendered}]] for open indices [[{}/{}]]",
-                        state.metadata.name,
-                        state.metadata.uuid.to_hyphenated_string()
+                        meta.name,
+                        meta.uuid.to_hyphenated_string()
                     ),
                 });
             }
@@ -4707,16 +4773,16 @@ impl SingleNodeEngine {
                 .keys()
                 .all(|k| k.starts_with("index.blocks.") || k == "index.state");
         if !only_block_or_state {
-            crate::indices_ops::check_metadata_write_allowed(&state.metadata)?;
+            crate::indices_ops::check_metadata_write_allowed(&meta)?;
         }
-        let prev_refresh_ms = state.metadata.settings.refresh_interval_ms;
+        let prev_refresh_ms = meta.settings.refresh_interval_ms;
         let next_refresh_opt = update.refresh_interval_ms;
         self.store
             .apply_delta_sync(ClusterStateDelta::UpdateSettings {
-                index_uuid: shard.uuid,
+                index_uuid: meta.uuid,
                 update,
             })?;
-        self.sync_metadata(&shard, &mut state)?;
+        self.apply_cluster_state()?;
         if let Some(new_ms) = next_refresh_opt
             && (prev_refresh_ms == u64::MAX || prev_refresh_ms == 0)
             && new_ms > 0
@@ -4724,14 +4790,20 @@ impl SingleNodeEngine {
         {
             // Make the index immediately eligible on the next periodic refresh tick.
             let elapsed = Duration::from_millis(new_ms);
-            state.last_refresh_at = Instant::now()
-                .checked_sub(elapsed)
-                .unwrap_or_else(Instant::now);
+            if let Ok(shard) = self.shard(name) {
+                Self::lock(&shard).last_refresh_at = Instant::now()
+                    .checked_sub(elapsed)
+                    .unwrap_or_else(Instant::now);
+            }
         }
-        Ok(Arc::clone(&state.metadata))
+        self.current_index_metadata(&meta)
     }
 
-    fn sync_metadata(&self, shard: &IndexShard, state: &mut ShardState) -> QuorixResult<()> {
+    pub(crate) fn sync_metadata(
+        &self,
+        shard: &IndexShard,
+        state: &mut ShardState,
+    ) -> QuorixResult<()> {
         let cluster = self.store.current_state();
         let metadata = cluster
             .index_by_uuid(&shard.uuid)
@@ -4793,28 +4865,29 @@ impl SingleNodeEngine {
     /// Lists all indices in name order.
     #[must_use]
     pub fn list_indices(&self) -> Vec<IndexSummary> {
-        let shards: Vec<Arc<IndexShard>> = self
+        let shards: BTreeMap<IndexUuid, Arc<IndexShard>> = self
             .indices
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .cloned()
+            .map(|shard| (shard.uuid, Arc::clone(shard)))
             .collect();
         let cluster = self.store.current_state();
-        shards
-            .into_iter()
-            .filter_map(|shard| {
-                let meta = cluster.index_by_uuid(&shard.uuid)?;
-                let docs_count = Self::searchable_docs(&shard).0;
-                Some(IndexSummary {
-                    name: shard.name.clone(),
-                    uuid: shard.uuid,
-                    docs_count,
-                    primary_shards: meta.settings.number_of_shards,
-                    replicas: meta.settings.number_of_replicas,
-                })
+        let mut out: Vec<IndexSummary> = cluster
+            .indices
+            .values()
+            .map(|meta| IndexSummary {
+                name: meta.name.clone(),
+                uuid: meta.uuid,
+                docs_count: shards
+                    .get(&meta.uuid)
+                    .map_or(0, |shard| Self::searchable_docs(shard).0),
+                primary_shards: meta.settings.number_of_shards,
+                replicas: meta.settings.number_of_replicas,
             })
-            .collect()
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     /// Number of documents the index holds for rollover conditions: the live documents of the
@@ -4932,12 +5005,17 @@ impl SingleNodeEngine {
         request: &AnalyzeRequest,
     ) -> QuorixResult<AnalyzeResponse> {
         if let Some(name) = index {
-            let shard = self.shard(name)?;
-            let meta = {
-                let guard = Self::lock(&shard);
-                Arc::clone(&guard.metadata)
+            let meta = self.index_metadata_from_state(name)?;
+            let local = self
+                .index_analyzers
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&meta.name)
+                .cloned();
+            let registry = match local {
+                Some(registry) => registry,
+                None => self.build_index_analyzer_registry(&meta.settings.extra)?,
             };
-            let registry = self.analyzers_for_index(name);
             let mut effective = request.clone();
             if let Some(field) = request.field.as_deref()
                 && effective.analyzer.is_none()
@@ -5326,9 +5404,7 @@ impl SingleNodeEngine {
         // concurrent `_bulk` worker still holds in a checked-out buffer, or that an auto flush
         // has not finished, are above it. It has to be read before the flushed segments are
         // listed: a flush that ends in between only lowers it.
-        // `unflushed_seq_no` is read before the flushed segments are listed for the same reason.
         let unflushed_seq_no = shard.pool.unflushed_floor();
-        let settled_seq_no = shard.pool.settled_seq_no();
         let flushed = state.sink.flushed_ulids();
         // Segments sealed after the cut hold operations that are not part of this refresh, even
         // when they are flushed already. They stay unregistered until the next refresh, and the
@@ -5341,7 +5417,6 @@ impl SingleNodeEngine {
             .min()
             .unwrap_or(i64::MAX);
         let unflushed_seq_no = unflushed_seq_no.min(held_floor);
-        let settled_seq_no = settled_seq_no.min(held_floor);
         let held_back: HashSet<SegmentUlid> = sealed_after_cut
             .iter()
             .map(|(ulid, _)| *ulid)
@@ -5433,6 +5508,13 @@ impl SingleNodeEngine {
             }
         }
 
+        // Read after the drain, so that the deletes this refresh applied do not lower the claim:
+        // they are in the live docs now, and `del_floor` holds the claim back when the commit
+        // does not persist those. Every operation up to `unflushed_seq_no` had recorded its
+        // tombstone when that floor was read, so one that is not applied (put back above, or
+        // later than the cut) is still pending here and keeps the claim below it.
+        let settled_seq_no = unflushed_seq_no.min(vmap.pending_tombstone_floor().saturating_sub(1));
+
         // Live docs that the commit below persists no longer pin the WAL: only the deletes that
         // stay in memory (no persistence of live docs, or no commit) hold the claim back.
         //
@@ -5488,7 +5570,7 @@ impl SingleNodeEngine {
                 shard.uuid,
                 &active_segments,
                 covered_seq_no,
-                PrimaryTerm::INITIAL.as_u64(),
+                shard.repl.term(),
             )?;
             Self::mark_live_docs_persisted(state, &persisted_live_docs);
         }
@@ -5511,7 +5593,7 @@ impl SingleNodeEngine {
                 &seg_slices,
                 &active_segments,
                 covered_seq_no,
-                PrimaryTerm::INITIAL.as_u64(),
+                shard.repl.term(),
             )?;
             Self::mark_live_docs_persisted(state, &persisted_live_docs);
             // Release heap Arc<[u8]> immediately after disk durability and swap to OS mmap.
@@ -5797,7 +5879,7 @@ impl SingleNodeEngine {
                         &shard.name,
                         shard.uuid,
                         &active_segments,
-                        PrimaryTerm::INITIAL.as_u64(),
+                        shard.repl.term(),
                     )?;
                     Self::mark_live_docs_persisted(&mut state, &persisted);
                     p.on_segments_retired(&shard.name, shard.uuid, &retired_ulids)?;
@@ -5984,7 +6066,7 @@ impl SingleNodeEngine {
                             &shard.name,
                             shard.uuid,
                             &active_segments,
-                            PrimaryTerm::INITIAL.as_u64(),
+                            shard.repl.term(),
                         )?;
                         Self::mark_live_docs_persisted(&mut state, &persisted);
                     } else if let Some(shared_bytes) = heap_bytes {
@@ -5998,7 +6080,7 @@ impl SingleNodeEngine {
                             &shared_bytes,
                             summary.file_xxh3_128,
                             &active_segments,
-                            PrimaryTerm::INITIAL.as_u64(),
+                            shard.repl.term(),
                         )?;
                         Self::mark_live_docs_persisted(&mut state, &persisted);
                         drop(shared_bytes);
@@ -6495,7 +6577,7 @@ impl SingleNodeEngine {
         &self,
         target: &Arc<BulkIndexTarget>,
         inputs: &[BulkIndexInput<'_>],
-        mut wal_batch: Option<&mut WalBatchMap>,
+        mut wal_batch: Option<&mut WriteBatch>,
     ) -> Vec<BulkIndexOutcome> {
         // Each worker needs enough documents to amortize the hand-off, and concurrent bulk
         // requests already saturate the shard's DWPT slots: fanning every small request out to
@@ -6510,6 +6592,15 @@ impl SingleNodeEngine {
         if inputs.is_empty() {
             return Vec::new();
         }
+        if let Some(batch) = wal_batch.as_deref_mut()
+            && let Err(err) =
+                self.begin_primary_write(batch, &target.shard, &WriteOptions::default())
+        {
+            return inputs
+                .iter()
+                .map(|_| BulkIndexOutcome::Failed(err.clone()))
+                .collect();
+        }
         let in_flight = BULK_REQUESTS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) + 1;
         let _in_flight = InFlight;
         let cores = quorix_query::parallel::available_cores().clamp(2, 8);
@@ -6522,6 +6613,8 @@ impl SingleNodeEngine {
         } else {
             self.run_bulk_chunks(target, inputs, workers)
         };
+        // Numbers that failed writes consumed become no-ops.
+        self.record_burned_seq_nos(&target.shard);
         // Join failure safety: ensure outcomes align 1:1 with inputs.
         if outcomes.len() != inputs.len() {
             outcomes.resize_with(inputs.len(), || {
@@ -6617,6 +6710,7 @@ impl SingleNodeEngine {
                         routing: None,
                         pipeline: Some("_none".to_owned()),
                         user: None,
+                        wait_for_active_shards: None,
                     };
                     let result = self.index_doc_canonical_by_name_with_wal_batch(
                         &target.shard.name,
@@ -6636,22 +6730,15 @@ impl SingleNodeEngine {
                         auto_flushed_bytes,
                     } = other
                     {
-                        if self.persistence.is_some()
-                            && let Some(batch) = wal_batch.as_deref_mut()
-                        {
-                            let seq_u64 = u64::try_from(out.seq_no.max(0)).unwrap_or(0);
-                            let entry =
-                                batch.entry(target.shard.name.clone()).or_insert_with(|| {
-                                    (target.shard.uuid, out.primary_term.max(1), Vec::new())
-                                });
-                            entry.1 = entry.1.max(out.primary_term.max(1));
-                            entry.2.push(WalBatchEntry {
-                                seq_no: seq_u64,
-                                primary_term: out.primary_term,
-                                op_is_delete: false,
-                                doc_id: out.id.clone(),
-                                canonical_source: input.source.clone(),
-                            });
+                        if let Some(batch) = wal_batch.as_deref_mut() {
+                            self.record_index_op_bytes(
+                                batch,
+                                &target.shard,
+                                &out,
+                                &input.source,
+                                None,
+                                true,
+                            );
                         }
                         resolved.push(BulkIndexOutcome::Indexed {
                             outcome: out,
@@ -6809,18 +6896,64 @@ impl SingleNodeEngine {
         source: &[u8],
         opts: &WriteOptions,
     ) -> QuorixResult<WriteOutcome> {
-        self.index_doc_with_wal_batch(index, id, source, opts, None)
+        let outcome = self.index_doc_here(index, id, source, opts);
+        self.reroute_refused(
+            outcome,
+            &crate::remote_write::RemoteWrite {
+                index,
+                id,
+                source: Some(source),
+                opts,
+            },
+        )
     }
 
-    /// [`Self::index_doc`] that leaves the WAL record in `wal_batch`; the caller writes the batch
-    /// with [`Self::flush_wal_batch`] before it reports the document as written.
+    /// [`Self::index_doc`] that never hands the write to another node: a node that is not the
+    /// primary refuses it with a replication fault. Used by the node that received a write
+    /// from another node, so a write cannot travel in a circle.
+    pub fn index_doc_here(
+        &self,
+        index: &str,
+        id: Option<&str>,
+        source: &[u8],
+        opts: &WriteOptions,
+    ) -> QuorixResult<WriteOutcome> {
+        let mut batch = WriteBatch::default();
+        let result = self.index_doc_into(index, id, source, opts, &mut batch, false);
+        self.finish_single_write(batch, result, opts.refresh.refreshes())
+    }
+
+    /// [`Self::index_doc`] that leaves the WAL record and the operation for the other copies in
+    /// `batch`; the caller writes the batch with [`Self::flush_wal_batch`] before it reports the
+    /// document as written.
     pub(crate) fn index_doc_with_wal_batch(
         &self,
         index: &str,
         id: Option<&str>,
         source: &[u8],
         opts: &WriteOptions,
-        mut wal_batch: Option<&mut WalBatchMap>,
+        batch: &mut WriteBatch,
+    ) -> QuorixResult<WriteOutcome> {
+        let outcome = self.index_doc_into(index, id, source, opts, batch, true);
+        self.reroute_refused(
+            outcome,
+            &crate::remote_write::RemoteWrite {
+                index,
+                id,
+                source: Some(source),
+                opts,
+            },
+        )
+    }
+
+    fn index_doc_into(
+        &self,
+        index: &str,
+        id: Option<&str>,
+        source: &[u8],
+        opts: &WriteOptions,
+        batch: &mut WriteBatch,
+        defer_wal: bool,
     ) -> QuorixResult<WriteOutcome> {
         let effective_create_only = opts.create_only || id.is_none();
         for attempt in 0..=MAX_STALE_WRITE_INDEX_RETRIES {
@@ -6830,7 +6963,7 @@ impl SingleNodeEngine {
                 WriteTarget::DataStream { backing_index, .. } => backing_index.clone(),
             };
             let canonical = {
-                let shard = match self.shard(&target_name) {
+                let shard = match self.shard_to_write(&target_name) {
                     Ok(s) => s,
                     Err(_) if attempt < MAX_STALE_WRITE_INDEX_RETRIES => continue,
                     Err(e) => return Err(e),
@@ -6838,8 +6971,7 @@ impl SingleNodeEngine {
                 let mut state = Self::lock(&shard);
                 canonical_source(&mut state.arena, source)?
             };
-            match self.execute_write_target(&target, id, &canonical, opts, wal_batch.as_deref_mut())
-            {
+            match self.execute_write_target(&target, id, &canonical, opts, batch, defer_wal) {
                 Err(err) if err.is_retryable() && attempt < MAX_STALE_WRITE_INDEX_RETRIES => {
                     continue;
                 }
@@ -6862,50 +6994,78 @@ impl SingleNodeEngine {
         self.index_doc_canonical_by_name_with_wal_batch(index, id, canonical, opts, None)
     }
 
+    /// [`Self::index_doc_canonical_by_name`] for a `_bulk` item: with a `batch` the WAL record is
+    /// queued for the group commit and the operation is collected for replication. Without one
+    /// the write is complete, WAL and replication included, when the call returns.
     pub(crate) fn index_doc_canonical_by_name_with_wal_batch(
         &self,
         index: &str,
         id: Option<&str>,
         canonical: &[u8],
         opts: &WriteOptions,
-        mut wal_batch: Option<&mut WalBatchMap>,
+        wal_batch: Option<&mut WriteBatch>,
     ) -> QuorixResult<WriteOutcome> {
+        let mut local = WriteBatch::default();
+        let defer_wal = wal_batch.is_some();
+        let batch = wal_batch.unwrap_or(&mut local);
         let effective_create_only = opts.create_only || id.is_none();
+        let mut result = Err(internal("exceeded max StaleWriteIndex retries"));
         for attempt in 0..=MAX_STALE_WRITE_INDEX_RETRIES {
-            let target = self.resolve_write_target(index, effective_create_only)?;
-            match self.execute_write_target(&target, id, canonical, opts, wal_batch.as_deref_mut())
-            {
+            let target = match self.resolve_write_target(index, effective_create_only) {
+                Ok(target) => target,
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            };
+            match self.execute_write_target(&target, id, canonical, opts, batch, defer_wal) {
                 Err(err) if err.is_retryable() && attempt < MAX_STALE_WRITE_INDEX_RETRIES => {
                     continue;
                 }
-                res => return res,
-            }
-        }
-        Err(internal("exceeded max StaleWriteIndex retries"))
-    }
-
-    /// Flushes batched WAL records accumulated during a `_bulk` request with one
-    /// [`NodePersistence::on_wal_records_batch`] call per index.
-    pub(crate) fn flush_wal_batch(&self, batch: WalBatchMap) -> QuorixResult<()> {
-        if let Some(p) = &self.persistence {
-            for (index, (uuid, primary_term, mut records)) in batch {
-                if !records.is_empty() {
-                    records.sort_unstable_by_key(|entry| entry.seq_no);
-                    let async_durability = self
-                        .indices
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&index)
-                        .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
-                    if async_durability {
-                        p.on_wal_records_batch_async(&index, uuid, primary_term, records)?;
-                    } else {
-                        p.on_wal_records_batch(&index, uuid, primary_term, records)?;
-                    }
+                res => {
+                    result = res;
+                    break;
                 }
             }
         }
-        Ok(())
+        if defer_wal {
+            result
+        } else {
+            self.finish_single_write(local, result, opts.refresh.refreshes())
+        }
+    }
+
+    /// Group-commits the WAL records that a `_bulk` request queued (one call per index) and then
+    /// replicates its operations. A WAL failure is returned after the replication ran: the
+    /// operations are applied here and the other copies may take them.
+    pub(crate) fn flush_wal_batch(&self, mut batch: WriteBatch) -> QuorixResult<BatchAcks> {
+        let wal = std::mem::take(&mut batch.wal);
+        let mut wal_result = Ok(());
+        if let Some(p) = &self.persistence {
+            for (index, (uuid, primary_term, mut records)) in wal {
+                if records.is_empty() {
+                    continue;
+                }
+                records.sort_unstable_by_key(|entry| entry.seq_no);
+                let async_durability = self
+                    .indices
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&index)
+                    .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
+                let appended = if async_durability {
+                    p.on_wal_records_batch_async(&index, uuid, primary_term, records)
+                } else {
+                    p.on_wal_records_batch(&index, uuid, primary_term, records)
+                };
+                if let Err(err) = appended {
+                    wal_result = Err(err);
+                    break;
+                }
+            }
+        }
+        let acks = self.replicate_batch(batch);
+        wal_result.map(|()| acks)
     }
 
     /// Returns the backing metadata store (used by ingest & admin handlers).
@@ -6920,14 +7080,15 @@ impl SingleNodeEngine {
         id: Option<&str>,
         canonical: &[u8],
         opts: &WriteOptions,
-        wal_batch: Option<&mut WalBatchMap>,
+        batch: &mut WriteBatch,
+        defer_wal: bool,
     ) -> QuorixResult<WriteOutcome> {
         let concurrency = opts.concurrency()?;
         let state_snapshot = self.store.current_state();
         match target {
             WriteTarget::Index { name } => {
                 let (default_pipeline, final_pipeline) = {
-                    let shard = self.shard(name)?;
+                    let shard = self.shard_to_write(name)?;
                     let guard = Self::lock(&shard);
                     self.check_write_allowed(&guard.metadata)?;
                     (
@@ -6977,6 +7138,7 @@ impl SingleNodeEngine {
                                 seq_no: -1,
                                 primary_term: 0,
                                 forced_refresh: false,
+                                shards: ShardAck::single(),
                             });
                         }
                         let new_bytes = ingest_doc.source_to_json_bytes();
@@ -7002,42 +7164,25 @@ impl SingleNodeEngine {
                 } else {
                     eff_bytes.as_slice()
                 };
-                let mut guard = Self::lock(&target_shard);
-                self.check_write_allowed(&guard.metadata)?;
-                crate::join_field::check_routing(
-                    &guard.metadata.mapping,
-                    write_bytes,
-                    opts.routing.as_deref(),
-                )?;
-                let defer_wal = wal_batch.is_some();
-                guard.routing_hint.clone_from(&opts.routing);
-                let outcome = self.write_locked_inner(
+                self.begin_primary_write(batch, &target_shard, opts)?;
+                let (mut guard, outcome) = self.write_releasing_for_mapping(
                     &target_shard,
-                    &mut guard,
+                    true,
                     eff_id.as_deref(),
                     write_bytes,
+                    opts.routing.as_deref(),
                     opts.create_only,
                     concurrency,
-                    PrimaryTerm::INITIAL,
                     !defer_wal,
-                    None,
                 )?;
-                if let Some(batch) = wal_batch
-                    && self.persistence.is_some()
-                {
-                    let seq_u64 = u64::try_from(outcome.seq_no.max(0)).unwrap_or(0);
-                    let entry = batch.entry(target_shard.name.clone()).or_insert_with(|| {
-                        (target_shard.uuid, outcome.primary_term.max(1), Vec::new())
-                    });
-                    entry.1 = entry.1.max(outcome.primary_term.max(1));
-                    entry.2.push(WalBatchEntry {
-                        seq_no: seq_u64,
-                        primary_term: outcome.primary_term,
-                        op_is_delete: false,
-                        doc_id: outcome.id.clone(),
-                        canonical_source: Bytes::copy_from_slice(write_bytes),
-                    });
-                }
+                self.record_index_op(
+                    batch,
+                    &target_shard,
+                    &outcome,
+                    write_bytes,
+                    opts.routing.as_deref(),
+                    defer_wal,
+                );
                 let refreshed = self.finish_write(&target_shard, &mut guard, opts.refresh)?;
                 let needs_compaction = refreshed && Self::background_merge_wanted(&guard);
                 drop(guard);
@@ -7055,9 +7200,11 @@ impl SingleNodeEngine {
                 backing_index,
                 expected_generation,
             } => {
-                // Shared read lock on `self.indices` serializes against `rollover`'s write lock
-                // without blocking concurrent writers targeting the same backing index.
-                let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+                if self.replication_hook.get().is_some()
+                    && let Ok(backing) = self.shard_to_write(backing_index)
+                {
+                    self.begin_primary_write(batch, &backing, opts)?;
+                }
                 let current_state = self.store.current_state();
                 let Some(ds) = current_state.data_stream(data_stream) else {
                     return Err(QuorixError::ResourceNotFound {
@@ -7077,12 +7224,7 @@ impl SingleNodeEngine {
                             .to_owned(),
                     });
                 }
-                let shard = indices.get(backing_index).cloned().ok_or_else(|| {
-                    QuorixError::IndexNotFound {
-                        index: backing_index.clone(),
-                        index_uuid: Some("_na_".to_owned()),
-                    }
-                })?;
+                let shard = self.shard_to_write(backing_index)?;
                 let (default_pipeline, final_pipeline) = {
                     let guard = Self::lock(&shard);
                     (
@@ -7131,6 +7273,7 @@ impl SingleNodeEngine {
                                 seq_no: -1,
                                 primary_term: 0,
                                 forced_refresh: false,
+                                shards: ShardAck::single(),
                             });
                         }
                         let new_bytes = ingest_doc.source_to_json_bytes();
@@ -7145,35 +7288,24 @@ impl SingleNodeEngine {
                 };
                 // Validate mandatory timestamp field after ingest pipelines (e.g. `date` processor) run.
                 validate_data_stream_timestamp(write_bytes, timestamp_field, data_stream)?;
-                let mut guard = Self::lock(&shard);
-                let defer_wal = wal_batch.is_some();
-                let outcome = self.write_locked_inner(
+                let (mut guard, outcome) = self.write_releasing_for_mapping(
                     &shard,
-                    &mut guard,
+                    false,
                     eff_id.as_deref(),
                     write_bytes,
+                    opts.routing.as_deref(),
                     true,
                     concurrency,
-                    PrimaryTerm::INITIAL,
                     !defer_wal,
-                    None,
                 )?;
-                if let Some(batch) = wal_batch
-                    && self.persistence.is_some()
-                {
-                    let seq_u64 = u64::try_from(outcome.seq_no.max(0)).unwrap_or(0);
-                    let entry = batch
-                        .entry(shard.name.clone())
-                        .or_insert_with(|| (shard.uuid, outcome.primary_term.max(1), Vec::new()));
-                    entry.1 = entry.1.max(outcome.primary_term.max(1));
-                    entry.2.push(WalBatchEntry {
-                        seq_no: seq_u64,
-                        primary_term: outcome.primary_term,
-                        op_is_delete: false,
-                        doc_id: outcome.id.clone(),
-                        canonical_source: Bytes::copy_from_slice(write_bytes),
-                    });
-                }
+                self.record_index_op(
+                    batch,
+                    &shard,
+                    &outcome,
+                    write_bytes,
+                    opts.routing.as_deref(),
+                    defer_wal,
+                );
                 let refreshed = self.finish_write(&shard, &mut guard, opts.refresh)?;
                 let needs_compaction = refreshed && Self::background_merge_wanted(&guard);
                 drop(guard);
@@ -7201,12 +7333,14 @@ impl SingleNodeEngine {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_locked(
         &self,
         shard: &IndexShard,
         state: &mut ShardState,
         id: Option<&str>,
         canonical: &[u8],
+        routing: Option<&str>,
         create_only: bool,
         concurrency: ConcurrencyCheck,
     ) -> QuorixResult<WriteOutcome> {
@@ -7215,14 +7349,15 @@ impl SingleNodeEngine {
             state,
             id,
             canonical,
+            routing,
             create_only,
             concurrency,
-            PrimaryTerm::INITIAL,
-            true,
-            None,
+            WriteMode::Primary { persist_wal: true },
         )
     }
 
+    /// Runs [`Self::write_locked_step`] and commits discovered mappings while the caller keeps
+    /// the shard lock. For paths that cannot release the lock between steps.
     #[allow(clippy::too_many_arguments)]
     fn write_locked_inner(
         &self,
@@ -7230,13 +7365,107 @@ impl SingleNodeEngine {
         state: &mut ShardState,
         id: Option<&str>,
         canonical: &[u8],
+        routing: Option<&str>,
         create_only: bool,
         concurrency: ConcurrencyCheck,
-        primary_term: PrimaryTerm,
-        persist_wal: bool,
-        forced_seq_no: Option<SeqNo>,
+        mode: WriteMode,
     ) -> QuorixResult<WriteOutcome> {
-        let routing = state.routing_hint.take();
+        for _ in 0..MAPPING_RETRIES {
+            match self.write_locked_step(
+                shard,
+                state,
+                id,
+                canonical,
+                routing,
+                create_only,
+                concurrency,
+                mode,
+            )? {
+                WriteStep::Done(outcome) => return Ok(outcome),
+                WriteStep::Mapping(group) => {
+                    self.commit_discovered_mapping(shard, group)?;
+                    self.sync_metadata(shard, state)?;
+                }
+            }
+        }
+        Err(internal("the mapping of a document did not settle"))
+    }
+
+    /// Writes one document under the shard lock. A dynamic mapping change is committed with
+    /// the lock released: the follower of the cluster state needs that lock, and the change may
+    /// take a round trip through the cluster. Returns the guard of the shard with the outcome.
+    #[allow(clippy::too_many_arguments)]
+    fn write_releasing_for_mapping<'a>(
+        &self,
+        shard: &'a IndexShard,
+        check_blocks: bool,
+        id: Option<&str>,
+        canonical: &[u8],
+        routing: Option<&str>,
+        create_only: bool,
+        concurrency: ConcurrencyCheck,
+        persist_wal: bool,
+    ) -> QuorixResult<(MutexGuard<'a, ShardState>, WriteOutcome)> {
+        for _ in 0..MAPPING_RETRIES {
+            let mut guard = Self::lock(shard);
+            if check_blocks {
+                self.check_write_allowed(&guard.metadata)?;
+                crate::join_field::check_routing(&guard.metadata.mapping, canonical, routing)?;
+            }
+            match self.write_locked_step(
+                shard,
+                &mut guard,
+                id,
+                canonical,
+                routing,
+                create_only,
+                concurrency,
+                WriteMode::Primary { persist_wal },
+            )? {
+                WriteStep::Done(outcome) => return Ok((guard, outcome)),
+                WriteStep::Mapping(group) => {
+                    drop(guard);
+                    self.commit_discovered_mapping(shard, group)?;
+                    self.apply_cluster_state()?;
+                }
+            }
+        }
+        Err(internal("the mapping of a document did not settle"))
+    }
+
+    /// Commits the fields a document discovered into the mapping of the index.
+    fn commit_discovered_mapping(
+        &self,
+        shard: &IndexShard,
+        group: DocMappingGroup,
+    ) -> QuorixResult<()> {
+        let delta = PutMappingDelta::new(shard.uuid, vec![group]);
+        let outcome = self
+            .store
+            .apply_delta_sync(ClusterStateDelta::PutMappingDelta(delta))?;
+        if let Some(rej) = outcome.rejected_groups.first() {
+            return Err(mapping_rejection_error(&shard.name, &rej.reason));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_locked_step(
+        &self,
+        shard: &IndexShard,
+        state: &mut ShardState,
+        id: Option<&str>,
+        canonical: &[u8],
+        routing: Option<&str>,
+        create_only: bool,
+        concurrency: ConcurrencyCheck,
+        mode: WriteMode,
+    ) -> QuorixResult<WriteStep> {
+        // The term is read once per operation.
+        let primary_term = match mode {
+            WriteMode::Replicated { term, .. } => PrimaryTerm::new(term.max(1)),
+            WriteMode::Primary { .. } => PrimaryTerm::new(shard.repl.term()),
+        };
         // 1. Dynamic / strict mapping preparation.
         let has_nested = mapping_has_nested_fields(&state.metadata.mapping);
         let (parent_canonical_owned, extracted_nested_children) = if has_nested {
@@ -7291,47 +7520,10 @@ impl SingleNodeEngine {
             .group
             .or_else(|| prepared.discovered_delta.clone())
         {
-            let delta = PutMappingDelta::new(shard.uuid, vec![group]);
-            let outcome = self
-                .store
-                .apply_delta_sync(ClusterStateDelta::PutMappingDelta(delta))?;
-            if let Some(rej) = outcome.rejected_groups.first() {
-                return Err(mapping_rejection_error(&shard.name, &rej.reason));
+            if matches!(mode, WriteMode::Replicated { replica: true, .. }) {
+                return Err(replica::mapping_missing_error(&shard.name));
             }
-            let cluster = self.store.current_state();
-            let metadata = cluster
-                .index_by_uuid(&shard.uuid)
-                .cloned()
-                .ok_or_else(|| internal("index missing from cluster state"))?;
-            shard
-                .registry
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .sync_from_mapping(&metadata.mapping);
-            sync_doc_values_from_mapping(shard, &metadata.mapping);
-            state.sink.sync_mapping(&metadata.mapping);
-            shard
-                .mapping_snapshot
-                .store(Arc::new(quorix_index::mapping_with_normalizer_filters(
-                    &metadata.mapping,
-                    &metadata.settings.extra,
-                )));
-            shard
-                .readers
-                .set_scaled_fields(scaled_field_factors(&metadata.mapping));
-            shard
-                .readers
-                .set_field_aliases(alias_field_targets(&metadata.mapping));
-            shard
-                .readers
-                .set_date_formats(date_field_formats(&metadata.mapping));
-            shard
-                .readers
-                .set_keyword_normalizers(keyword_normalizer_filters(
-                    &metadata.mapping,
-                    &metadata.settings.extra,
-                ));
-            state.metadata = metadata;
+            return Ok(WriteStep::Mapping(group));
         }
 
         // 2. Stale unflushed versions must be segment-resident so overwrites can tombstone them.
@@ -7371,7 +7563,7 @@ impl SingleNodeEngine {
                     DwptFieldValue::Keyword(value.as_str()),
                 ));
             }
-            if let Some(routing) = routing.as_deref() {
+            if let Some(routing) = routing {
                 fields.push((
                     registry.get_or_assign(crate::join_field::ROUTING_FIELD),
                     crate::join_field::ROUTING_FIELD,
@@ -7426,55 +7618,75 @@ impl SingleNodeEngine {
             raw_source: canonical,
         };
         let _write = pool.begin_write();
-        let res = if !nested_slices.is_empty() {
-            if let Some(seq_no) = forced_seq_no {
-                pool.replay_document_with_nested_children(&doc, &nested_slices, seq_no)?
-            } else if persist_wal {
-                if let Some(p) = &self.persistence {
+        let wal_record = |seq_no: SeqNo, term: PrimaryTerm, version: u64| -> QuorixResult<()> {
+            let Some(p) = &self.persistence else {
+                return Ok(());
+            };
+            p.on_wal_record(
+                &shard.name,
+                shard.uuid,
+                &WalOp {
+                    seq_no: u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0),
+                    primary_term: term.as_u64(),
+                    version,
+                    kind: WalOpKind::Index,
+                    routing,
+                    id: &doc_id_string,
+                    source: canonical,
+                },
+            )
+        };
+        let outcome = match mode {
+            WriteMode::Replicated { stamp, .. } => {
+                if nested_slices.is_empty() {
+                    pool.apply_replicated_document(&doc, stamp)
+                } else {
+                    pool.apply_replicated_document_with_nested_children(&doc, &nested_slices, stamp)
+                }
+            }
+            WriteMode::Primary { persist_wal: true } if self.persistence.is_some() => {
+                if nested_slices.is_empty() {
+                    pool.index_document_with_pre_wal(&doc, wal_record)
+                } else {
                     pool.index_document_with_nested_children_and_pre_wal(
                         &doc,
                         &nested_slices,
-                        |seq_no, term| {
-                            let seq_u64 = u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0);
-                            p.on_wal_record(
-                                &shard.name,
-                                shard.uuid,
-                                seq_u64,
-                                term.as_u64(),
-                                false,
-                                &doc_id_string,
-                                canonical,
-                            )
-                        },
-                    )?
-                } else {
-                    pool.index_document_with_nested_children(&doc, &nested_slices)?
-                }
-            } else {
-                pool.index_document_with_nested_children(&doc, &nested_slices)?
-            }
-        } else if let Some(seq_no) = forced_seq_no {
-            pool.replay_document(&doc, seq_no)?
-        } else if persist_wal {
-            if let Some(p) = &self.persistence {
-                pool.index_document_with_pre_wal(&doc, |seq_no, term| {
-                    let seq_u64 = u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0);
-                    p.on_wal_record(
-                        &shard.name,
-                        shard.uuid,
-                        seq_u64,
-                        term.as_u64(),
-                        false,
-                        &doc_id_string,
-                        canonical,
+                        wal_record,
                     )
-                })?
-            } else {
-                pool.index_document(&doc)?
+                }
             }
-        } else {
-            pool.index_document(&doc)?
+            WriteMode::Primary { .. } => {
+                if nested_slices.is_empty() {
+                    pool.index_document(&doc)
+                } else {
+                    pool.index_document_with_nested_children(&doc, &nested_slices)
+                }
+            }
         };
+        let res = match outcome {
+            Ok(res) => res,
+            Err(err) => {
+                self.record_burned_seq_nos(shard);
+                return Err(err);
+            }
+        };
+        if res.stale {
+            drop(nested_slices);
+            drop(nested_field_vecs);
+            drop(prepared_nested);
+            drop(fields);
+            drop(prepared);
+            return Ok(WriteStep::Done(WriteOutcome {
+                index: shard.name.clone(),
+                id: res.id,
+                version: res.version,
+                result: WriteResult::Noop,
+                seq_no: res.seq_no.as_i64(),
+                primary_term: res.primary_term.as_u64(),
+                forced_refresh: false,
+                shards: ShardAck::single(),
+            }));
+        }
         state.store_size_bytes = state
             .store_size_bytes
             .saturating_add(res.auto_flushed_bytes);
@@ -7488,12 +7700,12 @@ impl SingleNodeEngine {
             res.id.clone(),
             PendingDoc {
                 source: Bytes::copy_from_slice(canonical),
-                routing: routing.clone(),
+                routing: routing.map(str::to_owned),
             },
         );
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
         shard.index_total.fetch_add(1, Ordering::Relaxed);
-        Ok(WriteOutcome {
+        Ok(WriteStep::Done(WriteOutcome {
             index: shard.name.clone(),
             id: res.id,
             version: res.version,
@@ -7504,7 +7716,8 @@ impl SingleNodeEngine {
             seq_no: res.seq_no.as_i64(),
             primary_term: res.primary_term.as_u64(),
             forced_refresh: false,
-        })
+            shards: ShardAck::single(),
+        }))
     }
 
     /// Deletes a document.
@@ -7514,15 +7727,77 @@ impl SingleNodeEngine {
         id: &str,
         opts: &WriteOptions,
     ) -> QuorixResult<WriteOutcome> {
+        let outcome = self.delete_doc_here(index, id, opts);
+        self.reroute_refused(
+            outcome,
+            &crate::remote_write::RemoteWrite {
+                index,
+                id: Some(id),
+                source: None,
+                opts,
+            },
+        )
+    }
+
+    /// [`Self::delete_doc`] that never hands the write to another node (see
+    /// [`Self::index_doc_here`]).
+    pub fn delete_doc_here(
+        &self,
+        index: &str,
+        id: &str,
+        opts: &WriteOptions,
+    ) -> QuorixResult<WriteOutcome> {
         self.delete_doc_with_wal_batch(index, id, opts, None)
     }
 
+    /// [`Self::delete_doc`] for a `_bulk` item: with a `batch` the WAL record is queued for the
+    /// group commit and the operation is collected for replication.
     pub(crate) fn delete_doc_with_wal_batch(
         &self,
         index: &str,
         id: &str,
         opts: &WriteOptions,
-        wal_batch: Option<&mut WalBatchMap>,
+        wal_batch: Option<&mut WriteBatch>,
+    ) -> QuorixResult<WriteOutcome> {
+        let mut local = WriteBatch::default();
+        let defer_wal = wal_batch.is_some();
+        let batch = wal_batch.unwrap_or(&mut local);
+        let result = self.delete_doc_into(index, id, opts, batch, defer_wal);
+        if defer_wal {
+            result
+        } else {
+            self.finish_single_write(local, result, opts.refresh.refreshes())
+        }
+    }
+
+    /// [`Self::delete_doc`] that leaves the WAL record in `batch` (see
+    /// [`Self::index_doc_with_wal_batch`]).
+    pub(crate) fn delete_doc_in_batch(
+        &self,
+        index: &str,
+        id: &str,
+        opts: &WriteOptions,
+        batch: &mut WriteBatch,
+    ) -> QuorixResult<WriteOutcome> {
+        let outcome = self.delete_doc_into(index, id, opts, batch, true);
+        self.reroute_refused(
+            outcome,
+            &crate::remote_write::RemoteWrite {
+                index,
+                id: Some(id),
+                source: None,
+                opts,
+            },
+        )
+    }
+
+    fn delete_doc_into(
+        &self,
+        index: &str,
+        id: &str,
+        opts: &WriteOptions,
+        batch: &mut WriteBatch,
+        defer_wal: bool,
     ) -> QuorixResult<WriteOutcome> {
         if self.store.current_state().data_stream(index).is_some() {
             return Err(QuorixError::IllegalArgument {
@@ -7530,35 +7805,15 @@ impl SingleNodeEngine {
             });
         }
         let target = self.resolve_write_alias_target(index)?;
-        let shard = self.shard(target.as_deref().unwrap_or(index))?;
+        let shard = self.shard_to_write(target.as_deref().unwrap_or(index))?;
         let concurrency = opts.concurrency()?;
+        self.begin_primary_write(batch, &shard, opts)?;
         let mut state = Self::lock(&shard);
         self.check_write_allowed(&state.metadata)?;
-        let defer_wal = wal_batch.is_some();
-        let outcome = self.delete_locked_inner(
-            &shard,
-            &mut state,
-            id,
-            concurrency,
-            PrimaryTerm::INITIAL,
-            !defer_wal,
-        )?;
-        if let Some(batch) = wal_batch
-            && self.persistence.is_some()
-            && outcome.result == WriteResult::Deleted
-        {
-            let seq_u64 = u64::try_from(outcome.seq_no.max(0)).unwrap_or(0);
-            let entry = batch
-                .entry(shard.name.clone())
-                .or_insert_with(|| (shard.uuid, outcome.primary_term.max(1), Vec::new()));
-            entry.1 = entry.1.max(outcome.primary_term.max(1));
-            entry.2.push(WalBatchEntry {
-                seq_no: seq_u64,
-                primary_term: outcome.primary_term,
-                op_is_delete: true,
-                doc_id: id.to_owned(),
-                canonical_source: Bytes::new(),
-            });
+        let (outcome, sequenced) =
+            self.delete_locked_inner(&shard, &mut state, id, concurrency, !defer_wal)?;
+        if sequenced {
+            self.record_delete_op(batch, &shard, &outcome, defer_wal);
         }
         let refreshed = self.finish_write(&shard, &mut state, opts.refresh)?;
         let needs_compaction = refreshed && Self::background_merge_wanted(&state);
@@ -7578,8 +7833,8 @@ impl SingleNodeEngine {
         state: &mut ShardState,
         id: &str,
         concurrency: ConcurrencyCheck,
-    ) -> QuorixResult<WriteOutcome> {
-        self.delete_locked_inner(shard, state, id, concurrency, PrimaryTerm::INITIAL, true)
+    ) -> QuorixResult<(WriteOutcome, bool)> {
+        self.delete_locked_inner(shard, state, id, concurrency, true)
     }
 
     fn delete_locked_inner(
@@ -7588,9 +7843,9 @@ impl SingleNodeEngine {
         state: &mut ShardState,
         id: &str,
         concurrency: ConcurrencyCheck,
-        primary_term: PrimaryTerm,
         persist_wal: bool,
-    ) -> QuorixResult<WriteOutcome> {
+    ) -> QuorixResult<(WriteOutcome, bool)> {
+        let primary_term = PrimaryTerm::new(shard.repl.term());
         let vmap = shard.pool.live_version_map();
         if let Some(entry) = vmap.get(id)
             && !entry.deleted
@@ -7599,25 +7854,35 @@ impl SingleNodeEngine {
             Self::refresh_locked(shard, state, self.persistence.as_deref())?;
         }
         let pool = Arc::clone(&shard.pool);
-        let res = if persist_wal {
-            if let Some(p) = &self.persistence {
-                pool.delete_document_with_pre_wal(id, primary_term, concurrency, |seq_no, term| {
-                    let seq_u64 = u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0);
+        let res = match &self.persistence {
+            Some(p) if persist_wal => pool.delete_document_with_pre_wal(
+                id,
+                primary_term,
+                concurrency,
+                |seq_no, term, version| {
                     p.on_wal_record(
                         &shard.name,
                         shard.uuid,
-                        seq_u64,
-                        term.as_u64(),
-                        true,
-                        id,
-                        &[],
+                        &WalOp {
+                            seq_no: u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0),
+                            primary_term: term.as_u64(),
+                            version,
+                            kind: WalOpKind::Delete,
+                            routing: None,
+                            id,
+                            source: &[],
+                        },
                     )
-                })?
-            } else {
-                pool.delete_document(id, primary_term, concurrency)?
+                },
+            ),
+            _ => pool.delete_document(id, primary_term, concurrency),
+        };
+        let res = match res {
+            Ok(res) => res,
+            Err(err) => {
+                self.record_burned_seq_nos(shard);
+                return Err(err);
             }
-        } else {
-            pool.delete_document(id, primary_term, concurrency)?
         };
         state.pending.remove(id);
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
@@ -7629,18 +7894,22 @@ impl SingleNodeEngine {
                 .as_i64()
                 .max(SeqNo::NO_OPS_PERFORMED.as_i64())
         };
-        Ok(WriteOutcome {
-            index: shard.name.clone(),
-            id: id.to_owned(),
-            version: res.version,
-            result: match res.result {
-                DeleteResultKind::Deleted => WriteResult::Deleted,
-                DeleteResultKind::NotFound => WriteResult::NotFound,
+        Ok((
+            WriteOutcome {
+                index: shard.name.clone(),
+                id: id.to_owned(),
+                version: res.version,
+                result: match res.result {
+                    DeleteResultKind::Deleted => WriteResult::Deleted,
+                    DeleteResultKind::NotFound => WriteResult::NotFound,
+                },
+                seq_no,
+                primary_term: res.primary_term.as_u64(),
+                forced_refresh: false,
+                shards: ShardAck::single(),
             },
-            seq_no,
-            primary_term: res.primary_term.as_u64(),
-            forced_refresh: false,
-        })
+            res.seq_no.is_assigned(),
+        ))
     }
 
     /// Executes a partial / upsert update. Returns the write outcome plus the post-update snapshot.
@@ -7651,14 +7920,54 @@ impl SingleNodeEngine {
         request: &UpdateRequest,
         opts: &WriteOptions,
     ) -> QuorixResult<(WriteOutcome, Option<DocSnapshot>)> {
+        self.update_doc_with_batch(index, id, request, opts, None)
+    }
+
+    /// [`Self::update_doc`] that collects its operation for replication in the `_bulk` request's
+    /// `batch`; without one the update is replicated before the call returns.
+    pub(crate) fn update_doc_with_batch(
+        &self,
+        index: &str,
+        id: &str,
+        request: &UpdateRequest,
+        opts: &WriteOptions,
+        shared: Option<&mut WriteBatch>,
+    ) -> QuorixResult<(WriteOutcome, Option<DocSnapshot>)> {
+        let mut local = WriteBatch::default();
+        let own = shared.is_none();
+        let batch = shared.unwrap_or(&mut local);
+        let result = self.update_doc_into(index, id, request, opts, batch);
+        if !own {
+            return result;
+        }
+        let (outcome, snapshot) = match result {
+            Ok(done) => done,
+            Err(err) => {
+                drop(self.replicate_batch(local));
+                return Err(err);
+            }
+        };
+        let outcome = self.finish_single_write(local, Ok(outcome), opts.refresh.refreshes())?;
+        Ok((outcome, snapshot))
+    }
+
+    fn update_doc_into(
+        &self,
+        index: &str,
+        id: &str,
+        request: &UpdateRequest,
+        opts: &WriteOptions,
+        batch: &mut WriteBatch,
+    ) -> QuorixResult<(WriteOutcome, Option<DocSnapshot>)> {
         if self.store.current_state().data_stream(index).is_some() {
             return Err(QuorixError::IllegalArgument {
                 reason: DATA_STREAM_CREATE_ONLY_ERR.to_owned(),
             });
         }
         let target = self.resolve_write_alias_target(index)?;
-        let shard = self.shard(target.as_deref().unwrap_or(index))?;
+        let shard = self.shard_to_write(target.as_deref().unwrap_or(index))?;
         let user_concurrency = opts.concurrency()?;
+        self.begin_primary_write(batch, &shard, opts)?;
         let mut guard = Self::lock(&shard);
         self.check_write_allowed(&guard.metadata)?;
         let state = &mut *guard;
@@ -7698,8 +8007,9 @@ impl SingleNodeEngine {
                                 version: 0,
                                 result: WriteResult::Noop,
                                 seq_no: -1,
-                                primary_term: 1,
+                                primary_term: shard.repl.term(),
                                 forced_refresh: false,
+                                shards: ShardAck::single(),
                             };
                             return Ok((noop_out, None));
                         }
@@ -7725,12 +8035,12 @@ impl SingleNodeEngine {
                         doc_id: id.to_owned(),
                     });
                 };
-                state.routing_hint.clone_from(&update_routing);
                 let out = self.write_locked(
                     &shard,
                     state,
                     Some(id),
                     &upsert_source,
+                    update_routing.as_deref(),
                     true,
                     ConcurrencyCheck::None,
                 )?;
@@ -7782,12 +8092,17 @@ impl SingleNodeEngine {
                                     seq_no: entry.map_or(current.seq_no, |e| e.seq_no.as_i64()),
                                     primary_term: current.primary_term,
                                     forced_refresh: false,
+                                    shards: ShardAck::single(),
                                 },
                                 current.source.to_vec(),
                             )
                         }
                         quorix_query::CtxOp::Delete => {
-                            let out = self.delete_locked(&shard, state, id, guard_check)?;
+                            let (out, sequenced) =
+                                self.delete_locked(&shard, state, id, guard_check)?;
+                            if sequenced {
+                                self.record_delete_op(batch, &shard, &out, false);
+                            }
                             (out, current.source.to_vec())
                         }
                         quorix_query::CtxOp::Index => {
@@ -7803,6 +8118,7 @@ impl SingleNodeEngine {
                                         seq_no: entry.map_or(current.seq_no, |e| e.seq_no.as_i64()),
                                         primary_term: current.primary_term,
                                         forced_refresh: false,
+                                        shards: ShardAck::single(),
                                     },
                                     current.source.to_vec(),
                                 )
@@ -7810,12 +8126,12 @@ impl SingleNodeEngine {
                                 let updated = mutation
                                     .updated_source
                                     .unwrap_or_else(|| current.source.to_vec());
-                                state.routing_hint.clone_from(&update_routing);
                                 let out = self.write_locked(
                                     &shard,
                                     state,
                                     Some(id),
                                     &updated,
+                                    update_routing.as_deref(),
                                     false,
                                     guard_check,
                                 )?;
@@ -7851,6 +8167,7 @@ impl SingleNodeEngine {
                                 seq_no: entry.map_or(current.seq_no, |e| e.seq_no.as_i64()),
                                 primary_term: current.primary_term,
                                 forced_refresh: false,
+                                shards: ShardAck::single(),
                             },
                             merged,
                         )
@@ -7859,12 +8176,12 @@ impl SingleNodeEngine {
                             if_seq_no: current.seq_no,
                             if_primary_term: current.primary_term,
                         };
-                        state.routing_hint.clone_from(&update_routing);
                         let out = self.write_locked(
                             &shard,
                             state,
                             Some(id),
                             &merged,
+                            update_routing.as_deref(),
                             false,
                             guard_check,
                         )?;
@@ -7873,6 +8190,16 @@ impl SingleNodeEngine {
                 }
             }
         };
+        if matches!(outcome.result, WriteResult::Created | WriteResult::Updated) {
+            self.record_index_op(
+                batch,
+                &shard,
+                &outcome,
+                &snapshot_source,
+                update_routing.as_deref(),
+                false,
+            );
+        }
         let refreshed = if outcome.result == WriteResult::Noop {
             false
         } else {
@@ -8378,7 +8705,7 @@ impl SingleNodeEngine {
             index: index.to_owned(),
             index_uuid: self.shard(index).ok().map(|shard| shard.uuid.to_string()),
             shard: 0,
-            node: Some(crate::admin_handler::DEFAULT_NODE_ID.to_owned()),
+            node: Some(self.local_node().id.as_str().to_owned()),
             cause: Box::new(cause),
         }
     }
@@ -8593,7 +8920,7 @@ impl SingleNodeEngine {
         Ok(EngineSearchResult {
             response,
             hit_indices,
-            shards_total: u32::try_from(scope.indices.len()).unwrap_or(u32::MAX),
+            shards_total: self.shard_total(&scope.indices),
             aggregations_json: None,
             pipeline_telemetry: None,
             hit_extras: Vec::new(),
@@ -8784,7 +9111,7 @@ impl SingleNodeEngine {
                     rag_answer: None,
                 },
                 hit_indices: Vec::new(),
-                shards_total: u32::try_from(resolved.indices.len()).unwrap_or(u32::MAX),
+                shards_total: self.shard_total(&resolved.indices),
                 aggregations_json: Some(json),
                 pipeline_telemetry: None,
                 hit_extras: Vec::new(),
@@ -9515,9 +9842,9 @@ impl SingleNodeEngine {
 
     /// Type of `field` in one index, looking through field aliases.
     fn resolved_field_type(&self, index: &str, field: &str) -> Option<FieldType> {
-        let mapping = self.shard(index).ok()?.mapping_snapshot.load();
-        let target = resolve_field_alias(&mapping, field).ok()?;
-        Some(mapping.get_field_path(target)?.field_type)
+        let meta = self.index_metadata_from_state(index).ok()?;
+        let target = resolve_field_alias(&meta.mapping, field).ok()?;
+        Some(meta.mapping.get_field_path(target)?.field_type)
     }
 
     /// Rejects a `collapse` field whose type OpenSearch cannot collapse on: only keywords and
@@ -9775,11 +10102,8 @@ impl SingleNodeEngine {
     pub(crate) fn index_limit(&self, targets: &[String], name: &str, default: usize) -> usize {
         targets
             .iter()
-            .filter_map(|index| self.shard(index).ok())
-            .map(|shard| {
-                let state = Self::lock(&shard);
-                crate::index_settings::limit(&state.metadata.settings.extra, name, default)
-            })
+            .filter_map(|index| self.index_metadata_from_state(index).ok())
+            .map(|meta| crate::index_settings::limit(&meta.settings.extra, name, default))
             .min()
             .unwrap_or(default)
     }
@@ -9788,9 +10112,8 @@ impl SingleNodeEngine {
     pub(crate) fn index_default_fields(&self, targets: &[String]) -> Option<Vec<String>> {
         let mut found: Option<Vec<String>> = None;
         for index in targets {
-            let shard = self.shard(index).ok()?;
-            let state = Self::lock(&shard);
-            let fields = crate::index_settings::default_fields(&state.metadata.settings.extra)?;
+            let meta = self.index_metadata_from_state(index).ok()?;
+            let fields = crate::index_settings::default_fields(&meta.settings.extra)?;
             if found.as_ref().is_some_and(|f| *f != fields) {
                 return None;
             }
@@ -10137,7 +10460,7 @@ impl SingleNodeEngine {
         }
         Ok(EngineCountResult {
             response,
-            shards_total: u32::try_from(total).unwrap_or(u32::MAX),
+            shards_total: self.shard_total(&scope.indices),
             failures,
             terminated_early: false,
         })
@@ -10176,7 +10499,7 @@ impl SingleNodeEngine {
         persistent: &[(String, Option<String>)],
         transient: &[(String, Option<String>)],
     ) -> QuorixResult<ClusterSettings> {
-        self.apply_cluster_settings(persistent, transient, true)
+        self.apply_cluster_settings(persistent, transient)
     }
 
     /// Returns the live effective `indices.query.bool.max_clause_count` limit
@@ -10299,8 +10622,11 @@ impl SingleNodeEngine {
         &self,
         model: crate::knn_handler::KnnModelRecord,
     ) -> QuorixResult<()> {
-        let mut models = self.knn_models.write().unwrap_or_else(|p| p.into_inner());
-        if models.contains_key(&model.model_id) {
+        let state = self.store.current_state();
+        if state
+            .custom_value(crate::durable_state::KIND_KNN_MODEL, &model.model_id)
+            .is_some()
+        {
             return Err(QuorixError::ResourceAlreadyExists {
                 resource_type: "knn_model".to_owned(),
                 resource_id: model.model_id,
@@ -10308,8 +10634,11 @@ impl SingleNodeEngine {
                 reason: "model id already exists".to_owned(),
             });
         }
-        models.insert(model.model_id.clone(), model);
-        Ok(())
+        self.persist_custom(
+            crate::durable_state::KIND_KNN_MODEL,
+            &model.model_id,
+            crate::state_follow::knn_model_to_json(&model),
+        )
     }
 
     /// Retrieves a registered k-NN model by ID.
@@ -10330,15 +10659,18 @@ impl SingleNodeEngine {
 
     /// Deletes a registered k-NN model by ID.
     pub fn delete_knn_model(&self, model_id: &str) -> QuorixResult<()> {
-        let mut models = self.knn_models.write().unwrap_or_else(|p| p.into_inner());
-        if models.remove(model_id).is_none() {
+        let state = self.store.current_state();
+        if state
+            .custom_value(crate::durable_state::KIND_KNN_MODEL, model_id)
+            .is_none()
+        {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: "knn_model".to_owned(),
                 resource_id: model_id.to_owned(),
                 reason: format!("Model [{model_id}] not found"),
             });
         }
-        Ok(())
+        self.remove_custom(crate::durable_state::KIND_KNN_MODEL, model_id)
     }
 
     /// Lists all registered k-NN models in deterministic ID order.
@@ -10367,15 +10699,8 @@ impl SingleNodeEngine {
         &self,
         record: crate::scripts_handler::StoredScriptRecord,
     ) -> QuorixResult<()> {
-        let id = record.id.clone();
         let json = crate::durable_state::stored_script_to_json(&record);
-        let mut guard = self
-            .stored_scripts
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        self.persist_custom(crate::durable_state::KIND_STORED_SCRIPT, &id, json)?;
-        guard.insert(id, record);
-        Ok(())
+        self.persist_custom(crate::durable_state::KIND_STORED_SCRIPT, &record.id, json)
     }
 
     /// Returns a stored script by ID, if present.
@@ -10393,15 +10718,15 @@ impl SingleNodeEngine {
 
     /// Deletes a stored script by ID durably, returning `true` when it existed.
     pub fn delete_stored_script(&self, id: &str) -> QuorixResult<bool> {
-        let mut guard = self
-            .stored_scripts
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if !guard.contains_key(id) {
+        let exists = self
+            .store
+            .current_state()
+            .custom_value(crate::durable_state::KIND_STORED_SCRIPT, id)
+            .is_some();
+        if !exists {
             return Ok(false);
         }
         self.remove_custom(crate::durable_state::KIND_STORED_SCRIPT, id)?;
-        guard.remove(id);
         Ok(true)
     }
 
@@ -10414,18 +10739,11 @@ impl SingleNodeEngine {
         &self,
         def: quorix_search::SearchPipelineDefinition,
     ) -> QuorixResult<()> {
-        let id = def.id.clone();
-        let mut guard = self
-            .search_pipelines
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
         self.persist_custom(
             crate::durable_state::KIND_SEARCH_PIPELINE,
-            &id,
+            &def.id,
             def.definition_json.clone(),
-        )?;
-        guard.insert(id, Arc::new(def));
-        Ok(())
+        )
     }
 
     /// Returns a registered search pipeline by ID, if present.
@@ -10454,33 +10772,31 @@ impl SingleNodeEngine {
 
     /// Deletes a search pipeline by ID, returning `404 resource_not_found_exception` if absent.
     pub fn delete_search_pipeline(&self, id: &str) -> QuorixResult<()> {
-        let mut guard = self
-            .search_pipelines
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if !guard.contains_key(id) {
+        let exists = self
+            .store
+            .current_state()
+            .custom_value(crate::durable_state::KIND_SEARCH_PIPELINE, id)
+            .is_some();
+        if !exists {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: "search_pipeline".to_owned(),
                 resource_id: id.to_owned(),
                 reason: format!("search pipeline [{id}] is missing"),
             });
         }
-        self.remove_custom(crate::durable_state::KIND_SEARCH_PIPELINE, id)?;
-        guard.remove(id);
-        Ok(())
+        self.remove_custom(crate::durable_state::KIND_SEARCH_PIPELINE, id)
     }
 
     /// Resolves `index.search.default_pipeline` from the target indices (returns the first
     /// configured value across `targets`).
     #[must_use]
     pub fn resolve_default_search_pipeline(&self, targets: &[String]) -> Option<String> {
-        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        let state = self.store.current_state();
         for name in targets {
-            let Some(shard) = indices.get(name) else {
+            let Some(meta) = state.index_by_name(name) else {
                 continue;
             };
-            let state = Self::lock(shard);
-            let extra = &state.metadata.settings.extra;
+            let extra = &meta.settings.extra;
             if let Some(p) = extra
                 .get("index.search.default_pipeline")
                 .or_else(|| extra.get("search.default_pipeline"))
@@ -10818,7 +11134,7 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
     Ok(())
 }
 
-fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
+fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<IndexSettings> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Count {
@@ -10938,7 +11254,7 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
         }
     }
     let mut shards = 1u32;
-    let mut replicas = 0u32;
+    let mut replicas = default_replicas;
     let mut total_fields_limit: Option<usize> = None;
     let mut mapping_depth_limit: Option<usize> = None;
     let mut ignore_malformed: Option<bool> = None;
@@ -12974,11 +13290,7 @@ mod tests {
             &self,
             index: &str,
             _uuid: IndexUuid,
-            _seq_no: u64,
-            _primary_term: u64,
-            _op_is_delete: bool,
-            _doc_id: &str,
-            _canonical_source: &[u8],
+            _op: &WalOp<'_>,
         ) -> QuorixResult<()> {
             if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(QuorixError::Io {
@@ -13723,11 +14035,7 @@ mod tests {
             &self,
             _index: &str,
             _uuid: IndexUuid,
-            _seq_no: u64,
-            _primary_term: u64,
-            _op_is_delete: bool,
-            _doc_id: &str,
-            _canonical_source: &[u8],
+            _op: &WalOp<'_>,
         ) -> QuorixResult<()> {
             Ok(())
         }
@@ -14007,6 +14315,30 @@ mod tests {
             Some(&0),
             "the commit after the delete must keep the delete replayable: {covered:?}"
         );
+    }
+
+    #[test]
+    fn refresh_commit_claims_the_overwrite_that_it_applies() {
+        for (persists, claim) in [(true, 1), (false, 0)] {
+            let recorder = CoverageRecorder::new(persists);
+            let engine = coverage_engine(&recorder);
+            let refresh = WriteOptions {
+                refresh: RefreshPolicy::Immediate,
+                ..WriteOptions::default()
+            };
+            for body in [br#"{"n":1}"#, br#"{"n":2}"#] {
+                engine
+                    .index_doc("t", Some("a"), body, &refresh)
+                    .expect("index a");
+            }
+            // The overwrite (seq 1) hides the document of the first segment. Only a commit that
+            // persists those live docs covers it.
+            assert_eq!(
+                *recorder.covered.lock().unwrap_or_else(|p| p.into_inner()),
+                vec![0, claim],
+                "live docs persisted: {persists}"
+            );
+        }
     }
 
     #[test]

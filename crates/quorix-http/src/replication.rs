@@ -1,0 +1,392 @@
+//! Replication interface of the engine: the operations that leave a primary, the hook that sends
+//! them to the other copies, the checkpoints, and the operations a shard keeps for them.
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use hyper::body::Bytes;
+use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault};
+
+use crate::operation_permits::OperationPermits;
+
+/// What an operation does to its document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpKind {
+    /// Index or create a document.
+    Index {
+        /// Canonical `_source`, shared with the request it came from.
+        source: Bytes,
+        /// Routing key of the request.
+        routing: Option<String>,
+    },
+    /// Delete a document.
+    Delete,
+    /// A sequence number without an operation (a write that failed after it took the number, or
+    /// a hole that a new primary closes).
+    NoOp,
+}
+
+/// One operation of a primary, as the other copies apply it. `version` is `0` only for records
+/// that an older release wrote to its log without a version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicatedOp {
+    /// Sequence number assigned by the primary.
+    pub seq_no: u64,
+    /// Primary term of the primary that assigned it.
+    pub primary_term: u64,
+    /// Document version after the operation.
+    pub version: u64,
+    /// Document `_id` (empty for a no-op).
+    pub id: String,
+    /// What the operation does.
+    pub kind: OpKind,
+}
+
+impl ReplicatedOp {
+    /// A no-op for `seq_no`.
+    #[must_use]
+    pub fn no_op(seq_no: u64, primary_term: u64) -> Self {
+        Self {
+            seq_no,
+            primary_term,
+            version: 0,
+            id: String::new(),
+            kind: OpKind::NoOp,
+        }
+    }
+
+    /// Approximate memory held by the operation.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let source = match &self.kind {
+            OpKind::Index { source, routing } => {
+                source.len() + routing.as_ref().map_or(0, String::len)
+            }
+            OpKind::Delete | OpKind::NoOp => 0,
+        };
+        64 + self.id.len() + source
+    }
+}
+
+/// The operations of one request (or one bulk) for one index, in sequence order.
+#[derive(Debug, Clone)]
+pub struct OpBatch {
+    /// Index name.
+    pub index: String,
+    /// Index identity.
+    pub uuid: IndexUuid,
+    /// Highest primary term of the operations.
+    pub primary_term: u64,
+    /// The operations.
+    pub ops: Vec<ReplicatedOp>,
+    /// Refresh the copies before they answer.
+    pub refresh: bool,
+}
+
+/// A copy that did not confirm an operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFailure {
+    /// Node that holds the copy.
+    pub node: String,
+    /// Why it failed.
+    pub error: QuorixError,
+    /// Always `false`: a primary does not fail itself here.
+    pub primary: bool,
+}
+
+/// How many copies took part in a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardAck {
+    /// Copies the write was meant for.
+    pub total: u32,
+    /// Copies that confirmed it (the primary included).
+    pub successful: u32,
+    /// Copies that failed.
+    pub failed: Vec<CopyFailure>,
+}
+
+impl ShardAck {
+    /// The answer of a node that has no other copy.
+    #[must_use]
+    pub const fn single() -> Self {
+        Self {
+            total: 1,
+            successful: 1,
+            failed: Vec::new(),
+        }
+    }
+}
+
+impl Default for ShardAck {
+    fn default() -> Self {
+        Self::single()
+    }
+}
+
+/// Permission to write as primary, held until the operations were replicated.
+pub struct WritePermit {
+    /// Primary term of the active primary.
+    pub term: u64,
+    /// Whatever the hook needs to keep (an in-flight counter, for example); dropped when the
+    /// replication of the write is over.
+    pub guard: Box<dyn Any + Send>,
+}
+
+impl fmt::Debug for WritePermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritePermit")
+            .field("term", &self.term)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connects the write path of a primary to the other copies of the index.
+pub trait ReplicationHook: Send + Sync {
+    /// Called before a write starts, outside all locks. An error means that this node is not (or
+    /// not yet) the active primary, or that too few copies are active.
+    fn begin_write(
+        &self,
+        uuid: &IndexUuid,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<WritePermit>;
+
+    /// Sends the operations to the other copies and waits for them. Called outside all engine
+    /// locks, after the local write is durable and before the answer.
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck>;
+}
+
+/// What a copy reports after it applied operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaCheckpoints {
+    /// Highest sequence number below which every operation was applied.
+    pub local_checkpoint: i64,
+    /// Highest sequence number the copy has seen.
+    pub max_seq_no: i64,
+}
+
+/// Checkpoints and term of one copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoints {
+    /// Local checkpoint: contiguous, holes count.
+    pub local: i64,
+    /// Global checkpoint (`-1` until one was set).
+    pub global: i64,
+    /// Highest sequence number seen.
+    pub max_seq_no: i64,
+    /// Primary term known to the copy.
+    pub primary_term: u64,
+}
+
+/// Value of the global checkpoint while none was ever set.
+pub(crate) const GLOBAL_CHECKPOINT_UNTRACKED: i64 = i64::MIN;
+
+/// Most memory that the retained operations of one shard may hold. Older operations are
+/// dropped beyond it and the copies that need them recover from files instead.
+pub(crate) const RETAINED_OPS_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Operations above the global checkpoint, shared with the files that are kept for a restart.
+#[derive(Debug)]
+pub(crate) struct RetainedOps {
+    ops: BTreeMap<u64, ReplicatedOp>,
+    bytes: usize,
+    /// Operations up to this sequence number are not (or no longer) held.
+    gone_through: i64,
+}
+
+impl RetainedOps {
+    const fn new() -> Self {
+        Self {
+            ops: BTreeMap::new(),
+            bytes: 0,
+            gone_through: -1,
+        }
+    }
+
+    /// Declares that operations up to `seq_no` are not held.
+    pub(crate) fn forget_through(&mut self, seq_no: i64) {
+        self.gone_through = self.gone_through.max(seq_no);
+        self.drop_through(seq_no);
+    }
+
+    /// Holds `op`; a newer record of the same sequence number replaces the older one.
+    pub(crate) fn insert(&mut self, op: ReplicatedOp) {
+        let seq = i64::try_from(op.seq_no).unwrap_or(i64::MAX);
+        if seq <= self.gone_through {
+            return;
+        }
+        self.bytes += op.heap_bytes();
+        if let Some(old) = self.ops.insert(op.seq_no, op) {
+            self.bytes = self.bytes.saturating_sub(old.heap_bytes());
+        }
+        while self.bytes > RETAINED_OPS_MAX_BYTES {
+            let Some((seq_no, old)) = self.ops.pop_first() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old.heap_bytes());
+            self.gone_through = self
+                .gone_through
+                .max(i64::try_from(seq_no).unwrap_or(i64::MAX));
+        }
+    }
+
+    /// Drops the operations up to and including `seq_no`.
+    pub(crate) fn drop_through(&mut self, seq_no: i64) {
+        let Ok(next) = u64::try_from(seq_no.saturating_add(1)) else {
+            return;
+        };
+        let kept = self.ops.split_off(&next);
+        let dropped = std::mem::replace(&mut self.ops, kept);
+        for op in dropped.values() {
+            self.bytes = self.bytes.saturating_sub(op.heap_bytes());
+        }
+    }
+
+    /// The operations with a sequence number above `seq_no`, in sequence order.
+    pub(crate) fn above(&self, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
+        self.check_retained(seq_no)?;
+        let from = u64::try_from(seq_no.saturating_add(1)).unwrap_or(0);
+        Ok(self.ops.range(from..).map(|(_, op)| op.clone()).collect())
+    }
+
+    /// The first operations above `seq_no`, in sequence order, of at most `max_bytes` (one
+    /// operation at least), and whether more follow. Only the page is copied.
+    pub(crate) fn above_page(
+        &self,
+        seq_no: i64,
+        max_bytes: usize,
+    ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
+        self.check_retained(seq_no)?;
+        let from = u64::try_from(seq_no.saturating_add(1)).unwrap_or(0);
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        for (_, op) in self.ops.range(from..) {
+            let size = op.heap_bytes();
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                return Ok((page, true));
+            }
+            bytes = bytes.saturating_add(size);
+            page.push(op.clone());
+        }
+        Ok((page, false))
+    }
+
+    fn check_retained(&self, seq_no: i64) -> QuorixResult<()> {
+        if seq_no < self.gone_through {
+            return Err(QuorixError::Replication {
+                fault: ReplicationFault::OpsNotRetained,
+                reason: format!(
+                    "operations up to [{}] are no longer retained, [{}] was asked for",
+                    self.gone_through,
+                    seq_no.saturating_add(1)
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Term, global checkpoint and retained operations of one shard.
+#[derive(Debug)]
+pub(crate) struct ShardReplication {
+    primary_term: AtomicU64,
+    global_checkpoint: AtomicI64,
+    pub(crate) retained: Mutex<RetainedOps>,
+    /// No-ops of failed writes that the next replication takes along.
+    noops: Mutex<Vec<ReplicatedOp>>,
+    /// Applies of replicated operations hold it shared; a raise of the term takes it alone.
+    pub(crate) permits: OperationPermits,
+}
+
+impl ShardReplication {
+    pub(crate) const fn new() -> Self {
+        Self {
+            primary_term: AtomicU64::new(1),
+            global_checkpoint: AtomicI64::new(GLOBAL_CHECKPOINT_UNTRACKED),
+            retained: Mutex::new(RetainedOps::new()),
+            noops: Mutex::new(Vec::new()),
+            permits: OperationPermits::new(),
+        }
+    }
+
+    pub(crate) fn lock_noops(&self) -> std::sync::MutexGuard<'_, Vec<ReplicatedOp>> {
+        self.noops.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The primary term of the shard.
+    #[inline]
+    pub(crate) fn term(&self) -> u64 {
+        self.primary_term.load(Ordering::Acquire)
+    }
+
+    /// Raises the term; returns `true` when it changed.
+    pub(crate) fn raise_term(&self, term: u64) -> bool {
+        self.primary_term.fetch_max(term, Ordering::AcqRel) < term
+    }
+
+    /// The global checkpoint, `None` while none was set.
+    pub(crate) fn global(&self) -> Option<i64> {
+        match self.global_checkpoint.load(Ordering::Acquire) {
+            GLOBAL_CHECKPOINT_UNTRACKED => None,
+            value => Some(value),
+        }
+    }
+
+    /// Raises the global checkpoint to `value`; returns the new value when it rose.
+    pub(crate) fn raise_global(&self, value: i64) -> Option<i64> {
+        let previous = self.global_checkpoint.fetch_max(value, Ordering::AcqRel);
+        (previous < value).then_some(value)
+    }
+
+    pub(crate) fn lock_retained(&self) -> std::sync::MutexGuard<'_, RetainedOps> {
+        self.retained.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod retained_page_tests {
+    use super::*;
+
+    fn held(seqs: std::ops::Range<u64>) -> RetainedOps {
+        let mut held = RetainedOps::new();
+        for seq in seqs {
+            held.insert(ReplicatedOp::no_op(seq, 1));
+        }
+        held
+    }
+
+    #[test]
+    fn a_page_is_cut_at_the_limit_and_says_that_more_follow() {
+        let held = held(0..10);
+        let each = ReplicatedOp::no_op(0, 1).heap_bytes();
+        let (page, more) = held.above_page(-1, each * 4).expect("page");
+        let seqs: Vec<u64> = page.iter().map(|op| op.seq_no).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        assert!(more);
+        let (rest, more) = held.above_page(3, each * 100).expect("rest");
+        assert_eq!(rest.len(), 6);
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_page_holds_one_operation_even_when_it_is_over_the_limit() {
+        let held = held(0..3);
+        let (page, more) = held.above_page(-1, 1).expect("page");
+        assert_eq!(page.len(), 1);
+        assert!(more);
+    }
+
+    #[test]
+    fn nothing_above_gives_an_empty_page_and_dropped_operations_are_refused() {
+        let mut held = held(0..3);
+        let (page, more) = held.above_page(5, 100).expect("page");
+        assert!(page.is_empty());
+        assert!(!more);
+        held.forget_through(1);
+        assert!(held.above_page(0, 100).is_err());
+        assert!(held.above_page(1, 100).is_ok());
+    }
+}

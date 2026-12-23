@@ -22,7 +22,7 @@ use quorix_common::{
 };
 use quorix_http::{
     DEFAULT_INDEXING_BUFFER_BYTES, FullBytesBody, HttpServerConfig, NodePersistence,
-    QuorixHttpServer, ServerHandle, SingleNodeEngine, UnifiedHttpHandler, WalBatchEntry,
+    QuorixHttpServer, ServerHandle, SingleNodeEngine, UnifiedHttpHandler, WalBatchEntry, WalOp,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -102,16 +102,7 @@ impl NodePersistence for TestPersistence {
         Ok(())
     }
 
-    fn on_wal_record(
-        &self,
-        _index: &str,
-        _uuid: IndexUuid,
-        _seq_no: u64,
-        _primary_term: u64,
-        _op_is_delete: bool,
-        _doc_id: &str,
-        _canonical_source: &[u8],
-    ) -> QuorixResult<()> {
+    fn on_wal_record(&self, _index: &str, _uuid: IndexUuid, _op: &WalOp<'_>) -> QuorixResult<()> {
         Ok(())
     }
 

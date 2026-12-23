@@ -23,10 +23,6 @@ use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
 type Resp = Response<FullBytesBody>;
 
-const DEFAULT_NODE_ID: &str = "quorix-node-1";
-const DEFAULT_NODE_NAME: &str = "quorix-node-1";
-const DEFAULT_NODE_IP: &str = "127.0.0.1";
-
 async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
 where
     T: Send + 'static,
@@ -600,6 +596,20 @@ async fn op_clear_cache(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+fn write_recovery_node(out: &mut Vec<u8>, node: &quorix_common::ClusterNode) {
+    out.extend_from_slice(b"{\"id\":");
+    write_json_str(out, node.id.as_str());
+    out.extend_from_slice(b",\"host\":");
+    write_json_str(out, crate::cluster_view::host_of(&node.data_addr));
+    out.extend_from_slice(b",\"transport_address\":");
+    write_json_str(out, &node.data_addr);
+    out.extend_from_slice(b",\"ip\":");
+    write_json_str(out, crate::cluster_view::host_of(&node.data_addr));
+    out.extend_from_slice(b",\"name\":");
+    write_json_str(out, &node.name);
+    out.push(b'}');
+}
+
 async fn op_recovery(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
@@ -611,30 +621,86 @@ async fn op_recovery(
         eng.recovery_info(&targets)
     })
     .await?;
+    let view = crate::cluster_view::ClusterView::of(engine);
+    let active_only = ctx
+        .query
+        .extra
+        .get("active_only")
+        .is_some_and(|v| v.is_empty() || v == "true");
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
-    for (i, info) in infos.iter().enumerate() {
-        if i > 0 {
+    let mut first_index = true;
+    for info in &infos {
+        let Some(index) = view.index(&info.index) else {
+            continue;
+        };
+        let primary_node = index
+            .allocation
+            .primary
+            .as_ref()
+            .and_then(|id| view.node(id));
+        let mut first = true;
+        let mut body = Vec::new();
+        for routing in &index.routing {
+            let Some(target) = routing.node_id.as_ref().and_then(|id| view.node(id)) else {
+                continue;
+            };
+            let done = routing.state == quorix_common::ShardState::Started;
+            if active_only && done {
+                continue;
+            }
+            if !first {
+                body.push(b',');
+            }
+            first = false;
+            let peer = !routing.primary && primary_node.is_some();
+            body.extend_from_slice(b"{\"id\":");
+            write_u64(&mut body, u64::from(routing.shard_id.as_u32()));
+            body.extend_from_slice(if peer {
+                b",\"type\":\"PEER\""
+            } else {
+                b",\"type\":\"EXISTING_STORE\""
+            });
+            body.extend_from_slice(if done {
+                b",\"stage\":\"DONE\""
+            } else {
+                b",\"stage\":\"INDEX\""
+            });
+            body.extend_from_slice(b",\"primary\":");
+            write_bool(&mut body, routing.primary);
+            body.extend_from_slice(b",\"start_time_in_millis\":0,\"stop_time_in_millis\":0,\"total_time_in_millis\":0,\"source\":");
+            match primary_node.filter(|_| peer) {
+                Some(source) => write_recovery_node(&mut body, source),
+                None => body.extend_from_slice(b"{}"),
+            }
+            body.extend_from_slice(b",\"target\":");
+            write_recovery_node(&mut body, target);
+            let (total, recovered, percent) = if done {
+                (info.size_in_bytes, 0, "100.0%")
+            } else {
+                (info.size_in_bytes, 0, "0.0%")
+            };
+            body.extend_from_slice(b",\"index\":{\"size\":{\"total_in_bytes\":");
+            write_u64(&mut body, total);
+            body.extend_from_slice(b",\"reused_in_bytes\":");
+            write_u64(&mut body, if peer { 0 } else { total });
+            body.extend_from_slice(b",\"recovered_in_bytes\":");
+            write_u64(&mut body, recovered);
+            body.extend_from_slice(b",\"recovered_from_snapshot_in_bytes\":0,\"percent\":");
+            write_json_str(&mut body, percent);
+            body.extend_from_slice(b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}");
+        }
+        if body.is_empty() && active_only {
+            continue;
+        }
+        if !first_index {
             out.push(b',');
         }
+        first_index = false;
         write_key(&mut out, &info.index);
-        out.extend_from_slice(b"{\"shards\":[{\"id\":0,\"type\":\"EXISTING_STORE\",\"stage\":\"DONE\",\"primary\":true,\"start_time_in_millis\":0,\"stop_time_in_millis\":0,\"total_time_in_millis\":0,\"source\":{\"id\":");
-        write_json_str(&mut out, DEFAULT_NODE_ID);
-        out.extend_from_slice(b",\"host\":");
-        write_json_str(&mut out, DEFAULT_NODE_IP);
-        out.extend_from_slice(b",\"name\":");
-        write_json_str(&mut out, DEFAULT_NODE_NAME);
-        out.extend_from_slice(b"},\"target\":{\"id\":");
-        write_json_str(&mut out, DEFAULT_NODE_ID);
-        out.extend_from_slice(b",\"host\":");
-        write_json_str(&mut out, DEFAULT_NODE_IP);
-        out.extend_from_slice(b",\"name\":");
-        write_json_str(&mut out, DEFAULT_NODE_NAME);
-        out.extend_from_slice(b"},\"index\":{\"size\":{\"total_in_bytes\":");
-        write_u64(&mut out, info.size_in_bytes);
-        out.extend_from_slice(b",\"reused_in_bytes\":");
-        write_u64(&mut out, info.size_in_bytes);
-        out.extend_from_slice(b",\"recovered_in_bytes\":0,\"recovered_from_snapshot_in_bytes\":0,\"percent\":\"100.0%\"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}]}");
+        out.extend_from_slice(b"{\"shards\":[");
+        out.extend_from_slice(&body);
+        out.extend_from_slice(b"]}");
     }
     out.push(b'}');
     Ok(ok_json(StatusCode::OK, out))
@@ -652,19 +718,26 @@ async fn op_segments(
     })
     .await?;
     let total = infos.len() as u64;
+    let view = crate::cluster_view::ClusterView::of(engine);
+    let local_id = view.local.id.clone();
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     write_shards_header(&mut out, total, total);
     out.extend_from_slice(b",\"indices\":{");
     for (i, idx) in infos.iter().enumerate() {
+        let is_primary = view
+            .index(&idx.index)
+            .is_none_or(|index| index.allocation.primary.as_ref() == Some(&local_id));
         if i > 0 {
             out.push(b',');
         }
         write_key(&mut out, &idx.index);
         out.extend_from_slice(
-            b"{\"shards\":{\"0\":[{\"routing\":{\"state\":\"STARTED\",\"primary\":true,\"node\":",
+            b"{\"shards\":{\"0\":[{\"routing\":{\"state\":\"STARTED\",\"primary\":",
         );
-        write_json_str(&mut out, DEFAULT_NODE_ID);
+        write_bool(&mut out, is_primary);
+        out.extend_from_slice(b",\"node\":");
+        write_json_str(&mut out, local_id.as_str());
         out.extend_from_slice(b"},\"num_committed_segments\":");
         write_u64(&mut out, idx.segments.len() as u64);
         out.extend_from_slice(b",\"num_search_segments\":");
@@ -707,25 +780,58 @@ async fn op_shard_stores(
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
     let eng = Arc::clone(engine);
-    let infos = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        eng.shard_stores_info(&targets)
-    })
-    .await?;
+    let names = blocking(move || eng.resolve_indices(expr.as_deref(), false, true)).await?;
+    let view = crate::cluster_view::ClusterView::of(engine);
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(b"{\"indices\":{");
-    for (i, info) in infos.iter().enumerate() {
-        if i > 0 {
+    let mut first_index = true;
+    for index in view.select(Some(&names)) {
+        if !first_index {
             out.push(b',');
         }
-        write_key(&mut out, &info.index);
-        out.extend_from_slice(b"{\"shards\":{\"0\":{\"stores\":{");
-        write_key(&mut out, DEFAULT_NODE_ID);
-        out.extend_from_slice(b"{\"name\":");
-        write_json_str(&mut out, DEFAULT_NODE_NAME);
-        out.extend_from_slice(b",\"ephemeral_id\":\"quorix-eph-1\",\"transport_address\":\"127.0.0.1:9300\",\"allocation\":\"primary\",\"allocation_id\":");
-        write_json_str(&mut out, &info.uuid);
-        out.extend_from_slice(b"}}}}}");
+        first_index = false;
+        write_key(&mut out, &index.name);
+        out.extend_from_slice(b"{\"shards\":{");
+        for shard in 0..index.number_of_shards {
+            if shard > 0 {
+                out.push(b',');
+            }
+            write_key(&mut out, &shard.to_string());
+            out.extend_from_slice(b"{\"stores\":[");
+            let mut first = true;
+            for node_id in &index.allocation.in_sync {
+                let Some(node) = view.node(node_id) else {
+                    continue;
+                };
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                out.push(b'{');
+                write_key(&mut out, node.id.as_str());
+                out.extend_from_slice(b"{\"name\":");
+                write_json_str(&mut out, &node.name);
+                out.extend_from_slice(b",\"ephemeral_id\":");
+                write_json_str(&mut out, node.id.as_str());
+                out.extend_from_slice(b",\"transport_address\":");
+                write_json_str(&mut out, &node.data_addr);
+                out.extend_from_slice(b",\"attributes\":{}},\"allocation_id\":");
+                write_json_str(
+                    &mut out,
+                    &crate::cluster_report::allocation_id(index, shard, node_id),
+                );
+                out.extend_from_slice(b",\"allocation\":");
+                let kind = if index.allocation.primary.as_ref() == Some(node_id) {
+                    "primary"
+                } else {
+                    "replica"
+                };
+                write_json_str(&mut out, kind);
+                out.push(b'}');
+            }
+            out.extend_from_slice(b"]}");
+        }
+        out.extend_from_slice(b"}}");
     }
     out.extend_from_slice(b"}}");
     Ok(ok_json(StatusCode::OK, out))

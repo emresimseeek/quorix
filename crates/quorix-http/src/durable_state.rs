@@ -24,6 +24,10 @@ pub(crate) const KIND_SEARCH_PIPELINE: &str = "search_pipeline";
 pub(crate) const KIND_CLUSTER_SETTINGS: &str = "cluster_settings";
 /// Identifier of the persistent settings document within [`KIND_CLUSTER_SETTINGS`].
 pub(crate) const CLUSTER_SETTINGS_PERSISTENT_ID: &str = "persistent";
+/// Identifier of the transient settings document within [`KIND_CLUSTER_SETTINGS`].
+pub(crate) const CLUSTER_SETTINGS_TRANSIENT_ID: &str = "transient";
+/// Custom-state kind for k-NN model records.
+pub(crate) const KIND_KNN_MODEL: &str = "knn_model";
 /// Custom-state kind for security configuration (one document per resource kind).
 pub(crate) const KIND_SECURITY: &str = "security";
 /// Identifier of the epoch-only security document.
@@ -54,7 +58,7 @@ pub(crate) fn stored_script_to_json(record: &StoredScriptRecord) -> String {
     .to_string()
 }
 
-fn stored_script_from_json(id: &str, raw: &str) -> QuorixResult<StoredScriptRecord> {
+pub(crate) fn stored_script_from_json(id: &str, raw: &str) -> QuorixResult<StoredScriptRecord> {
     let v: Value = serde_json::from_str(raw).map_err(|e| corrupt("stored script", id, e))?;
     let field = |name: &str| {
         v.get(name)
@@ -93,25 +97,72 @@ pub(crate) fn cluster_settings_to_json(settings: &BTreeMap<String, String>) -> S
 }
 
 impl SingleNodeEngine {
-    /// Durably stores one opaque configuration document.
+    /// Commits one opaque configuration document; the state follower then installs it, as it
+    /// does for a document that another node wrote.
     pub(crate) fn persist_custom(&self, kind: &str, id: &str, value: String) -> QuorixResult<()> {
-        self.store
-            .apply_delta_sync(ClusterStateDelta::PutCustom {
-                kind: kind.to_owned(),
-                id: id.to_owned(),
-                value,
-            })
-            .map(|_| ())
+        self.store.apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+            value,
+        })?;
+        self.apply_cluster_state()
     }
 
-    /// Durably removes one opaque configuration document.
+    /// Commits the removal of one opaque configuration document.
     pub(crate) fn remove_custom(&self, kind: &str, id: &str) -> QuorixResult<()> {
         self.store
             .apply_delta_sync(ClusterStateDelta::DeleteCustom {
                 kind: kind.to_owned(),
                 id: id.to_owned(),
-            })
-            .map(|_| ())
+            })?;
+        self.apply_cluster_state()
+    }
+
+    /// Like [`Self::persist_custom`] for a document whose content this node already holds in
+    /// memory: the follower does not install it a second time.
+    pub(crate) fn persist_own_custom(
+        &self,
+        kind: &str,
+        id: &str,
+        value: String,
+    ) -> QuorixResult<()> {
+        let key = crate::state_follow::custom_key(kind, id);
+        self.follow.own.note(&key, Some(&value));
+        let result = self.store.apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+            value,
+        });
+        if let Err(err) = result {
+            self.follow.own.forget(&key);
+            return Err(err);
+        }
+        // The writer holds the new content already; a part of the state that cannot be followed
+        // now is tried again, and reported, by the next call.
+        let _ = self.apply_cluster_state();
+        self.follow.own.forget(&key);
+        Ok(())
+    }
+
+    /// Like [`Self::remove_custom`] for a document that this node already dropped from memory.
+    pub(crate) fn remove_own_custom(&self, kind: &str, id: &str) -> QuorixResult<()> {
+        let key = crate::state_follow::custom_key(kind, id);
+        self.follow.own.note(&key, None);
+        let result = self
+            .store
+            .apply_delta_sync(ClusterStateDelta::DeleteCustom {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+            });
+        if let Err(err) = result {
+            self.follow.own.forget(&key);
+            return Err(err);
+        }
+        // The writer holds the new content already; a part of the state that cannot be followed
+        // now is tried again, and reported, by the next call.
+        let _ = self.apply_cluster_state();
+        self.follow.own.forget(&key);
+        Ok(())
     }
 
     /// Loads every durable document into memory and installs the write-through hooks.
@@ -120,36 +171,10 @@ impl SingleNodeEngine {
     /// aborts startup instead of silently starting with empty (and, for security, open) state.
     pub(crate) fn load_durable_state(&self) -> QuorixResult<()> {
         let state = self.store.current_state();
-
-        {
-            let mut scripts = self
-                .stored_scripts
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            for (id, raw) in state.custom_entries(KIND_STORED_SCRIPT) {
-                scripts.insert(id.to_owned(), stored_script_from_json(id, raw)?);
-            }
-        }
-        {
-            let mut pipelines = self
-                .search_pipelines
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            for (id, raw) in state.custom_entries(KIND_SEARCH_PIPELINE) {
-                let def = quorix_search::SearchPipelineDefinition::parse(id, raw.as_bytes())
-                    .map_err(|e| corrupt("search pipeline", id, e))?;
-                pipelines.insert(id.to_owned(), Arc::new(def));
-            }
-        }
-        if let Some(raw) = state.custom_value(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_PERSISTENT_ID)
-        {
-            let map: BTreeMap<String, String> = serde_json::from_str(raw)
-                .map_err(|e| corrupt("cluster settings", CLUSTER_SETTINGS_PERSISTENT_ID, e))?;
-            let pairs: Vec<(String, Option<String>)> =
-                map.into_iter().map(|(k, v)| (k, Some(v))).collect();
-            self.apply_cluster_settings(&pairs, &[], false)?;
-        }
-
+        self.install_scripts_and_pipelines(&state, None)?;
+        let (persistent, transient) = crate::state_follow::settings_in_state(&state)?;
+        self.install_cluster_settings(persistent, transient);
+        self.install_knn_models(&state, None)?;
         if let Some(raw) = state.custom_value(KIND_ML_STATE, "all") {
             self.ml_state
                 .import_json(raw)
@@ -157,7 +182,14 @@ impl SingleNodeEngine {
         }
         self.load_security_state(&state)?;
         self.load_plugin_state(&state)?;
+        self.follow.seed_custom(state);
         Ok(())
+    }
+
+    /// Removes the transient cluster settings from the stored state. A node that runs alone
+    /// forgets them when it restarts; a cluster does so when it starts from nothing.
+    pub fn discard_transient_cluster_settings(&self) -> QuorixResult<()> {
+        self.remove_custom(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_TRANSIENT_ID)
     }
 
     /// Creates the initial administrator (see
@@ -213,7 +245,7 @@ impl SingleNodeEngine {
     /// Durably stores the ML Commons state when it changed since the last write.
     pub(crate) fn persist_ml_state(&self) -> QuorixResult<()> {
         self.ml_state
-            .persist_if_changed(|json| self.persist_custom(KIND_ML_STATE, "all", json))
+            .persist_if_changed(|json| self.persist_own_custom(KIND_ML_STATE, "all", json))
     }
 
     fn load_security_state(&self, state: &quorix_common::ClusterState) -> QuorixResult<()> {
@@ -243,6 +275,7 @@ impl SingleNodeEngine {
                 caused_by: None,
             })?;
         let store: Arc<EngineMetadataStore> = Arc::clone(&self.store);
+        let own = Arc::clone(&self.follow.own);
         self.security_config_store
             .set_state_persister(Some(Arc::new(move |epoch, change| {
                 let (id, value) = match change {
@@ -252,13 +285,17 @@ impl SingleNodeEngine {
                 let mut doc = Map::new();
                 doc.insert("epoch".to_owned(), Value::from(epoch));
                 doc.insert("value".to_owned(), value);
+                let value = Value::Object(doc).to_string();
+                let key = crate::state_follow::custom_key(KIND_SECURITY, &id);
+                own.note(&key, Some(&value));
                 store
                     .apply_delta_sync(ClusterStateDelta::PutCustom {
                         kind: KIND_SECURITY.to_owned(),
                         id,
-                        value: Value::Object(doc).to_string(),
+                        value,
                     })
                     .map(|_| ())
+                    .inspect_err(|_| own.forget(&key))
             })));
         Ok(())
     }
@@ -270,6 +307,7 @@ impl SingleNodeEngine {
         self.plugin_registry
             .set_state_sink(Arc::new(PluginStateWriter {
                 store: Arc::clone(&self.store),
+                own: Arc::clone(&self.follow.own),
             }));
         Ok(())
     }
@@ -277,10 +315,13 @@ impl SingleNodeEngine {
 
 struct PluginStateWriter {
     store: Arc<EngineMetadataStore>,
+    own: Arc<crate::state_follow::OwnWrites>,
 }
 
 impl quorix_plugins::PluginStateSink for PluginStateWriter {
     fn persist(&self, plugin: &str, state: &str) -> QuorixResult<()> {
+        let key = crate::state_follow::custom_key(KIND_PLUGIN_STATE, plugin);
+        self.own.note(&key, Some(state));
         self.store
             .apply_delta_sync(ClusterStateDelta::PutCustom {
                 kind: KIND_PLUGIN_STATE.to_owned(),
@@ -288,5 +329,6 @@ impl quorix_plugins::PluginStateSink for PluginStateWriter {
                 value: state.to_owned(),
             })
             .map(|_| ())
+            .inspect_err(|_| self.own.forget(&key))
     }
 }

@@ -23,12 +23,44 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::engine::{
-    RefreshPolicy, SearchScope, SingleNodeEngine, WalBatchMap, WriteOptions, WriteResult,
+    RefreshPolicy, SearchScope, SingleNodeEngine, WriteBatch, WriteOptions, WriteResult,
 };
 use crate::server::HttpRequestContext;
 
-/// Node that runs every task of this process.
-pub(crate) const NODE_ID: &str = "quorix-node-1";
+/// The node that runs the tasks of this process, once the cluster told who it is.
+static LOCAL_NODE: OnceLock<Arc<quorix_common::ClusterNode>> = OnceLock::new();
+
+/// Names the node that owns the tasks. The first call wins; it must come before the first task.
+pub(crate) fn register_local_node(node: &Arc<quorix_common::ClusterNode>) {
+    let _ = LOCAL_NODE.set(Arc::clone(node));
+}
+
+/// Id of the node that runs every task of this process.
+pub(crate) fn node_id() -> &'static str {
+    LOCAL_NODE
+        .get()
+        .map_or("quorix-node-1", |node| node.id.as_str())
+}
+
+/// Address, host and roles of the owner of the tasks, as `_tasks` prints them.
+pub(crate) fn node_json() -> Value {
+    match LOCAL_NODE.get() {
+        Some(node) => json!({
+            "name": node.name,
+            "transport_address": node.data_addr,
+            "host": crate::cluster_view::host_of(&node.data_addr),
+            "ip": node.data_addr,
+            "roles": node.roles,
+        }),
+        None => json!({
+            "name": "quorix-node-1",
+            "transport_address": "127.0.0.1:9300",
+            "host": "127.0.0.1",
+            "ip": "127.0.0.1:9300",
+            "roles": ["cluster_manager", "data", "ingest"],
+        }),
+    }
+}
 
 /// Reason shown for a task that was stopped through `_cancel`.
 const CANCEL_REASON: &str = "by user request";
@@ -67,15 +99,20 @@ impl Kind {
 pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
     static REGISTRY: OnceLock<Arc<TaskRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        Arc::new(TaskRegistry::new(
-            NODE_ID,
-            NODE_ID,
-            vec![
-                "cluster_manager".to_owned(),
-                "data".to_owned(),
-                "ingest".to_owned(),
-            ],
-        ))
+        let name = LOCAL_NODE
+            .get()
+            .map_or("quorix-node-1", |node| node.name.as_str());
+        let roles = LOCAL_NODE.get().map_or_else(
+            || {
+                vec![
+                    "cluster_manager".to_owned(),
+                    "data".to_owned(),
+                    "ingest".to_owned(),
+                ]
+            },
+            |node| node.roles.clone(),
+        );
+        Arc::new(TaskRegistry::new(name, node_id(), roles))
     })
 }
 
@@ -1275,8 +1312,8 @@ struct BatchResult {
     failures: Vec<(Value, u16)>,
     dest_indices: BTreeSet<String>,
     requests: usize,
-    /// WAL records of the documents written so far (see [`run_worker`]).
-    wal: WalBatchMap,
+    /// WAL records and operations of the documents written so far (see [`run_worker`]).
+    writes: WriteBatch,
 }
 
 fn failure(index: &str, id: Option<&str>, err: &QuorixError) -> (Value, u16) {
@@ -1376,9 +1413,9 @@ impl Writer<'_> {
             user: Some(self.sec.clone()),
             ..Default::default()
         };
-        let result =
-            self.engine
-                .delete_doc_with_wal_batch(&doc.index, &doc.id, &opts, Some(&mut batch.wal));
+        let result = self
+            .engine
+            .delete_doc_in_batch(&doc.index, &doc.id, &opts, &mut batch.writes);
         self.record(result, &doc.index, Some(&doc.id), batch, true);
         Ok(())
     }
@@ -1428,12 +1465,9 @@ impl Writer<'_> {
                 user: Some(self.sec.clone()),
                 ..Default::default()
             };
-            let result = self.engine.delete_doc_with_wal_batch(
-                &doc.index,
-                &doc.id,
-                &opts,
-                Some(&mut batch.wal),
-            );
+            let result =
+                self.engine
+                    .delete_doc_in_batch(&doc.index, &doc.id, &opts, &mut batch.writes);
             self.record(result, &doc.index, Some(&doc.id), batch, true);
             return Ok(());
         }
@@ -1450,7 +1484,7 @@ impl Writer<'_> {
             Some(&doc.id),
             &source,
             &opts,
-            Some(&mut batch.wal),
+            &mut batch.writes,
         );
         self.record(result, &doc.index, Some(&doc.id), batch, false);
         Ok(())
@@ -1520,10 +1554,9 @@ impl Writer<'_> {
                 ..Default::default()
             };
             let result = match id.as_deref() {
-                Some(id) => {
-                    self.engine
-                        .delete_doc_with_wal_batch(&index, id, &opts, Some(&mut batch.wal))
-                }
+                Some(id) => self
+                    .engine
+                    .delete_doc_in_batch(&index, id, &opts, &mut batch.writes),
                 None => Err(illegal("delete requires an id")),
             };
             self.record(result, &index, id.as_deref(), batch, true);
@@ -1552,7 +1585,7 @@ impl Writer<'_> {
             id.as_deref(),
             &source,
             &opts,
-            Some(&mut batch.wal),
+            &mut batch.writes,
         );
         self.record(result, &index, id.as_deref(), batch, false);
         Ok(())
@@ -1652,8 +1685,11 @@ fn run_worker(
         }
         // One write of the log per page, as for `_bulk`. Also after an error: the documents
         // before it are written.
-        engine.flush_wal_batch(std::mem::take(&mut batch.wal))?;
+        let acks = engine.flush_wal_batch(std::mem::take(&mut batch.writes))?;
         written?;
+        for ack in acks.into_values() {
+            ack?;
+        }
         outcome.dest_indices.append(&mut batch.dest_indices);
         last_requests = batch.requests;
         if !batch.failures.is_empty() {

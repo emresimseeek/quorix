@@ -27,8 +27,6 @@ use crate::server::{FullBytesBody, HttpRequestContext, error_envelope_response, 
 
 type Resp = hyper::Response<FullBytesBody>;
 
-const DEFAULT_NODE_ID: &str = "quorix-node-1";
-
 fn json_ok(status: StatusCode, value: Value) -> QuorixResult<Resp> {
     let bytes = serde_json::to_vec(&value).map_err(|e| QuorixError::Internal {
         reason: format!("failed to serialize response JSON: {e}"),
@@ -284,37 +282,15 @@ fn op_search_shards(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let requested = ctx.matched.param("index");
-    let indices = engine.list_indices();
-    let shards: Vec<Value> = indices
-        .iter()
-        .filter(|summary| requested.is_none_or(|r| r == "_all" || r == summary.name))
-        .map(|summary| {
-            json!([{
-                "state": "STARTED",
-                "primary": true,
-                "node": DEFAULT_NODE_ID,
-                "relocating_node": null,
-                "shard": 0,
-                "index": summary.name,
-                "allocation_id": { "id": format!("alloc-{}-0", summary.name) }
-            }])
-        })
-        .collect();
-    json_ok(
+    let names = engine.resolve_indices(requested, false, true)?;
+    let view = crate::cluster_view::ClusterView::of(engine);
+    let indices = view.select(Some(&names));
+    let mut out = Vec::with_capacity(512);
+    crate::cluster_report::write_search_shards(&mut out, &view, &indices);
+    Ok(crate::server::json_response(
         StatusCode::OK,
-        json!({
-            "nodes": {
-                DEFAULT_NODE_ID: {
-                    "name": DEFAULT_NODE_ID,
-                    "ephemeral_id": "quorix-eph-1",
-                    "transport_address": "127.0.0.1:9300",
-                    "attributes": {}
-                }
-            },
-            "indices": {},
-            "shards": shards
-        }),
-    )
+        hyper::body::Bytes::from(out),
+    ))
 }
 
 /// Runs a search template or ranking evaluation on a blocking thread.

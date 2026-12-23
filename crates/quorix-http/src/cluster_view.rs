@@ -1,0 +1,466 @@
+//! The cluster as the cluster state describes it: nodes, copies of every index, the elected
+//! manager. Every reporting endpoint reads this view instead of fixed values.
+
+use std::sync::Arc;
+
+use quorix_common::{
+    ClusterNode, ClusterState, IndexAllocation, IndexUuid, NodeId, PrimaryTerm, ShardId,
+    ShardRouting, ShardState, wildcard_match,
+};
+
+use crate::engine::SingleNodeEngine;
+
+/// One index with the places of its copies.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexView {
+    pub name: String,
+    pub uuid: IndexUuid,
+    pub number_of_shards: u32,
+    pub number_of_replicas: u32,
+    /// Every copy of every shard, primary first inside a shard.
+    pub routing: Vec<ShardRouting>,
+    pub allocation: IndexAllocation,
+}
+
+impl IndexView {
+    /// Nodes that hold a started or initializing copy.
+    pub(crate) fn copy_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for routing in &self.routing {
+            if let Some(node) = &routing.node_id
+                && !nodes.contains(node)
+            {
+                nodes.push(node.clone());
+            }
+        }
+        nodes
+    }
+}
+
+/// Nodes, copies and the manager at one state version.
+#[derive(Debug, Clone)]
+pub(crate) struct ClusterView {
+    pub state: Arc<ClusterState>,
+    pub local: Arc<ClusterNode>,
+    pub manager: Option<NodeId>,
+    nodes: Vec<Arc<ClusterNode>>,
+    indices: Vec<IndexView>,
+}
+
+impl ClusterView {
+    /// Reads the current state of `engine`.
+    pub(crate) fn of(engine: &SingleNodeEngine) -> Self {
+        Self::from_parts(
+            engine.metadata_store().current_state(),
+            engine.local_node(),
+            engine.cluster().cluster_manager(),
+        )
+    }
+
+    /// Builds the view of `state` as seen from `local`.
+    ///
+    /// A state that knows no node at all belongs to an engine that was never registered in a
+    /// cluster: it is one node that holds the primary of every index.
+    pub(crate) fn from_parts(
+        state: Arc<ClusterState>,
+        local: Arc<ClusterNode>,
+        manager: Option<NodeId>,
+    ) -> Self {
+        let unregistered = state.nodes.is_empty();
+        let mut nodes: Vec<Arc<ClusterNode>> = state
+            .nodes
+            .values()
+            .filter(|node| node.present)
+            .cloned()
+            .collect();
+        if !nodes.iter().any(|node| node.id == local.id) {
+            nodes.push(Arc::clone(&local));
+        }
+        nodes.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+
+        let mut indices = Vec::with_capacity(state.indices_by_name.len());
+        for (name, uuid) in state.indices_by_name.iter() {
+            let Some(meta) = state.index_by_uuid(uuid) else {
+                continue;
+            };
+            let (routing, allocation) = if unregistered {
+                let allocation = IndexAllocation {
+                    primary_term: 1,
+                    primary: Some(local.id.clone()),
+                    in_sync: vec![local.id.clone()],
+                    recovering: Vec::new(),
+                };
+                (
+                    implied_routing(
+                        meta.uuid,
+                        meta.settings.number_of_shards,
+                        meta.settings.number_of_replicas,
+                        &local.id,
+                    ),
+                    allocation,
+                )
+            } else {
+                (meta.shards.to_vec(), meta.allocation.clone())
+            };
+            indices.push(IndexView {
+                name: name.clone(),
+                uuid: meta.uuid,
+                number_of_shards: meta.settings.number_of_shards,
+                number_of_replicas: meta.settings.number_of_replicas,
+                routing,
+                allocation,
+            });
+        }
+        indices.sort_by(|a, b| a.name.cmp(&b.name));
+        Self {
+            state,
+            local,
+            manager,
+            nodes,
+            indices,
+        }
+    }
+
+    /// Nodes that are connected, ordered by name.
+    pub(crate) fn nodes(&self) -> &[Arc<ClusterNode>] {
+        &self.nodes
+    }
+
+    /// Number of connected nodes that hold data.
+    pub(crate) fn data_node_count(&self) -> usize {
+        self.nodes.iter().filter(|node| node.is_data()).count()
+    }
+
+    /// Looks up a connected node.
+    pub(crate) fn node(&self, id: &NodeId) -> Option<&Arc<ClusterNode>> {
+        self.nodes.iter().find(|node| &node.id == id)
+    }
+
+    /// The elected manager when it is a connected node.
+    pub(crate) fn manager_node(&self) -> Option<&Arc<ClusterNode>> {
+        self.manager.as_ref().and_then(|id| self.node(id))
+    }
+
+    /// All indices ordered by name.
+    pub(crate) fn indices(&self) -> &[IndexView] {
+        &self.indices
+    }
+
+    /// The indices called `names`, or all of them for `None`. Unknown names are skipped.
+    pub(crate) fn select<'a>(&'a self, names: Option<&[String]>) -> Vec<&'a IndexView> {
+        match names {
+            None => self.indices.iter().collect(),
+            Some(names) => self
+                .indices
+                .iter()
+                .filter(|index| names.iter().any(|name| name == &index.name))
+                .collect(),
+        }
+    }
+
+    /// Looks up one index by name.
+    pub(crate) fn index(&self, name: &str) -> Option<&IndexView> {
+        self.indices.iter().find(|index| index.name == name)
+    }
+
+    /// Nodes selected by an OpenSearch node filter (`_local`, `_all`, ids, names, addresses with
+    /// wildcards, `role:true`, `attribute:value`, comma separated). An empty filter selects all.
+    pub(crate) fn resolve_nodes(&self, filter: Option<&str>) -> Vec<Arc<ClusterNode>> {
+        let tokens: Vec<&str> = filter
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tokens.is_empty() {
+            return self.nodes.clone();
+        }
+        let mut chosen: Vec<NodeId> = Vec::new();
+        let add = |chosen: &mut Vec<NodeId>, id: &NodeId| {
+            if !chosen.contains(id) {
+                chosen.push(id.clone());
+            }
+        };
+        for token in tokens {
+            if token == "_local" {
+                add(&mut chosen, &self.local.id);
+            } else if token == "_master" || token == "_cluster_manager" {
+                if let Some(manager) = self.manager_node() {
+                    add(&mut chosen, &manager.id);
+                }
+            } else if let Some(node) = self.nodes.iter().find(|node| node.id.as_str() == token) {
+                add(&mut chosen, &node.id);
+            } else {
+                for node in &self.nodes {
+                    if token == "_all"
+                        || wildcard_match(token, &node.name)
+                        || wildcard_match(token, host_of(&node.data_addr))
+                    {
+                        add(&mut chosen, &node.id);
+                    }
+                }
+                if let Some((name, value)) = token.split_once(':') {
+                    self.apply_role_or_attribute(&mut chosen, name, value);
+                }
+            }
+        }
+        self.nodes
+            .iter()
+            .filter(|node| chosen.contains(&node.id))
+            .cloned()
+            .collect()
+    }
+
+    fn apply_role_or_attribute(&self, chosen: &mut Vec<NodeId>, name: &str, value: &str) {
+        let enable = value != "false";
+        let role = match name {
+            "master" | "cluster_manager" => Some("cluster_manager"),
+            "data" | "ingest" => Some(name),
+            _ => None,
+        };
+        let has_role = |node: &ClusterNode, role: &str| match role {
+            "data" => node.is_data(),
+            other => node.roles.iter().any(|r| r == other),
+        };
+        if name == "coordinating_only" {
+            self.toggle(chosen, enable, |node| node.roles.is_empty());
+        } else if let Some(role) = role {
+            self.toggle(chosen, enable, |node| has_role(node, role));
+        } else {
+            self.toggle(chosen, enable, |node| {
+                node.roles.iter().any(|r| r == name)
+                    && !matches!(
+                        name,
+                        "data" | "ingest" | "cluster_manager" | "remote_cluster_client"
+                    )
+            });
+            for node in &self.nodes {
+                if node
+                    .attributes
+                    .iter()
+                    .any(|(key, val)| wildcard_match(name, key) && wildcard_match(value, val))
+                    && !chosen.contains(&node.id)
+                {
+                    chosen.push(node.id.clone());
+                }
+            }
+        }
+    }
+
+    fn toggle(
+        &self,
+        chosen: &mut Vec<NodeId>,
+        enable: bool,
+        matches: impl Fn(&ClusterNode) -> bool,
+    ) {
+        for node in &self.nodes {
+            if !matches(node) {
+                continue;
+            }
+            if enable {
+                if !chosen.contains(&node.id) {
+                    chosen.push(node.id.clone());
+                }
+            } else {
+                chosen.retain(|id| id != &node.id);
+            }
+        }
+    }
+}
+
+fn implied_routing(
+    uuid: IndexUuid,
+    shards: u32,
+    replicas: u32,
+    local: &NodeId,
+) -> Vec<ShardRouting> {
+    let mut routing = Vec::with_capacity(shards as usize * (replicas as usize + 1));
+    for shard in 0..shards {
+        routing.push(ShardRouting {
+            index_uuid: uuid,
+            shard_id: ShardId::new(shard),
+            primary: true,
+            node_id: Some(local.clone()),
+            state: ShardState::Started,
+            primary_term: PrimaryTerm::INITIAL,
+        });
+        for _ in 0..replicas {
+            routing.push(ShardRouting {
+                index_uuid: uuid,
+                shard_id: ShardId::new(shard),
+                primary: false,
+                node_id: None,
+                state: ShardState::Unassigned,
+                primary_term: PrimaryTerm::UNASSIGNED,
+            });
+        }
+    }
+    routing
+}
+
+/// Host part of a `host:port` address.
+pub(crate) fn host_of(addr: &str) -> &str {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// One letter per built-in role, sorted, `-` for a node without roles.
+pub(crate) fn role_letters(node: &ClusterNode) -> String {
+    let mut letters: Vec<char> = node
+        .roles
+        .iter()
+        .filter_map(|role| match role.as_str() {
+            "data" => Some('d'),
+            "ingest" => Some('i'),
+            "cluster_manager" => Some('m'),
+            "remote_cluster_client" => Some('r'),
+            "warm" => Some('w'),
+            "search" => Some('s'),
+            _ => None,
+        })
+        .collect();
+    if letters.is_empty() {
+        return "-".to_owned();
+    }
+    letters.sort_unstable();
+    letters.into_iter().collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+
+    use quorix_common::{ClusterStateDelta, IndexMapping, IndexSettings};
+
+    use super::*;
+
+    pub(crate) fn node(id: &str, name: &str, roles: &[&str], port: u16) -> ClusterNode {
+        let id = NodeId::new(id).unwrap();
+        ClusterNode {
+            raft_id: ClusterNode::raft_id_for(&id),
+            id,
+            name: name.to_owned(),
+            control_addr: format!("10.0.0.{port}:9301"),
+            data_addr: format!("10.0.0.{port}:9300"),
+            http_addr: format!("10.0.0.{port}:9200"),
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            version: "3.10.1".to_owned(),
+            attributes: BTreeMap::from([("zone".to_owned(), format!("z{port}"))]),
+            present: true,
+        }
+    }
+
+    pub(crate) fn join(state: &ClusterState, node: ClusterNode) -> Arc<ClusterState> {
+        Arc::new(
+            state
+                .apply_delta_pure(ClusterStateDelta::NodeJoined { node })
+                .unwrap()
+                .next_state,
+        )
+    }
+
+    pub(crate) fn create(state: &ClusterState, name: &str, replicas: u32) -> Arc<ClusterState> {
+        let delta = ClusterStateDelta::CreateIndex {
+            name: name.to_owned(),
+            uuid: IndexUuid::from_bytes([name.len() as u8; 16]),
+            settings: IndexSettings::new(2, replicas),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+        };
+        Arc::new(state.apply_delta_pure(delta).unwrap().next_state)
+    }
+
+    pub(crate) fn data_roles() -> [&'static str; 3] {
+        ["cluster_manager", "data", "ingest"]
+    }
+
+    #[test]
+    fn simple_match_handles_wildcards() {
+        assert!(wildcard_match("node-*", "node-1"));
+        assert!(wildcard_match("*-1", "node-1"));
+        assert!(wildcard_match("n*e*1", "node-1"));
+        assert!(!wildcard_match("node-2", "node-1"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("a*b", "ab-c"));
+    }
+
+    #[test]
+    fn roles_become_sorted_letters() {
+        let n = node("a", "a", &["cluster_manager", "data", "ingest"], 1);
+        assert_eq!(role_letters(&n), "dim");
+        let n = node("a", "a", &[], 1);
+        assert_eq!(role_letters(&n), "-");
+    }
+
+    #[test]
+    fn unregistered_engine_is_one_node_holding_all_primaries() {
+        let state = create_unregistered("logs", 1);
+        let local = Arc::new(node("n1", "n1", &data_roles(), 1));
+        let view = ClusterView::from_parts(state, Arc::clone(&local), Some(local.id.clone()));
+        assert_eq!(view.nodes().len(), 1);
+        let index = view.index("logs").unwrap();
+        assert_eq!(index.routing.len(), 4);
+        assert_eq!(
+            index
+                .routing
+                .iter()
+                .filter(|r| r.primary && r.state == ShardState::Started)
+                .count(),
+            2
+        );
+        assert_eq!(
+            index
+                .routing
+                .iter()
+                .filter(|r| r.state == ShardState::Unassigned)
+                .count(),
+            2
+        );
+    }
+
+    fn create_unregistered(name: &str, replicas: u32) -> Arc<ClusterState> {
+        create(
+            &ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test"),
+            name,
+            replicas,
+        )
+    }
+
+    #[test]
+    fn node_filters_follow_opensearch() {
+        let mut state = Arc::new(ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test"));
+        for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            let roles: &[&str] = if i == 2 {
+                &["data"]
+            } else {
+                &["cluster_manager", "data"]
+            };
+            state = join(
+                &state,
+                node(&format!("id-{name}"), name, roles, 1 + i as u16),
+            );
+        }
+        let local = Arc::clone(state.node(&NodeId::new("id-beta").unwrap()).unwrap());
+        let view = ClusterView::from_parts(state, local, Some(NodeId::new("id-alpha").unwrap()));
+        let names = |filter: &str| -> Vec<String> {
+            view.resolve_nodes(Some(filter))
+                .iter()
+                .map(|n| n.name.clone())
+                .collect()
+        };
+        assert_eq!(names("_local"), ["beta"]);
+        assert_eq!(names("_cluster_manager"), ["alpha"]);
+        assert_eq!(names("_master"), ["alpha"]);
+        assert_eq!(names("_all").len(), 3);
+        assert_eq!(names("id-gamma"), ["gamma"]);
+        assert_eq!(names("al*,gam*"), ["alpha", "gamma"]);
+        assert_eq!(names("10.0.0.2"), ["beta"]);
+        assert_eq!(names("cluster_manager:true"), ["alpha", "beta"]);
+        assert_eq!(names("_all,master:false"), ["gamma"]);
+        assert_eq!(names("zone:z3"), ["gamma"]);
+        assert!(names("nobody").is_empty());
+        assert_eq!(view.resolve_nodes(None).len(), 3);
+    }
+}

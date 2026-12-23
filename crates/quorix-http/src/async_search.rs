@@ -19,7 +19,6 @@ use crate::xcontent::base64::encode_base64;
 
 type Resp = hyper::Response<FullBytesBody>;
 
-const NODE_ID: &str = "quorix-node-1";
 const SETTING_PREFIXES: [&str; 2] = [
     "plugins.asynchronous_search.",
     "opendistro.asynchronous_search.",
@@ -451,7 +450,7 @@ fn write_string(out: &mut Vec<u8>, text: &str) {
 /// URL-safe base64.
 fn build_id(task: u64, context: &str) -> String {
     let mut raw = Vec::new();
-    write_string(&mut raw, NODE_ID);
+    write_string(&mut raw, crate::by_query::node_id());
     write_string(&mut raw, &task.to_string());
     write_string(&mut raw, context);
     write_string(&mut raw, &task.to_string());
@@ -875,11 +874,12 @@ pub(crate) fn delete(
 /// `GET /_plugins/_asynchronous_search/stats`
 pub(crate) fn stats(engine: &Arc<SingleNodeEngine>, cluster_name: &str) -> QuorixResult<Resp> {
     let c = engine.async_searches.counters();
+    let node_id = crate::by_query::node_id();
     let body = json!({
         "_nodes": { "total": 1, "successful": 1, "failed": 0 },
         "cluster_name": cluster_name,
         "nodes": {
-            NODE_ID: {
+            node_id: {
                 "asynchronous_search_stats": {
                     "submitted": c.submitted,
                     "initialized": c.initialized,
