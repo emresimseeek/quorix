@@ -588,6 +588,34 @@ async fn shard_limit_follows_max_shards_per_node() {
     n.shutdown().await;
 }
 
+/// The refused scroll context fails like a shard, with the rejection as its cause.
+fn assert_scroll_refused(reply: &Reply, max: usize) {
+    let json = reply.json();
+    let error = &json["error"];
+    let rejected = json!({
+        "type": "rejected_execution_exception",
+        "reason": format!("Trying to create too many scroll contexts. Must be less than or equal to: [{max}]. This limit can be set by changing the [search.max_open_scroll_context] setting.")
+    });
+    assert_eq!(json["status"], json!(429));
+    assert_eq!(
+        error_of(reply),
+        (
+            "search_phase_execution_exception".to_owned(),
+            "all shards failed".to_owned()
+        )
+    );
+    assert_eq!(error["phase"], json!("query"));
+    assert_eq!(error["grouped"], json!(true));
+    assert_eq!(error["root_cause"], json!([rejected]));
+    assert_eq!(error["failed_shards"].as_array().map(Vec::len), Some(1));
+    assert_eq!(error["failed_shards"][0]["shard"], json!(0));
+    assert_eq!(error["failed_shards"][0]["index"], json!("sc"));
+    assert_eq!(error["failed_shards"][0]["reason"], rejected);
+    let mut cause = rejected.clone();
+    cause["caused_by"] = rejected;
+    assert_eq!(error["caused_by"], cause);
+}
+
 #[tokio::test]
 async fn open_scroll_contexts_follow_the_setting() {
     let n = node().await;
@@ -602,13 +630,7 @@ async fn open_scroll_contexts_follow_the_setting() {
         "{}",
         none.text()
     );
-    assert_eq!(
-        error_of(&none),
-        (
-            "rejected_execution_exception".to_owned(),
-            "Trying to create too many scroll contexts. Must be less than or equal to: [0]. This limit can be set by changing the [search.max_open_scroll_context] setting.".to_owned()
-        )
-    );
+    assert_scroll_refused(&none, 0);
 
     set(&n, r#"{"transient":{"search.max_open_scroll_context":1}}"#).await;
     assert_eq!(
@@ -617,6 +639,6 @@ async fn open_scroll_contexts_follow_the_setting() {
     );
     let second = n.post("/sc/_search?scroll=12h", body).await;
     assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(error_of(&second).1.contains("to: [1]."));
+    assert_scroll_refused(&second, 1);
     n.shutdown().await;
 }

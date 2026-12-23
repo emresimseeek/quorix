@@ -1528,8 +1528,8 @@ pub(crate) fn apply_index_limits(
                 .map_err(QuorixError::query_creation_failed)?;
         }
         if let Some(aggs) = &parsed.aggs {
-            crate::search_limits::check_expensive_aggs(aggs, &string_field)
-                .map_err(QuorixError::query_creation_failed)?;
+            // The filter of an aggregation fails as it is, not as the query of the search.
+            crate::search_limits::check_expensive_aggs(aggs, &string_field)?;
         }
         for clause in &request.rescore {
             crate::search_limits::check_expensive(&clause.query, &string_field)

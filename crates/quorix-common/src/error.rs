@@ -987,7 +987,9 @@ impl QuorixError {
             if reason == ALL_SHARDS_FAILED
                 && matches!(
                     *first.cause,
-                    Self::IllegalArgument { .. } | Self::TooComplexToDeterminize { .. }
+                    Self::IllegalArgument { .. }
+                        | Self::TooComplexToDeterminize { .. }
+                        | Self::RejectedExecution { .. }
                 )
             {
                 let mut wrapper = CausedBy::new(cause.error_type.clone(), cause.reason.clone());
