@@ -1,0 +1,852 @@
+//! Live wiring of Alerting, Notifications and Anomaly Detection on a node, and the runner of
+//! scheduled monitors and workflows.
+//!
+//! The plugins keep their state themselves; this module gives them what only the node has: the
+//! real indices to search, the real clock, the channels to send to, Painless and Mustache.
+//! [`run_due`] is called by the background task of the node; it does nothing on a node that has
+//! no monitors and nothing on a node that is not the cluster leader.
+
+#![cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+#![deny(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use quorix_common::{NodeId, QuorixClock, SecurityContext, SystemClock};
+use quorix_plugins::PluginRegistry;
+
+use crate::engine::SingleNodeEngine;
+
+/// Most jobs started by one round.
+const MAX_JOBS_PER_ROUND: usize = 64;
+/// Most jobs that run at the same time.
+const MAX_IN_FLIGHT: usize = 8;
+/// Time a round waits for its jobs; slower jobs go on in the background and are not started twice.
+const ROUND_BUDGET: Duration = Duration::from_secs(30);
+/// Longest stretch of missed cron minutes that is looked at.
+const CRON_LOOKBACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Slots that the lock store keeps for manual executions.
+const MAX_LOCK_SLOTS: usize = 256;
+
+/// What a job needs from the node; shared by the alerting and the detector jobs.
+pub(crate) struct JobHooks {
+    engine: OnceLock<Weak<SingleNodeEngine>>,
+    #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+    alerting: OnceLock<Arc<quorix_plugins::AlertingEngine>>,
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+    ad: OnceLock<Arc<quorix_plugins::AdEngine>>,
+    in_flight: Arc<Mutex<BTreeSet<String>>>,
+    /// Set by a finished job; the next round writes the state of the plugins.
+    dirty: Arc<AtomicBool>,
+    /// When result indices were last cleaned of old results.
+    pub(crate) last_purge_ms: AtomicU64,
+    cron_scanned: Mutex<BTreeMap<String, u64>>,
+}
+
+impl JobHooks {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            engine: OnceLock::new(),
+            #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+            alerting: OnceLock::new(),
+            #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+            ad: OnceLock::new(),
+            in_flight: Arc::new(Mutex::new(BTreeSet::new())),
+            dirty: Arc::new(AtomicBool::new(false)),
+            last_purge_ms: AtomicU64::new(0),
+            cron_scanned: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Connects the hooks to the live engine without a reference cycle.
+    pub(crate) fn bind(&self, engine: &Arc<SingleNodeEngine>) {
+        let _ = self.engine.set(Arc::downgrade(engine));
+    }
+
+    pub(crate) fn engine(&self) -> Option<Arc<SingleNodeEngine>> {
+        self.engine.get().and_then(Weak::upgrade)
+    }
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+    pub(crate) fn alerting(&self) -> Option<&Arc<quorix_plugins::AlertingEngine>> {
+        self.alerting.get()
+    }
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+    pub(crate) fn ad(&self) -> Option<&Arc<quorix_plugins::AdEngine>> {
+        self.ad.get()
+    }
+
+    /// Creates the plugins on top of this node and registers their routers. The monitors send
+    /// through the notification channels of `node`, the same ones that index management uses.
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        registry: &PluginRegistry,
+        node: &crate::ism_live_backend::SingleNodeIsmBackend,
+    ) {
+        #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+        {
+            use quorix_plugins::{AlertingEngine, AlertingPluginRouter};
+            let Some(jobs) = node.jobs() else {
+                return;
+            };
+            let store = jobs.notifications.store();
+            let dispatcher = jobs.notifications.dispatcher();
+            let backend = Arc::new(LiveBackend {
+                hooks: Arc::downgrade(self),
+            });
+            let sink = Arc::new(ChannelSink { store, dispatcher });
+            let clock: Arc<dyn QuorixClock> = Arc::new(SystemClock::new());
+            let node = NodeId::new("local-node").expect("static node id is valid");
+            let engine = Arc::new(AlertingEngine::new(
+                backend,
+                Arc::new(BoundedLockStore::new(Arc::clone(&clock))),
+                node,
+                clock,
+                sink,
+            ));
+            engine.set_script_hooks(Arc::new(LiveScripts {
+                hooks: Arc::downgrade(self),
+            }));
+            let _ = self.alerting.set(Arc::clone(&engine));
+            registry.register(Arc::new(AlertingPluginRouter::new(engine)));
+        }
+        #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+        {
+            let clock: Arc<dyn QuorixClock> = Arc::new(SystemClock::new());
+            let engine = Arc::new(quorix_plugins::AdEngine::new_in_memory().with_clock(clock));
+            engine.set_result_store(Arc::new(crate::detector_jobs::IndexResultStore::new(
+                Arc::downgrade(self),
+            )));
+            let _ = self.ad.set(Arc::clone(&engine));
+            registry.register(Arc::new(quorix_plugins::AdPluginRouter::new(engine)));
+        }
+        #[cfg(not(any(
+            feature = "all-plugins",
+            feature = "plugin-alerting",
+            feature = "plugin-ad"
+        )))]
+        let _ = (registry, node);
+    }
+}
+
+/// Whether this node is the one that runs scheduled jobs.
+pub(crate) fn is_leader(engine: &SingleNodeEngine) -> bool {
+    let cluster = engine.cluster();
+    cluster
+        .cluster_manager()
+        .is_some_and(|manager| manager == cluster.local_node_id())
+}
+
+/// The permissions a job runs with: those of its creator. A creator restored from durable state
+/// has lost the live handle of its permissions, so it is rebuilt from the current roles.
+pub(crate) fn job_security(
+    engine: &SingleNodeEngine,
+    creator: &SecurityContext,
+) -> SecurityContext {
+    if creator.access.is_some() || creator.principal.username.is_empty() {
+        return creator.clone();
+    }
+    let identity = quorix_security::UserIdentity::new(creator.principal.username.clone());
+    let access = engine
+        .security_config_store()
+        .access_for(identity, &creator.principal.roles);
+    creator.clone().with_access(access)
+}
+
+/// Runs a search of the node in process and returns the response.
+pub(crate) fn search_value(
+    engine: &SingleNodeEngine,
+    expression: &str,
+    body: &str,
+    sec: &SecurityContext,
+) -> Result<serde_json::Value, String> {
+    let mut out = Vec::with_capacity(4096);
+    crate::core_handler::run_search(
+        engine,
+        Some(expression),
+        body.as_bytes(),
+        &BTreeMap::new(),
+        sec,
+        &mut out,
+        None,
+    )
+    .map_err(|err| err.to_string())?;
+    serde_json::from_slice(&out).map_err(|err| format!("invalid search response: {err}"))
+}
+
+/// Writes the state of the plugins when a job changed it since the last write. A job that
+/// finished after its round is covered by the next call.
+pub(crate) fn flush_dirty(engine: &SingleNodeEngine) {
+    let hooks = engine.job_hooks();
+    if hooks.dirty.swap(false, Ordering::AcqRel)
+        && engine.plugin_registry().persist_all_plugin_state().is_err()
+    {
+        hooks.dirty.store(true, Ordering::Release);
+    }
+}
+
+/// Starts the jobs, each on its own thread, and waits for them for a bounded time. A job that is
+/// still running from an earlier round is not started again. Returns whether a job finished.
+pub(crate) fn run_bounded(
+    hooks: &JobHooks,
+    jobs: Vec<(String, Box<dyn FnOnce() + Send + 'static>)>,
+) -> bool {
+    let (tx, rx) = mpsc::channel::<()>();
+    let mut started = 0_usize;
+    for (key, job) in jobs.into_iter().take(MAX_JOBS_PER_ROUND) {
+        {
+            let mut running = hooks
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if running.contains(&key) || running.len() >= MAX_IN_FLIGHT {
+                continue;
+            }
+            running.insert(key.clone());
+        }
+        let done = tx.clone();
+        let set = Arc::clone(&hooks.in_flight);
+        let dirty = Arc::clone(&hooks.dirty);
+        let release = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quorix-job".to_owned())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(job));
+                dirty.store(true, Ordering::Release);
+                set.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&release);
+                let _ = done.send(());
+            });
+        if spawned.is_ok() {
+            started += 1;
+        } else {
+            hooks
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
+    drop(tx);
+    let deadline = Instant::now() + ROUND_BUDGET;
+    let mut finished = 0_usize;
+    while finished < started {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(left).is_err() {
+            break;
+        }
+        finished += 1;
+    }
+    finished > 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alerting
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the monitors and workflows whose schedule is due at `now_ms`.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+    flush_dirty(engine);
+    let hooks = engine.job_hooks();
+    let Some(alerting) = hooks.alerting() else {
+        return;
+    };
+    if !alerting.has_jobs() || !is_leader(engine) {
+        return;
+    }
+    let entries = alerting.schedule_entries();
+    {
+        let ids: BTreeSet<&String> = entries.iter().map(|entry| &entry.id).collect();
+        hooks
+            .cron_scanned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, _| ids.contains(id));
+    }
+    let mut due: Vec<(u64, quorix_plugins::ScheduleEntry)> = entries
+        .into_iter()
+        .filter_map(|entry| due_slot(hooks, &entry, now_ms).map(|slot| (slot, entry)))
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    due.sort_by_key(|(slot, _)| *slot);
+    let jobs: Vec<(String, Box<dyn FnOnce() + Send>)> = due
+        .into_iter()
+        .map(|(slot, entry)| {
+            let engine = Arc::clone(alerting);
+            let id = entry.id.clone();
+            let key = format!("alerting:{id}");
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                if entry.workflow {
+                    let _ = engine.run_scheduled_workflow(&id, slot);
+                } else {
+                    let _ = engine.run_scheduled_monitor(&id, slot);
+                }
+            });
+            (key, job)
+        })
+        .collect();
+    run_bounded(hooks, jobs);
+    flush_dirty(engine);
+}
+
+#[cfg(not(any(feature = "all-plugins", feature = "plugin-alerting")))]
+pub(crate) fn run_due(_engine: &Arc<SingleNodeEngine>, _now_ms: u64) {}
+
+/// The slot of the schedule that is due and has not run yet, if any.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+fn due_slot(hooks: &JobHooks, entry: &quorix_plugins::ScheduleEntry, now_ms: u64) -> Option<u64> {
+    use quorix_plugins::Schedule;
+    match &entry.schedule {
+        Schedule::Period { .. } => {
+            let interval = entry.schedule.interval_ms().max(1000);
+            if now_ms < entry.anchor_ms {
+                return None;
+            }
+            let periods = (now_ms - entry.anchor_ms) / interval;
+            if periods == 0 {
+                return None;
+            }
+            let slot = entry.anchor_ms + periods * interval;
+            entry
+                .last_slot_ms
+                .is_none_or(|last| slot > last)
+                .then_some(slot)
+        }
+        Schedule::Cron {
+            expression,
+            timezone,
+        } => {
+            let zone = jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+            let minute = 60_000_u64;
+            let mut scanned = hooks
+                .cron_scanned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let from = entry
+                .last_slot_ms
+                .unwrap_or(entry.anchor_ms)
+                .max(entry.anchor_ms)
+                .max(now_ms.saturating_sub(CRON_LOOKBACK_MS))
+                .max(scanned.get(&entry.id).copied().unwrap_or(0));
+            let end = now_ms / minute * minute;
+            let mut at = from / minute * minute + minute;
+            let mut latest = None;
+            while at <= end {
+                if cron_matches_in(expression, &zone, at) {
+                    latest = Some(at);
+                }
+                at += minute;
+            }
+            if latest.is_none() {
+                scanned.insert(entry.id.clone(), end);
+            }
+            latest
+        }
+    }
+}
+
+/// Whether the cron expression matches the minute `epoch_ms` as seen in `zone`.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+fn cron_matches_in(expression: &str, zone: &jiff::tz::TimeZone, epoch_ms: u64) -> bool {
+    let Ok(millis) = i64::try_from(epoch_ms) else {
+        return false;
+    };
+    let Ok(stamp) = jiff::Timestamp::from_millisecond(millis) else {
+        return false;
+    };
+    let local = zone.to_datetime(stamp);
+    let Ok(as_utc) = jiff::tz::TimeZone::UTC.to_timestamp(local) else {
+        return false;
+    };
+    let Ok(local_ms) = u64::try_from(as_utc.as_millisecond()) else {
+        return false;
+    };
+    quorix_plugins::cron_matches_utc(expression, local_ms).unwrap_or(false)
+}
+
+/// Lock store that keeps only the latest slots, so manual executions never grow it without bound.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+struct BoundedLockStore {
+    clock: Arc<dyn QuorixClock>,
+    slots: Mutex<VecDeque<(String, u64, quorix_plugins::SlotLockRecord)>>,
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+impl BoundedLockStore {
+    fn new(clock: Arc<dyn QuorixClock>) -> Self {
+        Self {
+            clock,
+            slots: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+impl quorix_plugins::JobLockStore for BoundedLockStore {
+    fn try_acquire_slot(
+        &self,
+        job_id: &str,
+        scheduled_slot_ms: u64,
+        owner_node_id: &NodeId,
+        bucket_epoch: u64,
+    ) -> Result<quorix_plugins::SlotFenceGuard, quorix_plugins::FenceRejected> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, _, existing)) = slots
+            .iter()
+            .find(|(job, slot, _)| job == job_id && *slot == scheduled_slot_ms)
+        {
+            return Err(quorix_plugins::FenceRejected::AlreadyExecuted {
+                job_id: job_id.to_owned(),
+                scheduled_slot_ms,
+                existing_owner_node_id: existing.owner_node_id.clone(),
+                existing_bucket_epoch: existing.bucket_epoch,
+            });
+        }
+        let seq_no = slots
+            .iter()
+            .filter(|(job, _, _)| job == job_id)
+            .map(|(_, _, record)| record.seq_no)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let executed_at_ms = self.clock.now_unix_ms();
+        let record = quorix_plugins::SlotLockRecord {
+            owner_node_id: owner_node_id.clone(),
+            bucket_epoch,
+            seq_no,
+            executed_at_ms,
+        };
+        if slots.len() >= MAX_LOCK_SLOTS {
+            slots.pop_front();
+        }
+        slots.push_back((job_id.to_owned(), scheduled_slot_ms, record));
+        Ok(quorix_plugins::SlotFenceGuard {
+            job_id: job_id.to_owned(),
+            scheduled_slot_ms,
+            owner_node_id: owner_node_id.clone(),
+            bucket_epoch,
+            seq_no,
+            executed_at_ms,
+        })
+    }
+
+    fn get_slot(
+        &self,
+        job_id: &str,
+        scheduled_slot_ms: u64,
+    ) -> Option<quorix_plugins::SlotLockRecord> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(job, slot, _)| job == job_id && *slot == scheduled_slot_ms)
+            .map(|(_, _, record)| record.clone())
+    }
+
+    fn max_epoch_for_job(&self, job_id: &str) -> Option<u64> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(job, _, _)| job == job_id)
+            .map(|(_, _, record)| record.bucket_epoch)
+            .max()
+    }
+
+    fn recorded_slots(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// Sends the messages of actions through the notification channels of the node.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+struct ChannelSink {
+    store: Arc<quorix_plugins::NotificationConfigStore>,
+    dispatcher: Arc<quorix_plugins::NotificationDispatcher>,
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+impl quorix_plugins::NotificationSink for ChannelSink {
+    fn send(&self, payload: quorix_plugins::NotificationPayload) -> Result<(), String> {
+        use quorix_plugins::{DeliveryOutcome, NotificationMessage};
+        if payload.destination_id.is_empty() {
+            return Err("the action has no destination".to_owned());
+        }
+        match self.store.get(&payload.destination_id) {
+            None => {
+                return Err(format!(
+                    "Unable to find a Notification Channel or Destination config with id [{}]",
+                    payload.destination_id
+                ));
+            }
+            Some(config) if !config.is_enabled => {
+                return Err(format!(
+                    "notification channel [{}] is muted",
+                    payload.destination_id
+                ));
+            }
+            Some(_) => {}
+        }
+        let message = NotificationMessage::new(payload.subject, payload.message)
+            .with_idempotency_key(payload.idempotency_key);
+        match self
+            .dispatcher
+            .deliver_now(&payload.destination_id, &message)
+        {
+            DeliveryOutcome::Delivered { .. } => Ok(()),
+            DeliveryOutcome::DeadLettered(entry) => Err(entry.last_error),
+        }
+    }
+}
+
+/// Searches the real indices of the node for monitors.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+struct LiveBackend {
+    hooks: Weak<JobHooks>,
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+impl LiveBackend {
+    fn engine(&self) -> Result<Arc<SingleNodeEngine>, String> {
+        self.hooks
+            .upgrade()
+            .and_then(|hooks| hooks.engine())
+            .ok_or_else(|| "the node is shutting down".to_owned())
+    }
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+fn to_alert_json(value: &serde_json::Value) -> quorix_plugins::alerting::json::JsonValue {
+    quorix_plugins::alerting::json::parse_json(&value.to_string())
+        .unwrap_or(quorix_plugins::alerting::json::JsonValue::Null)
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+impl quorix_plugins::AlertingSearchBackend for LiveBackend {
+    fn search(
+        &self,
+        request: &quorix_plugins::SearchRequest,
+        sec: &SecurityContext,
+    ) -> quorix_plugins::SearchResult {
+        match self.search_raw(request, sec) {
+            Ok(response) => {
+                let mut result = quorix_plugins::SearchResult::default();
+                if let Some(hits) = response
+                    .get("hits")
+                    .and_then(|hits| hits.get("hits"))
+                    .and_then(|hits| hits.as_array())
+                {
+                    for hit in hits {
+                        result.hits.push(quorix_plugins::SearchHit {
+                            index: hit.get_str("_index").unwrap_or_default().to_owned(),
+                            id: hit.get_str("_id").unwrap_or_default().to_owned(),
+                            score: hit.get("_score").and_then(|s| s.as_f64()).unwrap_or(0.0),
+                            source: hit
+                                .get("_source")
+                                .cloned()
+                                .unwrap_or(quorix_plugins::alerting::json::JsonValue::Null),
+                        });
+                    }
+                }
+                result.total_hits = hits_total(&response);
+                result
+            }
+            Err(error) => quorix_plugins::SearchResult {
+                error: Some(error),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn search_raw(
+        &self,
+        request: &quorix_plugins::SearchRequest,
+        sec: &SecurityContext,
+    ) -> Result<quorix_plugins::alerting::json::JsonValue, String> {
+        let engine = self.engine()?;
+        let sec = job_security(&engine, sec);
+        let mut body = request.query.clone();
+        if body.get("query").is_none() && body.get("aggs").is_none() && body.get("size").is_none() {
+            let mut wrapped = quorix_plugins::alerting::json::JsonValue::object();
+            wrapped.insert("query", body);
+            wrapped.insert(
+                "size",
+                quorix_plugins::alerting::json::JsonValue::u64(request.size as u64),
+            );
+            body = wrapped;
+        }
+        let expression = request.indices.join(",");
+        let response = search_value(&engine, &expression, &body.to_json_string(), &sec)?;
+        Ok(to_alert_json(&response))
+    }
+
+    fn cluster_metrics(
+        &self,
+        input: &quorix_plugins::MonitorInput,
+        _sec: &SecurityContext,
+    ) -> Result<quorix_plugins::alerting::json::JsonValue, String> {
+        let quorix_plugins::MonitorInput::ClusterMetrics { api_type, .. } = input else {
+            return Err("not a cluster metrics input".to_owned());
+        };
+        if api_type != "CLUSTER_HEALTH" {
+            return Err(format!("the cluster API [{api_type}] is not available"));
+        }
+        let engine = self.engine()?;
+        let name = engine.metadata_store().current_state().cluster_name.clone();
+        let mut out = Vec::with_capacity(512);
+        crate::cluster_view::ClusterView::of(&engine)
+            .health(None)
+            .write_json(&mut out, &name, "cluster", false);
+        let text = String::from_utf8(out).map_err(|err| err.to_string())?;
+        quorix_plugins::alerting::json::parse_json(&text)
+    }
+
+    fn doc_level(
+        &self,
+        indices: &[String],
+        queries: &[quorix_plugins::DocQuery],
+        checkpoints: &BTreeMap<String, u64>,
+        sec: &SecurityContext,
+    ) -> Result<quorix_plugins::DocLevelRun, String> {
+        const PAGE: usize = 1000;
+        const MAX_INDICES: usize = 100;
+        let engine = self.engine()?;
+        let sec = job_security(&engine, sec);
+        let names = engine
+            .resolve_indices(Some(&indices.join(",")), false, true)
+            .map_err(|err| err.to_string())?;
+        let mut run = quorix_plugins::DocLevelRun {
+            matches: Vec::new(),
+            checkpoints: BTreeMap::new(),
+            truncated: names.len() > MAX_INDICES,
+        };
+        let mut by_doc: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for index in names.iter().take(MAX_INDICES) {
+            let top = search_value(
+                &engine,
+                index,
+                r#"{"size":1,"seq_no_primary_term":true,"_source":false,"sort":[{"_seq_no":"desc"}],"query":{"match_all":{}}}"#,
+                &sec,
+            )?;
+            let upper = top
+                .pointer("/hits/hits/0/_seq_no")
+                .and_then(serde_json::Value::as_u64);
+            let Some(next) = checkpoints.get(index).copied() else {
+                // First run: documents that exist now are not reported.
+                run.checkpoints
+                    .insert(index.clone(), upper.map_or(0, |u| u + 1));
+                continue;
+            };
+            let Some(upper) = upper.filter(|upper| *upper >= next) else {
+                run.checkpoints.insert(index.clone(), next);
+                continue;
+            };
+            let mut reached = upper + 1;
+            for query in queries {
+                let body = serde_json::json!({
+                    "size": PAGE,
+                    "seq_no_primary_term": true,
+                    "sort": [{"_seq_no": "asc"}],
+                    "query": {"bool": {
+                        "filter": [{"range": {"_seq_no": {"gte": next, "lte": upper}}}],
+                        "must": [{"query_string": {"query": query.query, "lenient": true}}],
+                    }},
+                });
+                let found = search_value(&engine, index, &body.to_string(), &sec)?;
+                let hits = found
+                    .pointer("/hits/hits")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                if hits.len() >= PAGE {
+                    run.truncated = true;
+                    let last = hits
+                        .last()
+                        .and_then(|hit| hit.get("_seq_no"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(upper);
+                    reached = reached.min(last + 1);
+                }
+                for hit in hits {
+                    let id = hit
+                        .get("_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let key = (index.clone(), id.clone());
+                    if let Some(&position) = by_doc.get(&key) {
+                        run.matches[position].query_ids.push(query.id.clone());
+                        continue;
+                    }
+                    by_doc.insert(key, run.matches.len());
+                    run.matches.push(quorix_plugins::DocMatch {
+                        index: index.clone(),
+                        id,
+                        source: hit.get("_source").map_or(
+                            quorix_plugins::alerting::json::JsonValue::Null,
+                            to_alert_json,
+                        ),
+                        query_ids: vec![query.id.clone()],
+                    });
+                }
+            }
+            run.checkpoints.insert(index.clone(), reached);
+        }
+        Ok(run)
+    }
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+fn hits_total(response: &quorix_plugins::alerting::json::JsonValue) -> u64 {
+    response
+        .get("hits")
+        .and_then(|hits| hits.get("total"))
+        .and_then(|total| total.get("value").or(Some(total)))
+        .and_then(quorix_plugins::alerting::json::JsonValue::as_u64)
+        .unwrap_or(0)
+}
+
+/// Painless conditions and Mustache templates of monitors.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+struct LiveScripts {
+    hooks: Weak<JobHooks>,
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+impl quorix_plugins::AlertingScriptHooks for LiveScripts {
+    fn condition(
+        &self,
+        source: &str,
+        ctx: &quorix_plugins::alerting::json::JsonValue,
+        params: Option<&quorix_plugins::alerting::json::JsonValue>,
+    ) -> Result<bool, String> {
+        use quorix_search::quorix_painless::{ScriptArena, ScriptContext, Tier0Inputs};
+        let engine = self
+            .hooks
+            .upgrade()
+            .and_then(|hooks| hooks.engine())
+            .ok_or_else(|| "the node is shutting down".to_owned())?;
+        let mut all = serde_json::Map::new();
+        if let Some(object) = ctx.as_object() {
+            for (key, value) in object {
+                all.insert(key.clone(), parse_serde(value));
+            }
+        }
+        if let Some(object) = params.and_then(|p| p.as_object()) {
+            for (key, value) in object {
+                all.insert(key.clone(), parse_serde(value));
+            }
+        }
+        let schema: String = all
+            .keys()
+            .map(|key| format!("{key}:object"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let trimmed = source.trim().trim_end_matches(';').trim();
+        let body = if trimmed.contains("return ") || trimmed.contains(';') || trimmed.contains('\n')
+        {
+            source.to_owned()
+        } else {
+            format!("return ({trimmed});")
+        };
+        let program = format!("def ctx = params.ctx;\n{body}");
+        let cache = engine.script_cache();
+        let lookup = cache
+            .get_or_compile(&program, ScriptContext::Field, &schema)
+            .map_err(|err| format!("{err:?}"))?;
+        let mut arena = ScriptArena::with_default_limits();
+        let params_def = json_to_def(&mut arena, &serde_json::Value::Object(all), 0)?;
+        let mut inputs = Tier0Inputs::new();
+        inputs.params = Some(params_def);
+        let output = lookup
+            .script
+            .execute(cache.slab_engine(), &mut arena, &inputs)
+            .map_err(|err| format!("{err:?}"))?;
+        output
+            .value
+            .as_bool()
+            .ok_or_else(|| "the condition script did not return a boolean".to_owned())
+    }
+
+    fn render(
+        &self,
+        template: &str,
+        ctx: &quorix_plugins::alerting::json::JsonValue,
+    ) -> Result<String, String> {
+        let compiled = crate::mustache::compile(template)?;
+        let serde_json::Value::Object(map) = parse_serde(ctx) else {
+            return compiled.render(&serde_json::Map::new(), crate::mustache::Encoder::Plain);
+        };
+        compiled.render(&map, crate::mustache::Encoder::Plain)
+    }
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+fn parse_serde(value: &quorix_plugins::alerting::json::JsonValue) -> serde_json::Value {
+    serde_json::from_str(&value.to_json_string()).unwrap_or(serde_json::Value::Null)
+}
+
+/// Depth of a document that is handed to a script.
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+const MAX_SCRIPT_DEPTH: usize = 32;
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+fn json_to_def(
+    arena: &mut quorix_search::quorix_painless::ScriptArena,
+    value: &serde_json::Value,
+    depth: usize,
+) -> Result<quorix_search::quorix_painless::DefValue, String> {
+    use quorix_search::quorix_painless::DefValue;
+    if depth > MAX_SCRIPT_DEPTH {
+        return Err("the document is nested too deep for a script".to_owned());
+    }
+    let failed = |err: quorix_search::quorix_painless::ScriptError| format!("{err:?}");
+    match value {
+        serde_json::Value::Null => Ok(DefValue::null()),
+        serde_json::Value::Bool(flag) => Ok(DefValue::from_bool(*flag)),
+        serde_json::Value::Number(number) => Ok(number.as_i64().map_or_else(
+            || DefValue::from_f64(number.as_f64().unwrap_or(0.0)),
+            DefValue::from_i64,
+        )),
+        serde_json::Value::String(text) => arena.alloc_str(text).map_err(failed),
+        serde_json::Value::Array(items) => {
+            let list = arena.alloc_list().map_err(failed)?;
+            let handle = list
+                .as_chunk_ref()
+                .ok_or_else(|| "script arena is full".to_owned())?;
+            for item in items {
+                let converted = json_to_def(arena, item, depth + 1)?;
+                arena.list_push(handle, converted).map_err(failed)?;
+            }
+            Ok(list)
+        }
+        serde_json::Value::Object(map) => {
+            let target = arena.alloc_map().map_err(failed)?;
+            let handle = target
+                .as_chunk_ref()
+                .ok_or_else(|| "script arena is full".to_owned())?;
+            for (key, item) in map {
+                let key_def = arena.alloc_str(key).map_err(failed)?;
+                let converted = json_to_def(arena, item, depth + 1)?;
+                arena
+                    .map_insert(handle, key_def, converted)
+                    .map_err(failed)?;
+            }
+            Ok(target)
+        }
+    }
+}

@@ -29,6 +29,10 @@ const JOBS: &[(&str, JobFn)] = &[
         any(feature = "all-plugins", feature = "plugin-rollups")
     ))]
     ("transform", crate::transform_runner::run_due),
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    ("alerting", crate::alerting_jobs::run_due),
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    ("anomaly-detection", crate::detector_jobs::run_due),
 ];
 
 /// Pause between two rounds.

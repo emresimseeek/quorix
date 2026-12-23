@@ -16,9 +16,13 @@ use super::monitor::{
     CompositeCondition, Monitor, MonitorType, Trigger, TriggerCondition, TriggerMetric, Workflow,
     build_context, evaluate_condition, render_mustache,
 };
+use super::real::{DocQuery, TriggerKind};
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore, SlotFenceGuard};
 
+mod real_eval;
 mod state;
+
+pub use real_eval::{AlertingScriptHooks, RunInfo, ScheduleEntry};
 
 /// Alert lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +83,8 @@ pub struct Finding {
     pub document: JsonValue,
     /// Finding timestamp in Unix epoch milliseconds.
     pub timestamp_ms: u64,
+    /// Queries of a document-level monitor that the document matched.
+    pub queries: Vec<DocQuery>,
 }
 
 impl Finding {
@@ -117,6 +123,8 @@ pub struct ActionExecutionResult {
     pub error: Option<String>,
     /// Attempt timestamp in Unix epoch milliseconds.
     pub executed_at_ms: u64,
+    /// How often the action was throttled since it ran last.
+    pub throttled_count: u64,
 }
 
 impl ActionExecutionResult {
@@ -182,6 +190,14 @@ pub struct Alert {
     pub creator_username: Option<String>,
     /// Related finding identifiers.
     pub finding_ids: Vec<String>,
+    /// Whether the alert belongs to a trigger written in the format of OpenSearch.
+    pub real: bool,
+    /// Version of the monitor when the alert was created.
+    pub monitor_version: u64,
+    /// Identifiers of the documents that caused the alert.
+    pub related_doc_ids: Vec<String>,
+    /// The bucket that caused a bucket-level alert, as OpenSearch shows it.
+    pub agg_content: Option<JsonValue>,
 }
 
 impl Alert {
@@ -552,12 +568,48 @@ pub struct MonitorRunReport {
     pub search_results: Vec<SearchResult>,
     /// Evaluation error when present.
     pub error: Option<String>,
+    /// Responses of the inputs of a monitor in the format of OpenSearch.
+    pub raw_results: Vec<JsonValue>,
+    /// What each trigger came to.
+    pub outcomes: Vec<TriggerOutcome>,
+    /// Name of the monitor or workflow.
+    pub monitor_name: String,
+    /// Start of the period the run looked at.
+    pub period_start_ms: u64,
+    /// End of the period the run looked at.
+    pub period_end_ms: u64,
+    /// Whether the monitor was written in the format of OpenSearch.
+    pub real: bool,
+    /// What each action came to in this run.
+    pub action_runs: Vec<ActionRun>,
+}
+
+/// What one action came to in a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionRun {
+    /// Trigger the action belongs to.
+    pub trigger_id: String,
+    /// Action identifier.
+    pub action_id: String,
+    /// Action name.
+    pub action_name: String,
+    /// Rendered subject and message when the action was sent.
+    pub output: Option<(String, String)>,
+    /// Whether throttling suppressed the action.
+    pub throttled: bool,
+    /// Time of the attempt in Unix epoch milliseconds.
+    pub executed_at_ms: u64,
+    /// Why the action failed.
+    pub error: Option<String>,
 }
 
 impl MonitorRunReport {
     /// Serializes this report into JSON.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
+        if self.real {
+            return self.to_real_json();
+        }
         let mut obj = JsonValue::object();
         obj.insert("monitor_id", JsonValue::string(&self.monitor_id));
         if let Some(workflow_id) = &self.workflow_id {
@@ -603,6 +655,7 @@ impl MonitorRunReport {
 
 /// Outcome of a CAS-fenced monitor run.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MonitorRunOutcome {
     /// Slot fence acquired and the monitor ran exactly once.
     Fenced {
@@ -630,6 +683,7 @@ impl MonitorRunOutcome {
 
 /// Outcome of a CAS-fenced workflow run.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum WorkflowRunOutcome {
     /// Slot fence acquired and the workflow ran exactly once.
     Fenced {
@@ -662,9 +716,10 @@ struct TriggerFire {
     finding_ids: Vec<String>,
     bucket: Option<JsonValue>,
     document: Option<JsonValue>,
+    related_doc_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Evaluation {
     search_results: Vec<SearchResult>,
     fires: Vec<TriggerFire>,
@@ -672,6 +727,39 @@ struct Evaluation {
     error: Option<String>,
     period_start_ms: u64,
     period_end_ms: u64,
+    raw_results: Vec<JsonValue>,
+    outcomes: Vec<TriggerOutcome>,
+    checkpoints: Option<BTreeMap<String, u64>>,
+}
+
+/// What one trigger came to in one run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerOutcome {
+    /// Trigger identifier.
+    pub id: String,
+    /// Trigger name.
+    pub name: String,
+    /// Whether the condition held.
+    pub triggered: bool,
+    /// Keys of the buckets, or documents, that triggered.
+    pub keys: Vec<String>,
+    /// Reason the condition could not be evaluated.
+    pub error: Option<String>,
+    /// The buckets that triggered, for a bucket-level trigger.
+    pub agg: Option<AggOutcome>,
+    /// Whether the trigger belongs to a document-level monitor.
+    pub document_level: bool,
+}
+
+/// The buckets that a bucket-level trigger selected.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AggOutcome {
+    /// Path of the buckets in the aggregations.
+    pub parent_bucket_path: String,
+    /// Positions of the selected buckets.
+    pub indices: Vec<usize>,
+    /// Key and content of each selected bucket.
+    pub contents: Vec<(String, JsonValue)>,
 }
 
 struct NotificationJob {
@@ -689,6 +777,10 @@ struct CommitTarget<'a> {
     workflow_id: Option<&'a str>,
     workflow_name: Option<&'a str>,
     creator_username: Option<&'a str>,
+    version: u64,
+    keep_unfired: bool,
+    real: bool,
+    runs_key: &'a str,
 }
 
 #[derive(Default)]
@@ -701,6 +793,7 @@ struct AlertingState {
     alerts: Vec<Alert>,
     findings: Vec<Finding>,
     action_last_notification: BTreeMap<(String, String), u64>,
+    runs: BTreeMap<String, RunInfo>,
     next_id: u64,
     next_alert_seq: u64,
 }
@@ -736,6 +829,7 @@ pub struct AlertingEngine {
     clock: Arc<dyn QuorixClock>,
     sink: Arc<dyn NotificationSink>,
     bucket_epoch: AtomicU64,
+    hooks: std::sync::RwLock<Option<Arc<dyn AlertingScriptHooks>>>,
     state: Mutex<AlertingState>,
 }
 
@@ -769,6 +863,7 @@ impl AlertingEngine {
             clock,
             sink,
             bucket_epoch: AtomicU64::new(0),
+            hooks: std::sync::RwLock::new(None),
             state: Mutex::new(AlertingState::default()),
         }
     }
@@ -876,6 +971,13 @@ impl AlertingEngine {
         let id = match id_hint.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => id.to_owned(),
             None if !monitor.id.trim().is_empty() => monitor.id.clone(),
+            None if monitor.real.is_some() => {
+                state.next_id = state.next_id.saturating_add(1);
+                super::real::generated_id(&format!(
+                    "monitor:{}:{now}:{}",
+                    monitor.name, state.next_id
+                ))
+            }
             None => state.allocate_id("monitor"),
         };
         monitor.id = id.clone();
@@ -897,6 +999,12 @@ impl AlertingEngine {
                 )?;
                 monitor.seq_no = existing.seq_no.saturating_add(1);
                 monitor.primary_term = existing.primary_term.max(1);
+                if existing.enabled
+                    && monitor.enabled
+                    && let (Some(new), Some(old)) = (monitor.real.as_mut(), existing.real.as_ref())
+                {
+                    new.enabled_time_ms = old.enabled_time_ms;
+                }
             }
             None => {
                 monitor.seq_no = 0;
@@ -947,6 +1055,7 @@ impl AlertingEngine {
             if_primary_term,
         )?;
         state.monitors.remove(id);
+        state.runs.remove(id);
         for alert in &mut state.alerts {
             if alert.monitor_id == id && alert.workflow_id.is_none() {
                 alert.state = AlertState::Deleted;
@@ -960,6 +1069,8 @@ impl AlertingEngine {
         let mut state = self.lock_state();
         let count = state.monitors.len();
         state.monitors.clear();
+        let state = &mut *state;
+        state.runs.retain(|id, _| state.workflows.contains_key(id));
         count
     }
 
@@ -1002,6 +1113,13 @@ impl AlertingEngine {
         let id = match id_hint.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => id.to_owned(),
             None if !workflow.id.trim().is_empty() => workflow.id.clone(),
+            None if workflow.real_body.is_some() => {
+                state.next_id = state.next_id.saturating_add(1);
+                super::real::generated_id(&format!(
+                    "workflow:{}:{now}:{}",
+                    workflow.name, state.next_id
+                ))
+            }
             None => state.allocate_id("workflow"),
         };
         workflow.id = id.clone();
@@ -1023,6 +1141,14 @@ impl AlertingEngine {
                 )?;
                 workflow.seq_no = existing.seq_no.saturating_add(1);
                 workflow.primary_term = existing.primary_term.max(1);
+                if existing.enabled && workflow.enabled {
+                    workflow.enabled_time_ms = existing.enabled_time_ms;
+                }
+            }
+            None if workflow.real_body.is_some() => {
+                workflow.seq_no = 0;
+                workflow.primary_term = 1;
+                workflow.enabled_time_ms = now;
             }
             None => {
                 workflow.seq_no = 0;
@@ -1073,6 +1199,7 @@ impl AlertingEngine {
             if_primary_term,
         )?;
         state.workflows.remove(id);
+        state.runs.remove(id);
         for alert in &mut state.alerts {
             if alert.workflow_id.as_deref() == Some(id) {
                 alert.state = AlertState::Deleted;
@@ -1086,6 +1213,8 @@ impl AlertingEngine {
         let mut state = self.lock_state();
         let count = state.workflows.len();
         state.workflows.clear();
+        let state = &mut *state;
+        state.runs.retain(|id, _| state.monitors.contains_key(id));
         count
     }
 
@@ -1238,7 +1367,7 @@ impl AlertingEngine {
             .alerts
             .iter()
             .filter(|alert| {
-                alert.workflow_id.is_none()
+                (alert.workflow_id.is_none() || alert.real)
                     && monitor_id.is_none_or(|id| alert.monitor_id == id)
                     && state_filter.is_none_or(|filter| alert.state == filter)
             })
@@ -1371,6 +1500,12 @@ impl AlertingEngine {
             workflow_id: None,
             workflow_name: None,
             creator_username: Some(monitor.creator.principal.username.as_str()),
+            version: monitor.seq_no + 1,
+            keep_unfired: monitor.real.as_ref().is_some_and(|real| {
+                matches!(real.input, super::real::MonitorInput::DocLevel { .. })
+            }),
+            real: monitor.real.is_some(),
+            runs_key: &monitor.id,
         };
         let report =
             self.commit_evaluation(&target, &monitor.triggers, eval, scheduled_slot_ms, now);
@@ -1433,6 +1568,10 @@ impl AlertingEngine {
             workflow_id: Some(&workflow.id),
             workflow_name: Some(&workflow.name),
             creator_username: Some(workflow.creator.principal.username.as_str()),
+            version: workflow.seq_no + 1,
+            keep_unfired: false,
+            real: workflow.real_body.is_some(),
+            runs_key: &workflow.id,
         };
         let report =
             self.commit_evaluation(&target, &workflow.triggers, eval, scheduled_slot_ms, now);
@@ -1477,7 +1616,11 @@ impl AlertingEngine {
                 error: Some("composite monitor recursion depth exceeded".to_owned()),
                 period_start_ms,
                 period_end_ms,
+                ..Default::default()
             };
+        }
+        if monitor.real.is_some() && monitor.monitor_type != MonitorType::Composite {
+            return self.evaluate_real(monitor, now_ms);
         }
         if monitor.monitor_type == MonitorType::Composite {
             return self.evaluate_delegates_and_triggers(
@@ -1510,6 +1653,7 @@ impl AlertingEngine {
                 error: Some(error),
                 period_start_ms,
                 period_end_ms,
+                ..Default::default()
             };
         }
         let result_json = result.to_json();
@@ -1539,6 +1683,7 @@ impl AlertingEngine {
                             finding_ids: Vec::new(),
                             bucket: None,
                             document: None,
+                            related_doc_ids: Vec::new(),
                         });
                     }
                 }
@@ -1572,6 +1717,7 @@ impl AlertingEngine {
                                 finding_ids: Vec::new(),
                                 bucket: Some(bucket_json.clone()),
                                 document: None,
+                                related_doc_ids: Vec::new(),
                             });
                         }
                     }
@@ -1587,6 +1733,7 @@ impl AlertingEngine {
                         doc_id: hit.id.clone(),
                         document: hit.source.clone(),
                         timestamp_ms: now_ms,
+                        queries: Vec::new(),
                     };
                     findings.push(finding.clone());
                     let mut document = JsonValue::object();
@@ -1615,6 +1762,7 @@ impl AlertingEngine {
                                 finding_ids: vec![finding.id.clone()],
                                 bucket: None,
                                 document: Some(document.clone()),
+                                related_doc_ids: vec![hit.id.clone()],
                             });
                         }
                     }
@@ -1629,6 +1777,7 @@ impl AlertingEngine {
             error: None,
             period_start_ms,
             period_end_ms,
+            ..Default::default()
         }
     }
 
@@ -1652,6 +1801,7 @@ impl AlertingEngine {
                 error: Some("composite entity requires delegate monitors".to_owned()),
                 period_start_ms,
                 period_end_ms,
+                ..Default::default()
             };
         }
         let delegates: Vec<Option<Monitor>> = {
@@ -1663,6 +1813,8 @@ impl AlertingEngine {
         };
         let mut search_results = Vec::new();
         let mut findings = Vec::new();
+        let mut raw_results = Vec::new();
+        let mut fired_ids = BTreeSet::new();
         let mut fired_flags = Vec::with_capacity(delegates.len());
         for (delegate_id, delegate) in delegate_monitor_ids.iter().zip(delegates) {
             let Some(delegate) = delegate else {
@@ -1673,6 +1825,7 @@ impl AlertingEngine {
                     error: Some(format!("delegate monitor [{delegate_id}] not found")),
                     period_start_ms,
                     period_end_ms,
+                    ..Default::default()
                 };
             };
             let eval = self.evaluate_monitor(&delegate, period_end_ms, depth + 1);
@@ -1684,10 +1837,15 @@ impl AlertingEngine {
                     error: Some(error),
                     period_start_ms,
                     period_end_ms,
+                    ..Default::default()
                 };
             }
             fired_flags.push(!eval.fires.is_empty());
+            if !eval.fires.is_empty() {
+                fired_ids.insert(delegate_id.clone());
+            }
             search_results.extend(eval.search_results);
+            raw_results.extend(eval.raw_results);
             findings.extend(eval.findings);
         }
         let condition_met = match condition {
@@ -1705,8 +1863,53 @@ impl AlertingEngine {
         let findings_count = findings.len() as u64;
         let finding_ids: Vec<String> = findings.iter().map(|finding| finding.id.clone()).collect();
         let mut fires = Vec::new();
-        if condition_met {
+        let mut outcomes = Vec::new();
+        {
             for trigger in triggers {
+                if trigger.kind == TriggerKind::Chained {
+                    let source = match &trigger.condition {
+                        TriggerCondition::PainlessExpression { source } => source.as_str(),
+                        TriggerCondition::Threshold { .. } => "",
+                    };
+                    let selected =
+                        |key: &str, value: &str| key == "id" && fired_ids.contains(value);
+                    let selector = super::real::eval_selector(source, "monitor", &selected);
+                    outcomes.push(TriggerOutcome {
+                        id: trigger.id.clone(),
+                        name: trigger.name.clone(),
+                        triggered: matches!(selector, Ok(true)),
+                        keys: Vec::new(),
+                        error: selector.as_ref().err().cloned(),
+                        agg: None,
+                        document_level: false,
+                    });
+                    match selector {
+                        Ok(true) => fires.push(TriggerFire {
+                            trigger: trigger.clone(),
+                            bucket_key: None,
+                            finding_ids: finding_ids.clone(),
+                            bucket: None,
+                            document: None,
+                            related_doc_ids: Vec::new(),
+                        }),
+                        Ok(false) => {}
+                        Err(error) => {
+                            return Evaluation {
+                                search_results,
+                                raw_results,
+                                findings,
+                                error: Some(format!("trigger [{}]: {error}", trigger.name)),
+                                period_start_ms,
+                                period_end_ms,
+                                ..Default::default()
+                            };
+                        }
+                    }
+                    continue;
+                }
+                if !condition_met {
+                    continue;
+                }
                 let context = build_context(
                     id,
                     name,
@@ -1732,6 +1935,7 @@ impl AlertingEngine {
                         finding_ids: finding_ids.clone(),
                         bucket: None,
                         document: None,
+                        related_doc_ids: Vec::new(),
                     });
                 }
             }
@@ -1743,6 +1947,9 @@ impl AlertingEngine {
             error: None,
             period_start_ms,
             period_end_ms,
+            raw_results,
+            outcomes,
+            ..Default::default()
         }
     }
 
@@ -1769,11 +1976,15 @@ impl AlertingEngine {
         scheduled_slot_ms: u64,
         now_ms: u64,
     ) -> MonitorRunReport {
-        let result_jsons: Vec<JsonValue> = eval
-            .search_results
-            .iter()
-            .map(SearchResult::to_json)
-            .collect();
+        let hooks = self.hooks();
+        let result_jsons: Vec<JsonValue> = if eval.raw_results.is_empty() {
+            eval.search_results
+                .iter()
+                .map(SearchResult::to_json)
+                .collect()
+        } else {
+            eval.raw_results.clone()
+        };
         let mut report = MonitorRunReport {
             monitor_id: target.id.to_owned(),
             workflow_id: target.workflow_id.map(str::to_owned),
@@ -1788,10 +1999,20 @@ impl AlertingEngine {
             notifications_suppressed: 0,
             search_results: eval.search_results.clone(),
             error: eval.error.clone(),
+            raw_results: eval.raw_results.clone(),
+            outcomes: eval.outcomes.clone(),
+            monitor_name: target.name.to_owned(),
+            period_start_ms: eval.period_start_ms,
+            period_end_ms: eval.period_end_ms,
+            real: target.real,
+            action_runs: Vec::new(),
         };
 
         if let Some(error) = &eval.error {
             let mut state = self.lock_state();
+            let run = state.runs.entry(target.runs_key.to_owned()).or_default();
+            run.last_run_ms = now_ms;
+            run.last_error = Some(error.clone());
             for alert in &mut state.alerts {
                 if alert_target_matches(alert, target)
                     && matches!(alert.state, AlertState::Active | AlertState::Acknowledged)
@@ -1800,6 +2021,47 @@ impl AlertingEngine {
                     alert.error = Some(error.clone());
                     report.alerts_error += 1;
                 }
+            }
+            // A monitor in the format of OpenSearch shows a failed run as an alert in error.
+            for trigger in triggers.iter().filter(|trigger| trigger.raw.is_some()) {
+                let known = state.alerts.iter().any(|alert| {
+                    alert_target_matches(alert, target)
+                        && alert.trigger_id == trigger.id
+                        && alert.state == AlertState::Error
+                });
+                if known {
+                    continue;
+                }
+                state.next_alert_seq = state.next_alert_seq.saturating_add(1);
+                let id = super::real::generated_id(&format!(
+                    "alert:{}:{}:{}",
+                    state.next_alert_seq, target.id, now_ms
+                ));
+                state.alerts.push(Alert {
+                    id,
+                    monitor_id: target.id.to_owned(),
+                    monitor_name: target.name.to_owned(),
+                    workflow_id: target.workflow_id.map(str::to_owned),
+                    workflow_name: target.workflow_name.map(str::to_owned),
+                    trigger_id: trigger.id.clone(),
+                    trigger_name: trigger.name.clone(),
+                    bucket_key: None,
+                    state: AlertState::Error,
+                    severity: trigger.severity,
+                    start_time: now_ms,
+                    last_notification_time: None,
+                    acknowledged_time: None,
+                    end_time: None,
+                    error: Some(error.clone()),
+                    action_execution_results: Vec::new(),
+                    creator_username: target.creator_username.map(str::to_owned),
+                    finding_ids: Vec::new(),
+                    real: true,
+                    monitor_version: target.version,
+                    related_doc_ids: Vec::new(),
+                    agg_content: None,
+                });
+                report.alerts_error += 1;
             }
             return report;
         }
@@ -1818,6 +2080,12 @@ impl AlertingEngine {
                 }
             }
             report.findings_recorded = eval.findings.len();
+            let run = state.runs.entry(target.runs_key.to_owned()).or_default();
+            run.last_run_ms = now_ms;
+            run.last_error = None;
+            if let Some(checkpoints) = &eval.checkpoints {
+                run.checkpoints.clone_from(checkpoints);
+            }
         }
 
         let fired_keys: BTreeSet<(String, Option<String>)> = eval
@@ -1830,10 +2098,15 @@ impl AlertingEngine {
             let mut state = self.lock_state();
             for alert in &mut state.alerts {
                 if alert_target_matches(alert, target)
-                    && matches!(alert.state, AlertState::Active | AlertState::Acknowledged)
+                    && (alert.state == AlertState::Error
+                        || (!target.keep_unfired
+                            && matches!(
+                                alert.state,
+                                AlertState::Active | AlertState::Acknowledged
+                            )))
                 {
                     let key = (alert.trigger_id.clone(), alert.bucket_key.clone());
-                    if !fired_keys.contains(&key) {
+                    if alert.state == AlertState::Error || !fired_keys.contains(&key) {
                         alert.state = AlertState::Completed;
                         alert.end_time = Some(now_ms);
                         report.alerts_completed += 1;
@@ -1845,6 +2118,7 @@ impl AlertingEngine {
                 if !triggers.iter().any(|candidate| candidate.id == trigger.id) {
                     continue;
                 }
+                let created_marker = report.alerts_created;
                 let existing_index = state.alerts.iter().position(|alert| {
                     alert_target_matches(alert, target)
                         && alert.trigger_id == trigger.id
@@ -1867,7 +2141,14 @@ impl AlertingEngine {
                     }
                     None => {
                         state.next_alert_seq = state.next_alert_seq.saturating_add(1);
-                        let alert_id = format!("alert-{:06}", state.next_alert_seq);
+                        let alert_id = if trigger.raw.is_some() {
+                            super::real::generated_id(&format!(
+                                "alert:{}:{}:{}",
+                                state.next_alert_seq, target.id, now_ms
+                            ))
+                        } else {
+                            format!("alert-{:06}", state.next_alert_seq)
+                        };
                         let alert = Alert {
                             id: alert_id,
                             monitor_id: target.id.to_owned(),
@@ -1887,6 +2168,11 @@ impl AlertingEngine {
                             action_execution_results: Vec::new(),
                             creator_username: target.creator_username.map(str::to_owned),
                             finding_ids: fire.finding_ids.clone(),
+                            real: trigger.raw.is_some(),
+                            monitor_version: target.version,
+                            related_doc_ids: fire.related_doc_ids.clone(),
+                            agg_content: (trigger.raw.is_some() && fire.bucket.is_some())
+                                .then(|| real_eval::agg_content(trigger, fire.bucket.as_ref())),
                         };
                         state.alerts.push(alert);
                         report.alerts_created += 1;
@@ -1894,9 +2180,14 @@ impl AlertingEngine {
                     }
                 };
                 report.alerts_fired += 1;
+                let created_before = created_marker;
                 let alert_id = state.alerts[alert_index].id.clone();
-                let alert_json = state.alerts[alert_index].to_json();
-                let context = build_context(
+                let alert_json = if trigger.raw.is_some() {
+                    state.alerts[alert_index].to_real_json()
+                } else {
+                    state.alerts[alert_index].to_json()
+                };
+                let mut context = build_context(
                     target.id,
                     target.name,
                     target.monitor_type,
@@ -1908,7 +2199,19 @@ impl AlertingEngine {
                     fire.document.as_ref(),
                     Some(&alert_json),
                 );
+                if trigger.raw.is_some() {
+                    real_eval::extend_context(
+                        &mut context,
+                        &alert_json,
+                        report.alerts_created > created_before,
+                    );
+                }
+                let silenced = trigger.raw.is_some()
+                    && state.alerts[alert_index].state == AlertState::Acknowledged;
                 for action in &trigger.actions {
+                    if silenced {
+                        break;
+                    }
                     let key =
                         idempotency_key(target.id, &trigger.id, &action.id, scheduled_slot_ms);
                     let window = action.throttle_window_ms();
@@ -1921,21 +2224,35 @@ impl AlertingEngine {
                         && last.is_some_and(|last_ms| now_ms.saturating_sub(last_ms) < window);
                     if throttled {
                         report.notifications_suppressed += 1;
-                        state.alerts[alert_index].action_execution_results.push(
-                            ActionExecutionResult {
-                                action_id: action.id.clone(),
-                                action_name: action.name.clone(),
-                                destination_id: action.destination_id.clone(),
-                                idempotency_key: Some(key),
-                                throttled: true,
-                                success: false,
-                                error: None,
-                                executed_at_ms: now_ms,
-                            },
-                        );
+                        report.action_runs.push(ActionRun {
+                            trigger_id: trigger.id.clone(),
+                            action_id: action.id.clone(),
+                            action_name: action.name.clone(),
+                            output: None,
+                            throttled: true,
+                            executed_at_ms: now_ms,
+                            error: None,
+                        });
+                        state.alerts[alert_index].record_result(ActionExecutionResult {
+                            action_id: action.id.clone(),
+                            action_name: action.name.clone(),
+                            destination_id: action.destination_id.clone(),
+                            idempotency_key: Some(key),
+                            throttled: true,
+                            success: false,
+                            error: None,
+                            executed_at_ms: now_ms,
+                            throttled_count: 1,
+                        });
                     } else {
-                        let subject = render_mustache(&action.subject_template, &context);
-                        let message = render_mustache(&action.message_template, &context);
+                        let render = |template: &str| match &hooks {
+                            Some(hooks) if trigger.raw.is_some() => hooks
+                                .render(template, &context)
+                                .unwrap_or_else(|reason| format!("[template error: {reason}]")),
+                            _ => render_mustache(template, &context),
+                        };
+                        let subject = render(&action.subject_template);
+                        let message = render(&action.message_template);
                         state
                             .action_last_notification
                             .insert((alert_id.clone(), action.id.clone()), now_ms);
@@ -1966,6 +2283,17 @@ impl AlertingEngine {
 
         for job in notification_jobs {
             let outcome = self.sink.send(job.payload.clone());
+            report.action_runs.push(ActionRun {
+                trigger_id: job.payload.trigger_id.clone(),
+                action_id: job.action_id.clone(),
+                action_name: job.action_name.clone(),
+                output: outcome
+                    .is_ok()
+                    .then(|| (job.payload.subject.clone(), job.payload.message.clone())),
+                throttled: false,
+                executed_at_ms: now_ms,
+                error: outcome.as_ref().err().cloned(),
+            });
             let result = match outcome {
                 Ok(()) => {
                     report.notifications_sent += 1;
@@ -1978,6 +2306,7 @@ impl AlertingEngine {
                         success: true,
                         error: None,
                         executed_at_ms: now_ms,
+                        throttled_count: 0,
                     }
                 }
                 Err(error) => ActionExecutionResult {
@@ -1989,17 +2318,24 @@ impl AlertingEngine {
                     success: false,
                     error: Some(error),
                     executed_at_ms: now_ms,
+                    throttled_count: 0,
                 },
             };
             let mut state = self.lock_state();
+            if !result.success && result.error.is_some() {
+                state
+                    .action_last_notification
+                    .remove(&(job.alert_id.clone(), result.action_id.clone()));
+            }
             if let Some(alert) = state
                 .alerts
                 .iter_mut()
                 .find(|alert| alert.id == job.alert_id)
             {
-                alert.action_execution_results.push(result);
+                alert.record_result(result);
             }
         }
+        self.prune_history();
         report
     }
 

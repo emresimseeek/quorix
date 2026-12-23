@@ -111,6 +111,18 @@ fn detector_json(detector: &AnomalyDetector) -> AdJson {
     obj.insert("seq_no", AdJson::u64(detector.seq_no));
     obj.insert("primary_term", AdJson::u64(detector.primary_term));
     obj.insert("running", AdJson::Bool(detector.running));
+    if let Some(filter) = &detector.filter_query {
+        obj.insert("filter_query", filter.clone());
+    }
+    if let Some(enabled) = detector.enabled_time_ms {
+        obj.insert("enabled_time_ms", AdJson::u64(enabled));
+    }
+    if let Some(creator) = &detector.creator {
+        obj.insert(
+            "creator",
+            AdJson::string(crate::creator_state::creator_to_text(creator)),
+        );
+    }
     obj
 }
 
@@ -141,6 +153,7 @@ fn detector_from_json(value: &AdJson) -> Result<AnomalyDetector, String> {
                 .and_then(AdJson::as_bool)
                 .unwrap_or(true),
             field: item.get_str("field").unwrap_or_default().to_owned(),
+            aggregation_query: item.get("aggregation_query").cloned(),
         });
     }
     Ok(AnomalyDetector {
@@ -166,6 +179,11 @@ fn detector_from_json(value: &AdJson) -> Result<AnomalyDetector, String> {
             .get("running")
             .and_then(AdJson::as_bool)
             .unwrap_or(false),
+        filter_query: value.get("filter_query").cloned(),
+        enabled_time_ms: value.get("enabled_time_ms").and_then(AdJson::as_u64),
+        creator: value
+            .get_str("creator")
+            .and_then(|text| crate::creator_state::creator_from_text(text).ok()),
     })
 }
 
@@ -195,6 +213,7 @@ fn task_from_json(value: &AdJson) -> Result<AdTask, String> {
             .get("results_written")
             .and_then(AdJson::as_u64)
             .unwrap_or(0),
+        current_piece_ms: value.get("current_piece").and_then(AdJson::as_u64),
         error: value.get_str("error").map(str::to_owned),
     })
 }
@@ -278,7 +297,11 @@ impl AdEngine {
                 );
                 (
                     detector.detector_id.clone(),
-                    DetectorState { detector, cache },
+                    DetectorState {
+                        detector,
+                        cache,
+                        last_window_end_ms: None,
+                    },
                 )
             })
             .collect();

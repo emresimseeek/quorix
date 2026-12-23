@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use quorix_common::SecurityContext;
 
 use super::json::{JsonValue, parse_json};
+use super::real::{
+    BucketSpec, RealMonitor, Schedule, TriggerKind, parse_monitor, parse_trigger, render_monitor,
+};
 
 /// Default schedule interval used when a monitor omits an explicit schedule.
 pub const DEFAULT_SCHEDULE_INTERVAL_MS: u64 = 60_000;
@@ -32,7 +35,7 @@ impl MonitorType {
         match self {
             Self::QueryLevel => "query_level_monitor",
             Self::BucketLevel => "bucket_level_monitor",
-            Self::DocumentLevel => "document_level_monitor",
+            Self::DocumentLevel => "doc_level_monitor",
             Self::Composite => "composite_monitor",
         }
     }
@@ -43,7 +46,9 @@ impl MonitorType {
         match value.trim().to_ascii_lowercase().as_str() {
             "query_level_monitor" | "query_level" | "query" => Some(Self::QueryLevel),
             "bucket_level_monitor" | "bucket_level" | "bucket" => Some(Self::BucketLevel),
-            "document_level_monitor" | "document_level" | "document" => Some(Self::DocumentLevel),
+            "doc_level_monitor" | "document_level_monitor" | "document_level" | "document" => {
+                Some(Self::DocumentLevel)
+            }
             "composite_monitor" | "composite" | "workflow" => Some(Self::Composite),
             _ => None,
         }
@@ -240,6 +245,12 @@ pub struct Trigger {
     pub condition: TriggerCondition,
     /// Actions fired when the predicate matches.
     pub actions: Vec<Action>,
+    /// Kind of the trigger.
+    pub kind: TriggerKind,
+    /// Condition of a bucket-level trigger.
+    pub bucket: Option<BucketSpec>,
+    /// Stored document of a trigger in the format of OpenSearch.
+    pub raw: Option<JsonValue>,
 }
 
 impl Trigger {
@@ -256,6 +267,9 @@ impl Trigger {
                 value: 0.0,
             },
             actions: Vec::new(),
+            kind: TriggerKind::Query,
+            bucket: None,
+            raw: None,
         }
     }
 }
@@ -273,6 +287,10 @@ pub struct Monitor {
     pub enabled: bool,
     /// Schedule interval in milliseconds.
     pub schedule_interval_ms: u64,
+    /// When the monitor runs.
+    pub schedule: Schedule,
+    /// The monitor document in the format of OpenSearch, when it was written in that format.
+    pub real: Option<RealMonitor>,
     /// Index patterns searched by the monitor.
     pub indices: Vec<String>,
     /// Query DSL request body (`match_all` when omitted).
@@ -310,6 +328,11 @@ impl Monitor {
             monitor_type,
             enabled: true,
             schedule_interval_ms: DEFAULT_SCHEDULE_INTERVAL_MS,
+            schedule: Schedule::Period {
+                interval: 1,
+                unit: "MINUTES".to_owned(),
+            },
+            real: None,
             indices: vec!["*".to_owned()],
             query: match_all_query(),
             bucket_field: None,
@@ -338,10 +361,16 @@ impl Monitor {
         if self.schedule_interval_ms == 0 {
             return Err("schedule_interval_ms must be greater than zero".to_owned());
         }
-        if self.monitor_type == MonitorType::BucketLevel && self.bucket_field.is_none() {
+        if self.monitor_type == MonitorType::BucketLevel
+            && self.bucket_field.is_none()
+            && self.real.is_none()
+        {
             return Err("bucket_level monitors require a bucket_field".to_owned());
         }
-        if self.monitor_type == MonitorType::Composite && self.delegate_monitor_ids.is_empty() {
+        if self.monitor_type == MonitorType::Composite
+            && self.delegate_monitor_ids.is_empty()
+            && self.real.is_none()
+        {
             return Err("composite monitors require at least one delegate monitor id".to_owned());
         }
         for trigger in &self.triggers {
@@ -396,6 +425,30 @@ impl Monitor {
             None => MonitorType::QueryLevel,
         };
 
+        if source.get("inputs").and_then(JsonValue::as_array).is_some() {
+            let seed = format!("{id}:{name}:{now_ms}");
+            let parsed = parse_monitor(source, monitor_type, &seed, now_ms, None)?;
+            let monitor = Self {
+                id,
+                name,
+                monitor_type,
+                enabled: parsed.enabled,
+                schedule_interval_ms: parsed.schedule.interval_ms(),
+                schedule: parsed.schedule,
+                real: Some(parsed.real),
+                indices: parsed.indices,
+                query: parsed.query,
+                bucket_field: None,
+                triggers: parsed.triggers,
+                delegate_monitor_ids: Vec::new(),
+                composite_condition: CompositeCondition::All,
+                creator: creator.clone(),
+                seq_no: 0,
+                primary_term: 1,
+                last_updated_time_ms: now_ms,
+            };
+            return Ok(monitor);
+        }
         let enabled = source.get_bool("enabled").unwrap_or(true);
         let schedule_interval_ms = parse_schedule_interval_ms(source)?;
         let indices = parse_monitor_indices(source)?;
@@ -424,6 +477,11 @@ impl Monitor {
             monitor_type,
             enabled,
             schedule_interval_ms,
+            schedule: Schedule::Period {
+                interval: schedule_interval_ms,
+                unit: "MILLISECONDS".to_owned(),
+            },
+            real: None,
             indices,
             query,
             bucket_field,
@@ -442,6 +500,16 @@ impl Monitor {
     /// Serializes this monitor into an OpenSearch-compatible JSON view.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
+        if let Some(real) = &self.real {
+            return render_monitor(
+                real,
+                &self.schedule,
+                self.enabled,
+                self.last_updated_time_ms,
+                &self.creator.principal.username,
+                &self.creator.principal.roles,
+            );
+        }
         let mut obj = JsonValue::object();
         obj.insert("id", JsonValue::string(&self.id));
         obj.insert("name", JsonValue::string(&self.name));
@@ -518,6 +586,12 @@ pub struct Workflow {
     pub enabled: bool,
     /// Schedule interval in milliseconds.
     pub schedule_interval_ms: u64,
+    /// When the workflow runs.
+    pub schedule: Schedule,
+    /// The workflow document in the format of OpenSearch, when it was written in that format.
+    pub real_body: Option<JsonValue>,
+    /// Moment the workflow was enabled.
+    pub enabled_time_ms: u64,
     /// Delegate monitor identifiers.
     pub monitor_ids: Vec<String>,
     /// Delegate aggregation condition.
@@ -543,6 +617,12 @@ impl Workflow {
             name: name.into(),
             enabled: true,
             schedule_interval_ms: DEFAULT_SCHEDULE_INTERVAL_MS,
+            schedule: Schedule::Period {
+                interval: 1,
+                unit: "MINUTES".to_owned(),
+            },
+            real_body: None,
+            enabled_time_ms: 0,
             monitor_ids: Vec::new(),
             condition: CompositeCondition::All,
             triggers: Vec::new(),
@@ -609,6 +689,9 @@ impl Workflow {
             .get_str("name")
             .map(str::to_owned)
             .unwrap_or_else(|| id.clone());
+        if source.get("inputs").and_then(JsonValue::as_array).is_some() {
+            return Self::from_real_request(id, name, source, creator, now_ms);
+        }
         let enabled = source.get_bool("enabled").unwrap_or(true);
         let schedule_interval_ms = parse_schedule_interval_ms(source)?;
         let monitor_ids = parse_string_array(source.get("monitor_ids"))
@@ -629,6 +712,12 @@ impl Workflow {
             name,
             enabled,
             schedule_interval_ms,
+            schedule: Schedule::Period {
+                interval: schedule_interval_ms,
+                unit: "MILLISECONDS".to_owned(),
+            },
+            real_body: None,
+            enabled_time_ms: 0,
             monitor_ids,
             condition,
             triggers,
@@ -641,9 +730,101 @@ impl Workflow {
         Ok(workflow)
     }
 
+    fn from_real_request(
+        id: String,
+        name: String,
+        source: &JsonValue,
+        creator: &SecurityContext,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        let schedule = Schedule::parse(
+            source
+                .get("schedule")
+                .ok_or_else(|| "schedule is required".to_owned())?,
+        )?;
+        let delegates = source
+            .get("inputs")
+            .and_then(JsonValue::as_array)
+            .and_then(|inputs| inputs.first())
+            .and_then(|input| input.get("composite_input"))
+            .and_then(|input| input.get("sequence"))
+            .and_then(|sequence| sequence.get("delegates"))
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| "a workflow needs composite_input.sequence.delegates".to_owned())?;
+        let mut ordered: Vec<(u64, String)> = Vec::new();
+        for (position, delegate) in delegates.iter().enumerate() {
+            let monitor_id = delegate
+                .get_str("monitor_id")
+                .ok_or_else(|| "a delegate needs monitor_id".to_owned())?;
+            let order = delegate.get_u64("order").unwrap_or(position as u64 + 1);
+            ordered.push((order, monitor_id.to_owned()));
+        }
+        ordered.sort();
+        let seed = format!("{id}:{name}:{now_ms}");
+        let mut triggers = Vec::new();
+        let mut documents = Vec::new();
+        for (position, item) in source
+            .get("triggers")
+            .and_then(JsonValue::as_array)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let (trigger, document) =
+                parse_trigger(item, &seed, position, &[TriggerKind::Chained])?;
+            triggers.push(trigger);
+            documents.push(document);
+        }
+        let enabled = source.get_bool("enabled").unwrap_or(true);
+        let mut body = source.clone();
+        body.insert("type", JsonValue::string("workflow"));
+        body.insert("schema_version", JsonValue::u64(0));
+        body.insert("enabled", JsonValue::Bool(enabled));
+        body.insert("triggers", JsonValue::Array(documents));
+        let workflow = Self {
+            id,
+            name,
+            enabled,
+            schedule_interval_ms: schedule.interval_ms(),
+            schedule,
+            real_body: Some(body),
+            enabled_time_ms: now_ms,
+            monitor_ids: ordered.into_iter().map(|(_, id)| id).collect(),
+            condition: CompositeCondition::Chained,
+            triggers,
+            creator: creator.clone(),
+            seq_no: 0,
+            primary_term: 1,
+            last_updated_time_ms: now_ms,
+        };
+        Ok(workflow)
+    }
+
     /// Serializes this workflow into JSON.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
+        if let Some(body) = &self.real_body {
+            let mut body = body.clone();
+            body.insert("schedule", self.schedule.to_json());
+            body.insert("enabled", JsonValue::Bool(self.enabled));
+            body.insert(
+                "enabled_time",
+                if self.enabled {
+                    JsonValue::u64(self.enabled_time_ms)
+                } else {
+                    JsonValue::Null
+                },
+            );
+            body.insert(
+                "last_update_time",
+                JsonValue::u64(self.last_updated_time_ms),
+            );
+            body.insert("owner", JsonValue::string("alerting"));
+            if body.get("audit_delegate_monitor_alerts").is_none() {
+                body.insert("audit_delegate_monitor_alerts", JsonValue::Bool(true));
+            }
+            return body;
+        }
         let mut obj = JsonValue::object();
         obj.insert("id", JsonValue::string(&self.id));
         obj.insert("name", JsonValue::string(&self.name));
@@ -890,6 +1071,9 @@ fn parse_triggers(value: Option<&JsonValue>) -> Result<Vec<Trigger>, String> {
             severity,
             condition,
             actions,
+            kind: TriggerKind::Query,
+            bucket: None,
+            raw: None,
         });
     }
     Ok(triggers)
@@ -1451,7 +1635,12 @@ pub fn build_context(
         let mut trigger_obj = JsonValue::object();
         trigger_obj.insert("id", JsonValue::string(&trigger.id));
         trigger_obj.insert("name", JsonValue::string(&trigger.name));
-        trigger_obj.insert("severity", JsonValue::u64(u64::from(trigger.severity)));
+        // OpenSearch keeps the severity of a trigger as text.
+        if trigger.raw.is_some() {
+            trigger_obj.insert("severity", JsonValue::string(trigger.severity.to_string()));
+        } else {
+            trigger_obj.insert("severity", JsonValue::u64(u64::from(trigger.severity)));
+        }
         ctx.insert("trigger", trigger_obj);
     }
     ctx.insert("results", JsonValue::Array(results.to_vec()));

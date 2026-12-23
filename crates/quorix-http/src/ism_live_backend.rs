@@ -667,13 +667,7 @@ pub(crate) fn compiled_registry_with_ism(
     });
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
-    {
-        registry.register(notifications);
-        registry.register(Arc::new(quorix_plugins::AlertingPluginRouter::default()));
-    }
-
-    #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-    registry.register(Arc::new(quorix_plugins::AdPluginRouter::default()));
+    registry.register(notifications);
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-rollups"))]
     registry.register(rollups);

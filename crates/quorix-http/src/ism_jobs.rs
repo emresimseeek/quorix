@@ -57,7 +57,7 @@ pub(crate) fn zone_offset_ms(zone: &str, epoch_ms: u64) -> Option<i64> {
 
 /// Takes a snapshot of `indices` and returns when it is complete.
 pub(crate) fn create_snapshot(
-    engine: &SingleNodeEngine,
+    engine: &Arc<SingleNodeEngine>,
     repository: &str,
     name: &str,
     indices: &str,
@@ -72,15 +72,17 @@ pub(crate) fn create_snapshot(
             .collect(),
         include_global_state,
         wait_for_completion: true,
+        ignore_unavailable: true,
+        metadata_json: None,
     };
+    let backend = crate::snapshot_backend::EngineSnapshotBackend::new(Arc::clone(engine));
     let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
     handle
-        .block_on(engine.snapshot_engine().create_snapshot(
-            repository,
-            name,
-            &request,
-            engine.snapshot_cluster().as_ref(),
-        ))
+        .block_on(
+            engine
+                .snapshot_engine()
+                .create_snapshot(repository, name, &request, &backend),
+        )
         .map(|_| ())
         .map_err(|err| err.to_string())
 }
