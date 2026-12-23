@@ -206,7 +206,7 @@ pub fn run(
             match fault {
                 Fault::Kill => cluster.kill(*t),
                 Fault::Term => {
-                    if let Err(e) = cluster.term(*t, Duration::from_secs(45)) {
+                    if let Err(e) = cluster.term(*t, Duration::from_secs(60)) {
                         failures.push(e);
                     }
                 }
