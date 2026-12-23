@@ -10,6 +10,9 @@
 use std::collections::BTreeMap;
 
 use quorix_common::error::CausedBy;
+use quorix_common::similarity_model::{
+    AfterEffect, BasicModel, Distribution, Independence, Lambda, Norm, SimModel, SimStats,
+};
 
 use crate::dwpt::{FielddataFilter, TextFieldOptions};
 use quorix_common::{FieldMapping, FieldType, QuorixError, QuorixResult};
@@ -97,6 +100,8 @@ pub enum SimilarityKind {
     LegacyBm25,
     /// `BooleanSimilarity`: the score is the boost.
     Boolean,
+    /// One of the models of [`SimModel`].
+    Model,
 }
 
 /// Resolved similarity of a field.
@@ -110,6 +115,9 @@ pub struct SimilaritySpec {
     pub b: f32,
     /// Whether tokens with a zero position increment stay out of the field length.
     pub discount_overlaps: bool,
+    /// The model of a `DFR`, `DFI`, `IB` or language model similarity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<SimModel>,
 }
 
 impl SimilaritySpec {
@@ -119,13 +127,17 @@ impl SimilaritySpec {
         k1: 1.2,
         b: 0.75,
         discount_overlaps: true,
+        model: None,
     };
 
     /// Compact text kept in a segment (`BM25:k1=1.2,b=0.75,d=1`, `boolean`, `LegacyBM25:...`).
     #[must_use]
     pub fn to_segment_string(&self) -> String {
+        if let Some(model) = &self.model {
+            return model.to_segment_string();
+        }
         match self.kind {
-            SimilarityKind::Boolean => "boolean".to_owned(),
+            SimilarityKind::Boolean | SimilarityKind::Model => "boolean".to_owned(),
             SimilarityKind::Bm25 => format!(
                 "BM25:k1={:?},b={:?},d={}",
                 self.k1,
@@ -144,6 +156,13 @@ impl SimilaritySpec {
     /// Parses [`Self::to_segment_string`] output; plain `BM25` and unknown text give the default.
     #[must_use]
     pub fn from_segment_string(text: &str) -> Self {
+        if let Some(model) = SimModel::from_segment_string(text) {
+            return Self {
+                kind: SimilarityKind::Model,
+                model: Some(model),
+                ..Self::BM25
+            };
+        }
         let (name, rest) = text.split_once(':').unwrap_or((text, ""));
         let kind = match name {
             "boolean" => {
@@ -395,6 +414,53 @@ fn declares(field_type: FieldType, name: &str) -> bool {
     }
 }
 
+/// Types whose mapper rejects every parameter it does not declare with the "Mapping definition"
+/// message.
+fn legacy_unsupported(field_type: FieldType) -> bool {
+    matches!(
+        field_type,
+        FieldType::ConstantKeyword
+            | FieldType::FlatObject
+            | FieldType::Percolator
+            | FieldType::GeoPoint
+            | FieldType::GeoShape
+            | FieldType::XyPoint
+    )
+}
+
+/// Types whose mapper reads `boost`, `similarity` and `index_options` as common parameters and
+/// checks their values.
+fn common_field_params(field_type: FieldType) -> bool {
+    matches!(
+        field_type,
+        FieldType::GeoPoint | FieldType::GeoShape | FieldType::XyPoint
+    )
+}
+
+fn check_common_param(name: &str, value: &RawParam) -> Result<(), Failure> {
+    if matches!(value, RawParam::Null(())) {
+        return Err(Failure::mapper(format!(
+            "[{name}] must not have a [null] value"
+        )));
+    }
+    match name {
+        "boost" => {
+            parse_f32(value)?;
+        }
+        "index_options" => {
+            let text = value.java_string();
+            if !["docs", "freqs", "positions", "offsets"].contains(&text.as_str()) {
+                return Err(Failure::new(
+                    "parse_exception",
+                    format!("failed to parse index option [{text}]"),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Parameters the mapper parser drops with only a deprecation warning when a type lacks them.
 fn silently_dropped(name: &str) -> bool {
     matches!(name, "boost" | "similarity" | "index_options")
@@ -529,7 +595,7 @@ fn java_class(value: &RawParam) -> &'static str {
 }
 
 fn check_remaining(
-    name: &str,
+    leaf: &str,
     map: &BTreeMap<String, RawParam>,
     allowed: &[&str],
 ) -> Result<(), Failure> {
@@ -542,7 +608,7 @@ fn check_remaining(
         Ok(())
     } else {
         Err(Failure::mapper(format!(
-            "Mapping definition for [{name}] has unsupported parameters: {rest}"
+            "Mapping definition for [{leaf}] has unsupported parameters: {rest}"
         )))
     }
 }
@@ -575,14 +641,23 @@ fn parse_incoming_inner(
 
     for &(name, value) in present {
         if !declares(ft, name) {
-            if matches!(ft, FieldType::Object | FieldType::Nested | FieldType::Alias) {
-                return Err(Failure::mapper(format!(
+            let unsupported = || {
+                Failure::mapper(format!(
                     "Mapping definition for [{}] has unsupported parameters:  [{name} : {}]",
                     site.leaf,
                     value.java_string()
-                )));
+                ))
+            };
+            if matches!(ft, FieldType::Object | FieldType::Nested | FieldType::Alias) {
+                return Err(unsupported());
+            }
+            if legacy_unsupported(ft) && !(common_field_params(ft) && silently_dropped(name)) {
+                return Err(unsupported());
             }
             if silently_dropped(name) {
+                if common_field_params(ft) {
+                    check_common_param(name, value)?;
+                }
                 continue;
             }
             return Err(Failure::mapper(format!(
@@ -622,7 +697,7 @@ fn parse_incoming_inner(
                     .get("max")
                     .map_or(Ok(FREQ_FILTER_DEFAULT_MAX), parse_f64)?;
                 let seg = map.get("min_segment_size").map_or(Ok(0), parse_int)?;
-                check_remaining(name, map, &["min", "max", "min_segment_size"])?;
+                check_remaining(site.leaf, map, &["min", "max", "min_segment_size"])?;
                 let filter = FreqFilter {
                     min,
                     max,
@@ -642,7 +717,7 @@ fn parse_incoming_inner(
                     let max = map
                         .get("max_chars")
                         .map_or(Ok(DEFAULT_PREFIX_MAX), parse_int)?;
-                    check_remaining(name, map, &["min_chars", "max_chars"])?;
+                    check_remaining(site.leaf, map, &["min_chars", "max_chars"])?;
                     if min > max {
                         return Err(Failure::illegal(format!(
                             "min_chars [{min}] must be less than max_chars [{max}]"
@@ -915,25 +990,239 @@ fn setting_f32(group: &BTreeMap<&str, &str>, key: &str, default: f32) -> Result<
     }
 }
 
+/// A float the way Java prints it.
+fn java_float(v: f32) -> String {
+    if v.is_nan() {
+        "NaN".to_owned()
+    } else if v.is_infinite() {
+        if v > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
+    } else if v != 0.0 && !(1e-3..1e7).contains(&v.abs()) {
+        let text = format!("{v:e}");
+        let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
+        let mantissa = if mantissa.contains('.') {
+            mantissa.to_owned()
+        } else {
+            format!("{mantissa}.0")
+        };
+        format!("{mantissa}E{exp}")
+    } else {
+        format!("{v:?}")
+    }
+}
+
+const NORM_KEYS: [&str; 5] = [
+    "normalization",
+    "normalization.h1.c",
+    "normalization.h2.c",
+    "normalization.h3.c",
+    "normalization.z.z",
+];
+
+fn parse_norm(group: &BTreeMap<&str, &str>) -> Result<Norm, String> {
+    let non_negative = |what: &str, v: f32| {
+        if v.is_finite() && v >= 0.0 {
+            Ok(v.to_bits())
+        } else {
+            Err(format!(
+                "illegal {what} value: {}, must be a non-negative finite value",
+                java_float(v)
+            ))
+        }
+    };
+    match group.get("normalization").copied() {
+        Some("no") => Ok(Norm::No),
+        Some("h1") => Ok(Norm::H1(non_negative(
+            "c",
+            setting_f32(group, "normalization.h1.c", 1.0)?,
+        )?)),
+        Some("h2") => Ok(Norm::H2(non_negative(
+            "c",
+            setting_f32(group, "normalization.h2.c", 1.0)?,
+        )?)),
+        Some("h3") => Ok(Norm::H3(non_negative(
+            "mu",
+            setting_f32(group, "normalization.h3.c", 800.0)?,
+        )?)),
+        Some("z") => {
+            let z = setting_f32(group, "normalization.z.z", 0.30)?;
+            if z.is_nan() || z <= 0.0 || z >= 0.5 {
+                return Err(format!(
+                    "illegal z value: {}, must be in the range (0 .. 0.5)",
+                    java_float(z)
+                ));
+            }
+            Ok(Norm::Z(z.to_bits()))
+        }
+        other => Err(format!(
+            "Unsupported Normalization [{}]",
+            other.unwrap_or("null")
+        )),
+    }
+}
+
+fn parse_model(kind_name: &str, group: &BTreeMap<&str, &str>) -> Result<Option<SimModel>, String> {
+    let get = |key: &str| group.get(key).copied();
+    Ok(Some(match kind_name {
+        "DFR" => {
+            let basic = match get("basic_model") {
+                Some("g") => BasicModel::G,
+                Some("if") => BasicModel::If,
+                Some("in") => BasicModel::In,
+                Some("ine") => BasicModel::Ine,
+                Some(m @ ("be" | "d" | "p")) => {
+                    return Err(format!(
+                        "Basic model [{m}] isn't supported anymore, please use another model."
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported BasicModel [{}], expected one of [ine, in, g, if]",
+                        other.unwrap_or("null")
+                    ));
+                }
+            };
+            let after = match get("after_effect") {
+                Some("b") => AfterEffect::B,
+                Some("l") => AfterEffect::L,
+                Some("no") => {
+                    return Err(
+                        "After effect [no] isn't supported anymore, please use another effect."
+                            .to_owned(),
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported AfterEffect [{}], expected one of [b, l]",
+                        other.unwrap_or("null")
+                    ));
+                }
+            };
+            SimModel::Dfr {
+                basic,
+                after,
+                norm: parse_norm(group)?,
+            }
+        }
+        "DFI" => SimModel::Dfi(match get("independence_measure") {
+            Some("standardized") => Independence::Standardized,
+            Some("saturated") => Independence::Saturated,
+            Some("chisquared") => Independence::ChiSquared,
+            other => {
+                return Err(format!(
+                    "Unsupported IndependenceMeasure [{}], expected one of [standardized, saturated, chisquared]",
+                    other.unwrap_or("null")
+                ));
+            }
+        }),
+        "IB" => {
+            let dist = match get("distribution") {
+                Some("ll") => Distribution::Ll,
+                Some("spl") => Distribution::Spl,
+                other => {
+                    return Err(format!(
+                        "Unsupported Distribution [{}]",
+                        other.unwrap_or("null")
+                    ));
+                }
+            };
+            let lambda = match get("lambda") {
+                Some("df") => Lambda::Df,
+                Some("ttf") => Lambda::Ttf,
+                other => {
+                    return Err(format!("Unsupported Lambda [{}]", other.unwrap_or("null")));
+                }
+            };
+            SimModel::Ib {
+                dist,
+                lambda,
+                norm: parse_norm(group)?,
+            }
+        }
+        "LMDirichlet" => {
+            let mu = setting_f32(group, "mu", 2000.0)?;
+            if !(mu.is_finite() && mu >= 0.0) {
+                return Err(format!(
+                    "illegal mu value: {}, must be a non-negative finite value",
+                    java_float(mu)
+                ));
+            }
+            SimModel::LmDirichlet(mu.to_bits())
+        }
+        "LMJelinekMercer" => {
+            let lambda = setting_f32(group, "lambda", 0.1)?;
+            if lambda.is_nan() || lambda <= 0.0 || lambda > 1.0 {
+                return Err("lambda must be in the range (0 .. 1]".to_owned());
+            }
+            SimModel::LmJelinekMercer(lambda.to_bits())
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Rejects a model whose scores a custom similarity could not be trusted with: negative scores,
+/// scores that fall with the frequency or rise with the field length.
+fn validate_model(model: &SimModel) -> Result<(), String> {
+    let stats = SimStats::new(2.0, 1100, 3000, 100, 130);
+    let mut previous = 0.0_f32;
+    for freq in 1..=10_u8 {
+        let score = model.score(&stats, f32::from(freq), 20.0);
+        if score < 0.0 {
+            return Err(format!(
+                "Similarities should not return negative scores:\n{score} = score(freq={freq}.0)"
+            ));
+        }
+        if score < previous {
+            return Err(format!(
+                "Similarity scores should not decrease when term frequency increases:\nfreq={freq}.0 scores {score}, below {previous}"
+            ));
+        }
+        previous = score;
+    }
+    let mut previous = f32::MAX;
+    for length in 1..=10_u8 {
+        let score = model.score(&stats, 1.0, f32::from(length));
+        if score > previous {
+            return Err(format!(
+                "Similarity scores should not increase when norm increases:\nlength={length} scores {score}, above {previous}"
+            ));
+        }
+        previous = score;
+    }
+    Ok(())
+}
+
 fn build_similarity(
     kind_name: &str,
     group: &BTreeMap<&str, &str>,
 ) -> Result<SimilaritySpec, String> {
     let allowed: &[&str] = match kind_name {
         "BM25" | "LegacyBM25" => &["k1", "b", "discount_overlaps"],
-        "boolean" => &[],
+        "DFR" => &["basic_model", "after_effect", "normalization"],
+        "DFI" => &["independence_measure"],
+        "IB" => &["distribution", "lambda", "normalization"],
+        "LMDirichlet" => &["mu"],
+        "LMJelinekMercer" => &["lambda"],
         _ => &[],
     };
+    let takes_norm = matches!(kind_name, "DFR" | "IB");
     let unknown: Vec<&str> = group
         .keys()
         .copied()
-        .filter(|k| *k != "type" && !allowed.contains(k))
+        .filter(|k| *k != "type" && !allowed.contains(k) && !(takes_norm && NORM_KEYS.contains(k)))
         .collect();
     if !unknown.is_empty() {
         return Err(format!(
             "Unknown settings for similarity of type [{kind_name}]: [{}]",
             unknown.join(", ")
         ));
+    }
+    if let Some(model) = parse_model(kind_name, group)? {
+        validate_model(&model)?;
+        return Ok(SimilaritySpec {
+            kind: SimilarityKind::Model,
+            model: Some(model),
+            ..SimilaritySpec::BM25
+        });
     }
     match kind_name {
         "BM25" | "LegacyBM25" => {
@@ -951,11 +1240,15 @@ fn build_similarity(
             };
             if !(k1.is_finite() && k1 >= 0.0) {
                 return Err(format!(
-                    "illegal k1 value: {k1:?}, must be a non-negative finite value"
+                    "illegal k1 value: {}, must be a non-negative finite value",
+                    java_float(k1)
                 ));
             }
             if !(b.is_finite() && (0.0..=1.0).contains(&b)) {
-                return Err(format!("illegal b value: {b:?}, must be between 0 and 1"));
+                return Err(format!(
+                    "illegal b value: {}, must be between 0 and 1",
+                    java_float(b)
+                ));
             }
             Ok(SimilaritySpec {
                 kind: if kind_name == "BM25" {
@@ -966,6 +1259,7 @@ fn build_similarity(
                 k1,
                 b,
                 discount_overlaps,
+                model: None,
             })
         }
         "boolean" => Ok(SimilaritySpec {
@@ -974,7 +1268,7 @@ fn build_similarity(
         }),
         "classic" => Err(CLASSIC_REJECTED.to_owned()),
         other => Err(format!(
-            "Similarity type [{other}] is not supported by this server; supported types are [BM25, LegacyBM25, boolean]"
+            "Similarity type [{other}] is not supported by this server; supported types are [BM25, LegacyBM25, boolean, DFR, DFI, IB, LMDirichlet, LMJelinekMercer]"
         )),
     }
 }
@@ -1036,6 +1330,21 @@ fn resolve_field(
     groups: &BTreeMap<&str, BTreeMap<&str, &str>>,
 ) -> QuorixResult<()> {
     let mut params = field_params(field);
+    if params.similarity.is_none()
+        && matches!(
+            field.field_type,
+            FieldType::Text
+                | FieldType::MatchOnlyText
+                | FieldType::SearchAsYouType
+                | FieldType::Keyword
+        )
+        && let Some(group) = groups.get("default")
+        && let Some(kind) = group.get("type")
+        && let Ok(spec) = build_similarity(kind, group)
+    {
+        params.similarity_spec = Some(spec);
+        store_params(field, &params);
+    }
     if let Some(name) = params.similarity.clone() {
         let built_in = matches!(name.as_str(), "BM25" | "boolean" | "classic");
         let spec = if built_in {
@@ -1181,6 +1490,34 @@ mod tests {
     }
 
     #[test]
+    fn java_float_prints_like_java() {
+        assert_eq!(java_float(1.0), "1.0");
+        assert_eq!(java_float(2.5), "2.5");
+        assert_eq!(java_float(f32::INFINITY), "Infinity");
+        assert_eq!(java_float(f32::NAN), "NaN");
+        assert_eq!(java_float(1.0e7), "1.0E7");
+    }
+
+    #[test]
+    fn model_segment_strings_round_trip() {
+        for model in [
+            SimModel::Dfi(Independence::Saturated),
+            SimModel::LmDirichlet(2000.0_f32.to_bits()),
+            SimModel::LmJelinekMercer(0.1_f32.to_bits()),
+        ] {
+            let spec = SimilaritySpec {
+                kind: SimilarityKind::Model,
+                model: Some(model),
+                ..SimilaritySpec::BM25
+            };
+            assert_eq!(
+                SimilaritySpec::from_segment_string(&spec.to_segment_string()),
+                spec
+            );
+        }
+    }
+
+    #[test]
     fn segment_string_round_trips() {
         for spec in [
             SimilaritySpec::BM25,
@@ -1189,9 +1526,15 @@ mod tests {
                 k1: 0.5,
                 b: 0.25,
                 discount_overlaps: false,
+                model: None,
             },
             SimilaritySpec {
                 kind: SimilarityKind::Boolean,
+                ..SimilaritySpec::BM25
+            },
+            SimilaritySpec {
+                kind: SimilarityKind::Model,
+                model: Some(SimModel::LmDirichlet(2000.0_f32.to_bits())),
                 ..SimilaritySpec::BM25
             },
         ] {

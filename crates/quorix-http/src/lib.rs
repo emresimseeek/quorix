@@ -68,6 +68,7 @@ pub mod ingest_handler;
 mod ingest_update;
 pub mod ingestion_handler;
 mod inner_hits;
+mod inner_hits_check;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod ism_jobs;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
@@ -96,6 +97,7 @@ pub mod params;
 pub(crate) mod pipeline_source;
 mod plugin_index_settings;
 pub mod pprof_handler;
+mod query_param_errors;
 mod range_strict;
 mod rank_eval;
 pub mod recovery;

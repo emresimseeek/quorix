@@ -55,31 +55,21 @@ impl RewriteMode {
     /// Parses an OpenSearch `rewrite` parameter string.
     #[must_use]
     pub fn parse(spec: &str) -> Option<Self> {
-        let trimmed = spec.trim();
-        match trimmed {
-            "constant_score" | "constant_score_filter" => Some(Self::ConstantScore),
+        match spec {
+            "constant_score" | "constant_score_blended" => Some(Self::ConstantScore),
             "constant_score_boolean" => Some(Self::ConstantScoreBoolean),
             "scoring_boolean" => Some(Self::ScoringBoolean),
             _ => {
-                if let Some(n) = trimmed
-                    .strip_prefix("top_terms_blended_freqs_")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    return (n > 0).then_some(Self::TopTermsBlendedFreqs(n));
+                // The size starts at the first digit and the name is what precedes it.
+                let digit = spec.find(|c: char| c.is_ascii_digit())?;
+                let (name, size) = spec.split_at(digit);
+                let size = size.parse::<usize>().ok().filter(|&n| n > 0)?;
+                match name {
+                    "top_terms_" => Some(Self::TopTerms(size)),
+                    "top_terms_boost_" => Some(Self::TopTermsBoost(size)),
+                    "top_terms_blended_freqs_" => Some(Self::TopTermsBlendedFreqs(size)),
+                    _ => None,
                 }
-                if let Some(n) = trimmed
-                    .strip_prefix("top_terms_boost_")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    return (n > 0).then_some(Self::TopTermsBoost(n));
-                }
-                if let Some(n) = trimmed
-                    .strip_prefix("top_terms_")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    return (n > 0).then_some(Self::TopTerms(n));
-                }
-                None
             }
         }
     }
@@ -2044,6 +2034,30 @@ pub(crate) fn rank_expanded_terms<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_names_are_exact() {
+        assert_eq!(
+            RewriteMode::parse("constant_score_blended"),
+            Some(RewriteMode::ConstantScore)
+        );
+        assert_eq!(
+            RewriteMode::parse("top_terms_blended_freqs_7"),
+            Some(RewriteMode::TopTermsBlendedFreqs(7))
+        );
+        for bad in [
+            "constant_score_filter",
+            " constant_score",
+            "CONSTANT_SCORE",
+            "top_terms_",
+            "top_terms_+5",
+            "top_terms_5x",
+            "top_terms_0",
+            "top_terms_-1",
+        ] {
+            assert_eq!(RewriteMode::parse(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn wildcard_matches_and_escapes() {

@@ -1240,12 +1240,14 @@ pub(crate) fn validate_query_against_meta(
                         FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
                     )
                 {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "failed to create query: Field [{name}] of type [{}] does not support [combined_fields] queries",
-                            mapping.field_type.as_str()
-                        ),
-                    });
+                    return Err(QuorixError::query_creation_failed(
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Field [{name}] of type [{}] does not support [combined_fields] queries",
+                                mapping.field_type.as_str()
+                            ),
+                        },
+                    ));
                 }
             }
         }
@@ -2591,10 +2593,21 @@ pub(crate) fn run_search(
         .unwrap_or(body);
     let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
     let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
-    let mut parsed =
-        parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
+    let (mut parsed, shard_parse_error) = match parse_search_request_with_limit(
+        effective_body,
+        params,
+        engine.bool_max_clause_count(),
+    ) {
+        Ok(parsed) => (parsed, None),
+        Err(err) if crate::query_param_errors::raised_on_shards(&err) => (
+            parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
+            Some(crate::query_param_errors::shard_failure(err)),
+        ),
+        Err(err) => return Err(err),
+    };
     // A search option that a shard refuses fails on the shards, after the indices are known.
     let options_error = match validate_search_options(&parsed, expr, params) {
+        _ if shard_parse_error.is_some() => shard_parse_error,
         Err(err @ QuorixError::Search { .. }) => Some(err),
         Err(err) => return Err(err),
         Ok(()) => None,

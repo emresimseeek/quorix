@@ -18,6 +18,7 @@ pub mod outbound_tls;
 pub mod routing;
 pub mod security;
 pub mod simd;
+pub mod similarity_model;
 pub mod suggest;
 pub mod thread_pool;
 

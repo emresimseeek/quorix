@@ -158,6 +158,8 @@ pub struct ShardStatsView<'a> {
     /// Segments whose mapping decides the similarity of a field, when the statistics come from
     /// more indices than the ones that are scored.
     similarity_segments: Vec<&'a dyn SegmentReader>,
+    /// Occurrences of the term the last document frequency lookup was for.
+    last_term_total_freq: u64,
     /// Scoring parameters of the query that is being lowered, for the joins it resolves.
     bm25: Bm25Params,
 }
@@ -204,6 +206,7 @@ impl<'a> ShardStatsView<'a> {
             seg_term_metas: FastHashMap::new(),
             text_tokens: std::collections::HashSet::new(),
             similarity_segments: Vec::new(),
+            last_term_total_freq: 0,
             bm25: Bm25Params::default(),
         }
     }
@@ -332,12 +335,15 @@ impl<'a> ShardStatsView<'a> {
                 .contains(&(field.to_owned(), term.to_vec())))
             && self.mixed_scoring(field);
         let mut total = 0_u64;
+        let mut total_freq = 0_u64;
+        self.last_term_total_freq = 0;
         for seg in &self.segments {
             let seg_ulid = seg.segment_ulid();
             if let Some(cached) = lookup_seg_term_meta(&self.seg_term_metas, seg_ulid, field, term)
             {
                 if let Some(meta) = cached {
                     total = total.saturating_add(u64::from(meta.doc_freq));
+                    total_freq = total_freq.saturating_add(meta.total_term_freq);
                 }
                 continue;
             }
@@ -369,6 +375,7 @@ impl<'a> ShardStatsView<'a> {
             let meta = dict.seek_exact(term)?;
             if let Some(m) = meta {
                 total = total.saturating_add(u64::from(m.doc_freq));
+                total_freq = total_freq.saturating_add(m.total_term_freq);
             }
             self.seg_term_metas.insert(
                 SegTermMetaKey {
@@ -379,6 +386,7 @@ impl<'a> ShardStatsView<'a> {
                 meta,
             );
         }
+        self.last_term_total_freq = total_freq;
         Ok(total)
     }
 
@@ -533,6 +541,7 @@ pub fn execute_query_on_shard(
         &mut field_stat_cache,
         &mut term_stat_cache,
     )?;
+    apply_shard_stats(&mut field_stat_cache, &mut term_stat_cache);
 
     for (seg_idx, &segment) in segments.iter().enumerate() {
         result.stats.segments_searched = result.stats.segments_searched.saturating_add(1);
@@ -1850,6 +1859,7 @@ pub(crate) fn cache_term_stat_of(
     }
     let fs = shard_stats.field_stats(field);
     let df = shard_stats.term_doc_freq_exact_caching(field, term, whole_text)?;
+    let ttf = shard_stats.last_term_total_freq;
     // When a field omits BM25 stats (e.g. `boolean`), prefer the true per-field document count
     // for boolean fields and otherwise fall back to root-level doc count so `df` is not clamped
     // to 0 and BM25 IDF stays aligned with OpenSearch 3.10.1.
@@ -1861,7 +1871,8 @@ pub(crate) fn cache_term_stat_of(
             .max(df);
         if fallback_n > 0 {
             (
-                ShardFieldStats::new(fallback_n, i64::try_from(fallback_n).unwrap_or(i64::MAX)),
+                ShardFieldStats::new(fallback_n, i64::try_from(fallback_n).unwrap_or(i64::MAX))
+                    .with_similarity(fs.similarity),
                 df.min(fallback_n),
             )
         } else {
@@ -1870,7 +1881,7 @@ pub(crate) fn cache_term_stat_of(
     } else {
         (fs, df.min(fs.doc_count))
     };
-    cache.insert(key, (eff_field, clamped_df));
+    cache.insert(key, (eff_field.with_term_total_freq(ttf), clamped_df));
     Ok(())
 }
 
@@ -3857,6 +3868,60 @@ impl SharedFilterCaches {
     }
 }
 
+/// Statistics of the whole shard, handed to the query that a joining query runs on one segment so
+/// it scores with the shard's term and field counts, not those of the segment.
+struct ShardStats {
+    fields: HashMap<String, ShardFieldStats>,
+    terms: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+}
+
+thread_local! {
+    static SHARD_STATS: std::cell::RefCell<Option<std::rc::Rc<ShardStats>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `run` with the given shard statistics available to queries it executes on this thread.
+fn with_shard_stats<T>(
+    fields: &HashMap<String, ShardFieldStats>,
+    terms: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<std::rc::Rc<ShardStats>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            SHARD_STATS.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let seed = std::rc::Rc::new(ShardStats {
+        fields: fields.clone(),
+        terms: terms.clone(),
+    });
+    let _restore = Restore(SHARD_STATS.with(|slot| slot.borrow_mut().replace(seed)));
+    run()
+}
+
+/// Replaces the statistics of a query by the shard statistics handed down, where it has any.
+fn apply_shard_stats(
+    fields: &mut HashMap<String, ShardFieldStats>,
+    terms: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) {
+    SHARD_STATS.with(|slot| {
+        if let Some(shard) = slot.borrow().as_ref() {
+            for (key, stats) in &shard.fields {
+                if let Some(own) = fields.get_mut(key) {
+                    *own = *stats;
+                }
+            }
+            for (key, stats) in &shard.terms {
+                if let Some(own) = terms.get_mut(key) {
+                    *own = *stats;
+                }
+            }
+        }
+    });
+}
+
 struct ExecCtx<'a, 'seg> {
     segment: &'seg dyn SegmentReader,
     sec: &'a SecurityContext,
@@ -4414,45 +4479,60 @@ fn eval_query_window(
                 ctx,
             )
         }
-        Query::Nested(q) => crate::joining::eval_nested_window(
-            q,
-            ctx.segment,
-            ctx.sec,
-            ctx.analyzers,
-            ctx.bm25,
-            base_doc,
-            active_mask,
-            needs_score,
-            out_mask,
-            out_scores,
-            ctx.stats,
-        ),
-        Query::HasChild(q) => crate::joining::eval_has_child_window(
-            q,
-            ctx.segment,
-            ctx.sec,
-            ctx.analyzers,
-            ctx.bm25,
-            base_doc,
-            active_mask,
-            needs_score,
-            out_mask,
-            out_scores,
-            ctx.stats,
-        ),
-        Query::HasParent(q) => crate::joining::eval_has_parent_window(
-            q,
-            ctx.segment,
-            ctx.sec,
-            ctx.analyzers,
-            ctx.bm25,
-            base_doc,
-            active_mask,
-            needs_score,
-            out_mask,
-            out_scores,
-            ctx.stats,
-        ),
+        Query::Nested(q) => {
+            let (fields, terms) = (ctx.field_stat_cache, ctx.term_stat_cache);
+            with_shard_stats(fields, terms, || {
+                crate::joining::eval_nested_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            })
+        }
+        Query::HasChild(q) => {
+            let (fields, terms) = (ctx.field_stat_cache, ctx.term_stat_cache);
+            with_shard_stats(fields, terms, || {
+                crate::joining::eval_has_child_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            })
+        }
+        Query::HasParent(q) => {
+            let (fields, terms) = (ctx.field_stat_cache, ctx.term_stat_cache);
+            with_shard_stats(fields, terms, || {
+                crate::joining::eval_has_parent_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            })
+        }
         Query::ParentId(q) => crate::joining::eval_parent_id_window(
             q,
             ctx.segment,
@@ -7047,7 +7127,15 @@ fn eval_expanded_terms_window(
                         })
                         .unwrap_or_else(|| u64::from(ctx.max_doc.max(1)))
                         .max(1);
+                    let similarity = ctx
+                        .segment
+                        .field_id_by_name(field, ctx.sec)
+                        .and_then(|fid| ctx.segment.field_info(fid, ctx.sec))
+                        .and_then(|info| info.similarity.as_deref().map(str::to_owned))
+                        .map(|text| crate::bm25::FieldSimilarity::from_segment_string(&text))
+                        .unwrap_or_default();
                     ShardFieldStats::new(n, i64::try_from(n).unwrap_or(i64::MAX))
+                        .with_similarity(similarity)
                 });
             let norms_buf = needs_score.then(|| {
                 let raw = ctx
@@ -7076,7 +7164,9 @@ fn eval_expanded_terms_window(
                     };
                     let doc_count = field_stats.doc_count.max(df);
                     let eff_field =
-                        ShardFieldStats::new(doc_count, field_stats.sum_total_term_freq);
+                        ShardFieldStats::new(doc_count, field_stats.sum_total_term_freq)
+                            .with_similarity(field_stats.similarity)
+                            .with_term_total_freq(cand.meta.total_term_freq);
                     let term_stats = TermBm25Stats::new(eff_field, df, boost * cand.term_boost);
                     Some(Bm25Scorer::new(ctx.bm25, term_stats)?)
                 } else {
