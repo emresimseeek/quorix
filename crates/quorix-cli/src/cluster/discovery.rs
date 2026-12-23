@@ -406,8 +406,8 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
         let state = core.state();
         let current = state.node(&core.node_id);
         let up_to_date = current.is_some_and(|n| same_description(n, &mine) && n.present);
-        if !up_to_date {
-            if core.is_leader() {
+        if core.is_leader() {
+            if !up_to_date {
                 let delta = ClusterStateDelta::NodeJoined { node: mine };
                 if let Err(err) = commit_delta(core, delta).await {
                     core.logger.warn(
@@ -416,8 +416,24 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
                         &[("error", &err.to_string())],
                     );
                 }
-            } else if let Some(leader) = core.leader_node() {
-                let _ = join(core, &leader).await;
+            }
+        } else {
+            let heard = core.heard_leader.load(std::sync::atomic::Ordering::Acquire);
+            if !heard || !up_to_date {
+                // Until a leader has replicated to this node, the leader of its old vote may be
+                // gone or may not reach it; the seeds say who leads now.
+                let found = if heard {
+                    None
+                } else {
+                    probe_seeds(core)
+                        .await
+                        .found
+                        .iter()
+                        .find_map(|f| f.reply.leader.as_ref().map(|l| l.node.clone()))
+                };
+                if let Some(leader) = found.or_else(|| core.leader_node()) {
+                    let _ = join(core, &leader).await;
+                }
             }
         }
         if tokio::time::Instant::now() >= next_adoption && adoption_due(core) {
