@@ -32,6 +32,8 @@ pub(crate) const KIND_SQL_SETTINGS: &str = "sql_settings";
 pub(crate) const SQL_SETTINGS_ID: &str = "settings";
 /// Custom-state kind for query datasources (value is the record with its credentials).
 pub(crate) const KIND_DATASOURCE: &str = "query_datasource";
+/// Custom-state kind for the voting configuration exclusions (one document).
+pub(crate) const KIND_VOTING_EXCLUSIONS: &str = "voting_exclusions";
 /// Custom-state kind for k-NN model records.
 pub(crate) const KIND_KNN_MODEL: &str = "knn_model";
 /// Custom-state kind for security configuration (one document per resource kind).

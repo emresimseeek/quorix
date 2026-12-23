@@ -185,6 +185,9 @@ impl SingleNodeEngine {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let state = self.store.current_state();
+        if let Some(node) = state.node(&self.cluster().local_node_id()) {
+            crate::by_query::register_local_node(node);
+        }
         let indices_same = applied
             .indices
             .as_ref()

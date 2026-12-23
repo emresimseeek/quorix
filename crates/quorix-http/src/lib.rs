@@ -86,6 +86,7 @@ pub mod templates_handler;
 pub mod tls_handler;
 mod total_hits;
 mod user_scope;
+mod voting_exclusions;
 pub mod xcontent;
 
 pub use admin_handler::{

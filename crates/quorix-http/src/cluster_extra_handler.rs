@@ -444,7 +444,7 @@ fn op_cluster_state(
     out.extend_from_slice(b",\"version\":");
     write_u64(&mut out, state.state_version);
     out.extend_from_slice(b",\"state_uuid\":");
-    write_json_str(&mut out, &uuid);
+    write_json_str(&mut out, &state_uuid(&uuid, state.state_version));
 
     let manager_json = |out: &mut Vec<u8>| match view.manager_node() {
         Some(node) => write_json_str(out, node.id.as_str()),
@@ -469,6 +469,8 @@ fn op_cluster_state(
     if want("metadata") {
         out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
         write_json_str(&mut out, &uuid);
+        out.extend_from_slice(b",\"cluster_uuid_committed\":true,");
+        write_cluster_coordination(&mut out, engine, &view);
         out.extend_from_slice(b",\"templates\":{},\"indices\":{");
         for (i, (name, meta)) in selected_indices.iter().enumerate() {
             if i > 0 {
@@ -492,7 +494,14 @@ fn op_cluster_state(
             } else {
                 out.extend_from_slice(b"{}");
             }
-            out.extend_from_slice(b",\"aliases\":[]");
+            out.extend_from_slice(b",\"aliases\":[");
+            for (n, alias) in state.aliases_for_index(name).keys().enumerate() {
+                if n > 0 {
+                    out.push(b',');
+                }
+                write_json_str(&mut out, alias);
+            }
+            out.push(b']');
             if let Some(index) = view.index(name) {
                 crate::cluster_report::write_term_and_sync(&mut out, index);
             }
@@ -514,6 +523,54 @@ fn op_cluster_state(
     }
     out.push(b'}');
     Ok(ok_json(StatusCode::OK, out))
+}
+
+/// Identifier of one version of the state: the same on every node that holds it.
+fn state_uuid(cluster_uuid: &str, version: u64) -> String {
+    let mut digits: Vec<char> = cluster_uuid.chars().collect();
+    let tail = format!("{version:012x}");
+    let start = digits.len().saturating_sub(tail.len());
+    for (slot, digit) in digits[start..].iter_mut().zip(tail.chars()) {
+        *slot = digit;
+    }
+    digits.into_iter().collect()
+}
+
+/// `"cluster_coordination":{...}`: term, voters and exclusions.
+fn write_cluster_coordination(
+    out: &mut Vec<u8>,
+    engine: &SingleNodeEngine,
+    view: &crate::cluster_view::ClusterView,
+) {
+    let (term, voters) = match engine.cluster().coordination() {
+        Some(c) => (c.term, c.voters),
+        None => (1, vec![engine.cluster().local_node_id()]),
+    };
+    out.extend_from_slice(b"\"cluster_coordination\":{\"term\":");
+    write_u64(out, term);
+    for key in ["last_committed_config", "last_accepted_config"] {
+        out.extend_from_slice(b",\"");
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(b"\":[");
+        for (i, voter) in voters.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            write_json_str(out, voter.as_str());
+        }
+        out.push(b']');
+    }
+    out.extend_from_slice(b",\"voting_config_exclusions\":[");
+    for (i, entry) in crate::voting_exclusions::of_state(&view.state)
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(entry.to_json().to_string().as_bytes());
+    }
+    out.extend_from_slice(b"]}");
 }
 
 fn op_pending_tasks(info: &NodeHandshakeInfo) -> QuorixResult<Resp> {
@@ -543,19 +600,39 @@ fn op_post_voting_config_exclusions(
             .unwrap_or_default()
     };
     let node_ids = split("node_ids");
-    let node_names = split("node_names");
-    engine
-        .cluster_admin()
-        .add_voting_exclusions(&node_ids, &node_names)?;
+    let mut node_names = split("node_names");
+    if let Some(name) = ctx.matched.param("node_name").filter(|n| !n.is_empty()) {
+        node_names.push(name.to_owned());
+    }
+    let state = engine.metadata_store().current_state();
+    let added = crate::voting_exclusions::resolve(&state, &node_ids, &node_names)?;
+    let mut all = crate::voting_exclusions::of_state(&state);
+    all.extend(added);
+    engine.persist_custom(
+        crate::durable_state::KIND_VOTING_EXCLUSIONS,
+        crate::voting_exclusions::DOCUMENT_ID,
+        crate::voting_exclusions::to_document(&all),
+    )?;
     Ok(ack_json())
 }
 
 fn op_delete_voting_config_exclusions(
     engine: &SingleNodeEngine,
-    info: &NodeHandshakeInfo,
+    _info: &NodeHandshakeInfo,
 ) -> QuorixResult<Resp> {
-    engine.cluster_admin().clear_voting_config_exclusions();
-    let _ = info;
+    let state = engine.metadata_store().current_state();
+    if state
+        .custom_value(
+            crate::durable_state::KIND_VOTING_EXCLUSIONS,
+            crate::voting_exclusions::DOCUMENT_ID,
+        )
+        .is_some()
+    {
+        engine.remove_custom(
+            crate::durable_state::KIND_VOTING_EXCLUSIONS,
+            crate::voting_exclusions::DOCUMENT_ID,
+        )?;
+    }
     Ok(ack_json())
 }
 
