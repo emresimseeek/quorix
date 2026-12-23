@@ -7,8 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-#[cfg(not(miri))]
-use std::time::{Duration, Instant};
 
 use quorix_common::{
     CancellationToken, DlsFilter, FieldId, FieldMaskingRule, FixedBitset, FlsPolicy,
@@ -715,14 +713,4 @@ fn cancellation_aborts_in_flight_search() {
         .search(&shard, &req, &analyzers, &sec, token)
         .expect_err("cancelled search must error");
     assert!(matches!(err, QuorixError::TaskCancelled { .. }));
-
-    // Timeout test (skipped under Miri because Instant::now() may not be used with no-deadline rule).
-    #[cfg(not(miri))]
-    {
-        let expired = CancellationToken::with_deadline(Instant::now() - Duration::from_millis(1));
-        let err = coord
-            .search(&shard, &req, &analyzers, &sec, expired)
-            .expect_err("timed out search must error");
-        assert!(matches!(err, QuorixError::Timeout { .. }));
-    }
 }

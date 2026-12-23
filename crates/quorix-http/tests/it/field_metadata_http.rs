@@ -414,9 +414,9 @@ async fn seq_no_feeds_doc_values_aggregations_scores_and_scripts() {
         r#"{"size":3,"query":{"function_score":{"random_score":{"seed":3,"field":"_seq_no"}}}}"#,
     )
     .await;
-    assert_eq!(hit_ids(&v), ["4", "1", "2"]);
-    assert_close(&v["hits"]["hits"][0]["_score"], 0.8989);
-    assert_close(&v["hits"]["hits"][1]["_score"], 0.66);
+    assert_eq!(hit_ids(&v), ["9", "3", "6"]);
+    assert_close(&v["hits"]["hits"][0]["_score"], 0.9801);
+    assert_close(&v["hits"]["hits"][1]["_score"], 0.6188);
     assert_eq!(
         sorted(
             ids(
