@@ -105,6 +105,8 @@ pub fn constant_keyword_leaf_field(query: &Query) -> Option<&str> {
         Query::MatchPhrase(q) => &q.field,
         Query::Prefix(q) => &q.field,
         Query::Wildcard(q) => &q.field,
+        Query::Regexp(q) => &q.field,
+        Query::Fuzzy(q) => &q.field,
         Query::Range(q) => &q.field,
         Query::Exists(q) => &q.field,
         _ => return None,
@@ -126,6 +128,16 @@ pub fn constant_keyword_answer(query: &Query, value: &str) -> Option<Query> {
         Query::Prefix(q) => (value.starts_with(q.value.as_str()), q.boost),
         Query::Wildcard(q) => (glob_matches(&q.value, value, q.case_insensitive), q.boost),
         Query::Exists(q) => (true, q.boost),
+        Query::Regexp(q) => {
+            let dfa = crate::automaton::compile_regexp(
+                &q.value,
+                q.flags,
+                q.case_insensitive,
+                q.max_determinized_states,
+            )
+            .ok()?;
+            (dfa.matches(value.as_bytes()), q.boost)
+        }
         Query::Range(q) => {
             let above = match &q.lower {
                 RangeBound::Unbounded => true,

@@ -12287,16 +12287,25 @@ pub(crate) fn convert_sort_missing(sort: &mut [quorix_search::SortSpec], mapping
 
 fn is_under_nested_path(mapping: &IndexMapping, path: &str) -> bool {
     let mut cur_map = &mapping.fields;
-    for part in path.split('.') {
-        let Some(field) = cur_map.get(part) else {
-            return false;
+    let mut chain = Vec::new();
+    let parts: Vec<&str> = path.split('.').collect();
+    for (at, part) in parts.iter().enumerate() {
+        let Some(field) = cur_map.get(*part) else {
+            break;
         };
         if field.field_type == FieldType::Nested {
-            return true;
+            if at + 1 == parts.len() {
+                return true;
+            }
+            chain.push((
+                field.include_in_parent == Some(true),
+                field.include_in_root == Some(true),
+            ));
         }
         cur_map = &field.sub_fields;
     }
-    false
+    // The root document carries copies of what the `include_in_*` flags pass up.
+    !chain.is_empty() && !crate::nested_split::reaches_root(&chain)
 }
 
 /// Returns the mapping of `path` when it is a keyword field with a `normalizer`.

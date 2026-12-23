@@ -6647,7 +6647,7 @@ fn eval_exists_window(
 ) -> QuorixResult<()> {
     if let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
         eval_exists_single_field_window(fid, base_doc, active_mask, out_mask, ctx)?;
-    } else {
+    } else if !below_flat_object(ctx, &q.field) {
         // Object field fallback: match any document that has a value in any FLS-visible
         // subfield with prefix `"{field}."`.
         let prefix = format!("{}.", q.field);
@@ -6679,6 +6679,23 @@ fn eval_exists_window(
         out_scores.add_assign_const_masked(out_mask, q.boost);
     }
     Ok(())
+}
+
+/// Whether `field` is a path below a `flat_object` field of the segment: only its leaves exist.
+fn below_flat_object(ctx: &ExecCtx<'_, '_>, field: &str) -> bool {
+    let mut cur = field;
+    while let Some((head, _)) = cur.rsplit_once('.') {
+        if let Some(fid) = ctx.segment.field_id_by_name(head, ctx.sec)
+            && ctx
+                .segment
+                .field_info(fid, ctx.sec)
+                .is_some_and(|info| info.field_type == "flat_object")
+        {
+            return true;
+        }
+        cur = head;
+    }
+    false
 }
 
 fn eval_prefix_window(
@@ -10155,6 +10172,16 @@ fn range_filter_bitset(
     let q = match float_family {
         Some(family) => {
             normalized_range = crate::float_lit::normalize_range(family, q)?;
+            &normalized_range
+        }
+        None if segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.field_type == "unsigned_long") =>
+        {
+            let Some(rounded) = crate::unsigned_lit::normalize_range(q) else {
+                return Ok((Some(FixedBitset::new_empty(max_doc)), 0));
+            };
+            normalized_range = rounded;
             &normalized_range
         }
         None => q,

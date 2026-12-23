@@ -1339,6 +1339,7 @@ async fn op_validate_query(
     let explain = param_bool(&ctx.query.extra, "explain", false)?;
     let rewrite = param_bool(&ctx.query.extra, "rewrite", false)?;
     let all_shards = param_bool(&ctx.query.extra, "all_shards", false)?;
+    crate::validate_query::require_query(ctx)?;
     let query_dsl = crate::validate_query::read_query(ctx);
     let eng = Arc::clone(engine);
     let res = blocking(move || {
@@ -1358,10 +1359,6 @@ async fn op_validate_query(
     if let Some(error) = &res.error {
         out.extend_from_slice(b",\"error\":");
         write_json_str(&mut out, error);
-    }
-    if let Some(rewritten) = &res.rewritten {
-        out.extend_from_slice(b",\"rewritten\":");
-        write_json_str(&mut out, rewritten);
     }
     if !res.explanations.is_empty() {
         out.extend_from_slice(b",\"explanations\":[");

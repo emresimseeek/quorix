@@ -776,7 +776,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             self.check_depth_limit(cur_depth)?;
             let next_path = join_path(&cur_path, seg);
             if let Some(existing) = self.lookup_field(&next_path) {
-                if existing.field_type != FieldType::Object {
+                if !matches!(existing.field_type, FieldType::Object | FieldType::Nested) {
                     return Err(mapper_err(
                         self.index_name,
                         format!(

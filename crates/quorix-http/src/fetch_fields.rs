@@ -788,13 +788,26 @@ fn parse_number(kind: Num, value: &Value, coerce: bool) -> Result<FieldValue, St
                 return Ok(FieldValue::U64(v));
             }
             let d = object_to_double(value)?;
-            if d < 0.0 || d >= 18_446_744_073_709_551_616.0 {
+            if d < 0.0 {
                 return Err(range_error("an unsigned long"));
             }
-            if !coerce && d % 1.0 != 0.0 {
+            // The decimal text keeps all 64 bits that a double would round away.
+            let (whole, fraction) = match quorix_common::decimal::truncated_decimal(text.trim()) {
+                Some((whole, fraction)) => (whole, fraction),
+                None => {
+                    if d >= 18_446_744_073_709_551_616.0 {
+                        return Err(range_error("an unsigned long"));
+                    }
+                    (i128::from(d as u64), d % 1.0 != 0.0)
+                }
+            };
+            let Ok(whole) = u64::try_from(whole) else {
+                return Err(range_error("an unsigned long"));
+            };
+            if !coerce && fraction {
                 return Err(format!("Value [{text}] has a decimal part"));
             }
-            FieldValue::U64(d as u64)
+            FieldValue::U64(whole)
         }
         Num::Half | Num::Float => {
             let d = match value {

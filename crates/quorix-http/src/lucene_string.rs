@@ -97,6 +97,36 @@ impl LuceneRender<'_> {
                 };
                 with_boost(base, q.boost)
             }
+            Query::MatchPhrasePrefix(q) => {
+                let positions = self.positions(&q.field, &q.query, q.analyzer.as_deref());
+                let last = positions.len().checked_sub(1)?;
+                let parts: Vec<String> = positions
+                    .iter()
+                    .enumerate()
+                    .map(|(at, group)| {
+                        let star = if at == last { "*" } else { "" };
+                        match group.as_slice() {
+                            [only] => format!("{only}{star}"),
+                            many => format!(
+                                "({})",
+                                many.iter()
+                                    .map(|t| format!("{t}{star}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ),
+                        }
+                    })
+                    .collect();
+                let slop = if q.slop > 0 {
+                    format!("~{}", q.slop)
+                } else {
+                    String::new()
+                };
+                with_boost(
+                    format!("{}:\"{}\"{slop}", q.field, parts.join(" ")),
+                    q.boost,
+                )
+            }
             Query::ConstantScore(q) => {
                 let inner = self.render(&q.filter)?;
                 with_boost(format!("ConstantScore({inner})"), q.boost)
@@ -176,6 +206,14 @@ impl LuceneRender<'_> {
 
     /// Analyzes `text` with the field's analyzer; non-text fields keep the raw value.
     fn tokens(&self, field: &str, text: &str, analyzer: Option<&str>) -> Vec<String> {
+        self.positions(field, text, analyzer)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Like [`Self::tokens`], with the tokens of one position (synonyms) grouped together.
+    fn positions(&self, field: &str, text: &str, analyzer: Option<&str>) -> Vec<Vec<String>> {
         let mapping = self.meta.and_then(|m| m.mapping.get_field_path(field));
         let is_text = mapping.is_none_or(|f| {
             matches!(
@@ -184,7 +222,7 @@ impl LuceneRender<'_> {
             )
         });
         if !is_text {
-            return vec![text.to_owned()];
+            return vec![vec![text.to_owned()]];
         }
         let name = analyzer
             .map(str::to_owned)
@@ -202,13 +240,17 @@ impl LuceneRender<'_> {
             attributes: None,
         };
         match self.registry.analyze(&request) {
-            Ok(resp) => resp
-                .tokens
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| t.token)
-                .collect(),
-            Err(_) => vec![text.to_owned()],
+            Ok(resp) => {
+                let mut groups: Vec<(u32, Vec<String>)> = Vec::new();
+                for t in resp.tokens.unwrap_or_default() {
+                    match groups.last_mut() {
+                        Some((position, group)) if *position == t.position => group.push(t.token),
+                        _ => groups.push((t.position, vec![t.token])),
+                    }
+                }
+                groups.into_iter().map(|(_, group)| group).collect()
+            }
+            Err(_) => vec![vec![text.to_owned()]],
         }
     }
 }

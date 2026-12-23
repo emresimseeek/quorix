@@ -64,7 +64,25 @@ async fn selected_names(
 ) -> QuorixResult<Vec<String>> {
     let expr = ctx.matched.param("index").map(str::to_owned);
     let engine = Arc::clone(engine);
-    let names = blocking(move || engine.resolve_indices(expr.as_deref(), false, true)).await?;
+    let wants_hidden = ctx
+        .query
+        .extra
+        .get("expand_wildcards")
+        .is_some_and(|raw| raw.split(',').any(|t| matches!(t.trim(), "hidden" | "all")));
+    let mut names = blocking(move || {
+        let mut names = engine.resolve_indices(expr.as_deref(), false, true)?;
+        if wants_hidden {
+            let state = engine.metadata_store().current_state();
+            for name in hidden_alias_indices(&state, expr.as_deref().unwrap_or(""), true) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    })
+    .await?;
+    names.sort();
     Ok(names
         .into_iter()
         .filter(|name| is_index_allowed(sec, name))
@@ -498,6 +516,29 @@ async fn fill_shard_stats(
     Ok(())
 }
 
+/// Indices of the aliases that a wildcard of `expr` reaches only through hidden aliases: those
+/// matched by a dot-prefixed pattern, and with `hidden` those matched by any pattern.
+fn hidden_alias_indices(
+    state: &quorix_common::ClusterState,
+    expr: &str,
+    hidden: bool,
+) -> std::collections::BTreeSet<String> {
+    expr.split(',')
+        .map(str::trim)
+        .filter(|part| (hidden || part.starts_with('.')) && part.contains('*'))
+        .flat_map(|part| {
+            state
+                .aliases
+                .keys()
+                .filter(move |alias| quorix_common::wildcard_match(part, alias))
+                .filter_map(|alias| state.alias(alias))
+                .flat_map(|bindings| bindings.keys().cloned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|name| state.indices_by_name.contains_key(name))
+        .collect()
+}
+
 /// Applies `expand_wildcards` to the names a wildcard expression matched: closed and hidden
 /// indices are listed only when asked for. Names written out in full are always kept.
 fn expand_filter(
@@ -532,21 +573,7 @@ fn expand_filter(
     let dot_pattern = expr
         .split(',')
         .any(|part| part.trim().starts_with('.') && part.contains('*'));
-    // A hidden alias matched by a dot-prefixed pattern brings its indices, hidden ones too.
-    let by_hidden_alias: std::collections::BTreeSet<String> = expr
-        .split(',')
-        .map(str::trim)
-        .filter(|part| part.starts_with('.') && part.contains('*'))
-        .flat_map(|part| {
-            state
-                .aliases
-                .keys()
-                .filter(move |alias| quorix_common::wildcard_match(part, alias))
-                .filter_map(|alias| state.alias(alias))
-                .flat_map(|bindings| bindings.keys().cloned())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let by_hidden_alias = hidden_alias_indices(&state, expr, hidden);
     names
         .into_iter()
         .filter(|name| {

@@ -4651,9 +4651,29 @@ fn parse_number_to_term_value(raw: &str) -> Option<TermValue> {
     }
 }
 
+/// A decimal literal whose double is a whole number beyond 2^53 reads as that whole number, so
+/// that an `unsigned_long` or `long` bound keeps the digits a double would round away.
+fn exact_integral_bound(raw: &str, value: f64) -> RangeValue {
+    if value.is_finite()
+        && value.fract() == 0.0
+        && value.abs() >= 9_007_199_254_740_992.0
+        && let Some((whole, _)) = quorix_common::decimal::truncated_decimal(raw.trim())
+    {
+        if let Ok(u) = u64::try_from(whole) {
+            return RangeValue::Uint(u);
+        }
+        if let Ok(i) = i64::try_from(whole) {
+            return RangeValue::Int(i);
+        }
+    }
+    RangeValue::Float(value)
+}
+
 fn parse_number_to_range_value(raw: &str) -> Option<RangeValue> {
     if raw.contains(['.', 'e', 'E']) {
-        raw.parse::<f64>().ok().map(RangeValue::Float)
+        raw.parse::<f64>()
+            .ok()
+            .map(|f| exact_integral_bound(raw, f))
     } else if let Ok(i) = raw.parse::<i64>() {
         Some(RangeValue::Int(i))
     } else if let Ok(u) = raw.parse::<u64>() {
@@ -4789,7 +4809,7 @@ fn coerce_range_string_with_format(
         return RangeValue::Int(ms);
     }
     if let Ok(f) = s.parse::<f64>() {
-        return RangeValue::Float(f);
+        return exact_integral_bound(s, f);
     }
     RangeValue::Keyword(s.to_owned())
 }

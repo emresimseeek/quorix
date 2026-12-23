@@ -27,6 +27,18 @@ fn is_container(value: &Value) -> bool {
     matches!(value, Value::Array(_) | Value::Object(_) | Value::Null)
 }
 
+/// Whether the root document holds a field below the nested fields of `chain`, outermost first,
+/// each with its `include_in_parent` and `include_in_root` flags.
+///
+/// A copy climbs one level for every `include_in_parent`, and `include_in_root` hands the nested
+/// document's fields, copies included, straight to the root.
+pub(crate) fn reaches_root(chain: &[(bool, bool)]) -> bool {
+    (0..chain.len()).any(|level| {
+        chain[level + 1..].iter().all(|(in_parent, _)| *in_parent)
+            && (chain[level].1 || (level == 0 && chain[level].0))
+    })
+}
+
 /// Values of a nested field that `include_in_root` copies into the root document, keyed by the
 /// dotted path of the field.
 type RootCopies = Vec<(String, Vec<Value>)>;
@@ -181,4 +193,24 @@ pub(crate) fn wrap_in_path(path: &str, object: &[u8]) -> Vec<u8> {
     wrapped.extend_from_slice(object);
     wrapped.resize(wrapped.len() + count, b'}');
     wrapped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reaches_root;
+
+    #[test]
+    fn copies_climb_through_include_in_parent_and_jump_with_include_in_root() {
+        // Plain nested fields keep their values to themselves.
+        assert!(!reaches_root(&[(false, false)]));
+        assert!(reaches_root(&[(true, false)]));
+        assert!(reaches_root(&[(false, true)]));
+        // The inner field needs every level above it to pass the copy on.
+        assert!(!reaches_root(&[(false, false), (true, false)]));
+        assert!(reaches_root(&[(true, false), (true, false)]));
+        assert!(reaches_root(&[(false, false), (false, true)]));
+        // `include_in_root` of the outer level takes the copies of the inner one along.
+        assert!(reaches_root(&[(false, true), (true, false)]));
+        assert!(!reaches_root(&[(false, true), (false, false)]));
+    }
 }

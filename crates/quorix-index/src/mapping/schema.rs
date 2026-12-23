@@ -975,8 +975,11 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     if json.iter().all(u8::is_ascii_whitespace) {
         return Err(mapper_err(index_name, "mapping body must not be empty"));
     }
-    let raw: RawMappingBody = serde_json::from_slice(json)
-        .map_err(|err| mapper_err(index_name, format!("failed to parse mapping JSON: {err}")))?;
+    let raw: RawMappingBody = serde_json::from_slice(json).map_err(|err| {
+        unknown_parameter_error(index_name, json, &err).unwrap_or_else(|| {
+            mapper_err(index_name, format!("failed to parse mapping JSON: {err}"))
+        })
+    })?;
 
     let mut mapping = IndexMapping::new();
     if let Some(dynamic) = raw.dynamic {
@@ -1023,10 +1026,12 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
         return Ok(IndexMapping::default());
     }
     let raw: RawCreateIndexBody = serde_json::from_slice(json).map_err(|err| {
-        mapper_err(
-            index_name,
-            format!("failed to parse create-index JSON: {err}"),
-        )
+        unknown_parameter_error(index_name, json, &err).unwrap_or_else(|| {
+            mapper_err(
+                index_name,
+                format!("failed to parse create-index JSON: {err}"),
+            )
+        })
     })?;
     let _ = (&raw.settings, &raw.aliases);
 
@@ -1094,8 +1099,11 @@ pub fn parse_put_mapping_delta(
             reason: "Types cannot be provided in put mapping requests".to_owned(),
         });
     }
-    let raw: RawMappingBody = serde_json::from_slice(json)
-        .map_err(|err| mapper_err(index_name, format!("failed to parse mapping JSON: {err}")))?;
+    let raw: RawMappingBody = serde_json::from_slice(json).map_err(|err| {
+        unknown_parameter_error(index_name, json, &err).unwrap_or_else(|| {
+            mapper_err(index_name, format!("failed to parse mapping JSON: {err}"))
+        })
+    })?;
 
     if let Some(enabled) = raw.source.as_ref().and_then(|source| source.enabled)
         && enabled != existing.source_enabled
@@ -2162,6 +2170,52 @@ fn present_text_params(raw: &RawFieldDef) -> Vec<(&'static str, &RawParam)> {
     .collect()
 }
 
+/// The OpenSearch error for a parameter that no mapper knows, found again in the request after
+/// the typed parse refused it. `None` when the refusal is of another kind.
+fn unknown_parameter_error(
+    index_name: &str,
+    json: &[u8],
+    err: &serde_json::Error,
+) -> Option<QuorixError> {
+    fn find(node: &serde_json::Value, key: &str, name: &str) -> Option<(String, String, String)> {
+        let object = node.as_object()?;
+        if !name.is_empty()
+            && let Some(value) = object.get(key)
+        {
+            let kind = object
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("object");
+            return Some((name.to_owned(), kind.to_owned(), value.to_string()));
+        }
+        if let Some(inner) = object.get("mappings") {
+            return find(inner, key, "");
+        }
+        for group in ["properties", "fields"] {
+            let Some(children) = object.get(group).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            for (child_name, child) in children {
+                if let Some(found) = find(child, key, child_name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let text = err.to_string();
+    let key = text.strip_prefix("unknown field `")?.split('`').next()?;
+    let root: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let (name, kind, value) = find(&root, key, "")?;
+    let reason = if kind == "flat_object" {
+        let shown = value.trim_matches('"');
+        format!("Mapping definition for [{name}] has unsupported parameters:  [{key} : {shown}]")
+    } else {
+        format!("unknown parameter [{key}] on mapper [{name}] of type [{kind}]")
+    };
+    Some(mapper_err(index_name, reason))
+}
+
 /// A boolean `include_in_parent` or `include_in_root`: `true` and `false`, also as strings.
 fn nested_include_flag(
     index_name: &str,
@@ -2223,7 +2277,12 @@ fn reject_flat_object_parameters(
             text(&raw.preserve_position_increments),
         ),
         ("max_input_length", text(&raw.max_input_length)),
-        ("dynamic", raw.dynamic.as_ref().map(|d| format!("{d:?}"))),
+        (
+            "dynamic",
+            raw.dynamic
+                .as_ref()
+                .map(|d| format!("{d:?}").to_ascii_lowercase()),
+        ),
         ("enabled", text(&raw.enabled)),
         ("norms", param(&raw.norms)),
         ("similarity", param(&raw.similarity)),
@@ -3192,6 +3251,29 @@ fn mapper_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_mapping_parameter_is_named_by_its_field_and_type() {
+        let keyword =
+            br#"{"mappings":{"properties":{"o":{"properties":{"k":{"type":"keyword","foo":1}}}}}}"#;
+        let err = parse_create_index_mapping("idx", keyword)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown parameter [foo] on mapper [k] of type [keyword]"),
+            "{err}"
+        );
+        let flat = br#"{"mappings":{"properties":{"f":{"type":"flat_object","depth_limit":3}}}}"#;
+        let err = parse_create_index_mapping("idx", flat)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "Mapping definition for [f] has unsupported parameters:  [depth_limit : 3]"
+            ),
+            "{err}"
+        );
+    }
 
     #[test]
     fn parses_create_index_and_renders_canonical_mapping_json() {

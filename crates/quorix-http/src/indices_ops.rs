@@ -1477,7 +1477,7 @@ impl SingleNodeEngine {
             shards_total: total,
             shards_successful: total,
             explanations,
-            rewritten: rewrite.then_some(rewritten_str),
+            rewritten: None,
             error: None,
         }
     }
