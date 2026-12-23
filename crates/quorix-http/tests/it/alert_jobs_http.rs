@@ -366,6 +366,196 @@ async fn a_failing_run_is_recorded_as_an_alert_in_error() {
 }
 
 #[tokio::test]
+async fn the_period_is_filled_into_the_search_of_a_monitor() {
+    let (addr, handle, engine) = spawn_server().await;
+    let started = now_ms();
+    put_docs(
+        addr,
+        "period_docs",
+        &[
+            serde_json::json!({"ts": started, "n": 1}),
+            serde_json::json!({"ts": started, "n": 2}),
+            serde_json::json!({"ts": started - 86_400_000, "n": 3}),
+        ],
+    )
+    .await;
+    let body = serde_json::json!({
+        "type": "monitor",
+        "monitor_type": "query_level_monitor",
+        "name": "recent",
+        "enabled": true,
+        "schedule": {"period": {"interval": 1, "unit": "MINUTES"}},
+        "inputs": [{"search": {"indices": ["period_docs"], "query": {"size": 0, "query": {"bool": {"filter": [
+            {"range": {"ts": {"gte": "{{period_end}}||-10m", "lte": "{{period_end}}", "format": "epoch_millis"}}}
+        ]}}}}}],
+        "triggers": [{"query_level_trigger": {
+            "name": "two", "severity": "1",
+            "condition": {"script": {"source": "ctx.results[0].hits.total.value == 2 && ctx.trigger.severity == '1'", "lang": "painless"}},
+            "actions": [],
+        }}],
+    })
+    .to_string();
+    let (_, enabled) = create_monitor(addr, &body).await;
+    run_jobs(&engine, enabled + 60_000).await;
+    let (_, bytes) = send(
+        addr,
+        Method::GET,
+        "/_plugins/_alerting/monitors/alerts",
+        b"",
+    )
+    .await;
+    let alerts = json(&bytes);
+    assert_eq!(alerts["totalAlerts"], 1, "{alerts}");
+    assert_eq!(alerts["alerts"][0]["state"], "ACTIVE", "{alerts}");
+    handle.shutdown_handle().shutdown();
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+#[tokio::test]
+async fn old_results_leave_the_default_result_index() {
+    let (addr, handle, engine) = spawn_server().await;
+    let detector = serde_json::json!({
+        "name": "retention",
+        "description": "",
+        "time_field": "ts",
+        "indices": ["retention_source"],
+        "feature_attributes": [{
+            "feature_name": "total",
+            "feature_enabled": true,
+            "aggregation_query": {"total": {"sum": {"field": "bytes"}}},
+        }],
+        "filter_query": {"match_all": {}},
+        "detection_interval": {"period": {"interval": 1, "unit": "Minutes"}},
+        "window_delay": {"period": {"interval": 0, "unit": "Minutes"}},
+    });
+    let (_, bytes) = send(
+        addr,
+        Method::POST,
+        "/_plugins/_anomaly_detection/detectors",
+        detector.to_string().as_bytes(),
+    )
+    .await;
+    let id = json(&bytes)["_id"].as_str().expect("id").to_owned();
+    send(
+        addr,
+        Method::POST,
+        &format!("/_plugins/_anomaly_detection/detectors/{id}/_start"),
+        b"{}",
+    )
+    .await;
+    let fresh = now_ms();
+    for (doc, executed) in [("old", 1_000_u64), ("fresh", fresh)] {
+        let body = serde_json::json!({"detector_id": id, "execution_end_time": executed});
+        let (status, _) = send(
+            addr,
+            Method::PUT,
+            &format!("/.opendistro-anomaly-results/_doc/{doc}?refresh=true"),
+            body.to_string().as_bytes(),
+        )
+        .await;
+        assert!(status.is_success());
+    }
+    run_jobs(&engine, fresh).await;
+    let (old, _) = send(
+        addr,
+        Method::GET,
+        "/.opendistro-anomaly-results/_doc/old",
+        b"",
+    )
+    .await;
+    let (kept, _) = send(
+        addr,
+        Method::GET,
+        "/.opendistro-anomaly-results/_doc/fresh",
+        b"",
+    )
+    .await;
+    assert_eq!(old, StatusCode::NOT_FOUND);
+    assert_eq!(kept, StatusCode::OK);
+    handle.shutdown_handle().shutdown();
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+#[tokio::test]
+async fn a_historical_task_goes_on_where_the_last_round_stopped() {
+    let (addr, handle, engine) = spawn_server().await;
+    put_docs(
+        addr,
+        "hist_source",
+        &[serde_json::json!({"ts": 1_000, "bytes": 1})],
+    )
+    .await;
+    let detector = serde_json::json!({
+        "name": "hist",
+        "description": "",
+        "time_field": "ts",
+        "indices": ["hist_source"],
+        "feature_attributes": [{
+            "feature_name": "total",
+            "feature_enabled": true,
+            "aggregation_query": {"total": {"sum": {"field": "bytes"}}},
+        }],
+        "filter_query": {"match_all": {}},
+        "detection_interval": {"period": {"interval": 1, "unit": "Minutes"}},
+        "window_delay": {"period": {"interval": 0, "unit": "Minutes"}},
+    });
+    let (_, bytes) = send(
+        addr,
+        Method::POST,
+        "/_plugins/_anomaly_detection/detectors",
+        detector.to_string().as_bytes(),
+    )
+    .await;
+    let id = json(&bytes)["_id"].as_str().expect("id").to_owned();
+    // 150 windows of one minute; one round scores at most 100 of them.
+    let range = serde_json::json!({"start_time": 0, "end_time": 150 * 60_000});
+    let (status, bytes) = send(
+        addr,
+        Method::POST,
+        &format!("/_plugins/_anomaly_detection/detectors/{id}/_start"),
+        range.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+
+    async fn scored(addr: SocketAddr) -> u64 {
+        send(
+            addr,
+            Method::POST,
+            "/.opendistro-anomaly-results/_refresh",
+            b"",
+        )
+        .await;
+        let (_, bytes) = send(
+            addr,
+            Method::POST,
+            "/.opendistro-anomaly-results/_search",
+            br#"{"size":0,"track_total_hits":true,"query":{"match_all":{}}}"#,
+        )
+        .await;
+        json(&bytes)["hits"]["total"]["value"]
+            .as_u64()
+            .expect("total")
+    }
+    run_jobs(&engine, now_ms()).await;
+    assert_eq!(scored(addr).await, 100);
+    run_jobs(&engine, now_ms()).await;
+    assert_eq!(scored(addr).await, 150);
+    run_jobs(&engine, now_ms()).await;
+    assert_eq!(scored(addr).await, 150);
+    // The analysis of the past does not leave a real-time detector behind.
+    let (_, bytes) = send(
+        addr,
+        Method::GET,
+        &format!("/_plugins/_anomaly_detection/detectors/{id}/_profile"),
+        b"",
+    )
+    .await;
+    assert_eq!(json(&bytes)["state"], "DISABLED", "{bytes:?}");
+    handle.shutdown_handle().shutdown();
+}
+
+#[tokio::test]
 async fn a_node_without_jobs_does_nothing() {
     let (addr, handle, engine) = spawn_server().await;
     run_jobs(&engine, now_ms()).await;

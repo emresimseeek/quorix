@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -39,8 +40,11 @@ pub(crate) struct JobHooks {
     #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
     ad: OnceLock<Arc<quorix_plugins::AdEngine>>,
     in_flight: Arc<Mutex<BTreeSet<String>>>,
+    /// Set by a finished job; the next round writes the state of the plugins.
+    dirty: Arc<AtomicBool>,
+    /// When result indices were last cleaned of old results.
+    pub(crate) last_purge_ms: AtomicU64,
     cron_scanned: Mutex<BTreeMap<String, u64>>,
-    hist_progress: Mutex<BTreeMap<String, u64>>,
 }
 
 impl JobHooks {
@@ -52,8 +56,9 @@ impl JobHooks {
             #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
             ad: OnceLock::new(),
             in_flight: Arc::new(Mutex::new(BTreeSet::new())),
+            dirty: Arc::new(AtomicBool::new(false)),
+            last_purge_ms: AtomicU64::new(0),
             cron_scanned: Mutex::new(BTreeMap::new()),
-            hist_progress: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -74,10 +79,6 @@ impl JobHooks {
     #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
     pub(crate) fn ad(&self) -> Option<&Arc<quorix_plugins::AdEngine>> {
         self.ad.get()
-    }
-
-    pub(crate) fn hist_progress(&self) -> &Mutex<BTreeMap<String, u64>> {
-        &self.hist_progress
     }
 
     /// Creates the plugins on top of this node and registers their routers.
@@ -180,6 +181,17 @@ pub(crate) fn search_value(
     serde_json::from_slice(&out).map_err(|err| format!("invalid search response: {err}"))
 }
 
+/// Writes the state of the plugins when a job changed it since the last write. A job that
+/// finished after its round is covered by the next call.
+pub(crate) fn flush_dirty(engine: &SingleNodeEngine) {
+    let hooks = engine.job_hooks();
+    if hooks.dirty.swap(false, Ordering::AcqRel)
+        && engine.plugin_registry().persist_all_plugin_state().is_err()
+    {
+        hooks.dirty.store(true, Ordering::Release);
+    }
+}
+
 /// Starts the jobs, each on its own thread, and waits for them for a bounded time. A job that is
 /// still running from an earlier round is not started again. Returns whether a job finished.
 pub(crate) fn run_bounded(
@@ -201,11 +213,13 @@ pub(crate) fn run_bounded(
         }
         let done = tx.clone();
         let set = Arc::clone(&hooks.in_flight);
+        let dirty = Arc::clone(&hooks.dirty);
         let release = key.clone();
         let spawned = std::thread::Builder::new()
             .name("quorix-job".to_owned())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(job));
+                dirty.store(true, Ordering::Release);
                 set.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&release);
@@ -241,6 +255,7 @@ pub(crate) fn run_bounded(
 /// Runs the monitors and workflows whose schedule is due at `now_ms`.
 #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
 pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+    flush_dirty(engine);
     let hooks = engine.job_hooks();
     let Some(alerting) = hooks.alerting() else {
         return;
@@ -281,9 +296,8 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
             (key, job)
         })
         .collect();
-    if run_bounded(hooks, jobs) {
-        let _ = engine.plugin_registry().persist_all_plugin_state();
-    }
+    run_bounded(hooks, jobs);
+    flush_dirty(engine);
 }
 
 #[cfg(not(any(feature = "all-plugins", feature = "plugin-alerting")))]

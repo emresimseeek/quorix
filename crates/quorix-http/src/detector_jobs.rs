@@ -22,6 +22,15 @@ const MAX_ENTITIES: usize = 1000;
 /// Most windows of a historical task that one round processes.
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
 const MAX_HISTORICAL_WINDOWS: u64 = 100;
+/// How long results stay in the default result index (the retention setting of OpenSearch).
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+const RESULT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Time between two cleanups of the result index.
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+const PURGE_EVERY_MS: u64 = 10 * 60 * 1000;
+/// Results removed by one cleanup.
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+const PURGE_BATCH: usize = 1000;
 
 #[cfg(not(any(feature = "all-plugins", feature = "plugin-ad")))]
 pub(crate) fn run_due(_engine: &Arc<SingleNodeEngine>, _now_ms: u64) {}
@@ -29,7 +38,8 @@ pub(crate) fn run_due(_engine: &Arc<SingleNodeEngine>, _now_ms: u64) {}
 /// Runs the detectors that are due at `now_ms`.
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
 pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    use crate::alerting_jobs::{is_leader, run_bounded};
+    use crate::alerting_jobs::{flush_dirty, is_leader, run_bounded};
+    flush_dirty(engine);
     let hooks = engine.job_hooks();
     let Some(ad) = hooks.ad() else {
         return;
@@ -40,6 +50,19 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         return;
     }
     let mut jobs: Vec<(String, Box<dyn FnOnce() + Send>)> = Vec::new();
+    let last_purge = hooks
+        .last_purge_ms
+        .load(std::sync::atomic::Ordering::Acquire);
+    if now_ms.saturating_sub(last_purge) >= PURGE_EVERY_MS {
+        hooks
+            .last_purge_ms
+            .store(now_ms, std::sync::atomic::Ordering::Release);
+        let engine = Arc::clone(engine);
+        jobs.push((
+            "ad:purge".to_owned(),
+            Box::new(move || purge_old_results(&engine, now_ms)),
+        ));
+    }
     for job in realtime {
         let engine = Arc::clone(engine);
         let ad = Arc::clone(ad);
@@ -52,15 +75,42 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
     for (task, detector) in historical {
         let engine = Arc::clone(engine);
         let ad = Arc::clone(ad);
-        let hooks = Arc::clone(hooks);
         let key = format!("adh:{}", task.task_id);
         jobs.push((
             key,
-            Box::new(move || run_historical(&engine, &ad, &hooks, &task, &detector)),
+            Box::new(move || run_historical(&engine, &ad, &task, &detector)),
         ));
     }
-    if run_bounded(hooks, jobs) {
-        let _ = engine.plugin_registry().persist_all_plugin_state();
+    run_bounded(hooks, jobs);
+    flush_dirty(engine);
+}
+
+/// Deletes results older than the retention period from the default result index.
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+fn purge_old_results(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+    let body = serde_json::json!({
+        "size": PURGE_BATCH,
+        "_source": false,
+        "query": {"range": {"execution_end_time": {"lt": now_ms.saturating_sub(RESULT_RETENTION_MS)}}},
+    });
+    let sec = quorix_common::SecurityContext::unrestricted();
+    let Ok(response) =
+        crate::alerting_jobs::search_value(engine, DEFAULT_RESULT_INDEX, &body.to_string(), &sec)
+    else {
+        return;
+    };
+    let hits = response
+        .pointer("/hits/hits")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for hit in hits {
+        let (Some(index), Some(id)) = (
+            hit.get("_index").and_then(serde_json::Value::as_str),
+            hit.get("_id").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let _ = engine.delete_doc(index, id, &crate::engine::WriteOptions::default());
     }
 }
 
@@ -93,7 +143,6 @@ fn run_realtime(
 fn run_historical(
     engine: &Arc<SingleNodeEngine>,
     ad: &Arc<quorix_plugins::AdEngine>,
-    hooks: &JobHooks,
     task: &quorix_plugins::AdTask,
     detector: &quorix_plugins::AnomalyDetector,
 ) {
@@ -102,39 +151,26 @@ fn run_historical(
         return;
     };
     let interval = detector.detection_interval_minutes.max(1) * 60_000;
-    let mut cursor = hooks
-        .hist_progress()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&task.task_id)
-        .copied()
-        .unwrap_or(range.start_time_ms);
+    let mut cursor = task.current_piece_ms.unwrap_or(range.start_time_ms);
     for _ in 0..MAX_HISTORICAL_WINDOWS {
-        if cursor >= range.end_time_ms {
+        if cursor >= range.end_time_ms
+            || ad
+                .get_task(&task.task_id)
+                .is_none_or(|current| current.state != TaskState::Running)
+        {
             break;
         }
         let end = (cursor + interval).min(range.end_time_ms);
         if let Err(error) = process_window(engine, ad, detector, cursor, end) {
-            hooks
-                .hist_progress()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&task.task_id);
             ad.finish_task(&task.task_id, TaskState::Failed, Some(error));
             return;
         }
         cursor = end;
     }
-    let mut progress = hooks
-        .hist_progress()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cursor >= range.end_time_ms {
-        progress.remove(&task.task_id);
-        drop(progress);
         ad.finish_task(&task.task_id, TaskState::Finished, None);
     } else {
-        progress.insert(task.task_id.clone(), cursor);
+        ad.set_task_progress(&task.task_id, cursor);
     }
 }
 
