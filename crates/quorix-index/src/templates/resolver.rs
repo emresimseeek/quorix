@@ -5,8 +5,11 @@
 use std::collections::BTreeMap;
 
 use quorix_common::{
-    AliasDefinition, ClusterState, DataStreamSpec, QuorixError, QuorixResult, wildcard_match,
+    AliasDefinition, ClusterState, DataStreamSpec, IndexTemplate, QuorixError, QuorixResult,
+    wildcard_match,
 };
+
+use super::settings_flat::{flatten_index_settings, nest_settings};
 use serde_json::{Map, Value};
 
 /// Fully resolved template configuration for a concrete index name.
@@ -50,43 +53,7 @@ pub fn resolve_template(state: &ClusterState, index_name: &str) -> Option<Resolv
         .max_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
 
     if let Some(tpl) = winning {
-        let mut settings: Option<Map<String, Value>> = None;
-        let mut mappings: Option<Map<String, Value>> = None;
-        let mut aliases: BTreeMap<String, AliasDefinition> = BTreeMap::new();
-        let mut allow_auto_create = true;
-
-        for comp_name in &tpl.composed_of {
-            if let Some(comp) = state.component_template(comp_name) {
-                merge_opt_json_obj(&mut settings, comp.template.settings_json.as_deref());
-                merge_opt_json_obj(&mut mappings, comp.template.mappings_json.as_deref());
-                for (alias_name, def) in &comp.template.aliases {
-                    aliases.insert(alias_name.clone(), def.clone());
-                }
-                if let Some(flag) = comp.allow_auto_create {
-                    allow_auto_create = flag;
-                }
-            }
-        }
-
-        // Inline template overrides all component templates.
-        merge_opt_json_obj(&mut settings, tpl.template.settings_json.as_deref());
-        merge_opt_json_obj(&mut mappings, tpl.template.mappings_json.as_deref());
-        for (alias_name, def) in &tpl.template.aliases {
-            aliases.insert(alias_name.clone(), def.clone());
-        }
-        if let Some(flag) = tpl.allow_auto_create {
-            allow_auto_create = flag;
-        }
-
-        return Some(ResolvedTemplate {
-            source_name: Some(tpl.name.clone()),
-            matched_legacy: Vec::new(),
-            settings_json: settings.and_then(|m| serde_json::to_string(&Value::Object(m)).ok()),
-            mappings_json: mappings.and_then(|m| serde_json::to_string(&Value::Object(m)).ok()),
-            aliases,
-            allow_auto_create,
-            data_stream: tpl.data_stream.clone(),
-        });
+        return Some(resolve_composable(state, tpl));
     }
 
     // 2. Fallback to legacy `_template` entries merged in ascending `order`.
@@ -104,14 +71,14 @@ pub fn resolve_template(state: &ClusterState, index_name: &str) -> Option<Resolv
     }
     legacy.sort_by(|a, b| (a.order, &a.name).cmp(&(b.order, &b.name)));
 
-    let mut settings: Option<Map<String, Value>> = None;
+    let mut settings: Option<BTreeMap<String, Value>> = None;
     let mut mappings: Option<Map<String, Value>> = None;
     let mut aliases: BTreeMap<String, AliasDefinition> = BTreeMap::new();
     let mut matched_legacy = Vec::with_capacity(legacy.len());
 
     for tpl in legacy {
         matched_legacy.push(tpl.name.clone());
-        merge_opt_json_obj(&mut settings, tpl.settings_json.as_deref());
+        merge_opt_settings(&mut settings, tpl.settings_json.as_deref());
         merge_opt_json_obj(&mut mappings, tpl.mappings_json.as_deref());
         for (alias_name, def) in &tpl.aliases {
             aliases.insert(alias_name.clone(), def.clone());
@@ -121,12 +88,71 @@ pub fn resolve_template(state: &ClusterState, index_name: &str) -> Option<Resolv
     Some(ResolvedTemplate {
         source_name: None,
         matched_legacy,
-        settings_json: settings.and_then(|m| serde_json::to_string(&Value::Object(m)).ok()),
+        settings_json: settings_to_json(settings),
         mappings_json: mappings.and_then(|m| serde_json::to_string(&Value::Object(m)).ok()),
         aliases,
         allow_auto_create: true,
         data_stream: None,
     })
+}
+
+/// The configuration that one composable template gives: its components in order, then its
+/// own `template` block.
+#[must_use]
+pub fn resolve_composable(state: &ClusterState, tpl: &IndexTemplate) -> ResolvedTemplate {
+    let mut settings: Option<BTreeMap<String, Value>> = None;
+    let mut mappings: Option<Map<String, Value>> = None;
+    let mut aliases: BTreeMap<String, AliasDefinition> = BTreeMap::new();
+    let mut allow_auto_create = true;
+
+    for comp_name in &tpl.composed_of {
+        if let Some(comp) = state.component_template(comp_name) {
+            merge_opt_settings(&mut settings, comp.template.settings_json.as_deref());
+            merge_opt_json_obj(&mut mappings, comp.template.mappings_json.as_deref());
+            for (alias_name, def) in &comp.template.aliases {
+                aliases.insert(alias_name.clone(), def.clone());
+            }
+            if let Some(flag) = comp.allow_auto_create {
+                allow_auto_create = flag;
+            }
+        }
+    }
+
+    merge_opt_settings(&mut settings, tpl.template.settings_json.as_deref());
+    merge_opt_json_obj(&mut mappings, tpl.template.mappings_json.as_deref());
+    for (alias_name, def) in &tpl.template.aliases {
+        aliases.insert(alias_name.clone(), def.clone());
+    }
+    if let Some(flag) = tpl.allow_auto_create {
+        allow_auto_create = flag;
+    }
+
+    ResolvedTemplate {
+        source_name: Some(tpl.name.clone()),
+        matched_legacy: Vec::new(),
+        settings_json: settings_to_json(settings),
+        mappings_json: mappings.and_then(|m| serde_json::to_string(&Value::Object(m)).ok()),
+        aliases,
+        allow_auto_create,
+        data_stream: tpl.data_stream.clone(),
+    }
+}
+
+fn settings_to_json(settings: Option<BTreeMap<String, Value>>) -> Option<String> {
+    settings.and_then(|flat| serde_json::to_string(&Value::Object(nest_settings(&flat))).ok())
+}
+
+/// Adds the settings in `raw` over `target`: the same setting in a later template wins, however
+/// the two spell it.
+fn merge_opt_settings(target: &mut Option<BTreeMap<String, Value>>, raw: Option<&str>) {
+    let Some(raw) = raw else {
+        return;
+    };
+    let Ok(Value::Object(overlay)) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let flat = flatten_index_settings(&overlay);
+    target.get_or_insert_with(BTreeMap::new).extend(flat);
 }
 
 /// Deep-merges two optional JSON object strings (`overlay` wins on key conflicts).
@@ -191,11 +217,19 @@ pub fn merge_create_index_body(
     };
 
     if let Some(tpl_settings) = &resolved.settings_json {
-        let mut base = parse_json_object(tpl_settings)?;
-        if let Some(Value::Object(req_settings)) = explicit_obj.remove("settings") {
-            deep_merge_maps(&mut base, req_settings);
+        let mut base = flatten_index_settings(&parse_json_object(tpl_settings)?);
+        match explicit_obj.remove("settings") {
+            Some(Value::Object(req_settings)) => {
+                base.extend(flatten_index_settings(&req_settings));
+            }
+            Some(other) => {
+                explicit_obj.insert("settings".to_owned(), other);
+            }
+            None => {}
         }
-        explicit_obj.insert("settings".to_owned(), Value::Object(base));
+        if !explicit_obj.contains_key("settings") {
+            explicit_obj.insert("settings".to_owned(), Value::Object(nest_settings(&base)));
+        }
     }
 
     if let Some(tpl_mappings) = &resolved.mappings_json {

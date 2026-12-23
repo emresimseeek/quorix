@@ -7,6 +7,8 @@ pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
 mod access;
+mod admin_task;
+mod alias_api;
 pub mod admin_handler;
 mod async_search;
 mod by_query;
@@ -30,6 +32,7 @@ mod fetch_fields;
 mod field_query_checks;
 pub mod filter_path;
 pub mod handshake;
+mod index_expr;
 mod index_settings;
 pub mod indices_ops;
 pub mod indices_ops_handler;

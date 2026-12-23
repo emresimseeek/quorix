@@ -141,7 +141,7 @@ fn finished_tasks() -> &'static Mutex<FinishedStore> {
     FINISHED.get_or_init(|| Mutex::new(FinishedStore::default()))
 }
 
-fn store_finished(id: &str, task: FinishedTask) {
+pub(crate) fn store_finished(id: &str, task: FinishedTask) {
     let mut store = finished_tasks()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

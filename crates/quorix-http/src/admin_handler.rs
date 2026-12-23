@@ -567,6 +567,35 @@ fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String, String> {
     map
 }
 
+/// Readable creation date and version next to the raw values, for `?human`.
+fn add_human_settings(map: &mut BTreeMap<String, String>) {
+    let created_ms = map
+        .get("index.creation_date")
+        .and_then(|raw| raw.trim_matches('"').parse::<i64>().ok());
+    if let Some(ms) = created_ms
+        && let Ok(stamp) = jiff::Timestamp::from_millisecond(ms)
+    {
+        let text = stamp.strftime("%Y-%m-%dT%H:%M:%S.%3fZ");
+        map.insert("index.creation_date_string".to_owned(), format!("\"{text}\""));
+    }
+    map.insert("index.version.created_string".to_owned(), "\"3.10.1\"".to_owned());
+}
+
+/// Takes the settings out of `update` that the index has already set (`preserve_existing`).
+fn drop_existing_settings(update: &mut IndexSettingsUpdate, meta: &IndexMetadata) {
+    let present = index_settings_to_dotted(meta);
+    // The number of replicas is always set on an index.
+    update.number_of_replicas = None;
+    if present.contains_key("index.refresh_interval") {
+        update.refresh_interval_ms = None;
+        update.extra.remove("__quorix_refresh_interval_explicit");
+    }
+    if present.contains_key("index.mapping.total_fields.limit") {
+        update.total_fields_limit = None;
+    }
+    update.extra.retain(|key, _| !present.contains_key(key));
+}
+
 fn default_index_settings_dotted() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("index.refresh_interval".to_owned(), "\"1s\"".to_owned());
@@ -669,6 +698,12 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
     let mut flat = Vec::new();
     flatten_arena_object("", &doc.root, &mut flat);
 
+    // `{"settings": {...}}` carries the same settings as the object inside.
+    if !flat.is_empty() && flat.iter().all(|(key, _)| key.starts_with("settings.")) {
+        for (key, _) in &mut flat {
+            key.drain(.."settings.".len());
+        }
+    }
     let mut update = IndexSettingsUpdate::default();
     for (key, value) in flat {
         let short = key.strip_prefix("index.").unwrap_or(&key);
@@ -1112,8 +1147,14 @@ impl<F> AdminHttpHandler<F> {
         let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
         let flat_settings = param_bool(&ctx.query.extra, "flat_settings", false)?;
         let engine = Arc::clone(&self.engine);
+        let opts = crate::index_expr::options_of(
+            ctx,
+            quorix_index::IndicesOptions::strict_expand_open(),
+        )?;
+        let human = crate::index_expr::human_asked(ctx);
         let metas = blocking(move || {
-            let targets = engine.resolve_indices(Some(&expr), false, true)?;
+            let state = engine.metadata_store().current_state();
+            let targets = quorix_index::resolve_indices_with(&state, Some(&expr), &opts)?;
             targets
                 .into_iter()
                 .map(|name| engine.get_index_metadata(&name))
@@ -1135,7 +1176,13 @@ impl<F> AdminHttpHandler<F> {
                 out.push(b',');
             }
             write_key(&mut out, &meta.name);
-            out.extend_from_slice(b"{\"aliases\":{}");
+            out.extend_from_slice(b"{\"aliases\":");
+            let aliases: serde_json::Map<String, serde_json::Value> = state
+                .aliases_for_index(&meta.name)
+                .iter()
+                .map(|(alias, def)| (alias.clone(), crate::templates_handler::alias_def_to_value(def)))
+                .collect();
+            out.extend_from_slice(serde_json::Value::Object(aliases).to_string().as_bytes());
             if let Some(ds_name) = data_stream_of.get(&meta.name) {
                 out.extend_from_slice(b",\"data_stream\":");
                 write_json_str(&mut out, ds_name);
@@ -1161,7 +1208,10 @@ impl<F> AdminHttpHandler<F> {
                 out.extend_from_slice(mapping_json.as_bytes());
             }
             out.extend_from_slice(b",\"settings\":");
-            let dotted = index_settings_to_dotted(meta);
+            let mut dotted = index_settings_to_dotted(meta);
+            if human {
+                add_human_settings(&mut dotted);
+            }
             write_settings_map(&mut out, &dotted, flat_settings);
             if let Some(defs) = &defaults {
                 out.extend_from_slice(b",\"defaults\":");
@@ -1175,9 +1225,10 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_get_mapping(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
+        let opts = crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
         let metas = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), expr.as_deref(), &opts)?;
             targets
                 .into_iter()
                 .map(|name| engine.get_index_metadata(&name))
@@ -1227,9 +1278,10 @@ impl<F> AdminHttpHandler<F> {
     async fn op_indices_put_mapping(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = required_param(ctx, "index")?;
         let body = ctx.effective_body.clone();
+        let opts = crate::index_expr::options_of(ctx, quorix_index::IndicesOptions { allow_no_indices: false, ..quorix_index::IndicesOptions::strict_expand_open() })?;
         let engine = Arc::clone(&self.engine);
         blocking(move || {
-            let targets = engine.resolve_indices(Some(&expr), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), Some(&expr), &opts)?;
             for name in targets {
                 engine.update_mapping(&name, &body)?;
             }
@@ -1247,9 +1299,10 @@ impl<F> AdminHttpHandler<F> {
         let name_filter = ctx.matched.param("name").map(str::to_owned);
         let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
         let flat_settings = param_bool(&ctx.query.extra, "flat_settings", false)?;
+        let opts = crate::index_expr::options_of(ctx, crate::index_expr::open_and_closed())?;
         let engine = Arc::clone(&self.engine);
         let metas = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), expr.as_deref(), &opts)?;
             targets
                 .into_iter()
                 .map(|name| engine.get_index_metadata(&name))
@@ -1287,12 +1340,18 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_put_settings(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
+        let preserve_existing = param_bool(&ctx.query.extra, "preserve_existing", false)?;
         let update = parse_index_settings_update(&ctx.effective_body)?;
+        let opts = crate::index_expr::options_of(ctx, quorix_index::IndicesOptions { allow_no_indices: false, ..crate::index_expr::open_and_closed() })?;
         let engine = Arc::clone(&self.engine);
         blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), expr.as_deref(), &opts)?;
             for name in targets {
-                engine.update_settings(&name, update.clone())?;
+                let mut update = update.clone();
+                if preserve_existing {
+                    drop_existing_settings(&mut update, &*engine.get_index_metadata(&name)?);
+                }
+                engine.update_settings(&name, update)?;
             }
             Ok(())
         })
@@ -1305,9 +1364,10 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_refresh(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
+        let opts = crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
         let names = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), expr.as_deref(), &opts)?;
             for name in &targets {
                 engine.refresh_index(name)?;
             }
@@ -1323,9 +1383,10 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_flush(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
+        let opts = crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
         let names = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), expr.as_deref(), &opts)?;
             for name in &targets {
                 engine.flush_index(name)?;
             }
@@ -1342,9 +1403,10 @@ impl<F> AdminHttpHandler<F> {
     async fn op_indices_stats(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let expr = ctx.matched.param("index").map(str::to_owned);
         let metrics = parse_metric_filter(ctx.matched.param("metric"));
+        let opts = crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
         let items = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets = quorix_index::resolve_indices_with(&engine.metadata_store().current_state(), expr.as_deref(), &opts)?;
             let mut out = Vec::with_capacity(targets.len());
             for name in targets {
                 let meta = engine.get_index_metadata(&name)?;

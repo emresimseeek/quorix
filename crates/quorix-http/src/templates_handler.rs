@@ -9,18 +9,18 @@ use std::sync::Arc;
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
 use quorix_common::{
-    AliasAction, AliasDefinition, ClusterState, ComponentTemplate, DataStreamSpec, IndexTemplate,
+    AliasDefinition, ClusterState, ComponentTemplate, DataStreamSpec, IndexTemplate,
     LegacyIndexTemplate, QuorixError, QuorixResult, TemplateBody, wildcard_match,
 };
-use quorix_index::{ResolvedTemplate, TargetOptions, resolve_targets, resolve_template};
+use quorix_index::ResolvedTemplate;
 use serde_json::{Map, Value, json};
 
 use crate::engine::SingleNodeEngine;
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
-type Resp = Response<FullBytesBody>;
+pub(crate) type Resp = Response<FullBytesBody>;
 
-async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
+pub(crate) async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
 where
     T: Send + 'static,
     Fun: FnOnce() -> QuorixResult<T> + Send + 'static,
@@ -34,7 +34,7 @@ where
     }
 }
 
-fn ok_json_value(status: StatusCode, value: &Value) -> QuorixResult<Resp> {
+pub(crate) fn ok_json_value(status: StatusCode, value: &Value) -> QuorixResult<Resp> {
     let bytes = serde_json::to_vec(value).map_err(|err| QuorixError::Internal {
         reason: format!("failed to serialize template/alias response: {err}"),
         caused_by: None,
@@ -42,11 +42,11 @@ fn ok_json_value(status: StatusCode, value: &Value) -> QuorixResult<Resp> {
     Ok(json_response(status, Bytes::from(bytes)))
 }
 
-fn ack_ok() -> QuorixResult<Resp> {
+pub(crate) fn ack_ok() -> QuorixResult<Resp> {
     ok_json_value(StatusCode::OK, &json!({ "acknowledged": true }))
 }
 
-fn empty(status: StatusCode) -> Resp {
+pub(crate) fn empty(status: StatusCode) -> Resp {
     json_response(status, Bytes::new())
 }
 
@@ -59,7 +59,7 @@ fn required_param(ctx: &HttpRequestContext, name: &str) -> QuorixResult<String> 
         })
 }
 
-fn parse_body_object(body: &[u8]) -> QuorixResult<Map<String, Value>> {
+pub(crate) fn parse_body_object(body: &[u8]) -> QuorixResult<Map<String, Value>> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
@@ -260,7 +260,7 @@ fn parse_data_stream_spec(val: Option<&Value>) -> QuorixResult<Option<DataStream
     }))
 }
 
-fn alias_def_to_value(def: &AliasDefinition) -> Value {
+pub(crate) fn alias_def_to_value(def: &AliasDefinition) -> Value {
     let mut obj = Map::new();
     if let Some(f) = &def.filter
         && let Ok(parsed) = serde_json::from_str::<Value>(f)
@@ -299,22 +299,38 @@ fn stringify_setting_values(value: &Value) -> Value {
     }
 }
 
-fn normalize_settings_json_for_output(raw: &str) -> Option<Value> {
-    let parsed: Value = serde_json::from_str(raw).ok()?;
-    let Value::Object(obj) = parsed else {
+/// The settings of a template as `GET` prints them: strings, nested under `index` or flat.
+fn normalize_settings_json_for_output(raw: &str, flat_keys: bool) -> Option<Value> {
+    let Value::Object(parsed) = serde_json::from_str::<Value>(raw).ok()? else {
         return None;
     };
-    let inner = match obj.get("index") {
-        Some(Value::Object(inner)) => inner.clone(),
-        _ => obj,
-    };
-    Some(json!({ "index": stringify_setting_values(&Value::Object(inner)) }))
+    let flat: BTreeMap<String, Value> = quorix_index::flatten_index_settings(&parsed)
+        .into_iter()
+        .map(|(key, value)| (key, quorix_index::setting_text(&value)))
+        .collect();
+    if flat_keys {
+        return Some(Value::Object(flat.into_iter().collect()));
+    }
+    let nested = quorix_index::nest_settings(&flat);
+    Some(if nested.is_empty() {
+        json!({ "index": {} })
+    } else {
+        Value::Object(nested)
+    })
 }
 
-fn template_body_to_value(body: &TemplateBody) -> Value {
+/// Whether the request asks for settings as flat `index.x` keys.
+fn flat_settings(ctx: &HttpRequestContext) -> bool {
+    ctx.query
+        .extra
+        .get("flat_settings")
+        .is_some_and(|value| value.is_empty() || value == "true")
+}
+
+fn template_body_to_value(body: &TemplateBody, flat: bool) -> Value {
     let mut obj = Map::new();
     if let Some(s) = &body.settings_json
-        && let Some(parsed) = normalize_settings_json_for_output(s)
+        && let Some(parsed) = normalize_settings_json_for_output(s, flat)
     {
         obj.insert("settings".to_owned(), parsed);
     }
@@ -334,10 +350,10 @@ fn template_body_to_value(body: &TemplateBody) -> Value {
     Value::Object(obj)
 }
 
-fn resolved_template_to_value(resolved: &ResolvedTemplate) -> Value {
+fn resolved_template_to_value(resolved: &ResolvedTemplate, flat: bool) -> Value {
     let mut obj = Map::new();
     if let Some(s) = &resolved.settings_json
-        && let Some(parsed) = normalize_settings_json_for_output(s)
+        && let Some(parsed) = normalize_settings_json_for_output(s, flat)
     {
         obj.insert("settings".to_owned(), parsed);
     }
@@ -355,9 +371,9 @@ fn resolved_template_to_value(resolved: &ResolvedTemplate) -> Value {
     Value::Object(obj)
 }
 
-fn component_template_to_value(tpl: &ComponentTemplate) -> Value {
+fn component_template_to_value(tpl: &ComponentTemplate, flat: bool) -> Value {
     let mut inner = Map::new();
-    inner.insert("template".to_owned(), template_body_to_value(&tpl.template));
+    inner.insert("template".to_owned(), template_body_to_value(&tpl.template, flat));
     if let Some(v) = tpl.version {
         inner.insert("version".to_owned(), Value::Number(v.into()));
     }
@@ -375,12 +391,12 @@ fn component_template_to_value(tpl: &ComponentTemplate) -> Value {
     })
 }
 
-fn index_template_to_value(tpl: &IndexTemplate) -> Value {
+fn index_template_to_value(tpl: &IndexTemplate, flat: bool) -> Value {
     let mut inner = Map::new();
     inner.insert("index_patterns".to_owned(), json!(tpl.index_patterns));
     inner.insert("priority".to_owned(), json!(tpl.priority));
     inner.insert("composed_of".to_owned(), json!(tpl.composed_of));
-    inner.insert("template".to_owned(), template_body_to_value(&tpl.template));
+    inner.insert("template".to_owned(), template_body_to_value(&tpl.template, flat));
     if let Some(v) = tpl.version {
         inner.insert("version".to_owned(), json!(v));
     }
@@ -410,7 +426,7 @@ fn index_template_to_value(tpl: &IndexTemplate) -> Value {
     })
 }
 
-fn legacy_template_to_value(tpl: &LegacyIndexTemplate) -> Value {
+fn legacy_template_to_value(tpl: &LegacyIndexTemplate, flat: bool) -> Value {
     let mut obj = Map::new();
     obj.insert("order".to_owned(), json!(tpl.order));
     obj.insert("index_patterns".to_owned(), json!(tpl.index_patterns));
@@ -418,7 +434,7 @@ fn legacy_template_to_value(tpl: &LegacyIndexTemplate) -> Value {
         "settings".to_owned(),
         tpl.settings_json
             .as_deref()
-            .and_then(normalize_settings_json_for_output)
+            .and_then(|raw| normalize_settings_json_for_output(raw, flat))
             .unwrap_or_else(|| json!({ "index": {} })),
     );
     obj.insert(
@@ -489,11 +505,11 @@ pub async fn dispatch_template_or_alias(
         "indices.delete_template" => op_delete_legacy_template(engine, ctx).await,
         "indices.exists_template" => op_exists_legacy_template(engine, ctx).await,
         // Aliases
-        "indices.update_aliases" => op_update_aliases(engine, ctx).await,
-        "indices.put_alias" => op_put_alias(engine, ctx).await,
-        "indices.get_alias" => op_get_alias(engine, ctx).await,
-        "indices.delete_alias" => op_delete_alias(engine, ctx).await,
-        "indices.exists_alias" => op_exists_alias(engine, ctx).await,
+        "indices.update_aliases" => crate::alias_api::op_update_aliases(engine, ctx).await,
+        "indices.put_alias" => crate::alias_api::op_put_alias(engine, ctx).await,
+        "indices.get_alias" => crate::alias_api::op_get_alias(engine, ctx).await,
+        "indices.delete_alias" => crate::alias_api::op_delete_alias(engine, ctx).await,
+        "indices.exists_alias" => crate::alias_api::op_exists_alias(engine, ctx).await,
         _ => return None,
     };
     Some(result)
@@ -545,9 +561,10 @@ async fn op_get_component_template(
             reason: format!("component template [{missing}] missing"),
         });
     }
+    let flat = flat_settings(ctx);
     let items: Vec<Value> = entries
         .iter()
-        .map(|tpl| component_template_to_value(tpl))
+        .map(|tpl| component_template_to_value(tpl, flat))
         .collect();
     ok_json_value(StatusCode::OK, &json!({ "component_templates": items }))
 }
@@ -603,8 +620,24 @@ async fn op_put_index_template(
 ) -> QuorixResult<Resp> {
     let name = required_param(ctx, "name")?;
     let body = ctx.effective_body.clone();
+    let create = ctx
+        .query
+        .extra
+        .get("create")
+        .is_some_and(|value| value.is_empty() || value == "true");
     let engine = Arc::clone(engine);
     blocking(move || {
+        if create
+            && engine
+                .metadata_store()
+                .current_state()
+                .index_template(&name)
+                .is_some()
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index template [{name}] already exists"),
+            });
+        }
         let map = parse_body_object(&body)?;
         let template = IndexTemplate {
             name: name.clone(),
@@ -651,9 +684,10 @@ async fn op_get_index_template(
             reason: format!("index template matching [{missing}] not found"),
         });
     }
+    let flat = flat_settings(ctx);
     let items: Vec<Value> = entries
         .iter()
-        .map(|tpl| index_template_to_value(tpl))
+        .map(|tpl| index_template_to_value(tpl, flat))
         .collect();
     ok_json_value(StatusCode::OK, &json!({ "index_templates": items }))
 }
@@ -701,43 +735,83 @@ async fn op_exists_index_template(
     }))
 }
 
+/// The template named in the body of a simulate request, if there is a body.
+fn simulated_template(name: &str, body: &[u8]) -> QuorixResult<Option<IndexTemplate>> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let map = parse_body_object(body)?;
+    Ok(Some(IndexTemplate {
+        name: name.to_owned(),
+        index_patterns: parse_string_list(map.get("index_patterns"), "index_patterns")?,
+        priority: map.get("priority").and_then(Value::as_u64).unwrap_or(0),
+        composed_of: parse_string_list(map.get("composed_of"), "composed_of")?,
+        template: parse_template_body(map.get("template"))?,
+        version: map.get("version").and_then(Value::as_i64),
+        meta_json: opt_obj_to_json(map.get("_meta"))?,
+        allow_auto_create: map.get("allow_auto_create").and_then(Value::as_bool),
+        data_stream: parse_data_stream_spec(map.get("data_stream"))?,
+    }))
+}
+
+/// The templates, composable and legacy, whose patterns overlap `patterns` apart from
+/// `candidate`, sorted by name.
+fn overlapping_templates(state: &ClusterState, candidate: &str, patterns: &[String]) -> Value {
+    let mut found: BTreeMap<&str, &[String]> = BTreeMap::new();
+    for tpl in state.legacy_templates.values() {
+        if quorix_common::patterns_actually_overlap(patterns, &tpl.index_patterns) {
+            found.insert(tpl.name.as_str(), tpl.index_patterns.as_slice());
+        }
+    }
+    for tpl in state.index_templates.values() {
+        if tpl.name != candidate
+            && quorix_common::patterns_actually_overlap(patterns, &tpl.index_patterns)
+        {
+            found.insert(tpl.name.as_str(), tpl.index_patterns.as_slice());
+        }
+    }
+    Value::Array(
+        found
+            .into_iter()
+            .map(|(name, patterns)| json!({ "name": name, "index_patterns": patterns }))
+            .collect(),
+    )
+}
+
+fn with_template(state: &ClusterState, tpl: &IndexTemplate) -> Arc<ClusterState> {
+    let mut next = state.clone();
+    let mut templates = (*next.index_templates).clone();
+    templates.insert(tpl.name.clone(), Arc::new(tpl.clone()));
+    next.index_templates = Arc::new(templates);
+    Arc::new(next)
+}
+
 async fn op_simulate_template(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let name = ctx.matched.param("name").map(str::to_owned);
-    let body = ctx.effective_body.clone();
     let state = engine.metadata_store().current_state();
-    let tpl_name = name.unwrap_or_else(|| "_simulated_".to_owned());
-    let resolved = if body.iter().all(u8::is_ascii_whitespace) {
-        let tpl = state
-            .index_template(&tpl_name)
-            .ok_or_else(|| QuorixError::ResourceNotFound {
-                resource_type: "index_template".to_owned(),
-                resource_id: tpl_name.clone(),
-                reason: format!("index template [{tpl_name}] missing"),
-            })?;
-        simulate_single_template(&state, tpl)
-    } else {
-        let map = parse_body_object(&body)?;
-        let tpl = IndexTemplate {
-            name: tpl_name,
-            index_patterns: parse_string_list(map.get("index_patterns"), "index_patterns")?,
-            priority: map.get("priority").and_then(Value::as_u64).unwrap_or(0),
-            composed_of: parse_string_list(map.get("composed_of"), "composed_of")?,
-            template: parse_template_body(map.get("template"))?,
-            version: map.get("version").and_then(Value::as_i64),
-            meta_json: opt_obj_to_json(map.get("_meta"))?,
-            allow_auto_create: map.get("allow_auto_create").and_then(Value::as_bool),
-            data_stream: parse_data_stream_spec(map.get("data_stream"))?,
-        };
-        simulate_single_template(&state, &tpl)
+    let flat = flat_settings(ctx);
+    let (state, tpl) = match simulated_template(name.as_deref().unwrap_or("_simulated_"), &ctx.effective_body)? {
+        Some(tpl) => (with_template(&state, &tpl), tpl),
+        None => {
+            let tpl_name = name.unwrap_or_default();
+            let tpl = state
+                .index_template(&tpl_name)
+                .map(|tpl| (**tpl).clone())
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("unable to simulate template [{tpl_name}] that does not exist"),
+                })?;
+            (state, tpl)
+        }
     };
+    let resolved = quorix_index::resolve_composable(&state, &tpl);
     ok_json_value(
         StatusCode::OK,
         &json!({
-            "template": resolved_template_to_value(&resolved),
-            "overlapping": [],
+            "template": resolved_template_to_value(&resolved, flat),
+            "overlapping": overlapping_templates(&state, &tpl.name, &tpl.index_patterns),
         }),
     )
 }
@@ -748,28 +822,32 @@ async fn op_simulate_index_template(
 ) -> QuorixResult<Resp> {
     let index_name = required_param(ctx, "name")?;
     let state = engine.metadata_store().current_state();
-    let resolved = resolve_template(&state, &index_name).unwrap_or_default();
+    let flat = flat_settings(ctx);
+    let state = match simulated_template("simulate_index_template", &ctx.effective_body)? {
+        Some(tpl) => with_template(&state, &tpl),
+        None => state,
+    };
+    let winner = state
+        .index_templates
+        .values()
+        .filter(|tpl| {
+            tpl.index_patterns
+                .iter()
+                .any(|pattern| wildcard_match(pattern, &index_name))
+        })
+        .max_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)))
+        .cloned();
+    let Some(winner) = winner else {
+        return ok_json_value(StatusCode::OK, &json!({}));
+    };
+    let resolved = quorix_index::resolve_composable(&state, &winner);
     ok_json_value(
         StatusCode::OK,
         &json!({
-            "template": resolved_template_to_value(&resolved),
-            "overlapping": [],
+            "template": resolved_template_to_value(&resolved, flat),
+            "overlapping": overlapping_templates(&state, &winner.name, &winner.index_patterns),
         }),
     )
-}
-
-fn simulate_single_template(state: &ClusterState, tpl: &IndexTemplate) -> ResolvedTemplate {
-    let mut temp_state = state.clone();
-    let mut map = (*temp_state.index_templates).clone();
-    map.insert(tpl.name.clone(), Arc::new(tpl.clone()));
-    temp_state.index_templates = Arc::new(map);
-    if let Some(first_pat) = tpl.index_patterns.first() {
-        let probe = first_pat.replace('*', "x");
-        if let Some(resolved) = resolve_template(&temp_state, &probe) {
-            return resolved;
-        }
-    }
-    ResolvedTemplate::default()
 }
 
 // ----- Legacy Templates --------------------------------------------------------------------
@@ -780,14 +858,35 @@ async fn op_put_legacy_template(
 ) -> QuorixResult<Resp> {
     let name = required_param(ctx, "name")?;
     let body = ctx.effective_body.clone();
+    let create = ctx
+        .query
+        .extra
+        .get("create")
+        .is_some_and(|value| value.is_empty() || value == "true");
     let engine = Arc::clone(engine);
     blocking(move || {
+        if create
+            && engine
+                .metadata_store()
+                .current_state()
+                .legacy_template(&name)
+                .is_some()
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index_template [{name}] already exists"),
+            });
+        }
         let map = parse_body_object(&body)?;
         let patterns = if map.contains_key("index_patterns") {
             parse_string_list(map.get("index_patterns"), "index_patterns")?
         } else {
             parse_string_list(map.get("template"), "template")?
         };
+        if patterns.is_empty() {
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: index patterns are missing;".to_owned(),
+            });
+        }
         if let Some(mappings) = map.get("mappings") {
             quorix_index::mapping::validate_template_mapping_dates(mappings)?;
         }
@@ -829,7 +928,7 @@ async fn op_get_legacy_template(
     }
     let mut out = Map::new();
     for tpl in entries {
-        out.insert(tpl.name.clone(), legacy_template_to_value(&tpl));
+        out.insert(tpl.name.clone(), legacy_template_to_value(&tpl, flat_settings(ctx)));
     }
     ok_json_value(StatusCode::OK, &Value::Object(out))
 }
@@ -877,111 +976,6 @@ async fn op_exists_legacy_template(
     }))
 }
 
-// ----- Aliases -----------------------------------------------------------------------------
-
-async fn op_update_aliases(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let body = ctx.effective_body.clone();
-    let engine = Arc::clone(engine);
-    blocking(move || {
-        let map = parse_body_object(&body)?;
-        let Some(actions_val) = map.get("actions").and_then(Value::as_array) else {
-            return Err(QuorixError::Parsing {
-                reason: "POST /_aliases body must contain an [actions] array".to_owned(),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
-        };
-        let state = engine.metadata_store().current_state();
-        let mut actions = Vec::new();
-        for item in actions_val {
-            let Some(item_obj) = item.as_object() else {
-                return Err(QuorixError::Parsing {
-                    reason: "each element of [actions] must be a JSON object".to_owned(),
-                    line: None,
-                    col: None,
-                    caused_by: None,
-                });
-            };
-            if let Some(add) = item_obj.get("add").and_then(Value::as_object) {
-                let alias = add
-                    .get("alias")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| QuorixError::IllegalArgument {
-                        reason: "alias action [add] requires [alias]".to_owned(),
-                    })?
-                    .to_owned();
-                let indices = expand_action_indices(&state, add)?;
-                let definition = parse_alias_definition(&Value::Object(add.clone()))?;
-                for index in indices {
-                    actions.push(AliasAction::Add {
-                        index,
-                        alias: alias.clone(),
-                        definition: definition.clone(),
-                    });
-                }
-            } else if let Some(remove) = item_obj.get("remove").and_then(Value::as_object) {
-                let alias = remove
-                    .get("alias")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| QuorixError::IllegalArgument {
-                        reason: "alias action [remove] requires [alias]".to_owned(),
-                    })?
-                    .to_owned();
-                let indices = expand_action_indices(&state, remove)?;
-                for index in indices {
-                    actions.push(AliasAction::Remove {
-                        index,
-                        alias: alias.clone(),
-                    });
-                }
-            } else if let Some(remove_idx) = item_obj.get("remove_index").and_then(Value::as_object)
-            {
-                let indices = expand_action_indices(&state, remove_idx)?;
-                for index in indices {
-                    actions.push(AliasAction::RemoveIndex { index });
-                }
-            } else {
-                return Err(QuorixError::IllegalArgument {
-                    reason: "unsupported alias action (expected add, remove, or remove_index)"
-                        .to_owned(),
-                });
-            }
-        }
-        engine.update_aliases(actions)
-    })
-    .await?;
-    ack_ok()
-}
-
-fn expand_action_indices(
-    state: &ClusterState,
-    obj: &Map<String, Value>,
-) -> QuorixResult<Vec<String>> {
-    let raw = if let Some(idx) = obj.get("index") {
-        parse_string_list(Some(idx), "index")?
-    } else if let Some(idxs) = obj.get("indices") {
-        parse_string_list(Some(idxs), "indices")?
-    } else {
-        return Err(QuorixError::IllegalArgument {
-            reason: "alias action requires [index] or [indices]".to_owned(),
-        });
-    };
-    let expr = raw.join(",");
-    let resolved = resolve_targets(
-        state,
-        Some(&expr),
-        TargetOptions {
-            ignore_unavailable: false,
-            allow_no_indices: false,
-        },
-    )?;
-    Ok(resolved.indices)
-}
-
 /// Indices and alias of a `PUT _alias` request.
 pub(crate) struct AliasTarget {
     /// Index expression.
@@ -1010,166 +1004,6 @@ impl AliasTarget {
             alias: name("alias", "name").ok_or_else(|| missing("aliases"))?,
         })
     }
-}
-
-async fn op_put_alias(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let AliasTarget { indices, alias } = AliasTarget::of(ctx)?;
-    let body = ctx.effective_body.clone();
-    let engine = Arc::clone(engine);
-    blocking(move || {
-        let state = engine.metadata_store().current_state();
-        let resolved = resolve_targets(
-            &state,
-            Some(&indices),
-            TargetOptions {
-                ignore_unavailable: false,
-                allow_no_indices: false,
-            },
-        )?;
-        let definition = if body.iter().all(u8::is_ascii_whitespace) {
-            AliasDefinition::default()
-        } else {
-            let map = parse_body_object(&body)?;
-            parse_alias_definition(&Value::Object(map))?
-        };
-        let actions: Vec<AliasAction> = resolved
-            .indices
-            .into_iter()
-            .map(|index| AliasAction::Add {
-                index,
-                alias: alias.clone(),
-                definition: definition.clone(),
-            })
-            .collect();
-        engine.update_aliases(actions)
-    })
-    .await?;
-    ack_ok()
-}
-
-async fn op_delete_alias(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let index_expr = required_param(ctx, "index")?;
-    let alias_name = required_param(ctx, "name")?;
-    let engine = Arc::clone(engine);
-    blocking(move || {
-        let state = engine.metadata_store().current_state();
-        let resolved = resolve_targets(
-            &state,
-            Some(&index_expr),
-            TargetOptions {
-                ignore_unavailable: false,
-                allow_no_indices: false,
-            },
-        )?;
-        let actions: Vec<AliasAction> = resolved
-            .indices
-            .into_iter()
-            .map(|index| AliasAction::Remove {
-                index,
-                alias: alias_name.clone(),
-            })
-            .collect();
-        engine.update_aliases(actions)
-    })
-    .await?;
-    ack_ok()
-}
-
-async fn op_get_alias(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let index_expr = ctx.matched.param("index").map(str::to_owned);
-    let alias_filter = ctx.matched.param("name").map(str::to_owned);
-    let state = engine.metadata_store().current_state();
-    let target_indices = match index_expr.as_deref() {
-        Some(expr) => {
-            resolve_targets(
-                &state,
-                Some(expr),
-                TargetOptions {
-                    ignore_unavailable: false,
-                    allow_no_indices: true,
-                },
-            )?
-            .indices
-        }
-        None => {
-            let mut all: Vec<String> = state.indices_by_name.keys().cloned().collect();
-            all.sort();
-            all
-        }
-    };
-
-    let mut out = Map::new();
-    let mut matched_any_alias = false;
-    for idx_name in target_indices {
-        let aliases = state.aliases_for_index(&idx_name);
-        let filtered: Map<String, Value> = aliases
-            .into_iter()
-            .filter(|(a_name, _)| matches_filter(a_name, alias_filter.as_deref()))
-            .map(|(a_name, def)| (a_name, alias_def_to_value(&def)))
-            .collect();
-        if !filtered.is_empty() || alias_filter.is_none() {
-            if !filtered.is_empty() {
-                matched_any_alias = true;
-            }
-            out.insert(idx_name, json!({ "aliases": Value::Object(filtered) }));
-        }
-    }
-
-    if !matched_any_alias && is_exact_name(alias_filter.as_deref()) {
-        let missing = alias_filter.unwrap_or_default();
-        return ok_json_value(
-            StatusCode::NOT_FOUND,
-            &json!({ "error": format!("alias [{missing}] missing"), "status": 404 }),
-        );
-    }
-
-    ok_json_value(StatusCode::OK, &Value::Object(out))
-}
-
-async fn op_exists_alias(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let index_expr = ctx.matched.param("index").map(str::to_owned);
-    let alias_filter = required_param(ctx, "name")?;
-    let state = engine.metadata_store().current_state();
-    let exists = match index_expr.as_deref() {
-        Some(expr) => resolve_targets(
-            &state,
-            Some(expr),
-            TargetOptions {
-                ignore_unavailable: true,
-                allow_no_indices: true,
-            },
-        )
-        .map(|resolved| {
-            resolved.indices.iter().any(|idx| {
-                state
-                    .aliases_for_index(idx)
-                    .keys()
-                    .any(|a| matches_filter(a, Some(&alias_filter)))
-            })
-        })
-        .unwrap_or(false),
-        None => state
-            .aliases
-            .keys()
-            .any(|a| matches_filter(a, Some(&alias_filter))),
-    };
-    Ok(empty(if exists {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    }))
 }
 
 trait PipeOk {

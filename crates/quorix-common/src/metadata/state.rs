@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use super::cluster::{ClusterNode, IndexAllocation};
 use super::templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DataStreamMetadata, IndexTemplate,
-    IngestPipelineMetadata, LegacyIndexTemplate, patterns_overlap, wildcard_match,
+    IngestPipelineMetadata, LegacyIndexTemplate, patterns_actually_overlap, wildcard_match,
 };
 use crate::CoarseMap;
 use crate::error::{QuorixError, QuorixResult};
@@ -3009,26 +3009,34 @@ impl ClusterState {
                 });
             }
         }
-        for (other_name, other) in self.index_templates.iter() {
-            if other_name == &template.name || other.priority != template.priority {
-                continue;
-            }
-            for pat_a in &template.index_patterns {
-                for pat_b in &other.index_patterns {
-                    if patterns_overlap(pat_a, pat_b) {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "index template [{}] has index patterns [{}] matching patterns from existing older template [{}] with patterns [{}] and identical priority [{}]",
-                                template.name,
-                                template.index_patterns.join(", "),
-                                other_name,
-                                other.index_patterns.join(", "),
-                                template.priority
-                            ),
-                        });
-                    }
-                }
-            }
+        let same_priority: Vec<(&String, &Arc<IndexTemplate>)> = self
+            .index_templates
+            .iter()
+            .filter(|(name, other)| {
+                *name != &template.name
+                    && other.priority == template.priority
+                    && patterns_actually_overlap(&template.index_patterns, &other.index_patterns)
+            })
+            .collect();
+        if !same_priority.is_empty() {
+            let mut names: Vec<&str> = same_priority.iter().map(|(name, _)| name.as_str()).collect();
+            names.sort_unstable();
+            let patterns: Vec<String> = names
+                .iter()
+                .filter_map(|name| self.index_templates.get(*name))
+                .zip(&names)
+                .map(|(other, name)| format!("{name} => [{}]", other.index_patterns.join(", ")))
+                .collect();
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index template [{}] has index patterns [{}] matching patterns from existing templates [{}] with patterns ({}) that have the same priority [{}], multiple index templates may not match during index creation, please use a different priority",
+                    template.name,
+                    template.index_patterns.join(", "),
+                    names.join(","),
+                    patterns.join(","),
+                    template.priority
+                ),
+            });
         }
 
         let mut next = (*self.index_templates).clone();

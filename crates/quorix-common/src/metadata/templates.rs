@@ -264,6 +264,19 @@ pub fn patterns_overlap(a: &str, b: &str) -> bool {
     next[0]
 }
 
+/// Whether two sets of index patterns overlap in practice: a pattern with its `*` removed
+/// (the shortest name it matches) is matched by a pattern of the other set.
+#[must_use]
+pub fn patterns_actually_overlap(first: &[String], second: &[String]) -> bool {
+    let shortest_in = |from: &[String], others: &[String]| {
+        from.iter().any(|pattern| {
+            let shortest = pattern.replace('*', "");
+            others.iter().any(|other| wildcard_match(other, &shortest))
+        })
+    };
+    shortest_in(first, second) || shortest_in(second, first)
+}
+
 /// Persisted OpenSearch ingest pipeline definition (`_ingest/pipeline/{id}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestPipelineMetadata {
