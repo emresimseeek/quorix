@@ -744,7 +744,7 @@ fn register_alone(
         http_addr,
         roles: config.node_roles.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        attributes: std::collections::BTreeMap::new(),
+        attributes: config.node_attributes.clone(),
         present: true,
     };
     if known.is_some_and(|k| k.present && same_description(&k, &node)) {

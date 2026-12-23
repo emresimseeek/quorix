@@ -122,11 +122,28 @@ pub async fn dispatch_cat_or_list_with_security(
         }
         "cat.plugins" => cat_cluster::cat_plugins(engine, &opts, sec),
         "cat.recovery" => cat_cluster::cat_recovery(engine, ctx, &opts, sec).await,
-        "cat.repositories" => render_table(COLS_CAT_REPOSITORIES, Vec::new(), &opts, sec, None),
+        "cat.repositories" => {
+            let rows = engine
+                .snapshot_engine()
+                .repositories()
+                .list()
+                .into_iter()
+                .map(|repo| {
+                    row_of(
+                        COLS_CAT_REPOSITORIES,
+                        vec![
+                            ("id", repo.name.clone()),
+                            ("type", repo.repo_type.as_str().to_owned()),
+                        ],
+                    )
+                })
+                .collect();
+            render_table(COLS_CAT_REPOSITORIES, rows, &opts, sec, None)
+        }
         "cat.segment_replication" => op_cat_segment_replication(engine, ctx, &opts, sec).await,
         "cat.segments" => op_cat_segments(engine, ctx, &opts, sec).await,
         "cat.shards" => op_cat_shards(engine, ctx, &opts, sec).await,
-        "cat.snapshots" => render_table(COLS_CAT_SNAPSHOTS, Vec::new(), &opts, sec, None),
+        "cat.snapshots" => op_cat_snapshots(engine, ctx, &opts, sec).await,
         "cat.tasks" => render_table(COLS_CAT_TASKS, Vec::new(), &opts, sec, None),
         "cat.templates" => op_cat_templates(engine, ctx, &opts, sec).await,
         "cat.thread_pool" => cat_cluster::cat_thread_pool(engine, ctx, &opts, sec).await,
@@ -344,7 +361,22 @@ async fn op_cat_segments(
     let local_id = view.local.id.as_str().to_owned();
     let engine = Arc::clone(engine);
     let items = blocking(move || {
-        let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+        let targets = match expr.as_deref() {
+            Some(_) => engine
+                .resolve_search_targets(expr.as_deref(), false, true)?
+                .indices,
+            None => engine
+                .resolve_indices(None, false, true)?
+                .into_iter()
+                .filter(|name| {
+                    engine
+                        .metadata_store()
+                        .current_state()
+                        .index_by_name(name)
+                        .is_none_or(|m| !crate::indices_ops::is_index_closed(m))
+                })
+                .collect(),
+        };
         let mut out = Vec::new();
         for name in targets {
             for seg in engine.segment_rows(&name)? {
@@ -379,7 +411,7 @@ async fn op_cat_segments(
                     ("docs.count", seg.docs_count.to_string()),
                     ("docs.deleted", seg.docs_deleted.to_string()),
                     ("size", format_bytes(seg.size_bytes, byte_unit)),
-                    ("size.memory", format_bytes(0, byte_unit)),
+                    ("size.memory", "0".to_owned()),
                     ("committed", seg.compound.to_string()),
                     ("searchable", seg.search.to_string()),
                     ("version", "10.6.0".to_owned()),
@@ -389,6 +421,66 @@ async fn op_cat_segments(
         })
         .collect();
     render_table(COLS_CAT_SEGMENTS, rows, opts, sec, Some("index"))
+}
+
+async fn op_cat_snapshots(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let snapshots = engine.snapshot_engine();
+    let ignore_unavailable = ctx
+        .query
+        .extra
+        .get("ignore_unavailable")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    let repos: Vec<String> = match ctx.matched.param("repository") {
+        Some(raw) if raw != "_all" => raw.split(',').map(str::to_owned).collect(),
+        _ => snapshots
+            .repositories()
+            .list()
+            .into_iter()
+            .map(|r| r.name)
+            .collect(),
+    };
+    let mut rows = Vec::new();
+    for repo in repos {
+        let found = match snapshots.get_snapshots(&repo, "_all").await {
+            Ok(found) => found,
+            Err(_) if ignore_unavailable => continue,
+            Err(err) => {
+                return Err(QuorixError::ResourceNotFound {
+                    resource_type: "repository".to_owned(),
+                    resource_id: repo.clone(),
+                    reason: err.to_string(),
+                });
+            }
+        };
+        for snap in found {
+            let start = snap.start_time_in_millis / 1_000;
+            let end = snap.end_time_in_millis / 1_000;
+            let took = snap.end_time_in_millis.saturating_sub(snap.start_time_in_millis);
+            rows.push(row_of(
+                COLS_CAT_SNAPSHOTS,
+                vec![
+                    ("id", snap.snapshot.clone()),
+                    ("status", snap.state.as_str().to_owned()),
+                    ("start_epoch", start.to_string()),
+                    ("start_time", format_hms_utc(start)),
+                    ("end_epoch", end.to_string()),
+                    ("end_time", format_hms_utc(end)),
+                    ("duration", crate::cat_list::format_time_ms(took, opts.time)),
+                    ("indices", snap.indices.len().to_string()),
+                    ("successful_shards", snap.successful_shards.to_string()),
+                    ("failed_shards", snap.failed_shards.to_string()),
+                    ("total_shards", snap.total_shards.to_string()),
+                    ("reason", snap.failures.join(", ")),
+                ],
+            ));
+        }
+    }
+    render_table(COLS_CAT_SNAPSHOTS, rows, opts, sec, None)
 }
 
 async fn op_cat_templates(
@@ -423,7 +515,7 @@ async fn op_cat_templates(
                 format!("[{}]", tpl.index_patterns.join(", ")),
                 tpl.order.to_string(),
                 tpl.version.map_or_else(String::new, |v| v.to_string()),
-                "[]".to_owned(),
+                String::new(),
             ]);
         }
         out.sort_by(|a, b| a[0].cmp(&b[0]));

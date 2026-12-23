@@ -303,7 +303,8 @@ fn implied_routing(
 /// Host part of a `host:port` address.
 pub(crate) fn host_of(addr: &str) -> &str {
     let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
-    host.trim_start_matches('[').trim_end_matches(']')
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() { "127.0.0.1" } else { host }
 }
 
 /// One letter per built-in role, sorted, `-` for a node without roles.

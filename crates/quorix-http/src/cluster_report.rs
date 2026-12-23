@@ -13,6 +13,7 @@ use crate::cat_list::{
     COLS_CAT_ALLOCATION, COLS_CAT_INDICES, COLS_CAT_NODES, COLS_CAT_RECOVERY, COLS_CAT_SHARDS,
     row_of,
 };
+use crate::host_stats::{disk_usage, file_descriptors, load_average, process_rss, total_memory};
 use crate::cluster_health::{Status, write_percent};
 use crate::cluster_view::{ClusterView, IndexView, host_of, role_letters};
 use crate::engine::SingleNodeEngine;
@@ -188,43 +189,6 @@ pub(crate) async fn gather_copy_sizes(
 
 // ----- _cat rows ----------------------------------------------------------------------------
 
-/// Disk of the file system the node runs on, in bytes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct DiskUsage {
-    pub total: u64,
-    pub available: u64,
-}
-
-/// Reads the disk the working directory lives on from `df`; zeros when it cannot be read.
-pub(crate) fn disk_usage() -> DiskUsage {
-    #[cfg(miri)]
-    {
-        DiskUsage::default()
-    }
-    #[cfg(not(miri))]
-    {
-        let Ok(output) = std::process::Command::new("df").args(["-Pk", "."]).output() else {
-            return DiskUsage::default();
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let Some(line) = text.lines().nth(1) else {
-            return DiskUsage::default();
-        };
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let kib = |at: usize| {
-            fields
-                .get(at)
-                .and_then(|f| f.parse::<u64>().ok())
-                .unwrap_or(0)
-                .saturating_mul(1024)
-        };
-        DiskUsage {
-            total: kib(1),
-            available: kib(3),
-        }
-    }
-}
-
 /// Index uuid as OpenSearch prints it: 22 characters of URL-safe base64 without padding.
 pub(crate) fn uuid_base64(uuid: &quorix_common::IndexUuid) -> String {
     const ALPHABET: &[u8; 64] =
@@ -296,6 +260,7 @@ pub(crate) fn index_rows(
     indices: &[&IndexView],
     sizes: &CopySizes,
     health: &BTreeMap<String, Status>,
+    closed: &std::collections::BTreeSet<String>,
     unit: impl Fn(u64) -> String,
 ) -> Vec<Vec<String>> {
     indices
@@ -303,6 +268,19 @@ pub(crate) fn index_rows(
         .map(|index| {
             let primary = sizes.primary(index);
             let total = sizes.total(&index.name);
+            if closed.contains(&index.name) {
+                return row_of(
+                    COLS_CAT_INDICES,
+                    vec![
+                        ("health", "green".to_owned()),
+                        ("status", "close".to_owned()),
+                        ("index", index.name.clone()),
+                        ("uuid", uuid_base64(&index.uuid)),
+                        ("pri", index.number_of_shards.to_string()),
+                        ("rep", index.number_of_replicas.to_string()),
+                    ],
+                );
+            }
             let mut cells = vec![
                 (
                     "health",
@@ -330,9 +308,20 @@ pub(crate) fn index_rows(
         .collect()
 }
 
-/// `_cat/nodes`: one row per node.
-pub(crate) fn node_rows(view: &ClusterView, nodes: &[Arc<ClusterNode>], full_id: bool) -> Vec<Vec<String>> {
+/// `_cat/nodes`: one row per node. Numbers of the machine and process are those of this node;
+/// `unit` formats sizes.
+pub(crate) fn node_rows(
+    view: &ClusterView,
+    nodes: &[Arc<ClusterNode>],
+    full_id: bool,
+    unit: impl Fn(u64) -> String,
+) -> Vec<Vec<String>> {
     let disk = disk_usage();
+    let rss = process_rss();
+    let memory = total_memory();
+    let (fd_open, fd_max) = file_descriptors();
+    let (l1, l5, l15) = load_average();
+    let percent = |part: u64, whole: u64| part.saturating_mul(100).checked_div(whole).unwrap_or(0);
     nodes
         .iter()
         .map(|node| {
@@ -343,29 +332,43 @@ pub(crate) fn node_rows(view: &ClusterView, nodes: &[Arc<ClusterNode>], full_id:
                 Some(m) if *m == node.id => "*",
                 Some(_) => "-",
             };
-            let used = disk.total.saturating_sub(disk.available);
+            let port = node.data_addr.rsplit(':').next().unwrap_or("");
+            let port = if port.is_empty() { "-" } else { port };
+            let http = if node.http_addr.is_empty() {
+                format!("{}:9200", host_of(&node.data_addr))
+            } else {
+                node.http_addr.clone()
+            };
             row_of(
                 COLS_CAT_NODES,
                 vec![
                     ("id", if full_id { id.to_owned() } else { short }),
                     ("ip", host_of(&node.data_addr).to_owned()),
-                    ("port", node.data_addr.rsplit(':').next().unwrap_or("").to_owned()),
-                    ("http_address", node.http_addr.clone()),
+                    ("port", port.to_owned()),
+                    ("http_address", http),
                     ("version", node.version.clone()),
-                    ("heap.percent", "0".to_owned()),
-                    ("ram.percent", "0".to_owned()),
+                    ("heap.current", unit(rss)),
+                    ("heap.percent", percent(rss, memory).to_string()),
+                    ("heap.max", unit(memory)),
+                    ("ram.current", unit(rss)),
+                    ("ram.percent", percent(rss, memory).to_string()),
+                    ("ram.max", unit(memory)),
+                    ("file_desc.current", fd_open.to_string()),
+                    ("file_desc.percent", percent(fd_open, fd_max).to_string()),
+                    ("file_desc.max", fd_max.to_string()),
                     ("cpu", "0".to_owned()),
-                    ("load_1m", "0.00".to_owned()),
-                    ("load_5m", "0.00".to_owned()),
-                    ("load_15m", "0.00".to_owned()),
+                    ("load_1m", format!("{l1:.2}")),
+                    ("load_5m", format!("{l5:.2}")),
+                    ("load_15m", format!("{l15:.2}")),
                     ("node.role", role_letters(node)),
                     ("node.roles", node.roles.join(",")),
                     ("cluster_manager", manager.to_owned()),
                     ("master", manager.to_owned()),
                     ("name", node.name.clone()),
-                    ("disk.total", disk.total.to_string()),
-                    ("disk.used", used.to_string()),
-                    ("disk.avail", disk.available.to_string()),
+                    ("disk.avail", unit(disk.available)),
+                    ("disk.total", unit(disk.total)),
+                    ("disk.used", unit(disk.used())),
+                    ("disk.used_percent", disk.used_percent()),
                 ],
             )
         })
@@ -381,7 +384,7 @@ pub(crate) fn allocation_rows(
     include_unassigned: bool,
 ) -> Vec<Vec<String>> {
     let disk = disk_usage();
-    let used = disk.total.saturating_sub(disk.available);
+    let used = disk.used();
     let percent = used.saturating_mul(100).checked_div(disk.total).unwrap_or(0);
     let mut rows: Vec<Vec<String>> = Vec::new();
     for node in nodes {
@@ -432,6 +435,7 @@ pub(crate) fn recovery_rows(
     indices: &[&IndexView],
     sizes: &CopySizes,
     active_only: bool,
+    closed: &std::collections::BTreeSet<String>,
     unit: impl Fn(u64) -> String,
     time: &str,
 ) -> Vec<Vec<String>> {
@@ -457,6 +461,9 @@ pub(crate) fn recovery_rows(
                     host_of(&source.data_addr).to_owned(),
                     source.name.clone(),
                 ),
+                _ if closed.contains(&index.name) => {
+                    ("existing_store", "n/a".to_owned(), "n/a".to_owned())
+                }
                 _ => ("empty_store", "n/a".to_owned(), "n/a".to_owned()),
             };
             let percent = if done { "100.0%" } else { "0.0%" };

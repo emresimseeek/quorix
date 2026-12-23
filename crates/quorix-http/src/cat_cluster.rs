@@ -112,7 +112,8 @@ pub(crate) fn cat_nodes(
 ) -> QuorixResult<RenderedTable> {
     let view = ClusterView::of(engine);
     let full_id = opts.full_id;
-    let rows = node_rows(&view, view.nodes(), full_id);
+    let unit = opts.bytes;
+    let rows = node_rows(&view, view.nodes(), full_id, |b| format_bytes(b, unit));
     render_table(COLS_CAT_NODES, rows, opts, sec, None)
 }
 
@@ -210,26 +211,65 @@ pub(crate) async fn cat_thread_pool(
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
     let filter = ctx.matched.param("thread_pool_patterns").map(str::to_owned);
-    let node_name = engine.local_node().name.clone();
+    let local = engine.local_node();
     let engine = Arc::clone(engine);
-    let pools = blocking(move || Ok(engine.node_stats().thread_pools)).await?;
-    let rows = pools
-        .into_iter()
-        .filter(|p| matches_any_pattern(&p.name, filter.as_deref()))
-        .map(|p| {
+    let live = blocking(move || Ok(engine.node_stats().thread_pools)).await?;
+    // (name, type, minimum, maximum, queue size) of the pools of an OpenSearch node.
+    const POOLS: &[(&str, &str, Option<u32>, Option<u32>, i64)] = &[
+        ("analyze", "fixed", Some(1), Some(1), 16),
+        ("fetch_shard_started", "scaling", Some(1), Some(16), -1),
+        ("fetch_shard_store", "scaling", Some(1), Some(16), -1),
+        ("flush", "scaling", Some(1), Some(5), -1),
+        ("force_merge", "fixed", Some(1), Some(1), -1),
+        ("generic", "scaling", Some(4), Some(128), -1),
+        ("get", "fixed", Some(10), Some(10), 1000),
+        ("index_searcher", "fixed", Some(16), Some(16), -1),
+        ("listener", "fixed", Some(5), Some(5), -1),
+        ("management", "scaling", Some(1), Some(5), -1),
+        ("refresh", "scaling", Some(1), Some(5), -1),
+        ("search", "fixed", Some(16), Some(16), 1000),
+        ("search_throttled", "fixed", Some(1), Some(1), 100),
+        ("snapshot", "scaling", Some(1), Some(5), -1),
+        ("warmer", "scaling", Some(1), Some(5), -1),
+        ("write", "fixed", Some(10), Some(10), 10000),
+    ];
+    let pid = std::process::id().to_string();
+    let host = host_of(&local.data_addr).to_owned();
+    let port = match local.data_addr.rsplit(':').next() {
+        Some(p) if !p.is_empty() => p.to_owned(),
+        _ => "-".to_owned(),
+    };
+    let rows = POOLS
+        .iter()
+        .filter(|(name, ..)| matches_any_pattern(name, filter.as_deref()))
+        .map(|(name, kind, min, max, queue_size)| {
+            let seen = live.iter().find(|p| p.name == *name);
+            let number = |v: Option<u32>| v.map_or_else(String::new, |v| v.to_string());
+            let size = if *kind == "fixed" { number(*max) } else { String::new() };
             row_of(
                 COLS_CAT_THREAD_POOL,
                 vec![
-                    ("node_name", node_name.clone()),
-                    ("name", p.name),
-                    ("type", "fixed".to_owned()),
-                    ("active", p.active.to_string()),
-                    ("pool_size", p.threads.to_string()),
-                    ("queue", p.queue.to_string()),
-                    ("rejected", p.rejected.to_string()),
-                    ("largest", p.threads.to_string()),
-                    ("completed", p.completed.to_string()),
-                    ("total_wait_time", "0".to_owned()),
+                    ("node_name", local.name.clone()),
+                    ("node_id", local.id.as_str().chars().take(4).collect()),
+                    ("ephemeral_node_id", local.id.as_str().chars().take(4).collect()),
+                    ("pid", pid.clone()),
+                    ("host", host.clone()),
+                    ("ip", host.clone()),
+                    ("port", port.clone()),
+                    ("name", (*name).to_owned()),
+                    ("type", (*kind).to_owned()),
+                    ("active", seen.map_or(0, |p| p.active).to_string()),
+                    ("pool_size", seen.map_or(0, |p| p.threads).to_string()),
+                    ("queue", seen.map_or(0, |p| p.queue).to_string()),
+                    ("queue_size", queue_size.to_string()),
+                    ("rejected", seen.map_or(0, |p| p.rejected).to_string()),
+                    ("largest", seen.map_or(0, |p| p.threads).to_string()),
+                    ("completed", seen.map_or(0, |p| p.completed).to_string()),
+                    ("total_wait_time", if name.starts_with("search") || *name == "index_searcher" { format_time_ms(0, opts.time) } else { "-1".to_owned() }),
+                    ("core", if *kind == "scaling" { number(*min) } else { String::new() }),
+                    ("max", if *kind == "scaling" { number(*max) } else { String::new() }),
+                    ("size", size),
+                    ("keep_alive", if *kind == "scaling" { "5m".to_owned() } else { String::new() }),
                 ],
             )
         })
@@ -284,6 +324,46 @@ pub(crate) async fn shard_table_rows(
     }))
 }
 
+/// Applies `expand_wildcards` to the names a wildcard expression matched: closed and hidden
+/// indices are listed only when asked for. Names written out in full are always kept.
+fn expand_filter(engine: &SingleNodeEngine, ctx: &HttpRequestContext, names: Vec<String>) -> Vec<String> {
+    let expr = ctx.matched.param("index").unwrap_or("");
+    let given = ctx.query.extra.get("expand_wildcards").map(String::as_str);
+    let tokens: Vec<&str> = given
+        .map(|raw| raw.split(',').map(str::trim).collect())
+        .unwrap_or_else(|| vec!["open", "closed"]);
+    let has = |t: &str| tokens.contains(&t) || tokens.contains(&"all");
+    let (open, closed, hidden) = (has("open"), has("closed"), has("hidden"));
+    let state = engine.metadata_store().current_state();
+    let literal: Vec<&str> = expr
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.contains('*') && *part != "_all")
+        .collect();
+    let dot_pattern = expr.split(',').any(|part| part.trim().starts_with('.') && part.contains('*'));
+    names
+        .into_iter()
+        .filter(|name| {
+            if literal.contains(&name.as_str()) {
+                return true;
+            }
+            let Some(meta) = state.index_by_name(name) else {
+                return true;
+            };
+            let is_closed = crate::indices_ops::is_index_closed(meta);
+            if is_closed && !closed || !is_closed && !open {
+                return false;
+            }
+            let is_hidden = meta
+                .settings
+                .extra
+                .get("index.hidden")
+                .is_some_and(|v| v == "true");
+            !is_hidden || hidden || (dot_pattern && name.starts_with('.'))
+        })
+        .collect()
+}
+
 /// `_cat/indices`, `_cat/indices/{index}` and the rows of `_list/indices`.
 pub(crate) async fn index_table_rows(
     engine: &Arc<SingleNodeEngine>,
@@ -291,10 +371,25 @@ pub(crate) async fn index_table_rows(
     opts: &TabularOptions,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<Vec<String>>> {
-    let names = selected_names(engine, ctx, sec).await?;
+    let health_filter = match ctx.query.extra.get("health").map(String::as_str) {
+        None => None,
+        Some(h @ ("green" | "yellow" | "red")) => Some(h.to_owned()),
+        Some(other) => {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("No enum constant org.opensearch.cluster.health.ClusterHealthStatus.{}", other.to_uppercase()),
+            });
+        }
+    };
+    let names = expand_filter(engine, ctx, selected_names(engine, ctx, sec).await?);
     let view = ClusterView::of(engine);
     let indices = views(&view, &names);
     let sizes = gather_copy_sizes(engine, &view, &indices, &ctx.headers).await;
+    let state = engine.metadata_store().current_state();
+    let closed: std::collections::BTreeSet<String> = names
+        .iter()
+        .filter(|n| state.index_by_name(n).is_some_and(|m| crate::indices_ops::is_index_closed(m)))
+        .cloned()
+        .collect();
     let health: BTreeMap<String, Status> = view
         .health(Some(&names))
         .indices
@@ -302,9 +397,11 @@ pub(crate) async fn index_table_rows(
         .map(|index| (index.name, index.status))
         .collect();
     let unit = opts.bytes;
-    Ok(index_rows(&indices, &sizes, &health, |b| {
-        format_bytes(b, unit)
-    }))
+    let mut rows = index_rows(&indices, &sizes, &health, &closed, |b| format_bytes(b, unit));
+    if let Some(wanted) = health_filter {
+        rows.retain(|row| row.first().is_some_and(|h| *h == wanted));
+    }
+    Ok(rows)
 }
 
 /// `_cat/indices` asked by another node: only the copies this node holds, in the columns
@@ -376,11 +473,18 @@ pub(crate) async fn cat_recovery(
     let sizes: CopySizes = gather_copy_sizes(engine, &view, &indices, &ctx.headers).await;
     let unit = opts.bytes;
     let time = format_time_ms(0, opts.time);
+    let state = engine.metadata_store().current_state();
+    let closed: std::collections::BTreeSet<String> = names
+        .iter()
+        .filter(|n| state.index_by_name(n).is_some_and(|m| crate::indices_ops::is_index_closed(m)))
+        .cloned()
+        .collect();
     let rows = recovery_rows(
         &view,
         &indices,
         &sizes,
         active_only,
+        &closed,
         |b| format_bytes(b, unit),
         &time,
     );

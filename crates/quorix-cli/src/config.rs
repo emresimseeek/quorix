@@ -417,6 +417,8 @@ pub struct NodeConfig {
     pub node_name: String,
     /// Node roles (`node.roles`).
     pub node_roles: Vec<String>,
+    /// Node attributes (`node.attr.<name>`).
+    pub node_attributes: BTreeMap<String, String>,
     /// Effective HTTP bind host. Resolved from `http.host`, `http.bind_host`,
     /// `network.bind_host` and `network.host` (highest precedence first), whatever their order
     /// in the configuration file.
@@ -493,6 +495,7 @@ impl Default for NodeConfig {
         Self {
             cluster_name: "quorix-cluster".to_owned(),
             node_name: "quorix-node-1".to_owned(),
+            node_attributes: BTreeMap::new(),
             node_roles: vec![
                 "cluster_manager".to_owned(),
                 "data".to_owned(),
@@ -1485,6 +1488,12 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         "cluster.routing.allocation.disk.watermark.flood_stage" => {
             if let Some(s) = value.as_str() {
                 cfg.disk_watermarks.flood_stage = s.to_owned();
+            }
+        }
+        other if other.starts_with("node.attr.") && other.len() > "node.attr.".len() => {
+            if let Some(v) = value.as_str() {
+                cfg.node_attributes
+                    .insert(other["node.attr.".len()..].to_owned(), v.to_owned());
             }
         }
         _ => {

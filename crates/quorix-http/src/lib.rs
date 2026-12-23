@@ -12,6 +12,7 @@ mod async_search;
 mod by_query;
 mod cat_cluster;
 mod cat_columns;
+mod host_stats;
 pub mod cat_list;
 pub mod cat_list_handler;
 pub mod cluster_alloc_handler;
