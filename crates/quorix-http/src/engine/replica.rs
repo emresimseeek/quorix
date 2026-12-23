@@ -387,9 +387,25 @@ impl SingleNodeEngine {
                     .extend(noops);
             }
         }
+        // A write that made no operation (a delete of a missing document, a conflict) answered
+        // from this node's own view. The copies still get to refuse it: one that knows a newer
+        // primary term shows that this node is deposed.
+        let mut fences = std::collections::BTreeSet::<String>::new();
+        for name in permits.keys() {
+            if ops.get(name).is_none_or(|(_, list)| list.is_empty())
+                && let Some(shard) = self
+                    .indices
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(name)
+            {
+                ops.insert(name.clone(), (shard.uuid, Vec::new()));
+                fences.insert(name.clone());
+            }
+        }
         let mut acks = BatchAcks::new();
         for (index, (uuid, mut list)) in ops {
-            if list.is_empty() {
+            if list.is_empty() && !fences.contains(&index) {
                 continue;
             }
             list.sort_by_key(|op| op.seq_no);

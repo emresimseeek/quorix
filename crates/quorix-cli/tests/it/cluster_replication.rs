@@ -214,6 +214,36 @@ async fn a_primary_cut_off_from_the_cluster_refuses_writes() {
     cluster.shutdown().await;
 }
 
+/// A delete of a missing document makes no operation, but the answer still comes from the view
+/// of this node. A primary that the copies already left behind must not give it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_primary_does_not_answer_a_delete_of_a_missing_document() {
+    let cluster = Cluster::start("fence").await;
+    cluster.create("a", "ledger", 2).await;
+    let old = cluster.wait_in_sync("ledger", 3).await;
+    let rest = others(&cluster, old);
+    assert!(cluster.put(old, "ledger", "kept", "{}").await);
+    let missing = cluster.http(old, "DELETE", "/ledger/_doc/never", "").await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+
+    // The copies learn of a newer primary term; this node has not heard of it.
+    let (uuid, _) = cluster.allocation(old, "ledger").expect("allocation");
+    for name in &rest {
+        let engine = cluster.node(name).engine().expect("engine");
+        engine
+            .apply_replicated_ops(&uuid, 2, Vec::new(), false)
+            .expect("term raised");
+    }
+    let refused = cluster.http(old, "DELETE", "/ledger/_doc/never", "").await;
+    assert!(
+        refused.status >= 500,
+        "the deposed primary answered a delete of a missing document: {} {}",
+        refused.status,
+        refused.body
+    );
+    cluster.shutdown().await;
+}
+
 /// A copy that answers late holds the write back; the write is not acknowledged before the copy
 /// has it, and nothing is lost when the copy answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
