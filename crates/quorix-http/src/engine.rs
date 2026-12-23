@@ -5334,9 +5334,7 @@ impl SingleNodeEngine {
         // concurrent `_bulk` worker still holds in a checked-out buffer, or that an auto flush
         // has not finished, are above it. It has to be read before the flushed segments are
         // listed: a flush that ends in between only lowers it.
-        // `unflushed_seq_no` is read before the flushed segments are listed for the same reason.
         let unflushed_seq_no = shard.pool.unflushed_floor();
-        let settled_seq_no = shard.pool.settled_seq_no();
         let flushed = state.sink.flushed_ulids();
         // Segments sealed after the cut hold operations that are not part of this refresh, even
         // when they are flushed already. They stay unregistered until the next refresh, and the
@@ -5349,7 +5347,6 @@ impl SingleNodeEngine {
             .min()
             .unwrap_or(i64::MAX);
         let unflushed_seq_no = unflushed_seq_no.min(held_floor);
-        let settled_seq_no = settled_seq_no.min(held_floor);
         let held_back: HashSet<SegmentUlid> = sealed_after_cut
             .iter()
             .map(|(ulid, _)| *ulid)
@@ -5440,6 +5437,13 @@ impl SingleNodeEngine {
                 entry.del_max_seq = entry.del_max_seq.max(max_seq_no);
             }
         }
+
+        // Read after the drain, so that the deletes this refresh applied do not lower the claim:
+        // they are in the live docs now, and `del_floor` holds the claim back when the commit
+        // does not persist those. Every operation up to `unflushed_seq_no` had recorded its
+        // tombstone when that floor was read, so one that is not applied (put back above, or
+        // later than the cut) is still pending here and keeps the claim below it.
+        let settled_seq_no = unflushed_seq_no.min(vmap.pending_tombstone_floor().saturating_sub(1));
 
         // Live docs that the commit below persists no longer pin the WAL: only the deletes that
         // stay in memory (no persistence of live docs, or no commit) hold the claim back.
@@ -13993,6 +13997,30 @@ mod tests {
             Some(&0),
             "the commit after the delete must keep the delete replayable: {covered:?}"
         );
+    }
+
+    #[test]
+    fn refresh_commit_claims_the_overwrite_that_it_applies() {
+        for (persists, claim) in [(true, 1), (false, 0)] {
+            let recorder = CoverageRecorder::new(persists);
+            let engine = coverage_engine(&recorder);
+            let refresh = WriteOptions {
+                refresh: RefreshPolicy::Immediate,
+                ..WriteOptions::default()
+            };
+            for body in [br#"{"n":1}"#, br#"{"n":2}"#] {
+                engine
+                    .index_doc("t", Some("a"), body, &refresh)
+                    .expect("index a");
+            }
+            // The overwrite (seq 1) hides the document of the first segment. Only a commit that
+            // persists those live docs covers it.
+            assert_eq!(
+                *recorder.covered.lock().unwrap_or_else(|p| p.into_inner()),
+                vec![0, claim],
+                "live docs persisted: {persists}"
+            );
+        }
     }
 
     #[test]

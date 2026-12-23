@@ -1615,7 +1615,7 @@ impl LiveVersionMap {
     }
 
     /// Lowest `seq_no` among the pending segment tombstones, `i64::MAX` when there is none.
-    pub(crate) fn pending_tombstone_floor(&self) -> i64 {
+    pub fn pending_tombstone_floor(&self) -> i64 {
         self.tombstones
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
