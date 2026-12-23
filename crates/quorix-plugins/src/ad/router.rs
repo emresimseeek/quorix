@@ -15,6 +15,9 @@ use crate::router::{
     PluginRoute, PluginRouter,
 };
 
+/// What a search over all result indices names.
+const DEFAULT_RESULT_PATTERN: &str = ".opendistro-anomaly-results*";
+
 /// Exact `(METHOD, PATH)` table of all 30 OpenSearch 3.10.1 Anomaly Detection endpoints.
 pub const AD_API_OPERATIONS: &[(&str, &str)] = &[
     // Detectors CRUD & discovery
@@ -241,8 +244,8 @@ impl AdPluginRouter {
             AdOp::StartDetector(id) => self.handle_start_detector(&id, &req),
             AdOp::StopDetector(id) => self.handle_stop_detector(&id),
             AdOp::PreviewDetector(id) => self.handle_preview(id.as_deref(), &req),
-            AdOp::ProfileDetector(id, types) => self.handle_profile(&id, types.as_deref()),
-            AdOp::SearchResults(idx) => self.handle_search_results(idx.as_deref(), &req),
+            AdOp::ProfileDetector(id, types) => self.handle_profile(&id, types.as_deref(), sec),
+            AdOp::SearchResults(idx) => self.handle_search_results(idx.as_deref(), &req, sec),
             AdOp::TopAnomalies(id) => self.handle_top_anomalies(&id, &req),
             AdOp::SearchTasks => self.handle_search_tasks(),
             AdOp::GetTask(id) => self.handle_get_task(&id),
@@ -488,7 +491,14 @@ impl AdPluginRouter {
         }
     }
 
-    fn handle_profile(&self, detector_id: &str, types: Option<&str>) -> PluginResponse {
+    fn handle_profile(
+        &self,
+        detector_id: &str,
+        types: Option<&str>,
+        sec: &SecurityContext,
+    ) -> PluginResponse {
+        /// Points that a model needs before it is trained.
+        const REQUIRED_SAMPLES: u64 = 32;
         let Some(det) = self.engine.get_detector(detector_id) else {
             return error_response(
                 404,
@@ -501,14 +511,40 @@ impl AdPluginRouter {
             .list_tasks()
             .into_iter()
             .find(|task| task.detector_id == detector_id && task.is_latest);
-        let has_result = !self
-            .engine
-            .search_results(Some(detector_id), None, 1)
-            .is_empty();
-        let state = match (det.running, has_result) {
-            (false, _) => "DISABLED",
-            (true, true) => "RUNNING",
-            (true, false) => "INIT",
+        let updates = self.engine.detector_total_updates(detector_id).unwrap_or(0);
+        // A detector that was trained once, or that already scored something, is running.
+        let scored = || {
+            let enabled = det.enabled_time_ms.unwrap_or(0);
+            let body = format!(
+                r#"{{"size":1,"query":{{"bool":{{"filter":[{{"term":{{"detector_id":{}}}}},{{"range":{{"anomaly_score":{{"gt":0}}}}}},{{"range":{{"execution_end_time":{{"gte":{enabled}}}}}}}]}}}}}}"#,
+                AdJson::string(detector_id).to_json_string()
+            );
+            let expression = det
+                .result_index
+                .clone()
+                .unwrap_or_else(|| DEFAULT_RESULT_PATTERN.to_owned());
+            match self.engine.search_results_raw(&expression, &body, sec) {
+                Some(Ok(text)) => parse_json_body(text.as_bytes()).is_ok_and(|v| {
+                    v.get("hits")
+                        .and_then(|h| h.get("total"))
+                        .and_then(|t| t.get("value"))
+                        .and_then(AdJson::as_u64)
+                        .unwrap_or(0)
+                        > 0
+                }),
+                _ => !self
+                    .engine
+                    .search_results(Some(detector_id), None, 1)
+                    .iter()
+                    .all(|r| r.anomaly_score <= 0.0),
+            }
+        };
+        let (state, trained) = if !det.running {
+            ("DISABLED", false)
+        } else if updates >= REQUIRED_SAMPLES || scored() {
+            ("RUNNING", true)
+        } else {
+            ("INIT", false)
         };
         let tracked_bytes = self.engine.detector_tracked_bytes(detector_id).unwrap_or(0) as u64;
         let wanted: Vec<&str> = types
@@ -525,15 +561,23 @@ impl AdPluginRouter {
             resp.insert("error", AdJson::string(error));
         }
         if !wanted.is_empty() {
-            if wanted.contains(&"init_progress") && state == "INIT" {
-                let needed = 32_u64;
+            if wanted.contains(&"init_progress") && det.running {
                 let mut progress = AdJson::object();
-                progress.insert("percentage", AdJson::string("0%"));
-                progress.insert(
-                    "estimated_minutes_left",
-                    AdJson::u64(needed * det.detection_interval_minutes.max(1)),
-                );
-                progress.insert("needed_shingles", AdJson::u64(needed));
+                if trained {
+                    progress.insert("percentage", AdJson::string("100%"));
+                    progress.insert("estimated_minutes_left", AdJson::u64(0));
+                    progress.insert("needed_shingles", AdJson::u64(0));
+                } else {
+                    let seen = updates.min(REQUIRED_SAMPLES);
+                    let needed = REQUIRED_SAMPLES - seen;
+                    let percent = (100.0_f32 * seen as f32 / REQUIRED_SAMPLES as f32).min(100.0);
+                    progress.insert("percentage", AdJson::string(format!("{percent:.0}%")));
+                    progress.insert(
+                        "estimated_minutes_left",
+                        AdJson::u64(needed * det.detection_interval_minutes),
+                    );
+                    progress.insert("needed_shingles", AdJson::u64(needed));
+                }
                 resp.insert("init_progress", progress);
             }
             if wanted.contains(&"total_size_in_bytes") {
@@ -550,7 +594,21 @@ impl AdPluginRouter {
         &self,
         result_index: Option<&str>,
         req: &PluginRequest,
+        sec: &SecurityContext,
     ) -> PluginResponse {
+        let expression = result_index.unwrap_or(DEFAULT_RESULT_PATTERN);
+        let text = String::from_utf8_lossy(&req.body);
+        let body = if text.trim().is_empty() {
+            r#"{"query":{"match_all":{}}}"#
+        } else {
+            text.as_ref()
+        };
+        if let Some(answer) = self.engine.search_results_raw(expression, body, sec) {
+            return match answer {
+                Ok(text) => PluginResponse::json(200, text.into_bytes()),
+                Err((status, text)) => PluginResponse::json(status, text.into_bytes()),
+            };
+        }
         let body = parse_json_body(&req.body).unwrap_or_else(|_| AdJson::object());
         let size = body.get("size").and_then(AdJson::as_u64).unwrap_or(100) as usize;
         let detector_id = body

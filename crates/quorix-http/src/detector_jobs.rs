@@ -348,6 +348,36 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
         );
     }
 
+    fn search_raw(
+        &self,
+        expression: &str,
+        body: &str,
+        sec: &quorix_common::SecurityContext,
+    ) -> Option<Result<String, (u16, String)>> {
+        let engine = self.hooks.upgrade().and_then(|hooks| hooks.engine())?;
+        let sec = crate::alerting_jobs::job_security(&engine, sec);
+        let mut out = Vec::with_capacity(4096);
+        let outcome = crate::core_handler::run_search(
+            &engine,
+            Some(expression),
+            body.as_bytes(),
+            &std::collections::BTreeMap::new(),
+            &sec,
+            &mut out,
+            None,
+        );
+        Some(match outcome {
+            Ok(_) => String::from_utf8(out).map_err(|_| (500, "invalid response".to_owned())),
+            Err(err) => {
+                let response = crate::server::error_response(&err);
+                Err((
+                    response.status().as_u16(),
+                    String::from_utf8_lossy(response.body().as_bytes()).into_owned(),
+                ))
+            }
+        })
+    }
+
     fn search(
         &self,
         detector_id: Option<&str>,
