@@ -285,20 +285,6 @@ pub(crate) fn alias_def_to_value(def: &AliasDefinition) -> Value {
     Value::Object(obj)
 }
 
-fn stringify_setting_values(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), stringify_setting_values(v)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(stringify_setting_values).collect()),
-        Value::Number(n) => Value::String(n.to_string()),
-        Value::Bool(b) => Value::String(b.to_string()),
-        other => other.clone(),
-    }
-}
-
 /// The settings of a template as `GET` prints them: strings, nested under `index` or flat.
 fn normalize_settings_json_for_output(raw: &str, flat_keys: bool) -> Option<Value> {
     let Value::Object(parsed) = serde_json::from_str::<Value>(raw).ok()? else {
@@ -373,7 +359,10 @@ fn resolved_template_to_value(resolved: &ResolvedTemplate, flat: bool) -> Value 
 
 fn component_template_to_value(tpl: &ComponentTemplate, flat: bool) -> Value {
     let mut inner = Map::new();
-    inner.insert("template".to_owned(), template_body_to_value(&tpl.template, flat));
+    inner.insert(
+        "template".to_owned(),
+        template_body_to_value(&tpl.template, flat),
+    );
     if let Some(v) = tpl.version {
         inner.insert("version".to_owned(), Value::Number(v.into()));
     }
@@ -396,7 +385,10 @@ fn index_template_to_value(tpl: &IndexTemplate, flat: bool) -> Value {
     inner.insert("index_patterns".to_owned(), json!(tpl.index_patterns));
     inner.insert("priority".to_owned(), json!(tpl.priority));
     inner.insert("composed_of".to_owned(), json!(tpl.composed_of));
-    inner.insert("template".to_owned(), template_body_to_value(&tpl.template, flat));
+    inner.insert(
+        "template".to_owned(),
+        template_body_to_value(&tpl.template, flat),
+    );
     if let Some(v) = tpl.version {
         inner.insert("version".to_owned(), json!(v));
     }
@@ -793,7 +785,10 @@ async fn op_simulate_template(
     let name = ctx.matched.param("name").map(str::to_owned);
     let state = engine.metadata_store().current_state();
     let flat = flat_settings(ctx);
-    let (state, tpl) = match simulated_template(name.as_deref().unwrap_or("_simulated_"), &ctx.effective_body)? {
+    let (state, tpl) = match simulated_template(
+        name.as_deref().unwrap_or("_simulated_"),
+        &ctx.effective_body,
+    )? {
         Some(tpl) => (with_template(&state, &tpl), tpl),
         None => {
             let tpl_name = name.unwrap_or_default();
@@ -928,7 +923,10 @@ async fn op_get_legacy_template(
     }
     let mut out = Map::new();
     for tpl in entries {
-        out.insert(tpl.name.clone(), legacy_template_to_value(&tpl, flat_settings(ctx)));
+        out.insert(
+            tpl.name.clone(),
+            legacy_template_to_value(&tpl, flat_settings(ctx)),
+        );
     }
     ok_json_value(StatusCode::OK, &Value::Object(out))
 }

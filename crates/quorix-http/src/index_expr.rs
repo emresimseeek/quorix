@@ -4,9 +4,8 @@
 #![deny(unsafe_code)]
 
 use quorix_common::QuorixResult;
-use quorix_index::{IndicesOptions, resolve_indices_with};
+use quorix_index::IndicesOptions;
 
-use crate::engine::SingleNodeEngine;
 use crate::server::HttpRequestContext;
 
 /// The options of the request, with `defaults` for what it does not set.
@@ -15,17 +14,6 @@ pub(crate) fn options_of(
     defaults: IndicesOptions,
 ) -> QuorixResult<IndicesOptions> {
     defaults.with_params(|name| ctx.query.extra.get(name).cloned())
-}
-
-/// Concrete index names that `expr` selects under the options of the request.
-pub(crate) fn resolve(
-    engine: &SingleNodeEngine,
-    ctx: &HttpRequestContext,
-    expr: Option<&str>,
-    defaults: IndicesOptions,
-) -> QuorixResult<Vec<String>> {
-    let opts = options_of(ctx, defaults)?;
-    resolve_indices_with(&engine.metadata_store().current_state(), expr, &opts)
 }
 
 /// Whether the request asks for `human` output on purpose; the parsed flag is on by default.

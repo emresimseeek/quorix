@@ -591,11 +591,34 @@ pub(crate) fn store_create_settings(
     for (key, value) in flatten_settings(settings) {
         let text = json_text(&value);
         validate_value(&key, &text)?;
-        if is_stored(&key) && !value.is_null() {
+        if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &text));
         }
     }
     Ok(())
+}
+
+/// Known settings that a create request keeps as given; the ones the engine reads into typed
+/// fields (shards, replicas, refresh interval, mapping limits) and the structured families
+/// are handled where they are parsed.
+fn keeps_at_create(key: &str) -> bool {
+    const TYPED: &[&str] = &[
+        "index.number_of_shards",
+        "index.number_of_replicas",
+        "index.refresh_interval",
+        "index.mapping.total_fields.limit",
+        "index.mapping.depth.limit",
+        "index.mapping.ignore_malformed",
+        "index.mapping.coerce",
+        "index.search.idle.after",
+        "index.gc_deletes",
+    ];
+    const FAMILIES: &[&str] = &["index.analysis.", "index.similarity.", "index.blocks."];
+    let key = full_key(key);
+    is_known(&key)
+        && !is_private(&key)
+        && !TYPED.contains(&key.as_str())
+        && !FAMILIES.iter().any(|prefix| key.starts_with(prefix))
 }
 
 /// The value of `index.<short>` in the index settings (an update keeps the key without prefix).

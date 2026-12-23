@@ -112,7 +112,7 @@ pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
             },
             |node| node.roles.clone(),
         );
-        Arc::new(TaskRegistry::new(name, node_id(), roles))
+        Arc::new(TaskRegistry::new(node_id(), name, roles))
     })
 }
 

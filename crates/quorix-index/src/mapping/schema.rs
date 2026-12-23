@@ -1556,10 +1556,14 @@ fn insert_raw_properties(
 ) -> QuorixResult<()> {
     for (raw_key, raw_def) in raw_props {
         if raw_key.is_empty() {
-            return Err(mapper_err(
-                index_name,
-                format!("empty field name inside [{parent_path}]"),
-            ));
+            return Err(QuorixError::MapperParsing {
+                reason: "Failed to parse mapping [_doc]: name cannot be empty string".to_owned(),
+                index: Some(index_name.to_owned()),
+                caused_by: Some(Box::new(CausedBy::new(
+                    "illegal_argument_exception",
+                    "name cannot be empty string",
+                ))),
+            });
         }
         if raw_key.contains('.') {
             let segments: Vec<&str> = raw_key.split('.').collect();

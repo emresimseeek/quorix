@@ -474,8 +474,10 @@ fn op_cluster_state(
                 out.push(b',');
             }
             write_key(&mut out, name);
+            out.extend_from_slice(b"{\"version\":1,\"routing_num_shards\":");
+            write_u64(&mut out, u64::from(meta.settings.routing_num_shards));
             out.extend_from_slice(
-                b"{\"version\":1,\"state\":\"open\",\"settings\":{\"index\":{\"number_of_shards\":",
+                b",\"state\":\"open\",\"settings\":{\"index\":{\"number_of_shards\":",
             );
             write_u64(&mut out, u64::from(meta.settings.number_of_shards));
             out.extend_from_slice(b",\"number_of_replicas\":");

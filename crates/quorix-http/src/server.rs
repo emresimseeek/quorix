@@ -1786,7 +1786,13 @@ async fn handle_request<H: HttpHandler + ?Sized>(
         );
     };
 
-    let matched = match router.match_route(http_method, parts.uri.path()) {
+    // An empty index list leaves `//` at the front of the path; it reads as `/`.
+    let route_path: std::borrow::Cow<'_, str> = if parts.uri.path().starts_with("//") {
+        std::borrow::Cow::Owned(format!("/{}", parts.uri.path().trim_start_matches('/')))
+    } else {
+        std::borrow::Cow::Borrowed(parts.uri.path())
+    };
+    let matched = match router.match_route(http_method, &route_path) {
         Ok(m) => MatchedRoute::from_route_match(m),
         Err(err) => {
             if let Some(extra) =

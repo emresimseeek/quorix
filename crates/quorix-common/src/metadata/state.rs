@@ -3019,7 +3019,10 @@ impl ClusterState {
             })
             .collect();
         if !same_priority.is_empty() {
-            let mut names: Vec<&str> = same_priority.iter().map(|(name, _)| name.as_str()).collect();
+            let mut names: Vec<&str> = same_priority
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
             names.sort_unstable();
             let patterns: Vec<String> = names
                 .iter()

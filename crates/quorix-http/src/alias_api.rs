@@ -87,7 +87,9 @@ fn text_of(value: &Value, field: &str) -> QuorixResult<Option<String>> {
         Value::String(text) => Ok(Some(text.clone())),
         Value::Number(number) => Ok(Some(number.to_string())),
         Value::Bool(flag) => Ok(Some(flag.to_string())),
-        _ => Err(parse_error(format!("[{field}] must be a string or a number"))),
+        _ => Err(parse_error(format!(
+            "[{field}] must be a string or a number"
+        ))),
     }
 }
 
@@ -160,7 +162,9 @@ fn parse_spec(kind: Kind, obj: &Map<String, Value>) -> QuorixResult<Spec> {
             }
         }
     }
-    spec.definition.index_routing = index_routing.or_else(|| routing.clone()).filter(|r| !r.is_empty());
+    spec.definition.index_routing = index_routing
+        .or_else(|| routing.clone())
+        .filter(|r| !r.is_empty());
     spec.definition.search_routing = search_routing.or(routing).filter(|r| !r.is_empty());
     Ok(spec)
 }
@@ -178,12 +182,16 @@ fn validate(spec: &Spec) -> QuorixResult<()> {
 fn parse_actions(body: &[u8]) -> QuorixResult<Vec<Spec>> {
     let map = parse_body_object(body)?;
     let Some(items) = map.get("actions").and_then(Value::as_array) else {
-        return Err(parse_error("POST /_aliases body must contain an [actions] array"));
+        return Err(parse_error(
+            "POST /_aliases body must contain an [actions] array",
+        ));
     };
     let mut specs = Vec::with_capacity(items.len());
     for item in items {
         let Some(entry) = item.as_object() else {
-            return Err(parse_error("each element of [actions] must be a JSON object"));
+            return Err(parse_error(
+                "each element of [actions] must be a JSON object",
+            ));
         };
         let mut found: Option<(Kind, &Map<String, Value>)> = None;
         for (key, value) in entry {
@@ -205,7 +213,9 @@ fn parse_actions(body: &[u8]) -> QuorixResult<Vec<Spec>> {
             }
         }
         let Some((kind, obj)) = found else {
-            return Err(parse_error("alias action must declare one of [add], [remove] or [remove_index]"));
+            return Err(parse_error(
+                "alias action must declare one of [add], [remove] or [remove_index]",
+            ));
         };
         specs.push(parse_spec(kind, obj)?);
     }
@@ -345,7 +355,9 @@ fn plan(state: &ClusterState, specs: &[Spec]) -> QuorixResult<Vec<AliasAction>> 
             .iter()
             .flat_map(|spec| spec.aliases.iter().cloned())
             .collect();
-        return Err(aliases_not_found(&originals.into_iter().collect::<Vec<_>>()));
+        return Err(aliases_not_found(
+            &originals.into_iter().collect::<Vec<_>>(),
+        ));
     }
     removals.extend(changes);
     Ok(removals)
@@ -414,7 +426,9 @@ pub(crate) async fn op_put_alias(
     if indices.is_empty() {
         return Err(bad("[indices] can't be empty"));
     }
-    let alias = alias.filter(|name| !name.is_empty()).ok_or_else(|| bad("[alias] can't be empty string"))?;
+    let alias = alias
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| bad("[alias] can't be empty string"))?;
     fields.insert("indices".to_owned(), json!(indices));
     fields.insert("alias".to_owned(), json!(alias));
     let spec = parse_spec(Kind::Add, &fields)?;
@@ -447,10 +461,7 @@ struct Found {
     missing: Vec<String>,
 }
 
-fn find_aliases(
-    state: &ClusterState,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Found> {
+fn find_aliases(state: &ClusterState, ctx: &HttpRequestContext) -> QuorixResult<Found> {
     let name_param = ctx.matched.param("name");
     let requested: Vec<String> = match name_param {
         None | Some("_all") => Vec::new(),

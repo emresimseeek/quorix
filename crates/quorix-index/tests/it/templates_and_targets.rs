@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use quorix_common::{
     AliasAction, AliasDefinition, ClusterStateDelta, ComponentTemplate, DataStreamSpec,
     IndexSettings, IndexTemplate, IndexUuid, LegacyIndexTemplate, LocalWalMetadataStore,
-    QuorixError, TemplateBody, patterns_overlap, wildcard_match,
+    MetadataStore, QuorixError, TemplateBody, patterns_overlap, wildcard_match,
 };
 use quorix_index::{
     TargetOptions, merge_create_index_body, resolve_delete_targets, resolve_targets,
@@ -397,4 +397,108 @@ impl StoreStateExt for LocalWalMetadataStore {
     fn metadata_store_state(&self) -> std::sync::Arc<quorix_common::ClusterState> {
         quorix_common::MetadataStore::current_state(self)
     }
+}
+
+fn indices_store(names: &[&str], hidden: &[&str]) -> LocalWalMetadataStore {
+    let store = make_store();
+    for (i, name) in names.iter().enumerate() {
+        let mut settings = IndexSettings::new(1, 0);
+        if hidden.contains(name) {
+            settings
+                .extra
+                .insert("index.hidden".to_owned(), "true".to_owned());
+        }
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid: IndexUuid::from_bytes([i as u8 + 40; 16]),
+                name: (*name).to_owned(),
+                settings,
+                mapping: Default::default(),
+                shards: Vec::new(),
+            })
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn expand_wildcards_hides_hidden_indices_unless_asked() {
+    let store = indices_store(&["logs-1", "logs-2", ".logs-hidden"], &[".logs-hidden"]);
+    let state = store.current_state();
+    let open = quorix_index::IndicesOptions::strict_expand_open();
+    let all = quorix_index::IndicesOptions {
+        expand_hidden: true,
+        ..open
+    };
+
+    let names = |expr: &str, opts| quorix_index::resolve_indices_with(&state, Some(expr), &opts);
+    assert_eq!(names("*", open).unwrap(), ["logs-1", "logs-2"]);
+    assert_eq!(
+        names("*", all).unwrap(),
+        [".logs-hidden", "logs-1", "logs-2"]
+    );
+    // A dotted pattern reaches the hidden index; a name given as is always does.
+    assert_eq!(names(".logs-*", open).unwrap(), [".logs-hidden"]);
+    assert_eq!(names(".logs-hidden", open).unwrap(), [".logs-hidden"]);
+}
+
+#[test]
+fn wildcard_exclusion_and_missing_names_follow_the_options() {
+    let store = indices_store(&["a1", "a2", "b1"], &[]);
+    let state = store.current_state();
+    let strict = quorix_index::IndicesOptions::strict_expand_open();
+    let lenient = quorix_index::IndicesOptions {
+        ignore_unavailable: true,
+        ..strict
+    };
+
+    assert_eq!(
+        quorix_index::resolve_indices_with(&state, Some("a*,-a2"), &strict).unwrap(),
+        ["a1"]
+    );
+    assert!(quorix_index::resolve_indices_with(&state, Some("a1,missing"), &strict).is_err());
+    assert_eq!(
+        quorix_index::resolve_indices_with(&state, Some("a1,missing"), &lenient).unwrap(),
+        ["a1"]
+    );
+    let none = quorix_index::IndicesOptions {
+        allow_no_indices: false,
+        ..strict
+    };
+    assert!(quorix_index::resolve_indices_with(&state, Some("zzz*"), &none).is_err());
+    assert!(
+        quorix_index::resolve_indices_with(&state, Some("zzz*"), &strict)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn index_settings_flatten_and_nest_round_trip() {
+    let nested = json!({"index": {"merge": {"scheduler": {"max_merge_count": 4}}}, "number_of_replicas": "0"});
+    let flat = quorix_index::flatten_index_settings(nested.as_object().unwrap());
+    assert_eq!(flat["index.merge.scheduler.max_merge_count"], json!(4));
+    assert_eq!(flat["index.number_of_replicas"], json!("0"));
+    let back = quorix_index::nest_settings(&flat);
+    assert_eq!(
+        back["index"]["merge"]["scheduler"]["max_merge_count"],
+        json!(4)
+    );
+}
+
+#[test]
+fn template_patterns_overlap_by_their_shortest_name() {
+    let set = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(quorix_common::patterns_actually_overlap(
+        &set(&["foo*"]),
+        &set(&["foo-*"])
+    ));
+    assert!(quorix_common::patterns_actually_overlap(
+        &set(&["bar-*"]),
+        &set(&["*"])
+    ));
+    assert!(!quorix_common::patterns_actually_overlap(
+        &set(&["logs-*"]),
+        &set(&["metrics-*"])
+    ));
 }

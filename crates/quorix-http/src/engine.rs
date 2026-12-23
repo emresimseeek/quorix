@@ -3838,6 +3838,16 @@ impl SingleNodeEngine {
     /// components) or fallback legacy `_template` entries and merges them beneath explicit
     /// request settings, mappings, and aliases.
     pub fn create_index(&self, name: &str, body: &[u8]) -> QuorixResult<Arc<IndexMetadata>> {
+        self.create_index_routed(name, body, None)
+    }
+
+    /// Creates an index; `routing_num_shards` takes over the routing slots of a resize source.
+    pub(crate) fn create_index_routed(
+        &self,
+        name: &str,
+        body: &[u8],
+        routing_num_shards: Option<u32>,
+    ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);
         let merged_body = match &resolved {
@@ -3846,6 +3856,10 @@ impl SingleNodeEngine {
         };
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
+        if let Some(routing) = routing_num_shards {
+            settings.routing_num_shards = routing;
+            settings.routing_factor = routing / settings.number_of_shards.max(1);
+        }
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -4492,6 +4506,15 @@ impl SingleNodeEngine {
                 Some(explicit) => explicit.to_owned(),
                 None => format_rollover_alias_index_name(&old_index)?,
             };
+            validate_index_name(&new_index)?;
+            if let Some(existing) = state.index_by_name(&new_index) {
+                return Err(QuorixError::ResourceAlreadyExists {
+                    reason: format!("index [{new_index}/{}] already exists", existing.uuid),
+                    resource_type: "index_or_alias".to_owned(),
+                    resource_id: new_index.clone(),
+                    index_uuid: Some(existing.uuid.to_string()),
+                });
+            }
             let stats = self.collect_rollover_stats(&old_index, now_ms, now_ms)?;
             let eval = evaluate_rollover_conditions(conditions, &stats);
             if !eval.should_rollover || dry_run {
@@ -4508,22 +4531,31 @@ impl SingleNodeEngine {
 
             // Create new target index and atomically swap `is_write_index`.
             self.create_index(&new_index, body)?;
-            let mut old_def = bindings.get(&old_index).cloned().unwrap_or_default();
-            old_def.is_write_index = Some(false);
+            let old_def = bindings.get(&old_index).cloned().unwrap_or_default();
+            let explicit_write = old_def.is_write_index == Some(true);
             let mut new_def = old_def.clone();
-            new_def.is_write_index = Some(true);
-            let actions = vec![
-                AliasAction::Add {
+            let mut actions = Vec::with_capacity(2);
+            if explicit_write {
+                let mut kept = old_def;
+                kept.is_write_index = Some(false);
+                actions.push(AliasAction::Add {
                     index: old_index.clone(),
                     alias: target.to_owned(),
-                    definition: old_def,
-                },
-                AliasAction::Add {
-                    index: new_index.clone(),
+                    definition: kept,
+                });
+                new_def.is_write_index = Some(true);
+            } else {
+                // Without an explicit write index the alias moves to the new index.
+                actions.push(AliasAction::Remove {
+                    index: old_index.clone(),
                     alias: target.to_owned(),
-                    definition: new_def,
-                },
-            ];
+                });
+            }
+            actions.push(AliasAction::Add {
+                index: new_index.clone(),
+                alias: target.to_owned(),
+                definition: new_def,
+            });
             self.update_aliases(actions)?;
             return Ok(RolloverOutcome {
                 acknowledged: true,
@@ -4626,7 +4658,10 @@ impl SingleNodeEngine {
                     alias, definition, ..
                 } => {
                     validate_alias_filter(definition.filter.as_deref())?;
-                    if state.index_by_name(alias).is_some() {
+                    let removed = actions
+                        .iter()
+                        .any(|a| matches!(a, AliasAction::RemoveIndex { index } if index == alias));
+                    if !removed && state.index_by_name(alias).is_some() {
                         return Err(QuorixError::ResourceAlreadyExists {
                             resource_type: "index_or_alias".to_owned(),
                             resource_id: alias.clone(),
@@ -11446,11 +11481,46 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
         );
     }
     crate::index_settings::validate_analysis_limits(&extra)?;
+    let routing_shards = match extra.get("index.number_of_routing_shards") {
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!(
+                    "Failed to parse value [{raw}] for setting [index.number_of_routing_shards]"
+                ),
+            })?,
+        None => default_routing_shards(shards),
+    };
+    if routing_shards < shards {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "index.number_of_routing_shards [{routing_shards}] must be >= index.number_of_shards [{shards}]"
+            ),
+        });
+    }
+    if routing_shards != shards && !routing_shards.is_multiple_of(shards) {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "the number of source shards [{shards}] must be a factor of [{routing_shards}]"
+            ),
+        });
+    }
+    settings.routing_num_shards = routing_shards;
+    settings.routing_factor = routing_shards / shards.max(1);
     settings.extra.extend(extra);
     settings.extra.extend(collect_similarity_settings(body));
     quorix_index::validate_similarity_settings(&settings.extra)?;
     settings.validate()?;
     Ok(settings)
+}
+
+/// The routing shards of a new index: the largest `shards * 2^n` up to 1024, at least one split.
+pub(crate) fn default_routing_shards(shards: u32) -> u32 {
+    let shards = shards.max(1);
+    let log2_shards = 32 - (shards - 1).leading_zeros();
+    let splits = 10u32.saturating_sub(log2_shards).max(1);
+    shards.saturating_mul(1u32 << splits.min(20))
 }
 
 /// Collects the `index.similarity.<name>.<key>` entries of a create-index body as flat settings.
