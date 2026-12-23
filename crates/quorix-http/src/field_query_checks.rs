@@ -45,6 +45,48 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 }
             }
         }
+        Query::Fuzzy(q)
+            if meta
+                .mapping
+                .get_field_path(&q.field)
+                .is_some_and(|f| f.field_type == quorix_common::FieldType::ConstantKeyword) =>
+        {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Can only use fuzzy queries on keyword and text fields - not on [{}] which is of type [constant_keyword]",
+                        q.field
+                    ),
+                },
+            ));
+        }
+        Query::MatchPhrasePrefix(q) => check_text_only(meta, &q.field, "phrase prefix")?,
+        Query::Intervals(q) => check_text_only(meta, &q.field, "interval")?,
+        Query::Term(q) if is_unsigned_long(meta, &q.field) => check_unsigned_term(&q.value)?,
+        Query::Terms(q) if is_unsigned_long(meta, &q.field) => {
+            // OpenSearch reads a negative whole number of a `terms` list as its two's complement
+            // and does not refuse it.
+            for value in q
+                .values
+                .iter()
+                .filter(|v| !matches!(v, TermValue::Int(i) if *i < 0))
+            {
+                check_unsigned_term(value)?;
+            }
+        }
+        Query::Range(q) if is_unsigned_long(meta, &q.field) => {
+            for bound in [&q.lower, &q.upper] {
+                if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
+                    match value {
+                        RangeValue::Int(v) | RangeValue::DateMillis(v) => {
+                            check_unsigned_double(*v as f64, &v.to_string())?;
+                        }
+                        RangeValue::Float(v) => check_unsigned_double(*v, &v.to_string())?,
+                        _ => {}
+                    }
+                }
+            }
+        }
         Query::Term(q) if q.field == "_seq_no" => check_seq_no_term(&q.value)?,
         Query::Terms(q) if q.field == "_seq_no" => {
             for value in &q.values {
@@ -66,6 +108,66 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         _ => {}
     }
     Ok(())
+}
+
+/// A `flat_object` and the paths below it hold keywords, which these queries cannot read.
+fn check_text_only(meta: &IndexMetadata, field: &str, kind: &str) -> QuorixResult<()> {
+    let flat = meta
+        .mapping
+        .get_field_path(field)
+        .is_some_and(|f| f.field_type == quorix_common::FieldType::FlatObject)
+        || quorix_index::is_flat_object_ancestor(&meta.mapping, field).is_some();
+    if !flat {
+        return Ok(());
+    }
+    Err(QuorixError::query_creation_failed(
+        QuorixError::IllegalArgument {
+            reason: format!(
+                "Can only use {kind} queries on text fields - not on [{field}] which is of type [flat_object]"
+            ),
+        },
+    ))
+}
+
+fn is_unsigned_long(meta: &IndexMetadata, field: &str) -> bool {
+    meta.mapping
+        .get_field_path(field)
+        .is_some_and(|f| f.field_type == quorix_common::FieldType::UnsignedLong)
+}
+
+/// OpenSearch reads a bound as a double first: below zero and above 2^64 it is out of range.
+fn check_unsigned_double(value: f64, shown: &str) -> QuorixResult<()> {
+    if value < 0.0 || value >= 18_446_744_073_709_551_616.0 {
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: format!("Value [{shown}] is out of range for an unsigned long"),
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn check_unsigned_term(value: &TermValue) -> QuorixResult<()> {
+    match value {
+        TermValue::Int(v) => check_unsigned_double(*v as f64, &v.to_string()),
+        TermValue::Float(v) => check_unsigned_double(*v, &v.to_string()),
+        TermValue::String(text) => {
+            let parsed = quorix_query::float_lit::parse_java_f64(text)?;
+            let beyond = match quorix_common::decimal::truncated_decimal(text.trim()) {
+                Some((whole, _)) => whole > i128::from(u64::MAX),
+                None => parsed >= 18_446_744_073_709_551_616.0,
+            };
+            if parsed < 0.0 || beyond {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!("Value [{text}] is out of range for an unsigned long"),
+                    },
+                ));
+            }
+            Ok(())
+        }
+        TermValue::Uint(_) | TermValue::Bool(_) => Ok(()),
+    }
 }
 
 fn number_format_error(text: &str) -> QuorixError {

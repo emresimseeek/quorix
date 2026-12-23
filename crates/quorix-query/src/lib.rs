@@ -45,6 +45,7 @@ pub mod terms_lookup;
 mod text_normalize;
 pub mod top_k;
 mod typed_lower;
+mod unsigned_lit;
 pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field, reject_unfit_values};
 
 pub use quorix_analysis::AnalyzerRegistry;

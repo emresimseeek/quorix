@@ -1369,16 +1369,6 @@ async fn op_field_caps(
     Ok(ok_json(StatusCode::OK, out))
 }
 
-/// The text `_validate/query` gives for a body that does not parse: the exception class of
-/// OpenSearch with its message in brackets.
-fn validation_error_text(err: &QuorixError) -> String {
-    match err {
-        QuorixError::Parsing { reason, .. } => format!("ParsingException[{reason}]"),
-        QuorixError::IllegalArgument { reason } => format!("IllegalArgumentException[{reason}]"),
-        other => other.to_string(),
-    }
-}
-
 /// The query of the `index_filter` of a field caps body.
 fn index_filter_from_body(body: &[u8]) -> QuorixResult<Option<quorix_query::Query>> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -1499,40 +1489,27 @@ async fn op_validate_query(
     let expr = ctx.matched.param("index").map(str::to_owned);
     let explain = param_bool(&ctx.query.extra, "explain", false)?;
     let rewrite = param_bool(&ctx.query.extra, "rewrite", false)?;
-    let query_dsl = match extract_query_json_slice(ctx)
-        .and_then(|dsl| quorix_query::parse_query_dsl(&dsl).map(|_| dsl))
-    {
-        Ok(dsl) => dsl,
-        Err(err) => {
-            // A body that does not parse is an answer, not an error.
-            let mut out = Vec::with_capacity(96);
-            out.extend_from_slice(b"{\"valid\":false");
-            if explain {
-                out.extend_from_slice(b",\"error\":");
-                write_json_str(&mut out, &validation_error_text(&err));
-            }
-            out.push(b'}');
-            return Ok(ok_json(StatusCode::OK, out));
-        }
-    };
+    let all_shards = param_bool(&ctx.query.extra, "all_shards", false)?;
+    crate::validate_query::require_query(ctx)?;
+    let query_dsl = crate::validate_query::read_query(ctx);
     let eng = Arc::clone(engine);
     let res = blocking(move || {
         let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite))
+        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite, all_shards))
     })
     .await?;
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
-    if res.valid {
+    if res.valid || !res.explanations.is_empty() {
         write_shards_header(&mut out, res.shards_total, res.shards_successful);
         out.extend_from_slice(b",\"valid\":");
     } else {
         out.extend_from_slice(b"\"valid\":");
     }
     write_bool(&mut out, res.valid);
-    if let Some(rewritten) = &res.rewritten {
-        out.extend_from_slice(b",\"rewritten\":");
-        write_json_str(&mut out, rewritten);
+    if let Some(error) = &res.error {
+        out.extend_from_slice(b",\"error\":");
+        write_json_str(&mut out, error);
     }
     if !res.explanations.is_empty() {
         out.extend_from_slice(b",\"explanations\":[");
@@ -1542,6 +1519,10 @@ async fn op_validate_query(
             }
             out.extend_from_slice(b"{\"index\":");
             write_json_str(&mut out, &exp.index);
+            if let Some(shard) = exp.shard {
+                out.extend_from_slice(b",\"shard\":");
+                write_u64(&mut out, u64::from(shard));
+            }
             out.extend_from_slice(b",\"valid\":");
             write_bool(&mut out, exp.valid);
             if !exp.explanation.is_empty() {

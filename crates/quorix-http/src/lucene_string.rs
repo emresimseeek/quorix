@@ -17,7 +17,11 @@ impl LuceneRender<'_> {
     /// Returns the Lucene string of `query`, or `None` when its kind has no rendering here.
     pub(crate) fn render(&self, query: &Query) -> Option<String> {
         Some(match query {
-            Query::MatchAll(q) => with_boost("*:*".to_owned(), q.boost),
+            Query::MatchAll(q) => with_boost(
+                "ApproximateScoreQuery(originalQuery=*:*, approximationQuery=Approximate(*:*))"
+                    .to_owned(),
+                q.boost,
+            ),
             Query::Term(q) => {
                 let text = match &q.value {
                     TermValue::String(s) => s.clone(),
@@ -94,36 +98,22 @@ impl LuceneRender<'_> {
                 with_boost(base, q.boost)
             }
             Query::MatchPhrasePrefix(q) => {
-                let positioned = self.tokens_positioned(&q.field, &q.query, q.analyzer.as_deref());
-                let mut slots: Vec<Vec<String>> = Vec::new();
-                let mut last_pos = None;
-                for (text, pos) in positioned {
-                    if last_pos == Some(pos) {
-                        if let Some(slot) = slots.last_mut() {
-                            slot.push(text);
-                        }
-                    } else {
-                        slots.push(vec![text]);
-                        last_pos = Some(pos);
-                    }
-                }
-                let count = slots.len();
-                if count == 0 {
-                    return None;
-                }
-                let parts: Vec<String> = slots
+                let positions = self.positions(&q.field, &q.query, q.analyzer.as_deref());
+                let last = positions.len().checked_sub(1)?;
+                let parts: Vec<String> = positions
                     .iter()
                     .enumerate()
-                    .map(|(i, terms)| {
-                        let last = i + 1 == count;
-                        let shown: Vec<String> = terms
-                            .iter()
-                            .map(|t| if last { format!("{t}*") } else { t.clone() })
-                            .collect();
-                        if shown.len() > 1 {
-                            format!("({})", shown.join(" "))
-                        } else {
-                            shown.concat()
+                    .map(|(at, group)| {
+                        let star = if at == last { "*" } else { "" };
+                        match group.as_slice() {
+                            [only] => format!("{only}{star}"),
+                            many => format!(
+                                "({})",
+                                many.iter()
+                                    .map(|t| format!("{t}{star}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ),
                         }
                     })
                     .collect();
@@ -214,42 +204,16 @@ impl LuceneRender<'_> {
         )
     }
 
-    /// Like [`Self::tokens`], with the position of every token.
-    fn tokens_positioned(
-        &self,
-        field: &str,
-        text: &str,
-        analyzer: Option<&str>,
-    ) -> Vec<(String, u32)> {
-        let mapping = self.meta.and_then(|m| m.mapping.get_field_path(field));
-        let name = analyzer
-            .map(str::to_owned)
-            .or_else(|| mapping.and_then(|f| f.analyzer.clone()))
-            .unwrap_or_else(|| "standard".to_owned());
-        let request = AnalyzeRequest {
-            text: Some(AnalyzeText::Single(text.to_owned())),
-            analyzer: Some(name),
-            tokenizer: None,
-            filter: None,
-            char_filter: None,
-            field: None,
-            normalizer: None,
-            explain: Some(false),
-            attributes: None,
-        };
-        match self.registry.analyze(&request) {
-            Ok(resp) => resp
-                .tokens
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| (t.token, t.position))
-                .collect(),
-            Err(_) => vec![(text.to_owned(), 0)],
-        }
-    }
-
     /// Analyzes `text` with the field's analyzer; non-text fields keep the raw value.
     fn tokens(&self, field: &str, text: &str, analyzer: Option<&str>) -> Vec<String> {
+        self.positions(field, text, analyzer)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Like [`Self::tokens`], with the tokens of one position (synonyms) grouped together.
+    fn positions(&self, field: &str, text: &str, analyzer: Option<&str>) -> Vec<Vec<String>> {
         let mapping = self.meta.and_then(|m| m.mapping.get_field_path(field));
         let is_text = mapping.is_none_or(|f| {
             matches!(
@@ -258,7 +222,7 @@ impl LuceneRender<'_> {
             )
         });
         if !is_text {
-            return vec![text.to_owned()];
+            return vec![vec![text.to_owned()]];
         }
         let name = analyzer
             .map(str::to_owned)
@@ -276,13 +240,17 @@ impl LuceneRender<'_> {
             attributes: None,
         };
         match self.registry.analyze(&request) {
-            Ok(resp) => resp
-                .tokens
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| t.token)
-                .collect(),
-            Err(_) => vec![text.to_owned()],
+            Ok(resp) => {
+                let mut groups: Vec<(u32, Vec<String>)> = Vec::new();
+                for t in resp.tokens.unwrap_or_default() {
+                    match groups.last_mut() {
+                        Some((position, group)) if *position == t.position => group.push(t.token),
+                        _ => groups.push((t.position, vec![t.token])),
+                    }
+                }
+                groups.into_iter().map(|(_, group)| group).collect()
+            }
+            Err(_) => vec![vec![text.to_owned()]],
         }
     }
 }

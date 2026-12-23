@@ -27,12 +27,29 @@ fn is_container(value: &Value) -> bool {
     matches!(value, Value::Array(_) | Value::Object(_) | Value::Null)
 }
 
+/// Whether the root document holds a field below the nested fields of `chain`, outermost first,
+/// each with its `include_in_parent` and `include_in_root` flags.
+///
+/// A copy climbs one level for every `include_in_parent`, and `include_in_root` hands the nested
+/// document's fields, copies included, straight to the root.
+pub(crate) fn reaches_root(chain: &[(bool, bool)]) -> bool {
+    (0..chain.len()).any(|level| {
+        chain[level + 1..].iter().all(|(in_parent, _)| *in_parent)
+            && (chain[level].1 || (level == 0 && chain[level].0))
+    })
+}
+
+/// Values of a nested field that `include_in_root` copies into the root document, keyed by the
+/// dotted path of the field.
+type RootCopies = Vec<(String, Vec<Value>)>;
+
 fn take_nested(
     fields: &BTreeMap<String, FieldMapping>,
     object: &mut Map<String, Value>,
     prefix: &str,
     depth: u8,
     out: &mut Vec<NestedPart>,
+    root_copies: &mut RootCopies,
 ) -> bool {
     let mut modified = false;
     for (name, field) in fields {
@@ -57,6 +74,9 @@ fn take_nested(
             Value::Object(_) => vec![value],
             _ => Vec::new(),
         };
+        let in_parent = field.include_in_parent == Some(true);
+        let in_root = field.include_in_root == Some(true);
+        let mut copies = Vec::new();
         for mut item in items {
             let Value::Object(inner) = &mut item else {
                 continue;
@@ -64,12 +84,15 @@ fn take_nested(
             let Ok(source) = serde_json::to_vec(inner) else {
                 continue;
             };
-            let nested = take_nested(&field.sub_fields, inner, &path, depth + 1, out);
+            let nested = take_nested(&field.sub_fields, inner, &path, depth + 1, out, root_copies);
             let own = if nested {
                 serde_json::to_vec(inner).ok()
             } else {
                 None
             };
+            if in_parent || in_root {
+                copies.push(item);
+            }
             // Deeper documents come first, the document itself after them.
             out.push(NestedPart {
                 path: path.clone(),
@@ -77,6 +100,16 @@ fn take_nested(
                 source,
                 own,
             });
+        }
+        if copies.is_empty() {
+            continue;
+        }
+        // At the first level the parent is the root: one copy serves both flags.
+        if in_parent || depth == 1 {
+            object.insert(name.clone(), Value::Array(copies.clone()));
+        }
+        if in_root && depth > 1 {
+            root_copies.push((path, copies));
         }
     }
     modified
@@ -116,7 +149,28 @@ pub(crate) fn split_nested_document(
         return (None, Vec::new());
     };
     let mut parts = Vec::new();
-    let modified = take_nested(&mapping.fields, &mut root, "", 1, &mut parts);
+    let mut root_copies = Vec::new();
+    let modified = take_nested(
+        &mapping.fields,
+        &mut root,
+        "",
+        1,
+        &mut parts,
+        &mut root_copies,
+    );
+    // A dotted key reads as the object path, so the copies need no object of their own.
+    for (path, copies) in root_copies {
+        match root.entry(path) {
+            serde_json::map::Entry::Occupied(mut e) => {
+                if let Value::Array(items) = e.get_mut() {
+                    items.extend(copies);
+                }
+            }
+            serde_json::map::Entry::Vacant(e) => {
+                e.insert(Value::Array(copies));
+            }
+        }
+    }
     let parent = if modified {
         serde_json::to_vec(&Value::Object(root)).ok()
     } else {
@@ -139,4 +193,24 @@ pub(crate) fn wrap_in_path(path: &str, object: &[u8]) -> Vec<u8> {
     wrapped.extend_from_slice(object);
     wrapped.resize(wrapped.len() + count, b'}');
     wrapped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reaches_root;
+
+    #[test]
+    fn copies_climb_through_include_in_parent_and_jump_with_include_in_root() {
+        // Plain nested fields keep their values to themselves.
+        assert!(!reaches_root(&[(false, false)]));
+        assert!(reaches_root(&[(true, false)]));
+        assert!(reaches_root(&[(false, true)]));
+        // The inner field needs every level above it to pass the copy on.
+        assert!(!reaches_root(&[(false, false), (true, false)]));
+        assert!(reaches_root(&[(true, false), (true, false)]));
+        assert!(reaches_root(&[(false, false), (false, true)]));
+        // `include_in_root` of the outer level takes the copies of the inner one along.
+        assert!(reaches_root(&[(false, true), (true, false)]));
+        assert!(!reaches_root(&[(false, true), (false, false)]));
+    }
 }

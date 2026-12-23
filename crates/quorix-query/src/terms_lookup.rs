@@ -16,7 +16,7 @@ fn bad_bitmap(reason: impl Into<String>) -> QuorixError {
 }
 
 /// Standard-alphabet base64 decoder; padding is optional.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
     let (mut acc, mut bits) = (0_u32, 0_u32);
     for c in input.trim_end_matches('=').bytes() {

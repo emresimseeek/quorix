@@ -1017,6 +1017,12 @@ pub struct FieldMapping {
     /// Relations of a `join` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<JoinConfig>,
+    /// `include_in_parent` of a `nested` field (`None` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_in_parent: Option<bool>,
+    /// `include_in_root` of a `nested` field (`None` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_in_root: Option<bool>,
     /// Multi-fields or nested child fields in canonical alphabetical order.
     #[serde(default)]
     pub sub_fields: BTreeMap<String, FieldMapping>,
@@ -1074,6 +1080,8 @@ impl FieldMapping {
             copy_to: Vec::new(),
             knn: None,
             join: None,
+            include_in_parent: None,
+            include_in_root: None,
             sub_fields: BTreeMap::new(),
         }
     }
@@ -4308,6 +4316,30 @@ fn merge_field_mapping(
             field: path.to_owned(),
             detail: format!("path cannot change from [{existing_ap}] to [{incoming_ap}]"),
         });
+    }
+
+    for (name, incoming_flag, existing_flag) in [
+        (
+            "include_in_parent",
+            incoming.include_in_parent,
+            existing.include_in_parent,
+        ),
+        (
+            "include_in_root",
+            incoming.include_in_root,
+            existing.include_in_root,
+        ),
+    ] {
+        if let Some(flag) = incoming_flag
+            && flag != existing_flag.unwrap_or(false)
+        {
+            return Err(MappingRejectionReason::IncompatibleParameters {
+                field: path.to_owned(),
+                detail: format!(
+                    "the [{name}] parameter can't be updated on a nested object mapping"
+                ),
+            });
+        }
     }
 
     let mut merged = existing.clone();

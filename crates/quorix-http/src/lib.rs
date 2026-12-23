@@ -49,6 +49,7 @@ mod fetch_fields;
 mod field_defaults;
 mod field_query_checks;
 pub mod filter_path;
+mod flat_object_aggs;
 pub mod handshake;
 mod host_stats;
 mod index_expr;
@@ -141,6 +142,7 @@ mod total_hits;
 ))]
 pub(crate) mod transform_runner;
 mod user_scope;
+mod validate_query;
 mod voting_exclusions;
 pub mod xcontent;
 

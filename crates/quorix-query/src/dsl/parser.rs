@@ -513,8 +513,12 @@ impl<'de> QueryParser<'de> {
             "hybrid" => self.parse_hybrid(depth + 1)?,
             "script" => self.parse_script_query()?,
             "script_score" => self.parse_script_score_query(depth + 1)?,
+            "wrapper" => self.parse_wrapper(depth + 1)?,
             other => {
-                return Err(self.error(format!("unknown query [{other}]{}", did_you_mean(other))));
+                return Err(self.error(format!(
+                    "unknown query [{other}]{}",
+                    quorix_common::suggest::did_you_mean(other, QUERY_NAMES)
+                )));
             }
         };
 
@@ -775,6 +779,30 @@ impl<'de> QueryParser<'de> {
             values,
             boost,
         }))
+    }
+
+    /// `wrapper`: a query whose JSON is given as base64 text.
+    fn parse_wrapper(&mut self, depth: usize) -> QuorixResult<Query> {
+        let mut encoded: Option<String> = None;
+        self.for_each_object_field(|this, key| match key {
+            "query" => {
+                encoded = Some(this.read_string()?);
+                Ok(())
+            }
+            other => Err(this.error_at_prev(format!(
+                "[wrapper] query malformed, expected `query` but was {other}"
+            ))),
+        })?;
+        let encoded =
+            encoded.ok_or_else(|| self.error_at_prev("[wrapper] query malformed, no `query`"))?;
+        let source = crate::terms_lookup::base64_decode(encoded.trim())
+            .ok_or_else(|| self.error_at_prev("[wrapper] query is not valid base64"))?;
+        let mut inner = QueryParser::new(&source)?;
+        let query = inner.parse_query_object(depth)?;
+        if inner.skip_ws().is_some() {
+            return Err(inner.error_at_prev("trailing characters after the wrapped query"));
+        }
+        Ok(query)
     }
 
     fn parse_terms_lookup(&mut self, field: &str, depth: usize) -> QuorixResult<TermsLookupQuery> {
@@ -3834,6 +3862,7 @@ impl<'de> QueryParser<'de> {
                 self.parse_literal_after_first(b"false")?;
                 Ok(false)
             }
+            Some(b'"') => self.parse_quoted_bool(&format!("expected boolean for [{what}]")),
             Some(_) => Err(self.error_at_prev(format!("expected boolean for [{what}]"))),
             None => Err(self.error(format!("unexpected EOF while parsing [{what}]"))),
         }
@@ -4173,6 +4202,15 @@ impl<'de> QueryParser<'de> {
         })
     }
 
+    /// A boolean written as the string `"true"` or `"false"`, which OpenSearch accepts too.
+    fn parse_quoted_bool(&mut self, message: &str) -> QuorixResult<bool> {
+        match self.read_string_after_quote()?.as_ref() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(self.error_at_prev(message)),
+        }
+    }
+
     fn parse_bool_value(&mut self) -> QuorixResult<bool> {
         // A boolean written as the text `"true"` or `"false"` is accepted, like OpenSearch does.
         if self.peek_ws() == Some(b'"') {
@@ -4193,6 +4231,7 @@ impl<'de> QueryParser<'de> {
                 self.parse_literal_after_first(b"false")?;
                 Ok(false)
             }
+            Some(b'"') => self.parse_quoted_bool("expected boolean value (`true` or `false`)"),
             Some(_) => Err(self.error_at_prev("expected boolean value (`true` or `false`)")),
             None => Err(self.error("unexpected EOF while parsing boolean value")),
         }
@@ -4812,9 +4851,29 @@ fn parse_number_to_term_value(raw: &str) -> Option<TermValue> {
     }
 }
 
+/// A decimal literal whose double is a whole number beyond 2^53 reads as that whole number, so
+/// that an `unsigned_long` or `long` bound keeps the digits a double would round away.
+fn exact_integral_bound(raw: &str, value: f64) -> RangeValue {
+    if value.is_finite()
+        && value.fract() == 0.0
+        && value.abs() >= 9_007_199_254_740_992.0
+        && let Some((whole, _)) = quorix_common::decimal::truncated_decimal(raw.trim())
+    {
+        if let Ok(u) = u64::try_from(whole) {
+            return RangeValue::Uint(u);
+        }
+        if let Ok(i) = i64::try_from(whole) {
+            return RangeValue::Int(i);
+        }
+    }
+    RangeValue::Float(value)
+}
+
 fn parse_number_to_range_value(raw: &str) -> Option<RangeValue> {
     if raw.contains(['.', 'e', 'E']) {
-        raw.parse::<f64>().ok().map(RangeValue::Float)
+        raw.parse::<f64>()
+            .ok()
+            .map(|f| exact_integral_bound(raw, f))
     } else if let Ok(i) = raw.parse::<i64>() {
         Some(RangeValue::Int(i))
     } else if let Ok(u) = raw.parse::<u64>() {
@@ -4950,7 +5009,7 @@ fn coerce_range_string_with_format(
         return RangeValue::Int(ms);
     }
     if let Ok(f) = s.parse::<f64>() {
-        return RangeValue::Float(f);
+        return exact_integral_bound(s, f);
     }
     RangeValue::Keyword(s.to_owned())
 }
@@ -6674,103 +6733,67 @@ impl<'de> QueryParser<'de> {
     }
 }
 
+/// Names of the queries the parser reads, for the hint on an unknown one.
 const QUERY_NAMES: &[&str] = &[
-    "match_all",
-    "match_none",
-    "term",
-    "terms",
-    "ids",
-    "exists",
-    "prefix",
-    "range",
-    "terms_set",
-    "wildcard",
-    "regexp",
-    "fuzzy",
-    "match",
-    "match_phrase",
-    "match_phrase_prefix",
-    "match_bool_prefix",
-    "multi_match",
+    "bool",
+    "boosting",
     "combined_fields",
     "common",
-    "query_string",
-    "simple_query_string",
-    "intervals",
+    "constant_score",
+    "dis_max",
+    "distance_feature",
+    "exists",
+    "function_score",
+    "fuzzy",
     "geo_bounding_box",
     "geo_distance",
-    "geo_polygon",
     "geo_grid",
+    "geo_polygon",
     "geo_shape",
-    "shape",
-    "span_term",
-    "span_near",
-    "span_or",
-    "span_not",
-    "span_first",
-    "span_multi",
-    "span_containing",
-    "span_within",
-    "span_field_masking",
-    "bool",
-    "constant_score",
-    "boosting",
-    "dis_max",
-    "function_score",
-    "more_like_this",
-    "pinned",
-    "distance_feature",
-    "rank_feature",
-    "rank_features",
-    "neural",
-    "neural_sparse",
-    "nested",
     "has_child",
     "has_parent",
-    "parent_id",
-    "knn",
     "hybrid",
+    "ids",
+    "intervals",
+    "knn",
+    "match",
+    "match_all",
+    "match_bool_prefix",
+    "match_none",
+    "match_phrase",
+    "match_phrase_prefix",
+    "more_like_this",
+    "multi_match",
+    "nested",
+    "neural",
+    "neural_sparse",
+    "parent_id",
+    "pinned",
+    "prefix",
+    "query_string",
+    "range",
+    "rank_feature",
+    "rank_features",
+    "regexp",
     "script",
     "script_score",
+    "shape",
+    "simple_query_string",
+    "span_containing",
+    "span_field_masking",
+    "span_first",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
+    "term",
+    "terms",
+    "terms_set",
+    "wildcard",
+    "wrapper",
 ];
-
-/// `1 - edit distance / longest length` of two names.
-fn name_similarity(a: &str, b: &str) -> f32 {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut current = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let substitution = previous[j] + usize::from(ca != cb);
-            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
-        }
-        previous = current;
-    }
-    1.0 - previous[b.len()] as f32 / a.len().max(b.len()).max(1) as f32
-}
-
-/// The ` did you mean ...?` suffix of an unknown query name, empty when nothing is close.
-fn did_you_mean(unknown: &str) -> String {
-    // Names far longer than any query name are not worth comparing.
-    if unknown.len() > 64 {
-        return String::new();
-    }
-    let mut close: Vec<(f32, &str)> = QUERY_NAMES
-        .iter()
-        .map(|name| (name_similarity(unknown, name), *name))
-        .filter(|(score, _)| *score > 0.5)
-        .collect();
-    close.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    match close.as_slice() {
-        [] => String::new(),
-        [(_, only)] => format!(" did you mean [{only}]?"),
-        many => {
-            let names: Vec<&str> = many.iter().map(|(_, n)| *n).collect();
-            format!(" did you mean any of [{}]?", names.join(", "))
-        }
-    }
-}
 
 #[cfg(test)]
 mod unknown_query_tests {
@@ -6790,6 +6813,15 @@ mod unknown_query_tests {
             far.contains("unknown query [zzzzzzzz]") && !far.contains("did you mean"),
             "{far}"
         );
+    }
+
+    #[test]
+    fn wrapper_reads_the_query_it_carries() {
+        // {"term":{"f":"v"}}
+        let query = parse_query_dsl(r#"{"wrapper":{"query":"eyJ0ZXJtIjp7ImYiOiJ2In19"}}"#);
+        assert!(matches!(query, Ok(Query::Term(t)) if t.field == "f"));
+        assert!(parse_query_dsl(r#"{"wrapper":{"query":"!!"}}"#).is_err());
+        assert!(parse_query_dsl(r#"{"wrapper":{}}"#).is_err());
     }
 
     #[test]
