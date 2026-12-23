@@ -7,6 +7,7 @@ pub mod advanced_buckets;
 pub mod ast;
 pub mod cardinality;
 pub mod composite;
+pub(crate) mod decimal_format;
 pub mod executor;
 pub(crate) mod field_names;
 pub mod geo_buckets;
@@ -25,7 +26,6 @@ pub mod star_tree;
 pub mod terms;
 pub mod top_hits;
 pub mod traits;
-pub(crate) mod decimal_format;
 pub(crate) mod value_source;
 pub mod wrapper_buckets;
 

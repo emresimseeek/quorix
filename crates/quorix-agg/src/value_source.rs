@@ -21,8 +21,8 @@ use quorix_query::{
 };
 
 use crate::ast::{
-    AggKind, AggResult, AggSpec, AggTree, BucketKey, CompositeSourceSpec, MetricAggSpec, TermsBucket,
-    ValueSourceExt,
+    AggKind, AggResult, AggSpec, AggTree, BucketKey, CompositeSourceSpec, MetricAggSpec,
+    TermsBucket, ValueSourceExt,
 };
 use crate::field_names as names;
 use crate::traits::AggMemoryTracker;
@@ -865,8 +865,12 @@ pub(crate) fn apply_formats(tree: &AggTree, results: &mut BTreeMap<String, AggRe
             .find(|ext| ext.slot == 0)
             .and_then(|ext| ext.format.as_deref());
         match result {
-            AggResult::Terms(terms) => format_term_buckets(&mut terms.buckets, pattern, &spec.sub_aggs),
-            AggResult::RareTerms(rare) => format_term_buckets(&mut rare.buckets, pattern, &spec.sub_aggs),
+            AggResult::Terms(terms) => {
+                format_term_buckets(&mut terms.buckets, pattern, &spec.sub_aggs)
+            }
+            AggResult::RareTerms(rare) => {
+                format_term_buckets(&mut rare.buckets, pattern, &spec.sub_aggs)
+            }
             AggResult::SignificantTerms(sig) | AggResult::SignificantText(sig) => {
                 for bucket in &mut sig.buckets {
                     apply_formats(&spec.sub_aggs, &mut bucket.sub_aggs);
@@ -886,7 +890,9 @@ fn format_term_buckets(buckets: &mut [TermsBucket], pattern: Option<&str>, subs:
                 BucketKey::Float(v) => Some(v),
                 _ => None,
             };
-            if let Some(text) = value.and_then(|v| crate::decimal_format::format_decimal(v, pattern)) {
+            if let Some(text) =
+                value.and_then(|v| crate::decimal_format::format_decimal(v, pattern))
+            {
                 bucket.key_as_string = Some(text);
             }
         }

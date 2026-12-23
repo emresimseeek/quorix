@@ -177,7 +177,10 @@ mod tests {
     #[test]
     fn patterns() {
         assert_eq!(format_decimal(4.7, "#,##0.00").as_deref(), Some("4.70"));
-        assert_eq!(format_decimal(1234567.891, "#,##0.0").as_deref(), Some("1,234,567.9"));
+        assert_eq!(
+            format_decimal(1234567.891, "#,##0.0").as_deref(),
+            Some("1,234,567.9")
+        );
         assert_eq!(format_decimal(0.5, "#.00").as_deref(), Some(".50"));
         assert_eq!(format_decimal(3.0, "000").as_deref(), Some("003"));
         assert_eq!(format_decimal(0.256, "0.0%").as_deref(), Some("25.6%"));
