@@ -264,17 +264,31 @@ async fn a_rollup_reads_and_writes_an_index_that_the_manager_does_not_hold() {
         ],
     )
     .await;
+    // The source is also the target of another rollup job. Users can search it only as a rollup
+    // index; the job has to read its documents as they are, on the other node too.
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_plugins/_rollup/jobs/into_source",
+        json!({"rollup": {
+            "description": "d", "source_index": "elsewhere", "target_index": s.index,
+            "schedule": {"interval": {"period": 1, "unit": "Minutes", "start_time": 1}},
+            "enabled": false, "page_size": 100, "delay": 0, "continuous": false,
+            "dimensions": [{"date_histogram": {"source_field": "at", "fixed_interval": "1h"}}],
+            "metrics": []}}),
+    )
+    .await;
     s.ok(
         s.holder,
         "PUT",
         "/_plugins/_rollup/jobs/by_host",
         json!({"rollup": {
-            "source_index": s.index, "target_index": "data_rollup",
+            "description": "d", "source_index": s.index, "target_index": "data_rollup",
             "schedule": {"interval": {"period": 1, "unit": "Minutes", "start_time": 1}},
             "enabled": true, "page_size": 100, "delay": "0s", "continuous": false,
             "dimensions": [
                 {"date_histogram": {"source_field": "ts", "fixed_interval": "1h"}},
-                {"terms": {"source_field": "host"}}],
+                {"terms": {"source_field": "host.keyword"}}],
             "metrics": [{"source_field": "v", "metrics": [{"sum": {}}]}]}}),
     )
     .await;
@@ -310,11 +324,11 @@ async fn a_transform_reads_and_writes_an_index_that_the_manager_does_not_hold() 
         "PUT",
         "/_plugins/_transform/per_host",
         json!({"transform": {
-            "source_index": s.index, "target_index": "data_by_host",
+            "description": "d", "source_index": s.index, "target_index": "data_by_host",
             "schedule": {"interval": {"period": 1, "unit": "Minutes"}},
             "enabled": true, "continuous": false, "page_size": 100,
             "data_selection_query": {"match_all": {}},
-            "groups": [{"terms": {"source_field": "host", "target_field": "host"}}],
+            "groups": [{"terms": {"source_field": "host.keyword", "target_field": "host"}}],
             "aggregations": [{"sum": {"source_field": "v", "target_field": "total"}}]}}),
     )
     .await;

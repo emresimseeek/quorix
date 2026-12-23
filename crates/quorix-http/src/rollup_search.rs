@@ -3,28 +3,33 @@
 
 #![deny(unsafe_code)]
 
-use std::cell::Cell;
-
 use quorix_common::QuorixResult;
 
 use crate::engine::SingleNodeEngine;
 
-thread_local! {
-    static BYPASS: Cell<bool> = const { Cell::new(false) };
-}
+/// Entry in the `_source` includes of a search that reads rollup documents as they are. It is part
+/// of the body, as in OpenSearch, so that it also reaches the node that holds the index.
+const BYPASS_MARKER: &str = "_rollup_internal_bypass_1";
 
-struct BypassGuard(bool);
-
-impl Drop for BypassGuard {
-    fn drop(&mut self) {
-        BYPASS.with(|flag| flag.set(self.0));
+/// Marks the search `body` of a job so that it is not rewritten for rollup indices. The answer
+/// then holds no document sources.
+pub(crate) fn mark_unrewritten(body: &mut serde_json::Value) {
+    if let Some(map) = body.as_object_mut() {
+        map.insert(
+            "_source".to_owned(),
+            serde_json::json!({"includes": [BYPASS_MARKER]}),
+        );
     }
 }
 
-/// Runs `run` so that the searches it makes on this thread are not rewritten for rollups.
-pub(crate) fn without_rewrite<T>(run: impl FnOnce() -> T) -> T {
-    let _guard = BypassGuard(BYPASS.with(|flag| flag.replace(true)));
-    run()
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+fn is_marked(body: &serde_json::Value) -> bool {
+    body.pointer("/_source/includes")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|list| list.iter().any(|entry| entry == BYPASS_MARKER))
 }
 
 /// A search after the rollup rewrite.
@@ -76,9 +81,6 @@ pub(crate) fn prepare(
 ) -> QuorixResult<Prepared> {
     use quorix_common::QuorixError;
 
-    if BYPASS.with(Cell::get) {
-        return Ok(Prepared::default());
-    }
     let Some(rollups) = engine
         .ism_backend()
         .jobs()
@@ -107,6 +109,17 @@ pub(crate) fn prepare(
     if by_target.iter().all(Vec::is_empty) {
         return Ok(Prepared::default());
     }
+    let mut parsed: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
+        serde_json::json!({})
+    } else if let Ok(parsed) = serde_json::from_slice(body) {
+        parsed
+    } else {
+        // The search parser reports the broken body.
+        return Ok(Prepared::default());
+    };
+    if is_marked(&parsed) {
+        return Ok(Prepared::default());
+    }
     let refuse = |index: &str, reason: &str| {
         let failure = engine.shard_failure(
             index,
@@ -128,14 +141,6 @@ pub(crate) fn prepare(
             owners.push((*job).clone());
         }
     }
-    let mut parsed: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
-        serde_json::json!({})
-    } else if let Ok(parsed) = serde_json::from_slice(body) {
-        parsed
-    } else {
-        // The search parser reports the broken body.
-        return Ok(Prepared::default());
-    };
     // The `size` of the URL wins over the one of the body.
     if let (Some(size), Some(map)) = (
         params.get("size").and_then(|text| text.parse::<i64>().ok()),

@@ -25,23 +25,25 @@ pub(crate) fn search(
     owner: &SecurityContext,
 ) -> Result<serde_json::Value, String> {
     let sec = crate::alerting_jobs::job_security(engine, owner);
-    crate::rollup_search::without_rewrite(|| {
-        crate::alerting_jobs::search_value(engine, expression, &body.to_string(), &sec)
-    })
+    let mut body = body.clone();
+    crate::rollup_search::mark_unrewritten(&mut body);
+    crate::alerting_jobs::search_value(engine, expression, &body.to_string(), &sec)
 }
 
 /// Makes sure the target index exists, creating it with `mapping` when it does not. The owner
-/// needs the right to write to it.
+/// needs the right to write to it, and to create it when it is missing.
 pub(crate) fn ensure_target(
     engine: &Arc<SingleNodeEngine>,
     owner: &SecurityContext,
     target: &str,
     mapping: &serde_json::Value,
 ) -> Result<(), String> {
-    owner
-        .check_index("indices:data/write/index", &[target])
+    let sec = crate::alerting_jobs::job_security(engine, owner);
+    sec.check_index("indices:data/write/index", &[target])
         .map_err(|err| err.to_string())?;
     if !engine.exists_index(target) {
+        sec.check_index("indices:admin/create", &[target])
+            .map_err(|err| err.to_string())?;
         let body = serde_json::json!({"mappings": mapping}).to_string();
         engine
             .create_index(target, body.as_bytes())
@@ -61,7 +63,7 @@ pub(crate) fn write_docs(
         return Ok(());
     }
     let options = WriteOptions {
-        user: Some(owner.clone()),
+        user: Some(crate::alerting_jobs::job_security(engine, owner)),
         refresh: RefreshPolicy::None,
         ..WriteOptions::default()
     };

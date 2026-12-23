@@ -154,13 +154,14 @@ pub(crate) fn is_leader(engine: &SingleNodeEngine) -> bool {
         .is_some_and(|manager| manager == cluster.local_node_id())
 }
 
-/// The permissions a job runs with: those of its creator. A creator restored from durable state
-/// has lost the live handle of its permissions, so it is rebuilt from the current roles.
+/// The permissions a job runs with: those that the roles of its creator give now. The handle that
+/// the creator carries shows the permissions at the time the job was made, and a creator restored
+/// from durable state has none, so it is built anew for every run.
 pub(crate) fn job_security(
     engine: &SingleNodeEngine,
     creator: &SecurityContext,
 ) -> SecurityContext {
-    if creator.access.is_some() || creator.principal.username.is_empty() {
+    if creator.principal.username.is_empty() {
         return creator.clone();
     }
     let identity = quorix_security::UserIdentity::new(creator.principal.username.clone());

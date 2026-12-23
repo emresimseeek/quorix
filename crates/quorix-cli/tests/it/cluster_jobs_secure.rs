@@ -9,12 +9,12 @@ use super::cluster_support::wait_for;
 
 fn rollup_body(source: &str, target: &str, enabled: bool) -> Value {
     json!({"rollup": {
-        "source_index": source, "target_index": target,
+        "description": "d", "source_index": source, "target_index": target,
         "schedule": {"interval": {"period": 1, "unit": "Minutes", "start_time": 1}},
         "enabled": enabled, "page_size": 100, "delay": "0s", "continuous": false,
         "dimensions": [
             {"date_histogram": {"source_field": "ts", "fixed_interval": "1h"}},
-            {"terms": {"source_field": "host"}}],
+            {"terms": {"source_field": "host.keyword"}}],
         "metrics": [{"source_field": "v", "metrics": [{"sum": {}}]}]}})
 }
 
