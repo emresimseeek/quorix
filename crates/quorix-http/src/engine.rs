@@ -9596,11 +9596,11 @@ impl SingleNodeEngine {
                             crate::sort_unmapped::check_numeric_missing(&type_name, missing)?;
                         }
                     }
-                    if mapped.is_none() {
-                        if let Some(type_name) = &spec.unmapped_type {
-                            crate::sort_unmapped::check_unmapped_type(type_name)?;
-                            continue;
-                        }
+                    if mapped.is_none()
+                        && let Some(type_name) = &spec.unmapped_type
+                    {
+                        crate::sort_unmapped::check_unmapped_type(type_name)?;
+                        continue;
                     }
                     match mapped {
                         None => {
