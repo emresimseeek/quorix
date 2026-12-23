@@ -3867,7 +3867,10 @@ impl SingleNodeEngine {
         );
         crate::knn_handler::extract_knn_index_settings(&merged_body, &mut settings.extra)?;
         extract_translog_settings(&merged_body, &mut settings.extra)?;
-        crate::plugin_index_settings::extract_plugin_index_settings(&merged_body, &mut settings.extra);
+        crate::plugin_index_settings::extract_plugin_index_settings(
+            &merged_body,
+            &mut settings.extra,
+        );
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
         let metadata = self.create_index_with(name, mapping, settings)?;

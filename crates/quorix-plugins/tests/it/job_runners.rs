@@ -152,7 +152,10 @@ fn a_restart_in_the_middle_of_a_snapshot_step_does_not_run_it_twice() {
         Duration::from_secs(5),
         &|| *disk.lock().expect("disk") = engine.export_state(),
     );
-    assert_eq!(cluster.index_state("idx").expect("index").snapshots.len(), 1);
+    assert_eq!(
+        cluster.index_state("idx").expect("index").snapshots.len(),
+        1
+    );
 
     // The node went down before the result was stored: the new process reads the old state.
     let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(START));
@@ -167,7 +170,10 @@ fn a_restart_in_the_middle_of_a_snapshot_step_does_not_run_it_twice() {
         .import_state(&disk.lock().expect("disk"))
         .expect("import");
     assert_eq!(round(&restarted, 3), 1);
-    assert_eq!(cluster.index_state("idx").expect("index").snapshots.len(), 1);
+    assert_eq!(
+        cluster.index_state("idx").expect("index").snapshots.len(),
+        1
+    );
     let failed = entry(&restarted);
     assert_eq!(
         failed.get("info").and_then(|i| i.get_str("message")),

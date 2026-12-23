@@ -9,7 +9,10 @@ use super::{
     AliasOp, EngineState, IndexMetrics, IsmAction, IsmEngine, IsmPolicy, JsonValue, ManagedIndex,
     RolloverFenceOutcome, rollover_job_id,
 };
-use crate::ism::policy::{ActionOptions, IsmConditions, IsmTransition, cron_next_after_ms};
+use crate::ism::policy::{
+    ActionOptions, IsmConditions, IsmTransition, cron_next_after_ms, format_duration_ms,
+    format_size_bytes,
+};
 
 const STATUS_COMPLETED: &str = "completed";
 const STATUS_NOT_MET: &str = "condition_not_met";
@@ -93,6 +96,8 @@ pub(super) struct RunMeta {
     transition_to: Option<String>,
     rolled_over: bool,
     rolled_over_at_ms: Option<u64>,
+    rolled_over_index: Option<String>,
+    info_conditions: Option<JsonValue>,
     policy_completed: bool,
     snapshot_name: Option<String>,
     shrink_target: Option<String>,
@@ -156,6 +161,12 @@ impl RunMeta {
         if let Some(t) = self.rolled_over_at_ms {
             o.insert("rolled_over_at_ms", JsonValue::u64(t));
         }
+        if let Some(name) = &self.rolled_over_index {
+            o.insert("rolled_over_index", JsonValue::string(name));
+        }
+        if let Some(conditions) = &self.info_conditions {
+            o.insert("info_conditions", conditions.clone());
+        }
         o.insert("policy_completed", JsonValue::Bool(self.policy_completed));
         if let Some(t) = &self.snapshot_name {
             o.insert("snapshot_name", JsonValue::string(t));
@@ -201,6 +212,8 @@ impl RunMeta {
             transition_to: v.get_str("transition_to").map(str::to_owned),
             rolled_over: b("rolled_over"),
             rolled_over_at_ms: v.get_u64("rolled_over_at_ms"),
+            rolled_over_index: v.get_str("rolled_over_index").map(str::to_owned),
+            info_conditions: v.get("info_conditions").cloned(),
             policy_completed: b("policy_completed"),
             snapshot_name: v.get_str("snapshot_name").map(str::to_owned),
             shrink_target: v.get_str("shrink_target").map(str::to_owned),
@@ -274,6 +287,57 @@ fn steps_of(action: &IsmAction) -> &'static [&'static str] {
         IsmAction::IndexPriority { .. } => &["attempt_set_index_priority"],
         IsmAction::Alias { .. } => &["attempt_alias"],
     }
+}
+
+/// The rollover conditions of a policy next to the current values, as `_explain` shows them.
+fn rollover_conditions(
+    metrics: &IndexMetrics,
+    min_size_bytes: Option<u64>,
+    min_doc_count: Option<u64>,
+    min_index_age_ms: Option<u64>,
+    min_primary_shard_size_bytes: Option<u64>,
+) -> JsonValue {
+    let pair = |condition: JsonValue, current: JsonValue| {
+        let mut o = JsonValue::object();
+        o.insert("condition", condition);
+        o.insert("current", current);
+        o
+    };
+    let mut out = JsonValue::object();
+    if let Some(v) = min_index_age_ms {
+        out.insert(
+            "min_index_age",
+            pair(
+                JsonValue::string(format_duration_ms(v)),
+                JsonValue::string(format_duration_ms(metrics.index_age_ms)),
+            ),
+        );
+    }
+    if let Some(v) = min_doc_count {
+        out.insert(
+            "min_doc_count",
+            pair(JsonValue::u64(v), JsonValue::u64(metrics.doc_count)),
+        );
+    }
+    if let Some(v) = min_size_bytes {
+        out.insert(
+            "min_size",
+            pair(
+                JsonValue::string(format_size_bytes(v)),
+                JsonValue::string(format_size_bytes(metrics.size_bytes)),
+            ),
+        );
+    }
+    if let Some(v) = min_primary_shard_size_bytes {
+        out.insert(
+            "min_primary_shard_size",
+            pair(
+                JsonValue::string(format_size_bytes(v)),
+                JsonValue::string(format_size_bytes(metrics.primary_shard_size_bytes)),
+            ),
+        );
+    }
+    out
 }
 
 /// Whether running the step twice does no harm (the `isIdempotent` of the steps of OpenSearch).
@@ -709,6 +773,7 @@ impl IsmEngine {
             }
             _ => now,
         };
+        m.rt.info_conditions = None;
         let repeatable = is_transition || is_repeatable(&state.actions[action_index], step_name);
         if !repeatable {
             // A step that must not run twice was started and the node went down before it
@@ -946,6 +1011,15 @@ impl IsmEngine {
                     || min_size_bytes.is_some_and(|v| metrics.size_bytes >= v)
                     || min_primary_shard_size_bytes
                         .is_some_and(|v| metrics.primary_shard_size_bytes >= v);
+                m.rt.info_conditions = specified.then(|| {
+                    rollover_conditions(
+                        metrics,
+                        *min_size_bytes,
+                        *min_doc_count,
+                        *min_index_age_ms,
+                        *min_primary_shard_size_bytes,
+                    )
+                });
                 if specified && !due {
                     return Outcome::NotMet(format!("Pending rollover of index [index={index}]"));
                 }
@@ -964,6 +1038,7 @@ impl IsmEngine {
                     RolloverFenceOutcome::RolledOver { outcome, .. } => {
                         m.rt.rolled_over = true;
                         m.rt.rolled_over_at_ms = Some(now);
+                        m.rt.rolled_over_index = Some(outcome.new_index.clone());
                         if *copy_alias {
                             let _ = self
                                 .backend
@@ -1255,6 +1330,9 @@ impl IsmEngine {
                 JsonValue::u64(policy.map_or(rt.policy_primary_term, |p| p.primary_term)),
             );
             e.insert("rolled_over", JsonValue::Bool(rt.rolled_over));
+            if let Some(name) = &rt.rolled_over_index {
+                e.insert("rolled_over_index_name", JsonValue::string(name));
+            }
             e.insert("index_creation_date", JsonValue::u64(rt.created_at_ms));
             if !rt.state_name.is_empty() {
                 let mut s = JsonValue::object();
@@ -1311,6 +1389,9 @@ impl IsmEngine {
             }
             if let Some(cause) = &rt.info_cause {
                 info.insert("cause", JsonValue::string(cause));
+            }
+            if let Some(conditions) = &rt.info_conditions {
+                info.insert("conditions", conditions.clone());
             }
             e.insert("info", info);
         }

@@ -105,8 +105,8 @@ pub use rollups::{
     RollupPutResult, RollupRunOutcome, RollupsTransformsPluginRouter, TRANSFORM_API_OPERATIONS,
     TransformAggregation, TransformCheckpoint, TransformEngine, TransformGroup, TransformJob,
     TransformPageOutcome, TransformPageReport, TransformPutResult, TransformRunOutcome,
-    TransformRunReport, cron_of_schedule, parse_interval_ms, parse_rollup_json_body, parse_transform_json_body,
-    rewrite_rollup_query, stable_hash64,
+    TransformRunReport, cron_of_schedule, parse_interval_ms, parse_rollup_json_body,
+    parse_transform_json_body, rewrite_rollup_query, stable_hash64,
 };
 
 #[cfg(feature = "plugin-relevance")]
