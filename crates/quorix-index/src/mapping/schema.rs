@@ -1842,7 +1842,15 @@ fn build_field_mapping(
     }
 
     if field_type == FieldType::FlatObject {
-        reject_flat_object_parameters(index_name, leaf_name, &raw)?;
+        reject_flat_object_parameters(index_name, leaf_name, &raw, &[])?;
+    }
+    if field_type == FieldType::Join {
+        reject_flat_object_parameters(
+            index_name,
+            leaf_name,
+            &raw,
+            &["eager_global_ordinals", "meta"],
+        )?;
     }
 
     let mut text_params = present_text_params(&raw);
@@ -2301,7 +2309,7 @@ fn unknown_parameter_error(
     let key = text.strip_prefix("unknown field `")?.split('`').next()?;
     let root: serde_json::Value = serde_json::from_slice(json).ok()?;
     let (name, kind, value) = find(&root, key, "")?;
-    let reason = if kind == "flat_object" {
+    let reason = if kind == "flat_object" || kind == "join" {
         let shown = value.trim_matches('"');
         format!("Mapping definition for [{name}] has unsupported parameters:  [{key} : {shown}]")
     } else {
@@ -2336,6 +2344,7 @@ fn reject_flat_object_parameters(
     index_name: &str,
     leaf_name: &str,
     raw: &RawFieldDef,
+    allowed: &[&str],
 ) -> QuorixResult<()> {
     fn text<T: std::fmt::Display>(v: &Option<T>) -> Option<String> {
         v.as_ref().map(ToString::to_string)
@@ -2344,6 +2353,7 @@ fn reject_flat_object_parameters(
         v.as_ref().map(RawParam::java_string)
     }
     let found: Vec<(&str, Option<String>)> = vec![
+        ("index", text(&raw.index).filter(|_| !allowed.is_empty())),
         ("analyzer", text(&raw.analyzer)),
         ("normalizer", text(&raw.normalizer)),
         ("search_analyzer", text(&raw.search_analyzer)),
@@ -2435,6 +2445,7 @@ fn reject_flat_object_parameters(
     ];
     let rest: String = found
         .iter()
+        .filter(|(name, _)| !allowed.contains(name))
         .filter_map(|(name, v)| v.as_ref().map(|v| format!(" [{name} : {v}]")))
         .collect();
     if rest.is_empty() {

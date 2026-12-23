@@ -1690,7 +1690,7 @@ impl std::ops::Deref for SearchScope {
 
 impl SearchScope {
     /// Segments of the target at `position`.
-    fn segment_range(&self, position: usize) -> std::ops::Range<usize> {
+    pub(crate) fn segment_range(&self, position: usize) -> std::ops::Range<usize> {
         let owners = &self.snapshot.owners;
         owners.partition_point(|&o| o < position)..owners.partition_point(|&o| o <= position)
     }
@@ -10921,6 +10921,9 @@ impl SingleNodeEngine {
                         Some(FieldType::FlatObject) => {
                             return Err(flat_object_root_doc_values_error(name));
                         }
+                        Some(kind @ (FieldType::RankFeature | FieldType::RankFeatures)) => {
+                            return Err(rank_feature_fielddata_error(kind));
+                        }
                         Some(FieldType::Binary) => {
                             return Err(QuorixError::IllegalArgument {
                                 reason: "can't sort on binary field".to_owned(),
@@ -10949,6 +10952,24 @@ impl SingleNodeEngine {
                                     | FieldType::DateNanos
                                     | FieldType::Boolean
                             );
+                            if let Some(numeric_type) = spec.numeric_type.as_deref() {
+                                if !numeric {
+                                    return Err(QuorixError::QueryShard {
+                                        reason: format!(
+                                            "[numeric_type] option cannot be set on a non-numeric field, got {}",
+                                            kind.as_str()
+                                        ),
+                                        cause: None,
+                                    });
+                                }
+                                if numeric_type == "date_nanos"
+                                    && !matches!(kind, FieldType::Date | FieldType::DateNanos)
+                                {
+                                    return Err(QuorixError::IllegalArgument {
+                                        reason: "trying to convert a known date time formatter to a nanosecond one, wrong field used?".to_owned(),
+                                    });
+                                }
+                            }
                             if !numeric
                                 && matches!(
                                     spec.mode,
@@ -11214,6 +11235,9 @@ impl SingleNodeEngine {
                                 "Fielddata is not supported on field [{field}] of type [completion]"
                             ),
                         });
+                    }
+                    if matches!(fm.field_type, FieldType::RankFeature | FieldType::RankFeatures) {
+                        return Err(rank_feature_fielddata_error(fm.field_type));
                     }
                     break;
                 }
@@ -13723,6 +13747,15 @@ pub(crate) fn rewrite_query_for_index(
     }
 }
 
+fn rank_feature_fielddata_error(kind: FieldType) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: format!(
+            "[{}] fields do not support sorting, scripting or aggregating",
+            kind.as_str()
+        ),
+    }
+}
+
 fn rewrite_query_aliases(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
@@ -13775,6 +13808,9 @@ fn rewrite_query_aliases(
             Query::Terms(out)
         }
         Query::Exists(q) => {
+            if let Some(expanded) = crate::exists_expand::expand(q, mapping)? {
+                return Ok(expanded);
+            }
             let mut out = q.clone();
             out.field = resolve(&q.field)?;
             Query::Exists(out)

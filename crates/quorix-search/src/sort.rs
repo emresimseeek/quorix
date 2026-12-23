@@ -615,7 +615,9 @@ fn extract_window_sort_keys_inner(
                     continue;
                 };
                 let mut is_ip = false;
+                let mut field_type = String::new();
                 if let Some(fi) = segment.field_info(fid, sec) {
+                    field_type.clone_from(&fi.field_type);
                     if !fi.doc_values {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
@@ -652,6 +654,16 @@ fn extract_window_sort_keys_inner(
                         is_ip,
                         col_buf,
                     )?;
+                }
+                if let Some(kind) = spec.numeric_type.as_deref()
+                    && numeric_type_applies(&field_type, kind)
+                {
+                    active_mask.for_each_active(|rel| {
+                        let slot = &mut col_buf[rel as usize];
+                        if !slot.is_missing() {
+                            convert_numeric_type(&field_type, kind, spec, slot);
+                        }
+                    });
                 }
             }
             SortField::Script(script_spec) => {
@@ -771,6 +783,32 @@ fn shortest_f32_as_f64(v: f64) -> f64 {
     f.to_string().parse::<f64>().unwrap_or(v)
 }
 
+/// Whether `numeric_type` `kind` changes the values of a field of `field_type`. The conversion
+/// is applied when the keys are read, so that it also decides the order and `search_after`.
+fn numeric_type_applies(field_type: &str, kind: &str) -> bool {
+    let floating = matches!(
+        field_type,
+        "scaled_float" | "float" | "half_float" | "double"
+    );
+    match (kind, field_type) {
+        ("long" | "date" | "date_nanos", _) if floating => true,
+        ("double", "date_nanos" | "long" | "integer" | "short" | "byte" | "date") => true,
+        ("date_nanos", "date") | ("date", "date_nanos") => true,
+        _ => false,
+    }
+}
+
+/// Field type whose missing-value sentinel a converted key takes.
+fn converted_type<'a>(field_type: &'a str, spec: &SortSpec) -> &'a str {
+    match spec.numeric_type.as_deref() {
+        Some(kind) if numeric_type_applies(field_type, kind) => match kind {
+            "double" => "double",
+            _ => "long",
+        },
+        _ => field_type,
+    }
+}
+
 /// Applies `numeric_type` of a sort clause to a present value; false when the value is left as
 /// it is. Floating point values become whole numbers, whole numbers become doubles, and dates
 /// change their resolution.
@@ -827,7 +865,7 @@ fn convert_numeric_type(
 /// precision for `float` / `half_float`, and the decoded double for `scaled_float`.
 fn render_present_sort_value(field_type: &str, spec: &SortSpec, key: &mut SortValue) {
     if let Some(kind) = spec.numeric_type.as_deref()
-        && convert_numeric_type(field_type, kind, spec, key)
+        && numeric_type_applies(field_type, kind)
     {
         return;
     }
@@ -905,7 +943,7 @@ pub fn apply_missing_sort_sentinels(
             continue;
         }
         let use_max = (spec.order == SortOrder::Asc) ^ matches!(spec.missing, SortMissing::First);
-        match field_type.as_str() {
+        match converted_type(&field_type, spec) {
             "float" | "double" | "half_float" | "scaled_float" => {
                 *key =
                     SortValue::Keyword(if use_max { "Infinity" } else { "-Infinity" }.to_owned());
@@ -946,7 +984,14 @@ pub fn normalize_search_after_missing_sentinels(
         }) else {
             continue;
         };
-        normalize_cursor_precision(field_type.as_str(), spec, key);
+        let field_type = if let Some(kind) = spec.numeric_type.as_deref()
+            && numeric_type_applies(&field_type, kind)
+        {
+            converted_type(&field_type, spec).to_owned()
+        } else {
+            normalize_cursor_precision(field_type.as_str(), spec, key);
+            field_type
+        };
         if matches!(spec.missing, SortMissing::Custom(_)) {
             continue;
         }

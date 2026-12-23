@@ -2732,13 +2732,19 @@ pub(crate) fn run_search(
     result.shards_skipped = crate::can_match::skipped_shards(
         engine,
         &scope,
-        &request.query,
-        parsed.aggs.as_ref(),
-        parsed.suggest.is_some(),
-        params
-            .get("pre_filter_shard_size")
-            .and_then(|v| v.parse::<u32>().ok()),
-        total_shards,
+        &crate::can_match::CanMatchInput {
+            query: &request.query,
+            aggs: parsed.aggs.as_ref(),
+            has_suggest: parsed.suggest.is_some(),
+            pre_filter_shard_size: params
+                .get("pre_filter_shard_size")
+                .and_then(|v| v.parse::<u32>().ok()),
+            total_shards,
+            dfs: request.dfs_statistics,
+            sort: &request.sort,
+            search_after: request.search_after.as_deref(),
+            omit_total: parsed.omit_total,
+        },
         sec,
     );
     if let Some(suggest) = &parsed.suggest {

@@ -529,6 +529,19 @@ fn lower_boolean_range(q: &RangeQuery) -> Option<Query> {
     }))
 }
 
+/// The leaf `query` as the executor sees it over `segments`: dates read with the field format,
+/// aliases resolved, a `constant_keyword` answered. Used to decide whether an index can match.
+///
+/// # Errors
+/// When the leaf does not fit its field.
+pub fn lower_leaf_for_pruning(
+    query: Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Query> {
+    lower_typed_leaf(query, segments, sec)
+}
+
 /// Lowers one leaf query by the type of its field; any other query is returned unchanged.
 pub(crate) fn lower_typed_leaf(
     query: Query,
