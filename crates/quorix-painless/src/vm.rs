@@ -432,6 +432,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 continue;
             }
             if self.frames.is_empty() {
+                let err = self.surface_thrown(err);
                 self.ctx.set_error(err.clone());
                 return Err(err);
             }
@@ -440,9 +441,25 @@ impl<'a, 'i> Executor<'a, 'i> {
                 self.ctx.exit_call();
             }
             if self.frames.is_empty() {
+                let err = self.surface_thrown(err);
                 self.ctx.set_error(err.clone());
                 return Err(err);
             }
+        }
+    }
+
+    /// An uncaught `throw new X(msg)` leaves the script with the class and message of `X`.
+    fn surface_thrown(&mut self, err: ScriptError) -> ScriptError {
+        if !matches!(err, ScriptError::UserThrown) {
+            return err;
+        }
+        match self.pending_thrown.take() {
+            Some(RegValue::Exception { kind, message }) => match kind.as_str() {
+                "IllegalArgumentException" => ScriptError::IllegalArgumentMessage(message),
+                "IllegalStateException" => ScriptError::IllegalStateMessage(message),
+                _ => err,
+            },
+            _ => err,
         }
     }
 

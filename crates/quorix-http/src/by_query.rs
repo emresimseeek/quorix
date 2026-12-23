@@ -1649,7 +1649,7 @@ impl Writer<'_> {
         let Some(dest) = self.plan.dest.as_ref() else {
             return Err(internal("reindex without destination"));
         };
-        let external = dest.version_kind != VersionKind::Internal;
+        let mut external = dest.version_kind != VersionKind::Internal;
         let mut index = dest.index.clone();
         let mut id = Some(doc.id.clone());
         let mut version: Option<i64> = external.then(|| doc.version.unwrap_or(1) as i64);
@@ -1674,6 +1674,8 @@ impl Writer<'_> {
                 id = new_id;
             }
             if let Some(new_version) = mutation.version {
+                // A script that clears the version writes with internal versioning.
+                external = external && new_version.is_some();
                 version = new_version;
             }
             if let Some(new_routing) = mutation.routing {
