@@ -1944,6 +1944,11 @@ async fn handle_request<H: HttpHandler + ?Sized>(
     };
     let security_mode = security.mode();
 
+    let mut matched = matched;
+    if let Err(err) = crate::index_date_math::resolve_route(&mut matched) {
+        return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
+    }
+
     // Fail-closed coordinator staleness check before reading bodies or dispatching handlers.
     let verified_security_epoch = if let Some(guard) = security_freshness_guard.as_deref() {
         match guard.verify_fresh() {

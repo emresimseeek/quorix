@@ -30,7 +30,31 @@ enum CanonicalKeyVal {
     /// `unsigned_long` value above `i64::MAX`; smaller ones are `Integer`.
     Unsigned(u64),
     Float(u64), // f64 bits; -0.0 and +0.0 stay distinct
+    /// A `geotile_grid` cell as `zoom << 58 | x << 29 | y`, which is the order of its keys.
+    GeoTile(u64),
     Null,
+}
+
+fn geotile_code(text: &str) -> Option<u64> {
+    let mut parts = text.split('/').map(str::parse::<u64>);
+    let (zoom, x, y) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    parts
+        .next()
+        .is_none()
+        .then_some((zoom << 58) | (x << 29) | y)
+}
+
+fn geotile_text(code: u64) -> String {
+    format!(
+        "{}/{}/{}",
+        code >> 58,
+        (code >> 29) & ((1 << 29) - 1),
+        code & ((1 << 29) - 1)
+    )
 }
 
 impl CanonicalKeyVal {
@@ -56,6 +80,7 @@ impl CanonicalKeyVal {
             Self::Integer(i) => CompositeKeyValue::Integer(*i),
             Self::Unsigned(u) => CompositeKeyValue::Unsigned(*u),
             Self::Float(bits) => CompositeKeyValue::Float(f64::from_bits(*bits)),
+            Self::GeoTile(code) => CompositeKeyValue::String(geotile_text(*code)),
             Self::Null => CompositeKeyValue::Null,
         }
     }
@@ -125,6 +150,8 @@ impl CanonicalKeyVal {
             (Self::Float(a), Self::Bool(b)) => {
                 f64::from_bits(*a).total_cmp(&f64::from(u8::from(*b)))
             }
+            (Self::GeoTile(a), Self::GeoTile(b)) => a.cmp(b),
+            (Self::GeoTile(_), _) | (_, Self::GeoTile(_)) => Ordering::Equal,
             (Self::Null, _) | (_, Self::Null) => unreachable!(),
         };
         match order {
@@ -411,9 +438,11 @@ fn extract_source_keys_for_segment(
                         }
                         match encode_geotile(lat, lon, ggs.precision) {
                             Ok(tile) => {
-                                out.entry(doc_id)
-                                    .or_default()
-                                    .push(CanonicalKeyVal::String(tile));
+                                let key = geotile_code(&tile).map_or(
+                                    CanonicalKeyVal::String(tile),
+                                    CanonicalKeyVal::GeoTile,
+                                );
+                                out.entry(doc_id).or_default().push(key);
                             }
                             Err(e) => err = Some(e),
                         }
@@ -497,6 +526,13 @@ where
                             || CanonicalKeyVal::String(text.clone()),
                             CanonicalKeyVal::Integer,
                         ),
+                    (
+                        Some(CompositeKeyValue::String(text)),
+                        CompositeSourceSpec::GeotileGrid(_),
+                    ) => geotile_code(text).map_or_else(
+                        || CanonicalKeyVal::String(text.clone()),
+                        CanonicalKeyVal::GeoTile,
+                    ),
                     (Some(kv), _) => CanonicalKeyVal::from_kv(kv),
                     (None, _) => CanonicalKeyVal::Null,
                 }

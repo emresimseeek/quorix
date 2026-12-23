@@ -1516,6 +1516,8 @@ fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::Engi
         omit_hit_id: false,
         suggest_json: None,
         failures: Vec::new(),
+        shards_skipped: 0,
+        num_reduce_phases: 1,
     }
 }
 
@@ -1695,6 +1697,7 @@ pub(crate) fn apply_index_limits(
     request.docvalue_fields =
         crate::docvalue_wildcards::expand(engine, indices, &request.docvalue_fields);
     crate::sort_unmapped::normalize_missing(engine, indices, &mut request.sort);
+    crate::sort_unmapped::check_unsigned_long_mix(engine, indices, &request.sort)?;
     let max_docvalue = engine.index_limit(
         indices,
         "max_docvalue_fields_search",
@@ -1949,7 +1952,9 @@ fn active_search_pipeline(
 /// Request that reads the hits of `parsed`, with what highlighting and collapsing need.
 pub(crate) fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
     let mut request = parsed.request.clone();
-    request.keep_full_source = parsed.highlight.is_some() || !parsed.fetch_fields.is_empty();
+    request.keep_full_source = parsed.highlight.is_some()
+        || !parsed.fetch_fields.is_empty()
+        || crate::search_stored_fields::wants_values(request.stored_fields.as_deref());
     if let Some(collapse) = &parsed.collapse {
         request.collapse = Some(collapse.field.clone());
         if !request
@@ -1980,6 +1985,8 @@ struct SearchRun<'a> {
     parsed: &'a ParsedSearch,
     /// Queries of the request that carry a `_name`.
     named_queries: &'a [(String, Query)],
+    /// Whether `matched_queries` carries the score of each query (`include_named_queries_score`).
+    named_scores: bool,
     sec: &'a SecurityContext,
     /// Whether the indices that run answer when others fail.
     allow_partial: bool,
@@ -2010,6 +2017,7 @@ impl SearchRun<'_> {
             scope,
             parsed,
             named_queries,
+            named_scores,
             sec,
             allow_partial,
         } = *self;
@@ -2067,8 +2075,16 @@ impl SearchRun<'_> {
             )
             .map_err(|err| run.fetch_failed(err))?;
         }
+        if let Some(names) = request
+            .stored_fields
+            .as_deref()
+            .filter(|names| crate::search_stored_fields::wants_values(Some(names)))
+        {
+            crate::search_stored_fields::populate(scope, names, &mut result)
+                .map_err(|err| run.fetch_failed(err))?;
+        }
         engine
-            .populate_matched_queries(scope, named_queries, &mut result, sec)
+            .populate_matched_queries(scope, named_queries, named_scores, &mut result, sec)
             .map_err(|err| run.fetch_failed(err))?;
         let hit_count = result.response.hits.len();
         if result.hit_extras.len() < hit_count {
@@ -2303,6 +2319,7 @@ impl SearchRun<'_> {
             let run = SearchRun {
                 parsed: &parsed,
                 named_queries: &[],
+                named_scores: false,
                 ..*self
             };
             let page = run.execute(&inner, None, false, keep_result)?;
@@ -2390,6 +2407,7 @@ struct ScrollState {
     scope: Arc<SearchScope>,
     parsed: ParsedSearch,
     named_queries: Vec<(String, Query)>,
+    named_scores: bool,
     /// Best score of the whole result, repeated on every page.
     max_score: Option<f32>,
     /// Suggestions of the first page, repeated on every page.
@@ -2434,6 +2452,7 @@ pub(crate) fn run_scroll(
             scope: &scope,
             parsed: &state.parsed,
             named_queries: &state.named_queries,
+            named_scores: state.named_scores,
             sec: &sec,
             allow_partial: true,
         };
@@ -2793,11 +2812,15 @@ pub(crate) fn run_search(
     } else {
         Vec::new()
     };
+    let named_scores = params
+        .get("include_named_queries_score")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let run = SearchRun {
         engine,
         scope: &scope,
         parsed: &parsed,
         named_queries: &named_queries,
+        named_scores,
         sec,
         allow_partial,
     };
@@ -2841,6 +2864,23 @@ pub(crate) fn run_search(
     failures.append(&mut result.failures);
     result.failures = failures;
     result.shards_total = total_shards;
+    let batch = params
+        .get("batched_reduce_size")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(crate::reduce_phases::DEFAULT_BATCH);
+    result.num_reduce_phases = crate::reduce_phases::phases(total_shards as usize, batch);
+    result.shards_skipped = crate::can_match::skipped_shards(
+        engine,
+        &scope,
+        &request.query,
+        parsed.aggs.as_ref(),
+        parsed.suggest.is_some(),
+        params
+            .get("pre_filter_shard_size")
+            .and_then(|v| v.parse::<u32>().ok()),
+        total_shards,
+        sec,
+    );
     if let Some(suggest) = &parsed.suggest {
         let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =
@@ -2884,6 +2924,7 @@ pub(crate) fn run_search(
                         ..parsed.clone()
                     },
                     named_queries,
+                    named_scores,
                     max_score: result.response.max_score,
                     suggest_json: result.suggest_json.clone(),
                     shards_total: result.shards_total,
@@ -3145,11 +3186,21 @@ fn extract_named_queries(body: &[u8]) -> Vec<(String, Query)> {
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let Some(query_val) = root.get("query") else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    collect_named_query_clauses(query_val, &mut out);
+    if let Some(query_val) = root.get("query") {
+        collect_named_query_clauses(query_val, &mut out);
+    }
+    // Queries of a rescore clause are named like the main query.
+    let rescores = match root.get("rescore") {
+        Some(serde_json::Value::Array(items)) => items.iter().collect(),
+        Some(item) => vec![item],
+        None => Vec::new(),
+    };
+    for rescore in rescores {
+        if let Some(inner) = rescore.pointer("/query/rescore_query") {
+            collect_named_query_clauses(inner, &mut out);
+        }
+    }
     out
 }
 

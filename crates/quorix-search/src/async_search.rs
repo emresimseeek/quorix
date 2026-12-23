@@ -1674,6 +1674,7 @@ impl SegmentAccumulator {
                 doc_id: hit.doc_id,
                 score: hit.score.unwrap_or(0.0),
                 sort_keys: hit.sort.clone(),
+                rescore_trace: None,
             };
             self.entries.push((cand, AsyncSearchHit::from(hit)));
         }

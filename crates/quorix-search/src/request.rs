@@ -229,6 +229,8 @@ pub struct SortSpec {
     pub scaled_float_factor: Option<f64>,
     /// `unmapped_type` of the clause: the type that an unmapped field sorts as.
     pub unmapped_type: Option<String>,
+    /// `numeric_type` of the clause: the type that the values of a number field are read as.
+    pub numeric_type: Option<String>,
 }
 
 impl SortSpec {
@@ -244,6 +246,7 @@ impl SortSpec {
             nested: None,
             scaled_float_factor: None,
             unmapped_type: None,
+            numeric_type: None,
         }
     }
 

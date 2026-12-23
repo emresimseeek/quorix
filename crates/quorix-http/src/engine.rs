@@ -895,6 +895,10 @@ pub struct EngineSearchResult {
     pub suggest_json: Option<String>,
     /// Shards that failed while the search ran; their hits are missing.
     pub failures: Vec<ShardSearchFailure>,
+    /// Shards that could not match the query and were not searched.
+    pub shards_skipped: u32,
+    /// Reduce phases that the coordinating node ran, the final one included.
+    pub num_reduce_phases: u32,
 }
 
 /// Result of [`SingleNodeEngine::count`].
@@ -2450,7 +2454,11 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                 format!("{prefix}.{name}")
             };
             if let Some(field_id) = registry.get(&path) {
-                pool.set_field_doc_values(field_id, field.doc_values);
+                // Shapes keep an internal column that feeds the shape index.
+                pool.set_field_doc_values(
+                    field_id,
+                    field.doc_values || field.field_type == FieldType::GeoShape,
+                );
                 pool.set_field_text_options(field_id, &quorix_index::text_field_options(field));
             }
             if !field.sub_fields.is_empty() {
@@ -4131,6 +4139,7 @@ impl SingleNodeEngine {
             collect("", &metadata.mapping.fields, &mut all_fields);
             for (path, field) in all_fields {
                 if !field.doc_values
+                    && field.field_type != FieldType::GeoShape
                     && let Some(field_id) = registry.get(&path)
                 {
                     pool_inner.set_field_doc_values(field_id, false);
@@ -9515,6 +9524,8 @@ impl SingleNodeEngine {
             omit_hit_id: false,
             suggest_json: None,
             failures: Vec::new(),
+            shards_skipped: 0,
+            num_reduce_phases: 1,
         })
     }
 
@@ -9720,6 +9731,8 @@ impl SingleNodeEngine {
                 omit_hit_id: false,
                 suggest_json: None,
                 failures: Vec::new(),
+                shards_skipped: 0,
+                num_reduce_phases: 1,
             });
         }
 
@@ -10103,6 +10116,7 @@ impl SingleNodeEngine {
         &self,
         scope: &SearchScope,
         named_queries: &[(String, Query)],
+        with_scores: bool,
         result: &mut EngineSearchResult,
         sec: &SecurityContext,
     ) -> QuorixResult<()> {
@@ -10110,7 +10124,8 @@ impl SingleNodeEngine {
             return Ok(());
         }
         let analyzers = self.analyzers_for_targets(&scope.indices);
-        let mut matched_per_hit: Vec<Vec<String>> = vec![Vec::new(); result.response.hits.len()];
+        let mut matched_per_hit: Vec<Vec<(String, f32)>> =
+            vec![Vec::new(); result.response.hits.len()];
         for (target, group) in scope.hits_by_target(&result.response.hits) {
             let Some(shard) = scope.snapshot.shards.get(target) else {
                 continue;
@@ -10134,8 +10149,8 @@ impl SingleNodeEngine {
                     CancellationToken::new(),
                 )?;
                 for (&(pos, _, _), score) in group.iter().zip(scores) {
-                    if score.is_some() {
-                        matched_per_hit[pos].push(name.clone());
+                    if let Some(score) = score {
+                        matched_per_hit[pos].push((name.clone(), score));
                     }
                 }
             }
@@ -10150,9 +10165,25 @@ impl SingleNodeEngine {
             let map = result.hit_extras[idx].get_or_insert_with(serde_json::Map::new);
             map.insert(
                 "matched_queries".to_owned(),
-                serde_json::Value::Array(
-                    names.into_iter().map(serde_json::Value::String).collect(),
-                ),
+                if with_scores {
+                    serde_json::Value::Object(
+                        names
+                            .into_iter()
+                            .map(|(name, score)| {
+                                let number = serde_json::Number::from_f64(f64::from(score))
+                                    .map_or(serde_json::Value::Null, serde_json::Value::Number);
+                                (name, number)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    serde_json::Value::Array(
+                        names
+                            .into_iter()
+                            .map(|(name, _)| serde_json::Value::String(name))
+                            .collect(),
+                    )
+                },
             );
         }
         Ok(())
@@ -10894,6 +10925,8 @@ impl SingleNodeEngine {
                 });
             }
         }
+        let mut global_ordinal_fields = Vec::new();
+        collect_global_ordinal_fields(aggs, &mut global_ordinal_fields);
         for field in fields {
             for idx in targets {
                 let Ok(shard) = self.shard(idx) else {
@@ -10901,6 +10934,11 @@ impl SingleNodeEngine {
                 };
                 let state = Self::lock(&shard);
                 if let Some(fm) = state.metadata.mapping.get_field_path(&field) {
+                    // Global ordinals of a keyword field are kept in field data.
+                    if fm.field_type == FieldType::Keyword && global_ordinal_fields.contains(&field)
+                    {
+                        shard.stats.note_fielddata(&field);
+                    }
                     if matches!(
                         fm.field_type,
                         FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
@@ -11746,6 +11784,18 @@ fn collect_derived_restricted_aggs(
             _ => {}
         }
         collect_derived_restricted_aggs(&spec.sub_aggs, out);
+    }
+}
+
+/// Fields of `terms` aggregations that ask for the `global_ordinals` execution hint.
+fn collect_global_ordinal_fields(tree: &quorix_agg::AggTree, out: &mut Vec<String>) {
+    for (_, spec) in tree.iter() {
+        if let quorix_agg::AggKind::Terms(terms) = &spec.kind
+            && terms.global_ordinals
+        {
+            out.push(terms.field.clone());
+        }
+        collect_global_ordinal_fields(&spec.sub_aggs, out);
     }
 }
 

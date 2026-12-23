@@ -455,6 +455,8 @@ impl<'a> Run<'a> {
                     .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_"),
             suggest_json: None,
             failures: Vec::new(),
+            shards_skipped: 0,
+            num_reduce_phases: 1,
         };
         result.hit_indices = result
             .response

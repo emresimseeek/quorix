@@ -315,6 +315,15 @@ fn parse_rated_doc(value: &Value) -> Parsed<RatedDoc> {
     })
 }
 
+/// A flag given as a boolean or as the text `true`.
+fn is_true(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text == "true",
+        _ => false,
+    }
+}
+
 /// Checks that an evaluated query holds nothing a ranking evaluation cannot use.
 fn validate_evaluated_query(request: &Value) -> Result<(), String> {
     let present = |key: &str| request.get(key).is_some_and(|value| !value.is_null());
@@ -327,10 +336,10 @@ fn validate_evaluated_query(request: &Value) -> Result<(), String> {
     if present("highlight") {
         return Err("Query in rated requests should not contain a highlighter section.".to_owned());
     }
-    if request.get("explain") == Some(&Value::Bool(true)) {
+    if is_true(request.get("explain")) {
         return Err("Query in rated requests should not use explain.".to_owned());
     }
-    if request.get("profile") == Some(&Value::Bool(true)) {
+    if is_true(request.get("profile")) {
         return Err("Query in rated requests should not use profile.".to_owned());
     }
     Ok(())

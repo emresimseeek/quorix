@@ -450,6 +450,9 @@ pub struct TermsAggSpec {
     /// Optional Painless `script` value source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<quorix_query::ScriptSpec>,
+    /// Whether the request asks for `execution_hint: global_ordinals`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global_ordinals: bool,
 }
 
 impl TermsAggSpec {
@@ -469,6 +472,7 @@ impl TermsAggSpec {
             missing: None,
             collect_mode: TermsCollectMode::Auto,
             script: None,
+            global_ordinals: false,
         }
     }
 

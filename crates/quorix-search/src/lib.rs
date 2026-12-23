@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod pipeline_script;
 pub mod pit;
 pub mod request;
+mod rescore_explain;
 pub mod response;
 pub mod restricted;
 pub mod scroll;

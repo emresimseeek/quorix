@@ -455,6 +455,7 @@ fn multi_segment_parallel_search_sort_and_agg_parity() {
         mode: SortMode::Max,
         nested: None,
         scaled_float_factor: None,
+        numeric_type: None,
         unmapped_type: None,
     }];
     let sorted = coord
