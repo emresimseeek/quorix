@@ -202,6 +202,10 @@ fn write_term_vectors_result(out: &mut Vec<u8>, res: &TermVectorsResult) {
                     write_u64(out, u64::from(tok.start_offset));
                     out.extend_from_slice(b",\"end_offset\":");
                     write_u64(out, u64::from(tok.end_offset));
+                    if let Some(payload) = &tok.payload {
+                        out.extend_from_slice(b",\"payload\":");
+                        write_json_str(out, payload);
+                    }
                     out.push(b'}');
                 }
                 out.push(b']');
@@ -284,6 +288,7 @@ fn parse_mtermvectors_requests(
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Vec::new());
     }
+    let default_payloads = true;
     let mut arena = DocArenaPool::new();
     let parsed = parse_document_dedup(body, &mut arena)?;
     let mut reqs = Vec::new();
@@ -341,6 +346,10 @@ fn parse_mtermvectors_requests(
                 .get("offsets")
                 .and_then(ArenaValue::as_bool)
                 .unwrap_or(default_offsets);
+            let payloads = obj
+                .get("payloads")
+                .and_then(ArenaValue::as_bool)
+                .unwrap_or(default_payloads);
             let realtime = obj
                 .get("realtime")
                 .and_then(ArenaValue::as_bool)
@@ -352,6 +361,7 @@ fn parse_mtermvectors_requests(
                 fields,
                 positions,
                 offsets,
+                payloads,
                 field_statistics,
                 term_statistics,
                 realtime,
@@ -398,6 +408,10 @@ fn parse_mtermvectors_requests(
             .and_then(|o| o.get("offsets"))
             .and_then(ArenaValue::as_bool)
             .unwrap_or(default_offsets);
+        let payloads = params_obj
+            .and_then(|o| o.get("payloads"))
+            .and_then(ArenaValue::as_bool)
+            .unwrap_or(default_payloads);
         let realtime = params_obj
             .and_then(|o| o.get("realtime"))
             .and_then(ArenaValue::as_bool)
@@ -411,6 +425,7 @@ fn parse_mtermvectors_requests(
                     fields: fields.clone(),
                     positions,
                     offsets,
+                    payloads,
                     field_statistics,
                     term_statistics,
                     realtime,
@@ -1055,6 +1070,7 @@ async fn op_termvectors(
     let id = ctx.matched.param("id").map(str::to_owned);
     let positions = param_bool(&ctx.query.extra, "positions", true)?;
     let offsets = param_bool(&ctx.query.extra, "offsets", true)?;
+    let payloads = param_bool(&ctx.query.extra, "payloads", true)?;
     let field_statistics = param_bool(&ctx.query.extra, "field_statistics", true)?;
     let term_statistics = param_bool(&ctx.query.extra, "term_statistics", false)?;
     let realtime = param_bool(&ctx.query.extra, "realtime", true)?;
@@ -1067,6 +1083,7 @@ async fn op_termvectors(
         fields: body_fields.or(query_fields),
         positions,
         offsets,
+        payloads,
         field_statistics,
         term_statistics,
         realtime,

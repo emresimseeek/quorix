@@ -4968,6 +4968,13 @@ impl SingleNodeEngine {
             }
             return registry.analyze(&effective);
         }
+        if let Some(name) = request.analyzer.as_deref()
+            && !self.analyzers.contains_analyzer(name)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("failed to find global analyzer [{name}]"),
+            });
+        }
         self.analyzers.analyze(request)
     }
 

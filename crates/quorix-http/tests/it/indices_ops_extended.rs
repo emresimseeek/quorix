@@ -690,6 +690,7 @@ async fn validate_query_explain_and_termvectors_with_fls() {
                 fields: None,
                 positions: true,
                 offsets: true,
+                payloads: true,
                 field_statistics: true,
                 term_statistics: false,
                 realtime: true,
