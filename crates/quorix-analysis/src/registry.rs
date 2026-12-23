@@ -1511,6 +1511,17 @@ impl AnalyzerRegistry {
         }
     }
 
+    /// Search analyzer of a field whose recorded analyzer is `name`: the implicit `standard` of a
+    /// field without an analyzer follows `default_search` / `default`, any other name stays.
+    #[must_use]
+    pub fn search_name_for<'a>(&self, name: &'a str) -> &'a str {
+        if name == "standard" || name == "default" {
+            self.default_search_name()
+        } else {
+            name
+        }
+    }
+
     /// Returns the registered analyzer named `name`, if present.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<Analyzer>> {

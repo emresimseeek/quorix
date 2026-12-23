@@ -3,17 +3,27 @@
 
 mod arabic;
 mod brazilian;
+mod galician;
+mod greek;
 mod indic;
 mod indic_normalizer;
 mod indonesian;
+mod portuguese;
 mod slavic;
+mod snowball;
 
 pub use brazilian::brazilian_stem;
+pub use portuguese::{portuguese_light_stem, romanian_normalize};
+pub use galician::galician_stem;
+pub use greek::{greek_lowercase, greek_stem};
 pub use indonesian::{indonesian_stem, sorani_stem};
 pub use arabic::{arabic_stem, persian_stem};
 pub use indic_normalizer::indic_normalize;
 pub use indic::{bengali_normalize, bengali_stem, hindi_normalize, hindi_stem};
 pub use slavic::{bulgarian_stem, czech_stem, latvian_stem};
+pub use snowball::{
+    armenian_stem, basque_stem, catalan_stem, estonian_stem, irish_stem, lithuanian_stem,
+};
 
 /// Returns `true` when `s[..len]` ends with `suffix` (the suffix is compared by `char`).
 pub(crate) fn ends_with(s: &[char], len: usize, suffix: &str) -> bool {

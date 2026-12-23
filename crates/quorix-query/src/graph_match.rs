@@ -4,8 +4,10 @@
 
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 
+use crate::RewriteMode;
 use crate::dsl::{
-    BoolQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, Query,
+    BoolQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, PrefixQuery,
+    Query, SpanMultiQuery, SpanNearQuery, SpanOrQuery, SpanQuery, SpanTermQuery,
     TermQuery, TermValue, ZeroTermsQuery,
 };
 
@@ -121,6 +123,7 @@ fn graph_tokens(
 }
 
 fn analyzer_for(
+    analyzers: &AnalyzerRegistry,
     analyzer: Option<&String>,
     field: &str,
     field_analyzer: &dyn Fn(&str) -> Option<String>,
@@ -128,7 +131,10 @@ fn analyzer_for(
     analyzer
         .cloned()
         .or_else(|| field_analyzer(field))
-        .unwrap_or_else(|| "standard".to_owned())
+        .map_or_else(
+            || analyzers.default_search_name().to_owned(),
+            |name| analyzers.search_name_for(&name).to_owned(),
+        )
 }
 
 /// Cuts the graph at the nodes no token spans over.
@@ -215,7 +221,7 @@ fn expand_match(
     if q.fuzzy.is_some() {
         return None;
     }
-    let name = analyzer_for(q.analyzer.as_ref(), &q.field, field_analyzer);
+    let name = analyzer_for(analyzers, q.analyzer.as_ref(), &q.field, field_analyzer);
     let tokens = graph_tokens(analyzers, &name, &q.query)?;
     let mut clauses = Vec::new();
     for (from, to) in segments(&tokens) {
@@ -279,32 +285,51 @@ fn expand_phrase_prefix(
     analyzers: &AnalyzerRegistry,
     field_analyzer: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Query> {
-    let name = analyzer_for(q.analyzer.as_ref(), &q.field, field_analyzer);
+    let name = analyzer_for(analyzers, q.analyzer.as_ref(), &q.field, field_analyzer);
     let tokens = graph_tokens(analyzers, &name, &q.query)?;
     let first = tokens.iter().map(|t| t.start).min()?;
     let last = tokens.iter().map(|t| t.end).max()?;
     let mut options = Vec::new();
     for path in paths(&tokens, first, last)? {
-        if path.is_empty() {
+        let Some((last_term, head)) = path.split_last() else {
+            continue;
+        };
+        let prefix = SpanQuery::Multi(SpanMultiQuery {
+            inner: Box::new(Query::Prefix(PrefixQuery {
+                field: q.field.clone(),
+                value: last_term.clone(),
+                rewrite: RewriteMode::default(),
+                boost: 1.0,
+            })),
+            boost: 1.0,
+        });
+        if head.is_empty() {
+            options.push(prefix);
             continue;
         }
-        options.push(Query::MatchPhrasePrefix(MatchPhrasePrefixQuery {
-            field: q.field.clone(),
-            query: path.join(" "),
+        let mut clauses: Vec<SpanQuery> = head
+            .iter()
+            .map(|term| {
+                SpanQuery::Term(SpanTermQuery {
+                    field: q.field.clone(),
+                    value: term.clone(),
+                    boost: 1.0,
+                })
+            })
+            .collect();
+        clauses.push(prefix);
+        options.push(SpanQuery::Near(SpanNearQuery {
+            clauses,
             slop: q.slop,
-            max_expansions: q.max_expansions,
-            analyzer: Some("whitespace".to_owned()),
-            zero_terms_query: q.zero_terms_query,
+            in_order: true,
             boost: 1.0,
         }));
     }
     if options.is_empty() {
         return None;
     }
-    let mut out = BoolQuery {
-        should: options,
-        ..BoolQuery::default()
-    };
-    out.boost = q.boost;
-    Some(Query::Bool(out))
+    Some(Query::Span(SpanQuery::Or(SpanOrQuery {
+        clauses: options,
+        boost: q.boost,
+    })))
 }

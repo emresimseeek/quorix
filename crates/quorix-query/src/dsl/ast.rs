@@ -1584,6 +1584,8 @@ pub struct CommonTermsQuery {
     pub analyzer: Option<String>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// Set for a `match` query with `cutoff_frequency`: stacked tokens make it a plain match.
+    pub group_stacked: bool,
 }
 
 impl CommonTermsQuery {
@@ -1599,6 +1601,7 @@ impl CommonTermsQuery {
             minimum_should_match: None,
             analyzer: None,
             boost: 1.0,
+            group_stacked: false,
         }
     }
 }

@@ -2335,7 +2335,11 @@ fn resolve_match_entry<'seg>(
     let analyzer_name = q
         .analyzer
         .as_deref()
-        .or_else(|| field_info.and_then(|fi| fi.analyzer.as_deref()))
+        .or_else(|| {
+            field_info
+                .and_then(|fi| fi.analyzer.as_deref())
+                .map(|name| analyzers.search_name_for(name))
+        })
         .unwrap_or(if constant_score {
             "keyword"
         } else {
@@ -8355,7 +8359,11 @@ fn prepare_match_state<'seg>(
     let analyzer_name = q
         .analyzer
         .as_deref()
-        .or_else(|| field_info.and_then(|fi| fi.analyzer.as_deref()))
+        .or_else(|| {
+            field_info
+                .and_then(|fi| fi.analyzer.as_deref())
+                .map(|name| ctx.analyzers.search_name_for(name))
+        })
         .unwrap_or(if constant_score {
             "keyword"
         } else {

@@ -558,6 +558,10 @@ fn find_matches<'a>(map: &'a SynonymMap, tokens: &[CapturedToken]) -> Vec<Match<
 }
 
 impl TokenFilter for SynonymFilter {
+    fn may_emit_graph(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         out.emit(token);
     }

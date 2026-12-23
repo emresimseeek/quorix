@@ -259,7 +259,7 @@ pub fn build_language_analyzer(
         }
         "greek" => {
             let b = Analyzer::builder(StandardTokenizer::new())
-                .token_filter(IcuLowercaseFilter::greek());
+                .token_filter(BufferStemFilter::new(lucene_stem::greek_lowercase));
             let b = push_stop_words(b, stopwords);
             let b = push_stem_exclusion(b, stem_exclusion)?;
             Ok(push_stemmer(b, "greek")?.build())
@@ -278,7 +278,7 @@ pub fn build_language_analyzer(
                 .token_filter(IcuLowercaseFilter::root());
             let b = push_stop_words(b, stopwords);
             let b = push_stem_exclusion(b, stem_exclusion)?;
-            Ok(push_stemmer(b, "light_catalan")?.build())
+            Ok(push_stemmer(b, "catalan")?.build())
         }
         "italian" => {
             let b = Analyzer::builder(StandardTokenizer::new())
@@ -327,10 +327,18 @@ pub fn build_language_analyzer(
             Ok(push_stemmer(b, "sorani")?.build())
         }
         "portuguese" => build_simple_lang("light_portuguese", stopwords, stem_exclusion),
+        "romanian" => {
+            let b = Analyzer::builder(StandardTokenizer::new())
+                .token_filter(IcuLowercaseFilter::root());
+            let b = push_stop_words(b, stopwords)
+                .token_filter(BufferStemFilter::new(lucene_stem::romanian_normalize));
+            let b = push_stem_exclusion(b, stem_exclusion)?;
+            Ok(push_stemmer(b, "romanian")?.build())
+        }
         "spanish" => build_simple_lang("light_spanish", stopwords, stem_exclusion),
         "armenian" | "basque" | "brazilian" | "bulgarian" | "czech" | "danish" | "estonian"
         | "finnish" | "galician" | "hungarian" | "indonesian" | "latvian" | "lithuanian"
-        | "norwegian" | "romanian" | "russian" | "swedish" => {
+        | "norwegian" | "russian" | "swedish" => {
             build_simple_lang(lang, stopwords, stem_exclusion)
         }
         other => Err(QuorixError::IllegalArgument {

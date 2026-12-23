@@ -1060,10 +1060,18 @@ impl<'de> QueryParser<'de> {
                 let mut lenient = false;
                 let mut auto_phrase = true;
                 let mut boost = 1.0_f32;
+                let mut cutoff: Option<f64> = None;
 
                 this.for_each_object_field(|p, key| match key {
                     "query" => {
                         query_text = Some(p.parse_string_or_scalar_as_string()?);
+                        Ok(())
+                    }
+                    "cutoff_frequency" => {
+                        let raw = p.parse_string_or_scalar_as_string()?;
+                        cutoff = Some(raw.parse::<f64>().map_err(|_| {
+                            p.error_at_prev(format!("[cutoff_frequency] is not a number [{raw}]"))
+                        })?);
                         Ok(())
                     }
                     "lenient" => {
@@ -1128,6 +1136,22 @@ impl<'de> QueryParser<'de> {
                 let query = query_text.ok_or_else(|| {
                     this.error_at_prev("[match] query requires [query] parameter")
                 })?;
+                if let Some(cutoff_frequency) = cutoff {
+                    let mut common = CommonTermsQuery::new(field, query);
+                    common.cutoff_frequency = cutoff_frequency;
+                    common.low_freq_operator = operator;
+                    common.high_freq_operator = operator;
+                    common.analyzer = analyzer;
+                    common.boost = boost;
+                    common.group_stacked = true;
+                    if let Some(msm) = minimum_should_match {
+                        common.minimum_should_match = Some(CommonMinimumShouldMatch {
+                            low_freq: Some(msm),
+                            high_freq: None,
+                        });
+                    }
+                    return Ok(Query::CommonTerms(common));
+                }
                 Ok(Query::Match(MatchQuery {
                     fuzzy: fuzzy.options(),
                     lenient,
@@ -3986,6 +4010,7 @@ impl<'de> QueryParser<'de> {
                     minimum_should_match,
                     analyzer,
                     boost,
+                    group_stacked: false,
                 }))
             } else {
                 let query = this.parse_string_or_scalar_as_string()?;

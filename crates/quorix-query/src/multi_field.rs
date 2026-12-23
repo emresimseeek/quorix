@@ -564,6 +564,23 @@ pub fn rewrite_common_terms(
     }
 
     let analyzer_name = resolve_field_analyzer(&q.field, q.analyzer.as_deref(), segments, sec);
+    if q.group_stacked && has_stacked_tokens(analyzers, &analyzer_name, &q.query)? {
+        return Ok(Query::Match(MatchQuery {
+            fuzzy: None,
+            lenient: false,
+            field: q.field.clone(),
+            query: q.query.clone(),
+            operator: q.low_freq_operator,
+            minimum_should_match: q
+                .minimum_should_match
+                .as_ref()
+                .and_then(|m| m.low_freq.clone()),
+            analyzer: q.analyzer.clone(),
+            zero_terms_query: ZeroTermsQuery::None,
+            boost: q.boost,
+            auto_generate_synonyms_phrase_query: true,
+        }));
+    }
     let tokens = analyze_unique_tokens(analyzers, &analyzer_name, &q.query)?;
     if tokens.is_empty() {
         return Ok(Query::match_none());
@@ -632,6 +649,37 @@ pub fn rewrite_common_terms(
             }))
         }
     }
+}
+
+/// Whether analyzing `text` stacks tokens on one position.
+fn has_stacked_tokens(
+    analyzers: &AnalyzerRegistry,
+    analyzer_name: &str,
+    text: &str,
+) -> QuorixResult<bool> {
+    let analyzer = analyzers
+        .resolve(analyzer_name)
+        .map_err(|_| QuorixError::Parsing {
+            reason: format!("unknown analyzer [{analyzer_name}]"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })?;
+    let mut scratch = AnalysisScratch::with_capacity(
+        text.len(),
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut first = true;
+    while let Some(tok) = stream.next_token() {
+        if !first && tok.pos_inc == 0 {
+            return Ok(true);
+        }
+        first = false;
+    }
+    Ok(false)
 }
 
 fn build_common_group(

@@ -435,7 +435,6 @@ enum LightStemmerKind {
     French,
     Spanish,
     Italian,
-    Portuguese,
     Russian,
     Swedish,
     Norwegian,
@@ -445,13 +444,6 @@ enum LightStemmerKind {
     MinimalFrench,
     MinimalPortuguese,
     Lovins,
-    Armenian,
-    Basque,
-    Catalan,
-    Estonian,
-    Galician,
-    Irish,
-    Lithuanian,
 }
 
 /// OpenSearch `stemmer` token filter dispatching across 38+ named languages and stemmer variants.
@@ -499,7 +491,7 @@ impl StemmerFilter {
             "portuguese" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Portuguese))
             }
-            "light_portuguese" => StemmerBackend::LightSimple(LightStemmerKind::Portuguese),
+            "light_portuguese" => StemmerBackend::Buffer(lucene_stem::portuguese_light_stem),
             "minimal_portuguese" => {
                 StemmerBackend::LightSimple(LightStemmerKind::MinimalPortuguese)
             }
@@ -533,27 +525,25 @@ impl StemmerFilter {
             "romanian" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Romanian))
             }
-            "greek" => {
-                StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Greek))
-            }
+            "greek" => StemmerBackend::Buffer(lucene_stem::greek_stem),
             "tamil" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Tamil))
             }
             "indonesian" => StemmerBackend::Buffer(lucene_stem::indonesian_stem),
-            "armenian" => StemmerBackend::LightSimple(LightStemmerKind::Armenian),
-            "basque" => StemmerBackend::LightSimple(LightStemmerKind::Basque),
+            "armenian" => StemmerBackend::Str(lucene_stem::armenian_stem),
+            "basque" => StemmerBackend::Str(lucene_stem::basque_stem),
             "bengali" => StemmerBackend::Buffer(lucene_stem::bengali_stem),
             "brazilian" => StemmerBackend::Str(lucene_stem::brazilian_stem),
             "persian" => StemmerBackend::Buffer(lucene_stem::persian_stem),
             "bulgarian" => StemmerBackend::Buffer(lucene_stem::bulgarian_stem),
-            "catalan" | "light_catalan" => StemmerBackend::LightSimple(LightStemmerKind::Catalan),
+            "catalan" => StemmerBackend::Str(lucene_stem::catalan_stem),
             "czech" => StemmerBackend::Buffer(lucene_stem::czech_stem),
-            "estonian" => StemmerBackend::LightSimple(LightStemmerKind::Estonian),
-            "galician" => StemmerBackend::LightSimple(LightStemmerKind::Galician),
+            "estonian" => StemmerBackend::Str(lucene_stem::estonian_stem),
+            "galician" => StemmerBackend::Str(lucene_stem::galician_stem),
             "hindi" => StemmerBackend::Buffer(lucene_stem::hindi_stem),
-            "irish" => StemmerBackend::LightSimple(LightStemmerKind::Irish),
+            "irish" => StemmerBackend::Str(lucene_stem::irish_stem),
             "latvian" => StemmerBackend::Buffer(lucene_stem::latvian_stem),
-            "lithuanian" => StemmerBackend::LightSimple(LightStemmerKind::Lithuanian),
+            "lithuanian" => StemmerBackend::Str(lucene_stem::lithuanian_stem),
             "sorani" => StemmerBackend::Buffer(lucene_stem::sorani_stem),
             other => {
                 return Err(QuorixError::IllegalArgument {
@@ -945,9 +935,6 @@ impl TokenFilter for StemmerFilter {
                     LightStemmerKind::Italian => {
                         stem_suffix_light(token.text, &["a", "e", "i", "o"], 3)
                     }
-                    LightStemmerKind::Portuguese => {
-                        stem_suffix_light(token.text, &["ões", "ais", "es", "s", "a", "o"], 3)
-                    }
                     LightStemmerKind::MinimalPortuguese => {
                         stem_suffix_light(token.text, &["es", "s"], 3)
                     }
@@ -979,47 +966,6 @@ impl TokenFilter for StemmerFilter {
                         &["ok", "ek", "ök", "ak", "ban", "ben", "k"],
                         3,
                     ),
-
-                    LightStemmerKind::Armenian => stem_suffix_light(
-                        token.text,
-                        &["ների", "ներ", "ում", "ից", "ով", "ի", "ը", "ն"],
-                        3,
-                    ),
-                    LightStemmerKind::Basque => stem_suffix_light(
-                        token.text,
-                        &["etan", "eko", "era", "etik", "ak", "ek", "en", "a"],
-                        3,
-                    ),
-
-
-
-                    LightStemmerKind::Catalan => {
-                        stem_suffix_light(token.text, &["es", "os", "s", "a", "e", "o"], 3)
-                    }
-
-                    LightStemmerKind::Estonian => stem_suffix_light(
-                        token.text,
-                        &[
-                            "tele", "tes", "test", "dest", "sid", "de", "ga", "st", "d", "s",
-                        ],
-                        3,
-                    ),
-                    LightStemmerKind::Galician => {
-                        stem_suffix_light(token.text, &["ción", "óns", "es", "os", "as", "s"], 3)
-                    }
-
-                    LightStemmerKind::Irish => {
-                        stem_suffix_light(token.text, &["anna", "acha", "í", "a", "e"], 3)
-                    }
-
-                    LightStemmerKind::Lithuanian => stem_suffix_light(
-                        token.text,
-                        &[
-                            "uose", "ams", "oms", "ius", "as", "is", "os", "us", "s", "a", "e",
-                        ],
-                        3,
-                    ),
-
                     LightStemmerKind::Lovins => porter1_stem(token.text),
                 };
                 if s == token.text {
