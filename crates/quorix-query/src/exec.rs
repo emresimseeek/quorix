@@ -541,6 +541,7 @@ pub fn execute_query_on_shard(
         &mut field_stat_cache,
         &mut term_stat_cache,
     )?;
+    apply_shard_stats(&mut field_stat_cache, &mut term_stat_cache);
 
     for (seg_idx, &segment) in segments.iter().enumerate() {
         result.stats.segments_searched = result.stats.segments_searched.saturating_add(1);
@@ -1870,7 +1871,8 @@ pub(crate) fn cache_term_stat_of(
             .max(df);
         if fallback_n > 0 {
             (
-                ShardFieldStats::new(fallback_n, i64::try_from(fallback_n).unwrap_or(i64::MAX)),
+                ShardFieldStats::new(fallback_n, i64::try_from(fallback_n).unwrap_or(i64::MAX))
+                    .with_similarity(fs.similarity),
                 df.min(fallback_n),
             )
         } else {
@@ -3849,6 +3851,60 @@ impl SharedFilterCaches {
     }
 }
 
+/// Statistics of the whole shard, handed to the query that a joining query runs on one segment so
+/// it scores with the shard's term and field counts, not those of the segment.
+struct ShardStats {
+    fields: HashMap<String, ShardFieldStats>,
+    terms: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+}
+
+thread_local! {
+    static SHARD_STATS: std::cell::RefCell<Option<std::rc::Rc<ShardStats>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `run` with the given shard statistics available to queries it executes on this thread.
+fn with_shard_stats<T>(
+    fields: &HashMap<String, ShardFieldStats>,
+    terms: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<std::rc::Rc<ShardStats>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            SHARD_STATS.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let seed = std::rc::Rc::new(ShardStats {
+        fields: fields.clone(),
+        terms: terms.clone(),
+    });
+    let _restore = Restore(SHARD_STATS.with(|slot| slot.borrow_mut().replace(seed)));
+    run()
+}
+
+/// Replaces the statistics of a query by the shard statistics handed down, where it has any.
+fn apply_shard_stats(
+    fields: &mut HashMap<String, ShardFieldStats>,
+    terms: &mut HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) {
+    SHARD_STATS.with(|slot| {
+        if let Some(shard) = slot.borrow().as_ref() {
+            for (key, stats) in &shard.fields {
+                if let Some(own) = fields.get_mut(key) {
+                    *own = *stats;
+                }
+            }
+            for (key, stats) in &shard.terms {
+                if let Some(own) = terms.get_mut(key) {
+                    *own = *stats;
+                }
+            }
+        }
+    });
+}
+
 struct ExecCtx<'a, 'seg> {
     segment: &'seg dyn SegmentReader,
     sec: &'a SecurityContext,
@@ -4406,45 +4462,60 @@ fn eval_query_window(
                 ctx,
             )
         }
-        Query::Nested(q) => crate::joining::eval_nested_window(
-            q,
-            ctx.segment,
-            ctx.sec,
-            ctx.analyzers,
-            ctx.bm25,
-            base_doc,
-            active_mask,
-            needs_score,
-            out_mask,
-            out_scores,
-            ctx.stats,
-        ),
-        Query::HasChild(q) => crate::joining::eval_has_child_window(
-            q,
-            ctx.segment,
-            ctx.sec,
-            ctx.analyzers,
-            ctx.bm25,
-            base_doc,
-            active_mask,
-            needs_score,
-            out_mask,
-            out_scores,
-            ctx.stats,
-        ),
-        Query::HasParent(q) => crate::joining::eval_has_parent_window(
-            q,
-            ctx.segment,
-            ctx.sec,
-            ctx.analyzers,
-            ctx.bm25,
-            base_doc,
-            active_mask,
-            needs_score,
-            out_mask,
-            out_scores,
-            ctx.stats,
-        ),
+        Query::Nested(q) => {
+            let (fields, terms) = (ctx.field_stat_cache, ctx.term_stat_cache);
+            with_shard_stats(fields, terms, || {
+                crate::joining::eval_nested_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            })
+        }
+        Query::HasChild(q) => {
+            let (fields, terms) = (ctx.field_stat_cache, ctx.term_stat_cache);
+            with_shard_stats(fields, terms, || {
+                crate::joining::eval_has_child_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            })
+        }
+        Query::HasParent(q) => {
+            let (fields, terms) = (ctx.field_stat_cache, ctx.term_stat_cache);
+            with_shard_stats(fields, terms, || {
+                crate::joining::eval_has_parent_window(
+                    q,
+                    ctx.segment,
+                    ctx.sec,
+                    ctx.analyzers,
+                    ctx.bm25,
+                    base_doc,
+                    active_mask,
+                    needs_score,
+                    out_mask,
+                    out_scores,
+                    ctx.stats,
+                )
+            })
+        }
         Query::ParentId(q) => crate::joining::eval_parent_id_window(
             q,
             ctx.segment,
@@ -7013,7 +7084,15 @@ fn eval_expanded_terms_window(
                         })
                         .unwrap_or_else(|| u64::from(ctx.max_doc.max(1)))
                         .max(1);
+                    let similarity = ctx
+                        .segment
+                        .field_id_by_name(field, ctx.sec)
+                        .and_then(|fid| ctx.segment.field_info(fid, ctx.sec))
+                        .and_then(|info| info.similarity.as_deref().map(str::to_owned))
+                        .map(|text| crate::bm25::FieldSimilarity::from_segment_string(&text))
+                        .unwrap_or_default();
                     ShardFieldStats::new(n, i64::try_from(n).unwrap_or(i64::MAX))
+                        .with_similarity(similarity)
                 });
             let norms_buf = needs_score.then(|| {
                 let raw = ctx

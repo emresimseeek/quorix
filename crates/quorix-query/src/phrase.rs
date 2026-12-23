@@ -950,6 +950,22 @@ fn prepare_phrase_state<'a>(
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(ResolvedPhraseEntry::empty_placeholder());
     };
+    if expand_last_prefix
+        && let Some(fi) = segment.field_info(fid, sec)
+        && !matches!(
+            fi.field_type.as_str(),
+            "text" | "match_only_text" | "search_as_you_type"
+        )
+    {
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: format!(
+                    "Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
+                    fi.field_type
+                ),
+            },
+        ));
+    }
     let analyzer_name = explicit_analyzer
         .or_else(|| {
             segment
@@ -975,9 +991,9 @@ fn prepare_phrase_state<'a>(
     let slots = group_phrase_slots(&tokens);
     let last_slot_idx = slots.len() - 1;
     if slots.len() > 1
-        && segment
-            .field_info(fid, sec)
-            .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+        && segment.field_info(fid, sec).is_some_and(|fi| {
+            fi.indexed && matches!(fi.field_type.as_str(), "text" | "keyword") && !fi.has_positions
+        })
     {
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalState {

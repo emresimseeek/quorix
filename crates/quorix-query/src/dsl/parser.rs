@@ -2338,17 +2338,27 @@ impl<'de> QueryParser<'de> {
                         artificial = Some(p.capture_raw_json_str(depth + 1)?.to_owned());
                         Ok(())
                     }
-                    "_index" | "index" => {
+                    "_index" => {
                         index = Some(p.read_string()?);
                         Ok(())
                     }
-                    "_id" | "id" => {
+                    "_id" => {
                         id = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
                     // A shard answers for every document of its index, so the routing of the
-                    // item has no effect here.
-                    "routing" | "version" | "version_type" => {
+                    // item has no effect here; `fields` and `per_field_analyzer` only shape the
+                    // term vectors of the item.
+                    "routing" | "version" | "version_type" | "per_field_analyzer" => {
+                        p.skip_json_value(1)?;
+                        Ok(())
+                    }
+                    "fields" => {
+                        if p.peek_ws() != Some(b'[') {
+                            return Err(p.error(
+                                "failed to parse More Like This item. field [fields] must be an array",
+                            ));
+                        }
                         p.skip_json_value(1)?;
                         Ok(())
                     }
@@ -2356,12 +2366,23 @@ impl<'de> QueryParser<'de> {
                         "failed to parse More Like This item. unknown field [{other}]"
                     ))),
                 })?;
+                match (&id, &artificial) {
+                    (Some(_), Some(_)) => {
+                        return Err(self.error_at_prev(
+                            "failed to parse More Like This item. either [id] or [doc] can be specified, but not both!",
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(self.error_at_prev(
+                            "failed to parse More Like This item. neither [id] nor [doc] is specified!",
+                        ));
+                    }
+                    _ => {}
+                }
                 if let Some(source) = artificial {
                     return Ok(MoreLikeThisLike::Artificial(source));
                 }
-                let id = id.ok_or_else(|| {
-                    self.error_at_prev("[more_like_this] document reference requires [_id]")
-                })?;
+                let id = id.unwrap_or_default();
                 Ok(MoreLikeThisLike::Doc(MltDocRef { index, id }))
             }
             Some(_) => Err(self.error_at_prev(
@@ -2972,6 +2993,18 @@ impl<'de> QueryParser<'de> {
                 Ok(())
             }
             "adjust_pure_negative" => {
+                let token = match this.peek_ws() {
+                    Some(b'n') => Some("VALUE_NULL"),
+                    Some(b'-' | b'0'..=b'9') => Some("VALUE_NUMBER"),
+                    Some(b'{') => Some("START_OBJECT"),
+                    Some(b'[') => Some("START_ARRAY"),
+                    _ => None,
+                };
+                if let Some(token) = token {
+                    return Err(this.error_at_prev(format!(
+                        "[bool] adjust_pure_negative doesn't support values of type: {token}"
+                    )));
+                }
                 adjust_pure_negative = this.parse_bool_value().map_err(|err| match err {
                     QuorixError::Parsing {
                         reason, line, col, ..
@@ -4188,7 +4221,8 @@ impl<'de> QueryParser<'de> {
     }
 
     fn parse_rewrite_mode_value(&mut self) -> QuorixResult<RewriteMode> {
-        let spec = self.read_string()?;
+        // A number or boolean is read as its text, which then fails like any unknown name.
+        let spec = self.parse_string_or_scalar_as_string()?;
         RewriteMode::parse(&spec).ok_or_else(|| QuorixError::IllegalArgument {
             reason: format!("Failed to parse rewrite_method [{spec}]"),
         })
@@ -6803,6 +6837,36 @@ mod unknown_query_tests {
         assert_eq!(mlt.fields, ["*"]);
         assert!(matches!(&mlt.like[0], MoreLikeThisLike::Artificial(src) if src.contains("bar")));
         assert!(matches!(&mlt.like[1], MoreLikeThisLike::Doc(d) if d.id == "2"));
+    }
+
+    #[test]
+    fn more_like_this_items_take_the_keys_of_opensearch() {
+        let item = |body: &str| {
+            parse_query_dsl(&format!(
+                r#"{{"more_like_this":{{"fields":["f"],"like":[{body}]}}}}"#
+            ))
+        };
+        assert!(item(r#"{"_index":"i","_id":"1","fields":["f"],"routing":"r"}"#).is_ok());
+        for body in [
+            r#"{"index":"i","_id":"1"}"#,
+            r#"{"id":"1"}"#,
+            r#"{"_id":"1","_routing":"r"}"#,
+            r#"{"_id":"1","doc":{"f":"x"}}"#,
+            r#"{"_index":"i"}"#,
+            r#"{"_id":"1","fields":"f"}"#,
+        ] {
+            assert!(item(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn adjust_pure_negative_names_the_token_it_refuses() {
+        for (value, token) in [("1", "VALUE_NUMBER"), ("null", "VALUE_NULL")] {
+            let err = parse_query_dsl(&format!(r#"{{"bool":{{"adjust_pure_negative":{value}}}}}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(token), "{err}");
+        }
     }
 }
 

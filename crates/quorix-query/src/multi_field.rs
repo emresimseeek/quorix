@@ -269,9 +269,14 @@ pub fn resolve_field_analyzer(
     for seg in segments {
         if let Some(fid) = seg.field_id_by_name(field, sec)
             && let Some(info) = seg.field_info(fid, sec)
-            && let Some(name) = &info.analyzer
         {
-            return name.clone();
+            if let Some(name) = &info.analyzer {
+                return name.clone();
+            }
+            // A keyword field keeps its whole value as one term.
+            if matches!(info.field_type.as_str(), "keyword" | "constant_keyword") {
+                return "keyword".to_owned();
+            }
         }
     }
     "standard".to_owned()
@@ -564,29 +569,53 @@ pub fn rewrite_common_terms(
     }
 
     let analyzer_name = resolve_field_analyzer(&q.field, q.analyzer.as_deref(), segments, sec);
-    let tokens = analyze_unique_tokens(analyzers, &analyzer_name, &q.query)?;
-    if tokens.is_empty() {
+    let counts = analyze_token_counts(analyzers, &analyzer_name, &q.query)?;
+    if counts.is_empty() {
         return Ok(Query::match_none());
     }
 
+    // Every analyzed token is a clause of its own, repeated ones included.
+    if counts
+        .iter()
+        .map(|(_, times)| u64::from(*times))
+        .sum::<u64>()
+        > 1_024
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: "too_many_clauses: maxClauseCount is set to 1024".to_owned(),
+        });
+    }
+    if let [(tok, 1)] = counts.as_slice() {
+        return Ok(Query::Term(TermQuery {
+            doc_freq: None,
+            field: q.field.clone(),
+            value: TermValue::String(tok.clone()),
+            boost: q.boost,
+        }));
+    }
+
+    // A term is frequent when its document frequency exceeds the cutoff; a relative cutoff is a
+    // share of all documents of the shard, deleted ones included. Absent terms count as rare.
     let field_stats = shard_stats.field_stats(&q.field);
-    let total_docs = shard_stats.max_doc().max(field_stats.doc_count).max(1) as f64;
-    let is_relative = q.cutoff_frequency < 1.0;
+    let max_doc = shard_stats.max_doc().max(field_stats.doc_count).max(1);
+    let cutoff = q.cutoff_frequency as f32;
+    let limit = if cutoff >= 1.0 {
+        f64::from(cutoff)
+    } else {
+        f64::from((cutoff * max_doc as f32).ceil())
+    };
 
     let mut low_freq: Vec<String> = Vec::new();
     let mut high_freq: Vec<String> = Vec::new();
-
-    for tok in tokens {
-        let df = shard_stats.term_doc_freq_exact(&q.field, tok.as_bytes())? as f64;
-        let is_low = if is_relative {
-            (df / total_docs) <= q.cutoff_frequency
+    for (tok, times) in counts {
+        let df = shard_stats.term_doc_freq_exact(&q.field, tok.as_bytes())?;
+        let group = if df > 0 && df as f64 > limit {
+            &mut high_freq
         } else {
-            df <= q.cutoff_frequency
+            &mut low_freq
         };
-        if is_low {
-            low_freq.push(tok);
-        } else {
-            high_freq.push(tok);
+        for _ in 0..times {
+            group.push(tok.clone());
         }
     }
 
@@ -608,13 +637,20 @@ pub fn rewrite_common_terms(
             low_msm,
             q.boost,
         )),
-        (true, false) => Ok(build_common_group(
-            &q.field,
-            high_freq,
-            q.high_freq_operator,
-            high_msm,
-            q.boost,
-        )),
+        (true, false) => {
+            // Without rare terms the frequent ones must all match, unless a minimum is given.
+            let required = high_msm
+                .as_ref()
+                .is_some_and(|m| m.resolve(high_freq.len()) > 0);
+            let operator = if required {
+                q.high_freq_operator
+            } else {
+                MatchOperator::And
+            };
+            Ok(build_common_group(
+                &q.field, high_freq, operator, high_msm, q.boost,
+            ))
+        }
         (false, false) => {
             let low_q = build_common_group(&q.field, low_freq, q.low_freq_operator, low_msm, 1.0);
             let high_q =
