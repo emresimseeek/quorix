@@ -7,17 +7,14 @@
 
 use std::collections::BTreeMap;
 
-use jiff::Timestamp;
-use jiff::civil::{Date, DateTime};
-use jiff::tz::TimeZone;
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_search::NeuralInferenceProvider;
 use regex::Regex;
 
+use crate::ingest::config::{self, ConfigError};
+use crate::ingest::extra;
 use crate::ingest::doc::{IngestDoc, IngestValue, parse_ingest_value};
 use crate::ingest::grok::{GrokFieldType, compile_grok};
-use crate::ingest::hash::{md5, murmur3_bytes, sha1, sha256, sha512, to_hex};
-use crate::xcontent::base64::encode_base64;
 
 /// Maximum recursive `pipeline` processor nesting depth.
 pub const MAX_PIPELINE_DEPTH: usize = 16;
@@ -47,25 +44,51 @@ pub struct ProcessorConfig {
 impl PipelineDef {
     /// Parses and validates a pipeline definition JSON object.
     pub fn parse(id: impl Into<String>, body: &[u8]) -> QuorixResult<Self> {
-        let val = parse_ingest_value(body, false)?;
+        Self::parse_config(id, body).map_err(QuorixError::from)
+    }
+
+    /// Like [`PipelineDef::parse`], with the structured error of a bad configuration.
+    pub fn parse_config(id: impl Into<String>, body: &[u8]) -> Result<Self, ConfigError> {
+        let id = id.into();
+        let val = parse_ingest_value(body, false).map_err(|e| ConfigError::plain(error_message(&e)))?;
         let IngestValue::Object(map) = val else {
-            return Err(illegal("ingest pipeline body must be a JSON object"));
+            return Err(ConfigError::plain("ingest pipeline body must be a JSON object"));
         };
         let description = match map.get("description") {
             Some(IngestValue::Str(s)) => Some(s.clone()),
             Some(IngestValue::Null) | None => None,
-            Some(_) => return Err(illegal("pipeline [description] must be a string")),
+            Some(_) => return Err(ConfigError::plain("pipeline [description] must be a string")),
         };
         let version = match map.get("version") {
             Some(IngestValue::Int(i)) if *i >= 0 => Some(*i as u64),
             Some(IngestValue::Null) | None => None,
-            Some(_) => return Err(illegal("pipeline [version] must be a non-negative integer")),
+            Some(_) => {
+                return Err(ConfigError::plain(
+                    "pipeline [version] must be a non-negative integer",
+                ));
+            }
         };
         let processors = parse_processor_list(map.get("processors"), true)?;
         let on_failure = parse_processor_list(map.get("on_failure"), false)?;
+        if matches!(map.get("on_failure"), Some(IngestValue::Array(items)) if items.is_empty()) {
+            return Err(ConfigError::plain(format!(
+                "pipeline [{id}] cannot have an empty on_failure option defined"
+            )));
+        }
+        let unknown: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "description" | "version" | "processors" | "on_failure" | "_meta"))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(ConfigError::plain(format!(
+                "pipeline [{id}] doesn't support one or more provided configuration parameters [{}]",
+                unknown.join(", ")
+            )));
+        }
 
         Ok(Self {
-            id: id.into(),
+            id,
             description,
             version,
             processors,
@@ -92,15 +115,20 @@ fn error_message(err: &QuorixError) -> String {
 fn parse_processor_list(
     val: Option<&IngestValue>,
     required: bool,
-) -> QuorixResult<Vec<ProcessorConfig>> {
+) -> Result<Vec<ProcessorConfig>, ConfigError> {
     let Some(val) = val else {
         if required {
-            return Err(illegal("[processors] property isn't defined"));
+            return Err(ConfigError::property(
+                "",
+                None,
+                "processors",
+                "required property is missing",
+            ));
         }
         return Ok(Vec::new());
     };
     let IngestValue::Array(items) = val else {
-        return Err(illegal("[processors] must be an array"));
+        return Err(ConfigError::plain("[processors] must be an array"));
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -109,45 +137,98 @@ fn parse_processor_list(
     Ok(out)
 }
 
-fn parse_processor_config(val: &IngestValue) -> QuorixResult<ProcessorConfig> {
+fn parse_processor_config(val: &IngestValue) -> Result<ProcessorConfig, ConfigError> {
     let IngestValue::Object(outer) = val else {
-        return Err(illegal("each processor definition must be a JSON object"));
+        return Err(ConfigError::plain(
+            "each processor definition must be a JSON object",
+        ));
     };
     if outer.len() != 1 {
-        return Err(illegal(
+        return Err(ConfigError::plain(
             "each processor object must contain exactly one processor type key",
         ));
     }
     let (kind_name, inner_val) = outer.iter().next().unwrap();
-    if !is_supported_processor(kind_name) {
-        return Err(illegal(format!(
-            "No processor type exists with name [{kind_name}]"
-        )));
-    }
-    let IngestValue::Object(params) = inner_val else {
-        return Err(illegal(format!(
-            "processor [{kind_name}] configuration must be a JSON object"
-        )));
+    let params_owned;
+    let params = match inner_val {
+        IngestValue::Object(params) => params,
+        IngestValue::Str(src) if kind_name == "script" => {
+            params_owned = BTreeMap::from([("source".to_owned(), IngestValue::Str(src.clone()))]);
+            &params_owned
+        }
+        IngestValue::Null => {
+            return Err(ConfigError::processor(
+                kind_name,
+                None,
+                format!("the config of processor [{kind_name}] cannot be null"),
+            ));
+        }
+        other => {
+            return Err(ConfigError::processor(
+                kind_name,
+                None,
+                format!(
+                    "property isn't a map, but of type [{}]",
+                    config::java_type_name(other)
+                ),
+            ));
+        }
     };
-    let tag = params
-        .get("tag")
-        .and_then(IngestValue::as_str)
-        .map(str::to_owned);
+    let tag = match params.get("tag") {
+        Some(IngestValue::Str(s)) => Some(s.clone()),
+        Some(IngestValue::Null) | None => None,
+        Some(other) => {
+            return Err(ConfigError::processor(
+                kind_name,
+                None,
+                format!(
+                    "[tag] property isn't a string, but of type [{}]",
+                    config::java_type_name(other)
+                ),
+            ));
+        }
+    };
     let description = params
         .get("description")
         .and_then(IngestValue::as_str)
         .map(str::to_owned);
-    let condition = params
-        .get("if")
-        .and_then(IngestValue::as_str)
-        .map(str::to_owned);
+    let condition = match params.get("if") {
+        Some(IngestValue::Str(s)) => Some(s.clone()),
+        Some(IngestValue::Object(o)) => o.get("source").and_then(IngestValue::as_str).map(str::to_owned),
+        _ => None,
+    };
     let ignore_failure = match params.get("ignore_failure") {
         Some(IngestValue::Bool(b)) => *b,
         Some(IngestValue::Null) | None => false,
-        Some(_) => return Err(illegal("[ignore_failure] must be a boolean")),
+        Some(other) => {
+            return Err(ConfigError::processor(
+                kind_name,
+                tag.as_deref(),
+                format!(
+                    "[ignore_failure] property isn't a boolean, but of type [{}]",
+                    config::java_type_name(other)
+                ),
+            ));
+        }
     };
+    if !is_supported_processor(kind_name) {
+        return Err(ConfigError::processor(
+            kind_name,
+            tag.as_deref(),
+            format!("No processor type exists with name [{kind_name}]"),
+        ));
+    }
     let on_failure = parse_processor_list(params.get("on_failure"), false)?;
-    validate_processor_params(kind_name, params)?;
+    if matches!(params.get("on_failure"), Some(IngestValue::Array(items)) if items.is_empty()) {
+        return Err(ConfigError::property(
+            kind_name,
+            tag.as_deref(),
+            "on_failure",
+            "processors list cannot be empty",
+        ));
+    }
+    config::check_params(kind_name, tag.as_deref(), params)?;
+    validate_processor_params(kind_name, tag.as_deref(), params)?;
 
     Ok(ProcessorConfig {
         kind_name: kind_name.clone(),
@@ -160,231 +241,345 @@ fn parse_processor_config(val: &IngestValue) -> QuorixResult<ProcessorConfig> {
     })
 }
 
-/// Returns `true` for all 23 supported core processors.
+/// Every processor type a pipeline can use.
+pub const SUPPORTED_PROCESSORS: &[&str] = &[
+    "set",
+    "remove",
+    "rename",
+    "append",
+    "convert",
+    "lowercase",
+    "uppercase",
+    "trim",
+    "split",
+    "join",
+    "gsub",
+    "kv",
+    "dissect",
+    "grok",
+    "date",
+    "json",
+    "dot_expander",
+    "drop",
+    "fail",
+    "foreach",
+    "pipeline",
+    "urldecode",
+    "fingerprint",
+    "script",
+    "text_chunking",
+    "text_embedding",
+    "text_image_embedding",
+    "sparse_encoding",
+    "ip2geo",
+    "date_index_name",
+    "csv",
+    "copy",
+    "remove_by_pattern",
+    "sort",
+    "bytes",
+    "html_strip",
+    "community_id",
+    "split_to_fields",
+    "hierarchical_routing",
+    "acl_routing",
+    "temporal_routing",
+    "geoip",
+    "user_agent",
+];
+
+/// Returns `true` for the supported processors.
 #[must_use]
 pub fn is_supported_processor(name: &str) -> bool {
-    matches!(
-        name,
-        "set"
-            | "remove"
-            | "rename"
-            | "append"
-            | "convert"
-            | "lowercase"
-            | "uppercase"
-            | "trim"
-            | "split"
-            | "join"
-            | "gsub"
-            | "kv"
-            | "dissect"
-            | "grok"
-            | "date"
-            | "json"
-            | "dot_expander"
-            | "drop"
-            | "fail"
-            | "foreach"
-            | "pipeline"
-            | "urldecode"
-            | "fingerprint"
-            | "script"
-            | "text_chunking"
-            | "text_embedding"
-            | "text_image_embedding"
-            | "sparse_encoding"
-            | "ip2geo"
-    )
+    SUPPORTED_PROCESSORS.contains(&name)
 }
 
 fn validate_processor_params(
     kind: &str,
+    tag: Option<&str>,
     params: &BTreeMap<String, IngestValue>,
-) -> QuorixResult<()> {
+) -> Result<(), ConfigError> {
+    let prop = |name: &str, reason: &str| ConfigError::property(kind, tag, name, reason);
     match kind {
-        "set" => {
-            require_str(params, "field", kind)?;
-            if !params.contains_key("value") && !params.contains_key("copy_from") {
-                return Err(illegal("[set] requires either [value] or [copy_from]"));
-            }
-        }
         "remove" => {
-            if !params.contains_key("field") {
-                return Err(illegal("[remove] requires [field]"));
-            }
-        }
-        "rename" => {
-            require_str(params, "field", kind)?;
-            require_str(params, "target_field", kind)?;
-        }
-        "append" => {
-            require_str(params, "field", kind)?;
-            if !params.contains_key("value") {
-                return Err(illegal("[append] requires [value]"));
+            let field = params.get("field").filter(|v| !matches!(v, IngestValue::Null));
+            let exclude = params
+                .get("exclude_field")
+                .filter(|v| !matches!(v, IngestValue::Null));
+            if field.is_some() == exclude.is_some() {
+                return Err(prop("field", "either field or exclude_field must be set"));
             }
         }
         "convert" => {
-            require_str(params, "field", kind)?;
-            let ty = require_str(params, "type", kind)?;
+            let ty = opt_str(params, "type").unwrap_or_default();
             if !matches!(
                 ty,
-                "integer" | "long" | "float" | "double" | "string" | "boolean" | "auto"
+                "integer" | "long" | "float" | "double" | "string" | "boolean" | "ip" | "auto"
             ) {
-                return Err(illegal(format!("unsupported convert type [{ty}]")));
+                return Err(prop(
+                    "type",
+                    &format!(
+                        "type [{ty}] not supported, cannot convert field. Valid types are: [integer, long, float, double, boolean, ip, string, auto]"
+                    ),
+                ));
             }
         }
-        "lowercase" | "uppercase" | "trim" | "json" | "dot_expander" | "urldecode" => {
-            require_str(params, "field", kind)?;
-        }
-        "split" | "join" => {
-            require_str(params, "field", kind)?;
-            require_str(params, "separator", kind)?;
-        }
         "gsub" => {
-            require_str(params, "field", kind)?;
-            let pat = require_str(params, "pattern", kind)?;
-            let _ = Regex::new(pat)
-                .map_err(|e| illegal(format!("[gsub] invalid regex [{pat}]: {e}")))?;
-            require_str(params, "replacement", kind)?;
-        }
-        "kv" => {
-            require_str(params, "field", kind)?;
-            require_str(params, "field_split", kind)?;
-            require_str(params, "value_split", kind)?;
+            let pat = opt_str(params, "pattern").unwrap_or_default();
+            if let Err(e) = Regex::new(&crate::ingest::extra::java_regex_to_rust(pat)) {
+                return Err(prop("pattern", &format!("Invalid regex pattern. {e}")));
+            }
         }
         "dissect" => {
-            require_str(params, "field", kind)?;
-            require_str(params, "pattern", kind)?;
+            let pat = opt_str(params, "pattern").unwrap_or_default();
+            crate::ingest::extra::check_dissect_pattern(pat)
+                .map_err(|m| ConfigError::processor(kind, tag, m))?;
         }
         "grok" => {
-            require_str(params, "field", kind)?;
             let custom = parse_string_map(params.get("pattern_definitions"));
             let patterns = string_list(params.get("patterns"));
             if patterns.is_empty() {
-                return Err(illegal("[grok] requires non-empty [patterns] array"));
+                return Err(prop("patterns", "List of patterns must not be empty"));
             }
             for pat in &patterns {
-                let _ = compile_grok(pat, &custom)?;
+                compile_grok(pat, &custom).map_err(|e| {
+                    prop(
+                        "patterns",
+                        &format!("Invalid regex pattern found in: [{pat}]. {}", error_message(&e)),
+                    )
+                })?;
             }
         }
         "date" => {
-            require_str(params, "field", kind)?;
-            let formats = string_list(params.get("formats"));
-            if formats.is_empty() {
-                return Err(illegal("[date] requires non-empty [formats] array"));
+            if string_list(params.get("formats")).is_empty() {
+                return Err(prop("formats", "required property is missing"));
             }
-        }
-        "drop" => {}
-        "fail" => {
-            require_str(params, "message", kind)?;
         }
         "foreach" => {
-            require_str(params, "field", kind)?;
-            let Some(nested) = params.get("processor") else {
-                return Err(illegal("[foreach] requires [processor]"));
-            };
-            let _ = parse_processor_config(nested)?;
-        }
-        "pipeline" => {
-            require_str(params, "name", kind)?;
+            match params.get("processor") {
+                Some(IngestValue::Object(o)) if o.len() == 1 => {
+                    parse_processor_config(&IngestValue::Object(o.clone()))?;
+                }
+                _ => return Err(prop("processor", "Must specify exactly one processor type")),
+            }
         }
         "fingerprint" => {
-            if string_list(params.get("fields")).is_empty() {
-                return Err(illegal("[fingerprint] requires non-empty [fields] array"));
-            }
-            if let Some(m) = params.get("method").and_then(IngestValue::as_str) {
-                let upper = m.to_ascii_uppercase();
-                if !matches!(
-                    upper.as_str(),
-                    "MD5"
-                        | "SHA-1"
-                        | "SHA1"
-                        | "SHA-256"
-                        | "SHA256"
-                        | "SHA-512"
-                        | "SHA512"
-                        | "MURMUR3"
-                ) {
-                    return Err(illegal(format!("unsupported fingerprint method [{m}]")));
+            let fields = string_list_opt(params.get("fields"));
+            let exclude = string_list_opt(params.get("exclude_fields"));
+            if !fields.is_empty() {
+                if list_has_blank(params.get("fields")) {
+                    return Err(prop("fields", "field name cannot be null nor empty"));
                 }
+                if !exclude.is_empty() {
+                    return Err(prop("fields", "either fields or exclude_fields can be set"));
+                }
+            }
+            if !exclude.is_empty() && list_has_blank(params.get("exclude_fields")) {
+                return Err(prop("exclude_fields", "field name cannot be null nor empty"));
+            }
+            let method = opt_str(params, "hash_method").unwrap_or("SHA-1@2.16.0");
+            if crate::ingest::extra::hash_method_name(method).is_none() {
+                return Err(prop(
+                    "hash_method",
+                    "hash method must be MD5@2.16.0, SHA-1@2.16.0, SHA-256@2.16.0 or SHA3-256@2.16.0",
+                ));
             }
         }
         "script" => {
-            let source = require_str(params, "source", kind)?;
-            if source.trim().is_empty() {
-                return Err(illegal("[script] requires non-empty [source]"));
+            if opt_str(params, "source").is_none() && opt_str(params, "id").is_none() {
+                return Err(ConfigError::property(
+                    kind,
+                    tag,
+                    "source",
+                    "required property is missing",
+                ));
             }
-            if let Some(lang) = params.get("lang").and_then(IngestValue::as_str)
+            if let Some(lang) = opt_str(params, "lang")
                 && !lang.eq_ignore_ascii_case("painless")
             {
-                return Err(illegal(format!(
-                    "script_lang not supported [{lang}]; only [painless] is supported"
-                )));
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
+                    format!("script_lang not supported [{lang}]; only [painless] is supported"),
+                ));
+            }
+        }
+        "sort" => {
+            let order = opt_str(params, "order").unwrap_or("asc");
+            if order != "asc" && order != "desc" {
+                return Err(prop(
+                    "order",
+                    &format!("Sort direction [{order}] not recognized. Valid values are: [asc, desc]"),
+                ));
+            }
+        }
+        "csv" => {
+            if opt_str(params, "quote").is_some_and(|q| q.chars().count() != 1) {
+                return Err(prop("quote", "quote has to be single character like \" or '"));
+            }
+            if opt_str(params, "separator").is_some_and(|q| q.chars().count() != 1) {
+                return Err(prop("separator", "separator has to be single character like , or ;"));
+            }
+            if string_list_opt(params.get("target_fields")).is_empty() {
+                return Err(prop("target_fields", "target fields list can't be empty"));
+            }
+        }
+        "remove_by_pattern" => {
+            let fp = params.get("field_pattern").filter(|v| !matches!(v, IngestValue::Null));
+            let ep = params
+                .get("exclude_field_pattern")
+                .filter(|v| !matches!(v, IngestValue::Null));
+            if fp.is_some() == ep.is_some() {
+                return Err(prop(
+                    "field_pattern",
+                    "either field_pattern or exclude_field_pattern must be set",
+                ));
+            }
+            let (key, patterns) = if fp.is_some() {
+                ("field_pattern", string_list(fp))
+            } else {
+                ("exclude_field_pattern", string_list(ep))
+            };
+            let mut errors = Vec::new();
+            for pat in &patterns {
+                if pat.contains('#') {
+                    errors.push(format!("{key} [{pat}] must not contain a '#'"));
+                }
+                if pat.contains(':') {
+                    errors.push(format!("{key} [{pat}] must not contain a ':'"));
+                }
+                if pat.starts_with('_') {
+                    errors.push(format!("{key} [{pat}] must not start with '_'"));
+                }
+                if pat.contains(['\\', '/', '?', '"', '<', '>', '|', ' ', ',']) {
+                    errors.push(format!(
+                        "{key} [{pat}] must not contain the following characters [ , \", \\, /, ?, |, <, >]"
+                    ));
+                }
+            }
+            if !errors.is_empty() {
+                return Err(prop(
+                    key,
+                    &format!(
+                        "Validation Failed: {}",
+                        errors
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| format!("{}: {e};", i + 1))
+                            .collect::<String>()
+                    ),
+                ));
+            }
+        }
+        "community_id" => {
+            if let Some(IngestValue::Int(seed)) = params.get("seed")
+                && !(0..=65535).contains(seed)
+            {
+                return Err(prop("seed", "seed must be between 0 and 65535"));
+            }
+        }
+        "dot_expander" => {
+            let field = opt_str(params, "field").unwrap_or_default();
+            if !field.contains('.') {
+                return Err(prop("field", "field does not contain a dot"));
+            }
+            if field.starts_with('.') || field.ends_with('.') {
+                return Err(prop("field", "Field can't start or end with a dot"));
+            }
+            if field.contains("..") {
+                return Err(prop("field", "No space between dots"));
+            }
+        }
+        "json" => {
+            let strategy = opt_str(params, "add_to_root_conflict_strategy");
+            if strategy.is_some() && !opt_bool(params, "add_to_root", false) {
+                return Err(prop(
+                    "add_to_root_conflict_strategy",
+                    "cannot add non-root fields as a root field. Use add_to_root with the conflict strategy",
+                ));
+            }
+            if let Some(st) = strategy
+                && !matches!(st, "replace" | "merge")
+            {
+                return Err(prop(
+                    "add_to_root_conflict_strategy",
+                    &format!("conflict strategy [{st}] not supported. Valid strategies are: [replace, merge]"),
+                ));
             }
         }
         "text_chunking" => {
             let fm = parse_string_map(params.get("field_map"));
             if fm.is_empty() {
-                return Err(illegal("[text_chunking] requires non-empty [field_map]"));
+                return Err(ConfigError::processor(kind, tag, "[text_chunking] requires non-empty [field_map]"));
             }
             if let Some(IngestValue::Object(alg)) = params.get("algorithm") {
                 if let Some(IngestValue::Object(fixed)) = alg.get("fixed_token_length") {
                     if let Some(lim) = fixed.get("token_limit").and_then(|v| v.as_f64())
                         && lim < 1.0
                     {
-                        return Err(illegal("[text_chunking] token_limit must be >= 1"));
+                        return Err(ConfigError::processor(kind, tag, "[text_chunking] token_limit must be >= 1"));
                     }
                     if let Some(ov) = fixed.get("overlap_rate").and_then(|v| v.as_f64())
                         && !(0.0..=0.5).contains(&ov)
                     {
-                        return Err(illegal(
+                        return Err(ConfigError::processor(kind, tag, 
                             "[text_chunking] overlap_rate must be in [0.0, 0.5]",
                         ));
                     }
                 } else if !alg.contains_key("delimiter") && !alg.is_empty() {
                     let key = alg.keys().next().map(String::as_str).unwrap_or("");
-                    return Err(illegal(format!(
+                    return Err(ConfigError::processor(kind, tag, format!(
                         "unsupported [text_chunking] algorithm [{key}]"
                     )));
                 }
             }
         }
         "text_embedding" | "sparse_encoding" => {
-            let model_id = require_str(params, "model_id", kind)?;
+            let model_id = require_str(params, "model_id", kind).map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
             if model_id.trim().is_empty() {
-                return Err(illegal(format!("[{kind}] requires non-empty [model_id]")));
+                return Err(ConfigError::processor(kind, tag, format!("[{kind}] requires non-empty [model_id]")));
             }
             let fm = parse_string_map(params.get("field_map"));
             if fm.is_empty() {
-                return Err(illegal(format!("[{kind}] requires non-empty [field_map]")));
+                return Err(ConfigError::processor(kind, tag, format!("[{kind}] requires non-empty [field_map]")));
             }
         }
         "text_image_embedding" => {
-            let model_id = require_str(params, "model_id", kind)?;
+            let model_id = require_str(params, "model_id", kind).map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
             if model_id.trim().is_empty() {
-                return Err(illegal(
+                return Err(ConfigError::processor(kind, tag, 
                     "[text_image_embedding] requires non-empty [model_id]",
                 ));
             }
-            let embedding_field = require_str(params, "embedding", kind)?;
+            let embedding_field = require_str(params, "embedding", kind).map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
             if embedding_field.trim().is_empty() {
-                return Err(illegal(
+                return Err(ConfigError::processor(kind, tag, 
                     "[text_image_embedding] requires non-empty [embedding] target field",
                 ));
             }
             let fm = parse_string_map(params.get("field_map"));
             if !fm.contains_key("text") && !fm.contains_key("image") {
-                return Err(illegal(
+                return Err(ConfigError::processor(kind, tag, 
                     "[text_image_embedding] field_map must contain [text] and/or [image]",
                 ));
             }
         }
-        "ip2geo" => {
-            require_str(params, "field", kind)?;
-        }
         _ => {}
     }
     Ok(())
+}
+
+fn string_list_opt(val: Option<&IngestValue>) -> Vec<String> {
+    string_list(val)
+}
+
+fn list_has_blank(val: Option<&IngestValue>) -> bool {
+    match val {
+        Some(IngestValue::Array(items)) => items
+            .iter()
+            .any(|v| matches!(v, IngestValue::Null) || v.as_str().is_some_and(str::is_empty)),
+        _ => false,
+    }
 }
 
 fn require_str<'a>(
@@ -442,12 +637,270 @@ pub struct ProcessorTraceEntry {
     pub tag: Option<String>,
     pub description: Option<String>,
     pub doc: Option<IngestDoc>,
-    pub error: Option<String>,
+    pub error: Option<QuorixError>,
+    /// The `if` condition and whether it held.
+    pub condition: Option<(String, bool)>,
+    /// `success`, `error`, `error_ignored`, `dropped` or `skipped`.
     pub status: &'static str,
 }
 
 /// Resolver lookup callback for the `pipeline` processor (enables nested pipeline chaining).
 pub type PipelineLookup<'a> = &'a dyn Fn(&str) -> Option<PipelineDef>;
+
+/// A failure with the processor and pipeline it came from.
+struct ExecError {
+    err: QuorixError,
+    processor_type: String,
+    tag: Option<String>,
+    pipeline: String,
+}
+
+struct Exec<'a> {
+    lookup: PipelineLookup<'a>,
+    neural: Option<&'a dyn NeuralInferenceProvider>,
+    verbose: bool,
+    traces: Vec<ProcessorTraceEntry>,
+}
+
+impl Exec<'_> {
+    fn trace(
+        &mut self,
+        cfg: &ProcessorConfig,
+        condition: Option<(String, bool)>,
+        status: &'static str,
+        doc: Option<&IngestDoc>,
+        error: Option<&QuorixError>,
+    ) {
+        if self.verbose {
+            self.traces.push(ProcessorTraceEntry {
+                processor_type: cfg.kind_name.clone(),
+                tag: cfg.tag.clone(),
+                description: cfg.description.clone(),
+                doc: doc.cloned(),
+                error: error.cloned(),
+                condition,
+                status,
+            });
+        }
+    }
+
+    fn run_pipeline(
+        &mut self,
+        pipeline: &PipelineDef,
+        doc: &mut IngestDoc,
+        depth: usize,
+    ) -> Result<(), ExecError> {
+        if doc.executed.contains(&pipeline.id) {
+            return Err(ExecError {
+                err: QuorixError::IllegalState {
+                    reason: format!("Cycle detected for pipeline: {}", pipeline.id),
+                },
+                processor_type: "pipeline".to_owned(),
+                tag: None,
+                pipeline: pipeline.id.clone(),
+            });
+        }
+        if depth > MAX_PIPELINE_DEPTH {
+            return Err(ExecError {
+                err: illegal(format!(
+                    "pipeline recursion exceeded maximum depth ({MAX_PIPELINE_DEPTH})"
+                )),
+                processor_type: "pipeline".to_owned(),
+                tag: None,
+                pipeline: pipeline.id.clone(),
+            });
+        }
+        doc.executed.push(pipeline.id.clone());
+        let previous = doc
+            .ingest_meta
+            .insert("pipeline".to_owned(), IngestValue::Str(pipeline.id.clone()));
+        let result = self.run_processors(pipeline, doc, depth);
+        doc.executed.pop();
+        match previous {
+            Some(prev) => {
+                doc.ingest_meta.insert("pipeline".to_owned(), prev);
+            }
+            None => {
+                doc.ingest_meta.remove("pipeline");
+            }
+        }
+        result
+    }
+
+    fn run_processors(
+        &mut self,
+        pipeline: &PipelineDef,
+        doc: &mut IngestDoc,
+        depth: usize,
+    ) -> Result<(), ExecError> {
+        for cfg in &pipeline.processors {
+            if doc.dropped {
+                break;
+            }
+            if let Err(failure) = self.run_one(cfg, pipeline, doc, depth) {
+                if pipeline.on_failure.is_empty() {
+                    return Err(failure);
+                }
+                self.run_failure_handlers(&pipeline.on_failure, pipeline, &failure, doc, depth)?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn run_one(
+        &mut self,
+        cfg: &ProcessorConfig,
+        pipeline: &PipelineDef,
+        doc: &mut IngestDoc,
+        depth: usize,
+    ) -> Result<(), ExecError> {
+        let condition = match &cfg.condition {
+            Some(src) => {
+                let held = eval_if_condition(src, doc);
+                if !held {
+                    self.trace(cfg, Some((src.clone(), false)), "skipped", None, None);
+                    return Ok(());
+                }
+                Some((src.clone(), true))
+            }
+            None => None,
+        };
+        let result = if cfg.kind_name == "pipeline" {
+            self.run_pipeline_processor(cfg, condition.clone(), doc, depth)
+        } else {
+            execute_single_processor(cfg, doc, self.lookup, self.neural, depth)
+                .map_err(|err| (err, true))
+        };
+        match result {
+            Ok(()) => {
+                if cfg.kind_name != "pipeline" {
+                    if doc.dropped {
+                        self.trace(cfg, condition, "dropped", None, None);
+                    } else {
+                        self.trace(cfg, condition, "success", Some(&*doc), None);
+                    }
+                }
+                Ok(())
+            }
+            Err((err, own)) => {
+                if cfg.ignore_failure {
+                    if own {
+                        self.trace(cfg, condition, "error_ignored", Some(&*doc), Some(&err));
+                    }
+                    return Ok(());
+                }
+                if own {
+                    self.trace(cfg, condition, "error", None, Some(&err));
+                }
+                let failure = ExecError {
+                    err,
+                    processor_type: cfg.kind_name.clone(),
+                    tag: cfg.tag.clone(),
+                    pipeline: pipeline.id.clone(),
+                };
+                self.finish_failure(cfg, pipeline, failure, doc, depth)
+            }
+        }
+    }
+
+    /// Handlers of a processor that failed; errors of nested pipelines keep their origin.
+    fn finish_failure(
+        &mut self,
+        cfg: &ProcessorConfig,
+        pipeline: &PipelineDef,
+        failure: ExecError,
+        doc: &mut IngestDoc,
+        depth: usize,
+    ) -> Result<(), ExecError> {
+        if cfg.on_failure.is_empty() {
+            return Err(failure);
+        }
+        self.run_failure_handlers(&cfg.on_failure, pipeline, &failure, doc, depth)
+    }
+
+    fn run_failure_handlers(
+        &mut self,
+        handlers: &[ProcessorConfig],
+        pipeline: &PipelineDef,
+        failure: &ExecError,
+        doc: &mut IngestDoc,
+        depth: usize,
+    ) -> Result<(), ExecError> {
+        let meta = &mut doc.ingest_meta;
+        meta.insert(
+            "on_failure_message".to_owned(),
+            IngestValue::Str(error_message(&failure.err)),
+        );
+        meta.insert(
+            "on_failure_processor_type".to_owned(),
+            IngestValue::Str(failure.processor_type.clone()),
+        );
+        meta.insert(
+            "on_failure_processor_tag".to_owned(),
+            failure.tag.clone().map_or(IngestValue::Null, IngestValue::Str),
+        );
+        meta.insert(
+            "on_failure_pipeline".to_owned(),
+            IngestValue::Str(failure.pipeline.clone()),
+        );
+        let mut outcome = Ok(());
+        for handler in handlers {
+            if doc.dropped {
+                break;
+            }
+            if let Err(e) = self.run_one(handler, pipeline, doc, depth) {
+                outcome = Err(e);
+                break;
+            }
+        }
+        for key in [
+            "on_failure_message",
+            "on_failure_processor_type",
+            "on_failure_processor_tag",
+            "on_failure_pipeline",
+        ] {
+            doc.ingest_meta.remove(key);
+        }
+        outcome
+    }
+
+    /// The `pipeline` processor: its entry comes before the entries of the pipeline it calls.
+    fn run_pipeline_processor(
+        &mut self,
+        cfg: &ProcessorConfig,
+        condition: Option<(String, bool)>,
+        doc: &mut IngestDoc,
+        depth: usize,
+    ) -> Result<(), (QuorixError, bool)> {
+        let name = doc.render_template(opt_str(&cfg.raw_params, "name").unwrap_or_default());
+        let Some(sub) = (self.lookup)(&name) else {
+            let err = if self.verbose {
+                illegal(format!(
+                    "Pipeline processor configured for non-existent pipeline [{name}]"
+                ))
+            } else {
+                QuorixError::IllegalState {
+                    reason: format!(
+                        "Pipeline processor configured for non-existent pipeline [{name}]"
+                    ),
+                }
+            };
+            return Err((err, true));
+        };
+        if doc.executed.contains(&sub.id) {
+            let err = QuorixError::IllegalState {
+                reason: format!("Cycle detected for pipeline: {}", sub.id),
+            };
+            return Err((err, true));
+        }
+        self.trace(cfg, condition, "success", None, None);
+        match self.run_pipeline(&sub, doc, depth + 1) {
+            Ok(()) => Ok(()),
+            Err(failure) => Err((failure.err, false)),
+        }
+    }
+}
 
 /// Executes a parsed [`PipelineDef`] on `doc`, returning optional verbose trace entries.
 pub fn execute_pipeline(
@@ -470,92 +923,27 @@ pub fn execute_pipeline_with_neural(
     verbose: bool,
     depth: usize,
 ) -> QuorixResult<Vec<ProcessorTraceEntry>> {
-    if depth > MAX_PIPELINE_DEPTH {
-        return Err(illegal(format!(
-            "pipeline recursion exceeded maximum depth ({MAX_PIPELINE_DEPTH})"
-        )));
-    }
-    let mut traces = Vec::new();
-    for proc_cfg in &pipeline.processors {
-        if doc.dropped {
-            break;
-        }
-        if let Some(ref cond) = proc_cfg.condition
-            && !eval_if_condition(cond, doc)
-        {
-            if verbose {
-                traces.push(ProcessorTraceEntry {
-                    processor_type: proc_cfg.kind_name.clone(),
-                    tag: proc_cfg.tag.clone(),
-                    description: proc_cfg.description.clone(),
-                    doc: Some(doc.clone()),
-                    error: None,
-                    status: "skipped",
-                });
-            }
-            continue;
-        }
-        match execute_single_processor(proc_cfg, doc, lookup, neural, depth) {
-            Ok(()) => {
-                if verbose {
-                    traces.push(ProcessorTraceEntry {
-                        processor_type: proc_cfg.kind_name.clone(),
-                        tag: proc_cfg.tag.clone(),
-                        description: proc_cfg.description.clone(),
-                        doc: if doc.dropped { None } else { Some(doc.clone()) },
-                        error: None,
-                        status: "success",
-                    });
-                }
-            }
-            Err(err) => {
-                let msg = error_message(&err);
-                if verbose {
-                    traces.push(ProcessorTraceEntry {
-                        processor_type: proc_cfg.kind_name.clone(),
-                        tag: proc_cfg.tag.clone(),
-                        description: proc_cfg.description.clone(),
-                        doc: Some(doc.clone()),
-                        error: Some(msg.clone()),
-                        status: "error",
-                    });
-                }
-                if proc_cfg.ignore_failure {
-                    continue;
-                }
-                if !proc_cfg.on_failure.is_empty() {
-                    populate_on_failure_meta(doc, &pipeline.id, proc_cfg, &msg);
-                    run_on_failure(
-                        &proc_cfg.on_failure,
-                        pipeline,
-                        doc,
-                        lookup,
-                        neural,
-                        &mut traces,
-                        verbose,
-                        depth,
-                    )?;
-                    continue;
-                }
-                if !pipeline.on_failure.is_empty() {
-                    populate_on_failure_meta(doc, &pipeline.id, proc_cfg, &msg);
-                    run_on_failure(
-                        &pipeline.on_failure,
-                        pipeline,
-                        doc,
-                        lookup,
-                        neural,
-                        &mut traces,
-                        verbose,
-                        depth,
-                    )?;
-                    return Ok(traces);
-                }
-                return Err(err);
-            }
-        }
-    }
-    Ok(traces)
+    let (traces, result) = execute_pipeline_traced(pipeline, doc, lookup, neural, verbose, depth);
+    result.map(|()| traces)
+}
+
+/// Runs a pipeline and returns the trace entries of the processors that ran, also when it fails.
+pub fn execute_pipeline_traced(
+    pipeline: &PipelineDef,
+    doc: &mut IngestDoc,
+    lookup: PipelineLookup<'_>,
+    neural: Option<&dyn NeuralInferenceProvider>,
+    verbose: bool,
+    depth: usize,
+) -> (Vec<ProcessorTraceEntry>, QuorixResult<()>) {
+    let mut exec = Exec {
+        lookup,
+        neural,
+        verbose,
+        traces: Vec::new(),
+    };
+    let result = exec.run_pipeline(pipeline, doc, depth);
+    (exec.traces, result.map_err(|f| f.err))
 }
 
 /// Executes a parsed [`PipelineDef`] across a batch of documents, coalescing `text_embedding`
@@ -568,16 +956,30 @@ pub fn execute_pipeline_batch_with_neural(
     neural: Option<&dyn NeuralInferenceProvider>,
     depth: usize,
 ) -> QuorixResult<Vec<Option<QuorixError>>> {
-    if depth > MAX_PIPELINE_DEPTH {
-        return Err(illegal(format!(
-            "pipeline recursion exceeded maximum depth ({MAX_PIPELINE_DEPTH})"
-        )));
-    }
     let mut errors: Vec<Option<QuorixError>> = vec![None; docs.len()];
+    let batched = neural.is_some()
+        && pipeline
+            .processors
+            .iter()
+            .any(|c| matches!(c.kind_name.as_str(), "text_embedding" | "sparse_encoding"));
+    if !batched {
+        for (doc, slot) in docs.iter_mut().zip(errors.iter_mut()) {
+            let (_, result) = execute_pipeline_traced(pipeline, doc, lookup, neural, false, depth);
+            *slot = result.err();
+        }
+        return Ok(errors);
+    }
+    let mut exec = Exec {
+        lookup,
+        neural,
+        verbose: false,
+        traces: Vec::new(),
+    };
+    let mut finished = vec![false; docs.len()];
     for proc_cfg in &pipeline.processors {
+        let provider = neural.expect("batched implies a provider");
         match proc_cfg.kind_name.as_str() {
-            "text_embedding" if neural.is_some() => {
-                let provider = neural.expect("checked is_some");
+            "text_embedding" => {
                 if let Err(err) = exec_batch_text_embedding(proc_cfg, docs, &mut errors, provider)
                     && !proc_cfg.ignore_failure
                 {
@@ -589,8 +991,7 @@ pub fn execute_pipeline_batch_with_neural(
                 }
                 continue;
             }
-            "sparse_encoding" if neural.is_some() => {
-                let provider = neural.expect("checked is_some");
+            "sparse_encoding" => {
                 if let Err(err) = exec_batch_sparse_encoding(proc_cfg, docs, &mut errors, provider)
                     && !proc_cfg.ignore_failure
                 {
@@ -604,144 +1005,25 @@ pub fn execute_pipeline_batch_with_neural(
             }
             _ => {}
         }
-
         for (idx, doc) in docs.iter_mut().enumerate() {
-            if doc.dropped || errors[idx].is_some() {
+            if doc.dropped || errors[idx].is_some() || finished[idx] {
                 continue;
             }
-            if let Some(ref cond) = proc_cfg.condition
-                && !eval_if_condition(cond, doc)
-            {
-                continue;
-            }
-            if let Err(err) = execute_single_processor(proc_cfg, doc, lookup, neural, depth) {
-                let msg = error_message(&err);
-                if proc_cfg.ignore_failure {
-                    continue;
-                }
-                let mut dummy_traces = Vec::new();
-                if !proc_cfg.on_failure.is_empty() {
-                    populate_on_failure_meta(doc, &pipeline.id, proc_cfg, &msg);
-                    if let Err(fe) = run_on_failure(
-                        &proc_cfg.on_failure,
-                        pipeline,
-                        doc,
-                        lookup,
-                        neural,
-                        &mut dummy_traces,
-                        false,
-                        depth,
-                    ) {
-                        errors[idx] = Some(fe);
+            if let Err(failure) = exec.run_one(proc_cfg, pipeline, doc, depth) {
+                if pipeline.on_failure.is_empty() {
+                    errors[idx] = Some(failure.err);
+                } else {
+                    finished[idx] = true;
+                    if let Err(f2) =
+                        exec.run_failure_handlers(&pipeline.on_failure, pipeline, &failure, doc, depth)
+                    {
+                        errors[idx] = Some(f2.err);
                     }
-                    continue;
                 }
-                if !pipeline.on_failure.is_empty() {
-                    populate_on_failure_meta(doc, &pipeline.id, proc_cfg, &msg);
-                    if let Err(fe) = run_on_failure(
-                        &pipeline.on_failure,
-                        pipeline,
-                        doc,
-                        lookup,
-                        neural,
-                        &mut dummy_traces,
-                        false,
-                        depth,
-                    ) {
-                        errors[idx] = Some(fe);
-                    }
-                    continue;
-                }
-                errors[idx] = Some(err);
             }
         }
     }
     Ok(errors)
-}
-
-fn populate_on_failure_meta(
-    doc: &mut IngestDoc,
-    pipeline_id: &str,
-    proc_cfg: &ProcessorConfig,
-    message: &str,
-) {
-    doc.ingest_meta.insert(
-        "on_failure_message".to_owned(),
-        IngestValue::Str(message.to_owned()),
-    );
-    doc.ingest_meta.insert(
-        "on_failure_processor_type".to_owned(),
-        IngestValue::Str(proc_cfg.kind_name.clone()),
-    );
-    if let Some(ref tag) = proc_cfg.tag {
-        doc.ingest_meta.insert(
-            "on_failure_processor_tag".to_owned(),
-            IngestValue::Str(tag.clone()),
-        );
-    }
-    doc.ingest_meta.insert(
-        "on_failure_pipeline".to_owned(),
-        IngestValue::Str(pipeline_id.to_owned()),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_on_failure(
-    handlers: &[ProcessorConfig],
-    pipeline: &PipelineDef,
-    doc: &mut IngestDoc,
-    lookup: PipelineLookup<'_>,
-    neural: Option<&dyn NeuralInferenceProvider>,
-    traces: &mut Vec<ProcessorTraceEntry>,
-    verbose: bool,
-    depth: usize,
-) -> QuorixResult<()> {
-    for handler in handlers {
-        if doc.dropped {
-            break;
-        }
-        if let Some(ref cond) = handler.condition
-            && !eval_if_condition(cond, doc)
-        {
-            continue;
-        }
-        match execute_single_processor(handler, doc, lookup, neural, depth) {
-            Ok(()) => {
-                if verbose {
-                    traces.push(ProcessorTraceEntry {
-                        processor_type: handler.kind_name.clone(),
-                        tag: handler.tag.clone(),
-                        description: handler.description.clone(),
-                        doc: if doc.dropped { None } else { Some(doc.clone()) },
-                        error: None,
-                        status: "success",
-                    });
-                }
-            }
-            Err(err) => {
-                if handler.ignore_failure {
-                    continue;
-                }
-                if !handler.on_failure.is_empty() {
-                    let msg = err.to_string();
-                    populate_on_failure_meta(doc, &pipeline.id, handler, &msg);
-                    run_on_failure(
-                        &handler.on_failure,
-                        pipeline,
-                        doc,
-                        lookup,
-                        neural,
-                        traces,
-                        verbose,
-                        depth,
-                    )?;
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn execute_single_processor(
@@ -765,9 +1047,21 @@ fn execute_single_processor(
         "join" => proc_join(p, doc),
         "gsub" => proc_gsub(p, doc),
         "kv" => proc_kv(p, doc),
-        "dissect" => proc_dissect(p, doc),
+        "dissect" => extra::proc_dissect(p, doc),
         "grok" => proc_grok(p, doc),
-        "date" => proc_date(p, doc),
+        "date" => extra::proc_date(p, doc),
+        "date_index_name" => extra::proc_date_index_name(p, doc),
+        "csv" => extra::proc_csv(p, doc),
+        "copy" => extra::proc_copy(p, doc),
+        "remove_by_pattern" => extra::proc_remove_by_pattern(p, doc),
+        "sort" => extra::proc_sort(p, doc),
+        "bytes" => extra::proc_bytes(p, doc),
+        "html_strip" => extra::proc_html_strip(p, doc),
+        "community_id" => extra::proc_community_id(p, doc),
+        "split_to_fields" => extra::proc_split_to_fields(p, doc),
+        "hierarchical_routing" => extra::proc_hierarchical_routing(p, doc),
+        "acl_routing" => extra::proc_acl_routing(p, doc),
+        "temporal_routing" => extra::proc_temporal_routing(p, doc),
         "json" => proc_json(p, doc),
         "dot_expander" => proc_dot_expander(p, doc),
         "drop" => {
@@ -776,12 +1070,12 @@ fn execute_single_processor(
         }
         "fail" => {
             let msg = doc.render_template(require_str(p, "message", "fail")?);
-            Err(illegal(msg))
+            Err(QuorixError::Generic { reason: msg })
         }
         "foreach" => proc_foreach(p, doc, lookup, depth),
-        "pipeline" => proc_pipeline(p, doc, lookup, depth),
+        "pipeline" => Ok(()),
         "urldecode" => proc_urldecode(p, doc),
-        "fingerprint" => proc_fingerprint(p, doc),
+        "fingerprint" => extra::proc_fingerprint(p, doc),
         "script" => proc_script(p, doc),
         "text_chunking" => proc_text_chunking(p, doc),
         "text_embedding" => proc_text_embedding(p, doc, neural),
@@ -1760,125 +2054,6 @@ fn proc_kv(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResu
     }
 }
 
-fn proc_dissect(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
-    let field = doc.render_template(require_str(p, "field", "dissect")?);
-    let pattern = require_str(p, "pattern", "dissect")?;
-    let append_sep = opt_str(p, "append_separator").unwrap_or("");
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
-
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
-    };
-    let IngestValue::Str(input) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
-    };
-
-    // Tokenize dissect pattern into alternating literals and `%{spec}` keys.
-    enum Part {
-        Lit(String),
-        Key {
-            name: String,
-            append: bool,
-            skip: bool,
-            right_pad: bool,
-        },
-    }
-    let mut parts = Vec::new();
-    let mut rest = pattern;
-    while let Some(s) = rest.find("%{") {
-        if s > 0 {
-            parts.push(Part::Lit(rest[..s].to_owned()));
-        }
-        let after = &rest[s + 2..];
-        let Some(e) = after.find('}') else {
-            return Err(illegal(format!("unclosed dissect token in [{pattern}]")));
-        };
-        let raw_key = &after[..e];
-        let right_pad = raw_key.starts_with("->") || raw_key.ends_with("->");
-        let cleaned = raw_key.trim_start_matches("->").trim_end_matches("->");
-        let skip = cleaned.is_empty() || cleaned.starts_with('?');
-        let (append, name) = if let Some(n) = cleaned.strip_prefix('+') {
-            (true, n.split('/').next().unwrap_or(n).to_owned())
-        } else {
-            (false, cleaned.to_owned())
-        };
-        parts.push(Part::Key {
-            name,
-            append,
-            skip,
-            right_pad,
-        });
-        rest = &after[e + 1..];
-    }
-    if !rest.is_empty() {
-        parts.push(Part::Lit(rest.to_owned()));
-    }
-
-    let mut pos = 0usize;
-    let mut i = 0usize;
-    let mut values: BTreeMap<String, String> = BTreeMap::new();
-    while i < parts.len() {
-        match &parts[i] {
-            Part::Lit(lit) => {
-                if !input[pos..].starts_with(lit.as_str()) {
-                    return Err(illegal(format!(
-                        "unable to dissect [{input}] with pattern [{pattern}]"
-                    )));
-                }
-                pos += lit.len();
-            }
-            Part::Key {
-                name,
-                append,
-                skip,
-                right_pad,
-            } => {
-                let captured = if let Some(Part::Lit(delim)) = parts.get(i + 1) {
-                    let Some(rel) = input[pos..].find(delim.as_str()) else {
-                        return Err(illegal(format!(
-                            "unable to dissect [{input}] with pattern [{pattern}]"
-                        )));
-                    };
-                    let slice = &input[pos..pos + rel];
-                    pos += rel;
-                    if *right_pad && delim == " " {
-                        while input[pos..].starts_with(' ') {
-                            pos += 1;
-                        }
-                        slice
-                    } else {
-                        slice
-                    }
-                } else {
-                    let slice = &input[pos..];
-                    pos = input.len();
-                    slice
-                };
-                if !*skip {
-                    if *append {
-                        let entry = values.entry(name.clone()).or_default();
-                        if !entry.is_empty() {
-                            entry.push_str(append_sep);
-                        }
-                        entry.push_str(captured);
-                    } else {
-                        values.insert(name.clone(), captured.to_owned());
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    for (k, v) in values {
-        doc.set_field(&k, IngestValue::Str(v))?;
-    }
-    Ok(())
-}
-
 fn proc_grok(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
     let field = doc.render_template(require_str(p, "field", "grok")?);
     let ignore_missing = opt_bool(p, "ignore_missing", false);
@@ -1930,129 +2105,6 @@ fn proc_grok(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
     Err(illegal(format!(
         "provided Grok expressions do not match field value: [{text}]"
     )))
-}
-
-fn proc_date(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
-    let field = doc.render_template(require_str(p, "field", "date")?);
-    let target = opt_str(p, "target_field")
-        .map(|s| doc.render_template(s))
-        .unwrap_or_else(|| "@timestamp".to_owned());
-    let formats = string_list(p.get("formats"));
-    let tz_name = opt_str(p, "timezone").unwrap_or("UTC");
-    let tz = TimeZone::get(tz_name)
-        .map_err(|e| illegal(format!("[date] invalid timezone [{tz_name}]: {e}")))?;
-    let output_format = opt_str(p, "output_format").unwrap_or("ISO8601");
-
-    let Some(val) = doc.get_field_owned(&field) else {
-        return Err(illegal(format!("field [{field}] doesn't exist")));
-    };
-    let raw = val.to_string_value();
-
-    let mut parsed_ts: Option<Timestamp> = None;
-    for fmt in &formats {
-        if let Some(ts) = parse_date_with_format(&raw, fmt, &tz) {
-            parsed_ts = Some(ts);
-            break;
-        }
-    }
-    let Some(ts) = parsed_ts else {
-        return Err(illegal(format!(
-            "unable to parse date [{raw}] with formats {formats:?}"
-        )));
-    };
-    let formatted = match output_format {
-        "UNIX_MS" => IngestValue::Int(ts.as_millisecond()),
-        "UNIX" => IngestValue::Int(ts.as_second()),
-        _ => IngestValue::Str(ts.to_string()),
-    };
-    doc.set_field(&target, formatted)
-}
-
-fn parse_date_with_format(raw: &str, fmt: &str, tz: &TimeZone) -> Option<Timestamp> {
-    let trimmed = raw.trim();
-    match fmt {
-        "UNIX_MS" => {
-            let ms = trimmed.parse::<i64>().ok()?;
-            Timestamp::from_millisecond(ms).ok()
-        }
-        "UNIX" => {
-            let secs = trimmed.parse::<f64>().ok()?;
-            let ms = (secs * 1000.0).round() as i64;
-            Timestamp::from_millisecond(ms).ok()
-        }
-        "ISO8601" | "strict_date_optional_time" | "date_optional_time" => {
-            if let Ok(ts) = trimmed.parse::<Timestamp>() {
-                return Some(ts);
-            }
-            if let Ok(dt) = trimmed.parse::<DateTime>() {
-                return tz
-                    .to_ambiguous_zoned_datetime(dt)
-                    .compatible()
-                    .ok()
-                    .map(|z| z.timestamp());
-            }
-            if let Ok(d) = trimmed.parse::<Date>() {
-                return tz
-                    .to_ambiguous_zoned_datetime(d.at(0, 0, 0, 0))
-                    .compatible()
-                    .ok()
-                    .map(|z| z.timestamp());
-            }
-            None
-        }
-        "yyyy-MM-dd HH:mm:ss" | "yyyy-MM-dd HH:mm:ss.SSS" => {
-            let normalized = trimmed.replace(' ', "T");
-            let dt = normalized.parse::<DateTime>().ok()?;
-            tz.to_ambiguous_zoned_datetime(dt)
-                .compatible()
-                .ok()
-                .map(|z| z.timestamp())
-        }
-        "yyyy-MM-dd" => {
-            let d = trimmed.parse::<Date>().ok()?;
-            tz.to_ambiguous_zoned_datetime(d.at(0, 0, 0, 0))
-                .compatible()
-                .ok()
-                .map(|z| z.timestamp())
-        }
-        "dd/MMM/yyyy:HH:mm:ss Z" => {
-            // Apache HTTP log timestamp e.g. `10/Oct/2000:13:55:36 -0700`
-            let (date_time_part, offset_part) = trimmed.split_once(' ')?;
-            let mut parts = date_time_part.splitn(4, [':', '/']);
-            let day: i8 = parts.next()?.parse().ok()?;
-            let mon_str = parts.next()?;
-            let month: i8 = match mon_str.to_ascii_lowercase().as_str() {
-                "jan" => 1,
-                "feb" => 2,
-                "mar" => 3,
-                "apr" => 4,
-                "may" => 5,
-                "jun" => 6,
-                "jul" => 7,
-                "aug" => 8,
-                "sep" => 9,
-                "oct" => 10,
-                "nov" => 11,
-                "dec" => 12,
-                _ => return None,
-            };
-            let year: i16 = parts.next()?.parse().ok()?;
-            let time_rest = parts.next()?;
-            let iso_offset = if offset_part.len() == 5
-                && (offset_part.starts_with('+') || offset_part.starts_with('-'))
-            {
-                format!("{}:{}", &offset_part[..3], &offset_part[3..])
-            } else {
-                offset_part.to_owned()
-            };
-            let iso = format!("{year:04}-{month:02}-{day:02}T{time_rest}{iso_offset}");
-            iso.parse::<Timestamp>().ok()
-        }
-        _ => {
-            // Best-effort fallback for ISO-like inputs.
-            trimmed.parse::<Timestamp>().ok()
-        }
-    }
 }
 
 fn proc_json(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
@@ -2187,24 +2239,6 @@ fn proc_foreach(
     doc.set_field(&field, IngestValue::Array(updated))
 }
 
-fn proc_pipeline(
-    p: &BTreeMap<String, IngestValue>,
-    doc: &mut IngestDoc,
-    lookup: PipelineLookup<'_>,
-    depth: usize,
-) -> QuorixResult<()> {
-    let name = doc.render_template(require_str(p, "name", "pipeline")?);
-    let ignore_missing = opt_bool(p, "ignore_missing_pipeline", false);
-    let Some(sub) = lookup(&name) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(illegal(format!("pipeline with id [{name}] does not exist")));
-    };
-    let _ = execute_pipeline(&sub, doc, lookup, false, depth + 1)?;
-    Ok(())
-}
-
 fn proc_urldecode(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
     let field = doc.render_template(require_str(p, "field", "urldecode")?);
     let target = opt_str(p, "target_field")
@@ -2259,55 +2293,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn proc_fingerprint(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
-    let mut fields = string_list(p.get("fields"));
-    fields.sort();
-    let target = opt_str(p, "target_field")
-        .map(|s| doc.render_template(s))
-        .unwrap_or_else(|| "fingerprint".to_owned());
-    let method = opt_str(p, "method").unwrap_or("SHA-1").to_ascii_uppercase();
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let encoding = opt_str(p, "encoding").unwrap_or("hex").to_ascii_lowercase();
-
-    let mut payload = String::new();
-    let mut any_present = false;
-    for f in &fields {
-        if let Some(val) = doc.get_field_owned(f) {
-            any_present = true;
-            payload.push('|');
-            payload.push_str(f);
-            payload.push('|');
-            payload.push_str(&val.to_string_value());
-        } else if !ignore_missing {
-            return Err(illegal(format!("field [{f}] doesn't exist")));
-        }
-    }
-    if !any_present {
-        return Ok(());
-    }
-    payload.push('|');
-
-    let digest: Vec<u8> = match method.as_str() {
-        "MD5" => md5(payload.as_bytes()).to_vec(),
-        "SHA-1" | "SHA1" => sha1(payload.as_bytes()).to_vec(),
-        "SHA-256" | "SHA256" => sha256(payload.as_bytes()).to_vec(),
-        "SHA-512" | "SHA512" => sha512(payload.as_bytes()).to_vec(),
-        "MURMUR3" => murmur3_bytes(payload.as_bytes()).to_vec(),
-        _ => {
-            return Err(illegal(format!(
-                "unsupported fingerprint method [{method}]"
-            )));
-        }
-    };
-
-    let encoded = if encoding == "base64" {
-        encode_base64(&digest)
-    } else {
-        to_hex(&digest)
-    };
-    doc.set_field(&target, IngestValue::Str(encoded))
 }
 
 // ---------------------------------------------------------------------------------------------

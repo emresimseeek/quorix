@@ -2028,6 +2028,14 @@ impl<F> AdminHttpHandler<F> {
                 }
                 out.push(b']');
             }
+            if want_metric(metrics.as_ref(), "modules") {
+                out.extend_from_slice(b",\"modules\":");
+                out.extend_from_slice(&crate::ingest::node_info::modules_json());
+            }
+            if want_metric(metrics.as_ref(), "ingest") {
+                out.extend_from_slice(b",\"ingest\":");
+                out.extend_from_slice(&crate::ingest::node_info::ingest_json());
+            }
             out.push(b'}');
         }
         out.extend_from_slice(b"}}");

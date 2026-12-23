@@ -6,9 +6,12 @@
 
 #![deny(unsafe_code)]
 
+pub mod config;
 pub mod doc;
+pub mod extra;
 pub mod grok;
 pub mod hash;
+pub mod node_info;
 pub mod processors;
 
 use std::collections::BTreeMap;
@@ -22,15 +25,15 @@ pub use grok::{CompiledGrok, GrokFieldType, builtin_grok_patterns, compile_grok}
 pub use hash::{md5, murmur3_bytes, sha1, sha256, sha512, to_hex};
 pub use processors::{
     MAX_PIPELINE_DEPTH, PipelineDef, PipelineLookup, ProcessorConfig, ProcessorTraceEntry,
-    execute_pipeline, execute_pipeline_batch_with_neural, execute_pipeline_with_neural,
-    is_supported_processor,
+    execute_pipeline, execute_pipeline_batch_with_neural, execute_pipeline_traced, execute_pipeline_with_neural,
+    SUPPORTED_PROCESSORS, is_supported_processor,
 };
 
 /// Result of running a pipeline over a single document in `_simulate`.
 #[derive(Debug, Clone)]
 pub struct SimulateDocOutcome {
     pub doc: Option<IngestDoc>,
-    pub error: Option<String>,
+    pub error: Option<QuorixError>,
     pub processor_results: Vec<ProcessorTraceEntry>,
 }
 
@@ -143,16 +146,18 @@ impl PipelineExecutor {
         let lookup = |id: &str| Self::load_pipeline(state, id);
         let mut results = Vec::with_capacity(docs.len());
         for doc in &mut docs {
-            match execute_pipeline(pipeline, doc, &lookup, verbose, 0) {
-                Ok(traces) => results.push(SimulateDocOutcome {
+            let (traces, result) =
+                execute_pipeline_traced(pipeline, doc, &lookup, None, verbose, 0);
+            match result {
+                Ok(()) => results.push(SimulateDocOutcome {
                     doc: if doc.dropped { None } else { Some(doc.clone()) },
                     error: None,
                     processor_results: traces,
                 }),
                 Err(err) => results.push(SimulateDocOutcome {
                     doc: None,
-                    error: Some(err.to_string()),
-                    processor_results: Vec::new(),
+                    error: Some(err),
+                    processor_results: traces,
                 }),
             }
         }
