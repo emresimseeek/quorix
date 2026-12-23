@@ -2,18 +2,19 @@
 //! node needs to run them when they are due, and the documents of alerts and runs.
 
 use super::{
-    ActionExecutionResult, Alert, AlertState, AlertingEngine, CommitTarget, Evaluation, Finding,
-    MonitorRunReport, SearchRequest, TriggerFire, TriggerOutcome,
+    ActionExecutionResult, AggOutcome, Alert, AlertState, AlertingEngine, CommitTarget, Evaluation,
+    Finding, MonitorRunReport, SearchRequest, TriggerFire, TriggerOutcome,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::alerting::json::JsonValue;
 use crate::alerting::monitor::{
-    Monitor, MonitorType, TriggerCondition, build_context, evaluate_condition,
-    lookup_path,
+    Monitor, MonitorType, Trigger, TriggerCondition, build_context, evaluate_condition, lookup_path,
 };
-use crate::alerting::real::{DocQuery, MonitorInput, Schedule, TriggerKind, eval_selector, generated_id};
+use crate::alerting::real::{
+    DocQuery, MonitorInput, Schedule, TriggerKind, eval_selector, generated_id,
+};
 
 /// Alerts and findings kept in memory and in the durable state; the oldest finished ones go first.
 pub const MAX_ALERTS: usize = 5_000;
@@ -71,6 +72,40 @@ pub struct ScheduleEntry {
     pub anchor_ms: u64,
     /// Slot of the last scheduled run.
     pub last_slot_ms: Option<u64>,
+}
+
+/// The content of a bucket-level alert: the path of the buckets, their keys and the bucket.
+pub(super) fn agg_content(trigger: &Trigger, bucket: Option<&JsonValue>) -> JsonValue {
+    let mut content = JsonValue::object();
+    content.insert(
+        "parent_bucket_path",
+        JsonValue::string(
+            trigger
+                .bucket
+                .as_ref()
+                .map_or("", |spec| spec.parent_bucket_path.as_str()),
+        ),
+    );
+    let keys: Vec<JsonValue> = match bucket.and_then(|b| b.get("key")) {
+        Some(JsonValue::Object(map)) => map
+            .values()
+            .map(|value| JsonValue::string(scalar_text(value)))
+            .collect(),
+        Some(other) => vec![JsonValue::string(scalar_text(other))],
+        None => Vec::new(),
+    };
+    content.insert("bucket_keys", JsonValue::Array(keys));
+    if let Some(bucket) = bucket {
+        content.insert("bucket", bucket.clone());
+    }
+    content
+}
+
+fn scalar_text(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(text) => text.clone(),
+        other => other.to_json_string(),
+    }
 }
 
 fn ctx_root(ctx: &JsonValue) -> &JsonValue {
@@ -143,7 +178,10 @@ impl AlertingEngine {
                 } else {
                     workflow.last_updated_time_ms
                 },
-                last_slot_ms: state.runs.get(&workflow.id).and_then(|run| run.last_slot_ms),
+                last_slot_ms: state
+                    .runs
+                    .get(&workflow.id)
+                    .and_then(|run| run.last_slot_ms),
             });
         }
         entries
@@ -232,6 +270,7 @@ impl AlertingEngine {
             period_start_ms: eval.period_start_ms,
             period_end_ms: eval.period_end_ms,
             real: true,
+            action_runs: Vec::new(),
         };
         Some(report.to_real_json())
     }
@@ -266,8 +305,7 @@ impl AlertingEngine {
         if state.alerts.len() > MAX_ALERTS {
             let mut excess = state.alerts.len() - MAX_ALERTS;
             state.alerts.retain(|alert| {
-                if excess > 0
-                    && matches!(alert.state, AlertState::Completed | AlertState::Deleted)
+                if excess > 0 && matches!(alert.state, AlertState::Completed | AlertState::Deleted)
                 {
                     excess -= 1;
                     false
@@ -303,9 +341,9 @@ impl AlertingEngine {
             return self.evaluate_doc_level(monitor, queries, eval);
         }
         let response = match &real.input {
-            MonitorInput::ClusterMetrics { .. } => self
-                .backend
-                .cluster_metrics(&real.input, &monitor.creator),
+            MonitorInput::ClusterMetrics { .. } => {
+                self.backend.cluster_metrics(&real.input, &monitor.creator)
+            }
             _ => self.backend.search_raw(
                 &SearchRequest {
                     indices: monitor.indices.clone(),
@@ -343,6 +381,8 @@ impl AlertingEngine {
                 triggered: false,
                 keys: Vec::new(),
                 error: None,
+                agg: None,
+                document_level: false,
             };
             let source = match &trigger.condition {
                 TriggerCondition::PainlessExpression { source } => source.as_str(),
@@ -351,7 +391,11 @@ impl AlertingEngine {
             match (trigger.kind, &trigger.bucket) {
                 (TriggerKind::Bucket, Some(spec)) => {
                     let buckets = bucket_list(&results[0], &spec.parent_bucket_path);
-                    for bucket in buckets.into_iter().take(MAX_BUCKETS) {
+                    let mut agg = AggOutcome {
+                        parent_bucket_path: spec.parent_bucket_path.clone(),
+                        ..AggOutcome::default()
+                    };
+                    for (position, bucket) in buckets.into_iter().take(MAX_BUCKETS).enumerate() {
                         let mut params = JsonValue::object();
                         for (name, path) in &spec.buckets_path {
                             params.insert(name, bucket_value(bucket, path));
@@ -372,6 +416,9 @@ impl AlertingEngine {
                             Ok(true) => {
                                 let key = bucket_key(bucket);
                                 outcome.keys.push(key.clone());
+                                agg.indices.push(position);
+                                agg.contents
+                                    .push((key.clone(), agg_content(trigger, Some(bucket))));
                                 eval.fires.push(TriggerFire {
                                     trigger: trigger.clone(),
                                     bucket_key: Some(key),
@@ -389,6 +436,7 @@ impl AlertingEngine {
                         }
                     }
                     outcome.triggered = !outcome.keys.is_empty();
+                    outcome.agg = Some(agg);
                 }
                 _ => match self.run_condition(source, &base, None) {
                     Ok(true) => {
@@ -430,16 +478,17 @@ impl AlertingEngine {
             .get(&monitor.id)
             .map(|run| run.checkpoints.clone())
             .unwrap_or_default();
-        let run = match self
-            .backend
-            .doc_level(&monitor.indices, queries, &checkpoints, &monitor.creator)
-        {
-            Ok(run) => run,
-            Err(reason) => {
-                eval.error = Some(reason);
-                return eval;
-            }
-        };
+        let run =
+            match self
+                .backend
+                .doc_level(&monitor.indices, queries, &checkpoints, &monitor.creator)
+            {
+                Ok(run) => run,
+                Err(reason) => {
+                    eval.error = Some(reason);
+                    return eval;
+                }
+            };
         let now_ms = eval.period_end_ms;
         let mut findings = Vec::new();
         for found in &run.matches {
@@ -449,7 +498,10 @@ impl AlertingEngine {
                 .cloned()
                 .collect();
             findings.push(Finding {
-                id: generated_id(&format!("finding:{}:{}:{}:{now_ms}", monitor.id, found.index, found.id)),
+                id: generated_id(&format!(
+                    "finding:{}:{}:{}:{now_ms}",
+                    monitor.id, found.index, found.id
+                )),
                 monitor_id: monitor.id.clone(),
                 monitor_name: monitor.name.clone(),
                 index: found.index.clone(),
@@ -470,6 +522,8 @@ impl AlertingEngine {
                 triggered: false,
                 keys: Vec::new(),
                 error: None,
+                agg: None,
+                document_level: true,
             };
             for finding in &findings {
                 let selected = |key: &str, value: &str| {
@@ -483,7 +537,9 @@ impl AlertingEngine {
                 match eval_selector(source, "query", &selected) {
                     Ok(true) => {
                         let key = format!("{}|{}", finding.index, finding.doc_id);
-                        outcome.keys.push(format!("{}|{}", finding.doc_id, finding.index));
+                        outcome
+                            .keys
+                            .push(format!("{}|{}", finding.doc_id, finding.index));
                         let mut document = JsonValue::object();
                         document.insert("index", JsonValue::string(&finding.index));
                         document.insert("id", JsonValue::string(&finding.doc_id));
@@ -564,7 +620,9 @@ fn bucket_value(bucket: &JsonValue, path: &str) -> JsonValue {
         other => {
             let dotted = other.replace('>', ".");
             match lookup_path(bucket, &dotted) {
-                Some(JsonValue::Object(map)) => map.get("value").cloned().unwrap_or(JsonValue::Null),
+                Some(JsonValue::Object(map)) => {
+                    map.get("value").cloned().unwrap_or(JsonValue::Null)
+                }
                 Some(value) => value.clone(),
                 None => JsonValue::Null,
             }
@@ -574,11 +632,7 @@ fn bucket_value(bucket: &JsonValue, path: &str) -> JsonValue {
 
 fn bucket_key(bucket: &JsonValue) -> String {
     match bucket.get("key") {
-        Some(JsonValue::Object(map)) => map
-            .values()
-            .map(plain)
-            .collect::<Vec<_>>()
-            .join("#"),
+        Some(JsonValue::Object(map)) => map.values().map(plain).collect::<Vec<_>>().join("#"),
         Some(value) => plain(value),
         None => String::new(),
     }
@@ -647,12 +701,17 @@ impl Alert {
         obj.insert("state", JsonValue::string(self.state.as_str()));
         obj.insert(
             "error_message",
-            self.error.as_ref().map_or(JsonValue::Null, JsonValue::string),
+            self.error
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
         );
         let history = match &self.error {
             Some(error) => {
                 let mut entry = JsonValue::object();
-                entry.insert("timestamp", JsonValue::u64(self.end_time.unwrap_or(self.start_time)));
+                entry.insert(
+                    "timestamp",
+                    JsonValue::u64(self.end_time.unwrap_or(self.start_time)),
+                );
                 entry.insert("message", JsonValue::string(error));
                 vec![entry]
             }
@@ -660,10 +719,8 @@ impl Alert {
         };
         obj.insert("alert_history", JsonValue::Array(history));
         obj.insert("severity", JsonValue::string(self.severity.to_string()));
-        if let Some(key) = &self.bucket_key {
-            let mut agg = JsonValue::object();
-            agg.insert("bucket_key", JsonValue::string(key));
-            obj.insert("agg_alert_content", agg);
+        if let Some(content) = &self.agg_content {
+            obj.insert("agg_alert_content", content.clone());
         }
         let results: Vec<JsonValue> = self
             .action_execution_results
@@ -699,6 +756,7 @@ impl Finding {
             "related_doc_ids",
             JsonValue::Array(vec![JsonValue::string(&self.doc_id)]),
         );
+        finding.insert("correlated_doc_ids", JsonValue::Array(Vec::new()));
         finding.insert("monitor_id", JsonValue::string(&self.monitor_id));
         finding.insert("monitor_name", JsonValue::string(&self.monitor_name));
         finding.insert("index", JsonValue::string(&self.index));
@@ -724,9 +782,14 @@ impl Finding {
         document.insert("index", JsonValue::string(&self.index));
         document.insert("id", JsonValue::string(&self.doc_id));
         document.insert("found", JsonValue::Bool(true));
-        document.insert("document", JsonValue::string(self.document.to_json_string()));
-        finding.insert("document_list", JsonValue::Array(vec![document]));
-        finding
+        document.insert(
+            "document",
+            JsonValue::string(self.document.to_json_string()),
+        );
+        let mut item = JsonValue::object();
+        item.insert("finding", finding);
+        item.insert("document_list", JsonValue::Array(vec![document]));
+        item
     }
 }
 
@@ -739,29 +802,97 @@ impl MonitorRunReport {
         obj.insert("period_end", JsonValue::u64(self.period_end_ms));
         obj.insert(
             "error",
-            self.error.as_ref().map_or(JsonValue::Null, JsonValue::string),
+            self.error
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
         );
         let mut inputs = JsonValue::object();
-        inputs.insert("results", JsonValue::Array(self.raw_results.clone()));
+        let mut raw = self.raw_results.clone();
+        if let Some(JsonValue::Object(response)) = raw.first_mut()
+            && let Some(JsonValue::Object(aggregations)) = response.get_mut("aggregations")
+        {
+            for outcome in &self.outcomes {
+                if let Some(agg) = &outcome.agg {
+                    let mut selected = JsonValue::object();
+                    selected.insert(
+                        "parent_bucket_path",
+                        JsonValue::string(&agg.parent_bucket_path),
+                    );
+                    selected.insert(
+                        "bucket_indices",
+                        JsonValue::Array(
+                            agg.indices
+                                .iter()
+                                .map(|i| JsonValue::u64(*i as u64))
+                                .collect(),
+                        ),
+                    );
+                    aggregations.insert(outcome.id.clone(), selected);
+                }
+            }
+        }
+        inputs.insert("results", JsonValue::Array(raw));
         inputs.insert("ppl_query_results", JsonValue::Array(Vec::new()));
         inputs.insert("ppl_num_results", JsonValue::Null);
         inputs.insert(
             "error",
-            self.error.as_ref().map_or(JsonValue::Null, JsonValue::string),
+            self.error
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
         );
         obj.insert("input_results", inputs);
         let mut triggers = JsonValue::object();
         for outcome in &self.outcomes {
             let mut entry = JsonValue::object();
             entry.insert("name", JsonValue::string(&outcome.name));
-            entry.insert("triggered", JsonValue::Bool(outcome.triggered));
-            entry.insert("action_results", JsonValue::object());
-            entry.insert("ppl_query_results", JsonValue::Array(Vec::new()));
+            if let Some(agg) = &outcome.agg {
+                let mut buckets = JsonValue::object();
+                for (key, content) in &agg.contents {
+                    let mut item = JsonValue::object();
+                    item.insert("agg_alert_content", content.clone());
+                    buckets.insert(key.clone(), item);
+                }
+                entry.insert("agg_result_buckets", buckets);
+            } else if !outcome.document_level {
+                entry.insert("triggered", JsonValue::Bool(outcome.triggered));
+            }
+            let mut actions = JsonValue::object();
+            for run in self
+                .action_runs
+                .iter()
+                .filter(|run| run.trigger_id == outcome.id)
+            {
+                let mut item = JsonValue::object();
+                item.insert("id", JsonValue::string(&run.action_id));
+                item.insert("name", JsonValue::string(&run.action_name));
+                let mut output = JsonValue::object();
+                if let Some((subject, message)) = &run.output {
+                    output.insert("subject", JsonValue::string(subject));
+                    output.insert("message", JsonValue::string(message));
+                }
+                item.insert("output", output);
+                item.insert("throttled", JsonValue::Bool(run.throttled));
+                item.insert("executionTime", JsonValue::u64(run.executed_at_ms));
+                item.insert(
+                    "error",
+                    run.error
+                        .as_ref()
+                        .map_or(JsonValue::Null, JsonValue::string),
+                );
+                actions.insert(run.action_id.clone(), item);
+            }
+            entry.insert("action_results", actions);
+            if outcome.agg.is_none() && !outcome.document_level {
+                entry.insert("ppl_query_results", JsonValue::Array(Vec::new()));
+            }
             entry.insert(
                 "error",
-                outcome.error.as_ref().map_or(JsonValue::Null, JsonValue::string),
+                outcome
+                    .error
+                    .as_ref()
+                    .map_or(JsonValue::Null, JsonValue::string),
             );
-            if !outcome.keys.is_empty() {
+            if outcome.document_level {
                 entry.insert(
                     "triggeredDocs",
                     JsonValue::Array(outcome.keys.iter().map(JsonValue::string).collect()),

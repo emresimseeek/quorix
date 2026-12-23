@@ -145,7 +145,10 @@ pub(crate) fn is_leader(engine: &SingleNodeEngine) -> bool {
 
 /// The permissions a job runs with: those of its creator. A creator restored from durable state
 /// has lost the live handle of its permissions, so it is rebuilt from the current roles.
-pub(crate) fn job_security(engine: &SingleNodeEngine, creator: &SecurityContext) -> SecurityContext {
+pub(crate) fn job_security(
+    engine: &SingleNodeEngine,
+    creator: &SecurityContext,
+) -> SecurityContext {
     if creator.access.is_some() || creator.principal.username.is_empty() {
         return creator.clone();
     }
@@ -301,7 +304,10 @@ fn due_slot(hooks: &JobHooks, entry: &quorix_plugins::ScheduleEntry, now_ms: u64
                 return None;
             }
             let slot = entry.anchor_ms + periods * interval;
-            entry.last_slot_ms.is_none_or(|last| slot > last).then_some(slot)
+            entry
+                .last_slot_ms
+                .is_none_or(|last| slot > last)
+                .then_some(slot)
         }
         Schedule::Cron {
             expression,
@@ -472,7 +478,7 @@ impl quorix_plugins::NotificationSink for ChannelSink {
         match self.store.get(&payload.destination_id) {
             None => {
                 return Err(format!(
-                    "notification channel [{}] was not found",
+                    "Unable to find a Notification Channel or Destination config with id [{}]",
                     payload.destination_id
                 ));
             }
@@ -486,7 +492,10 @@ impl quorix_plugins::NotificationSink for ChannelSink {
         }
         let message = NotificationMessage::new(payload.subject, payload.message)
             .with_idempotency_key(payload.idempotency_key);
-        match self.dispatcher.deliver_now(&payload.destination_id, &message) {
+        match self
+            .dispatcher
+            .deliver_now(&payload.destination_id, &message)
+        {
             DeliveryOutcome::Delivered { .. } => Ok(()),
             DeliveryOutcome::DeadLettered(entry) => Err(entry.last_error),
         }
@@ -535,9 +544,10 @@ impl quorix_plugins::AlertingSearchBackend for LiveBackend {
                             index: hit.get_str("_index").unwrap_or_default().to_owned(),
                             id: hit.get_str("_id").unwrap_or_default().to_owned(),
                             score: hit.get("_score").and_then(|s| s.as_f64()).unwrap_or(0.0),
-                            source: hit.get("_source").cloned().unwrap_or(
-                                quorix_plugins::alerting::json::JsonValue::Null,
-                            ),
+                            source: hit
+                                .get("_source")
+                                .cloned()
+                                .unwrap_or(quorix_plugins::alerting::json::JsonValue::Null),
                         });
                     }
                 }
@@ -626,7 +636,8 @@ impl quorix_plugins::AlertingSearchBackend for LiveBackend {
                 .and_then(serde_json::Value::as_u64);
             let Some(next) = checkpoints.get(index).copied() else {
                 // First run: documents that exist now are not reported.
-                run.checkpoints.insert(index.clone(), upper.map_or(0, |u| u + 1));
+                run.checkpoints
+                    .insert(index.clone(), upper.map_or(0, |u| u + 1));
                 continue;
             };
             let Some(upper) = upper.filter(|upper| *upper >= next) else {
@@ -819,7 +830,9 @@ fn json_to_def(
             for (key, item) in map {
                 let key_def = arena.alloc_str(key).map_err(failed)?;
                 let converted = json_to_def(arena, item, depth + 1)?;
-                arena.map_insert(handle, key_def, converted).map_err(failed)?;
+                arena
+                    .map_insert(handle, key_def, converted)
+                    .map_err(failed)?;
             }
             Ok(target)
         }

@@ -32,7 +32,9 @@ impl Schedule {
     #[must_use]
     pub fn interval_ms(&self) -> u64 {
         match self {
-            Self::Period { interval, unit } => interval.saturating_mul(unit_ms(unit).unwrap_or(60_000)),
+            Self::Period { interval, unit } => {
+                interval.saturating_mul(unit_ms(unit).unwrap_or(60_000))
+            }
             Self::Cron { .. } => 60_000,
         }
     }
@@ -273,11 +275,7 @@ fn script_source(condition: &JsonValue) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_action(
-    item: &JsonValue,
-    seed: &str,
-    index: usize,
-) -> Result<(Action, JsonValue), String> {
+fn parse_action(item: &JsonValue, seed: &str, index: usize) -> Result<(Action, JsonValue), String> {
     if item.as_object().is_none() {
         return Err("action must be an object".to_owned());
     }
@@ -289,10 +287,10 @@ fn parse_action(
         .get_str("destination_id")
         .ok_or_else(|| "action destination_id is required".to_owned())?
         .to_owned();
-    let id = item
-        .get_str("id")
-        .filter(|id| !id.is_empty())
-        .map_or_else(|| generated_id(&format!("{seed}:action:{index}")), str::to_owned);
+    let id = item.get_str("id").filter(|id| !id.is_empty()).map_or_else(
+        || generated_id(&format!("{seed}:action:{index}")),
+        str::to_owned,
+    );
     let template = |key: &str| {
         item.get(key)
             .and_then(|value| value.get_str("source").or_else(|| value.as_str()))
@@ -302,12 +300,13 @@ fn parse_action(
         .ok_or_else(|| "action message_template is required".to_owned())?;
     let subject_template = template("subject_template").unwrap_or_default();
     let throttle_enabled = item.get_bool("throttle_enabled").unwrap_or(false);
-    let (throttle_value, throttle_unit) = item.get("throttle").map_or((0, "MINUTES".to_owned()), |t| {
-        (
-            t.get_u64("value").unwrap_or(0),
-            t.get_str("unit").unwrap_or("MINUTES").to_owned(),
-        )
-    });
+    let (throttle_value, throttle_unit) =
+        item.get("throttle").map_or((0, "MINUTES".to_owned()), |t| {
+            (
+                t.get_u64("value").unwrap_or(0),
+                t.get_str("unit").unwrap_or("MINUTES").to_owned(),
+            )
+        });
     if throttle_enabled && (throttle_value == 0 || unit_ms(&throttle_unit).is_none()) {
         return Err("action throttle needs a positive value and a unit".to_owned());
     }
@@ -625,10 +624,7 @@ pub fn render_monitor(
     if !username.is_empty() {
         let mut user = JsonValue::object();
         user.insert("name", JsonValue::string(username));
-        user.insert(
-            "backend_roles",
-            JsonValue::Array(Vec::new()),
-        );
+        user.insert("backend_roles", JsonValue::Array(Vec::new()));
         user.insert(
             "roles",
             JsonValue::Array(roles.iter().map(JsonValue::string).collect()),
@@ -640,7 +636,10 @@ pub fn render_monitor(
     let mut sources = JsonValue::object();
     for (key, value) in [
         ("query_index", ".opensearch-alerting-queries"),
-        ("findings_index", ".opensearch-alerting-finding-history-write"),
+        (
+            "findings_index",
+            ".opensearch-alerting-finding-history-write",
+        ),
         ("alerts_index", ".opendistro-alerting-alerts"),
         (
             "alerts_history_index",

@@ -1223,6 +1223,46 @@ impl AdEngine {
             .collect()
     }
 
+    /// The result as OpenSearch stores and returns it: features and entities carry their names.
+    #[must_use]
+    pub fn result_document(&self, record: &AnomalyResultRecord) -> AdJson {
+        let mut source = record.to_json();
+        source.insert("schema_version", AdJson::u64(5));
+        source.insert("execution_end_time", AdJson::u64(record.data_end_time_ms));
+        let Some(detector) = self.get_detector(&record.detector_id) else {
+            return source;
+        };
+        let named: Vec<AdJson> = detector
+            .features
+            .iter()
+            .filter(|feature| feature.feature_enabled)
+            .zip(&record.feature_values)
+            .map(|(feature, value)| {
+                let mut item = AdJson::object();
+                item.insert("feature_id", AdJson::string(&feature.feature_id));
+                item.insert("feature_name", AdJson::string(&feature.feature_name));
+                item.insert("data", AdJson::f64(*value));
+                item
+            })
+            .collect();
+        source.insert("feature_data", AdJson::Array(named));
+        if let Some(entity) = &record.entity {
+            let parts = detector
+                .category_field
+                .iter()
+                .zip(entity.split(','))
+                .map(|(name, value)| {
+                    let mut item = AdJson::object();
+                    item.insert("name", AdJson::string(name));
+                    item.insert("value", AdJson::string(value));
+                    item
+                })
+                .collect();
+            source.insert("entity", AdJson::Array(parts));
+        }
+        source
+    }
+
     /// Returns top anomalies for `detector_id` sorted descending by `anomaly_grade`.
     #[must_use]
     pub fn top_anomalies(&self, detector_id: &str, size: usize) -> Vec<AnomalyResultRecord> {

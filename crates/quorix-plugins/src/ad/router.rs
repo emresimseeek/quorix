@@ -511,18 +511,37 @@ impl AdPluginRouter {
             (true, false) => "INIT",
         };
         let tracked_bytes = self.engine.detector_tracked_bytes(detector_id).unwrap_or(0) as u64;
+        let wanted: Vec<&str> = types
+            .map(|list| list.split(',').map(str::trim).collect())
+            .unwrap_or_default();
+        let want = |name: &str| wanted.is_empty() || wanted.contains(&name);
         let mut resp = AdJson::object();
-        resp.insert("state", AdJson::string(state));
-        if let Some(error) = latest.and_then(|task| task.error) {
+        if want("state") {
+            resp.insert("state", AdJson::string(state));
+        }
+        if want("error")
+            && let Some(error) = latest.and_then(|task| task.error)
+        {
             resp.insert("error", AdJson::string(error));
         }
-        resp.insert(
-            "detector_type",
-            AdJson::string(det.detector_type().as_str()),
-        );
-        resp.insert("total_size_in_bytes", AdJson::u64(tracked_bytes));
-        if let Some(t) = types {
-            resp.insert("profile_types", AdJson::string(t));
+        if !wanted.is_empty() {
+            if wanted.contains(&"init_progress") && state == "INIT" {
+                let needed = 32_u64;
+                let mut progress = AdJson::object();
+                progress.insert("percentage", AdJson::string("0%"));
+                progress.insert(
+                    "estimated_minutes_left",
+                    AdJson::u64(needed * det.detection_interval_minutes.max(1)),
+                );
+                progress.insert("needed_shingles", AdJson::u64(needed));
+                resp.insert("init_progress", progress);
+            }
+            if wanted.contains(&"total_size_in_bytes") {
+                resp.insert("total_size_in_bytes", AdJson::u64(tracked_bytes));
+            }
+            if wanted.contains(&"shingle_size") {
+                resp.insert("shingle_size", AdJson::u64(det.shingle_size as u64));
+            }
         }
         json_response(200, &resp)
     }
@@ -543,7 +562,7 @@ impl AdPluginRouter {
             .map(|r| {
                 let mut hit = AdJson::object();
                 hit.insert("_index", AdJson::string(&r.result_index));
-                hit.insert("_source", r.to_json());
+                hit.insert("_source", self.engine.result_document(r));
                 hit
             })
             .collect();
@@ -572,7 +591,12 @@ impl AdPluginRouter {
         let mut resp = AdJson::object();
         resp.insert(
             "anomaly_results",
-            AdJson::Array(anomalies.iter().map(|r| r.to_json()).collect()),
+            AdJson::Array(
+                anomalies
+                    .iter()
+                    .map(|r| self.engine.result_document(r))
+                    .collect(),
+            ),
         );
         json_response(200, &resp)
     }

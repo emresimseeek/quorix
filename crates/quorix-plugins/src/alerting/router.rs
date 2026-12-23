@@ -672,7 +672,12 @@ impl AlertingPluginRouter {
         let mut obj = JsonValue::object();
         let requested = alert_ids.clone().unwrap_or_default();
         let ids = |alerts: &[super::engine::Alert]| -> JsonValue {
-            JsonValue::Array(alerts.iter().map(|alert| JsonValue::string(&alert.id)).collect())
+            JsonValue::Array(
+                alerts
+                    .iter()
+                    .map(|alert| JsonValue::string(&alert.id))
+                    .collect(),
+            )
         };
         obj.insert("success", ids(&acknowledged));
         let failed: Vec<JsonValue> = requested
@@ -708,7 +713,11 @@ impl AlertingPluginRouter {
 
     fn handle_list_monitor_alerts(&self, req: &PluginRequest) -> PluginResponse {
         let monitor_id = req.query.get("monitor_id").map(String::as_str);
-        let state = match req.query.get("state").filter(|raw| !raw.eq_ignore_ascii_case("ALL")) {
+        let state = match req
+            .query
+            .get("state")
+            .filter(|raw| !raw.eq_ignore_ascii_case("ALL"))
+        {
             Some(raw) => match AlertState::parse(raw) {
                 Some(state) => Some(state),
                 None => {
@@ -727,7 +736,11 @@ impl AlertingPluginRouter {
 
     fn handle_list_workflow_alerts(&self, req: &PluginRequest) -> PluginResponse {
         let workflow_id = req.query.get("workflow_id").map(String::as_str);
-        let state = match req.query.get("state").filter(|raw| !raw.eq_ignore_ascii_case("ALL")) {
+        let state = match req
+            .query
+            .get("state")
+            .filter(|raw| !raw.eq_ignore_ascii_case("ALL"))
+        {
             Some(raw) => match AlertState::parse(raw) {
                 Some(state) => Some(state),
                 None => {
@@ -758,7 +771,11 @@ impl AlertingPluginRouter {
                     .and_then(|t| t.get_str("monitor_id"))
             });
         if req.body.is_empty() {
-            let monitor_id = req.query.get("monitorId").map(String::as_str).or(monitor_id);
+            let monitor_id = req
+                .query
+                .get("monitorId")
+                .map(String::as_str)
+                .or(monitor_id);
             let finding_id = req.query.get("findingId").map(String::as_str);
             let mut findings = self.engine.list_findings(monitor_id);
             findings.retain(|finding| finding_id.is_none_or(|id| finding.id == id));
@@ -779,12 +796,7 @@ impl AlertingPluginRouter {
                 .rev()
                 .skip(start)
                 .take(size)
-                .map(|finding| {
-                    let mut entry = JsonValue::object();
-                    entry.insert("id", JsonValue::string(&finding.id));
-                    entry.insert("finding", finding.to_real_json());
-                    entry
-                })
+                .map(|finding| finding.to_real_json())
                 .collect();
             let mut body = JsonValue::object();
             body.insert("total_findings", JsonValue::u64(total as u64));

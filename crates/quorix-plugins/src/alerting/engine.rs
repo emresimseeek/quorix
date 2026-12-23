@@ -12,11 +12,11 @@ use quorix_common::{NodeId, QuorixClock, QuorixError, QuorixResult, SystemClock}
 
 use super::backend::{AlertingSearchBackend, InMemoryAlertingBackend, SearchRequest, SearchResult};
 use super::json::JsonValue;
-use super::real::{DocQuery, TriggerKind};
 use super::monitor::{
     CompositeCondition, Monitor, MonitorType, Trigger, TriggerCondition, TriggerMetric, Workflow,
     build_context, evaluate_condition, render_mustache,
 };
+use super::real::{DocQuery, TriggerKind};
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore, SlotFenceGuard};
 
 mod real_eval;
@@ -196,6 +196,8 @@ pub struct Alert {
     pub monitor_version: u64,
     /// Identifiers of the documents that caused the alert.
     pub related_doc_ids: Vec<String>,
+    /// The bucket that caused a bucket-level alert, as OpenSearch shows it.
+    pub agg_content: Option<JsonValue>,
 }
 
 impl Alert {
@@ -578,6 +580,27 @@ pub struct MonitorRunReport {
     pub period_end_ms: u64,
     /// Whether the monitor was written in the format of OpenSearch.
     pub real: bool,
+    /// What each action came to in this run.
+    pub action_runs: Vec<ActionRun>,
+}
+
+/// What one action came to in a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionRun {
+    /// Trigger the action belongs to.
+    pub trigger_id: String,
+    /// Action identifier.
+    pub action_id: String,
+    /// Action name.
+    pub action_name: String,
+    /// Rendered subject and message when the action was sent.
+    pub output: Option<(String, String)>,
+    /// Whether throttling suppressed the action.
+    pub throttled: bool,
+    /// Time of the attempt in Unix epoch milliseconds.
+    pub executed_at_ms: u64,
+    /// Why the action failed.
+    pub error: Option<String>,
 }
 
 impl MonitorRunReport {
@@ -632,6 +655,7 @@ impl MonitorRunReport {
 
 /// Outcome of a CAS-fenced monitor run.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MonitorRunOutcome {
     /// Slot fence acquired and the monitor ran exactly once.
     Fenced {
@@ -659,6 +683,7 @@ impl MonitorRunOutcome {
 
 /// Outcome of a CAS-fenced workflow run.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum WorkflowRunOutcome {
     /// Slot fence acquired and the workflow ran exactly once.
     Fenced {
@@ -720,6 +745,21 @@ pub struct TriggerOutcome {
     pub keys: Vec<String>,
     /// Reason the condition could not be evaluated.
     pub error: Option<String>,
+    /// The buckets that triggered, for a bucket-level trigger.
+    pub agg: Option<AggOutcome>,
+    /// Whether the trigger belongs to a document-level monitor.
+    pub document_level: bool,
+}
+
+/// The buckets that a bucket-level trigger selected.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AggOutcome {
+    /// Path of the buckets in the aggregations.
+    pub parent_bucket_path: String,
+    /// Positions of the selected buckets.
+    pub indices: Vec<usize>,
+    /// Key and content of each selected bucket.
+    pub contents: Vec<(String, JsonValue)>,
 }
 
 struct NotificationJob {
@@ -933,7 +973,10 @@ impl AlertingEngine {
             None if !monitor.id.trim().is_empty() => monitor.id.clone(),
             None if monitor.real.is_some() => {
                 state.next_id = state.next_id.saturating_add(1);
-                super::real::generated_id(&format!("monitor:{}:{now}:{}", monitor.name, state.next_id))
+                super::real::generated_id(&format!(
+                    "monitor:{}:{now}:{}",
+                    monitor.name, state.next_id
+                ))
             }
             None => state.allocate_id("monitor"),
         };
@@ -1070,7 +1113,10 @@ impl AlertingEngine {
             None if !workflow.id.trim().is_empty() => workflow.id.clone(),
             None if workflow.real_body.is_some() => {
                 state.next_id = state.next_id.saturating_add(1);
-                super::real::generated_id(&format!("workflow:{}:{now}:{}", workflow.name, state.next_id))
+                super::real::generated_id(&format!(
+                    "workflow:{}:{now}:{}",
+                    workflow.name, state.next_id
+                ))
             }
             None => state.allocate_id("workflow"),
         };
@@ -1316,7 +1362,7 @@ impl AlertingEngine {
             .alerts
             .iter()
             .filter(|alert| {
-                alert.workflow_id.is_none()
+                (alert.workflow_id.is_none() || alert.real)
                     && monitor_id.is_none_or(|id| alert.monitor_id == id)
                     && state_filter.is_none_or(|filter| alert.state == filter)
             })
@@ -1450,10 +1496,9 @@ impl AlertingEngine {
             workflow_name: None,
             creator_username: Some(monitor.creator.principal.username.as_str()),
             version: monitor.seq_no + 1,
-            keep_unfired: monitor
-                .real
-                .as_ref()
-                .is_some_and(|real| matches!(real.input, super::real::MonitorInput::DocLevel { .. })),
+            keep_unfired: monitor.real.as_ref().is_some_and(|real| {
+                matches!(real.input, super::real::MonitorInput::DocLevel { .. })
+            }),
             real: monitor.real.is_some(),
             runs_key: &monitor.id,
         };
@@ -1566,7 +1611,7 @@ impl AlertingEngine {
                 error: Some("composite monitor recursion depth exceeded".to_owned()),
                 period_start_ms,
                 period_end_ms,
-            ..Default::default()
+                ..Default::default()
             };
         }
         if monitor.real.is_some() && monitor.monitor_type != MonitorType::Composite {
@@ -1603,7 +1648,7 @@ impl AlertingEngine {
                 error: Some(error),
                 period_start_ms,
                 period_end_ms,
-            ..Default::default()
+                ..Default::default()
             };
         }
         let result_json = result.to_json();
@@ -1751,7 +1796,7 @@ impl AlertingEngine {
                 error: Some("composite entity requires delegate monitors".to_owned()),
                 period_start_ms,
                 period_end_ms,
-            ..Default::default()
+                ..Default::default()
             };
         }
         let delegates: Vec<Option<Monitor>> = {
@@ -1775,7 +1820,7 @@ impl AlertingEngine {
                     error: Some(format!("delegate monitor [{delegate_id}] not found")),
                     period_start_ms,
                     period_end_ms,
-            ..Default::default()
+                    ..Default::default()
                 };
             };
             let eval = self.evaluate_monitor(&delegate, period_end_ms, depth + 1);
@@ -1787,7 +1832,7 @@ impl AlertingEngine {
                     error: Some(error),
                     period_start_ms,
                     period_end_ms,
-            ..Default::default()
+                    ..Default::default()
                 };
             }
             fired_flags.push(!eval.fires.is_empty());
@@ -1813,6 +1858,7 @@ impl AlertingEngine {
         let findings_count = findings.len() as u64;
         let finding_ids: Vec<String> = findings.iter().map(|finding| finding.id.clone()).collect();
         let mut fires = Vec::new();
+        let mut outcomes = Vec::new();
         {
             for trigger in triggers {
                 if trigger.kind == TriggerKind::Chained {
@@ -1820,8 +1866,19 @@ impl AlertingEngine {
                         TriggerCondition::PainlessExpression { source } => source.as_str(),
                         TriggerCondition::Threshold { .. } => "",
                     };
-                    let selected = |key: &str, value: &str| key == "id" && fired_ids.contains(value);
-                    match super::real::eval_selector(source, "monitor", &selected) {
+                    let selected =
+                        |key: &str, value: &str| key == "id" && fired_ids.contains(value);
+                    let selector = super::real::eval_selector(source, "monitor", &selected);
+                    outcomes.push(TriggerOutcome {
+                        id: trigger.id.clone(),
+                        name: trigger.name.clone(),
+                        triggered: matches!(selector, Ok(true)),
+                        keys: Vec::new(),
+                        error: selector.as_ref().err().cloned(),
+                        agg: None,
+                        document_level: false,
+                    });
+                    match selector {
                         Ok(true) => fires.push(TriggerFire {
                             trigger: trigger.clone(),
                             bucket_key: None,
@@ -1886,6 +1943,7 @@ impl AlertingEngine {
             period_start_ms,
             period_end_ms,
             raw_results,
+            outcomes,
             ..Default::default()
         }
     }
@@ -1942,6 +2000,7 @@ impl AlertingEngine {
             period_start_ms: eval.period_start_ms,
             period_end_ms: eval.period_end_ms,
             real: target.real,
+            action_runs: Vec::new(),
         };
 
         if let Some(error) = &eval.error {
@@ -1957,6 +2016,47 @@ impl AlertingEngine {
                     alert.error = Some(error.clone());
                     report.alerts_error += 1;
                 }
+            }
+            // A monitor in the format of OpenSearch shows a failed run as an alert in error.
+            for trigger in triggers.iter().filter(|trigger| trigger.raw.is_some()) {
+                let known = state.alerts.iter().any(|alert| {
+                    alert_target_matches(alert, target)
+                        && alert.trigger_id == trigger.id
+                        && alert.state == AlertState::Error
+                });
+                if known {
+                    continue;
+                }
+                state.next_alert_seq = state.next_alert_seq.saturating_add(1);
+                let id = super::real::generated_id(&format!(
+                    "alert:{}:{}:{}",
+                    state.next_alert_seq, target.id, now_ms
+                ));
+                state.alerts.push(Alert {
+                    id,
+                    monitor_id: target.id.to_owned(),
+                    monitor_name: target.name.to_owned(),
+                    workflow_id: target.workflow_id.map(str::to_owned),
+                    workflow_name: target.workflow_name.map(str::to_owned),
+                    trigger_id: trigger.id.clone(),
+                    trigger_name: trigger.name.clone(),
+                    bucket_key: None,
+                    state: AlertState::Error,
+                    severity: trigger.severity,
+                    start_time: now_ms,
+                    last_notification_time: None,
+                    acknowledged_time: None,
+                    end_time: None,
+                    error: Some(error.clone()),
+                    action_execution_results: Vec::new(),
+                    creator_username: target.creator_username.map(str::to_owned),
+                    finding_ids: Vec::new(),
+                    real: true,
+                    monitor_version: target.version,
+                    related_doc_ids: Vec::new(),
+                    agg_content: None,
+                });
+                report.alerts_error += 1;
             }
             return report;
         }
@@ -2066,6 +2166,8 @@ impl AlertingEngine {
                             real: trigger.raw.is_some(),
                             monitor_version: target.version,
                             related_doc_ids: fire.related_doc_ids.clone(),
+                            agg_content: (trigger.raw.is_some() && fire.bucket.is_some())
+                                .then(|| real_eval::agg_content(trigger, fire.bucket.as_ref())),
                         };
                         state.alerts.push(alert);
                         report.alerts_created += 1;
@@ -2093,10 +2195,14 @@ impl AlertingEngine {
                     Some(&alert_json),
                 );
                 if trigger.raw.is_some() {
-                    real_eval::extend_context(&mut context, &alert_json, report.alerts_created > created_before);
+                    real_eval::extend_context(
+                        &mut context,
+                        &alert_json,
+                        report.alerts_created > created_before,
+                    );
                 }
-                let silenced =
-                    trigger.raw.is_some() && state.alerts[alert_index].state == AlertState::Acknowledged;
+                let silenced = trigger.raw.is_some()
+                    && state.alerts[alert_index].state == AlertState::Acknowledged;
                 for action in &trigger.actions {
                     if silenced {
                         break;
@@ -2113,6 +2219,15 @@ impl AlertingEngine {
                         && last.is_some_and(|last_ms| now_ms.saturating_sub(last_ms) < window);
                     if throttled {
                         report.notifications_suppressed += 1;
+                        report.action_runs.push(ActionRun {
+                            trigger_id: trigger.id.clone(),
+                            action_id: action.id.clone(),
+                            action_name: action.name.clone(),
+                            output: None,
+                            throttled: true,
+                            executed_at_ms: now_ms,
+                            error: None,
+                        });
                         state.alerts[alert_index].record_result(ActionExecutionResult {
                             action_id: action.id.clone(),
                             action_name: action.name.clone(),
@@ -2163,6 +2278,17 @@ impl AlertingEngine {
 
         for job in notification_jobs {
             let outcome = self.sink.send(job.payload.clone());
+            report.action_runs.push(ActionRun {
+                trigger_id: job.payload.trigger_id.clone(),
+                action_id: job.action_id.clone(),
+                action_name: job.action_name.clone(),
+                output: outcome
+                    .is_ok()
+                    .then(|| (job.payload.subject.clone(), job.payload.message.clone())),
+                throttled: false,
+                executed_at_ms: now_ms,
+                error: outcome.as_ref().err().cloned(),
+            });
             let result = match outcome {
                 Ok(()) => {
                     report.notifications_sent += 1;
@@ -2175,7 +2301,7 @@ impl AlertingEngine {
                         success: true,
                         error: None,
                         executed_at_ms: now_ms,
-                    throttled_count: 0,
+                        throttled_count: 0,
                     }
                 }
                 Err(error) => ActionExecutionResult {

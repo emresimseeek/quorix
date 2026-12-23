@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use quorix_common::SecurityContext;
 
 use super::json::{JsonValue, parse_json};
-use super::real::{BucketSpec, RealMonitor, Schedule, TriggerKind, parse_monitor, parse_trigger, render_monitor};
+use super::real::{
+    BucketSpec, RealMonitor, Schedule, TriggerKind, parse_monitor, parse_trigger, render_monitor,
+};
 
 /// Default schedule interval used when a monitor omits an explicit schedule.
 pub const DEFAULT_SCHEDULE_INTERVAL_MS: u64 = 60_000;
@@ -33,7 +35,7 @@ impl MonitorType {
         match self {
             Self::QueryLevel => "query_level_monitor",
             Self::BucketLevel => "bucket_level_monitor",
-            Self::DocumentLevel => "document_level_monitor",
+            Self::DocumentLevel => "doc_level_monitor",
             Self::Composite => "composite_monitor",
         }
     }
@@ -44,7 +46,9 @@ impl MonitorType {
         match value.trim().to_ascii_lowercase().as_str() {
             "query_level_monitor" | "query_level" | "query" => Some(Self::QueryLevel),
             "bucket_level_monitor" | "bucket_level" | "bucket" => Some(Self::BucketLevel),
-            "document_level_monitor" | "document_level" | "document" => Some(Self::DocumentLevel),
+            "doc_level_monitor" | "document_level_monitor" | "document_level" | "document" => {
+                Some(Self::DocumentLevel)
+            }
             "composite_monitor" | "composite" | "workflow" => Some(Self::Composite),
             _ => None,
         }
@@ -811,7 +815,14 @@ impl Workflow {
                     JsonValue::Null
                 },
             );
-            body.insert("last_update_time", JsonValue::u64(self.last_updated_time_ms));
+            body.insert(
+                "last_update_time",
+                JsonValue::u64(self.last_updated_time_ms),
+            );
+            body.insert("owner", JsonValue::string("alerting"));
+            if body.get("audit_delegate_monitor_alerts").is_none() {
+                body.insert("audit_delegate_monitor_alerts", JsonValue::Bool(true));
+            }
             return body;
         }
         let mut obj = JsonValue::object();

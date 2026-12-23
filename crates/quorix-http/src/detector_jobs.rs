@@ -207,10 +207,12 @@ fn process_window(
     } else {
         Value::Object(aggs)
     };
-    let sec = detector.creator.as_ref().map_or_else(
-        quorix_common::SecurityContext::unrestricted,
-        |creator| crate::alerting_jobs::job_security(engine, creator),
-    );
+    let sec = detector
+        .creator
+        .as_ref()
+        .map_or_else(quorix_common::SecurityContext::unrestricted, |creator| {
+            crate::alerting_jobs::job_security(engine, creator)
+        });
     let response = crate::alerting_jobs::search_value(
         engine,
         &detector.indices.join(","),
@@ -220,14 +222,21 @@ fn process_window(
     let aggregations = response.get("aggregations").cloned().unwrap_or(Value::Null);
     let mut first_error = None;
     let mut score = |entity: Option<String>, scope: &Value| {
-        let values: Vec<Option<f64>> = names.iter().map(|name| aggregate_value(scope.get(name))).collect();
+        let values: Vec<Option<f64>> = names
+            .iter()
+            .map(|name| aggregate_value(scope.get(name)))
+            .collect();
         if values.iter().all(Option::is_none) {
             return;
         }
         let values: Vec<f64> = values.into_iter().map(|v| v.unwrap_or(0.0)).collect();
-        if let Err(error) =
-            ad.ingest_window(&detector.detector_id, entity.as_deref(), start_ms, end_ms, &values)
-        {
+        if let Err(error) = ad.ingest_window(
+            &detector.detector_id,
+            entity.as_deref(),
+            start_ms,
+            end_ms,
+            &values,
+        ) {
             first_error.get_or_insert(error);
         }
     };
@@ -291,8 +300,10 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
         let Some(engine) = self.hooks.upgrade().and_then(|hooks| hooks.engine()) else {
             return;
         };
-        let mut source = record.to_json();
-        source.insert("schema_version", quorix_plugins::AdJson::u64(5));
+        let Some(ad) = self.hooks.upgrade().and_then(|hooks| hooks.ad().cloned()) else {
+            return;
+        };
+        let source = ad.result_document(record);
         let _ = engine.index_doc(
             &record.result_index,
             None,
@@ -321,14 +332,21 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
         });
         let sec = quorix_common::SecurityContext::unrestricted();
         let response =
-            crate::alerting_jobs::search_value(&engine, expression, &body.to_string(), &sec).ok()?;
+            crate::alerting_jobs::search_value(&engine, expression, &body.to_string(), &sec)
+                .ok()?;
         let hits = response.pointer("/hits/hits")?.as_array()?;
-        let number = |source: &Value, key: &str| source.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let number =
+            |source: &Value, key: &str| source.get(key).and_then(Value::as_u64).unwrap_or(0);
         let floats = |source: &Value, key: &str| -> Vec<f64> {
             source
                 .get(key)
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_f64).collect())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("data").unwrap_or(item).as_f64())
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let mut records = Vec::with_capacity(hits.len());
@@ -340,10 +358,13 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
                     .get("task_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                entity: source
-                    .pointer("/entity/0/value")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                entity: source.get("entity").and_then(Value::as_array).map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| part.get("value").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }),
                 result_index: hit
                     .get("_index")
                     .and_then(Value::as_str)
@@ -351,9 +372,18 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
                     .to_owned(),
                 data_start_time_ms: number(source, "data_start_time"),
                 data_end_time_ms: number(source, "data_end_time"),
-                anomaly_score: source.get("anomaly_score").and_then(Value::as_f64).unwrap_or(0.0),
-                anomaly_grade: source.get("anomaly_grade").and_then(Value::as_f64).unwrap_or(0.0),
-                confidence: source.get("confidence").and_then(Value::as_f64).unwrap_or(0.0),
+                anomaly_score: source
+                    .get("anomaly_score")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                anomaly_grade: source
+                    .get("anomaly_grade")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                confidence: source
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
                 feature_values: floats(source, "feature_data"),
                 expected_values: floats(source, "expected_values"),
                 attribution: floats(source, "attribution"),

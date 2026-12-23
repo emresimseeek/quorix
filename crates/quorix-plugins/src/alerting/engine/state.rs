@@ -38,7 +38,6 @@ fn resource_from_json(entry: &JsonValue) -> Result<StoredResource, String> {
     })
 }
 
-
 fn opt_u64(value: Option<u64>) -> JsonValue {
     value.map_or(JsonValue::Null, JsonValue::u64)
 }
@@ -70,7 +69,10 @@ fn result_from_json(entry: &JsonValue) -> ActionExecutionResult {
     ActionExecutionResult {
         action_id: entry.get_str("action_id").unwrap_or_default().to_owned(),
         action_name: entry.get_str("action_name").unwrap_or_default().to_owned(),
-        destination_id: entry.get_str("destination_id").unwrap_or_default().to_owned(),
+        destination_id: entry
+            .get_str("destination_id")
+            .unwrap_or_default()
+            .to_owned(),
         idempotency_key: entry.get_str("idempotency_key").map(str::to_owned),
         throttled: entry.get_bool("throttled").unwrap_or(false),
         success: entry.get_bool("success").unwrap_or(false),
@@ -84,11 +86,20 @@ fn alert_json(alert: &Alert) -> JsonValue {
     let mut obj = alert.to_json();
     obj.insert(
         "action_execution_results",
-        JsonValue::Array(alert.action_execution_results.iter().map(result_json).collect()),
+        JsonValue::Array(
+            alert
+                .action_execution_results
+                .iter()
+                .map(result_json)
+                .collect(),
+        ),
     );
     obj.insert("real", JsonValue::Bool(alert.real));
     obj.insert("monitor_version", JsonValue::u64(alert.monitor_version));
     obj.insert("related_doc_ids", strings(&alert.related_doc_ids));
+    if let Some(content) = &alert.agg_content {
+        obj.insert("agg_content", content.clone());
+    }
     obj
 }
 
@@ -128,6 +139,7 @@ fn alert_from_json(entry: &JsonValue) -> Result<Alert, String> {
         real: entry.get_bool("real").unwrap_or(false),
         monitor_version: entry.get_u64("monitor_version").unwrap_or(1),
         related_doc_ids: string_list(entry.get("related_doc_ids")),
+        agg_content: entry.get("agg_content").cloned(),
     })
 }
 
@@ -162,7 +174,10 @@ fn finding_from_json(entry: &JsonValue) -> Result<Finding, String> {
         monitor_name: text("monitor_name")?,
         index: text("index")?,
         doc_id: text("doc_id")?,
-        document: entry.get("document").cloned().unwrap_or_else(JsonValue::object),
+        document: entry
+            .get("document")
+            .cloned()
+            .unwrap_or_else(JsonValue::object),
         timestamp_ms: entry.get_u64("timestamp").unwrap_or(0),
         queries: entry
             .get("queries")
@@ -408,7 +423,10 @@ impl AlertingEngine {
             .filter_map(|item| {
                 let parts = item.as_array()?;
                 Some((
-                    (parts.first()?.as_str()?.to_owned(), parts.get(1)?.as_str()?.to_owned()),
+                    (
+                        parts.first()?.as_str()?.to_owned(),
+                        parts.get(1)?.as_str()?.to_owned(),
+                    ),
                     parts.get(2)?.as_u64()?,
                 ))
             })

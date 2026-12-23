@@ -84,12 +84,13 @@ pub use notifications::{
 
 #[cfg(feature = "plugin-ad")]
 pub use ad::{
-    AD_API_OPERATIONS, AdEngine, AdJson, AdResultStore, RealtimeJob, AdPluginRouter, AdStats, AdTask, AnomalyDetector,
-    AnomalyResult, AnomalyResultRecord, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
+    AD_API_OPERATIONS, AdEngine, AdJson, AdPluginRouter, AdResultStore, AdStats, AdTask,
+    AnomalyDetector, AnomalyResult, AnomalyResultRecord, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
     DEFAULT_MAX_HOT_ENTITIES, DEFAULT_MAX_STORED_RESULTS, DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES,
     DEFAULT_NUM_TREES, DEFAULT_SAMPLE_SIZE, DEFAULT_SHINGLE_SIZE, DetectionDateRange, DetectorType,
     FeatureAttribute, ImputationMethod, MultiEntityCache, RandomCutForest, RcfConfig, RctNode,
-    RctTree, SplitMix64, TaskState, detector_job_id, parse_detector_json, validate_detector,
+    RctTree, RealtimeJob, SplitMix64, TaskState, detector_job_id, parse_detector_json,
+    validate_detector,
 };
 
 #[cfg(feature = "plugin-ltr")]
