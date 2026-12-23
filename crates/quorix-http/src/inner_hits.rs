@@ -542,7 +542,8 @@ impl SingleNodeEngine {
                 continue;
             };
             let mapping = shard.mapping_snapshot.load();
-            let rewritten = rewrite_query_for_index(query, &mapping)?;
+            let mut rewritten = rewrite_query_for_index(query, &mapping)?;
+            self.rewrite_index_field(scope, target, &mut rewritten, sec)?;
             let defs = extract_inner_hit_defs(&rewritten)?;
             let run = Run {
                 engine: self,

@@ -203,13 +203,15 @@ pub fn expand_query_string_fields(
                 }
             }
         } else {
-            let present = segments.iter().any(|seg| {
-                seg.field_id_by_name(&parsed.pattern, sec).is_some()
-                    || seg
-                        .constant_keywords(sec)
-                        .iter()
-                        .any(|(name, _)| *name == parsed.pattern)
-            });
+            // `_index` is a field of every document, answered per index.
+            let present = parsed.pattern == "_index"
+                || segments.iter().any(|seg| {
+                    seg.field_id_by_name(&parsed.pattern, sec).is_some()
+                        || seg
+                            .constant_keywords(sec)
+                            .iter()
+                            .any(|(name, _)| *name == parsed.pattern)
+                });
             if present {
                 insert_field(parsed.pattern, parsed.boost);
             }
@@ -408,9 +410,10 @@ pub fn parse_query_string(
     let visible_aliases = named_fields(&lex_query_string(&q.query)?)
         .filter(|name| {
             !visible_fields.iter().any(|field| field == name)
-                && segments
-                    .iter()
-                    .any(|segment| segment.field_id_by_name(name, sec).is_some())
+                && (*name == "_index"
+                    || segments
+                        .iter()
+                        .any(|segment| segment.field_id_by_name(name, sec).is_some()))
         })
         .map(str::to_owned)
         .collect();

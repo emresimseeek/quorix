@@ -70,6 +70,7 @@ use crate::replication::{
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_document_dedup};
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
 
+mod index_field;
 mod recovery;
 mod replica;
 #[cfg(test)]
@@ -9414,11 +9415,13 @@ impl SingleNodeEngine {
         self.apply_slice_shards(name, &mut req.query);
         crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
+        self.rewrite_index_field(scope, position, &mut req.query, sec)?;
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;
         }
         for clause in &mut req.rescore {
             clause.query = rewrite_query_for_index(&clause.query, &mapping)?;
+            self.rewrite_index_field(scope, position, &mut clause.query, sec)?;
         }
         if let Some((_, boost)) = request.index_boosts.iter().find(|(index, _)| index == name)
             && !matches!(req.query, Query::Hybrid(_))
@@ -9583,13 +9586,16 @@ impl SingleNodeEngine {
         {
             let started = Instant::now();
             let breakers = self.breaker_registry();
-            let scaled_tree = match shards.first() {
+            let mut scaled_tree = match shards.first() {
                 Some(shard) => Some(rewrite_agg_tree_scaled(
                     tree,
                     &shard.mapping_snapshot.load(),
                 )?),
                 None => None,
             };
+            if let Some(scaled) = scaled_tree.as_mut() {
+                self.rewrite_index_field_in_aggs(scope, scaled, sec)?;
+            }
             let tree = scaled_tree.as_ref().unwrap_or(tree);
             let needs_scores = agg_tree_needs_scores(tree);
 
@@ -9606,6 +9612,7 @@ impl SingleNodeEngine {
                     let mapping = shard.mapping_snapshot.load();
                     q = self.resolve_terms_lookups(&q, sec)?;
                     q = rewrite_query_for_index(&q, &mapping)?;
+                    self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
@@ -9753,13 +9760,16 @@ impl SingleNodeEngine {
             && !tree.is_empty()
         {
             let breakers = self.breaker_registry();
-            let scaled_tree = match shards.first() {
+            let mut scaled_tree = match shards.first() {
                 Some(shard) => Some(rewrite_agg_tree_scaled(
                     tree,
                     &shard.mapping_snapshot.load(),
                 )?),
                 None => None,
             };
+            if let Some(scaled) = scaled_tree.as_mut() {
+                self.rewrite_index_field_in_aggs(scope, scaled, sec)?;
+            }
             let tree = scaled_tree.as_ref().unwrap_or(tree);
             let needs_scores = agg_tree_needs_scores(tree);
 
@@ -9810,6 +9820,7 @@ impl SingleNodeEngine {
                     let mapping = shard.mapping_snapshot.load();
                     q = self.resolve_terms_lookups(&q, sec)?;
                     q = rewrite_query_for_index(&q, &mapping)?;
+                    self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
@@ -10071,6 +10082,7 @@ impl SingleNodeEngine {
                 let mapping = shard.mapping_snapshot.load();
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
+                self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
             }
             q = self.rewrite_neural_for_search(&q, false)?;
             per_target_queries.push(q);
@@ -10138,7 +10150,8 @@ impl SingleNodeEngine {
                 .collect();
             for (name, query) in named_queries {
                 let query = self.resolve_terms_lookups(query, sec)?;
-                let query = rewrite_query_for_index(&query, &mapping)?;
+                let mut query = rewrite_query_for_index(&query, &mapping)?;
+                self.rewrite_index_field(scope, target, &mut query, sec)?;
                 let query = self.rewrite_neural_for_search(&query, false)?;
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
@@ -10657,6 +10670,28 @@ impl SingleNodeEngine {
                         crate::sort_unmapped::check_unmapped_type(type_name)?;
                         continue;
                     }
+                    if mapped.is_some()
+                        && let Some(nested) = &spec.nested
+                    {
+                        let is_nested = targets.iter().any(|idx| {
+                            self.shard(idx).is_ok_and(|shard| {
+                                Self::lock(&shard)
+                                    .metadata
+                                    .mapping
+                                    .get_field_path(&nested.path)
+                                    .is_some_and(|f| f.field_type == FieldType::Nested)
+                            })
+                        });
+                        if !is_nested {
+                            return Err(QuorixError::QueryShard {
+                                reason: format!(
+                                    "[nested] failed to find nested object under path [{}]",
+                                    nested.path
+                                ),
+                                cause: None,
+                            });
+                        }
+                    }
                     match mapped {
                         None => {
                             return Err(QuorixError::QueryShard {
@@ -10722,10 +10757,11 @@ impl SingleNodeEngine {
                                         | quorix_search::SortMode::Median
                                 )
                             {
-                                return Err(QuorixError::IllegalArgument {
+                                return Err(QuorixError::QueryShard {
                                     reason:
                                         "we only support AVG, MEDIAN and SUM on number based fields"
                                             .to_owned(),
+                                    cause: None,
                                 });
                             }
                         }
@@ -11179,6 +11215,7 @@ impl SingleNodeEngine {
                 }
                 req.query = self.resolve_terms_lookups(&req.query, sec)?;
                 req.query = rewrite_query_for_index(&req.query, &mapping)?;
+                self.rewrite_index_field(scope, position, &mut req.query, sec)?;
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&req.query, &mapping, sec)?;
                 }
