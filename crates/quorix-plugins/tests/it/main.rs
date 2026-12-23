@@ -8,6 +8,7 @@ mod geo_obs_secana_plugin;
 mod ism_plugin;
 mod job_runners;
 mod ltr_plugin;
+mod notifications_https;
 mod notifications_plugin;
 mod plugin_router;
 mod relevance_ubi_insights;

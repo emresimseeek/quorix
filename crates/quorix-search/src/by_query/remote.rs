@@ -7,10 +7,11 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use quorix_common::outbound_tls::OutboundTls;
 use quorix_common::{BoxFuture, QuorixError, QuorixResult};
 use serde::Deserialize;
 use sonic_rs::LazyValue;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::by_query::dto::{ByQuerySourceDoc, RemoteSourceConfig, SliceRef};
@@ -20,6 +21,12 @@ pub const DEFAULT_REMOTE_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
 /// Default socket read/write timeout for remote `_reindex` requests (ms).
 pub const DEFAULT_REMOTE_SOCKET_TIMEOUT_MS: u64 = 30_000;
+
+/// Largest response read from a remote cluster (the buffer limit OpenSearch uses).
+const MAX_REMOTE_RESPONSE_BYTES: u64 = 100 * 1024 * 1024;
+
+trait RemoteIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RemoteIo for T {}
 
 /// Parsed and validated remote endpoint URL (strictly `http` or `https`, no embedded creds).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,13 +277,24 @@ pub trait RemoteReindexClient: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct HttpRemoteReindexClient {
     whitelist: RemoteWhitelist,
+    tls: Option<OutboundTls>,
 }
 
 impl HttpRemoteReindexClient {
     /// Creates a client enforcing `whitelist` before opening any TCP connection.
     #[must_use]
     pub fn new(whitelist: RemoteWhitelist) -> Self {
-        Self { whitelist }
+        Self {
+            whitelist,
+            tls: None,
+        }
+    }
+
+    /// Uses `tls` for `https://` sources instead of the client built from `reindex.ssl.*`.
+    #[must_use]
+    pub fn with_tls(mut self, tls: OutboundTls) -> Self {
+        self.tls = Some(tls);
+        self
     }
 
     /// Returns a reference to the configured [`RemoteWhitelist`].
@@ -293,12 +311,14 @@ impl HttpRemoteReindexClient {
         body: Option<&str>,
     ) -> QuorixResult<(u16, Vec<u8>)> {
         let endpoint = self.whitelist.validate(&config.host)?;
-        if endpoint.scheme != "http" {
-            return Err(QuorixError::IllegalArgument {
-                reason: "built-in HttpRemoteReindexClient supports http:// only; supply a TLS RemoteReindexClient for https://"
-                    .to_owned(),
-            });
-        }
+        let tls = if endpoint.scheme == "https" {
+            Some(match &self.tls {
+                Some(tls) => tls.clone(),
+                None => OutboundTls::for_reindex()?,
+            })
+        } else {
+            None
+        };
 
         let connect_timeout = Duration::from_millis(
             config
@@ -312,21 +332,32 @@ impl HttpRemoteReindexClient {
         );
 
         let connect_addr = endpoint.authority.as_str();
-        let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_addr))
+        let connect_err = |err: std::io::Error| QuorixError::Io {
+            reason: format!(
+                "remote reindex connect to [{}] failed: {err}",
+                endpoint.authority
+            ),
+            caused_by: None,
+        };
+        let connect_timed_out = || QuorixError::Timeout {
+            reason: format!(
+                "remote reindex connect to [{}] timed out",
+                endpoint.authority
+            ),
+        };
+        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_addr))
             .await
-            .map_err(|_| QuorixError::Timeout {
-                reason: format!(
-                    "remote reindex connect to [{}] timed out",
-                    endpoint.authority
-                ),
-            })?
-            .map_err(|err| QuorixError::Io {
-                reason: format!(
-                    "remote reindex connect to [{}] failed: {err}",
-                    endpoint.authority
-                ),
-                caused_by: None,
-            })?;
+            .map_err(|_| connect_timed_out())?
+            .map_err(connect_err)?;
+        let mut stream: Box<dyn RemoteIo> = match tls {
+            Some(tls) => Box::new(
+                tokio::time::timeout(connect_timeout, tls.connect(tcp, &endpoint.host))
+                    .await
+                    .map_err(|_| connect_timed_out())?
+                    .map_err(connect_err)?,
+            ),
+            None => Box::new(tcp),
+        };
 
         let full_path = format!("{}{path_and_query}", endpoint.base_path);
         let body_bytes = body.map_or(&[][..], str::as_bytes);
@@ -392,22 +423,42 @@ impl HttpRemoteReindexClient {
         })?;
 
         let mut raw_resp = Vec::new();
-        tokio::time::timeout(socket_timeout, stream.read_to_end(&mut raw_resp))
-            .await
-            .map_err(|_| QuorixError::Timeout {
+        let read = tokio::time::timeout(
+            socket_timeout,
+            (&mut stream)
+                .take(MAX_REMOTE_RESPONSE_BYTES + 1)
+                .read_to_end(&mut raw_resp),
+        )
+        .await
+        .map_err(|_| QuorixError::Timeout {
+            reason: format!(
+                "remote reindex read from [{}] timed out",
+                endpoint.authority
+            ),
+        })?;
+        match read {
+            Ok(_) => {}
+            // A server that closes a TLS connection without close_notify after its answer.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw_resp.is_empty() => {
+            }
+            Err(err) => {
+                return Err(QuorixError::Io {
+                    reason: format!(
+                        "remote reindex read from [{}] failed: {err}",
+                        endpoint.authority
+                    ),
+                    caused_by: None,
+                });
+            }
+        }
+        if raw_resp.len() as u64 > MAX_REMOTE_RESPONSE_BYTES {
+            return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "remote reindex read from [{}] timed out",
+                    "remote reindex response from [{}] exceeds the buffer limit of {MAX_REMOTE_RESPONSE_BYTES} bytes",
                     endpoint.authority
                 ),
-            })?
-            .map_err(|err| QuorixError::Io {
-                reason: format!(
-                    "remote reindex read from [{}] failed: {err}",
-                    endpoint.authority
-                ),
-                caused_by: None,
-            })?;
-
+            });
+        }
         parse_http_response(&raw_resp, &endpoint.authority)
     }
 }

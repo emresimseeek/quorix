@@ -11,6 +11,7 @@ mod multi_segment_perf_parity;
 mod numeric_sort_pruning;
 mod pit_and_scroll;
 mod reindex_by_query;
+mod remote_https;
 mod script_fields_and_sort;
 mod search_coordinator;
 mod search_pipeline;

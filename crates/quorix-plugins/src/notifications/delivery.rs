@@ -9,14 +9,15 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use quorix_common::outbound_tls::{OutboundTls, read_line_bounded};
 use quorix_common::{QuorixClock, QuorixError, QuorixResult, SystemClock};
 use quorix_ml::{AwsCredentials, ParsedUrl, format_amz_date_now, sign_request};
 
 use super::config::{
     NotificationConfig, NotificationConfigBody, NotificationConfigStore, NotificationsSsrfPolicy,
-    WebhookConfig,
+    SmtpMethod, WebhookConfig,
 };
 use super::json::NotifyJson;
 
@@ -128,6 +129,21 @@ impl Default for DispatcherConfig {
             max_backoff_ms: 2_000,
             attempt_timeout_ms: 5_000,
             max_dlq_entries: 1024,
+        }
+    }
+}
+
+/// Address policy and TLS client of one delivery attempt.
+struct Net<'a> {
+    ssrf: &'a NotificationsSsrfPolicy,
+    tls: Option<&'a OutboundTls>,
+}
+
+impl Net<'_> {
+    fn tls(&self) -> Result<OutboundTls, AttemptError> {
+        match self.tls {
+            Some(tls) => Ok(tls.clone()),
+            None => OutboundTls::shared().map_err(|e| AttemptError::permanent(format!("{e}"))),
         }
     }
 }
@@ -441,7 +457,10 @@ fn execute_single_attempt(
     idempotency_key: &str,
     timeout: Duration,
 ) -> Result<u16, AttemptError> {
-    let ssrf = store.ssrf_policy();
+    let ssrf = &Net {
+        ssrf: store.ssrf_policy(),
+        tls: store.tls_override(),
+    };
     match &cfg.body {
         NotificationConfigBody::Webhook(w) => {
             deliver_webhook(store, cfg, w, message, idempotency_key, ssrf, timeout)
@@ -495,6 +514,7 @@ fn execute_single_attempt(
         NotificationConfigBody::Sns(s) => {
             let endpoint = s.resolved_endpoint_url();
             let parsed = ssrf
+                .ssrf
                 .validate_url(&endpoint)
                 .map_err(|e| AttemptError::permanent(format!("{e}")))?;
             let creds = store
@@ -550,12 +570,14 @@ fn execute_single_attempt(
             }
             match &account.body {
                 NotificationConfigBody::SmtpAccount(smtp) => {
-                    ssrf.validate_host(&smtp.host)
+                    ssrf.ssrf
+                        .validate_host(&smtp.host)
                         .map_err(|e| AttemptError::permanent(format!("{e}")))?;
                     send_smtp(
                         ssrf,
                         &smtp.host,
                         smtp.port,
+                        smtp.method,
                         &smtp.from_address,
                         &recipients,
                         &message.title,
@@ -587,7 +609,7 @@ fn deliver_webhook(
     webhook: &WebhookConfig,
     message: &NotificationMessage,
     idempotency_key: &str,
-    ssrf: &NotificationsSsrfPolicy,
+    ssrf: &Net<'_>,
     timeout: Duration,
 ) -> Result<u16, AttemptError> {
     let mut headers = webhook.header_params.clone();
@@ -645,7 +667,7 @@ fn attach_sigv4_headers(
 }
 
 fn send_http_json(
-    ssrf: &NotificationsSsrfPolicy,
+    ssrf: &Net<'_>,
     method: &str,
     url: &str,
     mut headers: BTreeMap<String, String>,
@@ -654,6 +676,7 @@ fn send_http_json(
     timeout: Duration,
 ) -> Result<u16, AttemptError> {
     let parsed = ssrf
+        .ssrf
         .validate_url(url)
         .map_err(|e| AttemptError::permanent(format!("{e}")))?;
     headers
@@ -680,7 +703,7 @@ fn reject_crlf_or_nul(label: &str, value: &str) -> Result<(), AttemptError> {
 }
 
 fn send_http_raw(
-    ssrf: &NotificationsSsrfPolicy,
+    net: &Net<'_>,
     method: &str,
     parsed: &ParsedUrl,
     headers: &BTreeMap<String, String>,
@@ -688,11 +711,6 @@ fn send_http_raw(
     idempotency_key: &str,
     timeout: Duration,
 ) -> Result<u16, AttemptError> {
-    if parsed.scheme.eq_ignore_ascii_case("https") {
-        return Err(AttemptError::permanent(
-            "outbound TLS transport is not configured; refusing to send https notification over plaintext TCP",
-        ));
-    }
     reject_crlf_or_nul("HTTP method", method)?;
     reject_crlf_or_nul("HTTP request target", &parsed.request_target())?;
     reject_crlf_or_nul("HTTP Host header", &parsed.host_header())?;
@@ -701,9 +719,11 @@ fn send_http_raw(
         reject_crlf_or_nul("HTTP header name", k)?;
         reject_crlf_or_nul("HTTP header value", v)?;
     }
+    let https = parsed.scheme.eq_ignore_ascii_case("https");
+    let tls = if https { Some(net.tls()?) } else { None };
 
-    let addr = resolve_and_validate(ssrf, &parsed.host, parsed.port)?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let addr = resolve_and_validate(net.ssrf, &parsed.host, parsed.port)?;
+    let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| AttemptError::retryable(format!("connect {addr} failed: {e}")))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -739,17 +759,45 @@ fn send_http_raw(
     }
     req.push_str("\r\n");
 
+    let deadline = Instant::now() + timeout;
+    match tls {
+        Some(tls) => {
+            let mut secure = tls
+                .connect_blocking(stream, &parsed.host)
+                .map_err(|e| tls_failure(&parsed.host, &e))?;
+            http_exchange(&mut secure, req.as_bytes(), body, deadline)
+        }
+        None => {
+            let mut plain = stream;
+            http_exchange(&mut plain, req.as_bytes(), body, deadline)
+        }
+    }
+}
+
+/// A failed handshake is a certificate problem the next attempt will not cure.
+fn tls_failure(host: &str, err: &std::io::Error) -> AttemptError {
+    if quorix_common::outbound_tls::is_certificate_error(err) {
+        AttemptError::permanent(format!("TLS handshake with [{host}] failed: {err}"))
+    } else {
+        AttemptError::retryable(format!("TLS handshake with [{host}] failed: {err}"))
+    }
+}
+
+fn http_exchange<S: Read + Write>(
+    stream: &mut S,
+    head: &[u8],
+    body: &[u8],
+    deadline: Instant,
+) -> Result<u16, AttemptError> {
     stream
-        .write_all(req.as_bytes())
+        .write_all(head)
         .and_then(|()| stream.write_all(body))
         .and_then(|()| stream.flush())
         .map_err(|e| AttemptError::retryable(format!("HTTP write failed: {e}")))?;
 
-    let mut resp_buf = [0u8; 1024];
-    let n = stream
-        .read(&mut resp_buf)
+    let line = read_line_bounded(stream, 1024, deadline)
         .map_err(|e| AttemptError::retryable(format!("HTTP read failed: {e}")))?;
-    let head = std::str::from_utf8(&resp_buf[..n])
+    let head = std::str::from_utf8(&line)
         .map_err(|_| AttemptError::retryable("invalid UTF-8 HTTP status line"))?;
     let status_line = head
         .lines()
@@ -774,9 +822,10 @@ fn send_http_raw(
 
 #[allow(clippy::too_many_arguments)]
 fn send_smtp(
-    ssrf: &NotificationsSsrfPolicy,
+    net: &Net<'_>,
     host: &str,
     port: u16,
+    method: SmtpMethod,
     from: &str,
     recipients: &[String],
     subject: &str,
@@ -790,43 +839,93 @@ fn send_smtp(
     for rcpt in recipients {
         reject_crlf_or_nul("SMTP RCPT TO", rcpt)?;
     }
+    let tls = if method == SmtpMethod::None {
+        None
+    } else {
+        Some(net.tls()?)
+    };
 
-    let addr = resolve_and_validate(ssrf, host, port)?;
+    let addr = resolve_and_validate(net.ssrf, host, port)?;
     let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| AttemptError::retryable(format!("SMTP connect {addr} failed: {e}")))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| AttemptError::retryable(format!("SMTP stream clone failed: {e}")))?;
-    let mut reader = BufReader::new(stream);
+    let message = SmtpMessage {
+        from,
+        recipients,
+        subject,
+        body,
+        idempotency_key,
+    };
+    match (method, tls) {
+        (SmtpMethod::Ssl, Some(tls)) => {
+            let secure = tls
+                .connect_blocking(stream, host)
+                .map_err(|e| tls_failure(host, &e))?;
+            let mut reader = BufReader::new(secure);
+            expect_smtp_code(&mut reader, &[220], "greeting")?;
+            smtp_transaction(&mut reader, &message)
+        }
+        (SmtpMethod::StartTls, Some(tls)) => {
+            let mut reader = BufReader::new(stream);
+            expect_smtp_code(&mut reader, &[220], "greeting")?;
+            smtp_cmd(&mut reader, "EHLO quorix.local\r\n", &[250], "EHLO")?;
+            smtp_cmd(&mut reader, "STARTTLS\r\n", &[220], "STARTTLS")?;
+            // Bytes the server sent before the handshake must not be read as TLS data.
+            if !reader.buffer().is_empty() {
+                return Err(AttemptError::permanent(
+                    "SMTP server sent data before the TLS handshake",
+                ));
+            }
+            let secure = tls
+                .connect_blocking(reader.into_inner(), host)
+                .map_err(|e| tls_failure(host, &e))?;
+            smtp_transaction(&mut BufReader::new(secure), &message)
+        }
+        _ => {
+            let mut reader = BufReader::new(stream);
+            expect_smtp_code(&mut reader, &[220], "greeting")?;
+            smtp_transaction(&mut reader, &message)
+        }
+    }
+}
 
-    expect_smtp_code(&mut reader, &[220], "greeting")?;
+struct SmtpMessage<'a> {
+    from: &'a str,
+    recipients: &'a [String],
+    subject: &'a str,
+    body: &'a str,
+    idempotency_key: &'a str,
+}
+
+fn smtp_transaction<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    message: &SmtpMessage<'_>,
+) -> Result<u16, AttemptError> {
+    let SmtpMessage {
+        from,
+        recipients,
+        subject,
+        body,
+        idempotency_key,
+    } = message;
+    smtp_cmd(reader, "EHLO quorix.local\r\n", &[250], "EHLO")?;
     smtp_cmd(
-        &mut writer,
-        &mut reader,
-        "EHLO quorix.local\r\n",
-        &[250],
-        "EHLO",
-    )?;
-    smtp_cmd(
-        &mut writer,
-        &mut reader,
+        reader,
         &format!("MAIL FROM:<{from}>\r\n"),
         &[250],
         "MAIL FROM",
     )?;
-    for rcpt in recipients {
+    for rcpt in *recipients {
         smtp_cmd(
-            &mut writer,
-            &mut reader,
+            reader,
             &format!("RCPT TO:<{rcpt}>\r\n"),
             &[250, 251],
             "RCPT TO",
         )?;
     }
-    smtp_cmd(&mut writer, &mut reader, "DATA\r\n", &[354], "DATA")?;
+    smtp_cmd(reader, "DATA\r\n", &[354], "DATA")?;
 
     let to_header = recipients.join(", ");
     let mut payload = format!(
@@ -841,22 +940,23 @@ fn send_smtp(
     }
     payload.push_str(".\r\n");
 
+    let writer = reader.get_mut();
     writer
         .write_all(payload.as_bytes())
         .and_then(|()| writer.flush())
         .map_err(|e| AttemptError::retryable(format!("SMTP DATA write failed: {e}")))?;
-    let code = expect_smtp_code(&mut reader, &[250], "DATA end")?;
-    let _ = smtp_cmd(&mut writer, &mut reader, "QUIT\r\n", &[221], "QUIT");
+    let code = expect_smtp_code(reader, &[250], "DATA end")?;
+    let _ = smtp_cmd(reader, "QUIT\r\n", &[221], "QUIT");
     Ok(code)
 }
 
-fn smtp_cmd(
-    writer: &mut TcpStream,
-    reader: &mut BufReader<TcpStream>,
+fn smtp_cmd<S: Read + Write>(
+    reader: &mut BufReader<S>,
     cmd: &str,
     expected: &[u16],
     stage: &str,
 ) -> Result<u16, AttemptError> {
+    let writer = reader.get_mut();
     writer
         .write_all(cmd.as_bytes())
         .and_then(|()| writer.flush())
@@ -864,8 +964,8 @@ fn smtp_cmd(
     expect_smtp_code(reader, expected, stage)
 }
 
-fn expect_smtp_code(
-    reader: &mut BufReader<TcpStream>,
+fn expect_smtp_code<S: Read>(
+    reader: &mut BufReader<S>,
     expected: &[u16],
     stage: &str,
 ) -> Result<u16, AttemptError> {
@@ -873,6 +973,8 @@ fn expect_smtp_code(
     loop {
         let mut line = String::new();
         let n = reader
+            .by_ref()
+            .take(4096)
             .read_line(&mut line)
             .map_err(|e| AttemptError::retryable(format!("SMTP {stage} read failed: {e}")))?;
         if n == 0 {
@@ -919,7 +1021,7 @@ fn resolve_and_validate(
         .map_err(|e| AttemptError::retryable(format!("DNS resolve {host}:{port} failed: {e}")))?;
     let mut chosen = None;
     for addr in addrs {
-        ssrf.validate_ip(addr.ip())
+        ssrf.validate_resolved(host, addr.ip())
             .map_err(|e| AttemptError::permanent(format!("{e}")))?;
         if chosen.is_none() {
             chosen = Some(addr);
@@ -945,40 +1047,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_https_plaintext_downgrade() {
-        let ssrf = NotificationsSsrfPolicy::for_tests();
-        let parsed = ssrf
-            .validate_url("https://example.com/hook")
-            .expect("valid https url");
-        let err = send_http_raw(
-            &ssrf,
-            "POST",
-            &parsed,
-            &BTreeMap::new(),
-            b"{}",
-            "key-1",
-            Duration::from_millis(200),
-        )
-        .expect_err("https must fail closed without TLS");
-        assert!(!err.retryable);
-        assert!(
-            err.reason.contains("TLS"),
-            "unexpected error: {}",
-            err.reason
-        );
-    }
-
-    #[test]
     fn rejects_crlf_and_nul_in_http_and_smtp() {
-        let ssrf = NotificationsSsrfPolicy::for_tests();
-        let parsed = ssrf
+        let policy = NotificationsSsrfPolicy::for_tests();
+        let ssrf = &Net {
+            ssrf: &policy,
+            tls: None,
+        };
+        let parsed = policy
             .validate_url("http://127.0.0.1:9999/hook")
             .expect("valid http url");
 
         let mut bad_headers = BTreeMap::new();
         bad_headers.insert("X-Test".to_owned(), "ok\r\nX-Evil: 1".to_owned());
         let err = send_http_raw(
-            &ssrf,
+            ssrf,
             "POST",
             &parsed,
             &bad_headers,
@@ -991,9 +1073,10 @@ mod tests {
         assert!(err.reason.contains("CR, LF, or NUL"));
 
         let err = send_smtp(
-            &ssrf,
+            ssrf,
             "127.0.0.1",
             2525,
+            SmtpMethod::None,
             "a@example.com\r\nRCPT TO:<evil@example.com>",
             &["b@example.com".to_owned()],
             "hello",
@@ -1006,9 +1089,10 @@ mod tests {
         assert!(err.reason.contains("CR, LF, or NUL"));
 
         let err = send_smtp(
-            &ssrf,
+            ssrf,
             "127.0.0.1",
             2525,
+            SmtpMethod::None,
             "a@example.com",
             &["b@example.com".to_owned()],
             "hello\nBcc: evil@example.com",

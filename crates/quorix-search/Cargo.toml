@@ -25,5 +25,9 @@ serde.workspace = true
 sonic-rs.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
 
+[dev-dependencies]
+quorix-common = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
 [lints]
 workspace = true

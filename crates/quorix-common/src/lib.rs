@@ -13,6 +13,7 @@ pub mod ids;
 pub mod memory;
 pub mod memory_trim;
 pub mod metadata;
+pub mod outbound_tls;
 pub mod routing;
 pub mod security;
 pub mod simd;

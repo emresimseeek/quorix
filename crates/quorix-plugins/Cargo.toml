@@ -58,5 +58,8 @@ quorix-ml.workspace = true
 serde_json.workspace = true
 regex.workspace = true
 
+[dev-dependencies]
+quorix-common = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true
