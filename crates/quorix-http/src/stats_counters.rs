@@ -121,6 +121,32 @@ impl ShardCounters {
         self.log_operation(log_bytes);
     }
 
+    /// A batch of `ops` documents with `log_bytes` of source was indexed in `took`.
+    pub(crate) fn on_bulk_index(&self, took: Duration, ops: u64, log_bytes: u64) {
+        if ops == 0 {
+            return;
+        }
+        self.index_nanos.fetch_add(nanos(took), Ordering::Relaxed);
+        self.last_index_ms.store(now_epoch_ms(), Ordering::Relaxed);
+        self.translog_bytes.fetch_add(log_bytes, Ordering::Relaxed);
+        if self.translog_ops.fetch_add(ops, Ordering::Relaxed) == 0 {
+            self.translog_since_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// The engine refused an index operation (a version conflict).
+    pub(crate) fn on_index_failed(&self, count: u64) {
+        self.index_failed.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// A scroll context of the shard was freed after living for `lifetime`.
+    pub(crate) fn on_scroll_freed(&self, lifetime: Duration) {
+        self.scroll_total.fetch_add(1, Ordering::Relaxed);
+        self.scroll_nanos
+            .fetch_add(nanos(lifetime), Ordering::Relaxed);
+    }
+
     /// A document was deleted by the write path.
     pub(crate) fn on_delete(&self, took: Duration, log_bytes: u64) {
         self.delete_nanos.fetch_add(nanos(took), Ordering::Relaxed);
@@ -310,6 +336,21 @@ mod tests {
             counters.on_search(Duration::ZERO, false, false, &[format!("g{i}")]);
         }
         assert!(counters.group_snapshot().len() <= MAX_GROUPS);
+    }
+
+    #[test]
+    fn bulk_time_failures_and_freed_scrolls_are_counted() {
+        let counters = ShardCounters::default();
+        counters.on_bulk_index(Duration::from_millis(5), 3, 30);
+        counters.on_bulk_index(Duration::from_millis(5), 0, 0);
+        counters.on_index_failed(2);
+        counters.on_scroll_freed(Duration::from_millis(7));
+        assert_eq!(counters.index_nanos.load(Ordering::Relaxed), 5_000_000);
+        assert_eq!(counters.translog_ops.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.translog_bytes.load(Ordering::Relaxed), 30);
+        assert_eq!(counters.index_failed.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.scroll_total.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.scroll_nanos.load(Ordering::Relaxed), 7_000_000);
     }
 
     #[test]

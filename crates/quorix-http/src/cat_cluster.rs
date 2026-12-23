@@ -567,10 +567,7 @@ pub(crate) async fn index_table_rows(
         Some(h @ ("green" | "yellow" | "red")) => Some(h.to_owned()),
         Some(other) => {
             return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "No enum constant org.opensearch.cluster.health.ClusterHealthStatus.{}",
-                    other.to_uppercase()
-                ),
+                reason: format!("unknown cluster health status [{other}]"),
             });
         }
     };

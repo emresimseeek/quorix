@@ -41,6 +41,13 @@ fn parse_enable(text: &str) -> Enable {
     }
 }
 
+/// A setting of the index: created with the `index.` prefix, updated without it.
+fn lookup<'a>(extra: &'a BTreeMap<String, String>, key: &str) -> Option<&'a String> {
+    extra
+        .get(key)
+        .or_else(|| extra.get(key.strip_prefix("index.").unwrap_or(key)))
+}
+
 /// `attribute -> values` of one family of filters; the `_tier` filters belong to other deciders.
 type Filters = BTreeMap<String, Vec<String>>;
 
@@ -136,11 +143,23 @@ fn node_matches(filters: &Filters, and: bool, node: &NodeFacts) -> bool {
     and
 }
 
-fn filters_allow(
+/// `attribute:"v1 OR v2",...` as `DiscoveryNodeFilters` prints its filters.
+fn filters_text(filters: &Filters, and: bool) -> String {
+    let joiner = if and { " AND " } else { " OR " };
+    filters
+        .iter()
+        .map(|(attribute, values)| format!("{attribute}:\"{}\"", values.join(joiner)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Why the allocation filters refuse `node`, in the words of the filter decider: the filters of
+/// the index first, then the ones of the cluster.
+fn filter_refusal(
     index_extra: &BTreeMap<String, String>,
     cluster: &ClusterSettings,
     node: &NodeFacts,
-) -> bool {
+) -> Option<String> {
     let cluster_entries = |family: &str| -> Vec<(String, String)> {
         let prefix = format!("cluster.routing.allocation.{family}.");
         let keys: std::collections::BTreeSet<&String> = cluster
@@ -155,35 +174,57 @@ fn filters_allow(
     };
     let index_entries = |family: &str| -> Vec<(String, String)> {
         let prefix = format!("index.routing.allocation.{family}.");
-        index_extra
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        let bare = format!("routing.allocation.{family}.");
+        let mut found = BTreeMap::new();
+        for (key, value) in index_extra {
+            if key.starts_with(&prefix) {
+                found.insert(key.clone(), value.clone());
+            } else if key.starts_with(&bare) {
+                found.insert(format!("index.{key}"), value.clone());
+            }
+        }
+        found.into_iter().collect()
     };
-    for (and, family) in [(true, "require"), (false, "include"), (false, "exclude")] {
-        for (entries, prefix) in [
-            (
-                cluster_entries(family),
-                format!("cluster.routing.allocation.{family}."),
-            ),
-            (
-                index_entries(family),
-                format!("index.routing.allocation.{family}."),
-            ),
-        ] {
-            let filters = read_filters(&prefix, entries.into_iter());
+    for scope in ["index", "cluster"] {
+        for (and, family) in [(true, "require"), (false, "include"), (false, "exclude")] {
+            let entries = if scope == "index" {
+                index_entries(family)
+            } else {
+                cluster_entries(family)
+            };
+            let key = format!("{scope}.routing.allocation.{family}");
+            let filters = read_filters(&format!("{key}."), entries.into_iter());
             if filters.is_empty() {
                 continue;
             }
             let matched = node_matches(&filters, and, node);
-            let excluded = family == "exclude";
-            if (excluded && matched) || (!excluded && !matched) {
-                return false;
+            let text = filters_text(&filters, and);
+            if family == "exclude" {
+                if matched {
+                    return Some(format!(
+                        "node matches {scope} setting [{key}] filters [{text}]"
+                    ));
+                }
+            } else if !matched {
+                // The decider words the include filter of the cluster without "match".
+                let verb = if scope == "cluster" && family == "include" {
+                    "node does not"
+                } else {
+                    "node does not match"
+                };
+                return Some(format!("{verb} {scope} setting [{key}] filters [{text}]"));
             }
         }
     }
-    true
+    None
+}
+
+fn filters_allow(
+    index_extra: &BTreeMap<String, String>,
+    cluster: &ClusterSettings,
+    node: &NodeFacts,
+) -> bool {
+    filter_refusal(index_extra, cluster, node).is_none()
 }
 
 fn int_setting(text: Option<String>) -> i64 {
@@ -197,7 +238,7 @@ pub(crate) fn auto_expand_replicas(
     extra: &BTreeMap<String, String>,
     node_allowed: bool,
 ) -> Option<u32> {
-    let raw = extra.get(AUTO_EXPAND)?.trim();
+    let raw = lookup(extra, AUTO_EXPAND)?.trim();
     let (min, max) = raw.split_once('-')?;
     let min: i64 = min.trim().parse().ok()?;
     let max: i64 = if max.trim() == "all" {
@@ -224,7 +265,7 @@ pub(crate) fn auto_expand_replicas(
 #[derive(Debug, Default)]
 pub(crate) struct Placement {
     version: u64,
-    active: HashMap<IndexUuid, Vec<bool>>,
+    active: Arc<HashMap<IndexUuid, Vec<bool>>>,
 }
 
 impl Placement {
@@ -249,6 +290,20 @@ impl Placement {
         })
     }
 
+    /// Primaries allocated to the node in all, and of the index `uuid`.
+    pub(crate) fn counts(&self, uuid: IndexUuid) -> (usize, usize) {
+        let all = self
+            .active
+            .values()
+            .map(|shards| shards.iter().filter(|a| **a).count())
+            .sum();
+        let index = self
+            .active
+            .get(&uuid)
+            .map_or(0, |shards| shards.iter().filter(|a| **a).count());
+        (all, index)
+    }
+
     /// Whether no primary of the index is allocated.
     pub(crate) fn none_active(&self, uuid: IndexUuid) -> bool {
         self.active
@@ -269,12 +324,25 @@ pub(crate) struct Ledger {
 struct Inner {
     /// Indices in the order in which they were first seen, with the primaries that were placed.
     order: Vec<IndexUuid>,
+    seen: HashSet<IndexUuid>,
+    /// The answer of the latest run; shared while nothing was placed or removed.
+    snapshot: Arc<HashMap<IndexUuid, Vec<bool>>>,
     placed: HashMap<IndexUuid, Vec<bool>>,
     /// Indices that existed when the node started: their primaries come from an existing store.
     restored: HashSet<IndexUuid>,
 }
 
 impl Ledger {
+    /// Whether the index existed before this node started, so that its primaries come from a
+    /// store that exists.
+    pub(crate) fn was_restored(&self, uuid: IndexUuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .restored
+            .contains(&uuid)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             started_ms: crate::stats_counters::now_epoch_ms(),
@@ -285,10 +353,7 @@ impl Ledger {
 }
 
 fn index_enable(meta: &IndexMetadata) -> Option<Enable> {
-    meta.settings
-        .extra
-        .get(INDEX_ENABLE)
-        .map(|v| parse_enable(v))
+    lookup(&meta.settings.extra, INDEX_ENABLE).map(|v| parse_enable(v))
 }
 
 impl Inner {
@@ -298,19 +363,33 @@ impl Inner {
         cluster: &ClusterSettings,
         node: &NodeFacts,
         started_ms: u64,
-    ) -> HashMap<IndexUuid, Vec<bool>> {
+    ) -> Arc<HashMap<IndexUuid, Vec<bool>>> {
         let alive: HashSet<IndexUuid> = state.indices.iter().map(|(uuid, _)| *uuid).collect();
         self.order.retain(|uuid| alive.contains(uuid));
+        self.seen.retain(|uuid| alive.contains(uuid));
         self.placed.retain(|uuid, _| alive.contains(uuid));
         let mut fresh: Vec<&Arc<IndexMetadata>> = state
             .indices
             .iter()
-            .filter(|(uuid, _)| !self.order.contains(uuid))
+            .filter(|(uuid, _)| !self.seen.contains(uuid))
             .map(|(_, meta)| meta)
             .collect();
-        fresh.sort_by(|a, b| a.name.cmp(&b.name));
+        // Oldest first, so that every node orders the indices alike, whenever it first sees them.
+        let created_of = |meta: &IndexMetadata| -> u64 {
+            meta.settings
+                .extra
+                .get("index.creation_date")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        fresh.sort_by(|a, b| {
+            created_of(a)
+                .cmp(&created_of(b))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         for meta in fresh {
             self.order.push(meta.uuid);
+            self.seen.insert(meta.uuid);
             let created: u64 = meta
                 .settings
                 .extra
@@ -342,13 +421,17 @@ impl Inner {
             let extra = &meta.settings.extra;
             let enable = index_enable(meta).unwrap_or(cluster_enable);
             let existing_store = self.restored.contains(&uuid);
-            let index_total = int_setting(extra.get(INDEX_PER_NODE).cloned());
-            let index_primaries = int_setting(extra.get(INDEX_PRIMARIES_PER_NODE).cloned());
-            let filter_ok = filters_allow(extra, cluster, node);
+            let index_total = int_setting(lookup(extra, INDEX_PER_NODE).cloned());
+            let index_primaries = int_setting(lookup(extra, INDEX_PRIMARIES_PER_NODE).cloned());
             let Some(placed) = self.placed.get_mut(&uuid) else {
                 continue;
             };
             placed.resize(meta.settings.number_of_shards as usize, false);
+            // An index that is placed whole needs no further look.
+            if placed.iter().all(|p| *p) {
+                continue;
+            }
+            let filter_ok = filters_allow(extra, cluster, node);
             let mut on_index = placed.iter().filter(|p| **p).count() as i64;
             for slot in placed.iter_mut() {
                 if *slot {
@@ -370,7 +453,56 @@ impl Inner {
                 }
             }
         }
-        self.placed.clone()
+        if self.placed != *self.snapshot {
+            self.snapshot = Arc::new(self.placed.clone());
+        }
+        Arc::clone(&self.snapshot)
+    }
+}
+
+/// The wait of a write that found its primary unallocated, in the words of the request: the
+/// `timeout` it carried, and the longer text of an update.
+pub(crate) fn with_request_timeout(
+    err: QuorixError,
+    timeout: Option<&str>,
+    update: bool,
+) -> QuorixError {
+    const DEFAULT: &str = " Timeout: [1m]";
+    let QuorixError::UnavailableShards {
+        index,
+        index_uuid,
+        shard,
+        reason,
+    } = err
+    else {
+        return err;
+    };
+    let Some(head) = reason.strip_suffix(DEFAULT) else {
+        return QuorixError::UnavailableShards {
+            index,
+            index_uuid,
+            shard,
+            reason,
+        };
+    };
+    let wait = timeout
+        .and_then(|raw| crate::search_dsl::parse_timeout(raw).ok().flatten())
+        .map_or_else(
+            || "1m".to_owned(),
+            |d| crate::hot_threads::time_text(d.as_nanos() as f64),
+        );
+    let reason = if update {
+        format!(
+            "{head} [1] shardIt, [0] active : Timeout waiting for [{wait}], request: indices:data/write/update"
+        )
+    } else {
+        format!("{head} Timeout: [{wait}]")
+    };
+    QuorixError::UnavailableShards {
+        index,
+        index_uuid,
+        shard,
+        reason,
     }
 }
 
@@ -435,6 +567,100 @@ impl SingleNodeEngine {
             })
             .unwrap_or_default();
         filters_allow(extra, &cluster, &NodeFacts::of(&self.local_node()))
+    }
+
+    /// What the allocation deciders say against placing a copy of `meta` on `node`, as pairs of
+    /// decider name and explanation, for `_cluster/allocation/explain`.
+    pub(crate) fn allocation_refusals(
+        &self,
+        meta: &IndexMetadata,
+        node: &ClusterNode,
+        primary: bool,
+    ) -> Vec<(&'static str, String)> {
+        let state = self.store.current_state();
+        let cluster = crate::state_follow::settings_in_state(&state)
+            .map(|(persistent, transient)| ClusterSettings {
+                persistent,
+                transient,
+            })
+            .unwrap_or_default();
+        let facts = NodeFacts::of(node);
+        let extra = &meta.settings.extra;
+        let mut out = Vec::new();
+        let cluster_enable =
+            parse_enable(&stored_text(&cluster, CLUSTER_ENABLE).unwrap_or_default());
+        let (enable, from_index) = match index_enable(meta) {
+            Some(value) => (value, true),
+            None => (cluster_enable, false),
+        };
+        let setting = |value: &str| {
+            if from_index {
+                format!("index setting [{INDEX_ENABLE}={value}]")
+            } else {
+                format!("cluster setting [{CLUSTER_ENABLE}={value}]")
+            }
+        };
+        match enable {
+            Enable::None => out.push((
+                "enable",
+                format!("no allocations are allowed due to {}", setting("none")),
+            )),
+            Enable::NewPrimaries => {
+                let restored = self.allocation.was_restored(meta.uuid);
+                if !primary || restored {
+                    out.push((
+                        "enable",
+                        format!(
+                            "non-new primary allocations are forbidden due to {}",
+                            setting("new_primaries")
+                        ),
+                    ));
+                }
+            }
+            Enable::Primaries if !primary => out.push((
+                "enable",
+                format!(
+                    "replica allocations are forbidden due to {}",
+                    setting("primaries")
+                ),
+            )),
+            _ => {}
+        }
+        if let Some(text) = filter_refusal(extra, &cluster, &facts) {
+            out.push(("filter", text));
+        }
+        let placement = self.placement();
+        let (on_node, on_index) = placement.counts(meta.uuid);
+        let cluster_total = int_setting(stored_text(&cluster, CLUSTER_PER_NODE));
+        let cluster_primaries = int_setting(stored_text(&cluster, CLUSTER_PRIMARIES_PER_NODE));
+        let index_total = int_setting(lookup(extra, INDEX_PER_NODE).cloned());
+        let index_primaries = int_setting(lookup(extra, INDEX_PRIMARIES_PER_NODE).cloned());
+        let (n, i) = (on_node as i64, on_index as i64);
+        let text = if cluster_total > 0 && n >= cluster_total {
+            Some(format!(
+                "too many shards [{n}] allocated to this node, cluster setting [{CLUSTER_PER_NODE}={cluster_total}]"
+            ))
+        } else if primary && cluster_primaries > 0 && n >= cluster_primaries {
+            Some(format!(
+                "too many primary shards [{n}] allocated to this node, cluster setting [{CLUSTER_PRIMARIES_PER_NODE}={cluster_primaries}]"
+            ))
+        } else if index_total > 0 && i >= index_total {
+            Some(format!(
+                "too many shards [{i}] allocated to this node for index [{}], index setting [{INDEX_PER_NODE}={index_total}]",
+                meta.name
+            ))
+        } else if primary && index_primaries > 0 && i >= index_primaries {
+            Some(format!(
+                "too many primary shards [{i}] allocated to this node for index [{}], index setting [{INDEX_PRIMARIES_PER_NODE}={index_primaries}]",
+                meta.name
+            ))
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            out.push(("shards_limit", text));
+        }
+        out
     }
 
     /// Refuses a read of an index none of whose primaries is allocated, as the search of
@@ -517,6 +743,88 @@ mod tests {
         assert!(!node_matches(&filters(&[("rack", "r2")]), false, &me));
         assert!(node_matches(&filters(&[("_ip", "10.0.*")]), false, &me));
         assert!(!node_matches(&filters(&[("_id", "id-2")]), false, &me));
+    }
+
+    fn cluster_without_settings() -> ClusterSettings {
+        ClusterSettings::default()
+    }
+
+    #[test]
+    fn a_refusing_filter_is_worded_like_the_filter_decider() {
+        let me = node();
+        let extra = |k: &str, v: &str| BTreeMap::from([(k.to_owned(), v.to_owned())]);
+        let cluster = cluster_without_settings();
+        assert_eq!(
+            filter_refusal(
+                &extra("index.routing.allocation.require._name", "other"),
+                &cluster,
+                &me
+            )
+            .as_deref(),
+            Some(
+                "node does not match index setting [index.routing.allocation.require] filters [_name:\"other\"]"
+            )
+        );
+        // An update keeps the key without the prefix; it counts the same.
+        assert_eq!(
+            filter_refusal(
+                &extra("routing.allocation.exclude._name", "node-a,x"),
+                &cluster,
+                &me
+            )
+            .as_deref(),
+            Some(
+                "node matches index setting [index.routing.allocation.exclude] filters [_name:\"node-a OR x\"]"
+            )
+        );
+        assert!(
+            filter_refusal(
+                &extra("index.routing.allocation.require._name", "node-a"),
+                &cluster,
+                &me
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_setting_is_found_with_and_without_the_prefix() {
+        let extra = BTreeMap::from([("routing.allocation.enable".to_owned(), "none".to_owned())]);
+        assert_eq!(
+            lookup(&extra, INDEX_ENABLE).map(String::as_str),
+            Some("none")
+        );
+        let extra = BTreeMap::from([(INDEX_ENABLE.to_owned(), "all".to_owned())]);
+        assert_eq!(
+            lookup(&extra, INDEX_ENABLE).map(String::as_str),
+            Some("all")
+        );
+    }
+
+    #[test]
+    fn a_wait_that_ran_out_names_the_timeout_of_the_request() {
+        let unavailable = || QuorixError::UnavailableShards {
+            index: "i".to_owned(),
+            index_uuid: None,
+            shard: None,
+            reason: "[i][0] primary shard is not active Timeout: [1m]".to_owned(),
+        };
+        let reason = |err: QuorixError| match err {
+            QuorixError::UnavailableShards { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            reason(with_request_timeout(unavailable(), Some("2s"), false)),
+            "[i][0] primary shard is not active Timeout: [2s]"
+        );
+        assert_eq!(
+            reason(with_request_timeout(unavailable(), Some("1s"), true)),
+            "[i][0] primary shard is not active [1] shardIt, [0] active : Timeout waiting for [1s], request: indices:data/write/update"
+        );
+        assert_eq!(
+            reason(with_request_timeout(unavailable(), None, false)),
+            "[i][0] primary shard is not active Timeout: [1m]"
+        );
     }
 
     #[test]

@@ -356,18 +356,6 @@ fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
         .any(|p| glob_match(p, name))
 }
 
-fn format_duration_ms(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{}s", ms / 1000)
-    } else if ms < 3_600_000 {
-        format!("{}m", ms / 60_000)
-    } else {
-        format!("{}h", ms / 3_600_000)
-    }
-}
-
 /// `_shards` of an index level answer: every copy of the indices counts, copies without a node
 /// are not successful (as in OpenSearch).
 fn write_shards_header(out: &mut Vec<u8>, engine: &SingleNodeEngine, names: &[String]) {
@@ -783,10 +771,18 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
                 } else {
                     s
                 };
+                // A value from the create request sits under the prefixed key; it must not
+                // outlive the update.
+                if !canonical.starts_with("index.") {
+                    update.extra.insert(format!("index.{canonical}"), None);
+                }
                 update.extra.insert(canonical, Some(value));
             }
             (other, None) => {
                 let canonical = canonical_extra_setting_key(other);
+                if !canonical.starts_with("index.") {
+                    update.extra.insert(format!("index.{canonical}"), None);
+                }
                 update.extra.insert(canonical, None);
             }
         }
@@ -1819,6 +1815,26 @@ impl<F> AdminHttpHandler<F> {
     }
 
     async fn op_cluster_get_settings(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        const ALLOWED: [&str; 5] = [
+            "include_defaults",
+            "flat_settings",
+            "local",
+            "master_timeout",
+            "cluster_manager_timeout",
+        ];
+        if let Some(key) = ctx
+            .query
+            .extra
+            .keys()
+            .find(|key| !ALLOWED.contains(&key.as_str()))
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "request [{}] contains unrecognized parameter: [{key}]",
+                    ctx.uri.path()
+                ),
+            });
+        }
         let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
         let flat_settings = param_bool(&ctx.query.extra, "flat_settings", false)?;
         let settings: ClusterSettings = self.engine.cluster_settings();
@@ -2290,7 +2306,15 @@ impl<F> AdminHttpHandler<F> {
             &index_given,
             &NODE_INDEX_METRICS,
         ) {
-            return Err(err);
+            return Err(match err {
+                QuorixError::IllegalArgument { reason } => QuorixError::IllegalArgument {
+                    reason: reason.replacen("unrecognized metric", "unrecognized index metric", 1),
+                },
+                other => other,
+            });
+        }
+        if let Some(raw) = ctx.query.extra.get("timeout") {
+            crate::hot_threads::check_time(raw)?;
         }
         let level = ctx
             .query
@@ -2581,8 +2605,6 @@ fn node_stats_json(
                         .u("total_in_millis", cpu.process_total_ms)
                         .done(),
                 )
-                .u("uptime_in_millis", stats.uptime_ms)
-                .s("uptime", &format_duration_ms(stats.uptime_ms))
                 .j(
                     "mem",
                     Obj::new(h)

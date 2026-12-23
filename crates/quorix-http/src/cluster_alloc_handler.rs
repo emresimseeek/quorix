@@ -309,6 +309,8 @@ fn op_allocation_explain(
         }
     }
 
+    let refused = refuse_by_deciders(engine, &view, known, shard, primary, &mut explanation);
+
     let current = placements
         .iter()
         .find(|p| p.index == index && p.shard_id == shard && p.primary == primary)
@@ -321,8 +323,58 @@ fn op_allocation_explain(
         current.as_ref(),
         include_disk,
         include_yes,
+        refused,
     );
     Ok(ok_json(StatusCode::OK, out))
+}
+
+/// Adds what the enable, filter and shard limit deciders say against the nodes to the
+/// explanation of a copy that has no node. Returns whether a decider refused a node.
+fn refuse_by_deciders(
+    engine: &SingleNodeEngine,
+    view: &ClusterView,
+    known: &crate::cluster_view::IndexView,
+    shard: u32,
+    primary: bool,
+    explanation: &mut AllocationExplanation,
+) -> bool {
+    let unassigned = known
+        .routing
+        .iter()
+        .any(|r| r.shard_id.as_u32() == shard && r.primary == primary && r.node_id.is_none());
+    let state = engine.metadata_store().current_state();
+    let Some(meta) = state.index_by_name(&known.name).filter(|_| unassigned) else {
+        return false;
+    };
+    let mut refused = false;
+    for decision in &mut explanation.node_allocation_decisions {
+        let Some(node) = quorix_common::NodeId::new(&decision.node_id)
+            .ok()
+            .and_then(|id| view.node(&id).cloned())
+        else {
+            continue;
+        };
+        for (decider, text) in engine.allocation_refusals(meta, &node, primary) {
+            decision.deciders.push(quorix_cluster::DeciderResult {
+                decider: decider.to_owned(),
+                decision: quorix_cluster::DeciderDecision::No,
+                explanation: text,
+            });
+            decision.node_decision = quorix_cluster::DeciderDecision::No;
+            refused = true;
+        }
+    }
+    if refused
+        && explanation
+            .node_allocation_decisions
+            .iter()
+            .all(|d| d.node_decision == quorix_cluster::DeciderDecision::No)
+    {
+        "no".clone_into(&mut explanation.can_allocate);
+        "cannot allocate because allocation is not permitted to any of the nodes"
+            .clone_into(&mut explanation.allocate_explanation);
+    }
+    refused
 }
 
 fn op_reroute(
@@ -612,7 +664,14 @@ fn write_deciders(out: &mut Vec<u8>, deciders: &[&quorix_cluster::DeciderResult]
         write_json_str(out, &dec.decider);
         out.push(b',');
         write_key(out, "decision");
-        write_json_str(out, dec.decision.as_explain_str());
+        write_json_str(
+            out,
+            match dec.decision {
+                quorix_cluster::DeciderDecision::Yes => "YES",
+                quorix_cluster::DeciderDecision::No => "NO",
+                quorix_cluster::DeciderDecision::Throttle => "THROTTLE",
+            },
+        );
         out.push(b',');
         write_key(out, "explanation");
         write_json_str(out, &dec.explanation);
@@ -630,6 +689,7 @@ fn write_explanation_json(
     current: Option<&(quorix_common::NodeId, ShardAllocationState)>,
     include_disk: bool,
     include_yes: bool,
+    attempted: bool,
 ) {
     use quorix_cluster::DeciderDecision;
     out.push(b'{');
@@ -669,7 +729,7 @@ fn write_explanation_json(
         write_json_str(out, &iso_utc(crate::cluster_report::now_millis()));
         out.push(b',');
         write_key(out, "last_allocation_status");
-        write_json_str(out, "no_attempt");
+        write_json_str(out, if attempted { "no" } else { "no_attempt" });
         out.push(b'}');
     }
     if let Some(id) = &current_id {

@@ -10,6 +10,7 @@ use quorix_common::{ClusterNode, QuorixError, QuorixResult};
 use crate::cluster_view::{host_of, role_letters};
 use crate::node_measure::{ThreadCpu, busiest_threads, thread_cpu};
 
+const MAX_SNAPSHOTS: i64 = 500;
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What a request asks for.
@@ -28,8 +29,16 @@ fn illegal(reason: String) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }
 
+/// Checks a time value that may also be `-1` (no limit).
+pub(crate) fn check_time(raw: &str) -> QuorixResult<()> {
+    if raw.trim() == "-1" {
+        return Ok(());
+    }
+    parse_time(raw).map(drop)
+}
+
 /// A time value as the request parameters of OpenSearch write it.
-fn parse_time(raw: &str) -> QuorixResult<Duration> {
+pub(crate) fn parse_time(raw: &str) -> QuorixResult<Duration> {
     crate::search_dsl::parse_timeout(raw)
         .ok()
         .flatten()
@@ -46,24 +55,16 @@ impl Options {
                 ))
             })?,
         };
-        if !(1..=1_000).contains(&threads) {
-            return Err(illegal(format!(
-                "[threads] must be between 1 and 1000, got [{threads}]"
-            )));
-        }
         if let Some(raw) = params.get("snapshots") {
-            match raw.trim().parse::<i64>() {
-                Ok(n) if (1..=1_000).contains(&n) => {}
-                Ok(n) => {
-                    return Err(illegal(format!(
-                        "[snapshots] must be between 1 and 1000, got [{n}]"
-                    )));
-                }
-                Err(_) => {
-                    return Err(illegal(format!(
-                        "Failed to parse int parameter [snapshots] with value [{raw}]"
-                    )));
-                }
+            let count = raw.trim().parse::<i64>().map_err(|_| {
+                illegal(format!(
+                    "Failed to parse int parameter [snapshots] with value [{raw}]"
+                ))
+            })?;
+            if !(1..=MAX_SNAPSHOTS).contains(&count) {
+                return Err(illegal(format!(
+                    "[{count}] is not a valid value for [snapshots], it must be between 1 and [{MAX_SNAPSHOTS}] (configurable via [monitor.jvm.hot_threads.max_snapshots])"
+                )));
             }
         }
         let interval = match params.get("interval") {
@@ -71,7 +72,7 @@ impl Options {
             Some(raw) => parse_time(raw)?,
         };
         if let Some(raw) = params.get("timeout") {
-            parse_time(raw)?;
+            check_time(raw)?;
         }
         let ignore_idle = match params.get("ignore_idle_threads").map(String::as_str) {
             None | Some("true") => true,
@@ -86,7 +87,7 @@ impl Options {
         let known_type = matches!(kind, "cpu" | "wait" | "block" | "mem");
         Ok(Self {
             interval,
-            threads: threads as usize,
+            threads: usize::try_from(threads).unwrap_or(0),
             ignore_idle,
             measured: kind == "cpu",
             known_type,
@@ -111,7 +112,8 @@ pub(crate) async fn sample(options: &Options) -> Sample {
     let before = tokio::task::spawn_blocking(thread_cpu)
         .await
         .unwrap_or_default();
-    tokio::time::sleep(options.interval).await;
+    // A request cannot hold the sampler for longer than this, whatever interval it names.
+    tokio::time::sleep(options.interval.min(Duration::from_secs(60))).await;
     let after = tokio::task::spawn_blocking(thread_cpu)
         .await
         .unwrap_or_default();
@@ -119,11 +121,17 @@ pub(crate) async fn sample(options: &Options) -> Sample {
 }
 
 /// A duration the way `TimeValue` prints it: the largest unit with at most one decimal.
-fn time_text(nanos: f64) -> String {
+pub(crate) fn time_text(nanos: f64) -> String {
     if nanos <= 0.0 {
         return "0s".to_owned();
     }
-    let (value, unit) = if nanos >= 1e9 {
+    let (value, unit) = if nanos >= 86_400e9 {
+        (nanos / 86_400e9, "d")
+    } else if nanos >= 3_600e9 {
+        (nanos / 3_600e9, "h")
+    } else if nanos >= 60e9 {
+        (nanos / 60e9, "m")
+    } else if nanos >= 1e9 {
         (nanos / 1e9, "s")
     } else if nanos >= 1e6 {
         (nanos / 1e6, "ms")
@@ -228,5 +236,7 @@ mod tests {
         assert_eq!(time_text(500_000_000.0), "500ms");
         assert_eq!(time_text(2_000_000_000.0), "2s");
         assert_eq!(time_text(61_500_000.0), "61.5ms");
+        assert_eq!(time_text(60e9), "1m");
+        assert_eq!(time_text(90e9), "1.5m");
     }
 }

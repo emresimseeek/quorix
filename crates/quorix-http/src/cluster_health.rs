@@ -316,6 +316,20 @@ impl HealthWait {
                 crate::search_dsl::parse_timeout(raw)?.map_or(MAX_WAIT, |t| t.min(MAX_WAIT))
             }
         };
+        for key in ["master_timeout", "cluster_manager_timeout"] {
+            if let Some(raw) = params.get(key) {
+                crate::hot_threads::check_time(raw)?;
+            }
+        }
+        if let Some(raw) = params.get("local")
+            && !matches!(raw.as_str(), "true" | "false")
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Failed to parse value [{raw}] as only [true] or [false] are allowed."
+                ),
+            });
+        }
         let waits = wait.status.is_some()
             || wait.nodes.is_some()
             || wait.active_shards.is_some()
@@ -397,6 +411,10 @@ pub(crate) async fn wait_for_change<T>(
 
 /// Active copies per shard that an index needs before a request on it may go on.
 fn enough_copies(index: &IndexView, wanted: ActiveShards) -> bool {
+    // `wait_for_active_shards=0` asks for nothing, not even the primary.
+    if wanted == ActiveShards::Count(0) {
+        return true;
+    }
     let health = index_health(index);
     if !health.shards.iter().all(|shard| shard.primary_active) {
         return false;

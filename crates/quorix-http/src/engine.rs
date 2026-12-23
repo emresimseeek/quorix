@@ -1409,6 +1409,13 @@ impl BulkIndexInput<'_> {
 /// Most mapping changes one document write commits before it gives up.
 const MAPPING_RETRIES: usize = 8;
 
+/// The engine refused an index operation because of a version conflict.
+fn note_index_failure(shard: &IndexShard, err: &QuorixError) {
+    if matches!(err, QuorixError::VersionConflict { .. }) {
+        shard.stats.on_index_failed(1);
+    }
+}
+
 /// Result of one attempt to write a document.
 enum WriteStep {
     /// The document is indexed.
@@ -3202,13 +3209,18 @@ impl SingleNodeEngine {
     }
 
     pub(crate) fn check_write_allowed(&self, meta: &IndexMetadata) -> QuorixResult<()> {
+        self.check_write_blocks(meta)?;
+        self.check_primaries_for_write(meta)
+    }
+
+    /// The blocks of the index that refuse a write; a primary that is not allocated is not one.
+    fn check_write_blocks(&self, meta: &IndexMetadata) -> QuorixResult<()> {
         if self.is_flood_stage_blocked(&meta.name)
             && crate::indices_ops::has_index_block(meta, "read_only_allow_delete")
         {
             return Err(crate::indices_ops::flood_stage_block_error(&meta.name));
         }
-        crate::indices_ops::check_write_allowed(meta)?;
-        self.check_primaries_for_write(meta)
+        crate::indices_ops::check_write_allowed(meta)
     }
 
     /// Up-front write-block check for `_bulk` targets (returns top-level 403 cluster_block).
@@ -3234,7 +3246,7 @@ impl SingleNodeEngine {
             .cloned();
         if let Some(shard) = shard {
             let guard = Self::lock(&shard);
-            self.check_write_allowed(&guard.metadata)?;
+            self.check_write_blocks(&guard.metadata)?;
         }
         Ok(())
     }
@@ -3267,16 +3279,23 @@ impl SingleNodeEngine {
         persistence: Option<Arc<dyn NodePersistence>>,
     ) -> QuorixResult<Arc<Self>> {
         // A node that runs alone forgets its transient settings when it restarts.
-        store.apply_delta_sync(ClusterStateDelta::DeleteCustom {
-            kind: crate::durable_state::KIND_CLUSTER_SETTINGS.to_owned(),
-            id: crate::durable_state::CLUSTER_SETTINGS_TRANSIENT_ID.to_owned(),
-        })?;
+        Self::forget_transient_settings(&EngineMetadataStore::from_local(Arc::clone(&store)))?;
         Self::with_engine_store_and_persistence(
             EngineMetadataStore::from_local(store),
             pools,
             indexing_buffer_bytes,
             persistence,
         )
+    }
+
+    /// Drops the transient cluster settings that a store kept from the run before; a node that
+    /// starts without other nodes to hold them calls this before it builds its engine.
+    pub fn forget_transient_settings(store: &EngineMetadataStore) -> QuorixResult<()> {
+        store.apply_delta_sync(ClusterStateDelta::DeleteCustom {
+            kind: crate::durable_state::KIND_CLUSTER_SETTINGS.to_owned(),
+            id: crate::durable_state::CLUSTER_SETTINGS_TRANSIENT_ID.to_owned(),
+        })?;
+        Ok(())
     }
 
     /// Creates an engine backed by a type-erased synchronous metadata store (for example a
@@ -4993,7 +5012,9 @@ impl SingleNodeEngine {
             });
         }
         if update.number_of_replicas.is_none()
-            && let Some(Some(_)) = update.extra.get("index.auto_expand_replicas")
+            && ["index.auto_expand_replicas", "auto_expand_replicas"]
+                .iter()
+                .any(|key| matches!(update.extra.get(*key), Some(Some(_))))
         {
             let mut merged = meta.settings.extra.clone();
             for (key, value) in &update.extra {
@@ -6867,6 +6888,7 @@ impl SingleNodeEngine {
         if inputs.is_empty() {
             return Vec::new();
         }
+        let batch_started = Instant::now();
         if let Some(batch) = wal_batch.as_deref_mut()
             && let Err(err) =
                 self.begin_primary_write(batch, &target.shard, &WriteOptions::default())
@@ -6903,8 +6925,16 @@ impl SingleNodeEngine {
             let vmap = target.shard.pool.live_version_map();
             let mut flushed_any = false;
             let mut indexed_count = 0u64;
+            let mut indexed_bytes = 0u64;
+            let mut conflicts = 0u64;
             let mut pending_positions: Vec<usize> = Vec::new();
             for (pos, outcome) in outcomes.iter().enumerate() {
+                if matches!(
+                    outcome,
+                    BulkIndexOutcome::Failed(QuorixError::VersionConflict { .. })
+                ) {
+                    conflicts += 1;
+                }
                 if let BulkIndexOutcome::Indexed {
                     outcome: out,
                     auto_flushed_bytes,
@@ -6922,7 +6952,15 @@ impl SingleNodeEngine {
                         pending_positions.push(pos);
                     }
                     indexed_count += 1;
+                    indexed_bytes += inputs[pos].source.len() as u64;
                 }
+            }
+            target
+                .shard
+                .stats
+                .on_bulk_index(batch_started.elapsed(), indexed_count, indexed_bytes);
+            if conflicts > 0 {
+                target.shard.stats.on_index_failed(conflicts);
             }
             // Pending (unrefreshed) sources are copied into one buffer sized to exactly those
             // documents, so a pending doc never pins the whole HTTP request body.
@@ -7679,16 +7717,19 @@ impl SingleNodeEngine {
         mode: WriteMode,
     ) -> QuorixResult<WriteOutcome> {
         for _ in 0..MAPPING_RETRIES {
-            match self.write_locked_step(
-                shard,
-                state,
-                id,
-                canonical,
-                routing,
-                create_only,
-                concurrency,
-                mode,
-            )? {
+            match self
+                .write_locked_step(
+                    shard,
+                    state,
+                    id,
+                    canonical,
+                    routing,
+                    create_only,
+                    concurrency,
+                    mode,
+                )
+                .inspect_err(|err| note_index_failure(shard, err))?
+            {
                 WriteStep::Done(outcome) => return Ok(outcome),
                 WriteStep::Mapping(group) => {
                     self.commit_discovered_mapping(shard, group)?;
@@ -7720,16 +7761,19 @@ impl SingleNodeEngine {
                 self.check_write_allowed(&guard.metadata)?;
                 crate::join_field::check_routing(&guard.metadata.mapping, canonical, routing)?;
             }
-            match self.write_locked_step(
-                shard,
-                &mut guard,
-                id,
-                canonical,
-                routing,
-                create_only,
-                concurrency,
-                WriteMode::Primary { persist_wal },
-            )? {
+            match self
+                .write_locked_step(
+                    shard,
+                    &mut guard,
+                    id,
+                    canonical,
+                    routing,
+                    create_only,
+                    concurrency,
+                    WriteMode::Primary { persist_wal },
+                )
+                .inspect_err(|err| note_index_failure(shard, err))?
+            {
                 WriteStep::Done(outcome) => return Ok((guard, outcome)),
                 WriteStep::Mapping(group) => {
                     drop(guard);
@@ -8735,8 +8779,11 @@ impl SingleNodeEngine {
             let mut guard = Self::lock(&shard);
             crate::indices_ops::check_read_block_only(&guard.metadata)?;
             if self.placement().none_active(guard.metadata.uuid) {
-                return Err(QuorixError::NoLocalCopy {
-                    index: guard.metadata.name.clone(),
+                return Err(QuorixError::NoShardAvailable {
+                    reason: format!(
+                        "No shard available for [get [{}][{id}]: routing [null]]",
+                        guard.metadata.name
+                    ),
                 });
             }
             let needs = if refresh {
