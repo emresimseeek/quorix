@@ -470,6 +470,7 @@ impl<'a> Run<'a> {
             shards_total: 1,
             aggregations_json: None,
             pipeline_telemetry: None,
+            profile: None,
             hit_extras: extras,
             terminated_early: false,
             // A nested hit always names its root document.

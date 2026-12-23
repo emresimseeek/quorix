@@ -100,6 +100,7 @@ pub mod params;
 pub(crate) mod pipeline_source;
 mod plugin_index_settings;
 pub mod pprof_handler;
+mod profile;
 mod query_param_errors;
 mod range_strict;
 mod rank_eval;

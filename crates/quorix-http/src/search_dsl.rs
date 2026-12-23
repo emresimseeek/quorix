@@ -2755,7 +2755,7 @@ pub fn apply_typed_keys_to_aggregations(
 }
 
 /// Key of the object that stands for a piece of JSON that is written as it is.
-const RAW_JSON_KEY: &str = "\u{0}raw";
+pub(crate) const RAW_JSON_KEY: &str = "\u{0}raw";
 
 /// Wraps rendered JSON so that `write_hits` writes it byte for byte: a `Value` would sort the
 /// keys and change the numbers.
@@ -2911,6 +2911,10 @@ pub fn write_search_response(
     if let Some(ref suggest_json) = result.suggest_json {
         out.extend_from_slice(b",\"suggest\":");
         out.extend_from_slice(suggest_json.as_bytes());
+    }
+    if let Some(profile) = &result.profile {
+        out.extend_from_slice(b",\"profile\":");
+        out.extend_from_slice(profile.to_string().as_bytes());
     }
     if result.pipeline_telemetry.is_some() || resp.rag_answer.is_some() {
         out.extend_from_slice(b",\"ext\":{");

@@ -48,6 +48,7 @@ mod scripted_update_and_ingest;
 mod scripts_api;
 mod search_fixes_http;
 mod search_pipeline_http;
+mod search_profile;
 mod search_review;
 mod security_api_145_ops;
 mod security_enforced_http;

@@ -1300,6 +1300,7 @@ fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::Engi
         shards_total,
         aggregations_json: None,
         pipeline_telemetry: None,
+        profile: None,
         hit_extras: Vec::new(),
         terminated_early: false,
         omit_hit_id: false,
@@ -2696,6 +2697,34 @@ pub(crate) fn run_search(
         }
     }
     crate::rollup_search::finish(&rollup, &mut result.aggregations_json);
+
+    if parsed.profile {
+        let run_hits = |scope: &SearchScope,
+                        variant: &ParsedSearch,
+                        variant_request: &SearchRequest,
+                        named: bool| {
+            let probe = SearchRun {
+                scope,
+                parsed: variant,
+                named_queries: if named { &named_queries } else { &[] },
+                ..run
+            };
+            probe
+                .execute(variant_request, None, false, keep_result)
+                .map(|_| ())
+        };
+        let profile = crate::profile::build(&crate::profile::ProfileInput {
+            engine,
+            scope: &scope,
+            sec,
+            body: effective_body,
+            request: &request,
+            parsed: &parsed,
+            result: &result,
+            run_hits: &run_hits,
+        });
+        result.profile = Some(profile);
+    }
 
     let scroll_id = match scroll {
         Some(keep_alive) => {
