@@ -9541,10 +9541,7 @@ impl SingleNodeEngine {
                     }
                 }
                 quorix_search::SortField::Field(name) => {
-                    if matches!(
-                        name.as_str(),
-                        "_id" | "_index" | "_seq_no" | "_primary_term"
-                    ) {
+                    if matches!(name.as_str(), "_id" | "_index" | "_seq_no") {
                         continue;
                     }
                     if unmapped_ok.contains(name) {
@@ -9646,6 +9643,17 @@ impl SingleNodeEngine {
         for spec in fields {
             if spec.field.contains('*') {
                 continue;
+            }
+            if spec.field == "_seq_no"
+                && spec
+                    .format
+                    .as_deref()
+                    .is_some_and(|format| format != "use_field_mapping")
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Field [_seq_no] of type [_seq_no] does not support custom formats"
+                        .to_owned(),
+                });
             }
             let Some(ft) = self.field_type_for_targets(targets, &spec.field) else {
                 continue;

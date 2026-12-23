@@ -45,7 +45,7 @@ pub mod neural_handler;
 pub mod otlp_tracer;
 pub mod params;
 pub mod pprof_handler;
-mod random_score_check;
+mod field_query_checks;
 mod rank_eval;
 pub mod remote_store_handler;
 pub mod router;

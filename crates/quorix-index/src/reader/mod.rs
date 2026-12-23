@@ -6,6 +6,7 @@
 
 mod scoped;
 mod segment;
+mod seq_no_column;
 mod snapshot;
 
 pub use scoped::{

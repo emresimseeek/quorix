@@ -1162,12 +1162,7 @@ fn validate_query_field_types(
     for index in indices {
         if let Ok(meta) = engine.get_index_metadata(index) {
             validate_query_against_meta(&meta, query)?;
-            if let Err(err) = crate::random_score_check::check_random_score_fields(&meta, query) {
-                return Err(QuorixError::ShardFailed {
-                    phase: "query".to_owned(),
-                    failure: Box::new(engine.shard_failure(index, err)),
-                });
-            }
+            crate::field_query_checks::check_field_queries(&meta, query)?;
         }
     }
     Ok(())

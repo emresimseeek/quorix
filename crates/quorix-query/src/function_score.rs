@@ -521,11 +521,10 @@ pub fn eval_random_score_window(
 ) -> QuorixResult<()> {
     let salted = random_score_salted_seed(rs.seed, segment.random_score_salt());
 
-    // A seed without a field hashes the document `_id`, so scores survive merges. Sequence numbers
-    // have no doc values column and use the `_id` as well.
+    // A seed without a field hashes the document `_id`, so scores survive merges.
     let by_id = match rs.field.as_deref() {
         None => rs.seed.is_some(),
-        Some(field) => matches!(field, "_id" | "_seq_no"),
+        Some(field) => field == "_id",
     };
     if by_id {
         active_mask.for_each_active(|rel| {
