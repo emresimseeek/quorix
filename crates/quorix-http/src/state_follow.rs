@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::durable_state::{
     CLUSTER_SETTINGS_PERSISTENT_ID, CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS,
     KIND_KNN_MODEL, KIND_ML_STATE, KIND_PLUGIN_STATE, KIND_SEARCH_PIPELINE, KIND_SECURITY,
-    KIND_SNAPSHOT_REPOSITORY, KIND_STORED_SCRIPT,
+    KIND_SNAPSHOT_REPOSITORY, KIND_SQL_SETTINGS, KIND_STORED_SCRIPT, SQL_SETTINGS_ID,
 };
 use crate::engine::{IndexShard, SingleNodeEngine};
 use crate::knn_handler::KnnModelRecord;
@@ -403,6 +403,7 @@ impl SingleNodeEngine {
         keep(self.follow_ml_state(of(KIND_ML_STATE)));
         keep(self.follow_security(of(KIND_SECURITY), state.security_epoch));
         keep(self.follow_plugins(of(KIND_PLUGIN_STATE)));
+        keep(self.follow_sql_settings(of(KIND_SQL_SETTINGS)));
         keep(self.follow_snapshot_repositories(of(KIND_SNAPSHOT_REPOSITORY)));
         first_error.map_or(Ok(()), Err)
     }
@@ -532,6 +533,24 @@ impl SingleNodeEngine {
                 reason: format!("replicated security config is invalid: {err}"),
                 caused_by: None,
             })
+    }
+
+    fn follow_sql_settings(&self, settings: &Changes<'_>) -> QuorixResult<()> {
+        for (id, raw) in &settings.upserts {
+            let own = self
+                .follow
+                .own
+                .consume(&custom_key(KIND_SQL_SETTINGS, id), Some(raw));
+            if own || *id != SQL_SETTINGS_ID {
+                continue;
+            }
+            let value: Value = serde_json::from_str(raw).map_err(|err| QuorixError::StorageCorruption {
+                reason: format!("replicated sql settings are invalid: {err}"),
+                caused_by: None,
+            })?;
+            let _ = self.sql_ppl_service.update_settings(&value);
+        }
+        Ok(())
     }
 
     fn follow_plugins(&self, plugins: &Changes<'_>) -> QuorixResult<()> {
