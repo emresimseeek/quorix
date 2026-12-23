@@ -138,7 +138,6 @@ pub struct RecoveryTarget {
     uuid: IndexUuid,
     store: Option<Box<dyn RecoveryStore>>,
     stage: RecoveryStage,
-    refresh: bool,
 }
 
 impl RecoveryTarget {
@@ -154,7 +153,6 @@ impl RecoveryTarget {
             uuid,
             store: Some(store),
             stage: RecoveryStage::Receiving,
-            refresh: false,
         }
     }
 
@@ -182,8 +180,7 @@ impl RecoveryTarget {
     /// then has to start again.
     pub fn buffer_ops(&self, ops: Vec<ReplicatedOp>) -> QuorixResult<()> {
         let term = ops.iter().map(|op| op.primary_term).max().unwrap_or(0);
-        self.engine
-            .buffer_recovery_ops(&self.uuid, term, ops, false)
+        self.engine.buffer_recovery_ops(&self.uuid, term, ops)
     }
 
     /// Checks and seals the files, replaces the old copy, opens the index and applies the
@@ -221,8 +218,7 @@ impl RecoveryTarget {
             self.store = None;
             self.stage = RecoveryStage::Open;
         }
-        self.engine
-            .drain_recovery_buffer(&self.name, &self.uuid, &mut self.refresh)?;
+        self.engine.drain_recovery_buffer(&self.name, &self.uuid)?;
         self.stage = RecoveryStage::Done;
         Ok(())
     }

@@ -856,7 +856,9 @@ impl RecoveryDriver {
                     uuid: attempt.uuid,
                     term: attempt.term,
                     ops,
-                    refresh: false,
+                    // The primary may have shown these operations already, and searches reach
+                    // this copy as soon as it is in sync.
+                    refresh: true,
                     global_checkpoint: -1,
                 },
                 Instant::now() + MAPPING_WAIT,

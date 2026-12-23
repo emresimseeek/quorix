@@ -535,7 +535,7 @@ impl SingleNodeEngine {
         ops: Vec<ReplicatedOp>,
         refresh: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
-        match self.buffer_if_recovering(uuid, primary_term, ops, refresh) {
+        match self.buffer_if_recovering(uuid, primary_term, ops) {
             Ok(answer) => answer,
             Err(ops) => self.apply_replicated_now(uuid, primary_term, ops, refresh),
         }

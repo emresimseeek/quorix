@@ -194,7 +194,12 @@ async fn a_job_reads_and_writes_no_more_than_its_creator_may() {
     .await;
 
     // What the creator may do was done; what it may not do left no trace.
-    assert_eq!(s.count_everywhere("data_roll").await, vec![2, 2, 2]);
+    // A node learns of the new index with the next cluster state, which may come after the end
+    // of the job.
+    wait_for("the rollup on every node", || async {
+        s.count_everywhere("data_roll").await == vec![2, 2, 2]
+    })
+    .await;
     let (status, _) = s.call("c", "HEAD", "/data_snoop", &Value::Null).await;
     assert_eq!(status, 404);
     let (_, state) = s

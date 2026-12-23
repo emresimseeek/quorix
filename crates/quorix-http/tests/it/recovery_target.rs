@@ -171,11 +171,22 @@ fn a_copy_in_recovery_is_hidden_buffers_operations_and_applies_them_at_the_end()
             .is_none()
     );
     assert_eq!(engine.checkpoints(&uuid).expect("checkpoints").local, 2);
+    // Searches may reach the copy from now on, so its documents are visible without a refresh
+    // from outside, also those of writes that did not ask for one.
+    let visible = |id: &str| {
+        engine
+            .get_doc("idx", id, false, false)
+            .expect("get")
+            .is_some()
+    };
+    assert!(visible("a") && visible("b") && visible("c"));
     // After the end, operations go to the copy directly.
     let ack = engine
         .apply_replicated_ops(&uuid, 1, vec![op(3, "d", 4)], false)
         .expect("direct");
     assert_eq!(ack.local_checkpoint, 3);
+    // Outside of a recovery a write is not visible before the next refresh.
+    assert!(!visible("d"));
 }
 
 #[test]

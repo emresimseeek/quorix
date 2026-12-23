@@ -24,7 +24,6 @@ pub(crate) enum RecoveryStage {
 struct BufferedBatch {
     term: u64,
     ops: Vec<ReplicatedOp>,
-    refresh: bool,
 }
 
 /// A copy in recovery: the operations that reached it, and the copy it replaces.
@@ -143,13 +142,12 @@ impl SingleNodeEngine {
         uuid: &IndexUuid,
         term: u64,
         ops: Vec<ReplicatedOp>,
-        refresh: bool,
     ) -> Result<QuorixResult<ReplicaCheckpoints>, Vec<ReplicatedOp>> {
         let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = recoveries.get_mut(uuid) else {
             return Err(ops);
         };
-        Ok(entry.push(term, ops, refresh, || self.recovery_index_name(uuid)))
+        Ok(entry.push(term, ops, || self.recovery_index_name(uuid)))
     }
 
     pub(crate) fn buffer_recovery_ops(
@@ -157,9 +155,8 @@ impl SingleNodeEngine {
         uuid: &IndexUuid,
         term: u64,
         ops: Vec<ReplicatedOp>,
-        refresh: bool,
     ) -> QuorixResult<()> {
-        match self.buffer_if_recovering(uuid, term, ops, refresh) {
+        match self.buffer_if_recovering(uuid, term, ops) {
             Ok(answer) => answer.map(|_| ()),
             Err(_) => Err(QuorixError::IllegalState {
                 reason: "no recovery of this index is running".to_owned(),
@@ -246,12 +243,10 @@ impl SingleNodeEngine {
     /// Applies the buffered operations until none is left, and then ends the recovery: the next
     /// batch goes to the shard directly. A batch of an older primary term than the copy knows
     /// is dropped; its operations were either part of the files or are sent again.
-    pub(crate) fn drain_recovery_buffer(
-        &self,
-        name: &str,
-        uuid: &IndexUuid,
-        refresh: &mut bool,
-    ) -> QuorixResult<()> {
+    ///
+    /// The copy is refreshed at the end whether a write asked for it or not: searches may reach
+    /// it from now on, and the primary may have shown these operations already.
+    pub(crate) fn drain_recovery_buffer(&self, name: &str, uuid: &IndexUuid) -> QuorixResult<()> {
         loop {
             let batches = {
                 let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
@@ -270,12 +265,7 @@ impl SingleNodeEngine {
             };
             let mut pending = batches.into_iter();
             while let Some(batch) = pending.next() {
-                let BufferedBatch {
-                    term,
-                    ops,
-                    refresh: asked,
-                } = batch;
-                *refresh |= asked;
+                let BufferedBatch { term, ops } = batch;
                 match self.apply_replicated_now(uuid, term, ops.clone(), false) {
                     Ok(_) => {}
                     Err(QuorixError::Replication {
@@ -284,11 +274,7 @@ impl SingleNodeEngine {
                     }) => {}
                     Err(err) => {
                         // Kept for the next try, in front of what arrived meanwhile.
-                        let mut rest = vec![BufferedBatch {
-                            term,
-                            ops,
-                            refresh: asked,
-                        }];
+                        let mut rest = vec![BufferedBatch { term, ops }];
                         rest.extend(pending);
                         let mut recoveries =
                             self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
@@ -306,11 +292,10 @@ impl SingleNodeEngine {
                 }
             }
         }
-        if *refresh {
-            self.refresh_index(name)?;
-            *refresh = false;
-        }
-        Ok(())
+        // Not `refresh_index`: that refuses a closed index, whose copies are recovered too.
+        let shard = self.shard_by_uuid(uuid)?;
+        let mut state = Self::lock(&shard);
+        Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())
     }
 
     /// Ends a recovery that did not finish. With `restore_stale` the copy that was replaced
@@ -346,7 +331,6 @@ impl RecoveryEntry {
         &mut self,
         term: u64,
         ops: Vec<ReplicatedOp>,
-        refresh: bool,
         name: impl FnOnce() -> String,
     ) -> QuorixResult<ReplicaCheckpoints> {
         if self.overflow {
@@ -360,7 +344,7 @@ impl RecoveryEntry {
             return Err(buffer_full_error(&name()));
         }
         self.bytes += added;
-        self.batches.push(BufferedBatch { term, ops, refresh });
+        self.batches.push(BufferedBatch { term, ops });
         Ok(ReplicaCheckpoints {
             local_checkpoint: -1,
             max_seq_no: -1,

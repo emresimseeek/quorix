@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Docker Compose files and the Helm chart use the released image `ghcr.io/emresimseeek/quorix:1.0.0` by default.
 
+### Fixed
+
+- A copy of an index that had just been recovered could answer searches without documents that other nodes already
+  showed, until its next refresh. No document was lost. A copy is now refreshed before it answers.
+
 ## [1.0.0] - 2026-12-23
 
 First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 REST API
