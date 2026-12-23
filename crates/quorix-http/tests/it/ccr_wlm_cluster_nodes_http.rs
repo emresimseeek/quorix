@@ -469,6 +469,33 @@ async fn cluster_and_nodes_remaining_http_endpoints() {
     assert!(state["metadata"]["indices"]["cluster-idx"].is_object());
     assert!(state.get("routing_table").is_none());
 
+    // Only indices with a block are listed.
+    let state = node.get("/_cluster/state/blocks").await.json();
+    assert_eq!(state["blocks"], serde_json::json!({}));
+    let resp = node
+        .put(
+            "/cluster-idx/_settings",
+            r#"{"index.blocks.read_only":true}"#,
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    let state = node.get("/_cluster/state/blocks").await.json();
+    assert_eq!(
+        state["blocks"],
+        serde_json::json!({"indices": {"cluster-idx": {"5": {
+            "description": "index read-only (api)",
+            "retryable": false,
+            "levels": ["write", "metadata_write"],
+        }}}})
+    );
+    let resp = node
+        .put(
+            "/cluster-idx/_settings",
+            r#"{"index.blocks.read_only":null}"#,
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+
     // GET /_cluster/pending_tasks.
     let resp = node.get("/_cluster/pending_tasks").await;
     assert_eq!(resp.status, StatusCode::OK);

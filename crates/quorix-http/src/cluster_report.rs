@@ -652,11 +652,86 @@ pub(crate) fn write_search_shards(out: &mut Vec<u8>, view: &ClusterView, indices
     out.push(b'}');
 }
 
-/// `"blocks":{...}`: empty while a manager is elected.
+/// Id, description and levels of a block.
+type Block = (&'static str, &'static str, &'static str);
+
+/// Blocks an index can carry: name of the setting, id, description and levels.
+const INDEX_BLOCKS: [(&str, &str, &str, &str); 5] = [
+    (
+        "read_only",
+        "5",
+        "index read-only (api)",
+        "\"write\",\"metadata_write\"",
+    ),
+    ("read", "7", "index read (api)", "\"read\""),
+    ("write", "8", "index write (api)", "\"write\""),
+    (
+        "metadata",
+        "9",
+        "index metadata (api)",
+        "\"metadata_read\",\"metadata_write\"",
+    ),
+    (
+        "read_only_allow_delete",
+        "12",
+        "disk usage exceeded flood-stage watermark, index has read-only-allow-delete block",
+        "\"write\",\"metadata_write\"",
+    ),
+];
+
+/// `"blocks":{...}`: the missing manager and the blocks of all indices, whatever index the
+/// request names.
 pub(crate) fn write_blocks(out: &mut Vec<u8>, view: &ClusterView) {
     out.extend_from_slice(b"\"blocks\":{");
-    if view.manager_node().is_none() {
+    let no_manager = view.manager_node().is_none();
+    if no_manager {
         out.extend_from_slice(b"\"global\":{\"2\":{\"description\":\"no cluster-manager\",\"retryable\":true,\"levels\":[\"metadata_write\"]}}");
+    }
+    let mut blocked: Vec<(&str, Vec<Block>)> = Vec::new();
+    for (name, uuid) in view.state.indices_by_name.iter() {
+        let Some(meta) = view.state.index_by_uuid(uuid) else {
+            continue;
+        };
+        let mut blocks = Vec::new();
+        if crate::indices_ops::is_index_closed(meta) {
+            blocks.push(("4", "index closed", "\"read\",\"write\""));
+        }
+        for (setting, id, description, levels) in INDEX_BLOCKS {
+            if crate::indices_ops::has_index_block(meta, setting) {
+                blocks.push((id, description, levels));
+            }
+        }
+        if !blocks.is_empty() {
+            blocked.push((name.as_ref(), blocks));
+        }
+    }
+    blocked.sort_unstable_by_key(|(name, _)| *name);
+    for (i, (name, blocks)) in blocked.iter().enumerate() {
+        if i == 0 {
+            if no_manager {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"indices\":{");
+        } else {
+            out.push(b',');
+        }
+        write_key(out, name);
+        out.push(b'{');
+        for (j, (id, description, levels)) in blocks.iter().enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            write_key(out, id);
+            out.extend_from_slice(b"{\"description\":");
+            write_json_str(out, description);
+            out.extend_from_slice(b",\"retryable\":false,\"levels\":[");
+            out.extend_from_slice(levels.as_bytes());
+            out.extend_from_slice(b"]}");
+        }
+        out.push(b'}');
+    }
+    if !blocked.is_empty() {
+        out.push(b'}');
     }
     out.push(b'}');
 }
