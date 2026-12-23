@@ -74,7 +74,9 @@ mod tests {
     #[test]
     fn bool_prefix_clauses_carry_the_mapping_boost() {
         let query = Query::Bool(crate::dsl::BoolQuery {
-            should: vec![Query::MatchBoolPrefix(MatchBoolPrefixQuery::new("f", "a b"))],
+            should: vec![Query::MatchBoolPrefix(MatchBoolPrefixQuery::new(
+                "f", "a b",
+            ))],
             ..crate::dsl::BoolQuery::default()
         });
         let boosted = apply_mapping_boosts(query, &[("f".to_owned(), 3.0)]);

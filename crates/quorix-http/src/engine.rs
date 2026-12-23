@@ -8436,15 +8436,20 @@ impl SingleNodeEngine {
     ) -> QuorixResult<ResolvedTarget> {
         let state = self.store.current_state();
         let components: Vec<&str> = expr
-            .map(|e| e.split(',').map(str::trim).filter(|c| !c.is_empty()).collect())
+            .map(|e| {
+                e.split(',')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         let wildcard_only = !expand_closed
             && (components.is_empty()
                 || components.iter().any(|c| c.contains('*') || *c == "_all"));
         let named = |name: &str| {
-            components
-                .iter()
-                .any(|c| !c.contains('*') && *c != "_all" && (*c == name || state.index_by_name(c).is_none()))
+            components.iter().any(|c| {
+                !c.contains('*') && *c != "_all" && (*c == name || state.index_by_name(c).is_none())
+            })
         };
         let mut resolved = resolve_targets(
             &state,
@@ -9067,7 +9072,7 @@ impl SingleNodeEngine {
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
                     q = self.resolve_terms_lookups(&q, sec)?;
-                q = rewrite_query_for_index(&q, &mapping)?;
+                    q = rewrite_query_for_index(&q, &mapping)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
@@ -9275,7 +9280,7 @@ impl SingleNodeEngine {
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
                     q = self.resolve_terms_lookups(&q, sec)?;
-                q = rewrite_query_for_index(&q, &mapping)?;
+                    q = rewrite_query_for_index(&q, &mapping)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }

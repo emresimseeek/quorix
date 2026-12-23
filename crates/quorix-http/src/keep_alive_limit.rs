@@ -7,7 +7,12 @@ const SETTING: &str = "search.max_keep_alive";
 const DEFAULT_MAX_MS: u64 = 86_400_000;
 
 fn display(ms: u64) -> String {
-    for (unit, suffix) in [(86_400_000, "d"), (3_600_000, "h"), (60_000, "m"), (1_000, "s")] {
+    for (unit, suffix) in [
+        (86_400_000, "d"),
+        (3_600_000, "h"),
+        (60_000, "m"),
+        (1_000, "s"),
+    ] {
         if ms >= unit {
             let whole = ms / unit;
             let tenth = (ms % unit) * 10 / unit;

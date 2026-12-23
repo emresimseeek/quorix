@@ -1022,7 +1022,8 @@ impl SingleNodeEngine {
                 } else {
                     field_type_name(&fm.field_type)
                 };
-                let (type_searchable, type_aggregatable) = field_capabilities_for_type(&fm.field_type);
+                let (type_searchable, type_aggregatable) =
+                    field_capabilities_for_type(&fm.field_type);
                 let searchable = type_searchable && fm.indexed;
                 let aggregatable = type_aggregatable && fm.doc_values;
                 let acc = merged

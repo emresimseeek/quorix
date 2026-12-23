@@ -241,7 +241,12 @@ fn specialized_codecs_and_unsigned_long_precision() {
     // The last words form shorter shingles that are prefixed too.
     assert!(sayt.index_prefixes.contains(&"fo".to_owned()));
     assert!(sayt.index_prefixes.contains(&"brown fo".to_owned()));
-    assert_eq!(generate_search_as_you_type_tokens("a b c d", 2).shingles.len(), 1);
+    assert_eq!(
+        generate_search_as_you_type_tokens("a b c d", 2)
+            .shingles
+            .len(),
+        1
+    );
 
     // scaled_float
     assert_eq!(encode_scaled_float(12.345, 100.0), Some(1235));

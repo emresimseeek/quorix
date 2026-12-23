@@ -22,12 +22,10 @@ impl SingleNodeEngine {
         if num_shards <= 1 {
             return;
         }
-        let routing_shards = crate::index_settings::setting(
-            &meta.settings.extra,
-            "number_of_routing_shards",
-        )
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or_else(|| default_routing_shards(num_shards));
+        let routing_shards =
+            crate::index_settings::setting(&meta.settings.extra, "number_of_routing_shards")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or_else(|| default_routing_shards(num_shards));
         let _ = crate::search_limits::visit_mut(query, &mut |q| {
             if let Query::Slice(slice) = q {
                 slice.shards = Some((num_shards, routing_shards));

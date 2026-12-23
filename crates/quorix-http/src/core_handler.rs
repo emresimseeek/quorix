@@ -2440,8 +2440,12 @@ pub(crate) fn run_search(
             let expand_closed = params
                 .get("expand_wildcards")
                 .is_some_and(|v| v.split(',').any(|t| matches!(t.trim(), "closed" | "all")));
-            let resolved =
-                engine.resolve_search_targets_expanding(local_expr, ignore, allow, expand_closed)?;
+            let resolved = engine.resolve_search_targets_expanding(
+                local_expr,
+                ignore,
+                allow,
+                expand_closed,
+            )?;
             let resolved = engine.searchable_targets(resolved, sec)?;
             Arc::new(engine.open_search_scope(resolved)?)
         }

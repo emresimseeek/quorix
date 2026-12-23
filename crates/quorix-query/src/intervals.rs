@@ -17,8 +17,8 @@ use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{PositionOccurrence, ScopedPositionsReader, SegmentReader, TermMeta};
 
 use crate::automaton::{
-    DEFAULT_FUZZY_MAX_EXPANSIONS, DEFAULT_MAX_DETERMINIZED_STATES, compile_regexp, compile_wildcard,
-    expand_fuzzy_terms,
+    DEFAULT_FUZZY_MAX_EXPANSIONS, DEFAULT_MAX_DETERMINIZED_STATES, compile_regexp,
+    compile_wildcard, expand_fuzzy_terms,
 };
 use crate::batch::{ScoreBuffer, SelectionMask};
 use crate::dsl::{
@@ -1292,7 +1292,9 @@ impl<'a> DocPosCache<'a> {
                 if pos.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(Box::new(TermIntervalIterator::from_sorted_unique(pos))))
+                Ok(Some(Box::new(TermIntervalIterator::from_sorted_unique(
+                    pos,
+                ))))
             }
             Children::Rules(rules) => self.build_iter(doc_id, &rules[idx]).map(Some),
         }
@@ -1347,10 +1349,8 @@ impl<'a> DocPosCache<'a> {
             let left = if k == 2 {
                 this.child_iter(doc_id, children, 0)?
             } else {
-                match this.no_overlap_iter(doc_id, children, k - 1, max_gaps)? {
-                    Some(inner) => Some(MaxGapsIntervalIterator::new(inner, max_gaps)),
-                    None => None,
-                }
+                this.no_overlap_iter(doc_id, children, k - 1, max_gaps)?
+                    .map(|inner| MaxGapsIntervalIterator::new(inner, max_gaps))
             };
             let right = this.child_iter(doc_id, children, k - 1)?;
             Ok(left.zip(right).map(|(l, r)| [l, r]))

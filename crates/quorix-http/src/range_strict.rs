@@ -303,7 +303,8 @@ mod term_tests {
 
     #[test]
     fn term_clauses_are_collected_with_their_text() {
-        let found = collect(br#"{"bool":{"must":[{"term":{"r":"foo"}},{"term":{"s":{"value":"bar"}}}]}}"#);
+        let found =
+            collect(br#"{"bool":{"must":[{"term":{"r":"foo"}},{"term":{"s":{"value":"bar"}}}]}}"#);
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|c| c.from_term));
         assert_eq!(found[0].bounds, vec!["foo".to_owned()]);

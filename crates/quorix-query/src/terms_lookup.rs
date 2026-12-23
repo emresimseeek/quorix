@@ -41,8 +41,9 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// Decodes a base64 serialized roaring bitmap (32-bit or 64-bit portable format) into the
 /// integers it holds.
 pub fn decode_bitmap(encoded: &str) -> QuorixResult<Vec<TermValue>> {
-    let bytes = base64_decode(encoded.trim())
-        .ok_or_else(|| bad_bitmap("Invalid value for bitmap type: the bitmap is not valid base64"))?;
+    let bytes = base64_decode(encoded.trim()).ok_or_else(|| {
+        bad_bitmap("Invalid value for bitmap type: the bitmap is not valid base64")
+    })?;
     let cookie = bytes
         .first_chunk::<4>()
         .map(|c| u32::from_le_bytes(*c))
@@ -85,7 +86,9 @@ pub fn contains_terms_lookup(query: &Query) -> bool {
             .into_iter()
             .any(|v| v.iter().any(contains_terms_lookup)),
         Query::ConstantScore(q) => contains_terms_lookup(&q.filter),
-        Query::Boosting(q) => contains_terms_lookup(&q.positive) || contains_terms_lookup(&q.negative),
+        Query::Boosting(q) => {
+            contains_terms_lookup(&q.positive) || contains_terms_lookup(&q.negative)
+        }
         Query::DisMax(q) => q.queries.iter().any(contains_terms_lookup),
         Query::FunctionScore(q) => {
             contains_terms_lookup(&q.query)
@@ -145,7 +148,11 @@ pub fn resolve_terms_lookups(
         }
         Query::DisMax(q) => {
             let mut out = q.clone();
-            out.queries = q.queries.iter().map(&mut rec).collect::<QuorixResult<_>>()?;
+            out.queries = q
+                .queries
+                .iter()
+                .map(&mut rec)
+                .collect::<QuorixResult<_>>()?;
             Query::DisMax(out)
         }
         Query::FunctionScore(q) => {
@@ -192,7 +199,11 @@ pub fn resolve_terms_lookups(
         }
         Query::Hybrid(q) => {
             let mut out = q.clone();
-            out.queries = q.queries.iter().map(&mut rec).collect::<QuorixResult<_>>()?;
+            out.queries = q
+                .queries
+                .iter()
+                .map(&mut rec)
+                .collect::<QuorixResult<_>>()?;
             if let Some(filter) = q.filter.as_deref() {
                 out.filter = Some(Box::new(rec(filter)?));
             }

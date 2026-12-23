@@ -172,7 +172,11 @@ fn parse_i64_param(name: &str, raw: &str) -> QuorixResult<i64> {
 
 fn parse_non_negative_param(name: &str, raw: &str) -> QuorixResult<usize> {
     let n = parse_i64_param(name, raw)?;
-    usize::try_from(n).map_err(|_| illegal(format!("[{name}] parameter cannot be negative, found [{n}]")))
+    usize::try_from(n).map_err(|_| {
+        illegal(format!(
+            "[{name}] parameter cannot be negative, found [{n}]"
+        ))
+    })
 }
 
 /// Reads an integer option the way the request parsers of OpenSearch do: numbers lose their
@@ -1226,21 +1230,23 @@ fn parse_track_total_hits(value: &ArenaValue<'_>) -> QuorixResult<(TrackTotalHit
     match value {
         ArenaValue::Bool(true) => Ok((TrackTotalHits::Accurate, false)),
         ArenaValue::Bool(false) => Ok((TrackTotalHits::Count(1), true)),
-        ArenaValue::Number(n) => Ok((
-            match n.as_i64() {
-                Some(-1) => TrackTotalHits::Accurate,
-                Some(v) if v >= 0 => TrackTotalHits::Count(v as u64),
-                Some(v) => {
-                    return Err(illegal(format!(
-                        "[track_total_hits] parameter must be positive or equals to -1, got {v}"
-                    )));
-                }
-                None => TrackTotalHits::Count(n.as_u64().ok_or_else(|| {
-                    illegal("[track_total_hits] must be a non-negative integer")
-                })?),
-            },
-            false,
-        )),
+        ArenaValue::Number(n) => {
+            Ok((
+                match n.as_i64() {
+                    Some(-1) => TrackTotalHits::Accurate,
+                    Some(v) if v >= 0 => TrackTotalHits::Count(v as u64),
+                    Some(v) => {
+                        return Err(illegal(format!(
+                            "[track_total_hits] parameter must be positive or equals to -1, got {v}"
+                        )));
+                    }
+                    None => TrackTotalHits::Count(n.as_u64().ok_or_else(|| {
+                        illegal("[track_total_hits] must be a non-negative integer")
+                    })?),
+                },
+                false,
+            ))
+        }
         _ => Err(parse_err("[track_total_hits] must be a boolean or integer")),
     }
 }

@@ -248,9 +248,15 @@ fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
                 qs.insert(field.to_owned(), serde_json::Value::String(v.clone()));
             }
         }
-        for (param, field) in [("analyze_wildcard", "analyze_wildcard"), ("lenient", "lenient")] {
+        for (param, field) in [
+            ("analyze_wildcard", "analyze_wildcard"),
+            ("lenient", "lenient"),
+        ] {
             if let Some(v) = extra.get(param) {
-                qs.insert(field.to_owned(), serde_json::Value::Bool(v.is_empty() || v == "true"));
+                qs.insert(
+                    field.to_owned(),
+                    serde_json::Value::Bool(v.is_empty() || v == "true"),
+                );
             }
         }
         let query = serde_json::json!({ "query_string": qs });
@@ -985,7 +991,8 @@ async fn op_field_caps(
             let mut kept = Vec::with_capacity(targets.len());
             for target in targets {
                 let request = quorix_search::CountRequest::new(query.clone());
-                let hits = eng.count_with_security(std::slice::from_ref(&target), &request, &sec)?;
+                let hits =
+                    eng.count_with_security(std::slice::from_ref(&target), &request, &sec)?;
                 if hits.response.count > 0 {
                     kept.push(target);
                 }
@@ -1035,24 +1042,28 @@ fn index_filter_from_body(body: &[u8]) -> QuorixResult<Option<quorix_query::Quer
     };
     let mut raw = Vec::with_capacity(body.len());
     crate::json_out::write_arena_value(&mut raw, filter);
-    let text = String::from_utf8(raw)
-        .map_err(|_| QuorixError::Parsing {
-            reason: "[index_filter] must be valid UTF-8".to_owned(),
-            line: None,
-            col: None,
-            caused_by: None,
-        })?;
+    let text = String::from_utf8(raw).map_err(|_| QuorixError::Parsing {
+        reason: "[index_filter] must be valid UTF-8".to_owned(),
+        line: None,
+        col: None,
+        caused_by: None,
+    })?;
     quorix_query::parse_query_dsl(&text).map(Some)
 }
 
 /// Adds an `unmapped` type to every field for the indices that do not map it.
 fn add_unmapped_field_caps(
     indices: &[String],
-    caps: &mut std::collections::BTreeMap<String, std::collections::BTreeMap<String, FieldCapEntry>>,
+    caps: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, FieldCapEntry>,
+    >,
 ) {
     for types in caps.values_mut() {
-        let mapped: std::collections::BTreeSet<&String> =
-            types.values().flat_map(|entry| entry.indices.iter()).collect();
+        let mapped: std::collections::BTreeSet<&String> = types
+            .values()
+            .flat_map(|entry| entry.indices.iter())
+            .collect();
         let missing: Vec<String> = indices
             .iter()
             .filter(|index| !mapped.contains(index))
@@ -1237,11 +1248,13 @@ async fn op_explain(
         || extra.contains_key("_source_excludes")
         || extra.contains_key("stored_fields");
     if wants_get {
-        let filter = crate::search_dsl::source_filter_from_params(extra, quorix_search::SourceFilter::None);
+        let filter =
+            crate::search_dsl::source_filter_from_params(extra, quorix_search::SourceFilter::None);
         let eng = Arc::clone(engine);
         let sec = ctx.security_context.clone();
         let (index, id) = (res.index.clone(), res.id.clone());
-        let doc = blocking(move || eng.get_doc_with_security(&index, &id, true, false, &sec)).await?;
+        let doc =
+            blocking(move || eng.get_doc_with_security(&index, &id, true, false, &sec)).await?;
         if let Some(doc) = doc {
             out.extend_from_slice(b",\"get\":{\"_seq_no\":");
             out.extend_from_slice(doc.seq_no.to_string().as_bytes());

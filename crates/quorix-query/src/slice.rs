@@ -107,19 +107,29 @@ pub(crate) fn eval_slice_window(
         match dv.raw_column_kind() {
             ColumnKind::NumericI64 | ColumnKind::DateMillis => {
                 dv.for_each_batch_1024_i64(base_doc, words, |doc_id, values| {
-                    visit(doc_id, any_value(values, |&v| q.contains_number(v, shard_of_doc(doc_id))));
+                    visit(
+                        doc_id,
+                        any_value(values, |&v| q.contains_number(v, shard_of_doc(doc_id))),
+                    );
                 })?;
             }
             ColumnKind::NumericU64 => {
                 dv.for_each_batch_1024_u64(base_doc, words, |doc_id, values| {
-                    visit(doc_id, any_value(values, |&v| q.contains_number(v as i64, shard_of_doc(doc_id))));
+                    visit(
+                        doc_id,
+                        any_value(values, |&v| {
+                            q.contains_number(v as i64, shard_of_doc(doc_id))
+                        }),
+                    );
                 })?;
             }
             ColumnKind::Boolean => {
                 dv.for_each_batch_1024_bool(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| q.contains_number(i64::from(v), shard_of_doc(doc_id))),
+                        any_value(values, |&v| {
+                            q.contains_number(i64::from(v), shard_of_doc(doc_id))
+                        }),
                     );
                 })?;
             }
@@ -135,7 +145,9 @@ pub(crate) fn eval_slice_window(
                 dv.for_each_batch_1024_f64(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| q.contains_number(sortable(v), shard_of_doc(doc_id))),
+                        any_value(values, |&v| {
+                            q.contains_number(sortable(v), shard_of_doc(doc_id))
+                        }),
                     );
                 })?;
             }
@@ -291,7 +303,9 @@ mod tests {
             .collect();
         assert_eq!(ids, [3, 4, 5, 6, 7, 8, 9]);
         let first = slice("n", 0);
-        let numbers: Vec<i64> = (0..10).filter(|&n| first.contains_number(n, None)).collect();
+        let numbers: Vec<i64> = (0..10)
+            .filter(|&n| first.contains_number(n, None))
+            .collect();
         assert_eq!(numbers, [0, 3, 4, 5, 6, 7, 9]);
     }
 

@@ -21,18 +21,17 @@ use super::ast::{
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HasChildQuery,
     HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule,
-    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRegexpRule, IntervalRule,
-    IntervalWildcardRule, IntervalsQuery, KnnMethodParameters, KnnQuery, MatchAllQuery,
-    MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery,
-    MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause,
-    MsmSimple, MultiMatchQuery, MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode,
-    NeuralQuery, NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef,
-    PinnedQuery, PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
-    RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
-    RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
-    SimpleQueryStringQuery, TermQuery, TermValue, TermsLookupQuery, TermsQuery, TermsSetQuery,
-    WildcardQuery,
-    ZeroTermsQuery,
+    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRegexpRule,
+    IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters, KnnQuery,
+    MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery,
+    MatchPhraseQuery, MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike,
+    MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery, MultiMatchType, MultiValueMode,
+    NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams, NeuralSparseQuery,
+    ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query, QueryStringQuery,
+    RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue, RankFeatureFunction,
+    RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode,
+    ScriptQuery, ScriptScoreQuery, SimpleQueryStringQuery, TermQuery, TermValue, TermsLookupQuery,
+    TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery,
 };
 use super::span_ast::{
     SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery,
@@ -788,19 +787,17 @@ impl<'de> QueryParser<'de> {
                 "[terms] query does not support [{other}] in the lookup specification"
             ))),
         })?;
-        let index = index
-            .ok_or_else(|| self.error_at_prev("[terms] query lookup requires [index]"))?;
+        let index =
+            index.ok_or_else(|| self.error_at_prev("[terms] query lookup requires [index]"))?;
         let path =
             path.ok_or_else(|| self.error_at_prev("[terms] query lookup requires [path]"))?;
         if id.is_none() && query.is_none() {
-            return Err(self.error_at_prev(
-                "[terms] query lookup requires either [id] or [query]",
-            ));
+            return Err(self.error_at_prev("[terms] query lookup requires either [id] or [query]"));
         }
         if id.is_some() && query.is_some() {
-            return Err(self.error_at_prev(
-                "[terms] query lookup cannot specify both [id] and [query]",
-            ));
+            return Err(
+                self.error_at_prev("[terms] query lookup cannot specify both [id] and [query]")
+            );
         }
         Ok(TermsLookupQuery {
             field: field.to_owned(),
@@ -3860,6 +3857,11 @@ impl<'de> QueryParser<'de> {
                 };
                 Ok(())
             }
+            "cutoff_frequency" => {
+                this.parse_f64_value("cutoff_frequency")?;
+                has_cutoff_frequency = true;
+                Ok(())
+            }
             "tie_breaker" => {
                 tie_breaker = this.parse_f32_finite("tie_breaker")?;
                 Ok(())
@@ -5471,9 +5473,7 @@ impl<'de> QueryParser<'de> {
             Some(m) if m.eq_ignore_ascii_case("ordered") => Ok((true, false)),
             Some(m) if m.eq_ignore_ascii_case("unordered") => Ok((false, false)),
             Some(m) if m.eq_ignore_ascii_case("unordered_no_overlap") => Ok((false, true)),
-            Some(m) => Err(self.error_at_prev(format!(
-                "no mode can be parsed from ordinal {m}"
-            ))),
+            Some(m) => Err(self.error_at_prev(format!("no mode can be parsed from ordinal {m}"))),
         }
     }
 
