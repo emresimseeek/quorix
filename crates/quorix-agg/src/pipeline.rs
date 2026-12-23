@@ -1858,7 +1858,8 @@ fn execute_serial_diff(
 
 fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f64> {
     if window.is_empty() {
-        return None;
+        // The sum of nothing is zero; the other functions have no value.
+        return matches!(builtin, MovingFnBuiltin::Sum).then_some(0.0);
     }
     match builtin {
         MovingFnBuiltin::UnweightedAvg => {

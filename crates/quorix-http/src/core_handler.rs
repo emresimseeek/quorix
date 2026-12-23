@@ -435,7 +435,13 @@ impl<F> CoreHttpHandler<F> {
         let index = required_param(ctx, "index")?;
         let id = required_param(ctx, "id")?;
         let opts = write_options(&ctx.query.extra, false)?;
-        let (request, body_filter) = parse_update_body(&ctx.effective_body)?;
+        let rewritten = rewrite_stored_scripts_in_body(&ctx.effective_body, &|id| {
+            self.engine
+                .get_stored_script(id)
+                .map(|record| (record.lang, record.source))
+        })?;
+        let update_body = rewritten.as_deref().unwrap_or(&ctx.effective_body);
+        let (request, body_filter) = parse_update_body(update_body)?;
         let mut request = request;
         request.retry_on_conflict = param_num(&ctx.query.extra, "retry_on_conflict")?.unwrap_or(0);
         let filter = match body_filter {

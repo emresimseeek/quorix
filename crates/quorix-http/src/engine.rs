@@ -7660,7 +7660,12 @@ impl SingleNodeEngine {
             });
         }
         let target = self.resolve_write_alias_target(index)?;
-        let shard = self.shard(target.as_deref().unwrap_or(index))?;
+        // An update that can create the document also creates a missing index.
+        let shard = if request.upsert.is_some() || request.doc_as_upsert || request.scripted_upsert {
+            self.ensure_index(target.as_deref().unwrap_or(index))?
+        } else {
+            self.shard(target.as_deref().unwrap_or(index))?
+        };
         let user_concurrency = opts.concurrency()?;
         let mut guard = Self::lock(&shard);
         self.check_write_allowed(&guard.metadata)?;
@@ -10919,6 +10924,45 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
         analysis: Option<serde_json::Value>,
         #[serde(default)]
         index: Option<Box<SettingsBlock>>,
+        /// Settings given as flat dotted keys, such as `index.analysis.analyzer.default.type`.
+        #[serde(flatten)]
+        flat: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+    /// The analysis settings of a block: the nested object plus flat `analysis.*` keys.
+    fn analysis_of(b: &SettingsBlock) -> Option<serde_json::Value> {
+        let mut root = match b.analysis.as_ref() {
+            Some(serde_json::Value::Object(map)) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let mut any = !root.is_empty();
+        for (key, value) in &b.flat {
+            let Some(path) = key
+                .strip_prefix("index.analysis.")
+                .or_else(|| key.strip_prefix("analysis."))
+            else {
+                continue;
+            };
+            let mut cur = &mut root;
+            let mut parts = path.split('.').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    cur.insert(part.to_owned(), value.clone());
+                    any = true;
+                } else {
+                    let entry = cur
+                        .entry(part.to_owned())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if !entry.is_object() {
+                        *entry = serde_json::Value::Object(serde_json::Map::new());
+                    }
+                    let Some(next) = entry.as_object_mut() else {
+                        break;
+                    };
+                    cur = next;
+                }
+            }
+        }
+        any.then(|| serde_json::Value::Object(root))
     }
     #[derive(serde::Deserialize, Default)]
     struct Body {
@@ -11058,7 +11102,7 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
                         }
                     }
                 }
-                if let Some(serde_json::Value::Object(analysis)) = b.analysis.as_ref() {
+                if let Some(serde_json::Value::Object(analysis)) = analysis_of(b).as_ref() {
                     if let Ok(serialized) =
                         serde_json::to_string(&serde_json::Value::Object(analysis.clone()))
                     {

@@ -1193,6 +1193,7 @@ fn parse_track_total_hits(value: &ArenaValue<'_>) -> QuorixResult<(TrackTotalHit
             ),
             false,
         )),
+        ArenaValue::Str(text) => parse_track_total_hits_param(text),
         _ => Err(parse_err("[track_total_hits] must be a boolean or integer")),
     }
 }

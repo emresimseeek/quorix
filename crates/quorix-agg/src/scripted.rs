@@ -536,7 +536,16 @@ pub fn execute_script_terms_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    execute_script_terms_agg_ordered(script, size, min_doc_count, &[], segments, sec, fill_mask)
+    execute_script_terms_agg_ordered(
+        script,
+        size,
+        min_doc_count,
+        &[],
+        false,
+        segments,
+        sec,
+        fill_mask,
+    )
 }
 
 /// Executes a `terms` aggregation with a Painless `script` value source,
@@ -546,6 +555,7 @@ pub fn execute_script_terms_agg_ordered<F>(
     size: usize,
     min_doc_count: u64,
     order: &[crate::ast::TermsOrderCriterion],
+    numeric_as_double: bool,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     mut fill_mask: F,
@@ -554,6 +564,8 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    // Keys that came from numbers: whole numbers or fractions.
+    let mut kinds: BTreeMap<String, bool> = BTreeMap::new();
     for (seg_idx, segment) in segments.iter().enumerate() {
         let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
         let mut bridge =
@@ -581,6 +593,15 @@ where
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         if let Some(key) = val.to_sort_string() {
+                            match &val {
+                                ScriptValue::Int(_) => {
+                                    kinds.entry(key.clone()).or_insert(false);
+                                }
+                                ScriptValue::Float(_) => {
+                                    kinds.insert(key.clone(), true);
+                                }
+                                _ => {}
+                            }
                             *counts.entry(key).or_insert(0) += 1;
                         }
                     }
@@ -628,7 +649,15 @@ where
     let buckets = entries
         .into_iter()
         .map(|(k, doc_count)| TermsBucket {
-            key: BucketKey::String(k),
+            key: match kinds.get(&k) {
+                Some(&fraction) if fraction || numeric_as_double => k
+                    .parse::<f64>()
+                    .map_or(BucketKey::String(k.clone()), BucketKey::Float),
+                Some(_) => k
+                    .parse::<i64>()
+                    .map_or(BucketKey::String(k.clone()), BucketKey::Integer),
+                None => BucketKey::String(k),
+            },
             key_as_string: None,
             doc_count,
             doc_count_error_upper_bound: None,

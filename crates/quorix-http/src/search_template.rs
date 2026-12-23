@@ -450,7 +450,18 @@ pub(crate) fn op_render_search_template(
 
 /// `GET|POST [/{index}]/_msearch/template`.
 /// The answer for a template that rendered to text that is not JSON.
-fn invalid_json_error(rendered: &str) -> serde_json::Value {
+fn invalid_json_error(rendered: &str, at_end: bool) -> serde_json::Value {
+    if at_end {
+        let reason = "Unexpected end-of-input: expected close marker for Object (start marker at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); byte offset: #UNKNOWN])\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); byte offset: #UNKNOWN]";
+        return json!({
+            "error": {
+                "root_cause": [{"type": "unexpected_end_of_input_exception", "reason": reason}],
+                "type": "unexpected_end_of_input_exception",
+                "reason": reason
+            },
+            "status": 400
+        });
+    }
     let token: String = rendered
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .find(|word| {
@@ -532,7 +543,8 @@ pub(crate) fn op_msearch_template(
     for request in &requests {
         broken.push(match render_request(engine, request) {
             Ok(rendered) if serde_json::from_str::<Value>(&rendered).is_err() => {
-                Some(invalid_json_error(&rendered))
+                let at_end = serde_json::from_str::<Value>(&rendered).is_err_and(|e| e.is_eof());
+                Some(invalid_json_error(&rendered, at_end))
             }
             Err(err) => {
                 let (error, status) = err.error_value();

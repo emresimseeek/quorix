@@ -1342,6 +1342,17 @@ impl<'a, 'i> Executor<'a, 'i> {
     /// Boxes the script result. Temporal and unsigned values have no `DefValue` form, so they
     /// leave the VM as strings, the way OpenSearch serialises them in a response.
     fn box_return_value(&mut self, value: RegValue) -> Result<DefValue, ScriptError> {
+        if let RegValue::GeoPoint(point) = &value {
+            // A geo point leaves as `{lat, lon}`.
+            let map = self.arena.alloc_map()?;
+            let handle = map.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+            for (name, degrees) in [("lat", point.lat), ("lon", point.lon)] {
+                let key = self.arena.alloc_str(name)?;
+                self.arena
+                    .map_insert(handle, key, DefValue::from_f64(degrees))?;
+            }
+            return Ok(map);
+        }
         let text = match &value {
             RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) => {
                 crate::stdlib_time::zoned_to_xcontent_text(zoned)

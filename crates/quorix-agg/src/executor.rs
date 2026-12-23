@@ -1087,6 +1087,7 @@ where
                     terms_spec.size,
                     terms_spec.min_doc_count,
                     &terms_spec.order,
+                    !terms_spec.field.is_empty(),
                     segments,
                     sec,
                     &mut fill_mask,
