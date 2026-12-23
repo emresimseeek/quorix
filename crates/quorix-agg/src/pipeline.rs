@@ -1943,7 +1943,7 @@ fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f6
             let sum: f64 = window.iter().copied().sum();
             Some(sum / window.len() as f64)
         }
-        MovingFnBuiltin::Sum => Some(window.iter().copied().sum()),
+        MovingFnBuiltin::Sum => Some(compensated_sum(window)),
         MovingFnBuiltin::Min => window.iter().copied().reduce(f64::min),
         MovingFnBuiltin::Max => window.iter().copied().reduce(f64::max),
         MovingFnBuiltin::StdDev => {
@@ -1964,20 +1964,23 @@ fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f6
                 return Some(window[0]);
             }
             let mut level = window[0];
-            let mut trend = window[1] - window[0];
+            let mut trend = 0.0_f64;
             for &v in &window[1..] {
                 let prev_level = level;
-                level = alpha * v + (1.0 - alpha) * (level + trend);
-                trend = beta * (level - prev_level) + (1.0 - beta) * trend;
+                let prev_trend = trend;
+                level = alpha * v + (1.0 - alpha) * (prev_level + prev_trend);
+                trend = beta * (level - prev_level) + (1.0 - beta) * prev_trend;
             }
-            Some(level + trend)
+            Some(level)
         }
         MovingFnBuiltin::LinearWeightedAvg => {
+            // The reference starts its weight total at one, so the divisor is one larger than the
+            // sum of the weights.
             let mut weighted = 0.0_f64;
-            let mut weight_sum = 0.0_f64;
+            let mut weight_sum = 1.0_f64;
             for (idx, &v) in window.iter().enumerate() {
                 let w = (idx + 1) as f64;
-                weighted += w * v;
+                weighted += v * w;
                 weight_sum += w;
             }
             Some(weighted / weight_sum)
@@ -1993,6 +1996,9 @@ fn execute_moving_fn(
 ) -> QuorixResult<()> {
     if spec.window == 0 {
         return Err(agg_exec_err("moving_fn [window] must be >= 1"));
+    }
+    if spec.legacy_moving_avg && spec.predict.is_some() {
+        return Err(agg_exec_err("[predict] is not supported in [moving_avg]"));
     }
     let series = read_parent_series(sub_aggs, bucket_res, &spec.buckets_path)?;
     // A gap has no value and gets no result; the window is made of the values that exist.
@@ -2015,11 +2021,22 @@ fn execute_moving_fn(
         if eff.is_none() {
             continue;
         }
-        let end = index.saturating_add(spec.shift).min(values.len());
-        let start = (index + spec.shift).saturating_sub(spec.window).min(end);
+        let upper = i64::try_from(values.len()).unwrap_or(i64::MAX);
+        let at = i64::try_from(index)
+            .unwrap_or(i64::MAX)
+            .saturating_add(spec.shift);
+        let end = at.clamp(0, upper) as usize;
+        let start = at
+            .saturating_sub(i64::try_from(spec.window).unwrap_or(i64::MAX))
+            .clamp(0, upper) as usize;
         index += 1;
         win_buf.clear();
-        win_buf.extend_from_slice(&values[start..end]);
+        if start < end {
+            win_buf.extend_from_slice(&values[start..end]);
+        }
+        if spec.legacy_moving_avg && win_buf.is_empty() {
+            continue;
+        }
         let val = if let Some(ref script) = spec.custom_script {
             crate::scripted::eval_moving_fn_custom_script(script, &win_buf)?
         } else {
@@ -2388,5 +2405,35 @@ mod percentile_pick_tests {
         assert_eq!(pick(75.0), 44.5);
         assert_eq!(pick(95.0), 54.5);
         assert_eq!(pick(100.0), 54.5);
+    }
+}
+
+/// Sum with Kahan compensation, as a stream of doubles adds them up.
+fn compensated_sum(values: &[f64]) -> f64 {
+    let (mut sum, mut compensation, mut simple) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &v in values {
+        simple += v;
+        let y = v - compensation;
+        let t = sum + y;
+        compensation = (t - sum) - y;
+        sum = t;
+    }
+    let total = sum - compensation;
+    if total.is_nan() && simple.is_infinite() {
+        simple
+    } else {
+        total
+    }
+}
+
+#[cfg(test)]
+mod compensated_sum_tests {
+    use super::compensated_sum;
+
+    #[test]
+    fn small_terms_are_not_lost() {
+        let mut values = vec![1.0e16];
+        values.extend(std::iter::repeat_n(1.0, 10));
+        assert_eq!(compensated_sum(&values), 1.0e16 + 10.0);
     }
 }

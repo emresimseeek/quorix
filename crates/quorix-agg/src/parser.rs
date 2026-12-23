@@ -60,6 +60,7 @@ pub fn parse_aggs_bytes(input: &[u8]) -> QuorixResult<AggTree> {
     if reader.skip_ws().is_some() {
         return Err(reader.error_at_prev("trailing characters after aggregations JSON"));
     }
+    crate::pipeline_validation::validate_pipelines(&tree)?;
     validate_placement(&tree, None, true)?;
     Ok(tree)
 }
@@ -960,6 +961,11 @@ impl<'a> AggParser<'a> {
                 "moving_fn" => {
                     kind = Some(AggKind::Pipeline(PipelineAggSpec::MovingFn(
                         self.parse_moving_fn_body(depth + 1)?,
+                    )));
+                }
+                "moving_avg" => {
+                    kind = Some(AggKind::Pipeline(PipelineAggSpec::MovingFn(
+                        self.parse_moving_avg_body(depth + 1)?,
                     )));
                 }
                 "bucket_script" => {
@@ -3229,14 +3235,13 @@ impl<'a> AggParser<'a> {
     // Pipeline Aggregation Parsers
     // --------------------------------------------------------------------------------------------
 
-    fn parse_gap_policy(&mut self, agg_type: &str) -> QuorixResult<GapPolicy> {
+    fn parse_gap_policy(&mut self, _agg_type: &str) -> QuorixResult<GapPolicy> {
         let s = self.read_string()?;
         match s.as_str() {
             "skip" => Ok(GapPolicy::Skip),
             "insert_zeros" => Ok(GapPolicy::InsertZeros),
-            "keep_values" => Ok(GapPolicy::KeepValues),
             other => Err(self.error_at_prev(format!(
-                "invalid gap_policy [{other}] in [{agg_type}]; expected skip, insert_zeros, or keep_values"
+                "Invalid gap policy: [{other}], accepted values: [insert_zeros, skip]"
             ))),
         }
     }
@@ -3557,7 +3562,15 @@ impl<'a> AggParser<'a> {
                     }
                 },
                 "from" => from = self.read_u64_value("from")? as usize,
-                "size" => size = Some(self.read_u64_value("size")? as usize),
+                "size" => {
+                    let value = self.read_u64_value("size")?;
+                    if value == 0 {
+                        return Err(self.error_at_prev(
+                            "[bucket_sort] failed to parse field [size]: [size] must be a positive integer: [0]",
+                        ));
+                    }
+                    size = Some(value as usize);
+                }
                 "gap_policy" => gap_policy = self.parse_gap_policy("bucket_sort")?,
                 other => {
                     return Err(names::unknown_field(
@@ -3834,7 +3847,7 @@ impl<'a> AggParser<'a> {
         let mut gap_policy = GapPolicy::Skip;
         let mut format: Option<String> = None;
         let mut window: Option<usize> = None;
-        let mut shift = 0_usize;
+        let mut shift = 0_i64;
         let mut builtin: Option<MovingFnBuiltin> = None;
         let mut predict: Option<usize> = None;
         let mut first = true;
@@ -3866,7 +3879,7 @@ impl<'a> AggParser<'a> {
                     }
                     window = Some(w as usize);
                 }
-                "shift" => shift = self.read_u64_value("shift")? as usize,
+                "shift" => shift = self.read_i64_value("shift")?,
                 "script" => builtin = Some(self.parse_moving_fn_script(depth + 1)?),
                 "predict" => predict = Some(self.read_u64_value("predict")? as usize),
                 other => {
@@ -3900,6 +3913,152 @@ impl<'a> AggParser<'a> {
             builtin,
             predict,
             custom_script: None,
+            legacy_moving_avg: false,
+        })
+    }
+
+    /// Legacy `moving_avg`: a model name with settings instead of a script.
+    fn parse_moving_avg_body(&mut self, depth: usize) -> QuorixResult<MovingFnSpec> {
+        self.check_depth(depth)?;
+        self.expect_byte(b'{', "`{` starting moving_avg body")?;
+        let mut buckets_path: Option<String> = None;
+        let mut gap_policy = GapPolicy::Skip;
+        let mut format: Option<String> = None;
+        let mut window = 5_usize;
+        let mut predict: Option<usize> = None;
+        let mut model = "simple".to_owned();
+        let mut alpha: Option<f64> = None;
+        let mut beta: Option<f64> = None;
+        let mut settings: Vec<String> = Vec::new();
+        let mut first = true;
+        loop {
+            match self.peek_ws() {
+                Some(b'}') => {
+                    self.parser.read.eat(1);
+                    break;
+                }
+                Some(b',') if !first => {
+                    self.parser.read.eat(1);
+                }
+                Some(b'"') if first => {}
+                _ => return Err(self.error("expected field key or `}`")),
+            }
+            first = false;
+            let key = self.read_string()?;
+            self.expect_colon()?;
+            match key.as_str() {
+                "buckets_path" => {
+                    if self.peek_ws() == Some(b'[') {
+                        self.parser.read.eat(1);
+                        loop {
+                            if self.peek_ws() == Some(b']') {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            let p = self.read_string()?;
+                            buckets_path.get_or_insert(p);
+                            if self.peek_ws() == Some(b',') {
+                                self.parser.read.eat(1);
+                            }
+                        }
+                    } else {
+                        buckets_path = Some(self.read_string()?);
+                    }
+                }
+                "gap_policy" => gap_policy = self.parse_gap_policy("moving_avg")?,
+                "format" => format = Some(self.read_string()?),
+                "window" => {
+                    let w = self.read_i64_value("window")?;
+                    if w <= 0 {
+                        return Err(self.error_at_prev(
+                            "[window] value must be a positive, non-zero integer.",
+                        ));
+                    }
+                    window = w as usize;
+                }
+                "predict" => {
+                    let v = self.read_i64_value("predict")?;
+                    if v <= 0 {
+                        return Err(
+                            self.error_at_prev("[predict] value must be a positive integer.")
+                        );
+                    }
+                    predict = Some(v as usize);
+                }
+                "model" => model = self.read_string()?,
+                "minimize" => {
+                    let _ = self.read_bool_value("minimize")?;
+                }
+                "settings" => {
+                    self.expect_byte(b'{', "`{` starting moving_avg settings")?;
+                    let mut s_first = true;
+                    loop {
+                        match self.peek_ws() {
+                            Some(b'}') => {
+                                self.parser.read.eat(1);
+                                break;
+                            }
+                            Some(b',') if !s_first => {
+                                self.parser.read.eat(1);
+                            }
+                            Some(b'"') if s_first => {}
+                            _ => return Err(self.error("expected settings key or `}`")),
+                        }
+                        s_first = false;
+                        let sk = self.read_string()?;
+                        self.expect_colon()?;
+                        match sk.as_str() {
+                            "alpha" => alpha = Some(self.read_f64_value("alpha")?),
+                            "beta" => beta = Some(self.read_f64_value("beta")?),
+                            _ => {
+                                settings.push(sk);
+                                self.skip_json_value(depth + 2)?;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(self.error(format!(
+                        "Unknown key for a VALUE in [moving_avg]: [{other}]."
+                    )));
+                }
+            }
+        }
+        let buckets_path = buckets_path.ok_or_else(|| {
+            self.error_at_prev("Missing required field [buckets_path] for movingAvg aggregation")
+        })?;
+        let builtin = match model.as_str() {
+            "simple" if alpha.is_none() && beta.is_none() => MovingFnBuiltin::UnweightedAvg,
+            "linear" if alpha.is_none() && beta.is_none() => MovingFnBuiltin::LinearWeightedAvg,
+            "ewma" if beta.is_none() => MovingFnBuiltin::Ewma {
+                alpha: alpha.unwrap_or(0.3),
+            },
+            "holt" => MovingFnBuiltin::Holt {
+                alpha: alpha.unwrap_or(0.3),
+                beta: beta.unwrap_or(0.1),
+            },
+            "simple" | "linear" | "ewma" => {
+                return Err(self.error(format!("Could not parse settings for model [{model}].")));
+            }
+            other => {
+                return Err(self.error(format!(
+                    "Unknown model [{other}]; supported models are simple, linear, ewma and holt"
+                )));
+            }
+        };
+        if !settings.is_empty() {
+            return Err(self.error(format!("Could not parse settings for model [{model}].")));
+        }
+        Ok(MovingFnSpec {
+            buckets_path,
+            gap_policy,
+            format,
+            window,
+            shift: 0,
+            builtin,
+            predict,
+            custom_script: None,
+            legacy_moving_avg: true,
         })
     }
 

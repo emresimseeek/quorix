@@ -2327,6 +2327,9 @@ pub struct TopHitEntry {
     /// Sort values for this hit (omitted when no sort criteria are emitted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort: Vec<TopValue>,
+    /// Place of a nested document inside its root document (`_nested`).
+    #[serde(rename = "_nested", default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<serde_json::Value>,
 }
 
 /// Inner `hits` envelope inside `top_hits`.
@@ -3306,6 +3309,19 @@ impl MovingFnBuiltin {
             .next()
             .unwrap_or("")
             .trim();
+        // Numeric literal arguments after `values`, e.g. `ewma(values, 0.5)`.
+        let literal_args: Vec<f64> = trimmed
+            .split_once('(')
+            .and_then(|(_, rest)| rest.rsplit_once(')'))
+            .map(|(args, _)| {
+                args.split(',')
+                    .skip(1)
+                    .filter_map(|a| a.trim().parse::<f64>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let alpha = literal_args.first().copied().or(alpha);
+        let beta = literal_args.get(1).copied().or(beta);
         match name {
             "avg" | "unweightedAvg" | "unweighted_avg" => Some(Self::UnweightedAvg),
             "sum" => Some(Self::Sum),
@@ -3457,7 +3473,7 @@ pub struct MovingFnSpec {
     /// Window shift relative to the current bucket (`0` = strictly prior buckets, `1` = include
     /// current bucket). Default `0`.
     #[serde(default)]
-    pub shift: usize,
+    pub shift: i64,
     /// Built-in moving window function.
     pub builtin: MovingFnBuiltin,
     /// Optional number of buckets to predict ahead (reserved for forecast-capable models).
@@ -3466,6 +3482,9 @@ pub struct MovingFnSpec {
     /// Optional custom Painless window script (overrides `builtin` when present).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_script: Option<quorix_query::ScriptSpec>,
+    /// Set for the legacy `moving_avg` form: buckets with an empty window get no value.
+    #[serde(default)]
+    pub legacy_moving_avg: bool,
 }
 
 /// All 12 non-script pipeline aggregation specifications.
