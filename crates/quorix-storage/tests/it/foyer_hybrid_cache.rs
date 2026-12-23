@@ -255,10 +255,14 @@ async fn hybrid_cache_2x_ram_pressure_spills_to_nvme_and_bounds_ram() {
 
     for k in 0..entry_count {
         cache.insert(k, make_payload(k));
-        // Touch a small hot set repeatedly so S3-FIFO promotes them to the main queue.
+        // Touch a small hot set repeatedly so S3-FIFO promotes them to the main queue. Only while it
+        // is in RAM: a reload from disk evicts in the background.
         if k % 4 == 0 && k >= 4 {
-            let _ = cache.get(&0).await.unwrap();
-            let _ = cache.get(&1).await.unwrap();
+            for hot in [0, 1] {
+                if cache.contains_in_memory(&hot) {
+                    let _ = cache.get(&hot).await.unwrap();
+                }
+            }
         }
     }
 
@@ -283,23 +287,19 @@ async fn hybrid_cache_2x_ram_pressure_spills_to_nvme_and_bounds_ram() {
         "expected S3-FIFO evictions under 2x RAM pressure"
     );
 
-    // Count entries still resident in RAM vs spilled to NVMe disk.
-    let mut in_ram = 0usize;
-    let mut spilled_reloaded = 0usize;
-    for k in 0..entry_count {
-        let expected = make_payload(k);
-        let was_in_ram = cache.contains_in_memory(&k);
+    // Every entry is either in RAM or on disk now. The ones in RAM are read first and evict nothing.
+    // A reload from disk evicts another entry, which is in neither tier until it is handed to the
+    // disk writer, so each entry is read once and the evicted ones are not asked for again.
+    let (resident, spilled): (Vec<u64>, Vec<u64>) =
+        (0..entry_count).partition(|k| cache.contains_in_memory(k));
+    let (in_ram, spilled_reloaded) = (resident.len(), spilled.len());
+    for k in resident.into_iter().chain(spilled) {
         let got = cache
             .get(&k)
             .await
             .expect("hybrid get")
             .expect("entry must be served from RAM or NVMe disk spill");
-        assert_eq!(got, expected, "payload mismatch for key {k}");
-        if was_in_ram {
-            in_ram += 1;
-        } else {
-            spilled_reloaded += 1;
-        }
+        assert_eq!(got, make_payload(k), "payload mismatch for key {k}");
     }
 
     eprintln!(
