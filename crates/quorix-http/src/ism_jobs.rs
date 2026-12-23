@@ -26,6 +26,11 @@ impl LiveJobs {
     pub(crate) fn notify(&self, channel_id: &str, message: &str) -> Result<(), String> {
         #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
         {
+            if self.notifications.store().get(channel_id).is_none() {
+                return Err(format!(
+                    "{{\"event_status_list\": [{{\"config_id\":\"{channel_id}\",\"config_type\":\"none\",\"config_name\":\"invalid-config\",\"email_recipient_status\":[],\"delivery_status\":{{\"status_code\":\"404\",\"status_text\":\"Channel {channel_id} not found\"}}}}]}}"
+                ));
+            }
             self.notifications
                 .dispatcher()
                 .enqueue(

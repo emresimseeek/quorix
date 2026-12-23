@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use super::json::JsonValue;
 
 /// OpenSearch 3.10.1 ISM policy schema version default.
-pub const DEFAULT_ISM_SCHEMA_VERSION: u32 = 21;
+pub const DEFAULT_ISM_SCHEMA_VERSION: u32 = 31;
 
 /// Index State Management policy document.
 #[derive(Debug, Clone, PartialEq)]

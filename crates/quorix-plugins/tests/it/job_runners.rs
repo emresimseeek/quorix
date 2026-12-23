@@ -125,7 +125,7 @@ fn a_failing_action_retries_with_its_backoff_and_then_fails_the_job() {
     round(&engine, 6);
     let failed = entry(&engine);
     assert_eq!(
-        failed.get("retry_info").and_then(|r| r.get_bool("failed")),
+        failed.get("action").and_then(|a| a.get_bool("failed")),
         Some(true)
     );
     assert_eq!(failed.get_bool("enabled"), Some(false));

@@ -88,6 +88,7 @@ pub(super) struct RunMeta {
     retry_failed: bool,
     info: String,
     info_cause: Option<String>,
+    error_notification: Option<String>,
     transition_to: Option<String>,
     rolled_over: bool,
     rolled_over_at_ms: Option<u64>,
@@ -141,6 +142,9 @@ impl RunMeta {
         }
         o.insert("retry_failed", JsonValue::Bool(self.retry_failed));
         o.insert("info", JsonValue::string(&self.info));
+        if let Some(c) = &self.error_notification {
+            o.insert("error_notification", JsonValue::string(c));
+        }
         if let Some(c) = &self.info_cause {
             o.insert("info_cause", JsonValue::string(c));
         }
@@ -192,6 +196,7 @@ impl RunMeta {
             retry_failed: b("retry_failed"),
             info: s("info"),
             info_cause: v.get_str("info_cause").map(str::to_owned),
+            error_notification: v.get_str("error_notification").map(str::to_owned),
             transition_to: v.get_str("transition_to").map(str::to_owned),
             rolled_over: b("rolled_over"),
             rolled_over_at_ms: v.get_u64("rolled_over_at_ms"),
@@ -213,6 +218,7 @@ impl RunMeta {
         self.disabled = false;
         self.info = "Attempting to change policy".to_owned();
         self.info_cause = None;
+        self.error_notification = None;
     }
 
     /// Re-enables a failed job, as the retry API does.
@@ -229,6 +235,7 @@ impl RunMeta {
         }
         self.info = "Pending retry of failed managed index".to_owned();
         self.info_cause = None;
+        self.error_notification = None;
         true
     }
 }
@@ -760,7 +767,7 @@ impl IsmEngine {
         }
     }
 
-    fn publish_error(&self, m: &ManagedIndex, policy: &IsmPolicy, _now: u64) {
+    fn publish_error(&self, m: &mut ManagedIndex, policy: &IsmPolicy, _now: u64) {
         let Some(notification) = &policy.error_notification else {
             return;
         };
@@ -773,9 +780,12 @@ impl IsmEngine {
             .channel
             .clone()
             .unwrap_or_else(|| notification.destination.clone());
-        let _ = self
+        if let Err(reason) = self
             .backend
-            .send_notification(&m.index_name, &destination, &message);
+            .send_notification(&m.index_name, &destination, &message)
+        {
+            m.rt.error_notification = Some(reason);
+        }
     }
 
     fn transition_step(
@@ -1189,7 +1199,15 @@ impl IsmEngine {
                 let mut x = JsonValue::object();
                 x.insert("name", JsonValue::string(&a.name));
                 x.insert("start_time", JsonValue::u64(a.start_ms));
-                x.insert("index", JsonValue::u64(a.index as u64));
+                // OpenSearch numbers the implicit transition action -1.
+                x.insert(
+                    "index",
+                    if a.name == TRANSITION_ACTION {
+                        JsonValue::i64(-1)
+                    } else {
+                        JsonValue::u64(a.index as u64)
+                    },
+                );
                 x.insert("failed", JsonValue::Bool(a.failed));
                 x.insert(
                     "consumed_retries",
@@ -1212,17 +1230,17 @@ impl IsmEngine {
                 e.insert("policy_completed", JsonValue::Bool(true));
             }
             let mut retry = JsonValue::object();
-            retry.insert("failed", JsonValue::Bool(rt.retry_failed));
-            retry.insert(
-                "consumed_retries",
-                JsonValue::u64(u64::from(
-                    rt.action.as_ref().map_or(0, |a| a.consumed_retries),
-                )),
-            );
+            // OpenSearch reports an action that ran out of retries on the action only.
+            let action_failed = rt.action.as_ref().is_some_and(|a| a.failed);
+            retry.insert("failed", JsonValue::Bool(rt.retry_failed && !action_failed));
+            retry.insert("consumed_retries", JsonValue::u64(0));
             e.insert("retry_info", retry);
             let mut info = JsonValue::object();
             if !rt.info.is_empty() {
                 info.insert("message", JsonValue::string(&rt.info));
+            }
+            if let Some(text) = &rt.error_notification {
+                info.insert("error_notification", JsonValue::string(text));
             }
             if let Some(cause) = &rt.info_cause {
                 info.insert("cause", JsonValue::string(cause));
