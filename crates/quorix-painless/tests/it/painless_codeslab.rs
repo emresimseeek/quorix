@@ -247,7 +247,7 @@ fn sealed_slab_zero_trap_error_exits_parity() {
         assert_slab_error_parity(
             &engine,
             Tier0Vm::new().with_fuel(127).with_max_call_depth(128),
-            "while (true) {}",
+            "while (true) { int x = 1; }",
             ScriptContext::PainlessTest
         ),
         ScriptError::FuelExhausted

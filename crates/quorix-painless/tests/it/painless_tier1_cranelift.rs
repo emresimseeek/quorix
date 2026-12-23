@@ -416,11 +416,15 @@ fn error_exits_parity() {
         ScriptError::DivisionByZero
     );
     assert_eq!(
-        check_error_with_fuel("while (true) {}", 127, 128),
+        check_error_with_fuel("while (true) { int x = 1; }", 127, 128),
         ScriptError::FuelExhausted
     );
     assert_eq!(
-        check_error_with_fuel("while (true) {}", 100_000, 128),
+        check_error_with_fuel("while (true) { int x = 1; }", 100_000, 128),
+        ScriptError::FuelExhausted
+    );
+    assert_eq!(
+        check_error_with_fuel("for (;;) {}", 127, 128),
         ScriptError::FuelExhausted
     );
     assert_eq!(
@@ -640,7 +644,8 @@ fn check_error_ctx(source: &str, context: ScriptContext, inputs: &Tier0Inputs<'_
 
 #[test]
 fn error_exits_without_trap_or_panic_under_infinite_work() {
-    let compiled = compile_tier1("while (true) {}", ScriptContext::PainlessTest).expect("compile");
+    let compiled =
+        compile_tier1("while (true) { int x = 1; }", ScriptContext::PainlessTest).expect("compile");
     let mut arena = ScriptArena::with_default_limits();
     let result = compiled.execute(&mut arena, &Tier0Inputs::default());
     assert!(matches!(result, Err(ScriptError::FuelExhausted)));

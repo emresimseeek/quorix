@@ -250,7 +250,6 @@ fn allowlist_api_matches_required_classes_and_dangerous_classes() {
         "Socket",
         "URL",
         "Thread",
-        "System",
         "Unsafe",
         "java.lang.Runtime",
         "java.lang.reflect.Field",
@@ -302,6 +301,29 @@ fn allowlist_api_matches_required_classes_and_dangerous_classes() {
         assert!(
             allowlist::is_class_allowed(allowed),
             "{allowed} must be allowed"
+        );
+    }
+
+    // `System` offers its two clocks and nothing else.
+    for clock in ["currentTimeMillis", "nanoTime"] {
+        let ir = compile(
+            &format!("return System.{clock}();"),
+            ScriptContext::PainlessTest,
+        );
+        assert_eq!(returned_expr(&ir).ty, PainlessType::Long);
+    }
+    for refused in [
+        "System.exit(0);",
+        "System.gc();",
+        "return System.getProperty('a');",
+        "return System.getenv();",
+        "return System.getenv('PATH');",
+        "return System.out;",
+        "return new System();",
+    ] {
+        assert!(
+            compile_to_ir(refused, ScriptContext::PainlessTest).is_err(),
+            "{refused} must be refused"
         );
     }
 }
@@ -591,7 +613,8 @@ fn all_eight_script_contexts_accept_valid_scripts() {
     let ingest = compile("ctx._source.tags.add(params.tag);", ScriptContext::Ingest);
     assert_eq!(ingest.context, ScriptContext::Ingest);
     let ingest_idx = compile("ctx._index = 'new-index';", ScriptContext::Ingest);
-    assert_eq!(returned_expr(&ingest_idx).ty, PainlessType::String);
+    // The ingest `ctx` is a plain map, so its entries are `def`.
+    assert_eq!(returned_expr(&ingest_idx).ty, PainlessType::Def);
 
     let aggs = compile(
         "state.total += doc['amount'].value; return state;",

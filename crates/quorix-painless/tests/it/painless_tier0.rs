@@ -580,7 +580,7 @@ fn try_catch_and_finally() {
 
 #[test]
 fn infinite_loop_aborts_via_fuel_exhaustion() {
-    let compiled = compile_tier0("while (true) {}", ScriptContext::PainlessTest)
+    let compiled = compile_tier0("while (true) { int x = 1; }", ScriptContext::PainlessTest)
         .expect("compile infinite loop");
     let mut arena = ScriptArena::with_default_limits();
     let err = Tier0Vm::new()
@@ -594,6 +594,10 @@ fn infinite_loop_aborts_via_fuel_exhaustion() {
     let err = Tier0Vm::new()
         .execute(&compiled, &mut arena, &Tier0Inputs::default())
         .expect_err("default fuel must be exhausted");
+    assert!(matches!(err, ScriptError::FuelExhausted));
+
+    // `for (;;) {}` compiles, so an empty body must burn fuel too.
+    let err = error("for (;;) {}", ScriptContext::PainlessTest);
     assert!(matches!(err, ScriptError::FuelExhausted));
 }
 
