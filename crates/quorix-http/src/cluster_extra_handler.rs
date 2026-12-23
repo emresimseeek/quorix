@@ -12,7 +12,7 @@ use hyper::{Response, StatusCode};
 use quorix_cluster::{
     FollowerReplication, QueryGroup, QueryGroupStats, ResiliencyMode, ResourceLimits, WlmNodeStats,
 };
-use quorix_common::{QuorixError, QuorixResult, wildcard_match};
+use quorix_common::{QuorixError, QuorixResult};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::SingleNodeEngine;
@@ -451,27 +451,30 @@ fn op_cluster_state(
     let want = |name: &str| metrics.contains(&"_all") || metrics.contains(&name);
 
     let index_filter = ctx.matched.param("index");
-    let filter_parts: Vec<&str> = index_filter
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let index_selected = |name: &str| {
-        filter_parts.is_empty()
-            || filter_parts.iter().any(|pattern| {
-                *pattern == "_all" || *pattern == name || wildcard_match(pattern, name)
-            })
-    };
-
     let view = crate::cluster_view::ClusterView::of(engine);
     let state = Arc::clone(&view.state);
     let mut selected_indices: Vec<(String, std::sync::Arc<quorix_common::IndexMetadata>)> =
         Vec::new();
+    let named: Option<std::collections::BTreeSet<String>> = match index_filter {
+        Some(expr) if !expr.trim().is_empty() => Some(
+            crate::wildcards::resolve(
+                engine,
+                Some(expr),
+                &ctx.query.extra,
+                crate::wildcards::Expansion {
+                    open: true,
+                    closed: false,
+                    hidden: false,
+                },
+                true,
+            )?
+            .into_iter()
+            .collect(),
+        ),
+        _ => None,
+    };
     for (name, uuid) in state.indices_by_name.iter() {
-        if index_selected(name)
+        if named.as_ref().is_none_or(|set| set.contains(name.as_str()))
             && let Some(meta) = state.index_by_uuid(uuid)
         {
             selected_indices.push((name.to_owned(), std::sync::Arc::clone(meta)));
@@ -504,7 +507,7 @@ fn op_cluster_state(
     }
     if want("blocks") {
         out.push(b',');
-        crate::cluster_report::write_blocks(&mut out, &view);
+        crate::cluster_report::write_blocks(&mut out, &view, &selected_indices);
     }
     if want("nodes") {
         out.push(b',');
@@ -536,19 +539,29 @@ fn op_cluster_state(
             }
             write_key(&mut out, name);
             out.extend_from_slice(
-                b"{\"version\":1,\"state\":\"open\",\"settings\":{\"index\":{\"number_of_shards\":",
+                b"{\"version\":1,\"mapping_version\":1,\"settings_version\":1,\"aliases_version\":1,\"state\":",
             );
-            write_u64(&mut out, u64::from(meta.settings.number_of_shards));
-            out.extend_from_slice(b",\"number_of_replicas\":");
-            write_u64(&mut out, u64::from(meta.settings.number_of_replicas));
-            out.extend_from_slice(b",\"uuid\":");
-            write_json_str(&mut out, &meta.uuid.to_string());
-            out.extend_from_slice(b"}},\"mappings\":");
+            let closed = crate::indices_ops::is_index_closed(meta);
+            write_json_str(&mut out, if closed { "close" } else { "open" });
+            out.extend_from_slice(b",\"settings\":");
+            crate::admin_handler::write_settings_map(
+                &mut out,
+                &crate::admin_handler::index_settings_to_dotted(meta),
+                false,
+            );
+            out.extend_from_slice(b",\"mappings\":");
             let sec = &ctx.security_context;
             if engine.may_search(sec, name) {
                 let mapping = engine.visible_mapping(sec, meta);
                 let mapping_json = quorix_index::render_mapping_json(&mapping)?;
-                out.extend_from_slice(mapping_json.as_bytes());
+                // OpenSearch keeps the mapping below its type name `_doc`.
+                if mapping_json == "{}" {
+                    out.extend_from_slice(b"{}");
+                } else {
+                    out.extend_from_slice(b"{\"_doc\":");
+                    out.extend_from_slice(mapping_json.as_bytes());
+                    out.push(b'}');
+                }
             } else {
                 out.extend_from_slice(b"{}");
             }

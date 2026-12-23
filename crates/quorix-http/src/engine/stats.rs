@@ -22,6 +22,9 @@ fn visit_fields(
     }
 }
 
+/// Terms read per field and segment for the size of a field; keeps one request bounded.
+const MAX_TERMS_SCANNED: u32 = 1_000_000;
+
 /// Bytes of the terms of `field` over all segments.
 fn term_bytes(readers: &[Arc<QsegSegmentReader>], field: &str) -> u64 {
     let sec = SecurityContext::unrestricted();
@@ -34,8 +37,13 @@ fn term_bytes(readers: &[Arc<QsegSegmentReader>], field: &str) -> u64 {
             continue;
         };
         let mut iter = dict.iter_all();
+        let mut seen = 0u32;
         while let Ok(Some((term, _))) = iter.next_ref() {
             total = total.saturating_add(term.len() as u64 + 8);
+            seen += 1;
+            if seen >= MAX_TERMS_SCANNED {
+                break;
+            }
         }
     }
     total

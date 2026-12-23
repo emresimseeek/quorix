@@ -294,7 +294,7 @@ fn copy_keeps_routing_and_parents_of_join_documents() {
         .expect("update");
     let children = SearchRequest::new(
         "idx",
-        parse_query_dsl(br#"{"parent_id":{"type":"a","id":"p"}}"#).expect("query"),
+        parse_query_dsl(r#"{"parent_id":{"type":"a","id":"p"}}"#).expect("query"),
     );
     for refreshed in [false, true] {
         for engine in [&pair.primary, &pair.copy] {

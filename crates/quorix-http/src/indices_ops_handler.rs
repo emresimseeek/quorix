@@ -602,7 +602,9 @@ fn write_recovery_node(out: &mut Vec<u8>, node: &quorix_common::ClusterNode) {
     out.extend_from_slice(b",\"host\":");
     write_json_str(out, crate::cluster_view::host_of(&node.data_addr));
     out.extend_from_slice(b",\"transport_address\":");
-    write_json_str(out, &node.data_addr);
+    let host = crate::cluster_view::host_of(&node.data_addr);
+    let port = node.data_addr.rsplit_once(':').map_or("9300", |(_, p)| p);
+    write_json_str(out, &format!("{host}:{port}"));
     out.extend_from_slice(b",\"ip\":");
     write_json_str(out, crate::cluster_view::host_of(&node.data_addr));
     out.extend_from_slice(b",\"name\":");
@@ -695,7 +697,7 @@ async fn op_recovery(
             });
             body.extend_from_slice(b",\"primary\":");
             write_bool(&mut body, routing.primary);
-            let now = crate::cluster_report::now_millis();
+            let now = crate::cluster_report::creation_millis(&view, index);
             if ctx.query.human {
                 let stamp = crate::cluster_alloc_handler::iso_utc(now);
                 body.extend_from_slice(b",\"start_time\":");
@@ -720,26 +722,61 @@ async fn op_recovery(
             }
             body.extend_from_slice(b",\"target\":");
             write_recovery_node(&mut body, target);
-            let (total, recovered, percent) = if done {
-                (info.size_in_bytes, 0, "100.0%")
+            let empty = !peer && !closed;
+            let size = if empty { 0 } else { info.size_in_bytes };
+            let recovered = if peer && done { size } else { 0 };
+            let percent = if (done && !empty) || recovered > 0 {
+                "100.0%"
             } else {
-                (info.size_in_bytes, 0, "0.0%")
+                "0.0%"
             };
-            body.extend_from_slice(b",\"index\":{\"size\":{\"total_in_bytes\":");
-            write_u64(&mut body, total);
-            body.extend_from_slice(b",\"reused_in_bytes\":");
-            write_u64(&mut body, if peer { 0 } else { total });
-            body.extend_from_slice(b",\"recovered_in_bytes\":");
-            write_u64(&mut body, recovered);
-            body.extend_from_slice(b",\"recovered_from_snapshot_in_bytes\":0,\"percent\":");
+            let human_size = |body: &mut Vec<u8>, key: &str, bytes: u64| {
+                if ctx.query.human {
+                    body.extend_from_slice(format!(",\"{key}\":").as_bytes());
+                    write_json_str(body, &crate::cat_list::format_bytes(bytes, None));
+                }
+                body.extend_from_slice(format!(",\"{key}_in_bytes\":{bytes}").as_bytes());
+            };
+            body.extend_from_slice(b",\"index\":{\"size\":{");
+            let mark = body.len();
+            human_size(&mut body, "total", size);
+            human_size(&mut body, "reused", if peer || empty { 0 } else { size });
+            human_size(&mut body, "recovered", recovered);
+            body[mark] = b' ';
+            body.extend_from_slice(b",\"percent\":");
             write_json_str(&mut body, percent);
             body.extend_from_slice(
-                b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"",
+                b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":",
             );
+            write_json_str(&mut body, if empty { "0.0%" } else { "100.0%" });
             if detailed {
                 body.extend_from_slice(b",\"details\":[]");
             }
-            body.extend_from_slice(b"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}");
+            body.extend_from_slice(b"}");
+            if ctx.query.human {
+                body.extend_from_slice(b",\"total_time\":\"0s\"");
+            }
+            body.extend_from_slice(b",\"total_time_in_millis\":0");
+            if ctx.query.human {
+                body.extend_from_slice(b",\"source_throttle_time\":\"-1\"");
+            }
+            body.extend_from_slice(b",\"source_throttle_time_in_millis\":0");
+            if ctx.query.human {
+                body.extend_from_slice(b",\"target_throttle_time\":\"-1\"");
+            }
+            body.extend_from_slice(b",\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0");
+            if ctx.query.human {
+                body.extend_from_slice(b",\"total_time\":\"0s\"");
+            }
+            body.extend_from_slice(b",\"total_time_in_millis\":0},\"verify_index\":{");
+            if ctx.query.human {
+                body.extend_from_slice(b"\"check_index_time\":\"0s\",");
+            }
+            body.extend_from_slice(b"\"check_index_time_in_millis\":0,");
+            if ctx.query.human {
+                body.extend_from_slice(b"\"total_time\":\"0s\",");
+            }
+            body.extend_from_slice(b"\"total_time_in_millis\":0}}");
         }
         if body.is_empty() && active_only {
             continue;

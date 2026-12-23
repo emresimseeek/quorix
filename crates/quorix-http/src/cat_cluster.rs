@@ -11,9 +11,10 @@ use quorix_common::{ClusterNode, QuorixError, QuorixResult, SecurityContext};
 use crate::cat_list::{
     COLS_CAT_ALLOCATION, COLS_CAT_CLUSTER_MANAGER, COLS_CAT_HEALTH, COLS_CAT_INDICES,
     COLS_CAT_NODEATTRS, COLS_CAT_NODES, COLS_CAT_PENDING_TASKS, COLS_CAT_PLUGINS,
-    COLS_CAT_RECOVERY, COLS_CAT_THREAD_POOL, RenderedTable, TabularOptions, format_bytes,
-    format_time_ms, is_index_allowed, matches_any_pattern, render_table, row_of,
+    COLS_CAT_RECOVERY, COLS_CAT_SHARDS, COLS_CAT_THREAD_POOL, RenderedTable, TabularOptions,
+    format_bytes, format_time_ms, is_index_allowed, matches_any_pattern, render_table, row_of,
 };
+use crate::cat_stats::CellUnits;
 use crate::cluster_health::Status;
 use crate::cluster_report::{
     CopySizes, allocation_rows, gather_copy_sizes, index_rows, local_sizes, node_rows,
@@ -113,7 +114,35 @@ pub(crate) fn cat_nodes(
     let view = ClusterView::of(engine);
     let full_id = opts.full_id;
     let unit = opts.bytes;
-    let rows = node_rows(&view, view.nodes(), full_id, |b| format_bytes(b, unit));
+    let mut rows = node_rows(&view, view.nodes(), full_id, |b| format_bytes(b, unit));
+    // Only this node knows its counters; the rows of other nodes keep those cells empty.
+    let mut total = crate::stats_model::StatsData {
+        max_seq_no: -1,
+        local_checkpoint: -1,
+        ..crate::stats_model::StatsData::default()
+    };
+    for name in engine.list_index_names() {
+        if let Ok(data) = engine.stats_data(&name, true) {
+            total.add(&data);
+        }
+    }
+    let uptime = engine.node_stats().uptime_ms;
+    let local = engine.local_node().name.clone();
+    if let Some(name_at) = COLS_CAT_NODES.iter().position(|c| c.name == "name") {
+        let cell = |name: &str| COLS_CAT_NODES.iter().position(|c| c.name == name);
+        for row in rows.iter_mut().filter(|row| row[name_at] == local) {
+            crate::cat_stats::fill_row(COLS_CAT_NODES, row, &total, cell_units(opts));
+            for (column, value) in [
+                ("pid", std::process::id().to_string()),
+                ("type", "tar".to_owned()),
+                ("uptime", format_time_ms(uptime, opts.time)),
+            ] {
+                if let Some(at) = cell(column) {
+                    row[at] = value;
+                }
+            }
+        }
+    }
     render_table(COLS_CAT_NODES, rows, opts, sec, None)
 }
 
@@ -355,9 +384,118 @@ pub(crate) async fn shard_table_rows(
     let indices = views(&view, &names);
     let sizes = gather_copy_sizes(engine, &view, &indices, &ctx.headers).await;
     let unit = opts.bytes;
-    Ok(shard_rows(&view, &indices, &sizes, |b| {
-        format_bytes(b, unit)
-    }))
+    let mut rows = shard_rows(&view, &indices, &sizes, |b| format_bytes(b, unit));
+    fill_shard_stats(engine, &view, &mut rows, opts).await?;
+    Ok(rows)
+}
+
+fn cell_units(opts: &TabularOptions) -> CellUnits {
+    CellUnits {
+        bytes: opts.bytes,
+        time: opts.time,
+    }
+}
+
+fn column_at(columns: &[crate::cat_list::ColumnDef], name: &str) -> Option<usize> {
+    columns.iter().position(|c| c.name == name)
+}
+
+/// Adds the counters of the local copy to the rows of `_cat/indices`; closed indices keep their
+/// cells empty.
+async fn fill_index_stats(
+    engine: &Arc<SingleNodeEngine>,
+    view: &ClusterView,
+    rows: &mut [Vec<String>],
+    opts: &TabularOptions,
+) -> QuorixResult<()> {
+    let (Some(name_at), Some(status_at)) = (
+        column_at(COLS_CAT_INDICES, "index"),
+        column_at(COLS_CAT_INDICES, "status"),
+    ) else {
+        return Ok(());
+    };
+    let names: Vec<String> = rows
+        .iter()
+        .filter(|row| row[status_at] == "open")
+        .map(|row| row[name_at].clone())
+        .collect();
+    let local = engine.local_node().id.clone();
+    let primary_here: std::collections::BTreeSet<String> = names
+        .iter()
+        .filter(|name| {
+            view.index(name).is_some_and(|index| {
+                index
+                    .routing
+                    .iter()
+                    .any(|r| r.primary && r.node_id.as_ref() == Some(&local))
+            })
+        })
+        .cloned()
+        .collect();
+    let engine = Arc::clone(engine);
+    let data = blocking(move || {
+        Ok(names
+            .into_iter()
+            .filter_map(|name| engine.stats_data(&name, true).ok().map(|d| (name, d)))
+            .collect::<BTreeMap<_, _>>())
+    })
+    .await?;
+    let units = cell_units(opts);
+    let none = crate::stats_model::StatsData::default();
+    for row in rows.iter_mut() {
+        let Some(total) = data.get(&row[name_at]) else {
+            continue;
+        };
+        let primary = if primary_here.contains(&row[name_at]) {
+            total
+        } else {
+            &none
+        };
+        crate::cat_stats::fill_index_row(COLS_CAT_INDICES, row, total, primary, units);
+    }
+    Ok(())
+}
+
+/// Adds the counters of the local copy to the rows of `_cat/shards`. The local engine keeps one
+/// physical shard per index, so its numbers go to the first started copy on this node.
+async fn fill_shard_stats(
+    engine: &Arc<SingleNodeEngine>,
+    _view: &ClusterView,
+    rows: &mut [Vec<String>],
+    opts: &TabularOptions,
+) -> QuorixResult<()> {
+    let (Some(index_at), Some(node_at), Some(state_at)) = (
+        column_at(COLS_CAT_SHARDS, "index"),
+        column_at(COLS_CAT_SHARDS, "id"),
+        column_at(COLS_CAT_SHARDS, "state"),
+    ) else {
+        return Ok(());
+    };
+    let local = engine.local_node().id.to_string();
+    let mut names: Vec<String> = rows
+        .iter()
+        .filter(|row| row[node_at] == local && row[state_at] == "STARTED")
+        .map(|row| row[index_at].clone())
+        .collect();
+    names.dedup();
+    let engine = Arc::clone(engine);
+    let mut data = blocking(move || {
+        Ok(names
+            .into_iter()
+            .filter_map(|name| engine.stats_data(&name, true).ok().map(|d| (name, d)))
+            .collect::<BTreeMap<_, _>>())
+    })
+    .await?;
+    let units = cell_units(opts);
+    for row in rows.iter_mut() {
+        if row[node_at] == local
+            && row[state_at] == "STARTED"
+            && let Some(d) = data.remove(&row[index_at])
+        {
+            crate::cat_stats::fill_row(COLS_CAT_SHARDS, row, &d, units);
+        }
+    }
+    Ok(())
 }
 
 /// Applies `expand_wildcards` to the names a wildcard expression matched: closed and hidden
@@ -373,12 +511,23 @@ fn expand_filter(
         .map(|raw| raw.split(',').map(str::trim).collect())
         .unwrap_or_else(|| vec!["open", "closed"]);
     let has = |t: &str| tokens.contains(&t) || tokens.contains(&"all");
-    let (open, closed, hidden) = (has("open"), has("closed"), has("hidden"));
+    let system = ctx.query.extra.get("system").map(String::as_str) == Some("true");
+    let (open, closed, hidden) = (
+        has("open"),
+        has("closed"),
+        has("hidden") || (system && given.is_none()),
+    );
     let state = engine.metadata_store().current_state();
     let literal: Vec<&str> = expr
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty() && !part.contains('*') && *part != "_all")
+        .collect();
+    // An alias written out in full brings all its indices, hidden or closed ones too.
+    let by_name: std::collections::BTreeSet<String> = literal
+        .iter()
+        .filter_map(|part| engine.resolve_indices(Some(part), true, true).ok())
+        .flatten()
         .collect();
     let dot_pattern = expr
         .split(',')
@@ -386,7 +535,7 @@ fn expand_filter(
     names
         .into_iter()
         .filter(|name| {
-            if literal.contains(&name.as_str()) {
+            if literal.contains(&name.as_str()) || by_name.contains(name) {
                 return true;
             }
             let Some(meta) = state.index_by_name(name) else {
@@ -451,6 +600,42 @@ pub(crate) async fn index_table_rows(
     });
     if let Some(wanted) = health_filter {
         rows.retain(|row| row.first().is_some_and(|h| *h == wanted));
+    }
+    fill_index_stats(engine, &view, &mut rows, opts).await?;
+    if let (Some(index_at), Some(date_at), Some(text_at)) = (
+        column_at(COLS_CAT_INDICES, "index"),
+        column_at(COLS_CAT_INDICES, "creation.date"),
+        column_at(COLS_CAT_INDICES, "creation.date.string"),
+    ) {
+        for row in &mut rows {
+            let created = state
+                .index_by_name(&row[index_at])
+                .and_then(|m| m.settings.extra.get("index.creation_date"))
+                .and_then(|v| v.parse::<u64>().ok());
+            if let Some(ms) = created {
+                row[date_at] = ms.to_string();
+                row[text_at] = crate::cluster_alloc_handler::iso_utc(ms);
+            }
+        }
+    }
+    let system_param = ctx
+        .query
+        .extra
+        .get("system")
+        .map(|v| v.is_empty() || v == "true");
+    if let (Some(index_at), Some(system_at), Some(desc_at)) = (
+        column_at(COLS_CAT_INDICES, "index"),
+        column_at(COLS_CAT_INDICES, "system"),
+        column_at(COLS_CAT_INDICES, "system.description"),
+    ) {
+        for row in &mut rows {
+            let description = crate::cat_stats::system_description(&row[index_at]);
+            row[system_at] = description.is_some().to_string();
+            row[desc_at] = description.unwrap_or_default().to_owned();
+        }
+        if let Some(wanted) = system_param {
+            rows.retain(|row| (row[system_at] == "true") == wanted);
+        }
     }
     Ok(rows)
 }

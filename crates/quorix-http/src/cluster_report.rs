@@ -476,7 +476,6 @@ pub(crate) fn recovery_rows(
             if active_only && done {
                 continue;
             }
-            let bytes = unit(sizes.get(&index.name, &target.id).map_or(0, |s| s.store));
             let (kind, source_host, source_node) = match (routing.primary, primary_node) {
                 (false, Some(source)) => (
                     "peer",
@@ -488,7 +487,15 @@ pub(crate) fn recovery_rows(
                 }
                 _ => ("empty_store", "n/a".to_owned(), "n/a".to_owned()),
             };
-            let percent = if done { "100.0%" } else { "0.0%" };
+            // A new primary starts from nothing: no files or bytes are copied.
+            let empty = kind == "empty_store";
+            let bytes = unit(if empty {
+                0
+            } else {
+                sizes.get(&index.name, &target.id).map_or(0, |s| s.store)
+            });
+            let percent = if done && !empty { "100.0%" } else { "0.0%" };
+            let started = creation_millis(view, index);
             rows.push(row_of(
                 COLS_CAT_RECOVERY,
                 vec![
@@ -505,7 +512,11 @@ pub(crate) fn recovery_rows(
                     ("snapshot", "n/a".to_owned()),
                     ("files", "0".to_owned()),
                     ("files_recovered", "0".to_owned()),
-                    ("files_percent", "100.0%".to_owned()),
+                    ("files_percent", percent.to_owned()),
+                    ("start_time", crate::cluster_alloc_handler::iso_utc(started)),
+                    ("start_time_millis", started.to_string()),
+                    ("stop_time", crate::cluster_alloc_handler::iso_utc(started)),
+                    ("stop_time_millis", started.to_string()),
                     ("files_total", "0".to_owned()),
                     ("bytes", bytes.clone()),
                     (
@@ -525,6 +536,15 @@ pub(crate) fn recovery_rows(
 }
 
 // ----- _cluster/state -----------------------------------------------------------------------
+
+/// Time the index was created, in milliseconds since the epoch; the start of its first recovery.
+pub(crate) fn creation_millis(view: &ClusterView, index: &IndexView) -> u64 {
+    view.state
+        .index_by_uuid(&index.uuid)
+        .and_then(|meta| meta.settings.extra.get("index.creation_date"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
 
 /// Identifier of one copy, stable while the copy stays on its node.
 pub(crate) fn allocation_id(index: &IndexView, shard: u32, node: &NodeId) -> String {
@@ -779,11 +799,71 @@ pub(crate) fn write_search_shards(out: &mut Vec<u8>, view: &ClusterView, indices
 }
 
 /// `"blocks":{...}`: empty while a manager is elected.
-pub(crate) fn write_blocks(out: &mut Vec<u8>, view: &ClusterView) {
+pub(crate) fn write_blocks(
+    out: &mut Vec<u8>,
+    view: &ClusterView,
+    indices: &[(String, Arc<quorix_common::IndexMetadata>)],
+) {
+    // Id, description and levels of the blocks an index can carry, as OpenSearch reports them.
+    const READ: &str = "\"read\"";
+    const WRITE: &str = "\"write\"";
+    const META_READ: &str = "\"metadata_read\"";
+    const META_WRITE: &str = "\"metadata_write\"";
+    let block = |id: u32, description: &str, levels: &[&str]| {
+        format!(
+            "\"{id}\":{{\"description\":\"{description}\",\"retryable\":false,\"levels\":[{}]}}",
+            levels.join(",")
+        )
+    };
     out.extend_from_slice(b"\"blocks\":{");
+    let mut sections: Vec<String> = Vec::new();
     if view.manager_node().is_none() {
-        out.extend_from_slice(b"\"global\":{\"2\":{\"description\":\"no cluster-manager\",\"retryable\":true,\"levels\":[\"metadata_write\"]}}");
+        sections.push("\"global\":{\"2\":{\"description\":\"no cluster-manager\",\"retryable\":true,\"levels\":[\"metadata_write\"]}}".to_owned());
     }
+    let mut per_index: Vec<String> = Vec::new();
+    for (name, meta) in indices {
+        let flag = |key: &str| crate::indices_ops::has_index_block(meta, key);
+        let mut blocks: Vec<String> = Vec::new();
+        if crate::indices_ops::is_index_closed(meta) {
+            blocks.push(block(
+                4,
+                "index closed",
+                &[READ, WRITE, META_READ, META_WRITE],
+            ));
+        }
+        if flag("read_only") {
+            blocks.push(block(5, "index read-only (api)", &[WRITE, META_WRITE]));
+        }
+        if flag("read") {
+            blocks.push(block(7, "index read (api)", &[READ]));
+        }
+        if flag("write") {
+            blocks.push(block(8, "index write (api)", &[WRITE]));
+        }
+        if flag("metadata") {
+            blocks.push(block(9, "index metadata (api)", &[META_READ, META_WRITE]));
+        }
+        if flag("read_only_allow_delete") {
+            blocks.push(block(
+                12,
+                "disk usage exceeded flood-stage watermark, index has read-only-allow-delete block",
+                &[WRITE, META_WRITE],
+            ));
+        }
+        if !blocks.is_empty() {
+            let mut key = Vec::new();
+            crate::json_out::write_json_str(&mut key, name);
+            per_index.push(format!(
+                "{}:{{{}}}",
+                String::from_utf8_lossy(&key),
+                blocks.join(",")
+            ));
+        }
+    }
+    if !per_index.is_empty() {
+        sections.push(format!("\"indices\":{{{}}}", per_index.join(",")));
+    }
+    out.extend_from_slice(sections.join(",").as_bytes());
     out.push(b'}');
 }
 

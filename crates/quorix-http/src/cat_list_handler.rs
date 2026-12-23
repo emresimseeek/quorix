@@ -283,28 +283,31 @@ async fn op_cat_fielddata(
     let engine = Arc::clone(engine);
     let rows = blocking(move || {
         let targets = engine.resolve_indices(None, false, true)?;
-        let mut seen = std::collections::BTreeSet::new();
+        // Only fields a sort, aggregation or script loaded into field data are listed.
+        let mut loaded: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for name in targets {
             if !engine.may_search(&user, &name) {
                 continue;
             }
-            let meta = engine.get_index_metadata(&name)?;
-            for field_name in engine.visible_mapping(&user, &meta).fields.keys() {
-                if matches_any_pattern(field_name, fields_filter.as_deref()) {
-                    seen.insert(field_name.clone());
+            let Ok(data) = engine.stats_data(&name, true) else {
+                continue;
+            };
+            for (field, bytes) in data.fielddata {
+                if matches_any_pattern(&field, fields_filter.as_deref()) {
+                    *loaded.entry(field).or_default() += bytes;
                 }
             }
         }
-        Ok(seen
+        Ok(loaded
             .into_iter()
-            .map(|field| {
+            .map(|(field, bytes)| {
                 vec![
                     node_id.clone(),
                     node_host.clone(),
                     node_host.clone(),
                     node_name.clone(),
-                    field.to_owned(),
-                    format_bytes(0, byte_unit),
+                    field,
+                    format_bytes(bytes, byte_unit),
                 ]
             })
             .collect())
@@ -326,12 +329,38 @@ async fn op_cat_segment_replication(
     let byte_unit = opts.bytes;
     let time_unit = opts.time;
     let engine = Arc::clone(engine);
-    let targets = blocking(move || engine.resolve_indices(expr.as_deref(), false, true)).await?;
+    let detailed = ctx
+        .query
+        .extra
+        .get("detailed")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    let columns = if detailed {
+        COLS_CAT_SEGMENT_REPLICATION
+    } else {
+        &COLS_CAT_SEGMENT_REPLICATION[..8]
+    };
+    // Only indices that replicate by segments have a lag to report.
+    let targets = blocking(move || {
+        let names = engine.resolve_indices(expr.as_deref(), false, true)?;
+        let state = engine.metadata_store().current_state();
+        Ok(names
+            .into_iter()
+            .filter(|name| {
+                state.index_by_name(name).is_some_and(|meta| {
+                    meta.settings
+                        .extra
+                        .get("index.replication.type")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("segment"))
+                })
+            })
+            .collect::<Vec<_>>())
+    })
+    .await?;
     let rows = targets
         .into_iter()
         .map(|name| {
             row_of(
-                COLS_CAT_SEGMENT_REPLICATION,
+                columns,
                 vec![
                     ("shardId", format!("[{name}][0]")),
                     ("target_node", node_name.clone()),
@@ -345,7 +374,7 @@ async fn op_cat_segment_replication(
             )
         })
         .collect();
-    render_table(COLS_CAT_SEGMENT_REPLICATION, rows, opts, sec, Some("index"))
+    render_table(columns, rows, opts, sec, Some("index"))
 }
 
 async fn op_cat_segments(
@@ -442,12 +471,18 @@ fn op_cat_tasks(
         .extra
         .get("detailed")
         .is_some_and(|v| v.is_empty() || v == "true");
+    // The description and the resource statistics are columns of the detailed table only.
+    let columns = if detailed {
+        COLS_CAT_TASKS
+    } else {
+        &COLS_CAT_TASKS[..COLS_CAT_TASKS.len() - 2]
+    };
     let rows = crate::tasks_api::current_tasks(ctx)?
         .into_iter()
         .map(|task| {
             let start = task.start_time_in_millis;
             row_of(
-                COLS_CAT_TASKS,
+                columns,
                 vec![
                     ("id", task.id.to_string()),
                     ("action", task.action.clone()),
@@ -501,7 +536,7 @@ fn op_cat_tasks(
         names.push("description".to_owned());
         opts.headers = Some(names);
     }
-    render_table(COLS_CAT_TASKS, rows, &opts, sec, None)
+    render_table(columns, rows, &opts, sec, None)
 }
 
 async fn op_cat_snapshots(

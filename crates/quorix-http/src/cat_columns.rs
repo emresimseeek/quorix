@@ -1402,6 +1402,20 @@ pub const COLS_CAT_INDICES: &[ColumnDef] = &[
         false,
         true,
     ),
+    col(
+        "system",
+        &["sys"],
+        "whether the index is a system index",
+        false,
+        false,
+    ),
+    col(
+        "system.description",
+        &["sysdesc"],
+        "description from the matching system index descriptor",
+        false,
+        false,
+    ),
 ];
 
 pub const COLS_CAT_NODEATTRS: &[ColumnDef] = &[

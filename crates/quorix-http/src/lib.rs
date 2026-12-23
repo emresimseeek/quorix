@@ -14,12 +14,14 @@ mod cat_cluster;
 mod cat_columns;
 pub mod cat_list;
 pub mod cat_list_handler;
+mod cat_stats;
 pub mod cluster_alloc_handler;
 pub mod cluster_extra_handler;
 mod cluster_health;
 mod cluster_report;
 pub mod cluster_service;
 mod cluster_settings;
+mod cluster_stats;
 mod cluster_view;
 pub mod compression;
 pub mod core_extra_handler;
@@ -86,6 +88,7 @@ pub mod templates_handler;
 pub mod tls_handler;
 mod total_hits;
 mod user_scope;
+mod wildcards;
 pub mod xcontent;
 
 pub use admin_handler::{

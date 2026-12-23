@@ -11525,6 +11525,10 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
     crate::index_settings::validate_analysis_limits(&extra)?;
     settings.extra.extend(extra);
     settings.extra.extend(collect_similarity_settings(body));
+    settings
+        .extra
+        .entry("index.creation_date".to_owned())
+        .or_insert_with(|| crate::stats_counters::now_epoch_ms().to_string());
     quorix_index::validate_similarity_settings(&settings.extra)?;
     settings.validate()?;
     Ok(settings)

@@ -418,7 +418,11 @@ fn unquote_json_scalar(raw: &str) -> String {
 }
 
 /// Renders a map of dotted keys (`key -> raw JSON literal`) either flat or nested as JSON.
-fn write_settings_map(out: &mut Vec<u8>, entries: &BTreeMap<String, String>, flat: bool) {
+pub(crate) fn write_settings_map(
+    out: &mut Vec<u8>,
+    entries: &BTreeMap<String, String>,
+    flat: bool,
+) {
     if flat {
         out.push(b'{');
         for (i, (k, raw)) in entries.iter().enumerate() {
@@ -477,7 +481,7 @@ fn write_settings_map(out: &mut Vec<u8>, entries: &BTreeMap<String, String>, fla
     write_node(out, &root);
 }
 
-fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String, String> {
+pub(crate) fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String, String> {
     let s: &IndexSettings = &meta.settings;
     let mut map = BTreeMap::new();
     let quote = |v: &str| {
@@ -1589,11 +1593,30 @@ impl<F> AdminHttpHandler<F> {
         let store = Arc::clone(self.engine.metadata_store());
         let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
         let engine = Arc::clone(&self.engine);
+        let params = ctx.query.extra.clone();
+        crate::wildcards::Expansion::parse(
+            params.get("expand_wildcards").map(String::as_str),
+            crate::wildcards::Expansion {
+                open: true,
+                closed: true,
+                hidden: true,
+            },
+        )?;
         // Names that do not exist yet are waited for; the answer is red until they do.
         let probe = || {
             let (names, missing) = match expr.as_deref() {
                 None => (None, false),
-                Some(expr) => match engine.resolve_indices(Some(expr), false, true) {
+                Some(expr) => match crate::wildcards::resolve(
+                    &engine,
+                    Some(expr),
+                    &params,
+                    crate::wildcards::Expansion {
+                        open: true,
+                        closed: true,
+                        hidden: true,
+                    },
+                    false,
+                ) {
                     Ok(names) => (Some(names), false),
                     Err(_) => (Some(Vec::new()), true),
                 },
@@ -1734,6 +1757,16 @@ impl<F> AdminHttpHandler<F> {
             deleted += primary.deleted;
             store += sizes.total(&index.name).store;
         }
+        let metas: Vec<std::sync::Arc<IndexMetadata>> = indices
+            .iter()
+            .filter_map(|index| view.state.index_by_uuid(&index.uuid).cloned())
+            .collect();
+        let mut local_stats = crate::stats_model::StatsData::default();
+        for name in self.engine.list_index_names() {
+            if let Ok(data) = self.engine.stats_data(&name, true) {
+                local_stats.add(&data);
+            }
+        }
         let counts = &health.counts;
         let replication = if counts.active_primary == 0 {
             0.0
@@ -1767,13 +1800,17 @@ impl<F> AdminHttpHandler<F> {
         write_u64(&mut out, counts.active_primary);
         out.extend_from_slice(b",\"replication\":");
         crate::cluster_health::write_percent(&mut out, replication);
+        crate::cluster_stats::write_shard_spread(&mut out, &indices);
         out.extend_from_slice(b"},\"docs\":{\"count\":");
         write_u64(&mut out, docs);
         out.extend_from_slice(b",\"deleted\":");
         write_u64(&mut out, deleted);
         out.extend_from_slice(b"},\"store\":{\"size_in_bytes\":");
         write_u64(&mut out, store);
-        out.extend_from_slice(b",\"reserved_in_bytes\":0}},\"nodes\":{\"count\":{\"total\":");
+        out.extend_from_slice(b",\"reserved_in_bytes\":0}");
+        crate::cluster_stats::write_local_sections(&mut out, &local_stats);
+        crate::cluster_stats::write_mappings_and_analysis(&mut out, &metas);
+        out.extend_from_slice(b"},\"nodes\":{\"count\":{\"total\":");
         write_u64(&mut out, answers.entries.len() as u64);
         out.extend_from_slice(b",\"coordinating_only\":");
         write_u64(
@@ -1797,6 +1834,10 @@ impl<F> AdminHttpHandler<F> {
         write_u64(&mut out, role_count("cluster_manager"));
         out.extend_from_slice(b",\"cluster_manager\":");
         write_u64(&mut out, role_count("cluster_manager"));
+        for role in ["remote_cluster_client", "search", "warm"] {
+            out.extend_from_slice(format!(",\"{role}\":").as_bytes());
+            write_u64(&mut out, role_count(role));
+        }
         out.extend_from_slice(b"},\"versions\":[");
         write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
         out.extend_from_slice(b"],\"os\":{\"available_processors\":");

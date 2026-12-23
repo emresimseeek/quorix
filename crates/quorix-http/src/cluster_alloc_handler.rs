@@ -332,7 +332,17 @@ fn op_reroute(
     }
     if want("blocks") {
         out.push(b',');
-        crate::cluster_report::write_blocks(&mut out, &view);
+        let indices: Vec<_> = view
+            .state
+            .indices_by_name
+            .iter()
+            .filter_map(|(name, uuid)| {
+                view.state
+                    .index_by_uuid(uuid)
+                    .map(|meta| (name.to_owned(), std::sync::Arc::clone(meta)))
+            })
+            .collect();
+        crate::cluster_report::write_blocks(&mut out, &view, &indices);
     }
     if want("nodes") {
         out.push(b',');

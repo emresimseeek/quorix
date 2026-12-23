@@ -172,6 +172,9 @@ impl Json {
         match self {
             Self::U(v) => write_u64(out, *v),
             Self::I(v) => write_i64(out, *v),
+            Self::F(v) if v.is_finite() && v.fract() == 0.0 => {
+                out.extend_from_slice(format!("{v:.1}").as_bytes());
+            }
             Self::F(v) => write_f64(out, *v),
             Self::B(v) => write_bool(out, *v),
             Self::S(v) => write_json_str(out, v),
