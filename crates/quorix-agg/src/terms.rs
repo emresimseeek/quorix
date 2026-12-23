@@ -898,6 +898,14 @@ fn count_segment_keyword_ordinals(
             }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // Masked values can repeat: one bucket per value.
+        entries.dedup_by(|dup, kept| {
+            let same = dup.0 == kept.0;
+            if same {
+                kept.1 = kept.1.saturating_add(dup.1);
+            }
+            same
+        });
 
         Ok((SegmentKeywordCounts::Sparse { entries }, missing_count))
     }

@@ -1207,6 +1207,7 @@ impl QuorixHttpServer {
     /// when security is enforced.
     #[must_use]
     pub fn with_security_store(mut self, store: Arc<quorix_security::SecurityConfigStore>) -> Self {
+        store.set_cluster_name(&self.config.handshake.cluster_name);
         self.security.set_store(store);
         self
     }

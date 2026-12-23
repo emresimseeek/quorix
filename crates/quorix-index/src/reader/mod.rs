@@ -12,7 +12,7 @@ pub use scoped::{
     ScopedBkdNdReader, ScopedBkdReader, ScopedDenseBitset, ScopedDocValues, ScopedIdIndex,
     ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader, ScopedPostingCursor, ScopedPostings,
     ScopedSparsePostingCursor, ScopedStarTree, ScopedTermDict, ScopedTermDictIter,
-    ScopedVectorReader,
+    ScopedVectorReader, ValueMask,
 };
 pub use segment::{DlsBitsetProvider, QsegSegmentReader, SegmentReader};
 pub use snapshot::{

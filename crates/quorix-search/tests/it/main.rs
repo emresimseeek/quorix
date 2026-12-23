@@ -6,6 +6,7 @@ mod fetch_multifield_script_refs;
 mod fgac_7_channels_adversarial;
 mod geo_queries_and_sort;
 mod hybrid_search;
+mod masked_doc_values;
 mod multi_segment_perf_parity;
 mod numeric_sort_pruning;
 mod pit_and_scroll;

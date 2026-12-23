@@ -1305,8 +1305,8 @@ impl SingleNodeEngine {
         let index_analyzers = self.analyzers_for_index(&index_name);
         let mut term_vectors = Vec::new();
         for (field, values) in flat_values {
-            // Strict fail-closed FLS filtering.
-            if !sec.is_field_allowed(&field) {
+            // Hidden and masked fields have no term vectors.
+            if !sec.can_access_field_unmasked(&field) {
                 continue;
             }
             if let Some(filter) = &req.fields

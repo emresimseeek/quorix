@@ -24,6 +24,10 @@ use crate::policy::UserAccess;
 use crate::rbac::{
     ActionGroupRegistry, IndexPermission, RbacEvaluator, RoleDefinition, RoleMapping, UserIdentity,
 };
+use crate::static_config::{first_immutable_change, immutable_reason, overlay_static};
+
+/// Cluster name until the server sets the configured one.
+const DEFAULT_CLUSTER_NAME: &str = "opensearch";
 
 /// Name of the administrator created by [`SecurityConfigStore::bootstrap_initial_admin`].
 pub const INITIAL_ADMIN_USER: &str = "admin";
@@ -223,6 +227,11 @@ pub enum SecurityConfigError {
     },
     /// RFC 6902 patch operation failed; no state was modified.
     InvalidPatch(JsonPatchError),
+    /// The resource is static or reserved and cannot be changed or deleted.
+    Immutable {
+        /// Human-readable reason.
+        reason: String,
+    },
     /// Password hashing failed.
     PasswordHashing(String),
     /// Persistence hook or metadata store failed.
@@ -250,6 +259,9 @@ impl SecurityConfigError {
             Self::InvalidPatch(err) => QuorixError::IllegalArgument {
                 reason: err.to_string(),
             },
+            Self::Immutable { reason } => QuorixError::Forbidden {
+                reason: reason.clone(),
+            },
             Self::PasswordHashing(reason) => QuorixError::Internal {
                 reason: reason.clone(),
                 caused_by: None,
@@ -270,7 +282,7 @@ impl fmt::Display for SecurityConfigError {
                 resource_kind,
                 resource_id,
             } => write!(f, "{resource_kind} [{resource_id}] not found"),
-            Self::InvalidResource { reason } => f.write_str(reason),
+            Self::InvalidResource { reason } | Self::Immutable { reason } => f.write_str(reason),
             Self::InvalidPatch(err) => write!(f, "invalid JSON patch: {err}"),
             Self::PasswordHashing(reason) => write!(f, "password hashing failed: {reason}"),
             Self::Persistence(reason) => write!(f, "security config persistence failed: {reason}"),
@@ -465,6 +477,7 @@ pub struct SecurityConfigStore {
     metadata_store: RwLock<Option<Arc<dyn MetadataStore>>>,
     /// Compiled permissions by user, valid for one `security_epoch`.
     access_cache: Mutex<(u64, BTreeMap<String, Arc<UserAccess>>)>,
+    cluster_name: RwLock<String>,
 }
 
 impl fmt::Debug for SecurityConfigStore {
@@ -496,7 +509,31 @@ impl SecurityConfigStore {
             state_persister: RwLock::new(None),
             metadata_store: RwLock::new(None),
             access_cache: Mutex::new((0, BTreeMap::new())),
+            cluster_name: RwLock::new(DEFAULT_CLUSTER_NAME.to_owned()),
         }
+    }
+
+    /// Name of the cluster; the issuer of on-behalf-of tokens.
+    #[must_use]
+    pub fn cluster_name(&self) -> String {
+        self.cluster_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sets the cluster name.
+    pub fn set_cluster_name(&self, name: &str) {
+        *self.cluster_name.write().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+    }
+
+    /// The `dynamic.on_behalf_of` section of the security configuration.
+    #[must_use]
+    pub fn on_behalf_of_section(&self) -> Value {
+        self.get_raw("securityconfig")
+            .pointer("/dynamic/on_behalf_of")
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
     /// Convenience constructor returning an `Arc`-wrapped store.
@@ -648,10 +685,13 @@ impl SecurityConfigStore {
     /// Returns the raw collection/singleton value without sanitization (internal use).
     #[must_use]
     pub fn get_raw(&self, kind: &str) -> Value {
-        self.state
+        let mut value = self
+            .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(kind)
+            .get(kind);
+        overlay_static(kind, &mut value);
+        value
     }
 
     /// Returns a sanitized read-only snapshot of a collection/singleton resource.
@@ -740,12 +780,9 @@ impl SecurityConfigStore {
             }
         }
         let mut evaluator = RbacEvaluator::new(action_groups);
-        let stored = self.get_raw("roles");
-        for roles in [&static_roles(), &stored] {
-            for (name, value) in roles.as_object().into_iter().flatten() {
-                if let Some(role) = parse_role_definition(name, value) {
-                    evaluator.add_role(role);
-                }
+        for (name, value) in self.get_raw("roles").as_object().into_iter().flatten() {
+            if let Some(role) = parse_role_definition(name, value) {
+                evaluator.add_role(role);
             }
         }
         if let Some(mappings) = self.get_raw("rolesmapping").as_object() {
@@ -817,6 +854,7 @@ impl SecurityConfigStore {
         let prepared = prepare_resource_value(kind, value)?;
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let mut collection = state.get(kind);
+        ensure_mutable(kind, &collection, id)?;
         let map =
             collection
                 .as_object_mut()
@@ -872,6 +910,7 @@ impl SecurityConfigStore {
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let mut collection = state.get(kind);
+        ensure_mutable(kind, &collection, id)?;
         let map =
             collection
                 .as_object_mut()
@@ -983,6 +1022,9 @@ impl SecurityConfigStore {
         let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
         apply_json_patch(&mut working, &normalized_patch)?;
         working = prepare_collection_post_patch(kind, working)?;
+        if let Some(reason) = first_immutable_change(kind, &collection, &working) {
+            return Err(SecurityConfigError::Immutable { reason });
+        }
         let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
         let event = SecurityAuditEvent {
             timestamp_ms: now_epoch_millis(),
@@ -1032,6 +1074,7 @@ impl SecurityConfigStore {
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let mut collection = state.get(kind);
+        ensure_mutable(kind, &collection, id)?;
         let map = collection
             .as_object()
             .ok_or_else(|| SecurityConfigError::InvalidResource {
@@ -1389,92 +1432,11 @@ fn parse_role_definition(name: &str, value: &Value) -> Option<RoleDefinition> {
     Some(definition)
 }
 
-/// Roles that exist on every node. A stored role with the same name replaces the built-in one.
-fn static_roles() -> Value {
-    let dashboards = [
-        ".kibana",
-        ".kibana-6",
-        ".kibana_*",
-        ".opensearch_dashboards",
-        ".opensearch_dashboards-6",
-        ".opensearch_dashboards_*",
-    ];
-    json!({
-        "all_access": {
-            "cluster_permissions": ["*"],
-            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["*"]}],
-            "tenant_permissions": [{"tenant_patterns": ["*"], "allowed_actions": ["kibana_all_write"]}]
-        },
-        "readall": {
-            "cluster_permissions": ["cluster_composite_ops_ro"],
-            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["read"]}]
-        },
-        "readall_and_monitor": {
-            "cluster_permissions": ["cluster_monitor", "cluster_composite_ops_ro"],
-            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["read"]}]
-        },
-        "own_index": {
-            "cluster_permissions": ["cluster_composite_ops"],
-            "index_permissions": [{"index_patterns": ["${user_name}"], "allowed_actions": ["indices_all"]}]
-        },
-        "manage_snapshots": {
-            "cluster_permissions": ["manage_snapshots"],
-            "index_permissions": [{
-                "index_patterns": ["*"],
-                "allowed_actions": ["indices:data/write/index", "indices:admin/create"]
-            }]
-        },
-        "logstash": {
-            "cluster_permissions": [
-                "cluster_monitor",
-                "cluster_composite_ops",
-                "indices:admin/template/get",
-                "indices:admin/template/put",
-                "cluster:admin/ingest/pipeline/put",
-                "cluster:admin/ingest/pipeline/get"
-            ],
-            "index_permissions": [
-                {"index_patterns": ["logstash-*", "ecs-logstash-*"], "allowed_actions": ["crud", "create_index"]},
-                {"index_patterns": ["*beat*"], "allowed_actions": ["crud", "create_index"]}
-            ]
-        },
-        "base_dashboards_user": {
-            "cluster_permissions": ["cluster_composite_ops"],
-            "index_permissions": [{
-                "index_patterns": [".kibana", ".opensearch_dashboards"],
-                "allowed_actions": ["read", "delete", "manage", "index"]
-            }]
-        },
-        "base_dashboards_user_read_only": {
-            "cluster_permissions": ["cluster_composite_ops_ro"],
-            "index_permissions": [{
-                "index_patterns": [".kibana", ".opensearch_dashboards"],
-                "allowed_actions": ["read"]
-            }]
-        },
-        "kibana_user": {
-            "cluster_permissions": ["cluster_composite_ops"],
-            "index_permissions": [
-                {"index_patterns": dashboards, "allowed_actions": ["read", "delete", "manage", "index"]},
-                {"index_patterns": [".tasks", ".management-beats"], "allowed_actions": ["indices_all"]}
-            ]
-        },
-        "kibana_server": {
-            "cluster_permissions": [
-                "cluster_monitor",
-                "cluster_composite_ops",
-                "indices:admin/template*",
-                "indices:admin/index_template*",
-                "indices:data/read/scroll*",
-                "manage_point_in_time"
-            ],
-            "index_permissions": [
-                {"index_patterns": dashboards, "allowed_actions": ["indices_all"]},
-                {"index_patterns": [".tasks", ".management-beats*"], "allowed_actions": ["indices_all"]},
-                {"index_patterns": ["*"], "allowed_actions": ["indices:admin/aliases*", "indices:admin/get"]}
-            ]
-        }
-    })
+fn ensure_mutable(kind: &str, stored: &Value, id: &str) -> Result<(), SecurityConfigError> {
+    match immutable_reason(kind, stored, id) {
+        Some(reason) => Err(SecurityConfigError::Immutable { reason }),
+        None => Ok(()),
+    }
 }
 
 /// Drops members that are `null`: they mean the same as missing ones.
