@@ -61,6 +61,8 @@ pub struct ParsedSearch {
     pub collapse: Option<CollapseSpec>,
     /// Sort fields carrying an explicit `unmapped_type` override.
     pub unmapped_sort_fields: std::collections::BTreeSet<String>,
+    /// The request names `timeout: -1`, which switches the default timeout off.
+    pub timeout_off: bool,
     /// Whether `version: true` was requested.
     pub version: bool,
     /// Whether `seq_no_primary_term: true` was requested.
@@ -1340,10 +1342,12 @@ pub fn parse_search_request_with_limit(
     let mut terminate_after: Option<u64> = None;
     let mut suggest: Option<quorix_search::SuggestRequest> = None;
     let mut total_in_body = false;
+    let mut timeout_in_body = false;
     let mut slice = None;
     if !trimmed.is_empty() {
         let doc = parse_document_dedup(trimmed, &mut pool)?;
         source_explicit = doc.root.get("_source").is_some();
+        timeout_in_body = doc.root.get("timeout").is_some();
         total_in_body = doc.root.get("track_total_hits").is_some();
         apply_body(
             &doc.root,
@@ -1496,8 +1500,11 @@ pub fn parse_search_request_with_limit(
     if has_query {
         crate::inner_hits_check::check(&request.query, max_clause_count)?;
     }
+    let timeout_off =
+        request.timeout.is_none() && (timeout_in_body || params.contains_key("timeout"));
     Ok(ParsedSearch {
         request,
+        timeout_off,
         has_query,
         slice,
         omit_total,

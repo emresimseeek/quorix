@@ -283,29 +283,59 @@ fn expensive(what: &str) -> QuorixError {
     }
 }
 
+/// What a field is, as far as the expensive queries are concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    /// A text field with the `min_chars` and `max_chars` of its `index_prefixes`.
+    Text(Option<(usize, usize)>),
+    Keyword,
+    Wildcard,
+    FlatObject,
+    Other,
+}
+
 /// Rejects the queries that run only while `search.allow_expensive_queries` is true.
-/// `string_field` tells whether a field is of a text or keyword type.
-pub(crate) fn check_expensive(
-    query: &Query,
-    string_field: &dyn Fn(&str) -> bool,
-) -> QuorixResult<()> {
+/// `kind` tells what a field is.
+pub(crate) fn check_expensive(query: &Query, kind: &dyn Fn(&str) -> FieldKind) -> QuorixResult<()> {
+    let prefix_error = || {
+        Err(QuorixError::Generic {
+            reason: prefix_reason(),
+        })
+    };
     visit(query, &mut |q| match q {
+        Query::Wildcard(w) if kind(&w.field) == FieldKind::Wildcard => Ok(()),
         Query::Wildcard(_) => Err(expensive("wildcard")),
+        Query::Regexp(r) if kind(&r.field) == FieldKind::Wildcard => Ok(()),
         Query::Regexp(_) => Err(expensive("regexp")),
         Query::Fuzzy(_) => Err(expensive("fuzzy")),
         Query::Match(m) if m.fuzzy.is_some() => Err(expensive("fuzzy")),
-        Query::MatchBoolPrefix(_) => Err(QuorixError::Generic {
-            reason: prefix_reason(),
-        }),
-        Query::Prefix(_) => Err(QuorixError::Generic {
-            reason: prefix_reason(),
-        }),
-        Query::Range(r) if string_field(&r.field) => Err(QuorixError::Generic {
-            reason: format!(
-                "[range] queries on [text] or [keyword] fields cannot be executed when \
-                 '{EXPENSIVE_QUERIES}' is set to false."
-            ),
-        }),
+        Query::MultiMatch(m) if m.fuzzy.is_some() => Err(expensive("fuzzy")),
+        Query::MultiMatch(m) if m.query_type == quorix_query::MultiMatchType::BoolPrefix => {
+            prefix_error()
+        }
+        Query::MatchBoolPrefix(_) => prefix_error(),
+        Query::Prefix(p) => match kind(&p.field) {
+            FieldKind::Wildcard => Ok(()),
+            FieldKind::Text(Some((min, max)))
+                if (min..=max).contains(&p.value.encode_utf16().count()) =>
+            {
+                Ok(())
+            }
+            _ => prefix_error(),
+        },
+        Query::Range(r)
+            if matches!(
+                kind(&r.field),
+                FieldKind::Text(_) | FieldKind::Keyword | FieldKind::FlatObject
+            ) =>
+        {
+            Err(QuorixError::Generic {
+                reason: format!(
+                    "[range] queries on [text] or [keyword] fields cannot be executed when \
+                     '{EXPENSIVE_QUERIES}' is set to false."
+                ),
+            })
+        }
         Query::Script(_) => Err(expensive("script")),
         Query::ScriptScore(_) => Err(expensive("script score")),
         Query::Nested(_) | Query::HasChild(_) | Query::HasParent(_) | Query::ParentId(_) => {
@@ -315,12 +345,23 @@ pub(crate) fn check_expensive(
     })
 }
 
+/// The failure of a request that uses `derived` fields while expensive queries are refused.
+pub(crate) fn expensive_derived() -> QuorixError {
+    QuorixError::Generic {
+        reason: format!(
+            "[derived field] queries cannot be executed when '{EXPENSIVE_QUERIES}' is set to false."
+        ),
+    }
+}
+
 /// Tells every `query_string` of the query that its wildcard, prefix, regexp and fuzzy terms may
 /// not run. They are only known once the string is parsed, which happens per shard.
 pub(crate) fn forbid_expensive_query_strings(query: &mut Query) {
     let _ = visit_mut(query, &mut |q| {
-        if let Query::QueryString(qs) = q {
-            qs.allow_expensive = false;
+        match q {
+            Query::QueryString(qs) => qs.allow_expensive = false,
+            Query::SimpleQueryString(qs) => qs.allow_expensive = false,
+            _ => {}
         }
         Ok(())
     });
@@ -329,9 +370,9 @@ pub(crate) fn forbid_expensive_query_strings(query: &mut Query) {
 /// Rejects aggregations whose filters run only while `search.allow_expensive_queries` is true.
 pub(crate) fn check_expensive_aggs(
     tree: &AggTree,
-    string_field: &dyn Fn(&str) -> bool,
+    kind: &dyn Fn(&str) -> FieldKind,
 ) -> QuorixResult<()> {
-    let check = |filter: &Query| check_expensive(filter, string_field);
+    let check = |filter: &Query| check_expensive(filter, kind);
     for spec in tree.aggs.values() {
         match &spec.kind {
             AggKind::Filter(f) => check(&f.filter)?,
@@ -342,7 +383,7 @@ pub(crate) fn check_expensive_aggs(
             },
             _ => {}
         }
-        check_expensive_aggs(&spec.sub_aggs, string_field)?;
+        check_expensive_aggs(&spec.sub_aggs, kind)?;
     }
     Ok(())
 }

@@ -2126,6 +2126,8 @@ pub struct SimpleQueryStringQuery {
     pub mapping_boosts: Vec<(String, f32)>,
     /// Optional query name tag (`_name`).
     pub name: Option<String>,
+    /// `false` while `search.allow_expensive_queries` is `false`.
+    pub allow_expensive: bool,
 }
 
 impl SimpleQueryStringQuery {
@@ -2156,6 +2158,7 @@ impl SimpleQueryStringQuery {
             boost: 1.0,
             mapping_boosts: Vec::new(),
             name: None,
+            allow_expensive: true,
         }
     }
 
@@ -2177,6 +2180,7 @@ impl SimpleQueryStringQuery {
             && self.quote_field_suffix == other.quote_field_suffix
             && canonical_f32_bits(self.boost) == canonical_f32_bits(other.boost)
             && self.name == other.name
+            && self.allow_expensive == other.allow_expensive
     }
 }
 

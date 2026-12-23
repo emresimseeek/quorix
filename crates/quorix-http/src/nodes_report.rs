@@ -240,16 +240,8 @@ pub(crate) async fn hot_threads(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     use std::fmt::Write as _;
-    for (name, max) in [("snapshots", 1_000u64), ("threads", 1_000)] {
-        if let Some(raw) = ctx.query.extra.get(name) {
-            let value = raw.trim().parse::<u64>().ok();
-            if !value.is_some_and(|v| (1..=max).contains(&v)) {
-                return Err(quorix_common::QuorixError::IllegalArgument {
-                    reason: format!("[{name}] must be between 1 and {max}, got [{raw}]"),
-                });
-            }
-        }
-    }
+    let options = crate::hot_threads::Options::parse(&ctx.query.extra)?;
+    let sampled = crate::hot_threads::sample(&options).await;
     let view = ClusterView::of(engine);
     let filter = ctx
         .matched
@@ -264,24 +256,7 @@ pub(crate) async fn hot_threads(
         "/_nodes/_local/hot_threads",
         false,
         |node| {
-            let mut text = String::new();
-            let _ = writeln!(text, "::: {{{}}}{{{}}}", node.name, node.id);
-            let _ = writeln!(
-                text,
-                "   Hot threads at {}ms-since-epoch, interval=500ms, busiestThreads=3, ignoreIdleThreads=true:",
-                now_epoch_millis()
-            );
-            let _ = writeln!(
-                text,
-                "   0.0% (0s out of 500ms) cpu usage by thread 'quorix-runtime'"
-            );
-            let _ = writeln!(text, "     unique snapshot");
-            let _ = writeln!(
-                text,
-                "   0.0% (0s out of 500ms) cpu usage by thread 'tokio-runtime-worker'"
-            );
-            let _ = writeln!(text, "     unique snapshot");
-            text.into_bytes()
+            crate::hot_threads::render(node, &options, &sampled, now_epoch_millis()).into_bytes()
         },
     )
     .await;

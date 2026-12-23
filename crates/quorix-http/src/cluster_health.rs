@@ -90,6 +90,8 @@ pub(crate) struct Health {
     pub number_of_data_nodes: usize,
     pub manager_discovered: bool,
     pub counts: Counts,
+    /// Copies of every index, not only of the asked ones.
+    pub overall: Counts,
     pub indices: Vec<IndexHealth>,
 }
 
@@ -158,6 +160,10 @@ impl ClusterView {
             counts.add(&index.counts);
             status = status.max(index.status);
         }
+        let mut overall = Counts::default();
+        for index in self.indices() {
+            overall.add(&index_health(index).counts);
+        }
         let manager_discovered = self.manager_node().is_some();
         if !manager_discovered {
             status = Status::Red;
@@ -168,6 +174,7 @@ impl ClusterView {
             number_of_data_nodes: self.data_node_count(),
             manager_discovered,
             counts,
+            overall,
             indices,
         }
     }
@@ -303,6 +310,26 @@ impl HealthWait {
                 });
             }
         }
+        let timeout = match params.get("timeout") {
+            None => DEFAULT_WAIT,
+            Some(raw) => {
+                crate::search_dsl::parse_timeout(raw)?.map_or(MAX_WAIT, |t| t.min(MAX_WAIT))
+            }
+        };
+        for key in ["master_timeout", "cluster_manager_timeout"] {
+            if let Some(raw) = params.get(key) {
+                crate::hot_threads::check_time(raw)?;
+            }
+        }
+        if let Some(raw) = params.get("local")
+            && !matches!(raw.as_str(), "true" | "false")
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Failed to parse value [{raw}] as only [true] or [false] are allowed."
+                ),
+            });
+        }
         let waits = wait.status.is_some()
             || wait.nodes.is_some()
             || wait.active_shards.is_some()
@@ -310,12 +337,7 @@ impl HealthWait {
             || wait.no_initializing
             || index_named;
         if waits {
-            wait.timeout = Some(match params.get("timeout") {
-                None => DEFAULT_WAIT,
-                Some(raw) => {
-                    crate::search_dsl::parse_timeout(raw)?.map_or(MAX_WAIT, |t| t.min(MAX_WAIT))
-                }
-            });
+            wait.timeout = Some(timeout);
         }
         Ok(wait)
     }
@@ -389,6 +411,10 @@ pub(crate) async fn wait_for_change<T>(
 
 /// Active copies per shard that an index needs before a request on it may go on.
 fn enough_copies(index: &IndexView, wanted: ActiveShards) -> bool {
+    // `wait_for_active_shards=0` asks for nothing, not even the primary.
+    if wanted == ActiveShards::Count(0) {
+        return true;
+    }
     let health = index_health(index);
     if !health.shards.iter().all(|shard| shard.primary_active) {
         return false;
@@ -453,7 +479,15 @@ impl Health {
         out.push(b',');
         write_counts(out, &self.counts);
         out.extend_from_slice(b",\"delayed_unassigned_shards\":0,\"number_of_pending_tasks\":0,\"number_of_in_flight_fetch\":0,\"task_max_waiting_in_queue_millis\":0,\"active_shards_percent_as_number\":");
-        write_percent(out, self.counts.active_percent());
+        // Like `ClusterStateHealth`: green is 100, any other colour is the share of all copies.
+        write_percent(
+            out,
+            if self.status == Status::Green {
+                100.0
+            } else {
+                self.overall.active_percent()
+            },
+        );
         if matches!(level, "indices" | "shards") {
             out.extend_from_slice(b",\"indices\":{");
             for (i, index) in self.indices.iter().enumerate() {

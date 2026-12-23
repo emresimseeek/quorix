@@ -609,6 +609,12 @@ pub enum QuorixError {
         /// Index name.
         index: String,
     },
+    /// A request has no shard copy to run on, as the explanation says
+    /// (`503`, `no_shard_available_action_exception`).
+    NoShardAvailable {
+        /// What the request wanted to reach.
+        reason: String,
+    },
     /// Node or subsystem temporarily unavailable (`503`, `service_unavailable_exception`).
     ServiceUnavailable {
         /// Unavailability explanation.
@@ -781,6 +787,7 @@ impl QuorixError {
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::NotLeader { .. }
             | Self::NoLocalCopy { .. }
+            | Self::NoShardAvailable { .. }
             | Self::ServiceUnavailable { .. } => 503,
         }
     }
@@ -815,7 +822,9 @@ impl QuorixError {
             Self::ClusterManagerNotDiscovered { .. } | Self::NotLeader { .. } => {
                 NO_LEADER_ERROR_TYPE
             }
-            Self::NoLocalCopy { .. } => "no_shard_available_action_exception",
+            Self::NoLocalCopy { .. } | Self::NoShardAvailable { .. } => {
+                "no_shard_available_action_exception"
+            }
             Self::ServiceUnavailable { .. } => "service_unavailable_exception",
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
@@ -864,6 +873,7 @@ impl QuorixError {
             | Self::StorageCorruption { reason, .. }
             | Self::Io { reason, .. }
             | Self::UnavailableShards { reason, .. }
+            | Self::NoShardAvailable { reason }
             | Self::ClusterManagerNotDiscovered { reason }
             | Self::NotLeader { reason, .. }
             | Self::ServiceUnavailable { reason }
@@ -1036,6 +1046,8 @@ impl QuorixError {
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::NotLeader { .. }
             | Self::ServiceUnavailable { .. }
+            | Self::UnavailableShards { .. }
+            | Self::NoShardAvailable { .. }
             | Self::Search { .. }
             | Self::Generic { .. }
             | Self::IllegalState { .. }
@@ -1126,12 +1138,6 @@ impl QuorixError {
                 ..
             }
             | Self::VersionConflict {
-                index,
-                index_uuid,
-                shard,
-                ..
-            }
-            | Self::UnavailableShards {
                 index,
                 index_uuid,
                 shard,

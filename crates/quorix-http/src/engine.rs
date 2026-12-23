@@ -1439,6 +1439,13 @@ impl BulkIndexInput<'_> {
 /// Most mapping changes one document write commits before it gives up.
 const MAPPING_RETRIES: usize = 8;
 
+/// The engine refused an index operation because of a version conflict.
+fn note_index_failure(shard: &IndexShard, err: &QuorixError) {
+    if matches!(err, QuorixError::VersionConflict { .. }) {
+        shard.stats.on_index_failed(1);
+    }
+}
+
 /// Result of one attempt to write a document.
 enum WriteStep {
     /// The document is indexed.
@@ -2840,6 +2847,7 @@ pub struct SingleNodeEngine {
     filter_cache: RwLock<FilterCache>,
     request_cache: RwLock<RequestCache>,
     pub(crate) cluster_settings: RwLock<ClusterSettings>,
+    pub(crate) allocation: crate::allocation::Ledger,
     pub(crate) async_searches: crate::async_search::AsyncSearchStore,
     pub(crate) coordinator: LocalSearchCoordinator,
     pub(crate) pools: Arc<ThreadPoolRegistry>,
@@ -3159,7 +3167,7 @@ impl SingleNodeEngine {
         *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = breakers;
     }
 
-    fn breaker_registry(&self) -> CircuitBreakerRegistry {
+    pub(crate) fn breaker_registry(&self) -> CircuitBreakerRegistry {
         let registry = self
             .breakers
             .read()
@@ -3217,6 +3225,12 @@ impl SingleNodeEngine {
     }
 
     pub(crate) fn check_write_allowed(&self, meta: &IndexMetadata) -> QuorixResult<()> {
+        self.check_write_blocks(meta)?;
+        self.check_primaries_for_write(meta)
+    }
+
+    /// The blocks of the index that refuse a write; a primary that is not allocated is not one.
+    fn check_write_blocks(&self, meta: &IndexMetadata) -> QuorixResult<()> {
         if self.is_flood_stage_blocked(&meta.name)
             && crate::indices_ops::has_index_block(meta, "read_only_allow_delete")
         {
@@ -3248,7 +3262,7 @@ impl SingleNodeEngine {
             .cloned();
         if let Some(shard) = shard {
             let guard = Self::lock(&shard);
-            self.check_write_allowed(&guard.metadata)?;
+            self.check_write_blocks(&guard.metadata)?;
         }
         Ok(())
     }
@@ -3281,16 +3295,23 @@ impl SingleNodeEngine {
         persistence: Option<Arc<dyn NodePersistence>>,
     ) -> QuorixResult<Arc<Self>> {
         // A node that runs alone forgets its transient settings when it restarts.
-        store.apply_delta_sync(ClusterStateDelta::DeleteCustom {
-            kind: crate::durable_state::KIND_CLUSTER_SETTINGS.to_owned(),
-            id: crate::durable_state::CLUSTER_SETTINGS_TRANSIENT_ID.to_owned(),
-        })?;
+        Self::forget_transient_settings(&EngineMetadataStore::from_local(Arc::clone(&store)))?;
         Self::with_engine_store_and_persistence(
             EngineMetadataStore::from_local(store),
             pools,
             indexing_buffer_bytes,
             persistence,
         )
+    }
+
+    /// Drops the transient cluster settings that a store kept from the run before; a node that
+    /// starts without other nodes to hold them calls this before it builds its engine.
+    pub fn forget_transient_settings(store: &EngineMetadataStore) -> QuorixResult<()> {
+        store.apply_delta_sync(ClusterStateDelta::DeleteCustom {
+            kind: crate::durable_state::KIND_CLUSTER_SETTINGS.to_owned(),
+            id: crate::durable_state::CLUSTER_SETTINGS_TRANSIENT_ID.to_owned(),
+        })?;
+        Ok(())
     }
 
     /// Creates an engine backed by a type-erased synchronous metadata store (for example a
@@ -3357,6 +3378,7 @@ impl SingleNodeEngine {
             persistence,
             indices: RwLock::new(BTreeMap::new()),
             cluster_settings: RwLock::new(ClusterSettings::default()),
+            allocation: crate::allocation::Ledger::new(),
             async_searches: crate::async_search::AsyncSearchStore::default(),
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
             pools,
@@ -4017,6 +4039,12 @@ impl SingleNodeEngine {
             mapping.fields.values_mut(),
             &settings.extra,
         )?;
+        if let Some(replicas) = crate::allocation::auto_expand_replicas(
+            &settings.extra,
+            self.node_passes_filters(&settings.extra),
+        ) {
+            settings.number_of_replicas = replicas;
+        }
         crate::ingest::extract_pipeline_settings(&merged_body, &mut settings.extra);
         crate::search_pipeline_handler::extract_search_pipeline_settings(
             &merged_body,
@@ -4085,6 +4113,7 @@ impl SingleNodeEngine {
             })
             .map_err(normalize_mapping_limit_error)?;
         self.apply_cluster_state()?;
+        let _ = self.placement();
         self.store
             .current_state()
             .index_by_uuid(&uuid)
@@ -5079,6 +5108,31 @@ impl SingleNodeEngine {
                 ),
             });
         }
+        if update.number_of_replicas.is_none()
+            && ["index.auto_expand_replicas", "auto_expand_replicas"]
+                .iter()
+                .any(|key| matches!(update.extra.get(*key), Some(Some(_))))
+        {
+            let mut merged = meta.settings.extra.clone();
+            for (key, value) in &update.extra {
+                match value {
+                    Some(value) => merged.insert(key.clone(), value.clone()),
+                    None => merged.remove(key),
+                };
+            }
+            update.number_of_replicas =
+                crate::allocation::auto_expand_replicas(&merged, self.node_passes_filters(&merged));
+        }
+        if let Some(replicas) = update.number_of_replicas
+            && replicas > meta.settings.number_of_replicas
+            && !crate::indices_ops::is_index_closed(&meta)
+        {
+            self.check_shard_limit(
+                &[name],
+                u64::from(meta.settings.number_of_shards)
+                    * u64::from(replicas - meta.settings.number_of_replicas),
+            )?;
+        }
         let only_block_or_state = update.number_of_replicas.is_none()
             && update.total_fields_limit.is_none()
             && update.mapping_depth_limit.is_none()
@@ -5103,6 +5157,8 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Arc<IndexMetadata>> {
         let prev_refresh_ms = meta.settings.refresh_interval_ms;
         let next_refresh_opt = update.refresh_interval_ms;
+        // Shards that are placed under the old settings stay placed.
+        let _ = self.placement();
         self.store
             .apply_delta_sync(ClusterStateDelta::UpdateSettings {
                 index_uuid: meta.uuid,
@@ -6946,6 +7002,7 @@ impl SingleNodeEngine {
         if inputs.is_empty() {
             return Vec::new();
         }
+        let batch_started = Instant::now();
         if let Some(batch) = wal_batch.as_deref_mut()
             && let Err(err) =
                 self.begin_primary_write(batch, &target.shard, &WriteOptions::default())
@@ -6982,8 +7039,16 @@ impl SingleNodeEngine {
             let vmap = target.shard.pool.live_version_map();
             let mut flushed_any = false;
             let mut indexed_count = 0u64;
+            let mut indexed_bytes = 0u64;
+            let mut conflicts = 0u64;
             let mut pending_positions: Vec<usize> = Vec::new();
             for (pos, outcome) in outcomes.iter().enumerate() {
+                if matches!(
+                    outcome,
+                    BulkIndexOutcome::Failed(QuorixError::VersionConflict { .. })
+                ) {
+                    conflicts += 1;
+                }
                 if let BulkIndexOutcome::Indexed {
                     outcome: out,
                     auto_flushed_bytes,
@@ -7001,7 +7066,15 @@ impl SingleNodeEngine {
                         pending_positions.push(pos);
                     }
                     indexed_count += 1;
+                    indexed_bytes += inputs[pos].source.len() as u64;
                 }
+            }
+            target
+                .shard
+                .stats
+                .on_bulk_index(batch_started.elapsed(), indexed_count, indexed_bytes);
+            if conflicts > 0 {
+                target.shard.stats.on_index_failed(conflicts);
             }
             // Pending (unrefreshed) sources are copied into one buffer sized to exactly those
             // documents, so a pending doc never pins the whole HTTP request body.
@@ -7782,16 +7855,19 @@ impl SingleNodeEngine {
         mode: WriteMode,
     ) -> QuorixResult<WriteOutcome> {
         for _ in 0..MAPPING_RETRIES {
-            match self.write_locked_step(
-                shard,
-                state,
-                id,
-                canonical,
-                routing,
-                create_only,
-                concurrency,
-                mode,
-            )? {
+            match self
+                .write_locked_step(
+                    shard,
+                    state,
+                    id,
+                    canonical,
+                    routing,
+                    create_only,
+                    concurrency,
+                    mode,
+                )
+                .inspect_err(|err| note_index_failure(shard, err))?
+            {
                 WriteStep::Done(outcome) => return Ok(outcome),
                 WriteStep::Mapping(group) => {
                     self.commit_discovered_mapping(shard, group)?;
@@ -7824,16 +7900,19 @@ impl SingleNodeEngine {
                 Self::check_routing_rules(shard, &guard.metadata, id, routing)?;
                 crate::join_field::check_routing(&guard.metadata.mapping, canonical, routing)?;
             }
-            match self.write_locked_step(
-                shard,
-                &mut guard,
-                id,
-                canonical,
-                routing,
-                create_only,
-                concurrency,
-                WriteMode::Primary { persist_wal },
-            )? {
+            match self
+                .write_locked_step(
+                    shard,
+                    &mut guard,
+                    id,
+                    canonical,
+                    routing,
+                    create_only,
+                    concurrency,
+                    WriteMode::Primary { persist_wal },
+                )
+                .inspect_err(|err| note_index_failure(shard, err))?
+            {
                 WriteStep::Done(outcome) => return Ok((guard, outcome)),
                 WriteStep::Mapping(group) => {
                     drop(guard);
@@ -8874,6 +8953,14 @@ impl SingleNodeEngine {
         let (doc, needs_compaction) = {
             let mut guard = Self::lock(&shard);
             crate::indices_ops::check_read_block_only(&guard.metadata)?;
+            if self.placement().none_active(guard.metadata.uuid) {
+                return Err(QuorixError::NoShardAvailable {
+                    reason: format!(
+                        "No shard available for [get [{}][{id}]: routing [null]]",
+                        guard.metadata.name
+                    ),
+                });
+            }
             let needs = if refresh {
                 Self::refresh_locked(&shard, &mut guard, self.persistence.as_deref())?;
                 Self::background_merge_wanted(&guard)
@@ -9052,9 +9139,12 @@ impl SingleNodeEngine {
         )?;
         let had_indices = !resolved.indices.is_empty();
         let mut kept = Vec::with_capacity(resolved.indices.len());
+        let mut unassigned: Option<QuorixError> = None;
         for name in resolved.indices {
             if let Some(meta) = state.index_by_name(&name) {
-                match crate::indices_ops::check_read_allowed(meta) {
+                match crate::indices_ops::check_read_allowed(meta)
+                    .and_then(|()| self.check_primaries_for_read(meta))
+                {
                     Ok(()) => kept.push(name),
                     Err(err)
                         if wildcard_only
@@ -9066,11 +9156,20 @@ impl SingleNodeEngine {
                     Err(err) if ignore_unavailable && crate::indices_ops::is_closed_error(&err) => {
                         resolved.index_filters.remove(&name);
                     }
+                    Err(err @ QuorixError::SearchPhase { .. }) => {
+                        resolved.index_filters.remove(&name);
+                        unassigned.get_or_insert(err);
+                    }
                     Err(err) => return Err(err),
                 }
             } else {
                 kept.push(name);
             }
+        }
+        if kept.is_empty()
+            && let Some(err) = unassigned
+        {
+            return Err(err);
         }
         if kept.is_empty()
             && had_indices
@@ -11314,7 +11413,7 @@ impl SingleNodeEngine {
                 crate::search_limits::check_query(&request.query, &limits)?;
                 if !allow_expensive {
                     let index = std::slice::from_ref(&shard.name);
-                    let string_field = |field: &str| self.field_is_string(index, field);
+                    let string_field = |field: &str| self.field_kind(index, field);
                     crate::search_limits::check_expensive(&request.query, &string_field)
                         .map_err(QuorixError::query_creation_failed)?;
                 }

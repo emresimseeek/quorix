@@ -184,6 +184,7 @@ impl QuorixNode {
                 ],
             );
             let engine_store = EngineMetadataStore::from_local(store);
+            SingleNodeEngine::forget_transient_settings(&engine_store)?;
             register_alone(&engine_store, &config, &node_id, None)?;
             (engine_store, None)
         };

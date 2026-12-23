@@ -517,7 +517,7 @@ fn not_updateable(scope: &str, key: &str) -> QuorixError {
 }
 
 /// The value of `key` in the settings, `transient` over `persistent`, as text.
-fn stored_text(settings: &ClusterSettings, key: &str) -> Option<String> {
+pub(crate) fn stored_text(settings: &ClusterSettings, key: &str) -> Option<String> {
     let raw = settings
         .transient
         .get(key)
@@ -714,6 +714,8 @@ impl SingleNodeEngine {
             .settings_writer
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        // Shards that are placed under the old settings stay placed.
+        let _ = self.placement();
         let state = self.store.current_state();
         let (base_persistent, base_transient) = crate::state_follow::settings_in_state(&state)?;
         let mut transient_changes = BTreeMap::new();
@@ -961,33 +963,52 @@ impl SingleNodeEngine {
         };
         let allowed = u64::try_from(allowed).unwrap_or(0);
         if open + new_shards > allowed {
-            return Err(illegal(format!(
-                "Validation Failed: 1: this action would add [{new_shards}] total LOCAL_ONLY \
-                 shards, but this cluster currently has [{open}]/[{allowed}] maximum LOCAL_ONLY \
-                 shards open;"
-            )));
+            return Err(QuorixError::IndexRuleViolation {
+                reason: format!(
+                    "Validation Failed: 1: this action would add [{new_shards}] total LOCAL_ONLY \
+                     shards, but this cluster currently has [{open}]/[{allowed}] maximum \
+                     LOCAL_ONLY shards open;"
+                ),
+            });
         }
         Ok(())
     }
 
-    /// Whether `field` is of a text or keyword type in one of the `targets`.
-    pub(crate) fn field_is_string(&self, targets: &[String], field: &str) -> bool {
+    /// What `field` is in the first of the `targets` that maps it.
+    pub(crate) fn field_kind(
+        &self,
+        targets: &[String],
+        field: &str,
+    ) -> crate::search_limits::FieldKind {
+        use crate::search_limits::FieldKind;
         use quorix_common::FieldType;
-        targets
-            .iter()
-            .filter_map(|index| self.index_metadata_from_state(index).ok())
-            .any(|meta| {
-                meta.mapping.get_field_path(field).is_some_and(|mapping| {
-                    matches!(
-                        mapping.field_type,
-                        FieldType::Text
-                            | FieldType::Keyword
-                            | FieldType::MatchOnlyText
-                            | FieldType::Wildcard
-                            | FieldType::SearchAsYouType
-                    )
-                })
-            })
+        for index in targets {
+            let Ok(meta) = self.index_metadata_from_state(index) else {
+                continue;
+            };
+            let Some(mapping) = meta.mapping.get_field_path(field) else {
+                continue;
+            };
+            return match mapping.field_type {
+                FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
+                    let prefixes =
+                        quorix_index::field_params(mapping)
+                            .index_prefixes
+                            .and_then(|p| {
+                                Some((
+                                    usize::try_from(p.min_chars).ok()?,
+                                    usize::try_from(p.max_chars).ok()?,
+                                ))
+                            });
+                    FieldKind::Text(prefixes)
+                }
+                FieldType::Keyword => FieldKind::Keyword,
+                FieldType::Wildcard => FieldKind::Wildcard,
+                FieldType::FlatObject => FieldKind::FlatObject,
+                _ => FieldKind::Other,
+            };
+        }
+        FieldKind::Other
     }
 
     /// Whether `search.allow_expensive_queries` lets expensive queries run.

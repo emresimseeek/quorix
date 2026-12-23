@@ -356,18 +356,6 @@ fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
         .any(|p| glob_match(p, name))
 }
 
-fn format_duration_ms(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{}s", ms / 1000)
-    } else if ms < 3_600_000 {
-        format!("{}m", ms / 60_000)
-    } else {
-        format!("{}h", ms / 3_600_000)
-    }
-}
-
 /// `_shards` of an index level answer: every copy of the indices counts, copies without a node
 /// are not successful (as in OpenSearch).
 fn write_shards_header(out: &mut Vec<u8>, engine: &SingleNodeEngine, names: &[String]) {
@@ -793,10 +781,18 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
                 } else {
                     s
                 };
+                // A value from the create request sits under the prefixed key; it must not
+                // outlive the update.
+                if !canonical.starts_with("index.") {
+                    update.extra.insert(format!("index.{canonical}"), None);
+                }
                 update.extra.insert(canonical, Some(value));
             }
             (other, None) => {
                 let canonical = canonical_extra_setting_key(other);
+                if !canonical.starts_with("index.") {
+                    update.extra.insert(format!("index.{canonical}"), None);
+                }
                 update.extra.insert(canonical, None);
             }
         }
@@ -1774,16 +1770,12 @@ impl<F> AdminHttpHandler<F> {
             .extra
             .get("level")
             .map_or("cluster", String::as_str);
-        if !matches!(
-            level,
-            "cluster" | "indices" | "shards" | "awareness_attributes"
-        ) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "level parameter must be one of [cluster] or [indices] or [shards] but was [{level}]"
-                ),
-            });
-        }
+        // An unknown level answers like the cluster level.
+        let level = if matches!(level, "indices" | "shards") {
+            level
+        } else {
+            "cluster"
+        };
         let wait = crate::cluster_health::HealthWait::parse(&ctx.query.extra, expr.is_some())?;
         let index_options =
             crate::index_expr::options_of(ctx, crate::index_expr::open_and_closed())?;
@@ -1791,6 +1783,7 @@ impl<F> AdminHttpHandler<F> {
         let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
         let engine = Arc::clone(&self.engine);
         // Names that do not exist yet are waited for; the answer is red until they do.
+        #[allow(clippy::result_large_err)]
         let probe = || {
             let (names, missing) = match expr.as_deref() {
                 None => (None, false),
@@ -1832,6 +1825,26 @@ impl<F> AdminHttpHandler<F> {
     }
 
     async fn op_cluster_get_settings(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        const ALLOWED: [&str; 5] = [
+            "include_defaults",
+            "flat_settings",
+            "local",
+            "master_timeout",
+            "cluster_manager_timeout",
+        ];
+        if let Some(key) = ctx
+            .query
+            .extra
+            .keys()
+            .find(|key| !ALLOWED.contains(&key.as_str()))
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "request [{}] contains unrecognized parameter: [{key}]",
+                    ctx.uri.path()
+                ),
+            });
+        }
         let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
         let flat_settings = param_bool(&ctx.query.extra, "flat_settings", false)?;
         let settings: ClusterSettings = self.engine.cluster_settings();
@@ -2303,7 +2316,15 @@ impl<F> AdminHttpHandler<F> {
             &index_given,
             &NODE_INDEX_METRICS,
         ) {
-            return Err(err);
+            return Err(match err {
+                QuorixError::IllegalArgument { reason } => QuorixError::IllegalArgument {
+                    reason: reason.replacen("unrecognized metric", "unrecognized index metric", 1),
+                },
+                other => other,
+            });
+        }
+        if let Some(raw) = ctx.query.extra.get("timeout") {
+            crate::hot_threads::check_time(raw)?;
         }
         let level = ctx
             .query
@@ -2386,6 +2407,7 @@ impl<F> AdminHttpHandler<F> {
             opts,
             level,
         };
+        let breakers = self.engine.breaker_registry().all_stats();
         let answers = crate::nodes_report::collect(
             &self.engine,
             ctx,
@@ -2393,7 +2415,7 @@ impl<F> AdminHttpHandler<F> {
             &nodes,
             &remote_path,
             true,
-            |node| node_stats_json(node, &stats, &indices, metrics.as_ref()),
+            |node| node_stats_json(node, &stats, &indices, &breakers, metrics.as_ref()),
         )
         .await;
         let mut out = Vec::with_capacity(768);
@@ -2421,7 +2443,7 @@ const NODE_METRICS: [&str; 31] = [
     "fs",
     "transport",
     "http",
-    "breakers",
+    "breaker",
     "script",
     "discovery",
     "ingest",
@@ -2472,6 +2494,7 @@ fn node_stats_json(
     node: &quorix_common::ClusterNode,
     stats: &NodeStats,
     indices: &NodeIndexStats,
+    breakers: &[quorix_common::BreakerStats],
     metrics: Option<&BTreeSet<String>>,
 ) -> Vec<u8> {
     use crate::stats_model::{Json, Obj};
@@ -2534,11 +2557,12 @@ fn node_stats_json(
         }
         sections.push(("indices", Json::Obj(items)));
     }
+    let cpu =
+        (want("os") || want("process")).then(|| crate::node_measure::cpu_usage(stats.uptime_ms));
     if want("os") {
         let (m1, m5, m15) = crate::host_stats::load_average();
-        let total = crate::host_stats::total_memory();
-        let used = crate::host_stats::process_rss().min(total);
-        let free = total - used;
+        let (total, free) = crate::node_measure::machine_memory();
+        let used = total - free;
         let pct = |part: u64| (part * 100).checked_div(total).unwrap_or(0);
         sections.push((
             "os",
@@ -2547,7 +2571,7 @@ fn node_stats_json(
                 .j(
                     "cpu",
                     Obj::new(h)
-                        .u("percent", 0)
+                        .u("percent", cpu.map_or(0, |c| c.os_percent))
                         .j(
                             "load_average",
                             Obj::new(h).f("1m", m1).f("5m", m5).f("15m", m15).done(),
@@ -2577,18 +2601,27 @@ fn node_stats_json(
     }
     if want("process") {
         let (open, max) = crate::host_stats::file_descriptors();
+        let cpu = cpu.unwrap_or_default();
         sections.push((
             "process",
             Obj::new(h)
                 .u("timestamp", now)
                 .u("open_file_descriptors", open)
                 .u("max_file_descriptors", max)
-                .u("uptime_in_millis", stats.uptime_ms)
-                .s("uptime", &format_duration_ms(stats.uptime_ms))
+                .j(
+                    "cpu",
+                    Obj::new(h)
+                        .u("percent", cpu.process_percent)
+                        .u("total_in_millis", cpu.process_total_ms)
+                        .done(),
+                )
                 .j(
                     "mem",
                     Obj::new(h)
-                        .u("total_virtual_in_bytes", crate::host_stats::process_rss())
+                        .u(
+                            "total_virtual_in_bytes",
+                            crate::node_measure::process_virtual(),
+                        )
                         .done(),
                 )
                 .done(),
@@ -2598,12 +2631,8 @@ fn node_stats_json(
         crate::ingest::node_info::write_ingest_stats(&mut out);
     }
     if want("jvm") {
-        let threads: u64 = stats
-            .thread_pools
-            .iter()
-            .map(|p| p.threads as u64)
-            .sum::<u64>()
-            + 1;
+        let threads = crate::node_measure::thread_count();
+        let peak = crate::node_measure::peak_threads(threads);
         let rss = crate::host_stats::process_rss();
         // The process has no heap limit of its own, the memory of the machine is the limit.
         let memory = crate::host_stats::total_memory().max(rss);
@@ -2625,10 +2654,7 @@ fn node_stats_json(
                 )
                 .j(
                     "threads",
-                    Obj::new(h)
-                        .u("count", threads)
-                        .u("peak_count", threads)
-                        .done(),
+                    Obj::new(h).u("count", threads).u("peak_count", peak).done(),
                 )
                 .j(
                     "buffer_pools",
@@ -2714,13 +2740,45 @@ fn node_stats_json(
         ));
     }
     if want("http") {
-        sections.push((
-            "http",
-            Obj::new(h).u("current_open", 1).u("total_opened", 1).done(),
-        ));
+        sections.push(("http", {
+            let (open, opened) = crate::node_measure::http_connections();
+            Obj::new(h)
+                .u("current_open", open)
+                .u("total_opened", opened)
+                .done()
+        }));
     }
-    if want("breakers") {
-        sections.push(("breakers", Obj::new(h).done()));
+    if want("breaker") {
+        let mut section = Obj::new(h);
+        for (kind, name, overhead) in [
+            (quorix_common::BreakerKind::Request, "request", 1.0),
+            (quorix_common::BreakerKind::Fielddata, "fielddata", 1.03),
+            (
+                quorix_common::BreakerKind::InFlightRequests,
+                "in_flight_requests",
+                2.0,
+            ),
+            (quorix_common::BreakerKind::Knn, "neural_search", 1.0),
+            (quorix_common::BreakerKind::Parent, "parent", 1.0),
+        ] {
+            let Some(stats) = breakers.iter().find(|b| b.kind == kind) else {
+                continue;
+            };
+            section = section.j(
+                name,
+                Obj::new(true)
+                    .size("limit_size", "limit_size_in_bytes", stats.limit_bytes)
+                    .size(
+                        "estimated_size",
+                        "estimated_size_in_bytes",
+                        stats.estimated_bytes,
+                    )
+                    .f("overhead", overhead)
+                    .u("tripped", stats.tripped_count)
+                    .done(),
+            );
+        }
+        sections.push(("breakers", section.done()));
     }
     if want("discovery") {
         sections.push((

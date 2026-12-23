@@ -267,6 +267,14 @@ pub(crate) fn shard_rows(
                 cells.push(("docs", size.docs.to_string()));
                 cells.push(("store", unit(size.store)));
             }
+            if routing.node_id.is_none() {
+                let reason = if routing.primary || index.allocation.in_sync.is_empty() {
+                    "INDEX_CREATED"
+                } else {
+                    "NODE_LEFT"
+                };
+                cells.push(("unassigned.reason", reason.to_owned()));
+            }
             rows.push(row_of(COLS_CAT_SHARDS, cells));
         }
     }
@@ -315,12 +323,17 @@ pub(crate) fn index_rows(
                 ("uuid", uuid_base64(&index.uuid)),
                 ("pri", index.number_of_shards.to_string()),
                 ("rep", index.number_of_replicas.to_string()),
-                ("docs.count", primary.docs.to_string()),
-                ("docs.deleted", primary.deleted.to_string()),
-                ("store.size", unit(total.store)),
-                ("pri.store.size", unit(primary.store)),
-                ("dataset.size", unit(total.store)),
             ];
+            // An index with no copy on any node has no statistics to show.
+            if index.routing.iter().any(|r| r.node_id.is_some()) {
+                cells.extend([
+                    ("docs.count", primary.docs.to_string()),
+                    ("docs.deleted", primary.deleted.to_string()),
+                    ("store.size", unit(total.store)),
+                    ("pri.store.size", unit(primary.store)),
+                    ("dataset.size", unit(total.store)),
+                ]);
+            }
             cells.push(("creation.date", String::new()));
             row_of(COLS_CAT_INDICES, cells)
         })

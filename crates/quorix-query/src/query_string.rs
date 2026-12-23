@@ -456,11 +456,97 @@ pub fn parse_query_string(
         ),
         &q.mapping_boosts,
     );
+    if !q.allow_expensive {
+        lowered = refuse_expensive(lowered, q.is_lenient(), segments, sec)?;
+    }
     if q.is_lenient() {
         lowered =
             crate::phrase_positions::drop_positionless_phrases(lowered, segments, sec, analyzers);
     }
     crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.is_lenient())
+}
+
+/// Takes the clauses out of a lowered query that run only while
+/// `search.allow_expensive_queries` is `true`: a lenient query drops them, any other fails.
+fn refuse_expensive(
+    query: Query,
+    lenient: bool,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Query> {
+    let fields = list_permitted_fields(segments, sec);
+    let kind_of = |field: &str| {
+        fields
+            .iter()
+            .find(|(name, _, _)| name == field)
+            .map(|(_, kind, _)| kind.clone())
+    };
+    refuse_expensive_in(query, lenient, &kind_of)
+}
+
+fn refuse_expensive_in(
+    query: Query,
+    lenient: bool,
+    kind_of: &dyn Fn(&str) -> Option<String>,
+) -> QuorixResult<Query> {
+    let reason = match &query {
+        Query::Bool(b) => {
+            let map = |list: Vec<Query>| -> QuorixResult<Vec<Query>> {
+                list.into_iter()
+                    .map(|q| refuse_expensive_in(q, lenient, kind_of))
+                    .collect()
+            };
+            return Ok(Query::Bool(BoolQuery {
+                must: map(b.must.clone())?,
+                filter: map(b.filter.clone())?,
+                should: map(b.should.clone())?,
+                must_not: map(b.must_not.clone())?,
+                minimum_should_match: b.minimum_should_match.clone(),
+                boost: b.boost,
+            }));
+        }
+        Query::DisMax(d) => {
+            let queries = d
+                .queries
+                .iter()
+                .map(|q| refuse_expensive_in(q.clone(), lenient, kind_of))
+                .collect::<QuorixResult<Vec<_>>>()?;
+            return Ok(Query::DisMax(DisMaxQuery {
+                queries,
+                tie_breaker: d.tie_breaker,
+                boost: d.boost,
+            }));
+        }
+        Query::Prefix(p) if kind_of(&p.field).as_deref() != Some("wildcard") => format!(
+            "[prefix] queries cannot be executed when '{EXPENSIVE_QUERIES}' is set to false. \
+             For optimised prefix queries on text fields please enable [index_prefixes]."
+        ),
+        Query::Wildcard(w) if kind_of(&w.field).as_deref() != Some("wildcard") => {
+            expensive_reason("wildcard")
+        }
+        Query::Regexp(r) if kind_of(&r.field).as_deref() != Some("wildcard") => {
+            expensive_reason("regexp")
+        }
+        Query::Fuzzy(_) => expensive_reason("fuzzy"),
+        Query::Range(r)
+            if matches!(
+                kind_of(&r.field).as_deref(),
+                Some("text" | "keyword" | "match_only_text" | "flat_object")
+            ) =>
+        {
+            format!(
+                "[range] queries on [text] or [keyword] fields cannot be executed when \
+                 '{EXPENSIVE_QUERIES}' is set to false."
+            )
+        }
+        _ => return Ok(query),
+    };
+    if lenient {
+        return Ok(Query::MatchNone(MatchNoneQuery));
+    }
+    Err(QuorixError::query_creation_failed(QuorixError::Generic {
+        reason,
+    }))
 }
 
 /// Parses and lowers a [`SimpleQueryStringQuery`] against `segments` with fail-closed FLS
@@ -486,9 +572,13 @@ pub fn parse_simple_query_string(
         lenient: q.is_lenient(),
         boost: q.boost,
     };
+    let mut parsed = parse_simple_query_string_infallible(&q.query, &opts);
+    if !q.allow_expensive {
+        parsed = refuse_expensive(parsed, q.is_lenient(), segments, sec)?;
+    }
     let mut lowered = crate::mapping_boost::apply_mapping_boosts(
         crate::text_normalize::normalize_multi_term_clauses(
-            parse_simple_query_string_infallible(&q.query, &opts),
+            parsed,
             q.analyzer.as_deref(),
             segments,
             sec,

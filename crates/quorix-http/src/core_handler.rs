@@ -745,6 +745,9 @@ impl<F> CoreHttpHandler<F> {
             engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
             let mut parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
+            if parsed.request.timeout.is_none() && !params.contains_key("timeout") {
+                parsed.request.timeout = engine.default_search_timeout();
+            }
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
             if let Some(fields) = engine.index_default_fields(&scope.indices) {
@@ -1517,7 +1520,7 @@ pub(crate) fn apply_index_limits(
         crate::search_limits::check_query(post_filter, &limits)?;
     }
     if !engine.allow_expensive_queries() {
-        let string_field = |field: &str| engine.field_is_string(indices, field);
+        let string_field = |field: &str| engine.field_kind(indices, field);
         crate::search_limits::check_expensive(&request.query, &string_field)
             .map_err(QuorixError::query_creation_failed)?;
         if let Some(post_filter) = &parsed.post_filter {
@@ -1525,11 +1528,21 @@ pub(crate) fn apply_index_limits(
                 .map_err(QuorixError::query_creation_failed)?;
         }
         if let Some(aggs) = &parsed.aggs {
-            crate::search_limits::check_expensive_aggs(aggs, &string_field)?;
+            crate::search_limits::check_expensive_aggs(aggs, &string_field)
+                .map_err(QuorixError::query_creation_failed)?;
+        }
+        for clause in &request.rescore {
+            crate::search_limits::check_expensive(&clause.query, &string_field)
+                .map_err(QuorixError::query_creation_failed)?;
+        }
+        if !request.derived.is_empty() {
+            return Err(QuorixError::query_creation_failed(
+                crate::search_limits::expensive_derived(),
+            ));
         }
         crate::search_limits::forbid_expensive_query_strings(&mut request.query);
     }
-    if request.timeout.is_none() {
+    if request.timeout.is_none() && !parsed.timeout_off {
         request.timeout = engine.default_search_timeout();
     }
     if let Some(aggs) = &parsed.aggs {
@@ -2214,6 +2227,22 @@ struct ScrollState {
     /// Indices of the search, with the ones that failed when it started.
     shards_total: u32,
     failures: Vec<quorix_common::ShardSearchFailure>,
+    created: Instant,
+    /// Set once the context is registered; one that was refused is not a scroll.
+    registered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ScrollState {
+    /// The context is freed (cleared, expired or evicted): every shard counts one scroll.
+    fn drop(&mut self) {
+        if !self.registered.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let lifetime = self.created.elapsed();
+        for shard in &self.scope.snapshot.shards {
+            shard.stats.on_scroll_freed(lifetime);
+        }
+    }
 }
 
 /// Returns the next page of a scroll search.
@@ -2499,6 +2528,22 @@ pub(crate) fn run_search(
             .collect();
         return Err(crate::engine::failed_phase(total_indices, failures));
     }
+    if !engine.allow_expensive_queries() {
+        let mut refused = Vec::new();
+        for index in &scope.indices {
+            let one = std::slice::from_ref(index);
+            let kind = |field: &str| engine.field_kind(one, field);
+            if let Some(err) = scope.filters_for(index).iter().find_map(|filter| {
+                let filter = quorix_query::parse_query_dsl(filter).ok()?;
+                crate::search_limits::check_expensive(&filter, &kind).err()
+            }) {
+                refused.push(engine.shard_failure(index, QuorixError::query_creation_failed(err)));
+            }
+        }
+        if !refused.is_empty() {
+            return Err(crate::engine::failed_phase(total_indices, refused));
+        }
+    }
     // Every index checks the request alone; the ones that fail are left out.
     let (kept, mut failures) = check_indices(
         engine,
@@ -2754,6 +2799,7 @@ pub(crate) fn run_search(
         result.profile = Some(profile);
     }
 
+    let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let scroll_id = match scroll {
         Some(keep_alive) => {
             let cursor = quorix_search::ScrollCursorState {
@@ -2773,10 +2819,28 @@ pub(crate) fn run_search(
                     suggest_json: result.suggest_json.clone(),
                     shards_total: result.shards_total,
                     failures: result.failures.clone(),
+                    created: Instant::now(),
+                    registered: Arc::clone(&registered),
                 })),
                 request: request.clone(),
             };
-            Some(engine.register_scroll(&open_scope, keep_alive, cursor, sec)?)
+            // A shard that cannot open one more scroll context fails like any shard.
+            Some(
+                engine
+                    .register_scroll(&open_scope, keep_alive, cursor, sec)
+                    .map_err(|err| match err {
+                        QuorixError::RejectedExecution { .. } => {
+                            let failures = open_scope
+                                .indices
+                                .iter()
+                                .map(|index| engine.shard_failure(index, err.clone()))
+                                .collect();
+                            crate::engine::failed_phase(open_scope.indices.len(), failures)
+                        }
+                        other => other,
+                    })?,
+            )
+            .inspect(|_| registered.store(true, std::sync::atomic::Ordering::Release))
         }
         None => None,
     };
@@ -4049,7 +4113,11 @@ impl<F: HttpHandler> HttpHandler for CoreHttpHandler<F> {
             let _ = is_get;
             match result {
                 Some(Ok(resp)) => resp,
-                Some(Err(err)) => error_response(&err),
+                Some(Err(err)) => error_response(&crate::allocation::with_request_timeout(
+                    err,
+                    ctx.query.extra.get("timeout").map(String::as_str),
+                    route.operation_group == "update",
+                )),
                 None => self.fallback.handle(ctx).await,
             }
         })

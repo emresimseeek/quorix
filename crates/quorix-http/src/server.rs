@@ -1459,6 +1459,7 @@ impl QuorixHttpServer {
 
             join_set.spawn(async move {
                 let _permit = permit;
+                let _open = crate::node_measure::OpenConnection::open();
                 let service = service_fn(move |req: Request<Incoming>| {
                     let req_handler = Arc::clone(&conn_handler);
                     let req_breakers = conn_breakers.clone();
