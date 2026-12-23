@@ -2709,7 +2709,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 FieldType::Keyword if plain && (sub.indexed || sub.doc_values) => {
                     if sub
                         .ignore_above
-                        .is_none_or(|max| input.len() <= max as usize)
+                        .is_none_or(|max| input.encode_utf16().count() <= max as usize)
                     {
                         self.record_emitted(
                             &sub_path,

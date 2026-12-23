@@ -175,9 +175,10 @@ pub fn highlight_field(
     // with the analyzer of each of those fields.
     let matched: Vec<(&str, String, ExtractedQueryTerms)> = match cfg.matched_fields {
         Some(names) if cfg.highlight_type == HighlightType::Unified && cfg.require_field_match => {
+            let mut seen = std::collections::BTreeSet::new();
             names
                 .iter()
-                .filter(|name| name.as_str() != field)
+                .filter(|name| name.as_str() != field && seen.insert(name.as_str()))
                 .map(|name| {
                     let mapped = ctx.field_analyzer.and_then(|lookup| lookup(name));
                     let (index, search) = match &mapped {

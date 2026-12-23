@@ -136,6 +136,19 @@ fn expand_fields(
     expanded
 }
 
+/// Whether cutting `text` after `max` UTF-16 units falls between the halves of a pair.
+fn splits_surrogate_pair(text: &str, max: usize) -> bool {
+    let mut units = 0usize;
+    for c in text.chars() {
+        let next = units + c.len_utf16();
+        if next > max {
+            return units < max;
+        }
+        units = next;
+    }
+    false
+}
+
 pub(crate) fn compute_highlights(
     engine: &SingleNodeEngine,
     request: &quorix_query::HighlightRequest,
@@ -292,6 +305,11 @@ pub(crate) fn compute_highlights(
                     // The plain highlighter reads the cut text; the unified one only stops
                     // analyzing at the limit.
                     if kind == quorix_query::HighlightType::Plain {
+                        // A cut inside a surrogate pair leaves a broken text: nothing of
+                        // that value is highlighted.
+                        if splits_surrogate_pair(text, max) {
+                            continue;
+                        }
                         texts.push(quorix_query::truncate_utf16_safe(text, max));
                     } else {
                         texts.push(text.as_str());
@@ -338,4 +356,17 @@ pub(crate) fn compute_highlights(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::splits_surrogate_pair;
+
+    #[test]
+    fn a_cut_inside_a_pair_is_detected() {
+        assert!(splits_surrogate_pair("a😀b", 2));
+        assert!(!splits_surrogate_pair("a😀b", 3));
+        assert!(!splits_surrogate_pair("a😀b", 1));
+        assert!(!splits_surrogate_pair("ab", 5));
+    }
 }
