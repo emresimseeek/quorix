@@ -2,6 +2,7 @@
 
 mod cli_lifecycle;
 mod cluster_jobs;
+mod cluster_jobs_secure;
 mod cluster_nodes;
 mod cluster_replication;
 mod cluster_safety;

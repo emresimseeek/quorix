@@ -62,6 +62,18 @@ pub fn config_with_roles(
     ports: Ports,
     roles: &[&str],
 ) -> NodeConfig {
+    config_with(name, dir, seeds, ports, roles, false)
+}
+
+/// Like [`config_with_roles`]; `secure` turns security on, with certificates between the nodes.
+pub fn config_with(
+    name: &str,
+    dir: &TempDir,
+    seeds: Vec<String>,
+    ports: Ports,
+    roles: &[&str],
+    secure: bool,
+) -> NodeConfig {
     let mut config = NodeConfig {
         cluster_name: "test-cluster".to_owned(),
         node_name: name.to_owned(),
@@ -83,6 +95,19 @@ pub fn config_with_roles(
     };
     if !roles.is_empty() {
         config.node_roles = roles.iter().map(|role| (*role).to_owned()).collect();
+    }
+    if secure {
+        let tls = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tls");
+        config.security_enabled = true;
+        config.http_tls_opt_out = true;
+        config.transport_tls = Some(quorix_cli::config::TransportTlsConfig {
+            cert_file: tls.join("tls.crt"),
+            key_file: tls.join("tls.key"),
+            ca_file: Some(tls.join("ca.crt")),
+            server_name: "localhost".to_owned(),
+            nodes_dn: Vec::new(),
+            client_auth: true,
+        });
     }
     config
 }
@@ -131,22 +156,46 @@ pub async fn start_cluster_with_roles(
     dir: &TempDir,
     a_roles: &[&str],
 ) -> (QuorixNode, QuorixNode, QuorixNode) {
-    let a = QuorixNode::start(config_with_roles(
+    start_cluster_with(dir, a_roles, false).await
+}
+
+/// Starts three nodes; node `a` gets `a_roles` when it is not empty.
+pub async fn start_cluster_with(
+    dir: &TempDir,
+    a_roles: &[&str],
+    secure: bool,
+) -> (QuorixNode, QuorixNode, QuorixNode) {
+    let a = QuorixNode::start(config_with(
         "a",
         dir,
         Vec::new(),
         Ports::default(),
         a_roles,
+        secure,
     ))
     .await
     .expect("start a");
     let seed = seed_of(&a);
-    let b = QuorixNode::start(config("b", dir, vec![seed.clone()], Ports::default()))
-        .await
-        .expect("start b");
-    let c = QuorixNode::start(config("c", dir, vec![seed], Ports::default()))
-        .await
-        .expect("start c");
+    let b = QuorixNode::start(config_with(
+        "b",
+        dir,
+        vec![seed.clone()],
+        Ports::default(),
+        &[],
+        secure,
+    ))
+    .await
+    .expect("start b");
+    let c = QuorixNode::start(config_with(
+        "c",
+        dir,
+        vec![seed],
+        Ports::default(),
+        &[],
+        secure,
+    ))
+    .await
+    .expect("start c");
     (a, b, c)
 }
 
@@ -351,6 +400,7 @@ impl CallGate for NodeGate {
 pub const NAMES: [&str; 3] = ["a", "b", "c"];
 
 struct Slot {
+    secure: bool,
     roles: Vec<&'static str>,
     ports: Ports,
     id: NodeId,
@@ -372,9 +422,14 @@ impl Cluster {
 
     /// Like [`Self::start`], with node `a` limited to `a_roles` when that is not empty.
     pub async fn start_with_roles(label: &str, a_roles: &'static [&'static str]) -> Self {
+        Self::start_with(label, a_roles, false).await
+    }
+
+    /// Like [`Self::start_with_roles`]; `secure` turns security on in every node.
+    pub async fn start_with(label: &str, a_roles: &'static [&'static str], secure: bool) -> Self {
         let dir = TempDir::new(label);
         let net = Net::new();
-        let (a, b, c) = start_cluster_with_roles(&dir, a_roles).await;
+        let (a, b, c) = start_cluster_with(&dir, a_roles, secure).await;
         let mut slots = BTreeMap::new();
         for (name, node) in [("a", a), ("b", b), ("c", c)] {
             let core = node.cluster_core().expect("clustered node");
@@ -387,6 +442,7 @@ impl Cluster {
             slots.insert(
                 name,
                 Slot {
+                    secure,
                     roles: if name == "a" {
                         a_roles.to_vec()
                     } else {
@@ -453,7 +509,8 @@ impl Cluster {
             .unwrap_or_default();
         let ports = self.slots[name].ports;
         let roles = self.slots[name].roles.clone();
-        let node = QuorixNode::start(config_with_roles(name, &self.dir, seeds, ports, &roles))
+        let secure = self.slots[name].secure;
+        let node = QuorixNode::start(config_with(name, &self.dir, seeds, ports, &roles, secure))
             .await
             .expect("restart node");
         let core = node.cluster_core().expect("clustered node");

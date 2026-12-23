@@ -518,3 +518,45 @@ fn forbidden_response(reason: String) -> Response<FullBytesBody> {
     *response.status_mut() = StatusCode::FORBIDDEN;
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_str(value).expect("header value"));
+        }
+        map
+    }
+
+    #[test]
+    fn only_the_secret_of_the_process_is_the_identity_of_a_node() {
+        let mut state = HttpSecurityState::disabled();
+        assert!(!state.node_identity_verified(&headers(&[(NODE_IDENTITY_HEADER, "s3cret")])));
+        state.set_node_identity_secret("s3cret");
+        assert!(state.node_identity_verified(&headers(&[(NODE_IDENTITY_HEADER, "s3cret")])));
+        for wrong in ["", "s3cre", "s3cret!", "S3CRET", "1"] {
+            assert!(!state.node_identity_verified(&headers(&[(NODE_IDENTITY_HEADER, wrong)])));
+        }
+        assert!(!state.node_identity_verified(&HeaderMap::new()));
+        // The user header alone is nothing.
+        assert!(!state.node_identity_verified(&headers(&[(NODE_USER_HEADER, "s3cret")])));
+    }
+
+    #[test]
+    fn a_node_without_a_user_is_unrestricted_and_an_unreadable_user_is_refused() {
+        let state = HttpSecurityState::enforced(Arc::new(SecurityConfigStore::new()));
+        let plain = state
+            .node_context(&HeaderMap::new(), "search")
+            .expect("the node itself");
+        assert!(plain.principal.username.is_empty());
+        for bad in ["not base64!", "e30", "bm90IGpzb24"] {
+            let refused = state
+                .node_context(&headers(&[(NODE_USER_HEADER, bad)]), "search")
+                .expect_err("refused");
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{bad}");
+        }
+    }
+}

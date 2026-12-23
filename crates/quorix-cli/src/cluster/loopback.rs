@@ -295,4 +295,47 @@ mod tests {
         };
         assert!(local.request_head(&bad, true).is_err());
     }
+
+    #[test]
+    fn the_identity_of_a_node_is_only_what_the_request_flag_asks_for() {
+        let local = LocalHttp::new("127.0.0.1:9200".parse().expect("addr"), "secret".to_owned());
+        let headers = vec![
+            (NODE_IDENTITY_HEADER.to_owned(), "guess".to_owned()),
+            (NODE_USER_HEADER.to_owned(), "dXNlcg".to_owned()),
+        ];
+        let mut request = NodeHttpRequest {
+            method: "GET".to_owned(),
+            path: "/a/_search".to_owned(),
+            headers,
+            body: Vec::new().into(),
+            timeout: Duration::from_secs(1),
+            node_identity: false,
+        };
+        // A request of a user carries neither header, forwarded or not.
+        for forwarded in [true, false] {
+            let head = local.request_head(&request, forwarded).expect("head");
+            assert!(!head.contains(NODE_IDENTITY_HEADER), "{head}");
+            assert!(!head.contains(NODE_USER_HEADER), "{head}");
+            assert!(!head.contains("guess"), "{head}");
+        }
+        // A request of a job carries the secret of this process and its user, not the guess.
+        request.node_identity = true;
+        let head = local.request_head(&request, false).expect("head");
+        assert!(
+            head.contains(&format!("{NODE_IDENTITY_HEADER}: secret")),
+            "{head}"
+        );
+        assert!(
+            head.contains(&format!("{NODE_USER_HEADER}: dXNlcg")),
+            "{head}"
+        );
+        assert!(!head.contains("guess"), "{head}");
+        // Only a request that is forwarded carries the marker of a node call.
+        assert!(!head.contains(&format!("{FORWARD_HEADER}:")), "{head}");
+        let head = local.request_head(&request, true).expect("head");
+        assert!(
+            head.contains(&format!("{FORWARD_HEADER}: secret")),
+            "{head}"
+        );
+    }
 }

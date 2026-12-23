@@ -33,6 +33,21 @@ pub async fn http_request(
     path: &str,
     body: &str,
 ) -> QuorixResult<HttpReply> {
+    http_request_with(addr, method, path, body, &[]).await
+}
+
+/// Like [`http_request`], with extra request headers.
+pub async fn http_request_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> QuorixResult<HttpReply> {
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let mut stream = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|err| QuorixError::Io {
@@ -40,7 +55,7 @@ pub async fn http_request(
             caused_by: None,
         })?;
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream

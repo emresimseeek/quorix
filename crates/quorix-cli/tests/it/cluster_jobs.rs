@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 
 use super::cluster_support::{Cluster, wait_for};
 
-const MINUTE: u64 = 60_000;
+pub(super) const MINUTE: u64 = 60_000;
 
-fn wall_ms() -> u64 {
+pub(super) fn wall_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -22,31 +22,75 @@ fn wall_ms() -> u64 {
 }
 
 /// Three nodes and an index with no replica whose only copy is not on the cluster manager.
-struct Setup {
-    cluster: Cluster,
-    manager: &'static str,
-    holder: &'static str,
-    index: String,
+pub(super) struct Setup {
+    pub(super) cluster: Cluster,
+    pub(super) manager: &'static str,
+    pub(super) holder: &'static str,
+    pub(super) index: String,
+    /// `Authorization` header of the administrator when security is on.
+    pub(super) auth: Option<String>,
+}
+
+pub(super) const ADMIN_PASSWORD: &str = "Adm1n-Secret-4711!";
+
+/// The `Authorization` header of a user.
+pub(super) fn basic(user: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        quorix_security::base64_encode(format!("{user}:{password}").as_bytes())
+    )
 }
 
 async fn setup(label: &str) -> Setup {
-    // Node a leads and holds no data, so the only copy of the index is on another node.
-    let cluster = Cluster::start_with_roles(label, &["cluster_manager"]).await;
-    let manager = leader_of(&cluster);
-    assert_eq!(manager, "a");
-    let index = "data0".to_owned();
-    cluster.create(manager, &index, 0).await;
-    let holder = cluster.wait_in_sync(&index, 1).await;
-    assert_ne!(holder, manager);
-    Setup {
-        cluster,
-        manager,
-        holder,
-        index,
-    }
+    setup_with(label, false).await
 }
 
-fn leader_of(cluster: &Cluster) -> &'static str {
+/// Node a leads and holds no data, so the only copy of the index is on another node.
+pub(super) async fn setup_with(label: &str, secure: bool) -> Setup {
+    let cluster = Cluster::start_with(label, &["cluster_manager"], secure).await;
+    let manager = leader_of(&cluster);
+    assert_eq!(manager, "a");
+    let auth = secure.then(|| basic("admin", ADMIN_PASSWORD));
+    if secure {
+        let engine = Arc::clone(cluster.node(manager).engine().expect("engine"));
+        tokio::task::spawn_blocking(move || engine.bootstrap_initial_admin(ADMIN_PASSWORD))
+            .await
+            .expect("task")
+            .expect("the administrator");
+        for name in cluster.alive() {
+            wait_for("the administrator on every node", || async {
+                !cluster
+                    .node(name)
+                    .engine()
+                    .expect("engine")
+                    .has_no_internal_users()
+            })
+            .await;
+        }
+    }
+    let index = "data0".to_owned();
+    let setup = Setup {
+        cluster,
+        manager,
+        holder: "b",
+        index,
+        auth,
+    };
+    let created = setup
+        .ok(
+            manager,
+            "PUT",
+            "/data0",
+            json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}}),
+        )
+        .await;
+    assert_eq!(created["acknowledged"], true, "{created}");
+    let holder = setup.cluster.wait_in_sync("data0", 1).await;
+    assert_ne!(holder, manager);
+    Setup { holder, ..setup }
+}
+
+pub(super) fn leader_of(cluster: &Cluster) -> &'static str {
     let name = cluster.alive()[0];
     let core = cluster.node(name).cluster_core().expect("core");
     cluster.name_of(&core.leader_id().expect("a leader"))
@@ -54,28 +98,71 @@ fn leader_of(cluster: &Cluster) -> &'static str {
 
 impl Setup {
     /// One round of the job modules on the cluster manager, at the time `now_ms`.
-    async fn round(&self, now_ms: u64) {
+    pub(super) async fn round(&self, now_ms: u64) {
         self.round_on(self.manager, now_ms).await;
     }
 
-    async fn round_on(&self, name: &str, now_ms: u64) {
+    pub(super) async fn round_on(&self, name: &str, now_ms: u64) {
         let engine = Arc::clone(self.cluster.node(name).engine().expect("engine"));
         tokio::task::spawn_blocking(move || run_jobs_once(&engine, now_ms))
             .await
             .expect("job round");
     }
 
-    async fn call(&self, via: &str, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    pub(super) async fn call(
+        &self,
+        via: &str,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        self.call_as(self.auth.as_deref(), via, method, path, body)
+            .await
+    }
+
+    /// One request with the given `Authorization` header, if any, and extra headers.
+    pub(super) async fn call_as(
+        &self,
+        auth: Option<&str>,
+        via: &str,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        self.call_with(auth, &[], via, method, path, body).await
+    }
+
+    pub(super) async fn call_with(
+        &self,
+        auth: Option<&str>,
+        extra: &[(&str, &str)],
+        via: &str,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> (u16, Value) {
         let text = if body.is_null() {
             String::new()
         } else {
             body.to_string()
         };
-        let reply = self.cluster.http(via, method, path, &text).await;
+        let mut headers: Vec<(&str, &str)> = extra.to_vec();
+        if let Some(auth) = auth {
+            headers.push(("Authorization", auth));
+        }
+        let reply = quorix_cli::http_request_with(
+            super::cluster_support::addr(self.cluster.node(via)),
+            method,
+            path,
+            &text,
+            &headers,
+        )
+        .await
+        .expect("http request");
         (reply.status, reply.json().unwrap_or(Value::Null))
     }
 
-    async fn ok(&self, via: &str, method: &str, path: &str, body: Value) -> Value {
+    pub(super) async fn ok(&self, via: &str, method: &str, path: &str, body: Value) -> Value {
         let (status, answer) = self.call(via, method, path, &body).await;
         assert!(
             (200..300).contains(&status),
@@ -85,7 +172,7 @@ impl Setup {
     }
 
     /// Writes documents into `index` through the node that is not the holder and refreshes it.
-    async fn fill(&self, index: &str, docs: &[Value]) {
+    pub(super) async fn fill(&self, index: &str, docs: &[Value]) {
         let via = self.manager;
         for (n, doc) in docs.iter().enumerate() {
             self.ok(via, "PUT", &format!("/{index}/_doc/{n}"), doc.clone())
@@ -96,7 +183,12 @@ impl Setup {
     }
 
     /// The answer of every running node to one request.
-    async fn everywhere(&self, method: &str, path: &str, body: &Value) -> Vec<(u16, Value)> {
+    pub(super) async fn everywhere(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> Vec<(u16, Value)> {
         let mut out = Vec::new();
         for name in self.cluster.alive() {
             out.push(self.call(name, method, path, body).await);
@@ -104,7 +196,15 @@ impl Setup {
         out
     }
 
-    async fn count_everywhere(&self, index: &str) -> Vec<u64> {
+    /// Whether every running node answers `GET path` with `200` and the same body.
+    pub(super) async fn same_everywhere(&self, path: &str) -> bool {
+        let answers = self.everywhere("GET", path, &Value::Null).await;
+        answers
+            .iter()
+            .all(|(status, body)| *status == 200 && *body == answers[0].1)
+    }
+
+    pub(super) async fn count_everywhere(&self, index: &str) -> Vec<u64> {
         let mut out = Vec::new();
         for (status, answer) in self
             .everywhere("GET", &format!("/{index}/_count"), &Value::Null)
@@ -121,7 +221,7 @@ impl Setup {
 
     /// Runs rounds at growing times until `check` holds; the clock of the rounds is virtual. When
     /// the hang guard ends the wait, the answers to `diagnose` are printed.
-    async fn drive_until<F, Fut>(
+    pub(super) async fn drive_until<F, Fut>(
         &self,
         what: &str,
         mut at: u64,
@@ -183,20 +283,13 @@ async fn a_rollup_reads_and_writes_an_index_that_the_manager_does_not_hold() {
         wall_ms(),
         MINUTE,
         &["/_plugins/_rollup/jobs/by_host/_explain"],
-        || async { s.count_everywhere("data_rollup").await == vec![2, 2, 2] },
+        || async {
+            s.count_everywhere("data_rollup").await == vec![2, 2, 2]
+                && s.same_everywhere("/_plugins/_rollup/jobs/by_host/_explain")
+                    .await
+        },
     )
     .await;
-    let explain = s
-        .everywhere(
-            "GET",
-            "/_plugins/_rollup/jobs/by_host/_explain",
-            &Value::Null,
-        )
-        .await;
-    for (status, answer) in &explain {
-        assert_eq!(*status, 200, "{answer}");
-        assert_eq!(answer, &explain[0].1, "the state differs between nodes");
-    }
     s.cluster.shutdown().await;
 }
 
@@ -230,7 +323,11 @@ async fn a_transform_reads_and_writes_an_index_that_the_manager_does_not_hold() 
         wall_ms(),
         MINUTE,
         &["/_plugins/_transform/per_host/_explain"],
-        || async { s.count_everywhere("data_by_host").await == vec![2, 2, 2] },
+        || async {
+            s.count_everywhere("data_by_host").await == vec![2, 2, 2]
+                && s.same_everywhere("/_plugins/_transform/per_host/_explain")
+                    .await
+        },
     )
     .await;
     s.cluster.shutdown().await;
@@ -282,7 +379,11 @@ async fn a_monitor_searches_an_index_that_the_manager_does_not_hold() {
         enabled + MINUTE,
         MINUTE,
         &["/_plugins/_alerting/monitors/alerts"],
-        || async { active_alerts(&s).await == vec![1, 1, 1] },
+        || async {
+            active_alerts(&s).await == vec![1, 1, 1]
+                && s.same_everywhere("/_plugins/_alerting/monitors/alerts")
+                    .await
+        },
     )
     .await;
     s.cluster.shutdown().await;
@@ -435,6 +536,118 @@ async fn a_snapshot_policy_snapshots_an_index_that_the_manager_does_not_hold() {
                 })
         },
     )
+    .await;
+    s.cluster.shutdown().await;
+}
+
+/// Number of snapshots that the repository `r` lists on each node.
+async fn snapshot_counts(s: &Setup) -> Vec<usize> {
+    s.everywhere("GET", "/_snapshot/r/_all", &Value::Null)
+        .await
+        .into_iter()
+        .map(|(status, answer)| {
+            if status == 200 {
+                answer["snapshots"].as_array().map_or(0, Vec::len)
+            } else {
+                usize::MAX
+            }
+        })
+        .collect()
+}
+
+/// The time of the next run of the policy `nightly`, as every running node shows it.
+async fn next_run(s: &Setup) -> Option<u64> {
+    let mut seen = Vec::new();
+    for (status, answer) in s
+        .everywhere(
+            "GET",
+            "/_plugins/_sm/policies/nightly/_explain",
+            &Value::Null,
+        )
+        .await
+    {
+        if status != 200 {
+            return None;
+        }
+        seen.push(answer["policies"][0]["creation"]["trigger"]["time"].as_u64()?);
+    }
+    seen.iter().all(|time| *time == seen[0]).then(|| seen[0])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_the_manager_loses_no_run_and_repeats_none() {
+    let s = setup("job-manager-change").await;
+    std::fs::create_dir_all(s.cluster.dir.0.join("repos")).expect("repo root");
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_snapshot/r",
+        json!({"type": "fs", "settings": {"location": "r1"}}),
+    )
+    .await;
+    for name in s.cluster.alive() {
+        wait_for("the repository on every node", || async {
+            s.cluster
+                .node(name)
+                .engine()
+                .is_some_and(|e| e.snapshot_engine().repositories().get("r").is_ok())
+        })
+        .await;
+    }
+    // Runs once a year: only the rounds of this test fire it.
+    s.ok(
+        s.holder,
+        "POST",
+        "/_plugins/_sm/policies/nightly",
+        json!({"description": "d", "enabled": true,
+            "creation": {"schedule": {"cron": {"expression": "0 0 1 1 *", "timezone": "UTC"}}},
+            "snapshot_config": {"repository": "r", "indices": s.index}}),
+    )
+    .await;
+
+    // The manager plans the first run; every node shows the same time.
+    wait_for("the first run is planned on every node", || async {
+        next_run(&s).await.is_some()
+    })
+    .await;
+    let first = next_run(&s).await.expect("planned");
+    s.round(first).await;
+    wait_for(
+        "one snapshot on every node and the next run planned",
+        || async {
+            snapshot_counts(&s).await == vec![1, 1, 1]
+                && next_run(&s).await.is_some_and(|next| next > first)
+        },
+    )
+    .await;
+    let second = next_run(&s).await.expect("planned");
+
+    // The manager leaves; the node that takes over knows what ran.
+    let mut s = s;
+    s.cluster.stop("a").await;
+    wait_for("a new manager on both nodes", || async {
+        ["b", "c"].iter().all(|name| {
+            s.cluster
+                .node(name)
+                .cluster_core()
+                .and_then(|core| core.leader_id())
+                .is_some_and(|leader| leader != s.cluster.id("a"))
+        })
+    })
+    .await;
+    let leader = {
+        let core = s.cluster.node("b").cluster_core().expect("core");
+        s.cluster.name_of(&core.leader_id().expect("a leader"))
+    };
+    // The run that is done is not done again, whatever the new manager's clock says.
+    s.round_on(leader, first).await;
+    s.round_on(leader, second - 1).await;
+    assert_eq!(snapshot_counts(&s).await, vec![1, 1]);
+    // The next one is not lost.
+    s.round_on(leader, second).await;
+    wait_for("two snapshots on both nodes", || async {
+        snapshot_counts(&s).await == vec![2, 2]
+    })
     .await;
     s.cluster.shutdown().await;
 }
