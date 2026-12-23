@@ -61,7 +61,6 @@ Answers are compared with a real OpenSearch 3.10.1 node; most requests match, so
 
 - no multi-node clusters or replicas; index files are Quorix segments, and JVM plugins do not load
 - `_seq_no` cannot be used as a field in queries, sorting, aggregations or scripts
-- alerting, anomaly detection, rollup, transform and learning-to-rank definitions are lost on restart
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 

@@ -4654,6 +4654,7 @@ dependencies = [
  "quorix-security",
  "quorix-sql-ppl",
  "quorix-storage",
+ "serde_json",
  "wasmtime",
 ]
 

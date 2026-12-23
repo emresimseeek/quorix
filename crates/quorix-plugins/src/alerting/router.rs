@@ -253,6 +253,16 @@ impl PluginRouter for AlertingPluginRouter {
         Box::pin(async move { Ok(self.dispatch_request(req, sec)) })
     }
 
+    fn export_state(&self) -> Option<String> {
+        Some(self.engine.export_state())
+    }
+
+    fn import_state(&self, state: &str) -> Result<(), QuorixError> {
+        self.engine
+            .import_state(state)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })
+    }
+
     fn post_restore_hook<'a>(
         &'a self,
         index_name: &'a str,

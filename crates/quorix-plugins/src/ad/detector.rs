@@ -13,6 +13,8 @@ use super::json::AdJson;
 use super::rcf::{AnomalyResult, ImputationMethod, RandomCutForest, RcfConfig};
 use crate::scheduler::{DistributedJobScheduler, JobSpec};
 
+mod state;
+
 /// Default memory cap (`128 MiB`) for the multi-entity RCF cache.
 pub const DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum number of hot entity models retained before LRU checkpoint eviction.
