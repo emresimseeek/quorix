@@ -98,22 +98,20 @@ impl Kind {
 /// Registry of the tasks of this node.
 pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
     static REGISTRY: OnceLock<Arc<TaskRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        let name = LOCAL_NODE
-            .get()
-            .map_or("quorix-node-1", |node| node.name.as_str());
-        let roles = LOCAL_NODE.get().map_or_else(
-            || {
-                vec![
-                    "cluster_manager".to_owned(),
-                    "data".to_owned(),
-                    "ingest".to_owned(),
-                ]
-            },
-            |node| node.roles.clone(),
-        );
-        Arc::new(TaskRegistry::new(name, node_id(), roles))
-    })
+    REGISTRY.get_or_init(|| Arc::new(registry_of(LOCAL_NODE.get().map(AsRef::as_ref))))
+}
+
+fn registry_of(node: Option<&quorix_common::ClusterNode>) -> TaskRegistry {
+    match node {
+        Some(node) => TaskRegistry::new(node.id.as_str(), node.name.as_str(), node.roles.clone()),
+        None => TaskRegistry::new(
+            "quorix-node-1",
+            "quorix-node-1",
+            ["cluster_manager", "data", "ingest"]
+                .map(str::to_owned)
+                .to_vec(),
+        ),
+    }
 }
 
 fn live_tasks() -> &'static Mutex<HashMap<String, Arc<LiveTask>>> {
@@ -2003,4 +2001,31 @@ pub(crate) fn task_info_json(info: &quorix_search::TaskInfo) -> Value {
         map.insert("status".to_owned(), live.status_json(true, true));
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registry_of;
+    use quorix_common::{ClusterNode, NodeId};
+
+    /// A task is looked up by the id of the node, never by its name.
+    #[test]
+    fn tasks_carry_the_id_of_the_node() {
+        let id = NodeId::new("n-1f3a").expect("node id");
+        let node = ClusterNode {
+            raft_id: ClusterNode::raft_id_for(&id),
+            id,
+            name: "search-1".to_owned(),
+            control_addr: String::new(),
+            data_addr: String::new(),
+            http_addr: String::new(),
+            roles: vec!["data".to_owned()],
+            version: String::new(),
+            attributes: std::collections::BTreeMap::new(),
+            present: true,
+        };
+        let registry = registry_of(Some(&node));
+        assert_eq!(registry.node_id(), "n-1f3a");
+        assert_eq!(registry.node_name(), "search-1");
+    }
 }

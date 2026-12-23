@@ -720,6 +720,17 @@ fn holds_copy(allocation: &quorix_common::IndexAllocation, node: &NodeId) -> boo
         || allocation.recovering.contains(node)
 }
 
+/// The transport address that a node without a cluster shows in its reports. Nothing listens
+/// there; clients and dashboards expect an address.
+fn lone_transport_addr(publish_host: Option<&str>, http: Option<SocketAddr>, port: u16) -> String {
+    match (publish_host, http.map(|addr| addr.ip())) {
+        (Some(host), _) if host.contains(':') => format!("[{host}]:{port}"),
+        (Some(host), _) => format!("{host}:{port}"),
+        (None, Some(ip)) if !ip.is_unspecified() => SocketAddr::new(ip, port).to_string(),
+        _ => format!("127.0.0.1:{port}"),
+    }
+}
+
 /// Lists a node that runs alone in its own cluster state; unchanged data writes nothing.
 fn register_alone(
     store: &EngineMetadataStore,
@@ -740,7 +751,7 @@ fn register_alone(
         raft_id: ClusterNode::raft_id_for(node_id),
         name: config.node_name.clone(),
         control_addr: String::new(),
-        data_addr: String::new(),
+        data_addr: lone_transport_addr(config.publish_host.as_deref(), http, config.transport_port),
         http_addr,
         roles: config.node_roles.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -907,5 +918,17 @@ mod bind_tests {
         assert!(a("_site_").is_err());
         assert!(a("_global_").is_err());
         assert!(a("_eth0_").is_err());
+    }
+
+    #[test]
+    fn a_node_alone_shows_a_transport_address() {
+        let shown =
+            |publish, http: &str| super::lone_transport_addr(publish, http.parse().ok(), 9300);
+        assert_eq!(shown(None, "0.0.0.0:9200"), "127.0.0.1:9300");
+        assert_eq!(shown(None, ""), "127.0.0.1:9300");
+        assert_eq!(shown(None, "10.0.0.7:9200"), "10.0.0.7:9300");
+        assert_eq!(shown(None, "[fd00::7]:9200"), "[fd00::7]:9300");
+        assert_eq!(shown(Some("db.local"), "10.0.0.7:9200"), "db.local:9300");
+        assert_eq!(shown(Some("fd00::8"), "10.0.0.7:9200"), "[fd00::8]:9300");
     }
 }
