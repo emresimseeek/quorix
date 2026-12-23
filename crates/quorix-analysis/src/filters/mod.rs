@@ -54,7 +54,7 @@ pub use structural::{
     RemoveDuplicatesTokenFilter, ReverseStringFilter, ShingleConfig, ShingleFilter, TrimFilter,
     TruncateFilter, UniqueTokenFilter,
 };
-pub use synonym::{SynonymConfig, SynonymFilter, SynonymFormat, SynonymGraphFilter, SynonymMap};
+pub use synonym::{PhraseAnalyzer, SynonymConfig, SynonymFilter, SynonymFormat, SynonymGraphFilter, SynonymMap};
 pub use word_delimiter::{
     FlattenGraphFilter, WordDelimiterConfig, WordDelimiterFilter, WordDelimiterGraphFilter,
 };

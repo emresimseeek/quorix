@@ -1383,6 +1383,7 @@ impl<'a> QsParser<'a> {
                     analyzer: self.opts.analyzer.clone(),
                     zero_terms_query: crate::dsl::ZeroTermsQuery::None,
                     boost: fb,
+                    auto_generate_synonyms_phrase_query: true,
                 }),
             },
         )
@@ -1956,6 +1957,7 @@ impl<'a> SqsParser<'a> {
                     analyzer: self.opts.analyzer.clone(),
                     zero_terms_query: crate::dsl::ZeroTermsQuery::None,
                     boost: fb,
+                    auto_generate_synonyms_phrase_query: true,
                 })
             },
         ))

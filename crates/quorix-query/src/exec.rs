@@ -2339,7 +2339,7 @@ fn resolve_match_entry<'seg>(
         .unwrap_or(if constant_score {
             "keyword"
         } else {
-            "standard"
+            analyzers.default_search_name()
         });
     let tokens_with_pos =
         analyze_and_dedup_cached(analyzers, analyzer_name, &q.query, analyzed_cache)?;
@@ -2381,7 +2381,14 @@ fn resolve_match_entry<'seg>(
         )?);
     }
 
-    let mut no_match = q.operator == MatchOperator::And && terms.iter().any(Option::is_none);
+    let mut no_match = q.operator == MatchOperator::And
+        && if synonym_groups.is_empty() {
+            terms.iter().any(Option::is_none)
+        } else {
+            synonym_groups
+                .iter()
+                .any(|group| group.iter().all(|&i| terms[i].is_none()))
+        };
     if required > clause_count.max(1) {
         no_match = true;
     }
@@ -8338,7 +8345,7 @@ fn prepare_match_state<'seg>(
         .unwrap_or(if constant_score {
             "keyword"
         } else {
-            "standard"
+            ctx.analyzers.default_search_name()
         });
     let tokens_with_pos = analyze_and_dedup_cached(
         ctx.analyzers,
@@ -8375,7 +8382,14 @@ fn prepare_match_state<'seg>(
     for tok in &unique_tokens {
         metas.push(dict.seek_exact(tok.as_bytes())?);
     }
-    let mut no_match = q.operator == MatchOperator::And && metas.iter().any(Option::is_none);
+    let mut no_match = q.operator == MatchOperator::And
+        && if synonym_groups.is_empty() {
+            metas.iter().any(Option::is_none)
+        } else {
+            synonym_groups
+                .iter()
+                .any(|group| group.iter().all(|&i| metas[i].is_none()))
+        };
     if required > clause_count.max(1) {
         no_match = true;
     }

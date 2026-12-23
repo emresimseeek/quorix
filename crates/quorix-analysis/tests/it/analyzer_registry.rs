@@ -521,6 +521,7 @@ fn custom_analyzer_settings_overrides_explain_and_extension_hooks() {
         ),
     );
     let tr_settings = IndexAnalysisSettings {
+        normalizer: Default::default(),
         char_filter: Default::default(),
         tokenizer: Default::default(),
         filter: [(

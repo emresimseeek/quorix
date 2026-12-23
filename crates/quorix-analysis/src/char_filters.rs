@@ -149,7 +149,9 @@ impl CharFilter for HtmlStripCharFilter {
                                 .map_or(len, |rel| after_open + rel)
                         };
                         let orig_utf16 = utf8_to_utf16_len(&input[cursor..block_end]);
-                        offsets.record_replacement(out_utf16, orig_utf16, 0);
+                        offsets.record_replacement(out_utf16, orig_utf16, 1);
+                        out.push('\n');
+                        out_utf16 = out_utf16.saturating_add(1);
                         cursor = block_end;
                         continue;
                     }
@@ -265,36 +267,38 @@ fn find_closing_raw_text_tag(s: &str, tag_name: &str) -> Option<usize> {
 }
 
 fn is_block_tag(name: &str) -> bool {
-    matches!(
+    // Inline elements are dropped without a trace, every other tag becomes a line break.
+    !matches!(
         name.to_ascii_lowercase().as_str(),
-        "br" | "p"
-            | "div"
-            | "li"
-            | "ul"
-            | "ol"
-            | "tr"
-            | "td"
-            | "th"
-            | "table"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "blockquote"
-            | "pre"
-            | "hr"
-            | "header"
-            | "footer"
-            | "section"
-            | "article"
-            | "aside"
-            | "nav"
-            | "main"
+        "a" | "b"
+            | "i"
+            | "q"
+            | "s"
+            | "u"
+            | "abbr"
+            | "acronym"
+            | "bdo"
+            | "big"
+            | "cite"
+            | "code"
+            | "dfn"
+            | "em"
+            | "font"
+            | "img"
+            | "input"
+            | "kbd"
+            | "label"
+            | "samp"
+            | "select"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "textarea"
+            | "tt"
+            | "var"
     )
 }
 
@@ -498,19 +502,23 @@ impl MappingCharFilter {
         let mut pairs = Vec::new();
         for rule in raw_rules {
             let text = rule.as_ref();
+            if text.starts_with('#') && !text.contains("=>") {
+                continue;
+            }
             let Some((raw_key, raw_val)) = text.split_once("=>") else {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!("invalid mapping rule [{text}]: expected 'key => value'"),
                 });
             };
-            let key = raw_key.trim();
+            let key = unescape_rule(raw_key.trim());
+            let key = key.as_str();
             if key.is_empty() {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!("invalid mapping rule [{text}]: key must not be empty"),
                 });
             }
-            let val = raw_val.trim();
-            pairs.push((key.to_owned(), val.to_owned()));
+            let val = unescape_rule(raw_val.trim());
+            pairs.push((key.to_owned(), val));
         }
         Self::new(pairs)
     }
@@ -730,6 +738,43 @@ impl CharFilter for PatternReplaceCharFilter {
             out.push_str(&input[cursor..]);
         }
     }
+}
+
+/// Resolves the backslash escapes allowed in mapping rules (`\\n`, `\\t`, `\\uXXXX`, ...).
+pub(crate) fn unescape_rule(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = chars.clone().take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) if hex.len() == 4 => {
+                        out.push(ch);
+                        for _ in 0..4 {
+                            chars.next();
+                        }
+                    }
+                    _ => out.push('u'),
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

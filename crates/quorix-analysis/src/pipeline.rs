@@ -525,6 +525,11 @@ pub trait TokenFilter {
         false
     }
 
+    /// Returns `true` if the filter can emit tokens that span several positions.
+    fn may_emit_graph(&self) -> bool {
+        false
+    }
+
     /// Transforms a complete buffered token stream into `dst`.
     ///
     /// Invoked when [`Self::is_stream_filter`] returns `true`. The default implementation delegates
@@ -726,6 +731,12 @@ impl Analyzer {
     #[must_use]
     pub fn token_filter_count(&self) -> usize {
         self.token_filters.len()
+    }
+
+    /// Returns `true` if a token filter of this analyzer can emit a token graph.
+    #[must_use]
+    pub fn may_emit_graph(&self) -> bool {
+        self.token_filters.iter().any(|f| f.may_emit_graph())
     }
 
     /// Returns `true` if any configured token filter requires full-stream buffering.

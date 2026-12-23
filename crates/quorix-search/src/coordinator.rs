@@ -723,6 +723,26 @@ impl LocalSearchCoordinator {
         eff_cancel: &CancellationToken,
         force_shard_doc: bool,
     ) -> QuorixResult<QueryPhase> {
+        let graph_request;
+        let request = match quorix_query::graph_match::expand_graph_queries(
+            &request.query,
+            analyzers,
+            &|field| {
+                segments.iter().find_map(|seg| {
+                    let fid = seg.field_id_by_name(field, sec)?;
+                    seg.field_info(fid, sec)?.analyzer.clone()
+                })
+            },
+        ) {
+            Some(query) => {
+                graph_request = SearchRequest {
+                    query,
+                    ..request.clone()
+                };
+                &graph_request
+            }
+            None => request,
+        };
         let k = request
             .rescore
             .iter()

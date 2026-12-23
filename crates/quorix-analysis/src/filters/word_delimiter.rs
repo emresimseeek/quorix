@@ -43,6 +43,8 @@ pub struct WordDelimiterConfig {
     pub protected_words: HashSet<String>,
     /// Optional per-character category override table.
     pub type_table: BTreeMap<char, u8>,
+    /// Give parts their own offsets (graph filter only); otherwise they span the whole token.
+    pub adjust_offsets: bool,
 }
 
 impl Default for WordDelimiterConfig {
@@ -59,6 +61,7 @@ impl Default for WordDelimiterConfig {
             stem_english_possessive: true,
             protected_words: HashSet::new(),
             type_table: BTreeMap::new(),
+            adjust_offsets: true,
         }
     }
 }
@@ -335,6 +338,10 @@ impl WordDelimiterGraphFilter {
 }
 
 impl TokenFilter for WordDelimiterGraphFilter {
+    fn may_emit_graph(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         if self.config.protected_words.contains(token.text) {
             out.emit(token);
@@ -440,8 +447,14 @@ impl TokenFilter for WordDelimiterGraphFilter {
         }
 
         for (idx, part) in gen_parts.iter().enumerate() {
-            let start_u16 = token.start_utf16 + part.start_utf16_rel;
-            let end_u16 = token.start_utf16 + part.end_utf16_rel;
+            let (start_u16, end_u16) = if self.config.adjust_offsets {
+                (
+                    token.start_utf16 + part.start_utf16_rel,
+                    token.start_utf16 + part.end_utf16_rel,
+                )
+            } else {
+                (token.start_utf16, token.end_utf16)
+            };
             let pos_inc = if idx == 0 {
                 if emitted { 0 } else { first_pos_inc }
             } else {

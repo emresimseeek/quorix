@@ -362,6 +362,7 @@ mod tests {
             fuzzy: None,
             lenient: false,
             boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
         });
         let q = Query::Bool(BoolQuery {
             should: vec![inner, boosted_inner, m],

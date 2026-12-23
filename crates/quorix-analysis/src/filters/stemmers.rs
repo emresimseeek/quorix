@@ -1080,7 +1080,9 @@ impl StemmerOverrideFilter {
                     reason: format!("invalid stemmer_override rule [{trimmed}]"),
                 });
             }
-            rules.insert(from.to_owned(), to.to_owned());
+            for input in from.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                rules.insert(input.to_owned(), to.to_owned());
+            }
         }
         Ok(Self { rules })
     }

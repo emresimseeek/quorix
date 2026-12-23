@@ -234,17 +234,10 @@ fn extract_query_json_slice(ctx: &HttpRequestContext) -> String {
     }
     if let Some(q) = ctx.query.extra.get("q")
         && !q.is_empty()
+        && let Ok(Some(dsl)) = crate::search_dsl::query_from_q(&ctx.query.extra)
+        && let Ok(text) = String::from_utf8(dsl)
     {
-        let mut out = String::from("{\"query_string\":{\"query\":\"");
-        for ch in q.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
-            }
-        }
-        out.push_str("\"}}");
-        return out;
+        return text;
     }
     "{\"match_all\":{}}".to_owned()
 }

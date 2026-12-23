@@ -581,6 +581,50 @@ fn analyzed_key(
     Ok(out)
 }
 
+/// Every analyzed form of `text`: synonyms stacked on one position are alternatives.
+fn analyzed_keys(
+    analyzers: &AnalyzerRegistry,
+    analyzer: &str,
+    text: &str,
+    preserve_separators: bool,
+    preserve_position_increments: bool,
+) -> QuorixResult<Vec<Vec<u8>>> {
+    const MAX_FORMS: usize = 64;
+    let tokens = analyze_suggest_tokens(analyzers, analyzer, text)?;
+    let mut forms: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut first_slot = true;
+    let mut slots: Vec<(u32, Vec<&str>)> = Vec::new();
+    for token in &tokens {
+        if token.pos_inc == 0 && !slots.is_empty() {
+            if let Some(slot) = slots.last_mut() {
+                slot.1.push(&token.term);
+            }
+        } else {
+            slots.push((token.pos_inc, vec![&token.term]));
+        }
+    }
+    for (pos_inc, terms) in &slots {
+        let mut next = Vec::with_capacity(forms.len() * terms.len());
+        for form in &forms {
+            for term in terms {
+                let mut key = form.clone();
+                if !first_slot && preserve_separators {
+                    key.push(SEP_LABEL);
+                    if preserve_position_increments && *pos_inc > 1 {
+                        key.extend(std::iter::repeat_n(SEP_LABEL, (*pos_inc - 1) as usize));
+                    }
+                }
+                key.extend_from_slice(term.as_bytes());
+                next.push(key);
+            }
+        }
+        next.truncate(MAX_FORMS);
+        forms = next;
+        first_slot = false;
+    }
+    Ok(forms)
+}
+
 /// One indexed input that the query accepts.
 struct Candidate {
     surface: String,
@@ -872,17 +916,23 @@ pub fn lookup_index(
                 continue;
             };
             let decoded = decode_completion_term(term);
-            let key = analyzed_key(
+            let mut chosen = None;
+            for key in analyzed_keys(
                 analyzers,
                 &info.analyzer,
                 decoded.input,
                 info.preserve_separators,
                 info.preserve_position_increments,
-            )?;
-            if key.is_empty() {
-                continue;
+            )? {
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(found) = matcher.accept(&key) {
+                    chosen = Some((key, found));
+                    break;
+                }
             }
-            let Some((accepted, inner_boost)) = matcher.accept(&key) else {
+            let Some((key, (accepted, inner_boost))) = chosen else {
                 continue;
             };
             let contexts: Vec<(usize, String)> = decoded

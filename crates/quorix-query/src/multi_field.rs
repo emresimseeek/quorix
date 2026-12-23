@@ -443,6 +443,7 @@ fn rewrite_multi_match_leaves(
                         analyzer: q.analyzer.clone(),
                         zero_terms_query: q.zero_terms_query,
                         boost: f.boost,
+                        auto_generate_synonyms_phrase_query: true,
                     })
                 })
                 .collect();
@@ -466,6 +467,7 @@ fn rewrite_multi_match_leaves(
                         analyzer: q.analyzer.clone(),
                         zero_terms_query: q.zero_terms_query,
                         boost: f.boost,
+                        auto_generate_synonyms_phrase_query: true,
                     })
                 })
                 .collect();

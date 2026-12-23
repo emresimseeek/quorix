@@ -753,6 +753,9 @@ fn prepare_match_rule(
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<PreparedRule> {
     let field = r.use_field.as_deref().unwrap_or(default_field);
+    if r.use_field.is_some() {
+        require_positions(field, segment, sec)?;
+    }
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(PreparedRule::Empty);
     };
@@ -813,6 +816,9 @@ fn prepare_prefix_rule(
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<PreparedRule> {
     let field = r.use_field.as_deref().unwrap_or(default_field);
+    if r.use_field.is_some() {
+        require_positions(field, segment, sec)?;
+    }
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(PreparedRule::Empty);
     };
@@ -848,6 +854,9 @@ fn prepare_wildcard_rule(
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<PreparedRule> {
     let field = r.use_field.as_deref().unwrap_or(default_field);
+    if r.use_field.is_some() {
+        require_positions(field, segment, sec)?;
+    }
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(PreparedRule::Empty);
     };
@@ -877,6 +886,9 @@ fn prepare_fuzzy_rule(
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<PreparedRule> {
     let field = r.use_field.as_deref().unwrap_or(default_field);
+    if r.use_field.is_some() {
+        require_positions(field, segment, sec)?;
+    }
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(PreparedRule::Empty);
     };
@@ -1252,6 +1264,28 @@ impl<'a> DocPosCache<'a> {
 
 /// Evaluates an [`IntervalsQuery`] over a 1024-doc micro-batch window using two-phase execution.
 #[allow(clippy::too_many_arguments)]
+/// Fails when `field` is an indexed text field without positions.
+fn require_positions(
+    field: &str,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    if let Some(fid) = segment.field_id_by_name(field, sec)
+        && segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+    {
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: format!(
+                    "Cannot create intervals over field [{field}] with no positions indexed"
+                ),
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn eval_intervals_window(
     q: &IntervalsQuery,
     segment: &dyn SegmentReader,

@@ -93,6 +93,47 @@ impl LuceneRender<'_> {
                 };
                 with_boost(base, q.boost)
             }
+            Query::MatchPhrasePrefix(q) => {
+                let positioned = self.tokens_positioned(&q.field, &q.query, q.analyzer.as_deref());
+                let mut slots: Vec<Vec<String>> = Vec::new();
+                let mut last_pos = None;
+                for (text, pos) in positioned {
+                    if last_pos == Some(pos) {
+                        if let Some(slot) = slots.last_mut() {
+                            slot.push(text);
+                        }
+                    } else {
+                        slots.push(vec![text]);
+                        last_pos = Some(pos);
+                    }
+                }
+                let count = slots.len();
+                if count == 0 {
+                    return None;
+                }
+                let parts: Vec<String> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, terms)| {
+                        let last = i + 1 == count;
+                        let shown: Vec<String> = terms
+                            .iter()
+                            .map(|t| if last { format!("{t}*") } else { t.clone() })
+                            .collect();
+                        if shown.len() > 1 {
+                            format!("({})", shown.join(" "))
+                        } else {
+                            shown.concat()
+                        }
+                    })
+                    .collect();
+                let slop = if q.slop > 0 {
+                    format!("~{}", q.slop)
+                } else {
+                    String::new()
+                };
+                with_boost(format!("{}:\"{}\"{slop}", q.field, parts.join(" ")), q.boost)
+            }
             Query::ConstantScore(q) => {
                 let inner = self.render(&q.filter)?;
                 with_boost(format!("ConstantScore({inner})"), q.boost)
@@ -168,6 +209,40 @@ impl LuceneRender<'_> {
                     | FieldType::DateNanos
             )
         )
+    }
+
+    /// Like [`Self::tokens`], with the position of every token.
+    fn tokens_positioned(
+        &self,
+        field: &str,
+        text: &str,
+        analyzer: Option<&str>,
+    ) -> Vec<(String, u32)> {
+        let mapping = self.meta.and_then(|m| m.mapping.get_field_path(field));
+        let name = analyzer
+            .map(str::to_owned)
+            .or_else(|| mapping.and_then(|f| f.analyzer.clone()))
+            .unwrap_or_else(|| "standard".to_owned());
+        let request = AnalyzeRequest {
+            text: Some(AnalyzeText::Single(text.to_owned())),
+            analyzer: Some(name),
+            tokenizer: None,
+            filter: None,
+            char_filter: None,
+            field: None,
+            normalizer: None,
+            explain: Some(false),
+            attributes: None,
+        };
+        match self.registry.analyze(&request) {
+            Ok(resp) => resp
+                .tokens
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| (t.token, t.position))
+                .collect(),
+            Err(_) => vec![(text.to_owned(), 0)],
+        }
     }
 
     /// Analyzes `text` with the field's analyzer; non-text fields keep the raw value.

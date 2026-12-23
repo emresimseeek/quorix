@@ -584,18 +584,28 @@ impl Tokenizer for ClassicTokenizer {
                     }
                     scan_end = pos + rel + c.len_utf8();
                 }
-                let mut token_end = scan_end;
-                let mut consumed_end = scan_end;
                 let mut kind = TokenKind::Alphanum;
-                if scan_end + 1 < len
-                    && bytes[scan_end] == b'\''
-                    && matches!(bytes[scan_end + 1], b's' | b'S')
-                    && (scan_end + 2 >= len || !bytes[scan_end + 2].is_ascii_alphanumeric())
-                {
-                    kind = TokenKind::Apostrophe;
-                    consumed_end = scan_end + 2;
-                    token_end = scan_end;
+                // letters, then one or more `'letters` groups form one apostrophe token
+                if input[pos..scan_end].chars().all(char::is_alphabetic) {
+                    loop {
+                        let rest = &input[scan_end..];
+                        let Some(after) = rest.strip_prefix('\'') else {
+                            break;
+                        };
+                        let letters: usize = after
+                            .chars()
+                            .take_while(|c| c.is_alphabetic() && !is_classic_cjk(*c) && !is_emoji_like(*c))
+                            .map(char::len_utf8)
+                            .sum();
+                        if letters == 0 {
+                            break;
+                        }
+                        scan_end += 1 + letters;
+                        kind = TokenKind::Apostrophe;
+                    }
                 }
+                let token_end = scan_end;
+                let consumed_end = scan_end;
                 let start_utf16 = cursor.advance_utf16(input, pos);
                 let end_utf16 = cursor.advance_utf16(input, consumed_end);
                 cursor.byte_pos = consumed_end;

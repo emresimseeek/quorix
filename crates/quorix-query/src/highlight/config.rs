@@ -638,6 +638,25 @@ impl<'a> HighlightParser<'a> {
         &mut self,
         fields: &mut BTreeMap<String, HighlightFieldConfig>,
     ) -> QuorixResult<()> {
+        if self.skip_ws() == Some(b'[') {
+            // the ordered form: a list of single field objects
+            self.pos += 1;
+            if self.skip_ws() == Some(b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.parse_fields_map(fields)?;
+                match self.skip_ws() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(self.err("expected ',' or ']' in highlight.fields")),
+                }
+            }
+        }
         self.expect_byte(b'{')?;
         if self.skip_ws() == Some(b'}') {
             self.pos += 1;

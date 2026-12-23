@@ -33,7 +33,7 @@ use crate::filters::script_expr::ScriptExpr;
 use crate::filters::{
     ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter,
     CaseLanguage, CjkBigramFilter, CjkWidthFilter, DEFAULT_FINGERPRINT_MAX_OUTPUT_SIZE,
-    DEFAULT_FINGERPRINT_SEPARATOR, DEFAULT_FRENCH_ARTICLES, DecimalDigitFilter, EdgeNGramSide,
+    DEFAULT_FINGERPRINT_SEPARATOR, DecimalDigitFilter, EdgeNGramSide,
     EdgeNGramTokenFilter, ElisionFilter, FingerprintFilter, FlattenGraphFilter,
     GermanNormalizationFilter, IcuFoldingFilter, IcuLowercaseFilter,
     IcuNormalizerFilter, IcuTransformFilter, KStemFilter,
@@ -380,7 +380,53 @@ pub struct IndexAnalysisSettings {
     /// Named custom or overridden built-in analyzers.
     #[serde(default)]
     pub analyzer: BTreeMap<String, AnalyzerConfig>,
+    /// Named normalizers (keyword tokenizer with normalizing filters only).
+    #[serde(default)]
+    pub normalizer: BTreeMap<String, NormalizerConfig>,
 }
+
+/// A custom normalizer definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizerConfig {
+    /// Char filters applied before the keyword tokenizer.
+    #[serde(default)]
+    pub char_filter: Vec<String>,
+    /// Token filters, each of which must support normalization.
+    #[serde(default)]
+    pub filter: Vec<String>,
+}
+
+/// Analyzer types accepted in `settings.analysis.analyzer`.
+const ANALYZER_TYPES: &[&str] = &[
+    "custom", "standard", "simple", "whitespace", "keyword", "stop", "pattern", "fingerprint",
+    "arabic", "armenian", "basque", "bengali", "brazilian", "bulgarian", "catalan", "cjk",
+    "czech", "danish", "dutch", "english", "estonian", "finnish", "french", "galician",
+    "german", "greek", "hindi", "hungarian", "indonesian", "irish", "italian", "latvian",
+    "lithuanian", "norwegian", "persian", "portuguese", "romanian", "russian", "sorani",
+    "spanish", "swedish", "thai", "turkish",
+];
+
+/// Token filter types that may be used in a normalizer.
+const NORMALIZING_FILTERS: &[&str] = &[
+    "asciifolding",
+    "decimal_digit",
+    "sorani_normalization",
+    "truncate",
+    "elision",
+    "indic_normalization",
+    "cjk_width",
+    "scandinavian_normalization",
+    "uppercase",
+    "hindi_normalization",
+    "trim",
+    "lowercase",
+    "german_normalization",
+    "serbian_normalization",
+    "scandinavian_folding",
+    "arabic_normalization",
+    "persian_normalization",
+    "bengali_normalization",
+];
 
 struct BuiltTokenizer {
     tokenizer: Box<dyn Tokenizer + Send + Sync>,
@@ -423,6 +469,7 @@ pub struct AnalyzerRegistry {
     named_tokenizers: BTreeMap<String, ComponentConfig>,
     named_token_filters: BTreeMap<String, ComponentConfig>,
     analyzers: BTreeMap<String, AnalyzerEntry>,
+    normalizers: BTreeMap<String, AnalyzerEntry>,
     default_overridden: bool,
 }
 
@@ -455,11 +502,21 @@ impl AnalyzerRegistry {
             named_tokenizers: BTreeMap::new(),
             named_token_filters: BTreeMap::new(),
             analyzers: BTreeMap::new(),
+            normalizers: BTreeMap::new(),
             default_overridden: false,
         };
         registry.register_builtin_factories();
         registry.register_extra_token_filters();
         registry.register_builtin_analyzers();
+        // `chinese` is the standard analyzer with English stop words
+        let _ = registry.register_analyzer_config(
+            "chinese",
+            &AnalyzerConfig::Standard {
+                max_token_length: None,
+                stopwords: Some(StopWordsConfig::Named("_english_".to_owned())),
+                position_increment_gap: None,
+            },
+        );
         registry
     }
 
@@ -573,6 +630,10 @@ impl AnalyzerRegistry {
         );
         self.tokenizer_factories.insert(
             "path_hierarchy".to_owned(),
+            Arc::new(build_path_hierarchy_tokenizer),
+        );
+        self.tokenizer_factories.insert(
+            "PathHierarchy".to_owned(),
             Arc::new(build_path_hierarchy_tokenizer),
         );
         self.tokenizer_factories.insert(
@@ -1053,8 +1114,17 @@ impl AnalyzerRegistry {
         name: impl Into<String>,
         config: ComponentConfig,
     ) -> QuorixResult<()> {
+        let name = name.into();
+        if !self.char_filter_factories.contains_key(&config.component_type) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Unknown char_filter type [{}] for [{name}]",
+                    config.component_type
+                ),
+            });
+        }
         let _ = self.instantiate_char_filter(&config.component_type, &config.params)?;
-        self.named_char_filters.insert(name.into(), config);
+        self.named_char_filters.insert(name, config);
         Ok(())
     }
 
@@ -1064,8 +1134,17 @@ impl AnalyzerRegistry {
         name: impl Into<String>,
         config: ComponentConfig,
     ) -> QuorixResult<()> {
+        let name = name.into();
+        if !self.tokenizer_factories.contains_key(&config.component_type) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Unknown tokenizer type [{}] for [{name}]",
+                    config.component_type
+                ),
+            });
+        }
         let _ = self.instantiate_tokenizer(&config.component_type, &config.params)?;
-        self.named_tokenizers.insert(name.into(), config);
+        self.named_tokenizers.insert(name, config);
         Ok(())
     }
 
@@ -1075,10 +1154,19 @@ impl AnalyzerRegistry {
         name: impl Into<String>,
         config: ComponentConfig,
     ) -> QuorixResult<()> {
+        let name = name.into();
         if !matches!(config.component_type.as_str(), "condition" | "multiplexer") {
+            if !self.token_filter_factories.contains_key(&config.component_type) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Unknown filter type [{}] for [{name}]",
+                        config.component_type
+                    ),
+                });
+            }
             let _ = self.instantiate_token_filter(&config.component_type, &config.params)?;
         }
-        self.named_token_filters.insert(name.into(), config);
+        self.named_token_filters.insert(name, config);
         Ok(())
     }
 
@@ -1344,6 +1432,27 @@ impl AnalyzerRegistry {
         for (name, cfg) in &settings.analyzer {
             staged.register_analyzer_config(name.clone(), cfg)?;
         }
+        for (name, cfg) in &settings.normalizer {
+            for filter in &cfg.filter {
+                let kind = staged
+                    .named_token_filters
+                    .get(filter)
+                    .map_or(filter.as_str(), |c| c.component_type.as_str());
+                if !NORMALIZING_FILTERS.contains(&kind) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("Custom normalizer [{name}] may not use filter [{filter}]"),
+                    });
+                }
+            }
+            let entry = staged.build_custom_analyzer_entry(&CustomAnalyzerConfig {
+                char_filter: cfg.char_filter.clone(),
+                tokenizer: "keyword".to_owned(),
+                filter: cfg.filter.clone(),
+                position_increment_gap: None,
+                position_offset_gap: None,
+            })?;
+            staged.normalizers.insert(name.clone(), entry);
+        }
         *self = staged;
         Ok(())
     }
@@ -1364,11 +1473,14 @@ impl AnalyzerRegistry {
             }
         };
         let mut analysis_obj = analysis_obj.clone();
-        // An analyzer without a `type` is a custom one.
-        if let Some(Value::Object(analyzers)) = analysis_obj.get_mut("analyzer") {
-            for def in analyzers.values_mut() {
-                if let Value::Object(def) = def {
-                    def.entry("type").or_insert_with(|| Value::from("custom"));
+        normalize_analysis_json(&mut analysis_obj);
+        if let Some(Value::Object(analyzers)) = analysis_obj.get("analyzer") {
+            for (name, def) in analyzers {
+                let kind = def.get("type").and_then(Value::as_str).unwrap_or("custom");
+                if !ANALYZER_TYPES.contains(&kind) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("Unknown analyzer type [{kind}] for [{name}]"),
+                    });
                 }
             }
         }
@@ -1384,6 +1496,19 @@ impl AnalyzerRegistry {
         let mut registry = Self::with_builtins();
         registry.apply_index_settings(settings)?;
         Ok(registry)
+    }
+
+    /// Name of the analyzer a field without an analyzer of its own is searched with:
+    /// `default_search`, else an overridden `default`, else `standard`.
+    #[must_use]
+    pub fn default_search_name(&self) -> &'static str {
+        if self.analyzers.contains_key("default_search") {
+            "default_search"
+        } else if self.default_overridden {
+            "default"
+        } else {
+            "standard"
+        }
     }
 
     /// Returns the registered analyzer named `name`, if present.
@@ -1446,9 +1571,12 @@ impl AnalyzerRegistry {
                         .to_owned(),
                 });
             }
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("normalizer [{normalizer}] not found"),
-            });
+            let entry = self.normalizers.get(normalizer).ok_or_else(|| {
+                QuorixError::IllegalArgument {
+                    reason: format!("failed to find normalizer under [{normalizer}]"),
+                }
+            })?;
+            return self.run_entry(request, entry.clone());
         }
         if let Some(field) = &request.field {
             if request.analyzer.is_some() || has_custom_component {
@@ -1470,6 +1598,9 @@ impl AnalyzerRegistry {
                 })?
                 .clone()
         } else if has_custom_component {
+            if !has_tokenizer {
+                self.check_request_normalizer(request)?;
+            }
             self.build_adhoc_entry(request)?
         } else {
             let default_key = if self.default_overridden {
@@ -1485,6 +1616,14 @@ impl AnalyzerRegistry {
                 .clone()
         };
 
+        self.run_entry(request, entry)
+    }
+
+    fn run_entry(
+        &self,
+        request: &AnalyzeRequest,
+        entry: AnalyzerEntry,
+    ) -> QuorixResult<AnalyzeResponse> {
         let Some(text) = request.text.as_ref() else {
             return Err(QuorixError::IllegalArgument {
                 reason: "Validation Failed: 1: text is missing;".to_owned(),
@@ -1509,6 +1648,34 @@ impl AnalyzerRegistry {
         }
     }
 
+    /// A request without a tokenizer is a normalizer: only normalizing filters are allowed.
+    fn check_request_normalizer(&self, request: &AnalyzeRequest) -> QuorixResult<()> {
+        for spec in request.filter.as_deref().unwrap_or(&[]) {
+            let (label, kind) = match spec {
+                ComponentSpec::Name(name) => (
+                    name.clone(),
+                    self.named_token_filters
+                        .get(name)
+                        .map_or(name.clone(), |c| c.component_type.clone()),
+                ),
+                ComponentSpec::Inline(map) => {
+                    let kind = map
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    (kind.clone(), kind)
+                }
+            };
+            if !NORMALIZING_FILTERS.contains(&kind.as_str()) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Custom normalizer may not use filter [{label}]"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn build_custom_analyzer_entry(
         &self,
         config: &CustomAnalyzerConfig,
@@ -1526,8 +1693,19 @@ impl AnalyzerRegistry {
         if let Some(implicit) = built_tok.implicit_filter {
             token_filters.push(implicit);
         }
-        for tf_name in &config.filter {
-            token_filters.push(self.resolve_named_token_filter(tf_name)?);
+        let cf_specs: Vec<ComponentSpec> = config
+            .char_filter
+            .iter()
+            .map(|n| ComponentSpec::Name(n.clone()))
+            .collect();
+        let tf_specs: Vec<ComponentSpec> = config
+            .filter
+            .iter()
+            .map(|n| ComponentSpec::Name(n.clone()))
+            .collect();
+        let tok_spec = ComponentSpec::Name(config.tokenizer.clone());
+        for filter in self.resolve_filters_in_context(&cf_specs, &tok_spec, &tf_specs)? {
+            token_filters.push(filter.1);
         }
 
         let mut builder = Analyzer::builder(BoxedTokenizer(built_tok.tokenizer));
@@ -1586,8 +1764,8 @@ impl AnalyzerRegistry {
         if let Some(implicit) = built_tok.implicit_filter {
             token_filters.push(implicit);
         }
-        for spec in tf_specs {
-            let (name, filter) = self.resolve_token_filter_spec(spec)?;
+        let resolved = self.resolve_filters_in_context(cf_specs, &tok_spec, tf_specs)?;
+        for (spec, (name, filter)) in tf_specs.iter().zip(resolved) {
             token_filter_kinds.push(match spec {
                 ComponentSpec::Name(n) => self.filter_has_keyword_attribute(n),
                 ComponentSpec::Inline(map) => map
@@ -1619,6 +1797,74 @@ impl AnalyzerRegistry {
                 token_filter_kinds,
             },
         })
+    }
+
+    /// Resolves a filter list; synonym filters read their rules with the analyzer in front of them.
+    fn resolve_filters_in_context(
+        &self,
+        cf_specs: &[ComponentSpec],
+        tok_spec: &ComponentSpec,
+        tf_specs: &[ComponentSpec],
+    ) -> QuorixResult<Vec<(String, Box<dyn TokenFilter + Send + Sync>)>> {
+        let mut out = Vec::with_capacity(tf_specs.len());
+        for (idx, spec) in tf_specs.iter().enumerate() {
+            let (kind, params) = match spec {
+                ComponentSpec::Name(name) => match self.named_token_filters.get(name) {
+                    Some(cfg) => (cfg.component_type.clone(), cfg.params.clone()),
+                    None => (name.clone(), Map::new()),
+                },
+                ComponentSpec::Inline(map) => (
+                    map.get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    map.clone(),
+                ),
+            };
+            if kind != "synonym" && kind != "synonym_graph" {
+                out.push(self.resolve_token_filter_spec(spec)?);
+                continue;
+            }
+            let ctx = if kind == "synonym" {
+                "synonym filter"
+            } else {
+                "synonym_graph filter"
+            };
+            let cfg = parse_synonym_config(&params, ctx)?;
+            let analyzer = self.context_analyzer(cf_specs, tok_spec, &tf_specs[..idx])?;
+            let split = |phrase: &str| -> Vec<String> { analyzer_terms(&analyzer, phrase) };
+            let filter: Box<dyn TokenFilter + Send + Sync> = if kind == "synonym" {
+                Box::new(SynonymFilter::from_config_with(&cfg, Some(&split))?)
+            } else {
+                Box::new(SynonymGraphFilter::from_config_with(&cfg, Some(&split))?)
+            };
+            let name = match spec {
+                ComponentSpec::Name(name) => name.clone(),
+                ComponentSpec::Inline(_) => format!("__anonymous__{kind}"),
+            };
+            out.push((name, filter));
+        }
+        Ok(out)
+    }
+
+    fn context_analyzer(
+        &self,
+        cf_specs: &[ComponentSpec],
+        tok_spec: &ComponentSpec,
+        tf_specs: &[ComponentSpec],
+    ) -> QuorixResult<Analyzer> {
+        let (_, built) = self.resolve_tokenizer_spec(tok_spec)?;
+        let mut builder = Analyzer::builder(BoxedTokenizer(built.tokenizer));
+        for spec in cf_specs {
+            builder = builder.push_char_filter(self.resolve_char_filter_spec(spec)?.1);
+        }
+        if let Some(implicit) = built.implicit_filter {
+            builder = builder.push_token_filter(implicit);
+        }
+        for filter in self.resolve_filters_in_context(cf_specs, tok_spec, tf_specs)? {
+            builder = builder.push_token_filter(filter.1);
+        }
+        Ok(builder.build())
     }
 
     fn filter_has_keyword_attribute(&self, name: &str) -> bool {
@@ -1755,6 +2001,20 @@ impl AnalyzerRegistry {
         if let Some(cfg) = self.named_token_filters.get(name) {
             return self.instantiate_token_filter(&cfg.component_type, &cfg.params);
         }
+        if name == "elision" {
+            // the pre-built filter knows the French articles
+            let mut params = Map::new();
+            params.insert(
+                "articles".to_owned(),
+                Value::from(
+                    crate::filters::DEFAULT_FRENCH_ARTICLES
+                        .iter()
+                        .map(|a| Value::from(*a))
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            return self.instantiate_token_filter(name, &params);
+        }
         self.instantiate_token_filter(name, &Map::new())
     }
 
@@ -1801,6 +2061,17 @@ impl AnalyzerRegistry {
         };
         factory(params)
     }
+}
+
+/// Runs `analyzer` over a synonym rule phrase and returns the terms.
+fn analyzer_terms(analyzer: &Analyzer, phrase: &str) -> Vec<String> {
+    let mut scratch = AnalysisScratch::new();
+    let mut pipeline = analyzer.pipeline(phrase, &mut scratch);
+    let mut terms = Vec::new();
+    while let Some(tok) = pipeline.next_token() {
+        terms.push(tok.text.to_owned());
+    }
+    terms
 }
 
 struct BoxedTokenizer(Box<dyn Tokenizer + Send + Sync>);
@@ -1984,6 +2255,13 @@ fn parse_token_chars_param(
                         ),
                     });
                 };
+                out.push(TokenCharClass::parse_name(name)?);
+            }
+            out
+        }
+        Some(Value::String(list)) => {
+            let mut out = Vec::new();
+            for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                 out.push(TokenCharClass::parse_name(name)?);
             }
             out
@@ -2420,8 +2698,11 @@ fn parse_word_delimiter_config(
     }
     if let Some(table_lines) = parse_string_array_param(params, "type_table", ctx)? {
         for line in table_lines {
+            if line.starts_with('#') && !line.contains("=>") {
+                continue;
+            }
             if let Some((lhs, rhs)) = line.split_once("=>")
-                && let Some(ch) = lhs.trim().chars().next()
+                && let Some(ch) = crate::char_filters::unescape_rule(lhs.trim()).chars().next()
             {
                 let ty = match rhs.trim().to_ascii_uppercase().as_str() {
                     "ALPHA" => crate::filters::word_delimiter::ALPHA,
@@ -2454,9 +2735,14 @@ fn build_word_delimiter_token_filter(
 fn build_word_delimiter_graph_token_filter(
     params: &Map<String, Value>,
 ) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
-    Ok(Box::new(WordDelimiterGraphFilter::new(
-        parse_word_delimiter_config(params, "word_delimiter_graph filter")?,
-    )))
+    let mut cfg = parse_word_delimiter_config(params, "word_delimiter_graph filter")?;
+    cfg.adjust_offsets = parse_bool_param(
+        params,
+        "adjust_offsets",
+        true,
+        "word_delimiter_graph filter",
+    )?;
+    Ok(Box::new(WordDelimiterGraphFilter::new(cfg)))
 }
 
 fn build_stemmer_token_filter(
@@ -2578,13 +2864,15 @@ fn build_unique_token_filter(
 fn build_elision_token_filter(
     params: &Map<String, Value>,
 ) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
-    let articles =
-        parse_string_array_param(params, "articles", "elision filter")?.unwrap_or_else(|| {
-            DEFAULT_FRENCH_ARTICLES
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect()
+    let articles = if let Some(path) = parse_str_param(params, "articles_path", "elision filter")? {
+        load_stopwords_from_path(path)?
+    } else if let Some(list) = parse_string_array_param(params, "articles", "elision filter")? {
+        list
+    } else {
+        return Err(QuorixError::IllegalArgument {
+            reason: "elision filter requires [articles] or [articles_path] setting".to_owned(),
         });
+    };
     let articles_case = parse_bool_param(params, "articles_case", false, "elision filter")?;
     Ok(Box::new(ElisionFilter::new(articles, articles_case)))
 }
@@ -3087,6 +3375,104 @@ fn execute_explain(
                 tokenizer: Some(tokenizer_detail),
                 tokenfilters: Some(tokenfilter_details),
             }
+        }
+    }
+}
+
+/// Turns a comma separated string into a list, as OpenSearch list settings do.
+fn list_from_string(value: &mut Value) {
+    if let Value::String(text) = value {
+        let items: Vec<Value> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(Value::from)
+            .collect();
+        *value = Value::Array(items);
+    }
+}
+
+/// Rewrites the lenient forms of `settings.analysis` into the strict shape the typed config reads.
+fn normalize_analysis_json(analysis: &mut Value) {
+    let Some(root) = analysis.as_object_mut() else {
+        return;
+    };
+    let mut extra_filters: Vec<(String, Value)> = Vec::new();
+    if let Some(Value::Object(normalizers)) = root.get_mut("normalizer") {
+        for def in normalizers.values_mut() {
+            if let Value::Object(def) = def {
+                for key in ["filter", "char_filter"] {
+                    if let Some(list) = def.get_mut(key) {
+                        list_from_string(list);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(analyzers)) = root.get_mut("analyzer") {
+        for (name, def) in analyzers.iter_mut() {
+            let Value::Object(def) = def else { continue };
+            def.entry("type").or_insert_with(|| Value::from("custom"));
+            for key in ["filter", "char_filter"] {
+                if let Some(list) = def.get_mut(key) {
+                    list_from_string(list);
+                }
+            }
+            if let Some(list) = def.get_mut("stopwords") {
+                list_from_string(list);
+            }
+            match def.get("type").and_then(Value::as_str) {
+                Some("chinese") => {
+                    def.insert("type".to_owned(), Value::from("standard"));
+                    def.entry("stopwords").or_insert_with(|| Value::from("_english_"));
+                }
+                Some("snowball") => {
+                    let language = def
+                        .get("language")
+                        .cloned()
+                        .unwrap_or_else(|| Value::from("English"));
+                    let mut chain = vec![Value::from("lowercase")];
+                    let default_words = language.as_str().and_then(|lang| {
+                        let lang = lang.to_ascii_lowercase();
+                        let lang = if lang == "german2" { "german".to_owned() } else { lang };
+                        matches!(
+                            lang.as_str(),
+                            "danish" | "dutch" | "english" | "finnish" | "french" | "german"
+                                | "hungarian" | "italian" | "norwegian" | "portuguese"
+                                | "russian" | "spanish" | "swedish"
+                        )
+                        .then(|| Value::from(format!("_{lang}_")))
+                    });
+                    if let Some(words) = def.get("stopwords").cloned().or(default_words) {
+                        let stop = format!("__{name}_stop");
+                        extra_filters.push((
+                            stop.clone(),
+                            serde_json::json!({"type": "stop", "stopwords": words}),
+                        ));
+                        chain.push(Value::from(stop));
+                    }
+                    let stem = format!("__{name}_snowball");
+                    extra_filters.push((
+                        stem.clone(),
+                        serde_json::json!({"type": "snowball", "language": language}),
+                    ));
+                    chain.push(Value::from(stem));
+                    let mut custom = Map::new();
+                    custom.insert("type".to_owned(), Value::from("custom"));
+                    custom.insert("tokenizer".to_owned(), Value::from("standard"));
+                    custom.insert("filter".to_owned(), Value::Array(chain));
+                    *def = custom;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !extra_filters.is_empty() {
+        let filters = root
+            .entry("filter")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(filters) = filters.as_object_mut() {
+            filters.extend(extra_filters);
         }
     }
 }

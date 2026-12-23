@@ -3526,17 +3526,17 @@ impl SingleNodeEngine {
                     index: None,
                     caused_by: None,
                 })?;
-            registry.apply_index_settings_json(&value).map_err(|err| {
-                QuorixError::MapperParsing {
-                    reason: match err {
+            registry
+                .apply_index_settings_json(&value)
+                .map_err(|err| match err {
+                    QuorixError::IllegalArgument { reason }
+                    | QuorixError::Parsing { reason, .. } => {
                         QuorixError::IllegalArgument { reason }
-                        | QuorixError::Parsing { reason, .. } => reason,
-                        other => other.to_string(),
+                    }
+                    other => QuorixError::IllegalArgument {
+                        reason: other.to_string(),
                     },
-                    index: None,
-                    caused_by: None,
-                }
-            })?;
+                })?;
         }
         Ok(Arc::new(registry))
     }

@@ -1058,6 +1058,7 @@ impl<'de> QueryParser<'de> {
                 let mut zero_terms_query = ZeroTermsQuery::None;
                 let mut fuzzy = FuzzyParams::default();
                 let mut lenient = false;
+                let mut auto_phrase = true;
                 let mut boost = 1.0_f32;
 
                 this.for_each_object_field(|p, key| match key {
@@ -1069,7 +1070,10 @@ impl<'de> QueryParser<'de> {
                         lenient = p.parse_bool_value()?;
                         Ok(())
                     }
-                    "auto_generate_synonyms_phrase_query" => p.parse_bool_value().map(drop),
+                    "auto_generate_synonyms_phrase_query" => {
+                        auto_phrase = p.parse_bool_value()?;
+                        Ok(())
+                    }
                     "operator" => {
                         let op = p.read_string()?;
                         operator = match op.as_str() {
@@ -1134,6 +1138,7 @@ impl<'de> QueryParser<'de> {
                     analyzer,
                     zero_terms_query,
                     boost,
+                    auto_generate_synonyms_phrase_query: auto_phrase,
                 }))
             } else {
                 let query = this.parse_string_or_scalar_as_string()?;
@@ -1147,6 +1152,7 @@ impl<'de> QueryParser<'de> {
                     analyzer: None,
                     zero_terms_query: ZeroTermsQuery::None,
                     boost: 1.0,
+                    auto_generate_synonyms_phrase_query: true,
                 }))
             }
         })

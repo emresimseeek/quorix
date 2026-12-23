@@ -983,6 +983,8 @@ pub struct MatchQuery {
     pub lenient: bool,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// Turns the multi-term paths of a synonym graph into phrases (default `true`).
+    pub auto_generate_synonyms_phrase_query: bool,
 }
 
 /// Compound `bool` query.
