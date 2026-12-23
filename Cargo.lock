@@ -4527,6 +4527,7 @@ dependencies = [
  "bumpalo",
  "ciborium",
  "criterion",
+ "fancy-regex 0.21.0",
  "flate2",
  "hashbrown 0.17.2",
  "hyper",

@@ -241,8 +241,6 @@ pub fn schema(kind: &str) -> Option<&'static [(&'static str, Spec)]> {
             ("field", ReqStr),
             ("target_field", OptStr),
             ("add_to_root", Bool),
-            ("add_to_root_conflict_strategy", OptStr),
-            ("allow_duplicate_keys", Bool),
         ],
         "dot_expander" => &[("field", ReqStr), ("path", OptStr), ("override", Bool)],
         "drop" => &[],

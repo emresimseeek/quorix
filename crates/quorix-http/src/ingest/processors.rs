@@ -318,9 +318,7 @@ fn validate_processor_params(
             ) {
                 return Err(prop(
                     "type",
-                    &format!(
-                        "type [{ty}] not supported, cannot convert field. Valid types are: [integer, long, float, double, boolean, ip, string, auto]"
-                    ),
+                    &format!("type [{ty}] not supported, cannot convert field."),
                 ));
             }
         }
@@ -491,19 +489,10 @@ fn validate_processor_params(
             }
         }
         "json" => {
-            let strategy = opt_str(params, "add_to_root_conflict_strategy");
-            if strategy.is_some() && !opt_bool(params, "add_to_root", false) {
+            if opt_bool(params, "add_to_root", false) && opt_str(params, "target_field").is_some() {
                 return Err(prop(
-                    "add_to_root_conflict_strategy",
-                    "cannot add non-root fields as a root field. Use add_to_root with the conflict strategy",
-                ));
-            }
-            if let Some(st) = strategy
-                && !matches!(st, "replace" | "merge")
-            {
-                return Err(prop(
-                    "add_to_root_conflict_strategy",
-                    &format!("conflict strategy [{st}] not supported. Valid strategies are: [replace, merge]"),
+                    "target_field",
+                    "Cannot set a target field while also setting `add_to_root` to true",
                 ));
             }
         }
@@ -1734,33 +1723,70 @@ fn proc_set(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRes
     let field = doc.render_template(require_str(p, "field", "set")?);
     let override_existing = opt_bool(p, "override", true);
     let ignore_empty = opt_bool(p, "ignore_empty_value", false);
-    if !override_existing && doc.has_field(&field) {
+    if !override_existing
+        && doc
+            .get_field_owned(&field)
+            .is_some_and(|v| !matches!(v, IngestValue::Null))
+    {
         return Ok(());
     }
-    let val = if let Some(copy_from) = opt_str(p, "copy_from") {
-        let Some(copied) = doc.get_field_owned(copy_from) else {
-            return Err(illegal(format!("field [{copy_from}] doesn't exist")));
-        };
-        copied
-    } else {
-        match p.get("value").cloned().unwrap_or(IngestValue::Null) {
-            IngestValue::Str(s) => IngestValue::Str(doc.render_template(&s)),
-            other => other,
-        }
-    };
-    if ignore_empty && val.is_empty_value() {
+    let val = render_value(p.get("value").unwrap_or(&IngestValue::Null), doc);
+    if ignore_empty && matches!(&val, IngestValue::Str(s) if s.is_empty()) {
         return Ok(());
     }
     doc.set_field(&field, val)
 }
 
+/// A configured value with the templates in its strings rendered.
+fn render_value(val: &IngestValue, doc: &IngestDoc) -> IngestValue {
+    match val {
+        IngestValue::Str(s) => IngestValue::Str(doc.render_template(s)),
+        IngestValue::Array(items) => {
+            IngestValue::Array(items.iter().map(|v| render_value(v, doc)).collect())
+        }
+        IngestValue::Object(map) => IngestValue::Object(
+            map.iter()
+                .map(|(k, v)| (doc.render_template(k), render_value(v, doc)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn proc_remove(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
     let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let fields = string_list(p.get("field"));
-    for raw in fields {
-        let f = doc.render_template(&raw);
-        if doc.remove_field(&f).is_none() && !ignore_missing {
-            return Err(illegal(format!("field [{f}] doesn't exist")));
+    let has_field = !matches!(p.get("field"), None | Some(IngestValue::Null));
+    if has_field {
+        for raw in string_list(p.get("field")) {
+            let path = doc.render_template(&raw);
+            if path.is_empty() || !doc.has_field(&path) {
+                if ignore_missing {
+                    continue;
+                }
+                return Err(extra::missing_field(&path));
+            }
+            if matches!(path.as_str(), "_index" | "_version" | "_version_type") {
+                return Err(illegal(format!("cannot remove metadata field [{path}]")));
+            }
+            if path == "_id"
+                && let Some(vt) = doc.version_type.as_deref()
+                && vt != "internal"
+            {
+                return Err(illegal(format!(
+                    "cannot remove metadata field [_id] when specifying external version for the document, version: {}, version_type: {vt}",
+                    doc.version.unwrap_or(0)
+                )));
+            }
+            doc.remove_field(&path);
+        }
+    } else {
+        let keep: Vec<String> = string_list(p.get("exclude_field"))
+            .iter()
+            .map(|f| doc.render_template(f))
+            .filter(|f| !f.is_empty())
+            .collect();
+        if !keep.is_empty() {
+            doc.source.retain(|k, _| keep.contains(k));
         }
     }
     Ok(())
@@ -1770,11 +1796,17 @@ fn proc_rename(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> Quorix
     let field = doc.render_template(require_str(p, "field", "rename")?);
     let target = doc.render_template(require_str(p, "target_field", "rename")?);
     let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let Some(val) = doc.remove_field(&field) else {
+    if field.is_empty() || !doc.has_field(&field) {
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
+    }
+    if doc.has_field(&target) && !opt_bool(p, "override_target", false) {
+        return Err(illegal(format!("field [{target}] already exists")));
+    }
+    let Some(val) = doc.remove_field(&field) else {
+        return Ok(());
     };
     doc.set_field(&target, val)
 }
@@ -1813,64 +1845,83 @@ fn proc_convert(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> Quori
         .unwrap_or_else(|| field.clone());
     let ty = require_str(p, "type", "convert")?;
     let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
+    let old = match doc.get_field_owned(&field) {
+        Some(IngestValue::Null) | None if ignore_missing => return Ok(()),
+        None if field.is_empty() => return Err(extra::missing_field(&field)),
+        None => return Err(extra::missing_field(&field)),
+        Some(IngestValue::Null) => {
+            return Err(illegal(format!(
+                "Field [{field}] is null, cannot be converted to type [{ty}]"
+            )));
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        Some(v) => v,
     };
-    let converted = convert_value(val, ty)?;
+    let converted = match old {
+        IngestValue::Array(items) => IngestValue::Array(
+            items
+                .into_iter()
+                .map(|v| convert_value(v, ty))
+                .collect::<QuorixResult<Vec<_>>>()?,
+        ),
+        other => convert_value(other, ty)?,
+    };
     doc.set_field(&target, converted)
 }
 
 fn convert_value(val: IngestValue, ty: &str) -> QuorixResult<IngestValue> {
+    let text = val.to_string_value();
+    let whole = |long: bool| -> QuorixResult<IngestValue> {
+        let (neg, body) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(&text)),
+        };
+        let parsed = if let Some(hex) = body.strip_prefix("0x") {
+            i64::from_str_radix(hex, 16).ok()
+        } else {
+            body.parse::<i64>().ok().filter(|_| !body.is_empty())
+        };
+        let n = parsed.map(|n| if neg { -n } else { n });
+        let fits = n.filter(|n| long || i32::try_from(*n).is_ok());
+        fits.map(IngestValue::Int).ok_or_else(|| {
+            illegal(format!(
+                "unable to convert [{text}] to {}",
+                if long { "long" } else { "integer" }
+            ))
+        })
+    };
     match ty {
-        "integer" | "long" => match val {
-            IngestValue::Int(i) => Ok(IngestValue::Int(i)),
-            IngestValue::Float(f) if f.is_finite() => Ok(IngestValue::Int(f as i64)),
-            IngestValue::Bool(b) => Ok(IngestValue::Int(i64::from(b))),
-            IngestValue::Str(s) => s
-                .trim()
-                .parse::<i64>()
-                .map(IngestValue::Int)
-                .map_err(|_| illegal(format!("unable to convert [{s}] to {ty}"))),
-            other => Err(illegal(format!("unable to convert [{other:?}] to {ty}"))),
+        "integer" => whole(false),
+        "long" => whole(true),
+        "float" => text
+            .trim()
+            .parse::<f32>()
+            .map(|f| IngestValue::Float(f64::from(f)))
+            .map_err(|_| illegal(format!("unable to convert [{text}] to float"))),
+        "double" => text
+            .trim()
+            .parse::<f64>()
+            .map(IngestValue::Float)
+            .map_err(|_| illegal(format!("unable to convert [{text}] to double"))),
+        "string" => Ok(IngestValue::Str(text)),
+        "boolean" => match text.to_ascii_lowercase().as_str() {
+            "true" => Ok(IngestValue::Bool(true)),
+            "false" => Ok(IngestValue::Bool(false)),
+            _ => Err(illegal(format!(
+                "[{text}] is not a boolean value, cannot convert to boolean"
+            ))),
         },
-        "float" | "double" => match val {
-            IngestValue::Int(i) => Ok(IngestValue::Float(i as f64)),
-            IngestValue::Float(f) => Ok(IngestValue::Float(f)),
-            IngestValue::Str(s) => s
-                .trim()
-                .parse::<f64>()
-                .map(IngestValue::Float)
-                .map_err(|_| illegal(format!("unable to convert [{s}] to {ty}"))),
-            other => Err(illegal(format!("unable to convert [{other:?}] to {ty}"))),
-        },
-        "string" => Ok(IngestValue::Str(val.to_string_value())),
-        "boolean" => match val {
-            IngestValue::Bool(b) => Ok(IngestValue::Bool(b)),
-            IngestValue::Int(i) => Ok(IngestValue::Bool(i != 0)),
-            IngestValue::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" => Ok(IngestValue::Bool(true)),
-                "false" => Ok(IngestValue::Bool(false)),
-                _ => Err(illegal(format!("unable to convert [{s}] to boolean"))),
-            },
-            other => Err(illegal(format!("unable to convert [{other:?}] to boolean"))),
+        "ip" => match &val {
+            IngestValue::Str(s) if s.parse::<std::net::IpAddr>().is_ok() => Ok(val),
+            _ => Err(illegal(format!("[{text}] is not a valid ipv4/ipv6 address"))),
         },
         "auto" => match val {
-            IngestValue::Str(s) => {
-                let t = s.trim();
-                if t.eq_ignore_ascii_case("true") {
-                    Ok(IngestValue::Bool(true))
-                } else if t.eq_ignore_ascii_case("false") {
-                    Ok(IngestValue::Bool(false))
-                } else if let Ok(i) = t.parse::<i64>() {
-                    Ok(IngestValue::Int(i))
-                } else if let Ok(f) = t.parse::<f64>() {
-                    Ok(IngestValue::Float(f))
-                } else {
-                    Ok(IngestValue::Str(s))
+            IngestValue::Str(_) => {
+                for candidate in ["boolean", "integer", "long", "float", "double"] {
+                    if let Ok(v) = convert_value(IngestValue::Str(text.clone()), candidate) {
+                        return Ok(v);
+                    }
                 }
+                Ok(IngestValue::Str(text))
             }
             other => Ok(other),
         },
@@ -1899,7 +1950,7 @@ fn proc_case(
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Str(s) = val else {
         return Err(illegal(format!("field [{field}] is not a string")));
@@ -1924,7 +1975,7 @@ fn proc_split(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixR
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Str(s) = val else {
         return Err(illegal(format!("field [{field}] is not a string")));
@@ -1949,7 +2000,7 @@ fn proc_join(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         .unwrap_or_else(|| field.clone());
     let sep = require_str(p, "separator", "join")?;
     let Some(val) = doc.get_field_owned(&field) else {
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Array(items) = val else {
         return Err(illegal(format!("field [{field}] is not an array")));
@@ -1974,7 +2025,7 @@ fn proc_gsub(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Str(s) = val else {
         return Err(illegal(format!("field [{field}] is not a string")));
@@ -2002,7 +2053,7 @@ fn proc_kv(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResu
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Str(raw) = val else {
         return Err(illegal(format!("field [{field}] is not a string")));
@@ -2057,53 +2108,81 @@ fn proc_kv(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResu
 fn proc_grok(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
     let field = doc.render_template(require_str(p, "field", "grok")?);
     let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let keep_empty = opt_bool(p, "keep_empty_captures", false);
+    let all_matches = opt_bool(p, "capture_all_matches", false);
+    let trace_match = opt_bool(p, "trace_match", false);
     let custom_defs = parse_string_map(p.get("pattern_definitions"));
     let patterns = string_list(p.get("patterns"));
 
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
+    let text = match doc.get_field_owned(&field) {
+        Some(IngestValue::Str(s)) => s,
+        Some(IngestValue::Null) | None if ignore_missing => return Ok(()),
+        None => return Err(extra::missing_field(&field)),
+        Some(IngestValue::Null) => {
+            return Err(illegal(format!("field [{field}] is null, cannot process it.")));
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
-    };
-    let IngestValue::Str(text) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
+        Some(other) => {
+            return Err(illegal(format!(
+                "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+                config::java_type_name(&other)
+            )));
+        }
     };
 
-    for pat in &patterns {
+    for (index, pat) in patterns.iter().enumerate() {
         let compiled = compile_grok(pat, &custom_defs)?;
-        if let Some(caps) = compiled.regex.captures(&text) {
-            for name in compiled.regex.capture_names().flatten() {
-                let semantic = name.replace("__dot__", ".");
-                let Some(m) = caps.name(name) else { continue };
-                let raw = m.as_str();
-                if raw.is_empty() && !keep_empty {
-                    continue;
-                }
-                let ty = compiled
-                    .field_types
-                    .get(&semantic)
-                    .copied()
-                    .unwrap_or(GrokFieldType::String);
-                let val = match ty {
-                    GrokFieldType::Int => raw
-                        .parse::<i64>()
-                        .map(IngestValue::Int)
-                        .unwrap_or_else(|_| IngestValue::Str(raw.to_owned())),
-                    GrokFieldType::Float => raw
-                        .parse::<f64>()
-                        .map(IngestValue::Float)
-                        .unwrap_or_else(|_| IngestValue::Str(raw.to_owned())),
-                    GrokFieldType::String => IngestValue::Str(raw.to_owned()),
-                };
-                doc.set_field(&semantic, val)?;
-            }
-            return Ok(());
+        let caps = compiled
+            .regex
+            .captures(&text)
+            .map_err(|e| illegal(format!("grok match failed: {e}")))?;
+        let Some(caps) = caps else { continue };
+        let mut found: Vec<(String, IngestValue)> = Vec::new();
+        for cap in &compiled.captures {
+            let Some(m) = caps.name(&cap.group) else { continue };
+            let raw = m.as_str();
+            let val = match cap.ty {
+                GrokFieldType::Int => raw
+                    .parse::<i64>()
+                    .map(IngestValue::Int)
+                    .map_err(|_| illegal(format!("unable to convert [{raw}] to integer")))?,
+                GrokFieldType::Float => raw
+                    .parse::<f64>()
+                    .map(IngestValue::Float)
+                    .map_err(|_| illegal(format!("unable to convert [{raw}] to float")))?,
+                GrokFieldType::Bool => IngestValue::Bool(raw.eq_ignore_ascii_case("true")),
+                GrokFieldType::String => IngestValue::Str(raw.to_owned()),
+            };
+            found.push((cap.semantic.clone(), val));
         }
+        let mut done: Vec<String> = Vec::new();
+        for (name, val) in found {
+            if done.contains(&name) {
+                if all_matches {
+                    match doc.get_field_owned(&name) {
+                        Some(IngestValue::Array(mut items)) => {
+                            items.push(val);
+                            doc.set_field(&name, IngestValue::Array(items))?;
+                        }
+                        Some(first) => {
+                            doc.set_field(&name, IngestValue::Array(vec![first, val]))?;
+                        }
+                        None => doc.set_field(&name, val)?,
+                    }
+                }
+            } else {
+                done.push(name.clone());
+                doc.set_field(&name, val)?;
+            }
+        }
+        if trace_match {
+            doc.ingest_meta.insert(
+                "_grok_match_index".to_owned(),
+                IngestValue::Str(index.to_string()),
+            );
+        }
+        return Ok(());
     }
     Err(illegal(format!(
-        "provided Grok expressions do not match field value: [{text}]"
+        "Provided Grok expressions do not match field value: [{text}]"
     )))
 }
 
@@ -2113,20 +2192,22 @@ fn proc_json(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         .map(|s| doc.render_template(s))
         .unwrap_or_else(|| field.clone());
     let add_to_root = opt_bool(p, "add_to_root", false);
-    let allow_dups = opt_bool(p, "allow_duplicate_keys", true);
-    let Some(val) = doc.get_field_owned(&field) else {
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+    let raw = match doc.get_field_owned(&field) {
+        None => {
+            return Err(illegal(format!(
+                "field [{field}] not present as part of path [{field}]"
+            )));
+        }
+        Some(IngestValue::Null) => "null".to_owned(),
+        Some(v) => v.to_string_value(),
     };
-    let IngestValue::Str(raw) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
-    };
-    let parsed = parse_ingest_value(raw.as_bytes(), allow_dups)?;
+    let parsed = parse_ingest_value(raw.as_bytes(), true)?;
     if add_to_root {
         let IngestValue::Object(map) = parsed else {
-            return Err(illegal("[json] add_to_root requires a JSON object string"));
+            return Err(illegal("cannot add non-map fields to root of document"));
         };
         for (k, v) in map {
-            doc.set_field(&k, v)?;
+            doc.source.insert(k, v);
         }
         Ok(())
     } else {
@@ -2211,7 +2292,7 @@ fn proc_foreach(
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Array(items) = val else {
         return Err(illegal(format!("field [{field}] is not an array")));
@@ -2249,7 +2330,7 @@ fn proc_urldecode(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> Quo
         if ignore_missing {
             return Ok(());
         }
-        return Err(illegal(format!("field [{field}] doesn't exist")));
+        return Err(extra::missing_field(&field));
     };
     let IngestValue::Str(s) = val else {
         return Err(illegal(format!("field [{field}] is not a string")));
