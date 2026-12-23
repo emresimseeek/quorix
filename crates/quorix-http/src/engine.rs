@@ -9526,6 +9526,19 @@ impl SingleNodeEngine {
                 | quorix_search::SortField::ShardDoc
                 | quorix_search::SortField::Script(_) => {}
                 quorix_search::SortField::GeoDistance(geo) => {
+                    let unsupported = match spec.mode {
+                        quorix_search::SortMode::Sum => Some("sum"),
+                        quorix_search::SortMode::Avg => Some("avg"),
+                        quorix_search::SortMode::Median => Some("median"),
+                        _ => None,
+                    };
+                    if let Some(mode) = unsupported {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "sort_mode [{mode}] isn't supported for sorting by geo distance"
+                            ),
+                        });
+                    }
                     if geo.ignore_unmapped || unmapped_ok.contains(&geo.field) {
                         continue;
                     }

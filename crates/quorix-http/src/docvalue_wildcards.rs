@@ -25,7 +25,11 @@ const METADATA_FIELDS: [&str; 12] = [
     "_version",
 ];
 
-fn collect(fields: &std::collections::BTreeMap<String, FieldMapping>, parent: &str, out: &mut BTreeSet<String>) {
+fn collect(
+    fields: &std::collections::BTreeMap<String, FieldMapping>,
+    parent: &str,
+    out: &mut BTreeSet<String>,
+) {
     for (name, field) in fields {
         let path = if parent.is_empty() {
             name.clone()

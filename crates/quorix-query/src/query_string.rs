@@ -459,12 +459,7 @@ pub fn parse_simple_query_string(
         lowered =
             crate::phrase_positions::drop_positionless_phrases(lowered, segments, sec, analyzers);
     }
-    crate::scaled::encode_scaled_leaves(
-        lowered,
-        segments,
-        sec,
-        q.lenient,
-    )
+    crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.lenient)
 }
 
 // ============================================================================

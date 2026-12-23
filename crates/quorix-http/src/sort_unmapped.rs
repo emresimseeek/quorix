@@ -51,8 +51,16 @@ pub(crate) fn check_unmapped_type(type_name: &str) -> QuorixResult<()> {
 pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> QuorixResult<()> {
     let numeric = matches!(
         type_name,
-        "long" | "integer" | "short" | "byte" | "double" | "float" | "half_float"
-            | "scaled_float" | "unsigned_long" | "boolean"
+        "long"
+            | "integer"
+            | "short"
+            | "byte"
+            | "double"
+            | "float"
+            | "half_float"
+            | "scaled_float"
+            | "unsigned_long"
+            | "boolean"
     );
     let date = matches!(type_name, "date" | "date_nanos");
     if !numeric && !date {

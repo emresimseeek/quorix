@@ -4432,7 +4432,10 @@ impl<'de> QueryParser<'de> {
         }
         // Searching all fields is lenient unless the request says otherwise.
         if !lenient_given
-            && (q.default_field.as_deref().map_or(q.fields.is_empty(), is_all_fields_spec)
+            && (q
+                .default_field
+                .as_deref()
+                .map_or(q.fields.is_empty(), is_all_fields_spec)
                 || q.fields.iter().any(|f| is_all_fields_spec(f)))
         {
             q.lenient = true;

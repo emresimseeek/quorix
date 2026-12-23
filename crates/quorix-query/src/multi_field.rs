@@ -405,9 +405,7 @@ pub fn rewrite_multi_match(
     sec: &SecurityContext,
 ) -> QuorixResult<Option<Query>> {
     rewrite_multi_match_leaves(q, segments, sec)?
-        .map(|rewritten| {
-            crate::mapping_boost::apply_mapping_boosts(rewritten, &q.mapping_boosts)
-        })
+        .map(|rewritten| crate::mapping_boost::apply_mapping_boosts(rewritten, &q.mapping_boosts))
         .map(|rewritten| {
             crate::scaled::encode_scaled_leaves(rewritten, segments, sec, is_lenient(q))
         })

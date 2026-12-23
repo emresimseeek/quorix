@@ -134,7 +134,6 @@ async fn bulk(n: &Node, index: &str, docs: &[(String, String)]) {
     assert_eq!(reply["errors"], false, "bulk: {reply}");
 }
 
-
 async fn put(n: &Node, index: &str, body: Value) {
     let (status, reply) = n.call("PUT", &format!("/{index}"), &body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "create {index}: {reply}");
@@ -157,11 +156,21 @@ async fn date_bounds_must_fit_their_format() {
     .await;
     bulk(&n, "d1", &[("1".into(), r#"{"day":"05/01/2024"}"#.into())]).await;
     // The field format reads the bound.
-    let (status, reply) = search(&n, "d1", json!({"query": {"range": {"day": {"gte": "01/01/2024"}}}})).await;
+    let (status, reply) = search(
+        &n,
+        "d1",
+        json!({"query": {"range": {"day": {"gte": "01/01/2024"}}}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["hits"]["total"]["value"], 1);
     // An ISO bound does not fit the field format.
-    let (status, _) = search(&n, "d1", json!({"query": {"range": {"day": {"gte": "2024-01-01"}}}})).await;
+    let (status, _) = search(
+        &n,
+        "d1",
+        json!({"query": {"range": {"day": {"gte": "2024-01-01"}}}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // A bound does not fit the format of the query.
     let (status, _) = search(
@@ -200,7 +209,10 @@ async fn sort_unmapped_type_and_missing_are_checked() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["hits"]["hits"][0]["sort"][0].to_string(), "9223372036854775807");
+    assert_eq!(
+        reply["hits"]["hits"][0]["sort"][0].to_string(),
+        "9223372036854775807"
+    );
     for bad in ["text", "bogus", "geo_point", "scaled_float", "binary"] {
         let (status, _) = search(
             &n,
@@ -235,7 +247,9 @@ async fn nested_objects_limit_applies_at_indexing() {
         .call("PUT", "/n1/_doc/1", r#"{"c":[{"a":1},{"a":2},{"a":3}]}"#)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
-    let (status, reply) = n.call("PUT", "/n1/_doc/2", r#"{"c":[{"a":1},{"a":2}]}"#).await;
+    let (status, reply) = n
+        .call("PUT", "/n1/_doc/2", r#"{"c":[{"a":1},{"a":2}]}"#)
+        .await;
     assert!(status.is_success(), "{reply}");
     n.shutdown().await;
 }
@@ -256,12 +270,13 @@ async fn mapping_boost_and_positionless_phrases() {
     bulk(
         &n,
         "b1",
-        &[("1".into(), r#"{"plain":"quick fox","loud":"quick fox","flat":"quick fox"}"#.into())],
+        &[(
+            "1".into(),
+            r#"{"plain":"quick fox","loud":"quick fox","flat":"quick fox"}"#.into(),
+        )],
     )
     .await;
-    let score = |field: &'static str| {
-        json!({"query": {"query_string": {"query": "quick", "fields": [field]}}})
-    };
+    let score = |field: &'static str| json!({"query": {"query_string": {"query": "quick", "fields": [field]}}});
     let (_, plain) = search(&n, "b1", score("plain")).await;
     let (_, loud) = search(&n, "b1", score("loud")).await;
     let p = plain["hits"]["max_score"].as_f64().expect("plain score");

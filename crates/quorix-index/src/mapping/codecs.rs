@@ -488,7 +488,9 @@ impl RangeBoundsSpec {
         if field_type == FieldType::DateRange
             && let Some(format) = format
         {
-            return self.with_dates_read_by(format)?.validate_and_encode(field_type, None);
+            return self
+                .with_dates_read_by(format)?
+                .validate_and_encode(field_type, None);
         }
         let lower_ord = self
             .lower
