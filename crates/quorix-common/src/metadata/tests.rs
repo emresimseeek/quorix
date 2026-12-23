@@ -104,6 +104,7 @@ fn canonical_put_mapping_delta_is_byte_deterministic() {
         join: None,
         include_in_parent: None,
         include_in_root: None,
+        disable_objects: None,
         sub_fields: scrambled_sub_fields,
     };
 

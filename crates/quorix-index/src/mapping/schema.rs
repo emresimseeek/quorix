@@ -597,6 +597,8 @@ struct RawMappingBody {
     source: Option<RawSourceMapping>,
     #[serde(default, rename = "_routing")]
     routing: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    disable_objects: Option<RawParam>,
 }
 
 /// The `required` parameter of a `_routing` mapping; any other parameter is refused the way
@@ -809,6 +811,8 @@ struct RawFieldDef {
     include_in_parent: Option<RawParam>,
     #[serde(default, deserialize_with = "deserialize_some_param")]
     include_in_root: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    disable_objects: Option<RawParam>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -922,12 +926,14 @@ struct RenderedMappingBody<'a> {
     source: Option<RenderedSource>,
     #[serde(rename = "_routing", skip_serializing_if = "Option::is_none")]
     routing: Option<RenderedRouting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disable_objects: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dynamic_templates: Vec<BTreeMap<&'a str, RenderedDynamicTemplateDef<'a>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     derived: BTreeMap<&'a str, RenderedDerivedFieldDef<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    properties: BTreeMap<&'a str, RenderedFieldDef<'a>>,
+    properties: BTreeMap<std::borrow::Cow<'a, str>, RenderedFieldDef<'a>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -942,6 +948,8 @@ struct RenderedFieldDef<'a> {
     dynamic: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disable_objects: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     index: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1009,7 +1017,7 @@ struct RenderedFieldDef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     relations: Option<RenderedRelations<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    properties: BTreeMap<&'a str, RenderedFieldDef<'a>>,
+    properties: BTreeMap<std::borrow::Cow<'a, str>, RenderedFieldDef<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     fields: BTreeMap<&'a str, RenderedFieldDef<'a>>,
 }
@@ -1072,6 +1080,9 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     if let Some(required) = parse_routing_mapping(raw.routing.as_ref())? {
         mapping.routing_required = required;
     }
+    if let Some(flag) = disable_objects_flag(index_name, raw.disable_objects.as_ref())? {
+        mapping.disable_objects = flag;
+    }
     if let Some(raw_templates) = raw.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
     }
@@ -1132,6 +1143,9 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
     }
     if let Some(required) = parse_routing_mapping(body.routing.as_ref())? {
         mapping.routing_required = required;
+    }
+    if let Some(flag) = disable_objects_flag(index_name, body.disable_objects.as_ref())? {
+        mapping.disable_objects = flag;
     }
     if let Some(raw_templates) = body.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
@@ -1383,7 +1397,12 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
             );
             continue;
         }
-        properties.insert(name.as_str(), render_field_def(field));
+        render_properties(
+            std::iter::once((name, field)),
+            mapping.disable_objects,
+            "",
+            &mut properties,
+        );
     }
     let dynamic_templates = mapping
         .dynamic_templates
@@ -1418,9 +1437,31 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
         routing: mapping
             .routing_required
             .then_some(RenderedRouting { required: true }),
+        disable_objects: mapping.disable_objects.then_some(true),
         dynamic_templates,
         derived,
         properties,
+    }
+}
+
+/// Renders `subs` into `out`; with `flatten`, objects below become dotted leaf names.
+fn render_properties<'a>(
+    subs: impl IntoIterator<Item = (&'a String, &'a FieldMapping)>,
+    flatten: bool,
+    prefix: &str,
+    out: &mut BTreeMap<std::borrow::Cow<'a, str>, RenderedFieldDef<'a>>,
+) {
+    for (name, sub) in subs {
+        if flatten && sub.field_type == FieldType::Object && !sub.sub_fields.is_empty() {
+            render_properties(&sub.sub_fields, true, &format!("{prefix}{name}."), out);
+        } else if prefix.is_empty() {
+            out.insert(std::borrow::Cow::Borrowed(name.as_str()), render_field_def(sub));
+        } else {
+            out.insert(
+                std::borrow::Cow::Owned(format!("{prefix}{name}")),
+                render_field_def(sub),
+            );
+        }
     }
 }
 
@@ -1429,9 +1470,12 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
     let mut fields = BTreeMap::new();
 
     if matches!(field.field_type, FieldType::Object | FieldType::Nested) {
-        for (name, sub) in &field.sub_fields {
-            properties.insert(name.as_str(), render_field_def(sub));
-        }
+        render_properties(
+            &field.sub_fields,
+            field.disable_objects == Some(true),
+            "",
+            &mut properties,
+        );
         let emit_type = field.field_type == FieldType::Nested
             || field.enabled == Some(false)
             || field.sub_fields.is_empty();
@@ -1441,6 +1485,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             include_in_root: field.include_in_root == Some(true),
             dynamic: field.dynamic.map(|d| d.as_str()),
             enabled: field.enabled,
+            disable_objects: field.disable_objects,
             index: None,
             doc_values: None,
             max_shingle_size: None,
@@ -1557,6 +1602,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         include_in_root: false,
         dynamic: None,
         enabled: None,
+        disable_objects: None,
         index: (default_indexed && !field.indexed).then_some(false),
         doc_values: match field.field_type {
             FieldType::SearchAsYouType => Some(false),
@@ -1902,6 +1948,9 @@ fn build_field_mapping(
         }
         if let Some(meta) = raw.meta {
             field.meta = Some(meta);
+        }
+        if let Some(flag) = disable_objects_flag(index_name, raw.disable_objects.as_ref())? {
+            field.disable_objects = Some(flag);
         }
         // An `object` reads both flags and ignores them, like OpenSearch.
         let include_in_parent = nested_include_flag(
@@ -2331,6 +2380,23 @@ fn nested_include_flag(
     }
 }
 
+/// A boolean `disable_objects`: `true` and `false`, also as strings.
+fn disable_objects_flag(index_name: &str, value: Option<&RawParam>) -> QuorixResult<Option<bool>> {
+    match value {
+        None => Ok(None),
+        Some(RawParam::Bool(b)) => Ok(Some(*b)),
+        Some(RawParam::Str(s)) if s == "true" => Ok(Some(true)),
+        Some(RawParam::Str(s)) if s == "false" => Ok(Some(false)),
+        Some(other) => Err(mapper_err(
+            index_name,
+            format!(
+                "Failed to parse mapping [_doc]: Configuration error: Parameter [disable_objects] must be a boolean value (true or false), but got [{}]",
+                other.java_string()
+            ),
+        )),
+    }
+}
+
 /// A `flat_object` reads the `index` parameter only; anything else is named like OpenSearch does.
 fn reject_flat_object_parameters(
     index_name: &str,
@@ -2454,7 +2520,10 @@ fn resolve_field_type(
 ) -> QuorixResult<FieldType> {
     let Some(type_name) = raw.field_type.as_deref() else {
         if !is_multi_field
-            && (raw.properties.is_some() || raw.dynamic.is_some() || raw.enabled.is_some())
+            && (raw.properties.is_some()
+                || raw.dynamic.is_some()
+                || raw.enabled.is_some()
+                || raw.disable_objects.is_some())
         {
             return Ok(FieldType::Object);
         }
@@ -2538,6 +2607,17 @@ fn validate_field_parameters(
         ));
     }
 
+    if !matches!(field_type, FieldType::Object | FieldType::Nested)
+        && raw.disable_objects.is_some()
+    {
+        return Err(mapper_err(
+            index_name,
+            format!(
+                "unknown parameter [disable_objects] on mapper [{}] of type [{field_type}]",
+                full_path.rsplit('.').next().unwrap_or(full_path),
+            ),
+        ));
+    }
     if !matches!(field_type, FieldType::Object | FieldType::Nested) {
         for (param, value) in [
             ("include_in_parent", raw.include_in_parent.as_ref()),

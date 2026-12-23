@@ -392,6 +392,18 @@ pub struct TermVectorsRequest {
 // Helpers: flattening mapping fields, field capability flags, SAX helpers
 // ---------------------------------------------------------------------------------------------
 
+/// Whether `path` lies below an object that has `disable_objects` (or the mapping has it at the root).
+fn inside_disabled_objects(mapping: &quorix_common::IndexMapping, path: &str) -> bool {
+    if mapping.disable_objects {
+        return true;
+    }
+    path.match_indices('.').any(|(dot, _)| {
+        mapping
+            .get_field_path(&path[..dot])
+            .is_some_and(|f| f.disable_objects == Some(true))
+    })
+}
+
 fn collect_flat_fields<'a>(
     prefix: &str,
     fields: &'a BTreeMap<String, FieldMapping>,
@@ -1288,6 +1300,7 @@ impl SingleNodeEngine {
                     if let Some(pfm) = meta.mapping.get_field_path(parent)
                         && matches!(pfm.field_type, FieldType::Nested | FieldType::Object)
                         && sec.is_field_allowed(parent)
+                        && !inside_disabled_objects(&meta.mapping, parent)
                     {
                         let kind = if pfm.field_type == FieldType::Nested {
                             "nested"

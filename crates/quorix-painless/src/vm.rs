@@ -35,8 +35,9 @@ use crate::string_utf16::{PainlessString, utf16_len};
 use crate::value::{ChunkHandle, DefValue, ValueTag};
 use crate::vm_ctx::{DEFAULT_MAX_CALL_DEPTH, SCRIPT_OK, ScriptHelperVtable, ScriptVmCtx};
 
-/// Default fuel budget (loop back-edges / iterations) for one script execution.
-pub const DEFAULT_FUEL_LIMIT: i64 = 100_000;
+/// Default fuel budget (loop back-edges / iterations) for one script execution; the limit of a
+/// single loop in OpenSearch.
+pub const DEFAULT_FUEL_LIMIT: i64 = 1_000_000;
 /// Upper bound for a single `new arrays[size]` allocation request.
 pub const MAX_ARRAY_SIZE: usize = 1_000_000;
 
@@ -391,6 +392,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                     return Ok(value);
                 }
                 Err(err) => {
+                    self.arena
+                        .set_error_offset(chunk.positions.get(pc).copied());
                     self.handle_error(err)?;
                 }
             }

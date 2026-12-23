@@ -107,6 +107,7 @@ fn scripted_metric_runs_init_map_combine_reduce() {
         &spec,
         &[seg1, seg2],
         &SecurityContext::unrestricted(),
+        quorix_agg::AggContext::default(),
         fill_all(3),
     )
     .expect("scripted_metric");
@@ -236,6 +237,7 @@ fn script_value_source_on_sum_terms_and_histogram() {
         1,
         &[seg],
         &SecurityContext::unrestricted(),
+        quorix_agg::AggContext::default(),
         fill_all(4),
     )
     .expect("script histogram");

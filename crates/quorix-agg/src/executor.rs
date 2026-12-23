@@ -425,7 +425,7 @@ where
 {
     let _load_scope = crate::parallel::LoadScope::enter();
     let mut tracker = AggMemoryTracker::new(ctx.breaker());
-    let prepared = crate::value_source::prepare(tree, segments, sec, &mut tracker, &mut fill_mask)?;
+    let prepared = crate::value_source::prepare(tree, segments, sec, &mut tracker, ctx, &mut fill_mask)?;
     let (tree, segments) = match &prepared {
         Some(prepared) => (&prepared.tree, prepared.segments.as_slice()),
         None => (tree, segments),
@@ -458,6 +458,7 @@ where
                     script,
                     segments,
                     sec,
+                    ctx,
                     &mut fill_mask,
                 )?;
                 out.insert(name.clone(), AggResult::Metric(result));
@@ -510,6 +511,7 @@ where
                     fmt,
                     segments,
                     sec,
+                    ctx,
                     &mut fill_mask,
                 )?;
                 out.insert(name.clone(), AggResult::Metric(result));
@@ -519,6 +521,7 @@ where
                     sm_spec,
                     segments,
                     sec,
+                    ctx,
                     &mut fill_mask,
                 )?;
                 out.insert(
@@ -1149,6 +1152,7 @@ where
                     },
                     segments,
                     sec,
+                    ctx,
                     &mut fill_mask,
                 )?;
                 out.insert(name.clone(), AggResult::Terms(result));
@@ -1272,6 +1276,7 @@ where
                     hist_spec.min_doc_count,
                     segments,
                     sec,
+                    ctx,
                     &mut fill_mask,
                 )?;
                 out.insert(name.clone(), AggResult::Histogram(result));
