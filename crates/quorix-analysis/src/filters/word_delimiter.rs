@@ -502,78 +502,312 @@ impl TokenFilter for FlattenGraphFilter {
 
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         dst.clear();
-
-        // Collect all tokens with their logical input graph start/end positions.
-        struct GraphTok {
-            text: String,
-            start_utf16: u32,
-            end_utf16: u32,
-            input_start: u32,
-            input_end: u32,
-            kind: TokenKind,
-            is_keyword: bool,
-        }
-
-        let mut tokens = Vec::new();
-        let mut cur_pos: i64 = -1;
-        let mut max_end: u32 = 0;
-
-        for (tok, kw) in src.iter_tokens_with_keyword() {
-            cur_pos += i64::from(tok.pos_inc);
-            let start = cur_pos.max(0) as u32;
-            let end = start.saturating_add(tok.pos_len.max(1));
-            if end > max_end {
-                max_end = end;
-            }
-            tokens.push(GraphTok {
+        let tokens: Vec<FlatTok> = src
+            .iter_tokens_with_keyword()
+            .map(|(tok, kw)| FlatTok {
                 text: tok.text.to_owned(),
-                start_utf16: tok.start_utf16,
-                end_utf16: tok.end_utf16,
-                input_start: start,
-                input_end: end,
+                start: tok.start_utf16,
+                end: tok.end_utf16,
+                pos_inc: tok.pos_inc,
+                pos_len: tok.pos_len.max(1),
                 kind: tok.kind,
                 is_keyword: kw,
-            });
-        }
-
-        if tokens.is_empty() {
-            return;
-        }
-
-        // Map each input node to a flattened output position using non-decreasing order
-        // based on earliest arrival, keeping all edges that share an input start node
-        // stacked at the same flattened output position (`pos_inc = 0`).
-        let mut out_pos_map = BTreeMap::<u32, u32>::new();
-        let mut next_out_pos = 0u32;
-        for tok in &tokens {
-            out_pos_map.entry(tok.input_start).or_insert_with(|| {
-                let p = next_out_pos;
-                next_out_pos = next_out_pos.saturating_add(1);
-                p
-            });
-        }
-
-        // Emit tokens in order with `pos_len = 1` and strictly non-decreasing output positions.
-        let mut last_out_pos: Option<u32> = None;
-        for tok in &tokens {
-            let flat_pos = *out_pos_map.get(&tok.input_start).unwrap_or(&0);
-            let pos_inc = match last_out_pos {
-                None => flat_pos.saturating_add(1),
-                Some(prev) => flat_pos.saturating_sub(prev),
-            };
-            last_out_pos = Some(flat_pos.max(last_out_pos.unwrap_or(0)));
-            let _ = tok.input_end;
+            })
+            .collect();
+        for out in flatten_tokens(&tokens) {
             dst.push_token_with_keyword(
-                &tok.text,
-                tok.start_utf16,
-                tok.end_utf16,
-                pos_inc,
-                1,
-                tok.kind,
-                tok.is_keyword,
+                &out.text,
+                out.start,
+                out.end,
+                out.pos_inc,
+                out.pos_len,
+                out.kind,
+                out.is_keyword,
             );
         }
     }
+}
+
+struct FlatTok {
+    text: String,
+    start: u32,
+    end: u32,
+    pos_inc: u32,
+    pos_len: u32,
+    kind: TokenKind,
+    is_keyword: bool,
+}
+
+#[derive(Clone)]
+struct FlatIn {
+    tokens: Vec<usize>,
+    node: i64,
+    max_to: i64,
+    min_to: i64,
+    output_node: i64,
+    next_out: usize,
+}
+
+impl FlatIn {
+    fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            node: -1,
+            max_to: -1,
+            min_to: i64::MAX,
+            output_node: -1,
+            next_out: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FlatOut {
+    inputs: Vec<i64>,
+    node: i64,
+    next_out: usize,
+    start: i64,
+    end: i64,
+}
+
+impl FlatOut {
+    fn new() -> Self {
+        Self {
+            inputs: Vec::new(),
+            node: -1,
+            next_out: 0,
+            start: -1,
+            end: -1,
+        }
+    }
+}
+
+/// The graph flattening of Lucene's `FlattenGraphFilter`: every input node is mapped to an output
+/// node so that the stream has no more overlapping paths than its widest alternative, and the
+/// position increments, lengths and offsets are rewritten to match.
+struct Flattener<'a> {
+    toks: &'a [FlatTok],
+    input: Vec<FlatIn>,
+    output: Vec<FlatOut>,
+    input_from: i64,
+    output_from: i64,
+    last_output_from: i64,
+    last_start_offset: i64,
+    done: bool,
+    out: Vec<FlatTok>,
+}
+
+impl Flattener<'_> {
+    fn inp(&mut self, i: i64) -> &mut FlatIn {
+        let i = i.max(0) as usize;
+        if self.input.len() <= i {
+            self.input.resize(i + 1, FlatIn::new());
+        }
+        &mut self.input[i]
+    }
+
+    fn outp(&mut self, i: i64) -> &mut FlatOut {
+        let i = i.max(0) as usize;
+        if self.output.len() <= i {
+            self.output.resize(i + 1, FlatOut::new());
+        }
+        &mut self.output[i]
+    }
+
+    /// Highest output node looked up so far, `-1` when there is none.
+    fn max_pos(&self) -> i64 {
+        self.output.len() as i64 - 1
+    }
+
+    /// Moves past the output node `output_from` once all of its tokens are out.
+    fn free_before(&mut self) {
+        self.output_from += 1;
+    }
+
+    fn release_buffered(&mut self) -> bool {
+        while self.output_from < self.max_pos() {
+            let from = self.output_from;
+            if self.output[from as usize].inputs.is_empty() {
+                self.output_from += 1;
+                continue;
+            }
+            let mut max_to = -1_i64;
+            let inputs = self.output[from as usize].inputs.clone();
+            for id in &inputs {
+                max_to = max_to.max(self.inp(*id).max_to);
+            }
+            if !(max_to <= self.input_from || self.done) {
+                return false;
+            }
+            let next = self.output[from as usize].next_out;
+            let Some(&input_id) = inputs.get(next) else {
+                return false;
+            };
+            let no_tokens = self.inp(input_id).tokens.is_empty();
+            if self.done && no_tokens && from >= self.max_pos() {
+                return false;
+            }
+            if no_tokens {
+                if inputs.len() > 1 {
+                    self.output[from as usize].next_out += 1;
+                    if self.output[from as usize].next_out < inputs.len() {
+                        continue;
+                    }
+                }
+                self.free_before();
+                continue;
+            }
+            let (tok_idx, node) = {
+                let node = self.inp(input_id);
+                (node.tokens[node.next_out], node.node)
+            };
+            let tok = &self.toks[tok_idx];
+            let to_id = node + i64::from(tok.pos_len);
+            let to_output = self.inp(to_id).output_node;
+            let start_offset = self.last_start_offset.max(self.output[from as usize].start);
+            let end_node_end = self.outp(to_output).end;
+            let end_offset = start_offset.max(end_node_end);
+            let tok = &self.toks[tok_idx];
+            self.out.push(FlatTok {
+                text: tok.text.clone(),
+                start: start_offset.max(0) as u32,
+                end: end_offset.max(0) as u32,
+                pos_inc: (from - self.last_output_from).max(0) as u32,
+                pos_len: (to_output - from).max(1) as u32,
+                kind: tok.kind,
+                is_keyword: tok.is_keyword,
+            });
+            self.last_output_from = from;
+            self.last_start_offset = start_offset;
+            let node = self.inp(input_id);
+            node.next_out += 1;
+            let finished = node.next_out == node.tokens.len();
+            if finished {
+                self.output[from as usize].next_out += 1;
+                if self.output[from as usize].next_out == inputs.len() {
+                    self.free_before();
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn recover_from_hole(&mut self, start_offset: i64, pos_inc: i64) -> i64 {
+        let from = self.input_from;
+        self.inp(from).node = from;
+        let previous = from - pos_inc;
+        let out_index = if previous >= 0 {
+            let min_to = self.inp(previous).min_to;
+            if min_to < from {
+                self.inp(min_to).output_node + 1
+            } else {
+                self.max_pos()
+            }
+        } else {
+            self.max_pos() + 1
+        };
+        self.inp(from).output_node = out_index;
+        let out = self.outp(out_index);
+        if out.node == -1 {
+            out.node = out_index;
+            out.start = start_offset;
+        } else {
+            out.start = start_offset.max(out.start);
+        }
+        out.inputs.push(from);
+        out_index
+    }
+
+    fn run(mut self) -> Vec<FlatTok> {
+        self.inp(0).node = 0;
+        self.inp(0).output_node = 0;
+        self.outp(0).node = 0;
+        self.outp(0).inputs.push(0);
+        self.outp(0).start = 0;
+        let mut next_token = 0usize;
+        loop {
+            if self.release_buffered() {
+                continue;
+            }
+            if self.done {
+                break;
+            }
+            let Some(tok) = self.toks.get(next_token) else {
+                self.done = true;
+                continue;
+            };
+            let idx = next_token;
+            next_token += 1;
+            let pos_inc = i64::from(tok.pos_inc);
+            let start_offset = i64::from(tok.start);
+            let end_offset = i64::from(tok.end);
+            let input_to = {
+                self.input_from += pos_inc;
+                self.input_from + i64::from(tok.pos_len)
+            };
+            let from = self.input_from;
+            let src_node = self.inp(from).node;
+            if src_node == -1 {
+                self.recover_from_hole(start_offset, pos_inc);
+            } else {
+                let src_out = self.inp(from).output_node;
+                let prev_out = self.inp(from - pos_inc).output_node;
+                let prev_min_to = self.inp(from - pos_inc).min_to;
+                let mut cur_out = src_out;
+                if pos_inc > 1 && src_out - prev_out <= 1 && prev_min_to != from {
+                    self.outp(src_out).inputs.retain(|n| *n != from);
+                    self.inp(from).output_node = -1;
+                    let prev_end = self.outp(src_out).end;
+                    cur_out = self.recover_from_hole(start_offset, pos_inc);
+                    self.outp(cur_out).end = prev_end;
+                }
+                let out = self.outp(cur_out);
+                if out.start == -1 || start_offset > out.start {
+                    out.start = start_offset.max(out.start);
+                }
+            }
+            let src = self.inp(from);
+            src.tokens.push(idx);
+            src.max_to = src.max_to.max(input_to);
+            src.min_to = src.min_to.min(input_to);
+            let src_output = src.output_node;
+            let dest = self.inp(input_to);
+            if dest.node == -1 {
+                dest.node = input_to;
+            }
+            let dest_output = dest.output_node;
+            let output_end = src_output + 1;
+            if output_end > dest_output {
+                if dest_output != -1 {
+                    self.outp(dest_output).inputs.retain(|n| *n != input_to);
+                }
+                self.outp(output_end).inputs.push(input_to);
+                self.inp(input_to).output_node = output_end;
+            }
+            let dest_out = self.inp(input_to).output_node;
+            let out_dest = self.outp(dest_out);
+            if out_dest.end == -1 || end_offset < out_dest.end {
+                out_dest.end = end_offset;
+            }
+        }
+        self.out
+    }
+}
+
+fn flatten_tokens(toks: &[FlatTok]) -> Vec<FlatTok> {
+    Flattener {
+        toks,
+        input: Vec::new(),
+        output: Vec::new(),
+        input_from: -1,
+        output_from: 0,
+        last_output_from: -1,
+        last_start_offset: 0,
+        done: false,
+        out: Vec::new(),
+    }
+    .run()
 }
 
 #[cfg(test)]

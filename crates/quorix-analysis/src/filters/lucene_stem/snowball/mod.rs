@@ -113,17 +113,6 @@ impl Program {
         true
     }
 
-    pub fn out_grouping_b(&mut self, s: &[u8], min: u32, max: u32) -> bool {
-        if self.cursor <= self.limit_backward {
-            return false;
-        }
-        if Self::in_set(s, self.at(self.cursor - 1), min, max) {
-            return false;
-        }
-        self.cursor -= 1;
-        true
-    }
-
     pub fn eq_s(&mut self, s: &str) -> bool {
         let s: Vec<char> = s.chars().collect();
         let n = s.len() as i32;
@@ -136,22 +125,6 @@ impl Program {
             }
         }
         self.cursor += n;
-        true
-    }
-
-    pub fn eq_s_b(&mut self, s: &str) -> bool {
-        let s: Vec<char> = s.chars().collect();
-        let n = s.len() as i32;
-        if self.cursor - self.limit_backward < n {
-            return false;
-        }
-        let from = (self.cursor - n) as usize;
-        for (i, ch) in s.iter().enumerate() {
-            if self.current[from + i] != *ch {
-                return false;
-            }
-        }
-        self.cursor -= n;
         true
     }
 
@@ -279,15 +252,5 @@ impl Program {
 
     pub fn slice_del(&mut self) {
         self.slice_from("");
-    }
-
-    pub fn insert(&mut self, c_bra: i32, c_ket: i32, s: &str) {
-        let adjustment = self.replace_s(c_bra, c_ket, s);
-        if c_bra <= self.bra {
-            self.bra += adjustment;
-        }
-        if c_bra <= self.ket {
-            self.ket += adjustment;
-        }
     }
 }

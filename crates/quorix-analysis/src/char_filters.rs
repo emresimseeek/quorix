@@ -500,14 +500,14 @@ impl MappingCharFilter {
         S: AsRef<str>,
     {
         let mut pairs = Vec::new();
-        for rule in raw_rules {
+        for (line, rule) in raw_rules.into_iter().enumerate() {
             let text = rule.as_ref();
             if text.starts_with('#') && !text.contains("=>") {
                 continue;
             }
             let Some((raw_key, raw_val)) = text.split_once("=>") else {
                 return Err(QuorixError::IllegalArgument {
-                    reason: format!("invalid mapping rule [{text}]: expected 'key => value'"),
+                    reason: format!("Line [{}]: Invalid mapping rule : [{text}]", line + 1),
                 });
             };
             let key = unescape_rule(raw_key.trim());

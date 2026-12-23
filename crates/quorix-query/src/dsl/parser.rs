@@ -3797,6 +3797,7 @@ impl<'de> QueryParser<'de> {
                 Ok(())
             }
             "auto_generate_synonyms_phrase_query" => this.parse_bool_value().map(drop),
+            "cutoff_frequency" => this.parse_string_or_scalar_as_string().map(drop),
             "analyzer" => {
                 analyzer = Some(this.read_string()?);
                 Ok(())

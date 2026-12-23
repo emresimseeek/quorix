@@ -1394,7 +1394,7 @@ fn collect_plan_stats(
             cache_term_stat(&q.field, term.as_bytes(), shard_stats, cache)?;
         }
         Query::Match(q) => {
-            let analyzer_name = resolve_analyzer_name(q, segments, sec);
+            let analyzer_name = resolve_analyzer_name(q, segments, sec, analyzers);
             let tokens = analyze_query_text(analyzers, &analyzer_name, &q.query)?;
             for tok in tokens {
                 cache_term_stat_of(
@@ -9066,6 +9066,7 @@ fn resolve_analyzer_name(
     q: &MatchQuery,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
 ) -> String {
     if let Some(name) = &q.analyzer {
         return name.clone();
@@ -9075,10 +9076,10 @@ fn resolve_analyzer_name(
             && let Some(info) = seg.field_info(fid, sec)
             && let Some(name) = &info.analyzer
         {
-            return name.clone();
+            return analyzers.search_name_for(name).to_owned();
         }
     }
-    "standard".to_owned()
+    analyzers.default_search_name().to_owned()
 }
 
 fn analyze_query_tokens_with_pos(
@@ -10550,7 +10551,7 @@ fn single_token(
     if q.minimum_should_match.is_some() {
         return Ok(None);
     }
-    let name = resolve_analyzer_name(q, segments, sec);
+    let name = resolve_analyzer_name(q, segments, sec, analyzers);
     let toks = analyze_query_text(analyzers, &name, &q.query)?;
     let Some(first) = toks.first() else {
         return Ok(None);
@@ -10594,7 +10595,7 @@ fn flatten_match_tokens(
     if q.fuzzy.is_some() {
         return None;
     }
-    let name = resolve_analyzer_name(q, segments, sec);
+    let name = resolve_analyzer_name(q, segments, sec, analyzers);
     let toks = analyze_query_tokens_with_pos(analyzers, &name, &q.query).ok()?;
     if toks.is_empty() || toks.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0) {
         return None;
@@ -10621,8 +10622,8 @@ fn flatten_match_tokens(
         let seg_name = q
             .analyzer
             .as_deref()
-            .or(info.analyzer.as_deref())
-            .unwrap_or("standard");
+            .or(info.analyzer.as_deref().map(|n| analyzers.search_name_for(n)))
+            .unwrap_or_else(|| analyzers.default_search_name());
         if seg_name != name
             || is_constant_score_field_type(&info.field_type)
             || seg.term_dict(fid, sec).is_none()
@@ -10655,7 +10656,7 @@ fn plan_disjunction(
             if q.operator != MatchOperator::Or {
                 return Ok(None);
             }
-            let name = resolve_analyzer_name(q, segments, sec);
+            let name = resolve_analyzer_name(q, segments, sec, analyzers);
             let toks_with_pos = analyze_query_tokens_with_pos(analyzers, &name, &q.query)?;
             // Synonym expansions (`pos_inc == 0`) must route through `eval_match_window`
             // so they are scored as a blended Lucene `SynonymQuery` rather than summed as
@@ -10699,8 +10700,9 @@ fn plan_disjunction(
                         .or_else(|| {
                             seg.field_info(fid, sec)
                                 .and_then(|fi| fi.analyzer.as_deref())
+                                .map(|n| analyzers.search_name_for(n))
                         })
-                        .unwrap_or("standard");
+                        .unwrap_or_else(|| analyzers.default_search_name());
                     if seg_name != name {
                         return Ok(None);
                     }

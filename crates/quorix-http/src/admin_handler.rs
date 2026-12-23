@@ -1853,7 +1853,14 @@ impl<F> AdminHttpHandler<F> {
         write_u64(&mut out, stats.docs_count);
         out.extend_from_slice(b",\"deleted\":0},\"store\":{\"size_in_bytes\":");
         write_u64(&mut out, stats.store_size_bytes);
-        out.extend_from_slice(b",\"reserved_in_bytes\":0}},\"nodes\":{\"count\":{\"total\":1,\"coordinating_only\":0,\"data\":1,\"ingest\":1,\"master\":1,\"cluster_manager\":1},\"versions\":[");
+        out.extend_from_slice(b",\"reserved_in_bytes\":0},\"analysis\":");
+        let analysis = blocking({
+            let engine = Arc::clone(&self.engine);
+            move || Ok(engine.analysis_stats_json())
+        })
+        .await?;
+        out.extend_from_slice(analysis.to_string().as_bytes());
+        out.extend_from_slice(b"},\"nodes\":{\"count\":{\"total\":1,\"coordinating_only\":0,\"data\":1,\"ingest\":1,\"master\":1,\"cluster_manager\":1},\"versions\":[");
         write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
         out.extend_from_slice(b"],\"os\":{\"available_processors\":");
         let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -2025,6 +2032,27 @@ impl<F> AdminHttpHandler<F> {
                     out.extend_from_slice(b"],\"has_native_controller\":");
                     write_bool(&mut out, plugin.has_native_controller);
                     out.push(b'}');
+                }
+                out.push(b']');
+            }
+            if want_metric(metrics.as_ref(), "plugins") {
+                out.extend_from_slice(b",\"modules\":[");
+                for (i, (name, classname)) in crate::node_modules::NODE_MODULES.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.push(b'{');
+                    write_key(&mut out, "name");
+                    write_json_str(&mut out, name);
+                    out.extend_from_slice(b",\"version\":");
+                    write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
+                    out.extend_from_slice(b",\"opensearch_version\":");
+                    write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
+                    out.extend_from_slice(b",\"java_version\":\"21\",\"description\":");
+                    write_json_str(&mut out, name);
+                    out.extend_from_slice(b",\"classname\":");
+                    write_json_str(&mut out, classname);
+                    out.extend_from_slice(b",\"custom_foldername\":\"\",\"extended_plugins\":[],\"has_native_controller\":false}");
                 }
                 out.push(b']');
             }
