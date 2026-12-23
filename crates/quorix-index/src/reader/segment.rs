@@ -42,11 +42,11 @@ use crate::merge::LiveDocs;
 use crate::norms_positions::{NormsReader, PositionsSectionReader, decode_positions_bytes};
 use crate::postings::PostingsSectionReader;
 use crate::qseg::{FieldBm25Stats, FieldInfoEntry, FieldInfosProto, QsegReader, SectionKind};
-use crate::reader::seq_no_column::{SEQ_NO_FIELD_ID, SeqNoColumn};
 use crate::reader::scoped::{
     ScopedBkdNdReader, ScopedBkdReader, ScopedDocValues, ScopedIdIndex, ScopedPositions,
     ScopedPostings, ScopedStarTree, ScopedTermDict, ScopedVectorReader,
 };
+use crate::reader::seq_no_column::{SEQ_NO_FIELD_ID, SeqNoColumn};
 use crate::star_tree::StarTreeReader;
 use crate::stored_fields::format::{
     BLOCK_INDEX_ENTRY_LEN, BlockIndexEntry, DEFAULT_MAX_UNCOMPRESSED_BLOCK_BYTES, DecodedBlock,

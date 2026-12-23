@@ -703,9 +703,14 @@ fn read_zone(zone: Zone, input: &[u8], pos: usize) -> Option<(ReadZone, usize)> 
             }
             let sign = if after[0] == b'-' { -1 } else { 1 };
             let digits = |at: usize| -> Option<(i64, usize)> {
-                let two = input.get(at..at + 2).filter(|d| d.iter().all(u8::is_ascii_digit));
+                let two = input
+                    .get(at..at + 2)
+                    .filter(|d| d.iter().all(u8::is_ascii_digit));
                 if let Some(two) = two {
-                    return Some((i64::from(two[0] - b'0') * 10 + i64::from(two[1] - b'0'), at + 2));
+                    return Some((
+                        i64::from(two[0] - b'0') * 10 + i64::from(two[1] - b'0'),
+                        at + 2,
+                    ));
                 }
                 if full {
                     return None;
@@ -716,7 +721,9 @@ fn read_zone(zone: Zone, input: &[u8], pos: usize) -> Option<(ReadZone, usize)> 
             let (hours, mut end) = digits(start + 1)?;
             let mut minutes = 0;
             if input.get(end) == Some(&b':') {
-                let m = input.get(end + 1..end + 3).filter(|d| d.iter().all(u8::is_ascii_digit))?;
+                let m = input
+                    .get(end + 1..end + 3)
+                    .filter(|d| d.iter().all(u8::is_ascii_digit))?;
                 minutes = i64::from(m[0] - b'0') * 10 + i64::from(m[1] - b'0');
                 end += 3;
             } else if full {
@@ -884,7 +891,8 @@ impl Fields {
             let seconds = i128::from(hour.unwrap_or(hour_default)) * 3_600
                 + i128::from(self.minute.unwrap_or(minute_default)) * 60
                 + i128::from(self.second.unwrap_or(minute_default));
-            let local = day_ns + seconds * NS_PER_SECOND + i128::from(self.nanos.unwrap_or(nanos_default));
+            let local =
+                day_ns + seconds * NS_PER_SECOND + i128::from(self.nanos.unwrap_or(nanos_default));
             let offset_ms = match &self.region {
                 Some(tz) => region_offset_ms(tz, local)?,
                 None => self.offset_ms,
@@ -1160,7 +1168,10 @@ mod zone_tests {
             ("2021-07-03 10:11 America/New_York", 1_625_321_460_000),
             ("2021-02-03 10:11 Europe/Istanbul", 1_612_336_260_000),
             ("2021-02-03 10:11 Asia/Kolkata", 1_612_327_260_000),
-            ("2021-07-03 10:11 America/Argentina/Buenos_Aires", 1_625_317_860_000),
+            (
+                "2021-07-03 10:11 America/Argentina/Buenos_Aires",
+                1_625_317_860_000,
+            ),
             // The hour that does not exist moves on, the one that exists twice is the earlier.
             ("2021-03-14 02:30 America/New_York", 1_615_707_000_000),
             ("2021-11-07 01:30 America/New_York", 1_636_263_000_000),
@@ -1189,7 +1200,10 @@ mod zone_tests {
             millis("2021-07-03 10:11 America/New_York", "yyyy-MM-dd HH:mm VV"),
             Some(1_625_321_460_000)
         );
-        assert_eq!(millis("2021-07-03 10:11 +0300", "yyyy-MM-dd HH:mm VV"), None);
+        assert_eq!(
+            millis("2021-07-03 10:11 +0300", "yyyy-MM-dd HH:mm VV"),
+            None
+        );
     }
 
     #[test]
@@ -1220,7 +1234,10 @@ mod zone_tests {
                 millis("2021-02-03 10:11 GMT+03:00", format),
                 Some(1_612_336_260_000)
             );
-            assert_eq!(millis("2021-02-03 10:11 GMT", format), Some(1_612_347_060_000));
+            assert_eq!(
+                millis("2021-02-03 10:11 GMT", format),
+                Some(1_612_347_060_000)
+            );
             assert_eq!(millis("2021-02-03 10:11 GMT+3", format), None);
             assert_eq!(millis("2021-02-03 10:11 GMT-5", format), None);
         }
@@ -1247,7 +1264,12 @@ mod zone_tests {
             (&new_york, summer, "Z", "-0400"),
             (&lord_howe, winter, "z", "GMT+11:00"),
             (&lord_howe, summer, "z", "GMT+10:30"),
-            (&istanbul, winter, "VV zzzz", "Europe/Istanbul Istanbul (+0)"),
+            (
+                &istanbul,
+                winter,
+                "VV zzzz",
+                "Europe/Istanbul Istanbul (+0)",
+            ),
             (&TimeZone::UTC, winter, "VV", "UTC"),
             (&TimeZone::UTC, winter, "z", "UTC"),
             (&TimeZone::UTC, winter, "zzzz", "GMT"),
