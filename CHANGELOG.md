@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `histogram` and `date_histogram` ignored an `order` by a sub-aggregation, and every `order` when their indices live on
+  different nodes. Both are now sorted by it, and a path that leads to no number is an error
+  ([#39](https://github.com/emresimseeek/quorix/issues/39)).
 - A copy of an index that had just been recovered could answer searches without documents that other nodes already
   showed, until its next refresh. No document was lost. A copy is now refreshed before it answers.
 

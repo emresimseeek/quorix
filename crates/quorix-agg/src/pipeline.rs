@@ -440,6 +440,22 @@ pub(crate) fn const_bucket_views_of(
     const_bucket_views(result).map(|views| views.into_iter().map(|b| b.sub_aggs).collect())
 }
 
+/// Count and sub-aggregations of a single-bucket result, `None` for other results.
+pub(crate) fn single_bucket_of(result: &AggResult) -> Option<(u64, &BTreeMap<String, AggResult>)> {
+    match result {
+        AggResult::Filter(res)
+        | AggResult::Missing(res)
+        | AggResult::Global(res)
+        | AggResult::Sampler(res)
+        | AggResult::DiversifiedSampler(res)
+        | AggResult::Nested(res)
+        | AggResult::ReverseNested(res)
+        | AggResult::Children(res)
+        | AggResult::Parent(res) => Some((res.doc_count, &res.sub_aggs)),
+        _ => None,
+    }
+}
+
 fn const_bucket_views(result: &AggResult) -> Option<Vec<ConstBucketView<'_>>> {
     match result {
         AggResult::Terms(TermsResult { buckets, .. }) => Some(

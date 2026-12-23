@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 const DEFAULT_SIZE: usize = 10;
 /// What a sort value that is not there counts as.
 static NULL: Value = Value::Null;
+/// Aggregations whose buckets come in the order that the request asks for.
+const HISTOGRAMS: [&str; 2] = ["histogram", "date_histogram"];
 /// Default cap of the total of hits.
 const DEFAULT_TOTAL_CAP: u64 = 10_000;
 
@@ -438,7 +440,7 @@ fn sub_spec(def: &Value) -> Value {
 }
 
 /// The request with every `avg` asked as `stats`, which can be added up; `merge_aggs` turns
-/// the answer back into an average.
+/// the answer back into an average. The order of a histogram names the `avg` of the `stats`.
 pub(super) fn avg_as_stats(spec: &mut Value) {
     let Some(map) = spec.as_object_mut() else {
         return;
@@ -447,6 +449,14 @@ pub(super) fn avg_as_stats(spec: &mut Value) {
         let Some(object) = def.as_object_mut() else {
             continue;
         };
+        let subs = object.get("aggs").or_else(|| object.get("aggregations"));
+        if let Some(subs) = subs.cloned() {
+            for kind in HISTOGRAMS {
+                if let Some(order) = object.get_mut(kind).and_then(|o| o.get_mut("order")) {
+                    order_by_stats(order, &subs);
+                }
+            }
+        }
         if let Some(options) = object.remove("avg") {
             object.insert("stats".to_owned(), options);
         }
@@ -456,6 +466,112 @@ pub(super) fn avg_as_stats(spec: &mut Value) {
             }
         }
     }
+}
+
+/// Rewrites the paths of `order` that end at an `avg` of `subs`.
+fn order_by_stats(order: &mut Value, subs: &Value) {
+    if let Value::Array(list) = order {
+        for entry in list {
+            order_by_stats(entry, subs);
+        }
+        return;
+    }
+    let Some(criteria) = order.as_object_mut() else {
+        return;
+    };
+    *criteria = std::mem::take(criteria)
+        .into_iter()
+        .map(|(path, dir)| {
+            let (parents, last) = path.rsplit_once('>').unwrap_or(("", &path));
+            let (name, key) = last_step(last);
+            let mut subs = subs.clone();
+            for parent in parents.split('>').filter(|p| !p.is_empty()) {
+                subs = subs.get(parent.trim()).map_or(Value::Null, sub_spec);
+            }
+            let is_avg = subs.get(name).and_then(agg_type) == Some("avg");
+            let path = match (is_avg, key, parents) {
+                (true, None | Some("value"), "") => format!("{name}.avg"),
+                (true, None | Some("value"), _) => format!("{parents}>{name}.avg"),
+                _ => path,
+            };
+            (path, dir)
+        })
+        .collect();
+}
+
+/// Name and value of the last step of an order path: `s`, `s.max` or `s[max]`.
+fn last_step(step: &str) -> (&str, Option<&str>) {
+    let step = step.trim();
+    if let Some((name, key)) = step.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+        return (name, Some(key));
+    }
+    step.rsplit_once('.')
+        .map_or((step, None), |(name, key)| (name, Some(key)))
+}
+
+/// The number that an order path names in a merged bucket; not a number when there is none.
+fn path_value(bucket: &Value, subs: &Value, path: &str) -> f64 {
+    if let Some((parent, rest)) = path.split_once('>') {
+        let parent = parent.trim();
+        return match (bucket.get(parent), subs.get(parent)) {
+            (Some(below), Some(def)) => path_value(below, &sub_spec(def), rest),
+            _ => f64::NAN,
+        };
+    }
+    let (name, key) = last_step(path);
+    let kind = subs.get(name).and_then(agg_type);
+    let field = match kind {
+        Some("filter" | "global" | "missing") => "doc_count",
+        _ => key.unwrap_or("value"),
+    };
+    let value = bucket.get(name).and_then(|result| result.get(field));
+    value.and_then(Value::as_f64).unwrap_or_else(|| {
+        match if field == "value" { kind } else { Some(field) } {
+            Some("min") => f64::INFINITY,
+            Some("max") => f64::NEG_INFINITY,
+            _ => f64::NAN,
+        }
+    })
+}
+
+/// Sorts merged histogram buckets by the `order` of the request, equal ones by their key.
+fn sort_histogram(buckets: &mut [(String, Value)], order: Option<&Value>, subs: &Value) {
+    let criteria: Vec<(&str, bool)> = match order {
+        Some(Value::Array(list)) => list.iter().collect(),
+        other => other.into_iter().collect::<Vec<_>>(),
+    }
+    .into_iter()
+    .filter_map(Value::as_object)
+    .flatten()
+    .map(|(path, dir)| {
+        let descending = dir.as_str().is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+        (path.as_str(), descending)
+    })
+    .collect();
+    buckets.sort_by(|(_, a), (_, b)| {
+        let by_key = compare_values(a.get("key").unwrap_or(&NULL), b.get("key").unwrap_or(&NULL));
+        for (path, descending) in &criteria {
+            let ord = match *path {
+                "_count" => count_of(a, "doc_count").cmp(&count_of(b, "doc_count")),
+                "_key" | "_term" | "_time" => by_key,
+                path => {
+                    let (x, y) = (path_value(a, subs, path), path_value(b, subs, path));
+                    // What is not a number comes last in both directions.
+                    if x.is_nan() || y.is_nan() {
+                        match x.is_nan().cmp(&y.is_nan()) {
+                            Ordering::Equal => continue,
+                            ord => return ord,
+                        }
+                    }
+                    x.total_cmp(&y)
+                }
+            };
+            if ord != Ordering::Equal {
+                return if *descending { ord.reverse() } else { ord };
+            }
+        }
+        by_key
+    });
 }
 
 fn number_value(x: f64) -> Value {
@@ -609,10 +725,9 @@ fn buckets_shape(first: &Value, merged: Vec<(String, Value)>) -> Value {
 
 fn merge_keyed(kind: &str, def: &Value, parts: &[&Value]) -> Result<Value, String> {
     let mut merged = merge_buckets(def, parts)?;
-    if matches!(kind, "histogram" | "date_histogram") {
-        merged.sort_by(|(_, a), (_, b)| {
-            compare_values(a.get("key").unwrap_or(&NULL), b.get("key").unwrap_or(&NULL))
-        });
+    if HISTOGRAMS.contains(&kind) {
+        let order = def.get(kind).and_then(|options| options.get("order"));
+        sort_histogram(&mut merged, order, &sub_spec(def));
     }
     let mut out = parts[0].clone();
     if let Some(object) = out.as_object_mut() {
@@ -803,6 +918,59 @@ mod tests {
         assert_eq!(merged["avg_n"]["value"], 3.0);
         assert_eq!(merged["lo"]["value"], 2.0);
         assert_eq!(merged["hits"]["value"], 4);
+    }
+
+    #[test]
+    fn histograms_of_several_nodes_keep_the_order_of_the_request() {
+        let spec = |order: Value| {
+            json!({"h": {"histogram": {"field": "x", "interval": 1, "order": order}, "aggs": {
+                "a": {"avg": {"field": "n"}}, "hi": {"max": {"field": "n"}},
+                "f": {"filter": {"match_all": {}}, "aggs": {"s": {"sum": {"field": "n"}}}}}}})
+        };
+        let bucket = |key: f64, count: u64, sum: f64, max: Option<f64>| {
+            json!({"key": key, "doc_count": count, "hi": {"value": max},
+                "a": {"count": count, "min": null, "max": max, "avg": null, "sum": sum},
+                "f": {"doc_count": count, "s": {"value": sum}}})
+        };
+        // Together: key 1 has 3 documents with the sum 12, key 2 has 2 with 20, key 3 has none
+        // and key 4 has 1 with 3.
+        let one = json!({"h": {"buckets": [bucket(1.0, 1, 2.0, Some(2.0)),
+            bucket(2.0, 2, 20.0, Some(15.0)), bucket(3.0, 0, 0.0, None)]}});
+        let two = json!({"h": {"buckets": [bucket(1.0, 2, 10.0, Some(9.0)),
+            bucket(4.0, 1, 3.0, Some(3.0))]}});
+        for (order, keys) in [
+            (json!({"_key": "desc"}), [4.0, 3.0, 2.0, 1.0]),
+            (json!({"_count": "desc"}), [1.0, 2.0, 4.0, 3.0]),
+            (json!({"a": "desc"}), [2.0, 1.0, 4.0, 3.0]),
+            (json!({"a.value": "asc"}), [4.0, 1.0, 2.0, 3.0]),
+            (json!({"hi": "asc"}), [3.0, 4.0, 1.0, 2.0]),
+            (json!({"f>s": "desc"}), [2.0, 1.0, 4.0, 3.0]),
+            (json!({"f": "asc"}), [3.0, 4.0, 2.0, 1.0]),
+            (
+                json!([{"f.doc_count": "desc"}, {"_key": "desc"}]),
+                [1.0, 2.0, 4.0, 3.0],
+            ),
+        ] {
+            let merged = merge_aggs(&spec(order.clone()), &[&one, &two]).expect("merged");
+            let found: Vec<f64> = merged["h"]["buckets"]
+                .as_array()
+                .expect("buckets")
+                .iter()
+                .filter_map(|b| b["key"].as_f64())
+                .collect();
+            assert_eq!(found, keys, "{order}");
+        }
+
+        for (order, sent) in [
+            (json!({"a": "desc"}), json!({"a.avg": "desc"})),
+            (json!([{"a[value]": "asc"}]), json!([{"a.avg": "asc"}])),
+            (json!({"hi": "asc"}), json!({"hi": "asc"})),
+            (json!({"nope": "asc"}), json!({"nope": "asc"})),
+        ] {
+            let mut node_spec = spec(order);
+            avg_as_stats(&mut node_spec);
+            assert_eq!(node_spec["h"]["histogram"]["order"], sent);
+        }
     }
 
     #[test]

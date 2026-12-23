@@ -420,3 +420,140 @@ async fn dynamic_nested_fields_respect_their_limit() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     n.shutdown().await;
 }
+
+/// Months 1 to 5 of two indices. The sums of `n` are 5, 2, 0, 9 and 0: nothing is in month 3 and
+/// the document of month 5 has no `n`.
+async fn months(n: &Node) {
+    let mapping = json!({"mappings": {"properties": {"d": {"type": "date"},
+        "x": {"type": "integer"}, "n": {"type": "integer"}}}});
+    for (index, docs) in [
+        ("h1", vec![(1, Some(5)), (2, Some(2)), (4, Some(4))]),
+        ("h2", vec![(4, Some(5)), (5, None)]),
+    ] {
+        put(n, index, mapping.clone()).await;
+        let docs: Vec<(String, String)> = docs
+            .into_iter()
+            .map(|(month, value)| {
+                let mut doc = json!({"d": format!("2024-{month:02}-10"), "x": month});
+                if let Some(value) = value {
+                    doc["n"] = json!(value);
+                }
+                (month.to_string(), doc.to_string())
+            })
+            .collect();
+        bulk(n, index, &docs).await;
+    }
+}
+
+fn ordered_histogram(kind: &str, order: &Value) -> Value {
+    let mut options = match kind {
+        "histogram" => json!({"field": "x", "interval": 1}),
+        _ => json!({"field": "d", "calendar_interval": "month"}),
+    };
+    options["order"] = order.clone();
+    json!({"size": 0, "aggs": {"h": {kind: options, "aggs": {
+        "s": {"sum": {"field": "n"}},
+        "a": {"avg": {"field": "n"}},
+        "lo": {"min": {"field": "n"}},
+        "st": {"stats": {"field": "n"}},
+        "es": {"extended_stats": {"field": "n"}},
+        "p": {"percentiles": {"field": "n", "percents": [50]}},
+        "big": {"filter": {"range": {"n": {"gte": 4}}}, "aggs": {"s": {"sum": {"field": "n"}}}},
+        "t": {"terms": {"field": "n"}},
+        "c": {"cumulative_sum": {"buckets_path": "s"}}
+    }}}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn histograms_are_ordered_by_a_sub_aggregation() {
+    let n = node().await;
+    months(&n).await;
+    for kind in ["histogram", "date_histogram"] {
+        for (order, expected) in [
+            (json!({"s": "desc"}), [4, 1, 2, 3, 5]),
+            (json!({"s": "asc"}), [3, 5, 2, 1, 4]),
+            (json!({"st.max": "desc"}), [1, 4, 2, 3, 5]),
+            // Without a value the maximum is minus infinity, the minimum infinity and the average
+            // not a number, which comes last in both directions.
+            (json!({"st.max": "asc"}), [3, 5, 2, 1, 4]),
+            (json!({"lo": "desc"}), [3, 5, 1, 4, 2]),
+            (json!({"a": "asc"}), [2, 4, 1, 3, 5]),
+            (json!({"a.value": "desc"}), [1, 4, 2, 3, 5]),
+            (json!({"es.sum_of_squares": "desc"}), [4, 1, 2, 3, 5]),
+            (json!({"p[50]": "desc"}), [1, 4, 2, 3, 5]),
+            (json!({"big>s": "desc"}), [4, 1, 2, 3, 5]),
+            (json!({"big": "asc"}), [2, 3, 5, 1, 4]),
+            (
+                json!([{"st.count": "desc"}, {"_key": "desc"}]),
+                [4, 2, 1, 5, 3],
+            ),
+            (json!({"_count": "desc"}), [4, 1, 2, 5, 3]),
+            (json!({"_key": "desc"}), [5, 4, 3, 2, 1]),
+        ] {
+            let (status, v) = search(&n, "h1,h2", ordered_histogram(kind, &order)).await;
+            assert_eq!(status, StatusCode::OK, "{kind} {order}: {v}");
+            let found: Vec<i64> = v["aggregations"]["h"]["buckets"]
+                .as_array()
+                .expect("buckets")
+                .iter()
+                .map(|bucket| match bucket["key_as_string"].as_str() {
+                    Some(date) => date[5..7].parse().expect("month"),
+                    None => bucket["key"].as_f64().expect("key") as i64,
+                })
+                .collect();
+            assert_eq!(found, expected, "{kind} {order}");
+        }
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_path_of_a_histogram_must_lead_to_a_number() {
+    let missing = |path: &str| {
+        format!(
+            "The provided aggregation [{path}] either does not exist, or is a pipeline aggregation and cannot be used to sort the buckets."
+        )
+    };
+    let not_sortable = "Buckets can only be sorted on a sub-aggregator path that is built out of zero or more single-bucket aggregations within the path and a final single-bucket or a metrics aggregation at the path end.";
+    let n = node().await;
+    months(&n).await;
+    for kind in ["histogram", "date_histogram"] {
+        for (path, why) in [
+            ("nope", missing("nope")),
+            ("c", missing("c")),
+            ("big>nope", missing("nope")),
+            ("t", not_sortable.to_owned()),
+            ("t>s", format!("{not_sortable} [t] is not single-bucket.")),
+            (
+                "st",
+                "When ordering on a multi-value metrics aggregation a metric name must be specified."
+                    .to_owned(),
+            ),
+            (
+                "st.median",
+                "Unknown metric name [median] on multi-value metrics aggregation [st]".to_owned(),
+            ),
+            (
+                "s.max",
+                "Ordering on a single-value metrics aggregation can only be done on its value. Either drop the key (a la \"s\") or change it to \"value\" (a la \"s.value\")"
+                    .to_owned(),
+            ),
+        ] {
+            let body = ordered_histogram(kind, &json!({path: "desc"}));
+            let (status, v) = search(&n, "h1,h2", body).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {v}");
+            let error = &v["error"];
+            assert_eq!(error["type"], "search_phase_execution_exception", "{v}");
+            assert_eq!(error["reason"], "all shards failed", "{v}");
+            let cause = &error["failed_shards"][0]["reason"];
+            assert_eq!(cause["type"], "aggregation_execution_exception", "{v}");
+            assert_eq!(
+                cause["reason"],
+                format!("Invalid aggregation order path [{path}]. {why}")
+            );
+            assert_eq!(cause["caused_by"]["type"], "illegal_argument_exception");
+            assert_eq!(cause["caused_by"]["reason"], why);
+        }
+    }
+    n.shutdown().await;
+}

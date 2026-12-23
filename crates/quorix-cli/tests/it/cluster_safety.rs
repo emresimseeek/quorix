@@ -2,7 +2,7 @@
 //! uuid on a node that joined, a closed index as the source of a recovery, and transient
 //! settings across a full restart.
 
-use quorix_cli::cluster::repl_wire::PREFIX_REPLICA;
+use quorix_cli::cluster::repl_wire::{PREFIX_RECOVERY, PREFIX_REPLICA};
 use quorix_cli::http_request;
 
 use super::cluster_support::{Cluster, Kind, NAMES, wait_for};
@@ -386,5 +386,102 @@ async fn sql_settings_reach_every_node() {
         true
     })
     .await;
+    cluster.shutdown().await;
+}
+
+/// The buckets of a histogram come in the order of the request also when the indices have their
+/// only copy on different nodes, whose answers are added up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn histograms_over_several_nodes_keep_their_order() {
+    let mut cluster = Cluster::start("histo").await;
+    cluster.create("a", "h1", 0).await;
+    let home = cluster.wait_in_sync("h1", 1).await;
+    // The sums are 5 for x = 1, 2 for x = 2 and 9 for x = 3, which both nodes have a part of.
+    let docs = [
+        ("/h1/_doc/1?refresh=true", r#"{"x":1,"n":5}"#),
+        ("/h1/_doc/2?refresh=true", r#"{"x":3,"n":4}"#),
+        ("/h2/_doc/1?refresh=true", r#"{"x":2,"n":2}"#),
+        ("/h2/_doc/2?refresh=true", r#"{"x":3,"n":5}"#),
+    ];
+    for (path, body) in &docs[..2] {
+        let put = cluster.http(home, "PUT", path, body).await;
+        assert_eq!(put.status, 201, "{}", put.body);
+    }
+
+    // An index that is made while the home of the first one is away goes to another node, and
+    // stays there as long as its files cannot be copied back.
+    let home_id = cluster.id(home);
+    cluster.stop(home).await;
+    let via = cluster.alive()[0];
+    wait_for("the home of h1 to be missed", || async {
+        cluster.alive().iter().all(|name| {
+            let core = cluster.node(name).cluster_core().expect("core");
+            core.state().nodes.get(&home_id).is_some_and(|n| !n.present)
+        })
+    })
+    .await;
+    cluster.create(via, "h2", 0).await;
+    let other = cluster.wait_in_sync("h2", 1).await;
+    for (path, body) in &docs[2..] {
+        let put = cluster.http(other, "PUT", path, body).await;
+        assert_eq!(put.status, 201, "{}", put.body);
+    }
+    cluster
+        .net
+        .set(&home_id, &cluster.id(other), PREFIX_RECOVERY, Kind::Cut);
+    cluster.restart(home).await;
+    cluster.wait_formed().await;
+    wait_for("both indices on every node", || async {
+        for name in NAMES {
+            let count = cluster.http(name, "GET", "/h1,h2/_count", "").await;
+            if count.status != 200 || !count.body.contains(r#""count":4"#) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    let body = |order: &str| {
+        format!(
+            r#"{{"size":0,"aggs":{{"h":{{"histogram":{{"field":"x","interval":1,"order":{order}}},
+                "aggs":{{"s":{{"sum":{{"field":"n"}}}},"a":{{"avg":{{"field":"n"}}}}}}}}}}}}"#
+        )
+    };
+    for via in NAMES {
+        for (order, expected) in [
+            (r#"{"s":"desc"}"#, [3.0, 1.0, 2.0]),
+            (r#"{"s":"asc"}"#, [2.0, 1.0, 3.0]),
+            // The averages are 5, 2 and 4.5.
+            (r#"{"a":"desc"}"#, [1.0, 3.0, 2.0]),
+            (r#"[{"_count":"desc"},{"_key":"desc"}]"#, [3.0, 2.0, 1.0]),
+        ] {
+            let reply = cluster
+                .http(via, "POST", "/h1,h2/_search", &body(order))
+                .await;
+            assert_eq!(reply.status, 200, "{via} {order}: {}", reply.body);
+            let answer: serde_json::Value = serde_json::from_str(&reply.body).expect("json");
+            let keys: Vec<f64> = answer["aggregations"]["h"]["buckets"]
+                .as_array()
+                .expect("buckets")
+                .iter()
+                .filter_map(|bucket| bucket["key"].as_f64())
+                .collect();
+            assert_eq!(keys, expected, "{via} {order}: {}", reply.body);
+        }
+        let reply = cluster
+            .http(via, "POST", "/h1,h2/_search", &body(r#"{"nope":"desc"}"#))
+            .await;
+        assert_eq!(reply.status, 500, "{via}: {}", reply.body);
+        assert!(
+            reply.body.contains(
+                "Invalid aggregation order path [nope]. The provided aggregation [nope] either does not exist"
+            ),
+            "{via}: {}",
+            reply.body
+        );
+    }
+    let (_, allocation) = cluster.allocation(home, "h2").expect("h2");
+    assert_eq!(allocation.in_sync, [cluster.id(other)], "h2 moved");
     cluster.shutdown().await;
 }
