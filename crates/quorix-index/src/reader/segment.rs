@@ -200,6 +200,11 @@ pub trait SegmentReader: Send + Sync {
         sec: &'a SecurityContext,
     ) -> BoxFuture<'a, QuorixResult<Vec<Option<Bytes>>>>;
 
+    /// Whether `field_id` is a derived field, which has no doc values of its own in scripts.
+    fn is_derived_field(&self, _field_id: FieldId) -> bool {
+        false
+    }
+
     /// Returns FLS-gated Section 0 (`FIELD_INFOS`) metadata for `field_id`.
     fn field_info(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&FieldInfoEntry>;
 

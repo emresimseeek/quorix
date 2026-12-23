@@ -523,6 +523,13 @@ fn exception_parts(arena: &ScriptArena, value: DefValue) -> Result<(String, Stri
     ))
 }
 
+/// Kind and message of a thrown exception value; `None` for any other value.
+pub(crate) fn thrown_exception(arena: &ScriptArena, value: DefValue) -> Option<(String, String)> {
+    (value.tag == RT_TAG_EXCEPTION)
+        .then(|| exception_parts(arena, value).ok())
+        .flatten()
+}
+
 fn make_exception(
     arena: &mut ScriptArena,
     kind: &str,

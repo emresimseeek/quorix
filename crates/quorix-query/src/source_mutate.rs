@@ -192,18 +192,15 @@ impl CompiledSourceMutator {
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
-            .map_err(|err| match err {
-                quorix_painless::ScriptError::UnsupportedOperation => {
-                    let (kind, reason) = err.java_cause();
-                    quorix_painless::script_failure(
-                        "runtime error",
-                        &self.source,
-                        &self.lang,
-                        None,
-                        Some(quorix_common::CausedBy::new(kind, reason)),
-                    )
-                }
-                other => map_script_err(other),
+            .map_err(|err| {
+                let (kind, reason) = err.java_cause();
+                failed_to_execute(quorix_painless::script_failure(
+                    "runtime error",
+                    &self.source,
+                    &self.lang,
+                    None,
+                    Some(quorix_common::CausedBy::new(kind, reason)),
+                ))
             })?;
 
         // Read ctx.op.
@@ -343,7 +340,16 @@ impl CompiledSourceMutator {
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
-            .map_err(map_script_err)?;
+            .map_err(|err| {
+                let (kind, reason) = err.java_cause();
+                quorix_painless::script_failure(
+                    "runtime error",
+                    &self.source,
+                    &self.lang,
+                    None,
+                    Some(quorix_common::CausedBy::new(kind, reason)),
+                )
+            })?;
 
         let op = match self.arena.map_get(ctx, &k_op) {
             Some(dv) if dv.tag() == ValueTag::Str => {
@@ -617,5 +623,22 @@ impl CompiledSourceMutator {
             version: result_meta.3,
             version_type: result_meta.4,
         })
+    }
+}
+
+/// An update script that failed: `illegal_argument_exception` "failed to execute script" with the
+/// `script_exception` as its cause.
+fn failed_to_execute(err: QuorixError) -> QuorixError {
+    let QuorixError::Script(failure) = err else {
+        return err;
+    };
+    let mut cause = quorix_common::CausedBy::new("script_exception", failure.reason.clone());
+    cause.script = Some(failure.details.clone());
+    cause.caused_by = failure.cause.clone().map(Box::new);
+    QuorixError::Typed {
+        status: 400,
+        error_type: "illegal_argument_exception".to_owned(),
+        reason: "failed to execute script".to_owned(),
+        caused_by: Some(Box::new(cause)),
     }
 }

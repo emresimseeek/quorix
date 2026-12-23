@@ -22,10 +22,7 @@ use quorix_index::{
 use quorix_vector::{DistanceMetric, FilteredSearchParams, RadialConstraint};
 use roaring::RoaringBitmap;
 
-use crate::automaton::{
-    RewriteMode, compile_regexp, compile_wildcard, expand_fuzzy_terms,
-    extract_wildcard_pattern_trigrams,
-};
+use crate::automaton::{RewriteMode, compile_regexp, compile_wildcard, expand_fuzzy_terms};
 use crate::batch::{ActiveDocIds, MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMask};
 use crate::bm25::{Bm25Params, Bm25Scorer, OMITTED_NORM_BYTE, ShardFieldStats, TermBm25Stats};
 use crate::bmw::{
@@ -6757,7 +6754,15 @@ fn eval_exists_window(
                     .to_owned(),
             },
         ));
-    } else if let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
+    } else if let Some(fid) = ctx.segment.field_id_by_name(
+        // The routing of a document is kept under an internal field name.
+        if q.field == "_routing" {
+            "_quorix_routing"
+        } else {
+            &q.field
+        },
+        ctx.sec,
+    ) {
         eval_exists_single_field_window(fid, base_doc, active_mask, out_mask, ctx)?;
     } else if !below_flat_object(ctx, &q.field) {
         // Object field fallback: match any document that has a value in any FLS-visible
@@ -7229,43 +7234,6 @@ fn eval_wildcard_window(
         return Ok(());
     };
 
-    // Wildcard field type trigram prefilter fast-path when available.
-    let mut effective_active = *active_mask;
-    if let Some(fi) = ctx.segment.field_info(fid, ctx.sec)
-        && fi.field_type == "wildcard"
-    {
-        let trigrams = extract_wildcard_pattern_trigrams(&q.value, q.case_insensitive);
-        if !trigrams.is_empty() {
-            let all_present = trigrams
-                .iter()
-                .all(|g| dict.seek_exact(g.as_bytes()).ok().flatten().is_some());
-            if all_present {
-                for g in &trigrams {
-                    if let Some(meta) = dict.seek_exact(g.as_bytes())? {
-                        let mut g_mask = SelectionMask::new_empty();
-                        let mut dummy = ScoreBuffer::new();
-                        eval_posting_term_window(
-                            postings,
-                            &meta,
-                            ctx.max_doc,
-                            base_doc,
-                            &effective_active,
-                            None,
-                            None,
-                            &mut g_mask,
-                            &mut dummy,
-                            ctx.stats,
-                        )?;
-                        effective_active.and_assign(&g_mask);
-                        if effective_active.is_empty() {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let matched = dfa.intersect_term_dict(&dict, None)?;
     let mut candidates = Vec::with_capacity(matched.len());
     for (term_bytes, meta) in matched {
@@ -7285,7 +7253,7 @@ fn eval_wildcard_window(
         q.rewrite,
         q.boost,
         base_doc,
-        &effective_active,
+        active_mask,
         needs_score,
         out_mask,
         out_scores,
@@ -7311,14 +7279,10 @@ fn eval_regexp_window(
     {
         return Err(term_pattern_type_error("regexp", &q.field, &fi.field_type));
     }
-    // A `wildcard` field narrows regexp candidates through its case-sensitive n-gram index, so
-    // the `case_insensitive` flag never widens the match there.
-    let case_insensitive =
-        q.case_insensitive && field_info.is_none_or(|fi| fi.field_type != "wildcard");
     let dfa = compile_regexp(
         &q.value,
         q.flags,
-        case_insensitive,
+        q.case_insensitive,
         q.max_determinized_states,
     )?;
     let (Some(dict), Some(postings)) = (

@@ -2228,6 +2228,8 @@ fn execute_index_terms(
     let mut mask = SelectionMask::new_empty();
     for (seg_idx, segment) in segments.iter().enumerate() {
         let max_doc = segment.effective_live_docs(sec).max_doc();
+        // An index without a matching document still has its (empty) bucket.
+        counts.entry(ctx.owner(seg_idx)).or_default();
         let mut base_doc = 0_u32;
         while base_doc < max_doc {
             mask.clear_all();
@@ -2251,7 +2253,7 @@ fn execute_index_terms(
         let Some(name) = ctx.index_name(position) else {
             continue;
         };
-        if doc_count < min_doc_count.max(1) || !filters.accepts(name) {
+        if doc_count < min_doc_count || !filters.accepts(name) {
             continue;
         }
         let mut bucket = TermsBucket {

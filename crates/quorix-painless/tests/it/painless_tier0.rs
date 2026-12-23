@@ -762,3 +762,31 @@ fn params_stay_writable_in_score_and_aggregation_contexts() {
             .unwrap_or_else(|err| panic!("{context:?} copies params: {err:?}"));
     }
 }
+
+#[test]
+fn uncaught_thrown_exception_keeps_its_class_and_message() {
+    let compiled = compile_tier0(
+        "throw new IllegalArgumentException('Cats!');",
+        ScriptContext::Filter,
+    )
+    .expect("compiles");
+    let mut arena = ScriptArena::with_default_limits();
+    let err = Tier0Vm::new()
+        .execute(&compiled, &mut arena, &Tier0Inputs::default())
+        .expect_err("throws");
+    assert_eq!(err, ScriptError::IllegalArgumentMessage("Cats!".to_owned()));
+    assert_eq!(
+        err.java_cause(),
+        ("illegal_argument_exception", "Cats!".to_owned())
+    );
+}
+
+#[test]
+fn ctx_accepts_any_key_and_null_in_update_scripts() {
+    for source in [
+        "ctx.junk = 'stuff'; return 1;",
+        "ctx._version = null; return 1;",
+    ] {
+        compile_tier0(source, ScriptContext::Update).expect(source);
+    }
+}

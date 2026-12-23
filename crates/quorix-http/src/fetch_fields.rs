@@ -674,7 +674,7 @@ fn java_to_string(value: &Value) -> String {
 }
 
 /// A source value as it is returned: numbers, text, booleans, lists and objects.
-fn plain(value: &Value) -> Option<FieldValue> {
+pub(crate) fn plain(value: &Value) -> Option<FieldValue> {
     Some(match value {
         Value::Null => return None,
         Value::Bool(b) => FieldValue::Bool(*b),
@@ -1104,9 +1104,47 @@ fn wkt_coordinates(value: &Value, depth: usize) -> Option<String> {
     Some(parts?.join(", "))
 }
 
+/// GeoJSON form of a WKT string, for the simple shape kinds.
+fn wkt_to_geojson(text: &str) -> Option<Value> {
+    use quorix_index::Geometry;
+    let pair = |c: &quorix_index::Coord2D| Value::from(vec![c.x, c.y]);
+    let line = |cs: &[quorix_index::Coord2D]| Value::Array(cs.iter().map(pair).collect());
+    let polygon = |p: &quorix_index::Polygon| {
+        Value::Array(
+            std::iter::once(line(&p.exterior))
+                .chain(p.holes.iter().map(|h| line(h)))
+                .collect(),
+        )
+    };
+    let (kind, coordinates) = match quorix_index::parse_wkt(text).ok()? {
+        Geometry::Point(c) => ("Point", pair(&c)),
+        Geometry::MultiPoint(cs) => ("MultiPoint", line(&cs)),
+        Geometry::LineString(cs) => ("LineString", line(&cs)),
+        Geometry::MultiLineString(ls) => (
+            "MultiLineString",
+            Value::Array(ls.iter().map(|l| line(l)).collect()),
+        ),
+        Geometry::Polygon(p) => ("Polygon", polygon(&p)),
+        Geometry::MultiPolygon(ps) => (
+            "MultiPolygon",
+            Value::Array(ps.iter().map(polygon).collect()),
+        ),
+        _ => return None,
+    };
+    let mut map = Map::new();
+    map.insert("type".to_owned(), Value::from(kind));
+    map.insert("coordinates".to_owned(), coordinates);
+    Some(Value::Object(map))
+}
+
 fn geo_shape(value: &Value, format: &str) -> Result<Option<FieldValue>, String> {
     if !matches!(format, "geojson" | "wkt") {
         return Err(format!("Unrecognized geometry format [{format}]."));
+    }
+    if let Value::String(text) = value
+        && let Some(converted) = wkt_to_geojson(text)
+    {
+        return geo_shape(&converted, format);
     }
     let Value::Object(map) = value else {
         return Ok(Some(FieldValue::Keyword(java_to_string(value))));
@@ -1168,6 +1206,14 @@ pub(crate) fn populate(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mapping = shard.mapping_snapshot.load();
+                if !mapping.source_enabled {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Unable to retrieve the requested [fields] since _source is disabled in the mappings for index [{}]",
+                            scope.indices.get(index).map_or("", String::as_str)
+                        ),
+                    });
+                }
                 // The segments already hide what the rules hide; the rules tell which of the
                 // remaining values are masked.
                 let rules = scope

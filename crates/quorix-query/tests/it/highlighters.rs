@@ -214,6 +214,8 @@ fn all_three_highlighters_ascii_turkish_cjk_emoji() {
         default_analyzer: "turkish",
         offset_term_vectors: None,
         field_analyzer: None,
+        phrases_as_terms: None,
+        stored_offsets: None,
     };
     let tr_fvh_ctx = HighlightContext {
         analyzer_registry: &registry,
@@ -223,6 +225,8 @@ fn all_three_highlighters_ascii_turkish_cjk_emoji() {
         default_analyzer: "turkish",
         offset_term_vectors: None,
         field_analyzer: None,
+        phrases_as_terms: None,
+        stored_offsets: None,
     };
 
     for htype in [

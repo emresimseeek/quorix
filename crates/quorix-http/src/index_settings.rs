@@ -1007,7 +1007,28 @@ pub(crate) fn check_analyze_token_count(
     extra: &BTreeMap<String, String>,
 ) -> QuorixResult<()> {
     let max = limit(extra, "analyze.max_token_count", 10_000);
-    let count = response.tokens.as_ref().map_or(0, Vec::len);
+    // With `explain` every stage counts its own tokens.
+    let count = response
+        .tokens
+        .as_ref()
+        .map(Vec::len)
+        .into_iter()
+        .chain(response.detail.iter().flat_map(|detail| {
+            detail
+                .analyzer
+                .iter()
+                .map(|a| a.tokens.len())
+                .chain(detail.tokenizer.iter().map(|t| t.tokens.len()))
+                .chain(
+                    detail
+                        .tokenfilters
+                        .iter()
+                        .flatten()
+                        .map(|filter| filter.tokens.len()),
+                )
+        }))
+        .max()
+        .unwrap_or(0);
     if count > max {
         return Err(QuorixError::IllegalState {
             reason: format!(

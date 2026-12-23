@@ -30,7 +30,7 @@ pub use config::{
 };
 pub use extract::{
     ExtractedQueryTerms, HighlightSpan, extract_query_terms, extract_spans_by_reanalysis,
-    extract_spans_from_positions_offsets,
+    extract_spans_from_positions_offsets, sayt_root_analyzer, shingle_analyzer,
 };
 pub use render::render_passage;
 pub use scoring::{
@@ -60,6 +60,11 @@ pub struct HighlightContext<'a> {
     /// Analyzers a field is mapped with: `(index analyzer, search analyzer)`.
     #[allow(clippy::type_complexity)]
     pub field_analyzer: Option<&'a dyn Fn(&str) -> Option<(String, Option<String>)>>,
+    /// Fields a query is not analyzed with positions for: a phrase on them marks its words
+    /// wherever they occur.
+    pub phrases_as_terms: Option<&'a dyn Fn(&str) -> bool>,
+    /// Fields whose offsets the index stores, so that the analysis limit does not apply.
+    pub stored_offsets: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 impl<'a> HighlightContext<'a> {
@@ -77,6 +82,8 @@ impl<'a> HighlightContext<'a> {
             default_analyzer: "standard",
             offset_term_vectors: None,
             field_analyzer: None,
+            phrases_as_terms: None,
+            stored_offsets: None,
         }
     }
 
@@ -97,6 +104,8 @@ impl<'a> HighlightContext<'a> {
             default_analyzer: "standard",
             offset_term_vectors: None,
             field_analyzer: None,
+            phrases_as_terms: None,
+            stored_offsets: None,
         }
     }
 }
@@ -151,15 +160,51 @@ pub fn highlight_field(
     let analyzer_name = cfg.analyzer.unwrap_or(index_analyzer);
     let query_analyzer = cfg.analyzer.unwrap_or(search_analyzer);
 
-    let extracted = extract_query_terms(
+    let mut extracted = extract_query_terms(
         effective_query,
         field,
         cfg.require_field_match,
         ctx.analyzer_registry,
         query_analyzer,
     );
+    if ctx.phrases_as_terms.is_some_and(|check| check(field)) {
+        extracted.flatten_phrases();
+    }
 
-    if extracted.is_empty() {
+    // The unified highlighter also marks what the queries of `matched_fields` match, read
+    // with the analyzer of each of those fields.
+    let matched: Vec<(&str, String, ExtractedQueryTerms)> = match cfg.matched_fields {
+        Some(names) if cfg.highlight_type == HighlightType::Unified && cfg.require_field_match => {
+            let mut seen = std::collections::BTreeSet::new();
+            names
+                .iter()
+                .filter(|name| name.as_str() != field && seen.insert(name.as_str()))
+                .map(|name| {
+                    let mapped = ctx.field_analyzer.and_then(|lookup| lookup(name));
+                    let (index, search) = match &mapped {
+                        Some((index, search)) => {
+                            (index.as_str(), search.as_deref().unwrap_or(index.as_str()))
+                        }
+                        None => (ctx.default_analyzer, ctx.default_analyzer),
+                    };
+                    let mut terms = extract_query_terms(
+                        effective_query,
+                        name,
+                        true,
+                        ctx.analyzer_registry,
+                        search,
+                    );
+                    if ctx.phrases_as_terms.is_some_and(|check| check(name)) {
+                        terms.flatten_phrases();
+                    }
+                    (name.as_str(), index.to_owned(), terms)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+
+    if extracted.is_empty() && matched.iter().all(|(_, _, terms)| terms.is_empty()) {
         return Ok(no_match_fallback(
             text,
             &cfg,
@@ -202,6 +247,30 @@ pub fn highlight_field(
         analyzer_name,
         &mut spans,
     );
+    for (_, index_analyzer, terms) in &matched {
+        let mut more =
+            extract_spans_by_reanalysis(text, terms, ctx.analyzer_registry, index_analyzer);
+        plain::retain_phrase_matches(
+            text,
+            terms,
+            ctx.analyzer_registry,
+            index_analyzer,
+            &mut more,
+        );
+        spans.append(&mut more);
+    }
+    if !matched.is_empty() {
+        spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
+        spans.dedup_by_key(|s| (s.start_byte, s.end_byte));
+    }
+    // Analysis stops at the first token that starts beyond the limit, unless the index keeps
+    // the offsets.
+    if cfg.highlight_type == HighlightType::Unified
+        && let Some(limit) = cfg.max_analyzer_offset
+        && !ctx.stored_offsets.is_some_and(|check| check(field))
+    {
+        spans.retain(|s| s.start_utf16 as usize <= limit);
+    }
     if spans.is_empty() {
         return Ok(no_match_fallback(
             text,
@@ -281,6 +350,8 @@ pub fn highlight_document_values<'a>(
                 default_analyzer: ctx.default_analyzer,
                 offset_term_vectors: ctx.offset_term_vectors,
                 field_analyzer: ctx.field_analyzer,
+                phrases_as_terms: ctx.phrases_as_terms,
+                stored_offsets: ctx.stored_offsets,
             };
             let resolved = request.resolve_for_field(field);
             if resolved.highlight_type == HighlightType::Unified && resolved.number_of_fragments > 0
@@ -359,5 +430,96 @@ fn no_match_fallback(
         Vec::new()
     } else {
         vec![slice.to_owned()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quorix_analysis::AnalyzerRegistry;
+    use quorix_common::SecurityContext;
+
+    use super::{HighlightContext, highlight_field, parse_highlight_request};
+    use crate::dsl::parse_query_dsl;
+    use crate::{sayt_root_analyzer, shingle_analyzer};
+
+    const TEXT: &str = "quick brown fox jump lazy dog";
+
+    type Analyzers = (String, Option<String>);
+
+    fn run(
+        field: &str,
+        query: &str,
+        highlight: &str,
+        text: &str,
+        analyzers: &dyn Fn(&str) -> Option<Analyzers>,
+    ) -> Vec<String> {
+        let registry = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let mut ctx = HighlightContext::without_segment(&registry, &sec);
+        ctx.field_analyzer = Some(analyzers);
+        let query = parse_query_dsl(query).unwrap();
+        let request = parse_highlight_request(highlight).unwrap();
+        highlight_field(field, text, &query, &request, &ctx).unwrap()
+    }
+
+    fn sayt(field: &str) -> Option<Analyzers> {
+        match field {
+            "a" => Some((sayt_root_analyzer("simple"), None)),
+            "a._2gram" => Some((shingle_analyzer(2, "simple"), None)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_prefix_of_a_bool_prefix_belongs_to_the_prefix_sub_field() {
+        let query = r#"{"multi_match":{"query":"brown fox ju","type":"bool_prefix","fields":["a","a._2gram"]}}"#;
+        let hl = |field: &str| {
+            let spec = format!(r#"{{"fields":{{"{field}":{{"type":"unified"}}}}}}"#);
+            run(field, query, &spec, TEXT, &sayt)
+        };
+        assert_eq!(hl("a"), ["quick <em>brown</em> <em>fox</em> jump lazy dog"]);
+        // The shingles of a sub-field are complete words: its last one is no prefix.
+        assert_eq!(hl("a._2gram"), ["quick <em>brown fox</em> jump lazy dog"]);
+    }
+
+    #[test]
+    fn matched_fields_add_what_their_analyzers_find() {
+        let analyzers = |field: &str| match field {
+            "t" => Some(("stop".to_owned(), None)),
+            "t.plain" => Some(("standard".to_owned(), None)),
+            _ => None,
+        };
+        let query = r#"{"multi_match":{"query":"the dog","fields":["t","t.plain"]}}"#;
+        let text = "What jumps over the lazy dog?";
+        let plain = run(
+            "t",
+            query,
+            r#"{"fields":{"t":{"type":"unified"}}}"#,
+            text,
+            &analyzers,
+        );
+        assert_eq!(plain, ["What jumps over the lazy <em>dog</em>?"]);
+        let matched = run(
+            "t",
+            query,
+            r#"{"fields":{"t":{"type":"unified","matched_fields":["t.plain"]}}}"#,
+            text,
+            &analyzers,
+        );
+        assert_eq!(matched, ["What jumps over <em>the</em> lazy <em>dog</em>?"]);
+    }
+
+    #[test]
+    fn the_unified_analysis_limit_keeps_the_text_and_drops_later_matches() {
+        let text = "The quick brown fox went to the forest and saw another fox.";
+        let spec = r#"{"fields":{"t":{"type":"unified","max_analyzer_offset":10}}}"#;
+        let none = |_: &str| None;
+        let quick = run("t", r#"{"match":{"t":"quick"}}"#, spec, text, &none);
+        assert_eq!(
+            quick,
+            ["The <em>quick</em> brown fox went to the forest and saw another fox."]
+        );
+        let fox = run("t", r#"{"match":{"t":"fox"}}"#, spec, text, &none);
+        assert!(fox.is_empty());
     }
 }

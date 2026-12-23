@@ -1035,8 +1035,18 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             FieldType::RankFeatures | FieldType::SparseVector => {
                                 self.validate_and_emit_sparse_object(full_path, existing, head)?;
                             }
+                            FieldType::GeoShape => {
+                                // The shape is kept as GeoJSON text for the shape index.
+                                if existing.indexed || existing.doc_values {
+                                    let mut json = String::new();
+                                    self.node_json(SaxNode::Object { head }, &mut json, 0);
+                                    self.record_emitted(
+                                        full_path,
+                                        MappedValue::Keyword(Cow::Owned(json)),
+                                    );
+                                }
+                            }
                             FieldType::XyPoint
-                            | FieldType::GeoShape
                             | FieldType::XyShape
                             | FieldType::Percolator
                             | FieldType::Join => {
@@ -1389,6 +1399,14 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             };
             for (mf_name, mf_def) in &field.sub_fields {
                 let mf_path = join_path(full_path, mf_name);
+                if mf_def.field_type == FieldType::Completion {
+                    // The value of the parent is an input of the completion field.
+                    if let SaxNode::Str(_) = node {
+                        let input = self.scalar_as_cow(node).into_owned();
+                        self.add_completion_input(&mf_path, mf_def, input, 1, Vec::new(), true)?;
+                    }
+                    continue;
+                }
                 let mut mf_ignored = false;
                 let mf_val = if matches!(mf_def.field_type, FieldType::Text | FieldType::Keyword) {
                     if let Some(s) = as_str.clone() {
@@ -1906,9 +1924,19 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             FieldType::DateNanos => match node {
                 SaxNode::Str(span) => {
                     let s = self.scratch.resolve_str(span, self.raw_str);
-                    match read_date_nanos(s, field_date_format(field)) {
-                        Some(ns) => Ok(Some(MappedValue::Long(ns))),
-                        None => fail_or_skip(format!(
+                    match read_date_nanos_checked(s, field_date_format(field)) {
+                        Ok(ns) => Ok(Some(MappedValue::Long(ns))),
+                        Err(Some(cause)) if !ignore_malformed => Err(QuorixError::MapperParsing {
+                            reason: format!(
+                                "failed to parse field [{full_path}] of type [date_nanos] in value [{s}]"
+                            ),
+                            index: Some(self.index_name.to_owned()),
+                            caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                                "illegal_argument_exception",
+                                cause,
+                            ))),
+                        }),
+                        Err(_) => fail_or_skip(format!(
                             "failed to parse field [{full_path}] of type [date_nanos] in value [{s}]"
                         )),
                     }
@@ -2366,6 +2394,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 );
             }
         }
+        // A completion multi-field takes the text of the value, a geohash for instance.
+        let node = self.scratch.nodes[node_idx as usize];
+        if let SaxNode::Str(_) = node {
+            for (name, sub) in &field.sub_fields {
+                if sub.field_type == FieldType::Completion {
+                    let input = self.scalar_as_cow(node).into_owned();
+                    let sub_path = join_path(full_path, name);
+                    self.add_completion_input(&sub_path, sub, input, 1, Vec::new(), true)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2566,6 +2605,54 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         }
     }
 
+    /// Writes `node` as JSON text; nesting beyond a small depth is cut off.
+    fn node_json(&self, node: SaxNode, out: &mut String, depth: usize) {
+        use std::fmt::Write as _;
+        if depth > 16 {
+            out.push_str("null");
+            return;
+        }
+        match node {
+            SaxNode::Null => out.push_str("null"),
+            SaxNode::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            SaxNode::Number(span) => {
+                out.push_str(&self.raw_str[span.start as usize..(span.start + span.len) as usize]);
+            }
+            SaxNode::Str(span) => {
+                let text = self.scratch.resolve_str(span, self.raw_str);
+                let _ = write!(out, "{}", serde_json::Value::String(text.to_owned()));
+            }
+            SaxNode::Array { head } => {
+                out.push('[');
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let item = self.scratch.arr_items[cursor as usize];
+                    self.node_json(self.scratch.nodes[item.value as usize], out, depth + 1);
+                    cursor = item.next;
+                    if cursor != NONE_IDX {
+                        out.push(',');
+                    }
+                }
+                out.push(']');
+            }
+            SaxNode::Object { head } => {
+                out.push('{');
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let entry = self.scratch.obj_entries[cursor as usize];
+                    let key = self.scratch.resolve_str(entry.key, self.raw_str);
+                    let _ = write!(out, "{}:", serde_json::Value::String(key.to_owned()));
+                    self.node_json(self.scratch.nodes[entry.value as usize], out, depth + 1);
+                    cursor = entry.next;
+                    if cursor != NONE_IDX {
+                        out.push(',');
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+
     fn emit_geo_point_object(
         &mut self,
         full_path: &str,
@@ -2664,7 +2751,46 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             // A plain string replaces an earlier entry of the same input whatever its weight.
             self.completions[slot].entries.retain(|e| e.0 != input);
         }
-        self.completions[slot].entries.push((input, weight, inline));
+        self.completions[slot]
+            .entries
+            .push((input.clone(), weight, inline.clone()));
+        // Multi-fields read the same value: another completion field takes it with its own
+        // contexts, keyword and text fields take a plain input.
+        for (name, sub) in &field.sub_fields {
+            let sub_path = join_path(full_path, name);
+            match sub.field_type {
+                FieldType::Completion => {
+                    let sub_inline = if completion_contexts(sub).is_empty() {
+                        Vec::new()
+                    } else {
+                        inline.clone()
+                    };
+                    self.add_completion_input(
+                        &sub_path,
+                        sub,
+                        input.clone(),
+                        weight,
+                        sub_inline,
+                        plain,
+                    )?;
+                }
+                FieldType::Keyword if plain && (sub.indexed || sub.doc_values) => {
+                    if sub
+                        .ignore_above
+                        .is_none_or(|max| input.encode_utf16().count() <= max as usize)
+                    {
+                        self.record_emitted(
+                            &sub_path,
+                            MappedValue::Keyword(Cow::Owned(input.clone())),
+                        );
+                    }
+                }
+                FieldType::Text if plain && sub.indexed => {
+                    self.record_emitted(&sub_path, MappedValue::Text(Cow::Owned(input.clone())));
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -4302,9 +4428,53 @@ fn parse_finite_f32_str(s: &str) -> Option<f32> {
 /// Epoch nanoseconds of a `date_nanos` value read with the mapped `format`. Numbers are epoch
 /// milliseconds by default, and instants before 1970 cannot be stored.
 fn read_date_nanos(text: &str, format: Option<&str>) -> Option<i64> {
+    read_date_nanos_checked(text, format).ok()
+}
+
+/// [`read_date_nanos`] that says why an instant outside of the range of nanoseconds is refused.
+fn read_date_nanos_checked(text: &str, format: Option<&str>) -> Result<i64, Option<String>> {
     let format = format.unwrap_or("strict_date_optional_time_nanos||epoch_millis");
-    let (ns, _) = parse_date_format_bounds(text, format)?;
-    i64::try_from(ns).ok().filter(|ns| *ns >= 0)
+    let (ns, _) = parse_date_format_bounds(text, format).ok_or(None)?;
+    if ns < 0 {
+        return Err(Some(format!(
+            "date[{}] is before the epoch in 1970 and cannot be stored in nanosecond resolution",
+            instant_text(ns)
+        )));
+    }
+    i64::try_from(ns).map_err(|_| {
+        Some(format!(
+            "date[{}] is after 2262-04-11T23:47:16.854775807 and cannot be stored in nanosecond resolution",
+            instant_text(ns)
+        ))
+    })
+}
+
+/// An instant as `java.time.Instant` prints it: the fraction comes in groups of three digits.
+fn instant_text(ns: i128) -> String {
+    let seconds = ns.div_euclid(1_000_000_000);
+    let nanos = ns.rem_euclid(1_000_000_000);
+    let days = i64::try_from(seconds.div_euclid(86_400)).unwrap_or(0);
+    let rest = seconds.rem_euclid(86_400);
+    let (year, month, day) = crate::star_tree::format::civil_from_days(days);
+    let mut text = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    );
+    if nanos != 0 {
+        let fraction = if nanos % 1_000_000 == 0 {
+            format!("{:03}", nanos / 1_000_000)
+        } else if nanos % 1_000 == 0 {
+            format!("{:06}", nanos / 1_000)
+        } else {
+            format!("{nanos:09}")
+        };
+        text.push('.');
+        text.push_str(&fraction);
+    }
+    text.push('Z');
+    text
 }
 
 #[cfg(test)]

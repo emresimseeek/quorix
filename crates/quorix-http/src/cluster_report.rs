@@ -727,6 +727,7 @@ pub(crate) fn write_search_shards(
     view: &ClusterView,
     indices: &[&IndexView],
     keep: &dyn Fn(&IndexView, u32) -> bool,
+    details: &dyn Fn(&IndexView) -> serde_json::Map<String, serde_json::Value>,
 ) {
     let mut used: Vec<&NodeId> = Vec::new();
     let mut shards = Vec::new();
@@ -800,7 +801,14 @@ pub(crate) fn write_search_shards(
             out.push(b',');
         }
         write_key(out, &index.name);
-        out.extend_from_slice(b"{}");
+        let detail = details(index);
+        if detail.is_empty() {
+            out.extend_from_slice(b"{}");
+        } else if let Ok(text) = serde_json::to_vec(&detail) {
+            out.extend_from_slice(&text);
+        } else {
+            out.extend_from_slice(b"{}");
+        }
     }
     out.extend_from_slice(b"},\"shards\":");
     out.extend_from_slice(&shards);

@@ -718,6 +718,31 @@ fn add_bkd_section(
                         any = true;
                     }
                 }
+                Some(FieldType::GeoShape) => {
+                    let mut builder =
+                        BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::GeoShape)
+                            .map_err(internal)?;
+                    let mut count = 0usize;
+                    for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
+                        let Some(raw) = kw.value_at(idx) else {
+                            continue;
+                        };
+                        let parsed = if raw.trim_start().starts_with('{') {
+                            quorix_index::parse_geojson(raw)
+                        } else {
+                            quorix_index::parse_wkt(raw)
+                        };
+                        if let Ok(geometry) = parsed
+                            && builder.add_geo_shape(doc_id, &geometry).is_ok()
+                        {
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        bkd.add_nd_field_builder(builder).map_err(internal)?;
+                        any = true;
+                    }
+                }
                 Some(FieldType::Ip) => {
                     let mut builder = BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::Ip)
                         .map_err(internal)?;

@@ -2053,6 +2053,7 @@ impl<'a> AggParser<'a> {
         let mut exclude: Option<TermsFilter> = None;
         let mut missing: Option<TermsMissing> = None;
         let mut collect_mode = TermsCollectMode::Auto;
+        let mut global_ordinals = false;
         let mut first = true;
 
         loop {
@@ -2104,6 +2105,7 @@ impl<'a> AggParser<'a> {
                             ),
                         });
                     }
+                    global_ordinals = hint == "global_ordinals";
                 }
                 "collect_mode" => {
                     let s = self.read_string()?;
@@ -2173,6 +2175,7 @@ impl<'a> AggParser<'a> {
             missing,
             collect_mode,
             script: None,
+            global_ordinals,
         })
     }
 

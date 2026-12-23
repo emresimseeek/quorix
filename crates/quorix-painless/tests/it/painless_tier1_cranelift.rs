@@ -660,3 +660,25 @@ fn error_exits_without_trap_or_panic_under_infinite_work() {
     assert!(matches!(result, Err(ScriptError::CallDepthExceeded)));
     assert_eq!(compiled.machine_trap_records(), 0);
 }
+
+#[test]
+fn uncaught_thrown_exception_parity() {
+    assert_eq!(
+        check_error(
+            "throw new IllegalArgumentException('a');",
+            ScriptContext::PainlessTest
+        ),
+        ScriptError::IllegalArgumentMessage("a".to_owned())
+    );
+    assert_eq!(
+        check_error(
+            "throw new IllegalStateException('b');",
+            ScriptContext::PainlessTest
+        ),
+        ScriptError::IllegalStateMessage("b".to_owned())
+    );
+    assert_eq!(
+        check_error("throw new Exception('c');", ScriptContext::PainlessTest),
+        ScriptError::GenericException("c".to_owned())
+    );
+}
