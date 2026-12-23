@@ -1837,7 +1837,12 @@ pub struct ScopedDocValues<'a> {
     /// [`ColumnKind::DateMillis`] and the `i64` read accessors return epoch milliseconds
     /// (stored nanoseconds floor-divided by one million).
     nanos_as_millis: bool,
+    /// Replaces every keyword value this view hands out (field masking).
+    value_mask: Option<ValueMask>,
 }
+
+/// Rewrites a keyword value before it leaves a [`ScopedDocValues`].
+pub type ValueMask = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
 impl<'a> ScopedDocValues<'a> {
     #[inline]
@@ -1852,6 +1857,7 @@ impl<'a> ScopedDocValues<'a> {
             dls_active,
             scale: None,
             nanos_as_millis: false,
+            value_mask: None,
         }
     }
 
@@ -1867,6 +1873,7 @@ impl<'a> ScopedDocValues<'a> {
             dls_active,
             scale: None,
             nanos_as_millis: false,
+            value_mask: None,
         }
     }
 
@@ -1887,6 +1894,21 @@ impl<'a> ScopedDocValues<'a> {
             self.nanos_as_millis = true;
         }
         self
+    }
+
+    /// Makes a keyword column hand out `mask(value)` instead of the stored value. Ordinals keep
+    /// the order of the stored values; a term cannot be looked up by its stored text.
+    #[must_use]
+    pub fn with_value_mask(mut self, mask: ValueMask) -> Self {
+        self.value_mask = Some(mask);
+        self
+    }
+
+    fn masked(&self, mut value: Vec<u8>) -> Vec<u8> {
+        if let Some(mask) = &self.value_mask {
+            value = mask(&value);
+        }
+        value
     }
 
     /// Returns the `scaling_factor` when this column holds `scaled_float` longs.
@@ -2393,7 +2415,7 @@ impl<'a> ScopedDocValues<'a> {
         kw.doc_ordinals(doc_id, &mut ords)?;
         let mut terms = Vec::with_capacity(ords.len());
         for ord in ords {
-            terms.push(kw.dict().get_term_owned(ord)?);
+            terms.push(self.masked(kw.dict().get_term_owned(ord)?));
         }
         Ok(terms)
     }
@@ -2431,6 +2453,9 @@ impl<'a> ScopedDocValues<'a> {
     /// no live and DLS-permitted document references that ordinal.
     pub fn lookup_term(&self, term: &[u8]) -> Result<Option<u32>, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
+        if self.value_mask.is_some() {
+            return Ok(None);
+        }
         let Ok(ord) = kw.lookup_term(term) else {
             return Ok(None);
         };
@@ -2454,7 +2479,14 @@ impl<'a> ScopedDocValues<'a> {
             return Ok(false);
         }
         kw.dict().decode_ord_into(ord, out)?;
+        self.mask_in_place(out);
         Ok(true)
+    }
+
+    fn mask_in_place(&self, out: &mut Vec<u8>) {
+        if let Some(mask) = &self.value_mask {
+            *out = mask(out);
+        }
     }
 
     /// Decodes a dictionary term at `ord` into `out` for `min_doc_count: 0` aggregations.
@@ -2476,6 +2508,7 @@ impl<'a> ScopedDocValues<'a> {
             return Ok(false);
         }
         kw.dict().decode_ord_into(ord, out)?;
+        self.mask_in_place(out);
         Ok(true)
     }
 
@@ -2488,7 +2521,9 @@ impl<'a> ScopedDocValues<'a> {
         if !ord_is_live(kw, ord, self.live_docs)? {
             return Ok(None);
         }
-        kw.dict().get_term_owned(ord).map(Some)
+        kw.dict()
+            .get_term_owned(ord)
+            .map(|term| Some(self.masked(term)))
     }
 
     /// Returns all packed `geo_point` `(lat, lon)` values for `doc_id` stored as `NumericU64`

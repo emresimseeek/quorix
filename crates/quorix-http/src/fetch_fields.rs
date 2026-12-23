@@ -1125,7 +1125,14 @@ pub(crate) fn populate(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mapping = shard.mapping_snapshot.load();
-                entry.insert(FieldsFetcher::build(&mapping, requests, skip, sec)?)
+                // The segments already hide what the rules hide; the rules tell which of the
+                // remaining values are masked.
+                let rules = scope
+                    .snapshot
+                    .rules
+                    .get(index)
+                    .map_or(sec, |rules| &**rules);
+                entry.insert(FieldsFetcher::build(&mapping, requests, skip, rules)?)
             }
         };
         let source: Value = hit

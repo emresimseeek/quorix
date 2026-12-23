@@ -205,7 +205,7 @@ pub use reader::{
     ScopedDocValues, ScopedIdIndex, ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader,
     ScopedPostingCursor, ScopedPostings, ScopedSparsePostingCursor, ScopedStarTree, ScopedTermDict,
     ScopedTermDictIter, ScopedVectorReader, SegmentReader, ShardReaderManager, ShardReaderPinSet,
-    ShardReaderSnapshot, SnapshotGuard, SnapshotSegment,
+    ShardReaderSnapshot, SnapshotGuard, SnapshotSegment, ValueMask,
 };
 pub use star_tree::{
     DEFAULT_STAR_TREE_MAX_LEAF_DOCS, DEFAULT_STAR_TREE_NAME, DateCalendarGranularity,
