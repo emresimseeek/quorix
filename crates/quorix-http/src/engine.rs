@@ -245,6 +245,8 @@ pub(crate) struct WriteBatch {
     pub(crate) refresh: bool,
     /// `wait_for_active_shards` of the request, for the writes that carry none of their own.
     pub(crate) wait_for_active_shards: Option<String>,
+    /// `timeout` of the request, for the writes that carry none of their own.
+    pub(crate) timeout: Option<std::time::Duration>,
 }
 
 /// Outcome of the replication of the operations of one index.
@@ -585,6 +587,8 @@ pub struct WriteOptions {
     pub user: Option<SecurityContext>,
     /// `wait_for_active_shards` of the request, checked by the replication hook before the write.
     pub wait_for_active_shards: Option<String>,
+    /// `timeout` of the request: the longest wait for the primary and for the active copies.
+    pub timeout: Option<std::time::Duration>,
 }
 
 impl WriteOptions {
@@ -6717,6 +6721,7 @@ impl SingleNodeEngine {
                         pipeline: Some("_none".to_owned()),
                         user: None,
                         wait_for_active_shards: None,
+                        timeout: None,
                     };
                     let result = self.index_doc_canonical_by_name_with_wal_batch(
                         &target.shard.name,

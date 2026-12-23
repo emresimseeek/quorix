@@ -203,7 +203,18 @@ fn write_options(
         pipeline: params.get("pipeline").cloned(),
         user: None,
         wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
+        timeout: request_timeout(params)?,
     })
+}
+
+/// The `timeout` of a write request: how long it waits for the primary and for the active copies.
+fn request_timeout(
+    params: &std::collections::BTreeMap<String, String>,
+) -> QuorixResult<Option<std::time::Duration>> {
+    match params.get("timeout") {
+        Some(raw) if !raw.is_empty() => crate::search_dsl::parse_timeout(raw),
+        _ => Ok(None),
+    }
 }
 
 /// Applies the source filter of a request to a document of the engine, which holds only what the
@@ -520,6 +531,7 @@ impl<F> CoreHttpHandler<F> {
         let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
         let require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
         let wait_for_active_shards = ctx.query.extra.get("wait_for_active_shards").cloned();
+        let timeout = request_timeout(&ctx.query.extra)?;
         let payload = ctx.effective_body.clone();
         if payload.trim_ascii().is_empty() {
             return Err(QuorixError::Parsing {
@@ -540,6 +552,7 @@ impl<F> CoreHttpHandler<F> {
                 refresh,
                 require_alias,
                 wait_for_active_shards,
+                timeout,
                 &sec,
             )
         })
@@ -3127,6 +3140,7 @@ fn execute_bulk(
     refresh: RefreshPolicy,
     require_alias: bool,
     wait_for_active_shards: Option<String>,
+    timeout: Option<std::time::Duration>,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
@@ -3332,6 +3346,7 @@ fn execute_bulk(
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut wal_batch = crate::engine::WriteBatch {
         wait_for_active_shards,
+        timeout,
         ..Default::default()
     };
     let mut precomputed: Vec<Option<QuorixResult<WriteOutcome>>> =
@@ -3550,6 +3565,7 @@ fn execute_bulk(
                                     pipeline: Some("_none".to_owned()),
                                     user: None,
                                     wait_for_active_shards: None,
+                                    timeout: None,
                                 };
                                 engine.index_doc_canonical_by_name_with_wal_batch(
                                     &eff_index,
@@ -3575,6 +3591,7 @@ fn execute_bulk(
                                 .or_else(|| default_pipeline.map(str::to_owned)),
                             user: sec.access.is_some().then(|| sec.clone()),
                             wait_for_active_shards: None,
+                            timeout: None,
                         };
                         match item.op {
                             BulkOp::Index | BulkOp::Create => engine

@@ -48,7 +48,7 @@ impl RemoteWrites {
     }
 
     async fn send(&self, write: &RemoteWrite<'_>) -> QuorixResult<WriteOutcome> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + write.opts.timeout.unwrap_or(self.timeout);
         let mut versions = self.core.raft.subscribe();
         loop {
             let state = self.core.state();
