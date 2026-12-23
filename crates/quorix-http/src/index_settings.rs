@@ -345,6 +345,7 @@ const LISTS: &[&str] = &[
 
 /// Settings kept in the index settings as given; the rest are handled where they are parsed.
 const STORED: &[&str] = &[
+    "index.number_of_routing_shards",
     "index.max_result_window",
     "index.max_inner_result_window",
     "index.max_rescore_window",
@@ -835,6 +836,31 @@ pub(crate) fn validate_new_index(
                 settings.routing_num_shards
             ),
         });
+    }
+    if let Some(text) = setting(&settings.extra, "number_of_routing_shards") {
+        let shards = settings.number_of_shards;
+        let routing = text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!(
+                    "Failed to parse value [{text}] for setting [index.number_of_routing_shards]"
+                ),
+            })?;
+        if routing < shards {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index.number_of_routing_shards [{routing}] must be >= index.number_of_shards [{shards}]"
+                ),
+            });
+        }
+        if shards == 0 || routing % shards != 0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "the number of source shards [{shards}] must be a factor of [{routing}]"
+                ),
+            });
+        }
     }
     crate::mapping_limits::check_new_mapping(mapping, settings)?;
     index_sort_plan(&settings.extra, Some(mapping))?;

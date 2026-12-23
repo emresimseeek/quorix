@@ -1028,6 +1028,16 @@ async fn op_field_caps(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+/// The text `_validate/query` gives for a body that does not parse: the exception class of
+/// OpenSearch with its message in brackets.
+fn validation_error_text(err: &QuorixError) -> String {
+    match err {
+        QuorixError::Parsing { reason, .. } => format!("ParsingException[{reason}]"),
+        QuorixError::IllegalArgument { reason } => format!("IllegalArgumentException[{reason}]"),
+        other => other.to_string(),
+    }
+}
+
 /// The query of the `index_filter` of a field caps body.
 fn index_filter_from_body(body: &[u8]) -> QuorixResult<Option<quorix_query::Query>> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -1158,7 +1168,7 @@ async fn op_validate_query(
             out.extend_from_slice(b"{\"valid\":false");
             if explain {
                 out.extend_from_slice(b",\"error\":");
-                write_json_str(&mut out, &err.to_string());
+                write_json_str(&mut out, &validation_error_text(&err));
             }
             out.push(b'}');
             return Ok(ok_json(StatusCode::OK, out));

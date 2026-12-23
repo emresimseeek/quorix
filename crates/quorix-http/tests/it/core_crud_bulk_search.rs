@@ -984,7 +984,7 @@ async fn search_queries_sort_paging_source_and_explain_over_real_segments() {
     let src = search(
         &n,
         "/catalog/_search",
-        r#"{"query":{"ids":{"values":["1"]}},"_source":{"includes":["title","price"],"excludes":["price"]}}"#,
+        r#"{"query":{"ids":{"values":["1"]}},"_source":{"includes":["title","pri*"],"excludes":["price"]}}"#,
     )
     .await;
     assert_eq!(

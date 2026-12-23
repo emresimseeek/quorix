@@ -1813,6 +1813,13 @@ fn apply_params(
         || params.contains_key("_source_exclude")
     {
         request.source_filter = source_filter_from_params(params, SourceFilter::All);
+        if let SourceFilter::Filtered { includes, excludes } = &request.source_filter
+            && let Some(both) = includes.iter().find(|inc| excludes.contains(inc))
+        {
+            return Err(illegal(format!(
+                "The same entry [{both}] cannot be both included and excluded in _source."
+            )));
+        }
     }
     if let Some(v) = params.get("stored_fields") {
         request.stored_fields = Some(csv(v));
@@ -2774,13 +2781,52 @@ pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
 }
 
 /// Serializes a per-search `_msearch` error item: `{"error":{...},"status":N}`.
-pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError) {
+pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError, error_trace: bool) {
     let envelope: OpenSearchErrorEnvelope = err.to_envelope();
     out.extend_from_slice(b"{\"error\":");
-    write_fragment(out, &envelope.error);
+    if error_trace && let Ok(mut error) = serde_json::to_value(&envelope.error) {
+        add_stack_traces(&mut error);
+        out.extend_from_slice(error.to_string().as_bytes());
+    } else {
+        write_fragment(out, &envelope.error);
+    }
     out.extend_from_slice(b",\"status\":");
     write_u64(out, u64::from(envelope.status));
     out.push(b'}');
+}
+
+/// Adds a `stack_trace` to an error object and to each of its root causes: the exception class
+/// and message, as a node without a JVM can honestly give them.
+fn add_stack_traces(error: &mut serde_json::Value) {
+    fn trace(entry: &serde_json::Value) -> Option<String> {
+        let kind = entry.get("type")?.as_str()?;
+        let reason = entry.get("reason").and_then(|r| r.as_str()).unwrap_or("");
+        let class: String = kind
+            .split('_')
+            .map(|word| {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            })
+            .collect();
+        let subject = ["index", "resource.id"]
+            .iter()
+            .find_map(|key| entry.get(*key).and_then(|v| v.as_str()))
+            .map(|name| format!("[{name}] "))
+            .unwrap_or_default();
+        Some(format!("{subject}{class}[{reason}]"))
+    }
+    if let Some(text) = trace(error) {
+        error["stack_trace"] = serde_json::Value::String(text);
+    }
+    if let Some(causes) = error.get_mut("root_cause").and_then(|c| c.as_array_mut()) {
+        for cause in causes {
+            if let Some(text) = trace(cause) {
+                cause["stack_trace"] = serde_json::Value::String(text);
+            }
+        }
+    }
 }
 
 /// Writes a signed integer (re-exported helper for handlers).

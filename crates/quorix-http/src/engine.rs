@@ -2782,7 +2782,7 @@ pub struct SingleNodeEngine {
     request_cache: RwLock<RequestCache>,
     pub(crate) cluster_settings: RwLock<ClusterSettings>,
     pub(crate) async_searches: crate::async_search::AsyncSearchStore,
-    coordinator: LocalSearchCoordinator,
+    pub(crate) coordinator: LocalSearchCoordinator,
     pub(crate) pools: Arc<ThreadPoolRegistry>,
     pub(crate) analyzers: Arc<AnalyzerRegistry>,
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
@@ -4587,9 +4587,45 @@ impl SingleNodeEngine {
     /// Validates and persists a composable index template in the metadata WAL.
     pub fn put_index_template(&self, template: IndexTemplate) -> QuorixResult<()> {
         validate_alias_map_filters(&template.template.aliases)?;
+        self.check_template_mapping_limits(&template)?;
         self.store
             .apply_delta_sync(ClusterStateDelta::PutIndexTemplate(template))?;
         Ok(())
+    }
+
+    /// Refuses a template whose composed mapping breaks the mapping limits of its own settings.
+    fn check_template_mapping_limits(&self, template: &IndexTemplate) -> QuorixResult<()> {
+        let Some(pattern) = template.index_patterns.first() else {
+            return Ok(());
+        };
+        let mut state = (*self.store.current_state()).clone();
+        let mut map = (*state.index_templates).clone();
+        map.insert(template.name.clone(), Arc::new(template.clone()));
+        state.index_templates = Arc::new(map);
+        let probe = pattern.replace('*', "x");
+        let Some(resolved) = resolve_template(&state, &probe) else {
+            return Ok(());
+        };
+        if resolved.source_name.as_deref() != Some(template.name.as_str()) {
+            return Ok(());
+        }
+        let invalid = |cause: QuorixError| QuorixError::IllegalArgument {
+            reason: match cause {
+                QuorixError::IllegalArgument { reason } => format!(
+                    "composable template [{}] template after composition is invalid: {reason}",
+                    template.name
+                ),
+                other => other.to_string(),
+            },
+        };
+        let merged = merge_create_index_body(&resolved, b"{}")?;
+        let Ok(mapping) = parse_create_index_mapping(&probe, &merged) else {
+            return Ok(());
+        };
+        let Ok(settings) = parse_create_settings(&merged, self.default_replicas()) else {
+            return Ok(());
+        };
+        crate::mapping_limits::check_new_mapping(&mapping, &settings).map_err(invalid)
     }
 
     /// Deletes a composable index template.

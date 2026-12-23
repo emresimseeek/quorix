@@ -939,7 +939,8 @@ impl SingleNodeEngine {
         // Metadata fields (present on every index and visible to everyone).
         for (field, ftype, searchable, aggregatable) in build_metadata_fields() {
             let hidden = sec.access.is_none() && !sec.is_field_allowed(field);
-            if hidden || !matches_any_glob(field, field_patterns) {
+            // Without an index there is nothing to describe.
+            if all_indices.is_empty() || hidden || !matches_any_glob(field, field_patterns) {
                 continue;
             }
             let acc = merged
@@ -1253,7 +1254,16 @@ impl SingleNodeEngine {
             sec,
             &analyzers,
         );
-        let matched = explanation.value > 0.0 || matches!(query, Query::MatchAll(_));
+        // Whether the document matches comes from running the query on it, not from the score.
+        let scored = self.coordinator.score_docs(
+            readers,
+            &query,
+            &[(seg_idx, doc_id)],
+            &analyzers,
+            sec,
+            quorix_common::CancellationToken::new(),
+        )?;
+        let matched = scored.first().is_some_and(Option::is_some);
         Ok(ExplainDocResult {
             index: meta.name.clone(),
             id: id.to_owned(),
