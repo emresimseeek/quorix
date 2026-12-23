@@ -48,6 +48,7 @@ pub struct QuorixNode {
     persistence: Option<Arc<DiskNodePersistence>>,
     refresh_cancel: Option<tokio::sync::watch::Sender<bool>>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
+    job_runner: Option<quorix_http::job_runner::JobRunner>,
     server_handle: ServerHandle,
     internal_server: Option<ServerHandle>,
     cluster: Option<ClusterRuntime>,
@@ -461,6 +462,8 @@ impl QuorixNode {
             }
         });
 
+        let job_runner = quorix_http::job_runner::spawn_job_runner(Arc::clone(&engine));
+
         Ok(Self {
             config,
             logger,
@@ -468,6 +471,7 @@ impl QuorixNode {
             persistence: Some(persistence),
             refresh_cancel: Some(refresh_cancel),
             refresh_task: Some(refresh_task),
+            job_runner: Some(job_runner),
             server_handle,
             internal_server,
             cluster,
@@ -548,6 +552,11 @@ impl QuorixNode {
         }
         if let Some(task) = self.refresh_task {
             let _ = task.await;
+        }
+
+        // The job runner writes to indices: it stops before the flush as well.
+        if let Some(runner) = self.job_runner {
+            runner.stop().await;
         }
 
         // Flush all open DWPT buffers to durable .qseg + commit_<gen>.qmeta.
