@@ -1533,34 +1533,7 @@ fn run_bulk_worker(
     out
 }
 
-/// Whether `err` is a failure of the shard that ran a request, which other shards can survive.
-/// Security, admission and cancellation errors fail the whole request.
-pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
-    // Pipeline aggregations run when the answers of the shards are put together.
-    if let QuorixError::AggregationExecution { reason } = err
-        && reason.starts_with("buckets_path must reference")
-    {
-        return false;
-    }
-    !matches!(
-        err,
-        QuorixError::Unauthorized { .. }
-            | QuorixError::Forbidden { .. }
-            | QuorixError::CircuitBreaking { .. }
-            | QuorixError::TaskCancelled { .. }
-            | QuorixError::Timeout { .. }
-            | QuorixError::RejectedExecution { .. }
-            | QuorixError::ClusterBlock { .. }
-            | QuorixError::IndexNotFound { .. }
-            | QuorixError::UnavailableShards { .. }
-            | QuorixError::ClusterManagerNotDiscovered { .. }
-            | QuorixError::ServiceUnavailable { .. }
-            | QuorixError::ActionRequestValidation { .. }
-            | QuorixError::StaleWriteIndex { .. }
-            | QuorixError::ShardFailed { .. }
-            | QuorixError::SearchPhase { .. }
-    )
-}
+pub(crate) use crate::search_phase::is_shard_error;
 
 fn no_embedding_provider() -> QuorixError {
     QuorixError::IllegalArgument {
@@ -10654,6 +10627,13 @@ impl SingleNodeEngine {
             let Some(ft) = self.field_type_for_targets(targets, &spec.field) else {
                 continue;
             };
+            if matches!(ft, FieldType::Date | FieldType::DateNanos)
+                && let Some(format) = spec.format.as_deref()
+                && format != "use_field_mapping"
+            {
+                quorix_index::mapping::date_format_check::validate_date_format(format)
+                    .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+            }
             match ft {
                 FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
                     if !self.fielddata_enabled_for_targets(targets, &spec.field) =>

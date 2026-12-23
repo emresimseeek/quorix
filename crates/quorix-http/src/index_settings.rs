@@ -189,6 +189,7 @@ const KNOWN: &[(&str, bool)] = &[
     ("index.routing.allocation.total_shards_per_node", true),
     ("index.routing.rebalance.enable", true),
     ("index.routing_partition_size", false),
+    ("index.knn", false),
     ("index.search.concurrent.max_slice_count", true),
     ("index.search.concurrent_segment_search.enabled", true),
     ("index.search.concurrent_segment_search.mode", true),
@@ -605,7 +606,8 @@ pub(crate) fn parse_list(raw: &str) -> Vec<String> {
 /// The value of an index setting as it is kept in the index settings: lists as a JSON array,
 /// numbers and flags as text.
 pub(crate) fn canonical_value(key: &str, raw: &str) -> String {
-    if is_list(key) {
+    // A list given as text is echoed as text, like OpenSearch does.
+    if is_list(key) && raw.trim_start().starts_with('[') {
         serde_json::to_string(&parse_list(raw)).unwrap_or_else(|_| raw.to_owned())
     } else {
         raw.trim().to_owned()
@@ -671,7 +673,9 @@ pub(crate) fn store_create_settings(
 ) -> QuorixResult<()> {
     for (key, value) in flatten_settings(settings) {
         let text = json_text(&value);
-        validate_value(&key, &text)?;
+        if !value.is_null() {
+            validate_value(&key, &text)?;
+        }
         if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &text));
         }
@@ -721,7 +725,11 @@ pub(crate) fn limit(extra: &BTreeMap<String, String>, short: &str, default: usiz
 /// `index.query.default_field`, or `None` when the index keeps the default of all fields.
 pub(crate) fn default_fields(extra: &BTreeMap<String, String>) -> Option<Vec<String>> {
     let fields = parse_list(setting(extra, "query.default_field")?);
-    (!fields.is_empty() && !fields.iter().any(|f| f == "*")).then_some(fields)
+    if fields.is_empty() {
+        // An empty list names no field, so queries without fields match nothing.
+        return Some(vec!["<no default field>".to_owned()]);
+    }
+    (!fields.iter().any(|f| f == "*")).then_some(fields)
 }
 
 fn lookup_field<'a>(mapping: &'a IndexMapping, path: &str) -> Option<&'a FieldMapping> {
@@ -851,6 +859,13 @@ pub(crate) fn index_sort_plan(
         );
         if let Some(mapping) = mapping {
             check_sort_field(mapping, name)?;
+        }
+        // A field listed again sorts nothing more.
+        if sort_fields
+            .iter()
+            .any(|f: &SegmentIndexSortField| f.field_name == *name)
+        {
+            continue;
         }
         sort_fields.push(SegmentIndexSortField::new(name.clone(), order, missing));
         sort_modes.push(mode);

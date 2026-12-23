@@ -103,6 +103,7 @@ pub mod sax;
 pub mod scripts_handler;
 pub mod search_dsl;
 mod search_limits;
+mod search_phase;
 pub mod search_pipeline_handler;
 mod search_template;
 pub mod security_api_handler;

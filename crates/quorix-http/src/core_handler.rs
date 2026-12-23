@@ -719,10 +719,13 @@ impl<F> CoreHttpHandler<F> {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
             let allow = param_bool(&params, "allow_no_indices", true)?;
             let resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
-            let parsed =
+            let mut parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
+            if let Some(fields) = engine.index_default_fields(&scope.indices) {
+                crate::search_limits::fill_default_fields(&mut parsed.request.query, &fields);
+            }
             let allow_partial = allow_partial_results(&engine, &params)?;
             let mut result =
                 engine.count_scope_partial(&scope, &parsed.request, &sec, allow_partial)?;
@@ -986,11 +989,22 @@ pub(crate) fn compute_highlights(
     for (hit_pos, hit) in hits.iter().enumerate() {
         let analyzers = engine.analyzers_for_index(&hit.index);
         let meta = engine.get_index_metadata(&hit.index).ok();
+        // Offsets in the postings or in the term vectors: the unified highlighter reads them and
+        // analyzes nothing.
         let offsets_mapped = |field: &str| {
             meta.as_ref()
                 .and_then(|m| m.mapping.get_field_path(field))
                 .and_then(quorix_index::field_term_vector)
                 .is_some_and(|tv| tv.contains("offsets"))
+        };
+        let reads_offsets = |field: &str| {
+            offsets_mapped(field)
+                || meta
+                    .as_ref()
+                    .and_then(|m| m.mapping.get_field_path(field))
+                    .is_some_and(|fm| {
+                        quorix_index::field_params(fm).index_options.as_deref() == Some("offsets")
+                    })
         };
         let analyzers_of = |field: &str| {
             let mapping = meta.as_ref().and_then(|m| lookup_field_mapping(m, field))?;
@@ -1028,6 +1042,7 @@ pub(crate) fn compute_highlights(
             crate::index_settings::DEFAULT_MAX_ANALYZED_OFFSET,
         );
         let mut cut: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        let mut unread: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (field, cfg) in &expanded.fields {
             let values: Vec<&str> = match source_field_value(&source, field) {
                 Some(serde_json::Value::String(text)) => vec![text.as_str()],
@@ -1065,7 +1080,12 @@ pub(crate) fn compute_highlights(
                             ),
                         });
                     }
-                    texts.push(quorix_query::truncate_utf16_safe(text, max));
+                    let analyzed = quorix_query::truncate_utf16_safe(text, max);
+                    // The unified highlighter shows the whole text and marks the part it read.
+                    if kind == quorix_query::HighlightType::Unified && analyzed.len() < text.len() {
+                        unread.insert(field.clone(), (analyzed, &text[analyzed.len()..]));
+                    }
+                    texts.push(analyzed);
                     continue;
                 }
                 let analyzed = match kind {
@@ -1073,7 +1093,7 @@ pub(crate) fn compute_highlights(
                         "For large texts, indexing with offsets or term vectors, and highlighting \
                      with unified or fvh highlighter is recommended!",
                     ),
-                    quorix_query::HighlightType::Unified if !offsets_mapped(field) => Some(
+                    quorix_query::HighlightType::Unified if !reads_offsets(field) => Some(
                         "For large texts, indexing with offsets or term vectors is recommended!",
                     ),
                     _ => None,
@@ -1095,7 +1115,22 @@ pub(crate) fn compute_highlights(
             cut.insert(field.clone(), texts);
         }
         let field_values = |field: &str| -> Option<Vec<&str>> { cut.get(field).cloned() };
-        let result = quorix_query::highlight_document_values(field_values, query, &expanded, &ctx)?;
+        let mut result =
+            quorix_query::highlight_document_values(field_values, query, &expanded, &ctx)?;
+        for (field, (read, rest)) in &unread {
+            let tags = expanded.resolve_for_field(field);
+            if let Some(fragments) = result.fields.get_mut(field) {
+                for fragment in fragments {
+                    let mut plain = fragment.clone();
+                    for tag in tags.pre_tags.iter().chain(tags.post_tags) {
+                        plain = plain.replace(tag.as_str(), "");
+                    }
+                    if plain == *read {
+                        fragment.push_str(rest);
+                    }
+                }
+            }
+        }
         if result.is_empty() {
             out.push(None);
         } else {
@@ -1285,13 +1320,6 @@ fn validate_query_against_meta(
                                     reason: format!("For input string: \"{raw}\""),
                                 },
                             ));
-                        }
-                        if matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
-                            && !raw.chars().any(|c| c.is_ascii_digit())
-                        {
-                            return Err(QuorixError::IllegalArgument {
-                                reason: format!("failed to parse date field [{raw}]"),
-                            });
                         }
                     }
                 }
@@ -1735,19 +1763,17 @@ pub(crate) fn apply_index_limits(
     if let Some(aggs) = &parsed.aggs {
         crate::search_limits::check_aggs(aggs, &limits)?;
     }
-    if let Some(collapse) = &parsed.collapse {
-        for (name, inner) in &collapse.inner_hits {
-            let window = inner.request.from.saturating_add(inner.request.size);
-            if window > limits.inner_result_window {
-                return Err(too_large(
-                    format!(
-                        "Inner result window is too large, the inner hit definition's [{name}]'s \
-                         from + size must be less than or equal to: [{}] but was [{window}].",
-                        limits.inner_result_window
-                    ),
-                    "max_inner_result_window",
-                ));
-            }
+    if let Some(highlight) = &parsed.highlight {
+        let invalid = highlight.invalid_max_analyzer_offset.or_else(|| {
+            highlight
+                .fields
+                .values()
+                .find_map(|field| field.invalid_max_analyzer_offset)
+        });
+        if let Some(value) = invalid {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("the value [{value}] of max_analyzer_offset is invalid"),
+            });
         }
     }
     if let Some(fields) = engine.index_default_fields(indices) {
@@ -1878,7 +1904,11 @@ pub(crate) fn check_indices(
     for (position, index) in indices.iter().enumerate() {
         let one = std::slice::from_ref(index);
         let mut probe = request.clone();
-        let checked = validate_search_fields(engine, one, parsed, request)
+        // Queries without fields search the default fields of the index, which are checked too.
+        if let Some(fields) = engine.index_default_fields(one) {
+            crate::search_limits::fill_default_fields(&mut probe.query, &fields);
+        }
+        let checked = validate_search_fields(engine, one, parsed, &probe)
             .and_then(|()| apply_index_limits(engine, one, parsed, scroll, &mut probe));
         match checked {
             Ok(()) => kept.push(position),
@@ -2141,8 +2171,14 @@ impl SearchRun<'_> {
             [only] => only.as_str(),
             _ => "",
         };
+        // A search over one shard fetches in the same request as it queries.
+        let phase = if self.engine.shard_total(&self.scope.indices) == 1 {
+            "query"
+        } else {
+            "fetch"
+        };
         QuorixError::ShardFailed {
-            phase: "fetch".to_owned(),
+            phase: phase.to_owned(),
             failure: Box::new(self.engine.shard_failure(index, err)),
         }
     }
