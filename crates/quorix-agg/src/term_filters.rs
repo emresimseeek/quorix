@@ -219,6 +219,47 @@ pub(crate) fn require_number_or_date_field(
     Ok(())
 }
 
+/// Refuses an aggregation on a range field that has no range support, as the reference does.
+/// `histogram`, `date_histogram`, `value_count`, `cardinality` and `missing` accept them.
+pub(crate) fn reject_range_field_for(
+    kind: &AggKind,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    let (agg, field): (&str, &str) = match kind {
+        AggKind::Range(spec) => ("range", spec.field.as_str()),
+        AggKind::DateRange(spec) => ("date_range", spec.field.as_str()),
+        AggKind::RareTerms(spec) => ("rare_terms", spec.field.as_str()),
+        AggKind::SignificantTerms(spec) => ("significant_terms", spec.field.as_str()),
+        AggKind::Metric(metric) => {
+            let (name, field, scripted) = match metric {
+                MetricAggSpec::Min(f) => ("min", f.field.as_str(), f.script.is_some()),
+                MetricAggSpec::Max(f) => ("max", f.field.as_str(), f.script.is_some()),
+                MetricAggSpec::Sum(f) => ("sum", f.field.as_str(), f.script.is_some()),
+                MetricAggSpec::Avg(f) => ("avg", f.field.as_str(), f.script.is_some()),
+                MetricAggSpec::Stats(f) => ("stats", f.field.as_str(), f.script.is_some()),
+                MetricAggSpec::ExtendedStats(e) => (
+                    "extended_stats",
+                    e.field_spec.field.as_str(),
+                    e.field_spec.script.is_some(),
+                ),
+                MetricAggSpec::Percentiles(p) => ("percentiles", p.field.as_str(), false),
+                MetricAggSpec::PercentileRanks(p) => ("percentile_ranks", p.field.as_str(), false),
+                _ => return Ok(()),
+            };
+            if scripted {
+                return Ok(());
+            }
+            (name, field)
+        }
+        _ => return Ok(()),
+    };
+    if field.is_empty() {
+        return Ok(());
+    }
+    crate::range_values::reject_range_field(segments, field, sec, agg)
+}
+
 /// A `top_hits` sort on a field that no segment maps fails like a sort of the search does.
 pub(crate) fn require_sort_fields_mapped(
     kind: &AggKind,

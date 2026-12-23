@@ -475,7 +475,10 @@ impl TermsAggSpec {
     /// Returns the effective `shard_size` used for candidate pruning.
     #[must_use]
     pub fn effective_shard_size(&self) -> usize {
-        self.shard_size.unwrap_or(self.size).max(self.size)
+        // Without `shard_size` a shard keeps `size * 1.5 + 10` terms.
+        self.shard_size
+            .unwrap_or_else(|| self.size.saturating_mul(3) / 2 + 10)
+            .max(self.size)
     }
 
     /// Returns the effective `shard_min_doc_count`.

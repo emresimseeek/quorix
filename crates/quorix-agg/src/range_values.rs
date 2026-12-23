@@ -14,6 +14,10 @@ use crate::traits::too_many_buckets_error;
 /// Most buckets one range may span before the request is refused.
 const MAX_BUCKETS_PER_RANGE: i128 = 65_536;
 
+/// Most bucket entries one histogram pass over a segment may produce before the request is
+/// refused; it bounds the work of many documents with wide ranges.
+const MAX_ENTRIES_PER_PASS: u64 = 50_000_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeKind {
     Integer,
@@ -63,6 +67,57 @@ pub(crate) fn reject_range_field(
     Ok(())
 }
 
+/// `true` when any segment maps `field` as a `date` or `date_range` field.
+pub(crate) fn is_date_field(
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    field: &str,
+    sec: &SecurityContext,
+) -> bool {
+    segments.iter().any(|segment| {
+        segment
+            .field_id_by_name(field, sec)
+            .and_then(|fid| segment.field_info(fid, sec))
+            .is_some_and(|info| matches!(info.field_type.as_str(), "date" | "date_range"))
+    })
+}
+
+/// The documents of `segment` that hold at least one value of the range field `field`;
+/// `None` when it is not a range field there.
+pub(crate) fn docs_with_range_values(
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+) -> QuorixResult<Option<std::collections::HashSet<u32>>> {
+    if range_kind(segment, field, sec).is_none() {
+        return Ok(None);
+    }
+    let mut docs = std::collections::HashSet::new();
+    let Some(fid) = segment.field_id_by_name(field, sec) else {
+        return Ok(None);
+    };
+    if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    {
+        let mut iter = dict.iter_all();
+        while let Some((_term, meta)) = iter.next_ref()? {
+            let mut cursor =
+                postings
+                    .open_cursor_from_term_meta(&meta)
+                    .map_err(|e| QuorixError::Internal {
+                        reason: format!("failed to open range term cursor: {e}"),
+                        caused_by: None,
+                    })?;
+            loop {
+                let doc = cursor.next_doc();
+                if doc == NO_MORE_DOCS {
+                    break;
+                }
+                docs.insert(doc);
+            }
+        }
+    }
+    Ok(Some(docs))
+}
+
 /// Parses one stored range text into inclusive `(from, to)` bounds as numbers.
 fn parse_range(text: &str, kind: RangeKind, float32: bool) -> Option<(f64, f64)> {
     let lower_inclusive = text.starts_with('[');
@@ -108,7 +163,7 @@ fn parse_range(text: &str, kind: RangeKind, float32: bool) -> Option<(f64, f64)>
 }
 
 /// Calls `on_doc` with the ranges of every selected document of the segment.
-fn for_each_range_doc(
+pub(crate) fn for_each_range_doc(
     seg_idx: usize,
     segment: &dyn SegmentReader,
     field: &str,
@@ -209,6 +264,7 @@ pub(crate) fn for_each_histogram_value(
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     interval: f64,
     offset: f64,
+    hard_bounds: Option<(f64, f64)>,
     mut on_value: impl FnMut(u32, f64),
 ) -> QuorixResult<()> {
     let Some(kind) = range_kind(segment, field, sec) else {
@@ -224,6 +280,7 @@ pub(crate) fn for_each_histogram_value(
             reason: "Can't apply missing values on a class org.opensearch.search.aggregations.support.ValuesSource$Range".to_owned(),
         });
     }
+    let mut emitted = 0_u64;
     for_each_range_doc(
         seg_idx,
         segment,
@@ -234,8 +291,16 @@ pub(crate) fn for_each_histogram_value(
         |doc, ranges| {
             let mut previous = f64::NEG_INFINITY;
             for &(from, to) in ranges.iter() {
-                let start = ((from - offset) / interval).floor();
-                let end = ((to - offset) / interval).floor();
+                let mut start = ((from - offset) / interval).floor();
+                let mut end = ((to - offset) / interval).floor();
+                // Buckets outside `hard_bounds` never count, so open ends stop there.
+                if let Some((lo, hi)) = hard_bounds {
+                    start = start.max(((lo - offset) / interval).ceil());
+                    end = end.min(((hi - offset) / interval).floor());
+                    if start > end {
+                        continue;
+                    }
+                }
                 if !start.is_finite() || !end.is_finite() {
                     return Err(too_many_buckets_error(
                         MAX_BUCKETS_PER_RANGE as u64,
@@ -247,6 +312,13 @@ pub(crate) fn for_each_histogram_value(
                     return Err(too_many_buckets_error(
                         MAX_BUCKETS_PER_RANGE as u64,
                         u64::try_from(span).unwrap_or(u64::MAX),
+                    ));
+                }
+                emitted = emitted.saturating_add(span as u64);
+                if emitted > MAX_ENTRIES_PER_PASS {
+                    return Err(too_many_buckets_error(
+                        MAX_BUCKETS_PER_RANGE as u64,
+                        emitted,
                     ));
                 }
                 let mut key = start.max(previous);

@@ -1326,6 +1326,9 @@ pub(crate) fn execute_terms_agg_matched(
     if spec.field == "_index" && ctx.has_index_names() {
         return execute_index_terms(spec, sub_aggs, segments, sec, ctx, fill_mask);
     }
+    if !spec.field.is_empty() {
+        crate::range_values::reject_range_field(segments, &spec.field, sec, "terms")?;
+    }
     let allow_zero = sec.can_use_min_doc_count_zero();
     let min_doc_count = effective_final_min_doc_count(spec, allow_zero);
     let filters = CompiledFilterPair::compile(spec)?;
