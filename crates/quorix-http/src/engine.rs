@@ -9094,12 +9094,12 @@ impl SingleNodeEngine {
                 }
                 quorix_query::TrackTotalHits::Count(_) => (total_matched, TotalHitsRelation::Eq),
             };
-            let json = quorix_agg::format_aggregations_json(&agg_results).map_err(|err| {
-                QuorixError::Internal {
+            let json = quorix_agg::format_aggregations_json_with_meta(&agg_results, tree).map_err(
+                |err| QuorixError::Internal {
                     reason: format!("failed to serialize aggregations response: {err}"),
                     caused_by: None,
-                }
-            })?;
+                },
+            )?;
             return Ok(EngineSearchResult {
                 response: SearchResponse {
                     took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -9297,12 +9297,11 @@ impl SingleNodeEngine {
                 results
             };
 
-            let mut json = quorix_agg::format_aggregations_json(&agg_results).map_err(|err| {
-                QuorixError::Internal {
+            let mut json = quorix_agg::format_aggregations_json_with_meta(&agg_results, tree)
+                .map_err(|err| QuorixError::Internal {
                     reason: format!("failed to serialize aggregations response: {err}"),
                     caused_by: None,
-                }
-            })?;
+                })?;
             if has_derived_agg
                 && let Some(ref per_seg_docs) = derived_per_seg_docs
                 && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&json)

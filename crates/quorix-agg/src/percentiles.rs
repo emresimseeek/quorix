@@ -1316,7 +1316,7 @@ impl MetricAccumulator for PercentilesAccumulator {
             for &p in &self.spec.percents {
                 map.insert(format_percentile_key(p), sketch.quantile(p));
             }
-            PercentilesResult::Keyed { values: map }
+            PercentilesResult::keyed(map)
         } else {
             let values = self
                 .spec
@@ -1325,6 +1325,7 @@ impl MetricAccumulator for PercentilesAccumulator {
                 .map(|&p| PercentileBucket {
                     key: p,
                     value: sketch.quantile(p),
+                    value_as_string: None,
                 })
                 .collect();
             PercentilesResult::Unkeyed { values }
@@ -1415,7 +1416,7 @@ impl MetricAccumulator for PercentileRanksAccumulator {
             for &v in &self.spec.values {
                 map.insert(format_percentile_key(v), sketch.cdf_percent(v));
             }
-            PercentilesResult::Keyed { values: map }
+            PercentilesResult::keyed(map)
         } else {
             let values = self
                 .spec
@@ -1424,6 +1425,7 @@ impl MetricAccumulator for PercentileRanksAccumulator {
                 .map(|&v| PercentileBucket {
                     key: v,
                     value: sketch.cdf_percent(v),
+                    value_as_string: None,
                 })
                 .collect();
             PercentilesResult::Unkeyed { values }

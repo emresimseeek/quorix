@@ -409,7 +409,8 @@ pub fn parse_date_math_ms_with_format(
         now_ms
     } else if let Some(ms) = format
         .filter(|f| !f.trim().is_empty())
-        .and_then(|f| quorix_index::parse_date_with_format(anchor_str, f))
+        .and_then(|f| quorix_index::parse_date_with_format(anchor_str, f).map(|ms| (ms, f)))
+        .map(|(ms, f)| local_to_zone(ms, anchor_str, f, tz))
     {
         ms
     } else {
@@ -463,6 +464,41 @@ pub fn parse_date_math_ms_with_format(
     }
 
     Ok(ms)
+}
+
+/// Reads a date parsed with a custom `format` as wall-clock time of `tz` when neither the text nor
+/// the format names a zone or an epoch.
+fn local_to_zone(ms: i64, text: &str, format: &str, tz: &TimeZone) -> i64 {
+    let epoch = format.split("||").any(|f| f.trim().starts_with("epoch_"));
+    if epoch || has_zone_suffix(text) {
+        return ms;
+    }
+    let Ok(ts) = Timestamp::from_millisecond(ms) else {
+        return ms;
+    };
+    ts.to_zoned_datetime(TimeZone::UTC)
+        .datetime()
+        .to_zoned_datetime(tz.clone())
+        .map_or(ms, |z| z.timestamp().as_millisecond())
+}
+
+/// `true` when a date text with a time part ends in `Z` or a numeric UTC offset.
+fn has_zone_suffix(text: &str) -> bool {
+    let t = text.trim();
+    if !t.contains(':') {
+        return false;
+    }
+    if t.ends_with('Z') {
+        return true;
+    }
+    let b = t.as_bytes();
+    let tail = |n: usize| b.len() > n && matches!(b[b.len() - n - 1], b'+' | b'-');
+    let digits = |n: usize| b[b.len() - n..].iter().all(u8::is_ascii_digit);
+    (tail(4) && digits(4))
+        || (tail(5)
+            && b[b.len() - 3] == b':'
+            && digits(2)
+            && b[b.len() - 5..b.len() - 3].iter().all(u8::is_ascii_digit))
 }
 
 fn parse_iso_to_epoch_ms(s: &str, tz: &TimeZone) -> QuorixResult<i64> {
@@ -1395,6 +1431,7 @@ pub fn execute_histogram_agg(
         };
         out_buckets.push(HistogramBucket {
             key,
+            key_as_string: None,
             doc_count,
             sub_aggs: sub_res,
         });

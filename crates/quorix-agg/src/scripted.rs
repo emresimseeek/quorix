@@ -715,6 +715,7 @@ where
         .filter(|(_, c)| *c >= min_doc_count)
         .map(|(idx, doc_count)| HistogramBucket {
             key: idx as f64 * interval + offset,
+            key_as_string: None,
             doc_count,
             sub_aggs: BTreeMap::new(),
         })

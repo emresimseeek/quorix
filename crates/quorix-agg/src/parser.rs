@@ -16,8 +16,8 @@ use crate::ast::{
     AdjacencyMatrixSpec, AggKind, AggSpec, AggTree, AutoDateHistogramSpec, Bounds, BucketSortSpec,
     CalendarInterval, CardinalitySpec, ChildrenAggSpec, CompositeDateHistogramSourceSpec,
     CompositeGeotileGridSourceSpec, CompositeHistogramSourceSpec, CompositeKeyValue,
-    CompositeSource, CompositeSourceOrder, CompositeSourceSpec, CompositeSpec,
-    CompositeTermsSourceSpec, CumulativeSumSpec, DEFAULT_ADJACENCY_MATRIX_SEPARATOR,
+    CompositeMissingOrder, CompositeSource, CompositeSourceOrder, CompositeSourceSpec,
+    CompositeSpec, CompositeTermsSourceSpec, CumulativeSumSpec, DEFAULT_ADJACENCY_MATRIX_SEPARATOR,
     DEFAULT_AUTO_DATE_HISTOGRAM_BUCKETS, DEFAULT_CARDINALITY_PRECISION_THRESHOLD,
     DEFAULT_COMPOSITE_SIZE, DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE,
     DEFAULT_EXTENDED_STATS_BUCKET_SIGMA, DEFAULT_EXTENDED_STATS_SIGMA, DEFAULT_GEO_GRID_SIZE,
@@ -41,7 +41,7 @@ use crate::ast::{
     SignificantTermsSpec, SignificantTextSpec, TermsAggSpec, TermsCollectMode, TermsFilter,
     TermsMissing, TermsOrderCriterion, TermsOrderDir, TermsOrderKey, TopHitsSourceSpec,
     TopHitsSpec, TopMetricsField, TopMetricsSpec, TopSortMissing, TopSortOrder, TopSortSpec,
-    VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
+    ValueSourceExt, VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
 };
 use crate::field_names::{self as names, FORMAT, SCRIPT, TIME_ZONE, VALUES_SOURCE};
 
@@ -100,6 +100,12 @@ struct AggParser<'a> {
     agg_name: String,
     /// Type of that aggregation (the key that holds its body).
     agg_type: String,
+    /// Script, `missing` and `value_type` met in the body of the aggregation being parsed.
+    value_sources: Vec<ValueSourceExt>,
+    /// Value source of the aggregation the parser is in (`0` unless it has several).
+    value_slot: u32,
+    /// `missing_order` met in the composite source being parsed.
+    composite_missing_order: Option<CompositeMissingOrder>,
 }
 
 impl<'a> AggParser<'a> {
@@ -119,22 +125,157 @@ impl<'a> AggParser<'a> {
             str_buf: Vec::with_capacity(64),
             agg_name: String::new(),
             agg_type: String::new(),
+            value_sources: Vec::new(),
+            value_slot: 0,
+            composite_missing_order: None,
         })
     }
 
-    /// Handles a parameter no arm of the parser took: the parameters that need no evaluation are
-    /// consumed, the ones OpenSearch declares but Quorix cannot apply fail, the rest are unknown.
+    /// Handles a parameter no arm of the parser took: the parameters of a value source are
+    /// kept for the executor, the rest of the declared ones fail, undeclared ones are unknown.
     fn other_param(&mut self, parser: &str, key: &str, groups: &[&[&str]]) -> QuorixResult<()> {
         if !groups.iter().any(|group| group.contains(&key)) {
             return Err(names::unknown_field(parser, key, groups));
         }
         match key {
             "value_type" | "valueType" => {
-                self.read_string()?;
+                let hint = self.read_value_type(parser)?;
+                self.value_source().value_type = Some(hint);
+                Ok(())
+            }
+            "script" => {
+                if !matches!(self.peek_ws(), Some(b'"' | b'{')) {
+                    let token = self.next_token_name();
+                    return Err(names::unknown_field_text(&format!(
+                        "[{parser}] script doesn't support values of type: {token}"
+                    )));
+                }
+                let script = self.parse_script_spec(parser, 8)?;
+                self.value_source().script = Some(script);
+                Ok(())
+            }
+            "missing" => {
+                let value = self.read_missing_scalar(parser)?;
+                self.value_source().missing = Some(value);
+                Ok(())
+            }
+            "format" => {
+                let format = self.read_string()?;
+                self.value_source().format = Some(format);
                 Ok(())
             }
             _ => Err(names::unsupported(parser, key)),
         }
+    }
+
+    /// The value source of the slot the parser is in, created on first use.
+    fn value_source(&mut self) -> &mut ValueSourceExt {
+        let slot = self.value_slot;
+        if let Some(at) = self.value_sources.iter().position(|v| v.slot == slot) {
+            return &mut self.value_sources[at];
+        }
+        self.value_sources.push(ValueSourceExt {
+            slot,
+            ..ValueSourceExt::default()
+        });
+        self.value_sources
+            .last_mut()
+            .expect("an entry was just pushed")
+    }
+
+    /// Whether the value source of `slot` has a script.
+    fn has_value_script(&self, slot: u32) -> bool {
+        self.value_sources
+            .iter()
+            .any(|v| v.slot == slot && v.script.is_some())
+    }
+
+    /// `field` of a value source that also takes a script: one of the two is required.
+    fn field_or_script(&self, field: Option<String>, slot: u32) -> QuorixResult<String> {
+        match field {
+            Some(field) => Ok(field),
+            None if self.has_value_script(slot) => Ok(String::new()),
+            None => Err(QuorixError::IllegalArgument {
+                reason: "Required one of fields [field, script], but none were specified. "
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// A `value_type` hint, refused when OpenSearch knows no such type.
+    fn read_value_type(&mut self, parser: &str) -> QuorixResult<String> {
+        let value = self.read_string()?;
+        if matches!(
+            value.as_str(),
+            "string"
+                | "double"
+                | "float"
+                | "number"
+                | "numeric"
+                | "long"
+                | "integer"
+                | "short"
+                | "byte"
+                | "unsigned_long"
+                | "date"
+                | "ip"
+                | "boolean"
+        ) {
+            Ok(value)
+        } else {
+            Err(names::failed_field(
+                parser,
+                "value_type",
+                "illegal_argument_exception",
+                format!("Unknown value type [{value}]"),
+            ))
+        }
+    }
+
+    /// A `missing` replacement: a string, a number or a boolean.
+    fn read_missing_scalar(&mut self, parser: &str) -> QuorixResult<serde_json::Value> {
+        if matches!(self.peek_ws(), Some(b'{' | b'[')) {
+            let token = self.next_token_name();
+            return Err(names::unknown_field_text(&format!(
+                "[{parser}] missing doesn't support values of type: {token}"
+            )));
+        }
+        let raw = self.capture_raw(8)?;
+        serde_json::from_str(&raw)
+            .map_err(|err| self.error_at_prev(format!("invalid [missing]: {err}")))
+    }
+
+    /// `missing` of an aggregation that substitutes a number itself: a number (or a numeric
+    /// string) is returned; the value is always kept as the `missing` of the value source too.
+    fn read_missing_number(&mut self) -> QuorixResult<Option<f64>> {
+        let parser = self.agg_type.clone();
+        let value = self.read_missing_scalar(&parser)?;
+        let number = match &value {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        self.value_source().missing = Some(value);
+        Ok(number.filter(|n| n.is_finite()))
+    }
+
+    /// Runs `read` on a `missing` value and keeps the JSON it consumed as the `missing` of the
+    /// value source.
+    fn noted_missing<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> QuorixResult<T>,
+    ) -> QuorixResult<T> {
+        let _ = self.peek_ws();
+        let start = self.parser.offset();
+        let out = read(self)?;
+        let end = self.parser.offset();
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.input[start..end])
+            && !value.is_object()
+            && !value.is_array()
+        {
+            self.value_source().missing = Some(value);
+        }
+        Ok(out)
     }
 
     /// A date `format` of a bucket aggregation, refused when OpenSearch builds no formatter for it.
@@ -170,9 +311,29 @@ impl<'a> AggParser<'a> {
             "script",
             "order",
         ];
-        if key == "value_type" {
-            self.read_string()?;
-            return Ok(());
+        match key {
+            "value_type" | "script" => return self.other_param("composite", key, &[COMMON]),
+            "missing_order" => {
+                let value = self.read_string()?;
+                self.composite_missing_order = Some(match value.to_ascii_lowercase().as_str() {
+                    "default" => CompositeMissingOrder::Default,
+                    "first" => CompositeMissingOrder::First,
+                    "last" => CompositeMissingOrder::Last,
+                    _ => {
+                        return Err(names::failed_field(
+                            source,
+                            "missing_order",
+                            "illegal_argument_exception",
+                            format!(
+                                "No enum constant org.opensearch.search.aggregations.bucket.missing.MissingOrder.{}",
+                                value.to_uppercase()
+                            ),
+                        ));
+                    }
+                });
+                return Ok(());
+            }
+            _ => {}
         }
         if COMMON.contains(&key) || extra.contains(&key) {
             return Err(names::unsupported("composite", &format!("{source}.{key}")));
@@ -426,6 +587,8 @@ impl<'a> AggParser<'a> {
         let mut type_key: Option<String> = None;
         let mut has_sub_aggs = false;
         let mut sub_aggs = AggTree::new();
+        let mut value_sources: Vec<ValueSourceExt> = Vec::new();
+        let mut meta: Option<serde_json::Value> = None;
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -466,13 +629,16 @@ impl<'a> AggParser<'a> {
                 self.agg_name.clear();
                 self.agg_name.push_str(agg_name);
                 self.agg_type.clone_from(&key);
+                self.value_sources.clear();
+                self.value_slot = 0;
             }
             match key.as_str() {
                 "aggs" | "aggregations" => {
                     sub_aggs = self.parse_agg_map(depth + 1)?;
                 }
                 "meta" => {
-                    self.skip_json_value(depth + 1)?;
+                    let raw = self.capture_raw(depth + 1)?;
+                    meta = serde_json::from_str(&raw).ok();
                 }
                 "avg" => {
                     kind = Some(AggKind::Metric(MetricAggSpec::Avg(
@@ -761,11 +927,19 @@ impl<'a> AggParser<'a> {
                     });
                 }
             }
+            if !matches!(key.as_str(), "aggs" | "aggregations" | "meta") {
+                value_sources = std::mem::take(&mut self.value_sources);
+            }
         }
         let kind = kind.ok_or_else(|| {
             names::parsing(format!("Missing definition for aggregation [{agg_name}]"))
         })?;
-        Ok(AggSpec { kind, sub_aggs })
+        Ok(AggSpec {
+            kind,
+            sub_aggs,
+            value_sources,
+            meta,
+        })
     }
 
     fn parse_single_string_agg_body(
@@ -1072,7 +1246,6 @@ impl<'a> AggParser<'a> {
         let mut missing: Option<f64> = None;
         let mut format: Option<String> = None;
         let mut value_type: Option<String> = None;
-        let mut script: Option<quorix_query::ScriptSpec> = None;
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -1091,31 +1264,21 @@ impl<'a> AggParser<'a> {
             self.expect_colon()?;
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "format" => format = Some(self.read_string()?),
-                "value_type" => value_type = Some(self.read_string()?),
-                "script" => script = Some(self.parse_script_spec(agg_type, depth + 1)?),
-                "valueType" => value_type = Some(self.read_string()?),
+                "value_type" | "valueType" => value_type = Some(self.read_value_type(agg_type)?),
                 other => {
                     self.other_param(agg_type, other, &[VALUES_SOURCE, FORMAT, SCRIPT])?;
                 }
             }
         }
-        let field = match (field, script.is_some()) {
-            (Some(f), _) => f,
-            (None, true) => String::new(),
-            (None, false) => {
-                return Err(self.error_at_prev(format!(
-                    "[{agg_type}] aggregation requires [field] or [script]"
-                )));
-            }
-        };
+        let field = self.field_or_script(field, 0)?;
         Ok(FieldMetricSpec {
             field,
             missing,
             format,
             value_type,
-            script,
+            script: None,
         })
     }
 
@@ -1156,7 +1319,7 @@ impl<'a> AggParser<'a> {
                     }
                     compression = c;
                 }
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "format" => format = Some(self.read_string()?),
                 other => {
                     self.other_param(
@@ -1167,9 +1330,7 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = field.ok_or_else(|| {
-            self.error_at_prev("[median_absolute_deviation] aggregation requires [field]")
-        })?;
+        let field = self.field_or_script(field, 0)?;
         Ok(MedianAbsoluteDeviationSpec {
             field,
             compression,
@@ -1224,7 +1385,7 @@ impl<'a> AggParser<'a> {
                     let v = self.read_u64_value("shard_size")?;
                     shard_size = Some(usize::try_from(v).unwrap_or(usize::MAX));
                 }
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 other => {
                     self.other_param(
                         "variable_width_histogram",
@@ -1240,9 +1401,7 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = field.ok_or_else(|| {
-            self.error_at_prev("[variable_width_histogram] aggregation requires [field]")
-        })?;
+        let field = self.field_or_script(field, 0)?;
         Ok(VariableWidthHistogramSpec {
             field,
             buckets,
@@ -1278,9 +1437,11 @@ impl<'a> AggParser<'a> {
             self.expect_colon()?;
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "format" => format = Some(self.read_string()?),
-                "value_type" => value_type = Some(self.read_string()?),
+                "value_type" | "valueType" => {
+                    value_type = Some(self.read_value_type("extended_stats")?);
+                }
                 "sigma" => {
                     let s = self.read_f64_value("sigma")?;
                     if s < 0.0 {
@@ -1297,8 +1458,7 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = field
-            .ok_or_else(|| self.error_at_prev("[extended_stats] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         Ok(ExtendedStatsSpec {
             field_spec: FieldMetricSpec {
                 field,
@@ -1338,7 +1498,9 @@ impl<'a> AggParser<'a> {
                 "value" => value = Some(self.parse_weighted_avg_term("value", depth + 1)?),
                 "weight" => weight = Some(self.parse_weighted_avg_term("weight", depth + 1)?),
                 "format" => format = Some(self.read_string()?),
-                "value_type" | "valueType" => value_type = Some(self.read_string()?),
+                "value_type" | "valueType" => {
+                    value_type = Some(self.read_value_type("weighted_avg")?);
+                }
                 other => {
                     self.other_param(
                         "weighted_avg",
@@ -1367,6 +1529,7 @@ impl<'a> AggParser<'a> {
     ) -> QuorixResult<WeightedAvgTerm> {
         self.check_depth(depth)?;
         self.expect_byte(b'{', "`{` starting weighted_avg term")?;
+        self.value_slot = u32::from(side == "weight");
         let mut field: Option<String> = None;
         let mut missing: Option<f64> = None;
         let mut first = true;
@@ -1387,12 +1550,10 @@ impl<'a> AggParser<'a> {
             self.expect_colon()?;
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "script" => {
-                    return Err(names::unsupported(
-                        "weighted_avg",
-                        &format!("{side}.script"),
-                    ));
+                    let script = self.parse_script_spec("weighted_avg", depth + 1)?;
+                    self.value_source().script = Some(script);
                 }
                 other => {
                     return Err(names::nested_unknown_field(
@@ -1405,8 +1566,21 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = field
-            .ok_or_else(|| self.error_at_prev(format!("[weighted_avg.{side}] requires [field]")))?;
+        let slot = self.value_slot;
+        self.value_slot = 0;
+        let field = match field {
+            Some(field) => field,
+            None if self.has_value_script(slot) => String::new(),
+            None => {
+                return Err(names::failed_field(
+                    "weighted_avg",
+                    side,
+                    "illegal_argument_exception",
+                    "[field] and [script] cannot both be null.  Please specify one or the other."
+                        .to_owned(),
+                ));
+            }
+        };
         Ok(WeightedAvgTerm { field, missing })
     }
 
@@ -1473,7 +1647,6 @@ impl<'a> AggParser<'a> {
         let mut field: Option<String> = None;
         let mut precision_threshold: usize = DEFAULT_CARDINALITY_PRECISION_THRESHOLD;
         let mut missing: Option<TermsMissing> = None;
-        let mut script: Option<quorix_query::ScriptSpec> = None;
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -1500,9 +1673,8 @@ impl<'a> AggParser<'a> {
                     );
                     precision_threshold = clamped as usize;
                 }
-                "missing" => missing = Some(self.parse_terms_missing()?),
-                "script" => script = Some(self.parse_script_spec("cardinality", depth + 1)?),
-                "value_type" | "valueType" | "execution_hint" => {
+                "missing" => missing = Some(self.noted_missing(|p| p.parse_terms_missing())?),
+                "execution_hint" => {
                     self.read_string()?;
                 }
                 "rehash" => {
@@ -1521,20 +1693,12 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = match (field, script.is_some()) {
-            (Some(f), _) => f,
-            (None, true) => String::new(),
-            (None, false) => {
-                return Err(
-                    self.error_at_prev("[cardinality] aggregation requires [field] or [script]")
-                );
-            }
-        };
+        let field = self.field_or_script(field, 0)?;
         Ok(CardinalitySpec {
             field,
             precision_threshold,
             missing,
-            script,
+            script: None,
         })
     }
 
@@ -1667,7 +1831,7 @@ impl<'a> AggParser<'a> {
                     percents = Some(ps);
                 }
                 "keyed" => keyed = self.read_bool_value("keyed")?,
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "tdigest" => {
                     if method.is_some() {
                         return Err(QuorixError::IllegalArgument {
@@ -1685,9 +1849,8 @@ impl<'a> AggParser<'a> {
                     method = Some(self.parse_hdr_body(depth + 1)?);
                 }
                 "value_type" | "valueType" => {
-                    self.read_string()?;
+                    self.read_value_type("percentiles")?;
                 }
-                "format" | "script" => return Err(names::unsupported("percentiles", &key)),
                 other => {
                     self.other_param(
                         "percentiles",
@@ -1702,8 +1865,7 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = field
-            .ok_or_else(|| self.error_at_prev("[percentiles] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         Ok(PercentilesSpec {
             field,
             percents: percents.unwrap_or_else(|| DEFAULT_PERCENTILES.to_vec()),
@@ -1741,7 +1903,7 @@ impl<'a> AggParser<'a> {
                 "field" => field = Some(self.read_string()?),
                 "values" => values = Some(self.read_f64_array("values", depth + 1)?),
                 "keyed" => keyed = self.read_bool_value("keyed")?,
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "tdigest" => {
                     if method.is_some() {
                         return Err(QuorixError::IllegalArgument {
@@ -1759,9 +1921,8 @@ impl<'a> AggParser<'a> {
                     method = Some(self.parse_hdr_body(depth + 1)?);
                 }
                 "value_type" | "valueType" => {
-                    self.read_string()?;
+                    self.read_value_type("percentile_ranks")?;
                 }
-                "format" | "script" => return Err(names::unsupported("percentile_ranks", &key)),
                 other => {
                     self.other_param(
                         "percentile_ranks",
@@ -1776,8 +1937,7 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field = field
-            .ok_or_else(|| self.error_at_prev("[percentile_ranks] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         let values = values.ok_or_else(|| {
             self.error_at_prev("[percentile_ranks] aggregation requires [values]")
         })?;
@@ -1804,7 +1964,6 @@ impl<'a> AggParser<'a> {
         let mut exclude: Option<TermsFilter> = None;
         let mut missing: Option<TermsMissing> = None;
         let mut collect_mode = TermsCollectMode::Auto;
-        let mut script: Option<quorix_query::ScriptSpec> = None;
         let mut first = true;
 
         loop {
@@ -1846,8 +2005,7 @@ impl<'a> AggParser<'a> {
                 "order" => order = self.parse_terms_order(depth + 1)?,
                 "include" => include = Some(self.parse_terms_filter("include", depth + 1)?),
                 "exclude" => exclude = Some(self.parse_terms_filter("exclude", depth + 1)?),
-                "missing" => missing = Some(self.parse_terms_missing()?),
-                "script" => script = Some(self.parse_script_spec("terms", depth + 1)?),
+                "missing" => missing = Some(self.noted_missing(|p| p.parse_terms_missing())?),
                 "execution_hint" => {
                     let hint = self.read_string()?;
                     if !matches!(hint.as_str(), "map" | "global_ordinals") {
@@ -1912,16 +2070,7 @@ impl<'a> AggParser<'a> {
             ));
         }
 
-        let field = match (field, script.is_some()) {
-            (Some(f), _) => f,
-            (None, true) => String::new(),
-            (None, false) => {
-                return Err(QuorixError::IllegalArgument {
-                    reason: "Required one of fields [field, script], but none were specified. "
-                        .to_owned(),
-                });
-            }
-        };
+        let field = self.field_or_script(field, 0)?;
         Ok(TermsAggSpec {
             field,
             size,
@@ -1934,7 +2083,7 @@ impl<'a> AggParser<'a> {
             exclude,
             missing,
             collect_mode,
-            script,
+            script: None,
         })
     }
 
@@ -2294,7 +2443,6 @@ impl<'a> AggParser<'a> {
         let mut hard_bounds: Option<Bounds<f64>> = None;
         let mut keyed = false;
         let mut missing: Option<f64> = None;
-        let mut script: Option<quorix_query::ScriptSpec> = None;
         let mut order: Vec<TermsOrderCriterion> = Vec::new();
         let mut first = true;
 
@@ -2331,13 +2479,8 @@ impl<'a> AggParser<'a> {
                     hard_bounds = Some(self.parse_f64_bounds("hard_bounds", depth + 1)?);
                 }
                 "keyed" => keyed = self.read_bool_value("keyed")?,
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 "order" => order = self.parse_terms_order(depth + 1)?,
-                "script" => script = Some(self.parse_script_spec("histogram", depth + 1)?),
-                "value_type" | "valueType" => {
-                    self.read_string()?;
-                }
-                "format" => return Err(names::unsupported("histogram", &key)),
                 other => {
                     self.other_param(
                         "histogram",
@@ -2361,8 +2504,7 @@ impl<'a> AggParser<'a> {
             }
         }
 
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[histogram] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         let interval = interval
             .ok_or_else(|| self.error_at_prev("[histogram] aggregation requires [interval]"))?;
         Ok(HistogramSpec {
@@ -2372,7 +2514,7 @@ impl<'a> AggParser<'a> {
             min_doc_count,
             extended_bounds,
             hard_bounds,
-            script,
+            script: None,
             keyed,
             missing,
             order,
@@ -2470,7 +2612,7 @@ impl<'a> AggParser<'a> {
                 }
                 "format" => format = Some(self.read_date_format()?),
                 "keyed" => keyed = self.read_bool_value("keyed")?,
-                "missing" => missing = Some(self.read_date_bound("missing")?),
+                "missing" => missing = Some(self.noted_missing(|p| p.read_date_bound("missing"))?),
                 "order" => order = self.parse_terms_order(depth + 1)?,
                 other => {
                     self.other_param(
@@ -2498,8 +2640,7 @@ impl<'a> AggParser<'a> {
             }
         }
 
-        let field = field
-            .ok_or_else(|| self.error_at_prev("[date_histogram] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         match (fixed_interval, calendar_interval) {
             (Some(_), Some(_)) => {
                 return Err(self.error_at_prev(
@@ -2582,7 +2723,7 @@ impl<'a> AggParser<'a> {
                 }
                 "time_zone" => time_zone = Some(self.read_string()?),
                 "format" => format = Some(self.read_date_format()?),
-                "missing" => missing = Some(self.read_date_bound("missing")?),
+                "missing" => missing = Some(self.noted_missing(|p| p.read_date_bound("missing"))?),
                 other => {
                     self.other_param(
                         "auto_date_histogram",
@@ -2599,9 +2740,7 @@ impl<'a> AggParser<'a> {
             }
         }
 
-        let field = field.ok_or_else(|| {
-            self.error_at_prev("[auto_date_histogram] aggregation requires [field]")
-        })?;
+        let field = self.field_or_script(field, 0)?;
         Ok(AutoDateHistogramSpec {
             field,
             buckets,
@@ -2699,7 +2838,7 @@ impl<'a> AggParser<'a> {
                     ranges = Some(list);
                 }
                 "keyed" => keyed = self.read_bool_value("keyed")?,
-                "missing" => missing = Some(self.read_f64_value("missing")?),
+                "missing" => missing = self.read_missing_number()?,
                 other => {
                     self.other_param(
                         "range",
@@ -2710,8 +2849,7 @@ impl<'a> AggParser<'a> {
             }
         }
 
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[range] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         let ranges =
             ranges.ok_or_else(|| self.error_at_prev("[range] aggregation requires [ranges]"))?;
         if ranges.is_empty() {
@@ -2828,7 +2966,7 @@ impl<'a> AggParser<'a> {
                 "time_zone" => time_zone = Some(self.read_string()?),
                 "format" => format = Some(self.read_date_format()?),
                 "keyed" => keyed = self.read_bool_value("keyed")?,
-                "missing" => missing = Some(self.read_date_bound("missing")?),
+                "missing" => missing = Some(self.noted_missing(|p| p.read_date_bound("missing"))?),
                 other => {
                     self.other_param(
                         "date_range",
@@ -2845,8 +2983,7 @@ impl<'a> AggParser<'a> {
             }
         }
 
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[date_range] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         let ranges = ranges
             .ok_or_else(|| self.error_at_prev("[date_range] aggregation requires [ranges]"))?;
         if ranges.is_empty() {
@@ -2965,8 +3102,7 @@ impl<'a> AggParser<'a> {
             }
         }
 
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[ip_range] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         let ranges =
             ranges.ok_or_else(|| self.error_at_prev("[ip_range] aggregation requires [ranges]"))?;
         if ranges.is_empty() {
@@ -4159,6 +4295,7 @@ impl<'a> AggParser<'a> {
         self.expect_byte(b'{', "top_hits body")?;
         let mut spec = TopHitsSpec::default();
         let mut first = true;
+        let mut source_explicit = false;
         loop {
             match self.peek_ws() {
                 Some(b'}') => {
@@ -4178,7 +4315,10 @@ impl<'a> AggParser<'a> {
                 "from" => spec.from = self.read_u64_value("top_hits.from")? as usize,
                 "size" => spec.size = self.read_u64_value("top_hits.size")? as usize,
                 "sort" => spec.sort = self.parse_top_sort_array(depth + 1)?,
-                "_source" => spec.source = self.parse_top_hits_source(depth + 1)?,
+                "_source" => {
+                    source_explicit = true;
+                    spec.source = self.parse_top_hits_source(depth + 1)?;
+                }
                 "stored_fields" => {
                     spec.stored_fields = Some(self.read_string_or_string_array()?);
                 }
@@ -4216,6 +4356,10 @@ impl<'a> AggParser<'a> {
                     )));
                 }
             }
+        }
+        // `_source` is off when script fields are asked for and no filter is given.
+        if spec.script_fields.is_some() && !source_explicit {
+            spec.source = TopHitsSourceSpec::None;
         }
         Ok(spec)
     }
@@ -4362,8 +4506,7 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[geo_bounds] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         Ok(GeoBoundsSpec {
             field,
             wrap_longitude,
@@ -4396,8 +4539,7 @@ impl<'a> AggParser<'a> {
                 self.other_param("geo_centroid", &key, &[VALUES_SOURCE, SCRIPT])?;
             }
         }
-        let field = field
-            .ok_or_else(|| self.error_at_prev("[geo_centroid] aggregation requires [field]"))?;
+        let field = self.field_or_script(field, 0)?;
         Ok(GeoCentroidSpec { field })
     }
 
@@ -4630,6 +4772,7 @@ impl<'a> AggParser<'a> {
                         tf = false;
                         self.expect_byte(b'{', "'{' for multi_terms.terms item")?;
                         let mut item = MultiTermField::new("");
+                        self.value_slot = u32::try_from(spec.terms.len()).unwrap_or(u32::MAX);
                         let mut inf = true;
                         loop {
                             match self.peek_ws() {
@@ -4652,9 +4795,23 @@ impl<'a> AggParser<'a> {
                             self.expect_byte(b':', "':' in multi_terms.terms item")?;
                             match ik.as_str() {
                                 "field" => item.field = self.read_string()?,
-                                "missing" => item.missing = Some(self.parse_terms_missing()?),
+                                "missing" => {
+                                    item.missing =
+                                        Some(self.noted_missing(|p| p.parse_terms_missing())?)
+                                }
                                 "value_type" => {
-                                    self.read_string()?;
+                                    // OpenSearch ignores a hint it does not know here.
+                                    let hint = self.read_string()?;
+                                    self.value_source().value_type = Some(hint);
+                                }
+                                "script" => {
+                                    let script =
+                                        self.parse_script_spec("multi_terms", depth + 1)?;
+                                    self.value_source().script = Some(script);
+                                }
+                                "format" => {
+                                    let format = self.read_string()?;
+                                    self.value_source().format = Some(format);
                                 }
                                 other => {
                                     const ITEM: &[&str] = &[
@@ -4679,9 +4836,13 @@ impl<'a> AggParser<'a> {
                                 }
                             }
                         }
-                        if item.field.is_empty() {
-                            return Err(self.error_at_prev(
-                                "multi_terms.terms entry requires non-empty [field]",
+                        if item.field.is_empty() && !self.has_value_script(self.value_slot) {
+                            return Err(names::failed_field(
+                                "multi_terms",
+                                "terms",
+                                "illegal_argument_exception",
+                                "[field] and [script] cannot both be null.  Please specify one or the other."
+                                    .to_owned(),
                             ));
                         }
                         spec.terms.push(item);
@@ -4734,10 +4895,23 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        if spec.terms.is_empty() {
-            return Err(QuorixError::IllegalArgument {
-                reason: "multi_terms aggregation requires at least one entry in [terms]".to_owned(),
-            });
+        self.value_slot = 0;
+        if spec.terms.len() < 2 {
+            let found = spec.terms.len();
+            let hint = if found == 1 {
+                " Use terms aggregation for single term aggregation"
+            } else {
+                ""
+            };
+            return Err(names::failed_field(
+                "multi_terms",
+                "terms",
+                "illegal_argument_exception",
+                format!(
+                    "multi term aggregation must has at least 2 terms. Found [{found}] in [{}]{hint}",
+                    self.agg_name
+                ),
+            ));
         }
         Ok(spec)
     }
@@ -4803,7 +4977,7 @@ impl<'a> AggParser<'a> {
                 }
                 "include" => spec.include = Some(self.parse_terms_filter(&key, depth + 1)?),
                 "exclude" => spec.exclude = Some(self.parse_terms_filter(&key, depth + 1)?),
-                "missing" => spec.missing = Some(self.parse_terms_missing()?),
+                "missing" => spec.missing = Some(self.noted_missing(|p| p.parse_terms_missing())?),
                 other => self.other_param(
                     "rare_terms",
                     other,
@@ -4816,8 +4990,11 @@ impl<'a> AggParser<'a> {
                 )?,
             }
         }
-        if spec.field.is_empty() {
-            return Err(self.error_at_prev("[rare_terms] aggregation requires [field]"));
+        if spec.field.is_empty() && !self.has_value_script(0) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Required one of fields [field, script], but none were specified. "
+                    .to_owned(),
+            });
         }
         if spec.max_doc_count == 0 || spec.max_doc_count > MAX_RARE_TERMS_MAX_DOC_COUNT {
             return Err(QuorixError::IllegalArgument {
@@ -4907,8 +5084,11 @@ impl<'a> AggParser<'a> {
                 )?,
             }
         }
-        if spec.field.is_empty() {
-            return Err(self.error_at_prev("[significant_terms] aggregation requires [field]"));
+        if spec.field.is_empty() && !self.has_value_script(0) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Required one of fields [field, script], but none were specified. "
+                    .to_owned(),
+            });
         }
         Ok(spec)
     }
@@ -5271,6 +5451,7 @@ impl<'a> AggParser<'a> {
                 Ok(CompositeKeyValue::Bool(false))
             }
             Some(b) if b.is_ascii_digit() || b == b'-' => {
+                self.parser.read.eat(1);
                 let raw = self.read_number_raw(b)?;
                 if raw.contains(['.', 'e', 'E']) {
                     let f = raw.parse::<f64>().map_err(|_| {
@@ -5359,11 +5540,7 @@ impl<'a> AggParser<'a> {
                             other => self.composite_other("terms", other, &[])?,
                         }
                     }
-                    let field = field.ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "missing [field] in composite terms source [{source_name}]"
-                        ))
-                    })?;
+                    let field = self.field_or_script(field, self.value_slot)?;
                     spec = Some(CompositeSourceSpec::Terms(CompositeTermsSourceSpec {
                         field,
                         order,
@@ -5404,11 +5581,7 @@ impl<'a> AggParser<'a> {
                             other => self.composite_other("histogram", other, &["interval"])?,
                         }
                     }
-                    let field = field.ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "missing [field] in composite histogram source [{source_name}]"
-                        ))
-                    })?;
+                    let field = self.field_or_script(field, self.value_slot)?;
                     let interval = interval.ok_or_else(|| {
                         self.error_at_prev(format!(
                             "missing [interval] in composite histogram source [{source_name}]"
@@ -5500,11 +5673,7 @@ impl<'a> AggParser<'a> {
                             )?,
                         }
                     }
-                    let field = field.ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "missing [field] in composite date_histogram source [{source_name}]"
-                        ))
-                    })?;
+                    let field = self.field_or_script(field, self.value_slot)?;
                     if calendar_interval.is_some() && fixed_interval.is_some() {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
@@ -5664,11 +5833,23 @@ impl<'a> AggParser<'a> {
                         self.expect_byte(b'{', "composite.sources[]")?;
                         let src_name = self.read_string()?;
                         self.expect_byte(b':', "composite.sources[]")?;
+                        self.value_slot = u32::try_from(sources.len()).unwrap_or(u32::MAX);
+                        self.composite_missing_order = None;
                         let src_spec = self.parse_composite_source_body(&src_name, depth + 1)?;
+                        self.value_slot = 0;
                         self.expect_byte(b'}', "composite.sources[]")?;
+                        let missing_order = self.composite_missing_order.take().unwrap_or_default();
+                        if missing_order != CompositeMissingOrder::Default
+                            && !src_spec.missing_bucket()
+                        {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: "missing_order require missing_bucket is true".to_owned(),
+                            });
+                        }
                         sources.push(CompositeSource {
                             name: src_name,
                             spec: src_spec,
+                            missing_order,
                         });
                     }
                 }
@@ -5844,7 +6025,7 @@ impl<'a> AggParser<'a> {
                 other => self.other_param("missing", other, &[VALUES_SOURCE, FORMAT, SCRIPT])?,
             }
         }
-        let field = field.ok_or_else(|| self.error_at_prev("missing [field] in [missing] agg"))?;
+        let field = self.field_or_script(field, 0)?;
         Ok(MissingSpec { field })
     }
 
@@ -6089,8 +6270,7 @@ impl<'a> AggParser<'a> {
                 )?,
             }
         }
-        let field =
-            field.ok_or_else(|| self.error_at_prev("missing [field] in [geo_distance] agg"))?;
+        let field = self.field_or_script(field, 0)?;
         let origin =
             origin.ok_or_else(|| self.error_at_prev("missing [origin] in [geo_distance] agg"))?;
         if ranges.is_empty() {
@@ -6225,8 +6405,7 @@ impl<'a> AggParser<'a> {
                 )?,
             }
         }
-        let field =
-            field.ok_or_else(|| self.error_at_prev(format!("missing [field] in [{agg_type}]")))?;
+        let field = self.field_or_script(field, 0)?;
         Ok((field, precision, size, shard_size, bounds))
     }
 }

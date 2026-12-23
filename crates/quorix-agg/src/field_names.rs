@@ -150,7 +150,13 @@ pub(crate) fn unknown_field(parser: &str, field: &str, groups: &[&[&str]]) -> Qu
         ),
         line: None,
         col: None,
-        caused_by: None,
+        // The significance parsers read their heuristics as named objects.
+        caused_by: parser.starts_with("significant_").then(|| {
+            Box::new(CausedBy::new(
+                "named_object_not_found_exception",
+                format!("unknown field [{field}]"),
+            ))
+        }),
     }
 }
 

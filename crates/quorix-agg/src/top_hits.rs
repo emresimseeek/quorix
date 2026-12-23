@@ -191,9 +191,15 @@ fn read_sort_key(
     doc_id: u32,
     score: f32,
     scratch: &mut Vec<u8>,
+    ids: Option<(&dyn SegmentReader, &SecurityContext)>,
 ) -> QuorixResult<SortKey> {
     if spec.field == "_doc" {
         return Ok(SortKey::U64(u64::from(doc_id)));
+    }
+    if spec.field == "_id"
+        && let Some((segment, sec)) = ids
+    {
+        return Ok(SortKey::String(resolve_doc_id(segment, doc_id, sec)));
     }
     if spec.field == "_score" {
         return Ok(SortKey::F64(shortest_f64(score)));
@@ -476,6 +482,9 @@ fn project_source_bytes(bytes: &[u8], spec: &TopHitsSourceSpec) -> Option<RawJso
 
 /// Resolves document `_id` from the segment's primary index, falling back to numeric `doc_id`.
 fn resolve_doc_id(segment: &dyn SegmentReader, doc_id: u32, sec: &SecurityContext) -> String {
+    if let Some(id) = segment.primary_id_for_doc(doc_id, sec) {
+        return id.to_owned();
+    }
     for (id, entry) in segment.id_primary_index(sec).iter().flatten() {
         if entry.doc_id == doc_id {
             return id.to_owned();
@@ -568,7 +577,7 @@ impl TopHitsCollector {
             .sorts
             .iter()
             .map(|s| {
-                if s.field == "_score" || s.field == "_doc" {
+                if s.field == "_score" || s.field == "_doc" || s.field == "_id" {
                     None
                 } else {
                     segment
@@ -616,6 +625,7 @@ impl TopHitsCollector {
                                         doc_id,
                                         score,
                                         &mut scratch,
+                                        Some((segment, sec)),
                                     )?);
                                 }
                                 let cand = RankedCandidate {
@@ -956,7 +966,7 @@ impl TopMetricsCollector {
             .sorts
             .iter()
             .map(|s| {
-                if s.field == "_score" || s.field == "_doc" {
+                if s.field == "_score" || s.field == "_doc" || s.field == "_id" {
                     None
                 } else {
                     segment
@@ -1002,6 +1012,7 @@ impl TopMetricsCollector {
                                     doc_id,
                                     score,
                                     &mut scratch,
+                                    Some((segment, sec)),
                                 )?);
                             }
                             let cand = RankedCandidate {

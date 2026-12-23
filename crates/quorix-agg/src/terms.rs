@@ -1136,7 +1136,7 @@ pub(crate) fn resolve_sub_agg_metric(
             MetricResult::Percentiles(p) => {
                 let target = field_path?;
                 match p {
-                    PercentilesResult::Keyed { values } => {
+                    PercentilesResult::Keyed { values, .. } => {
                         values.get(target).copied().flatten().or_else(|| {
                             if let Ok(parsed) = target.parse::<f64>() {
                                 let formatted = crate::ast::format_percentile_key(parsed);

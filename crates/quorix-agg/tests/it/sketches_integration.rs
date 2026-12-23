@@ -142,7 +142,7 @@ fn extract_percentiles(res: &AggResult) -> &PercentilesResult {
 
 fn get_keyed_val(p: &PercentilesResult, key: &str) -> Option<f64> {
     match p {
-        PercentilesResult::Keyed { values } => *values.get(key).expect("missing key"),
+        PercentilesResult::Keyed { values, .. } => *values.get(key).expect("missing key"),
         other => panic!("expected keyed PercentilesResult, got {other:?}"),
     }
 }

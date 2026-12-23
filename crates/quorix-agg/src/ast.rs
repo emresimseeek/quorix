@@ -120,6 +120,38 @@ pub struct AggSpec {
     /// Optional nested sub-aggregations (reserved for bucket aggregations).
     #[serde(default, skip_serializing_if = "AggTree::is_empty")]
     pub sub_aggs: AggTree,
+    /// Script, `missing` and `value_type` of the value sources of this aggregation, for the
+    /// ones a plain `field` read cannot express.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_sources: Vec<ValueSourceExt>,
+    /// `meta` of the request, echoed back in the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// What a value source of an aggregation adds to its `field`: a `script` that produces or
+/// transforms the values, a `missing` replacement that is not a plain number the aggregation
+/// applies itself, and the `value_type` hint.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ValueSourceExt {
+    /// Which value source of the aggregation: `0` for the only one, the position in
+    /// `multi_terms.terms` or `composite.sources`, `0` for the value and `1` for the weight of
+    /// `weighted_avg`.
+    #[serde(default)]
+    pub slot: u32,
+    /// Script that produces the values (or, next to a `field`, transforms each of its values
+    /// as `_value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<quorix_query::ScriptSpec>,
+    /// Replacement for documents without a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<serde_json::Value>,
+    /// `value_type` hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+    /// Output `format` of aggregations that keep it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 impl AggSpec {
@@ -129,6 +161,8 @@ impl AggSpec {
         Self {
             kind,
             sub_aggs: AggTree::new(),
+            value_sources: Vec::new(),
+            meta: None,
         }
     }
 
@@ -734,7 +768,7 @@ impl SignificantTextSpec {
         Self {
             field: field.into(),
             source_fields: Vec::new(),
-            filter_duplicate_text: true,
+            filter_duplicate_text: false,
             size: DEFAULT_TERMS_SIZE,
             shard_size: None,
             min_doc_count: DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT,
@@ -1059,22 +1093,107 @@ pub struct PercentileBucket {
     pub key: f64,
     /// Computed metric value (`null` on empty sets).
     pub value: Option<f64>,
+    /// Formatted `value` (emitted when the aggregation has a `format` or reads a date).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_as_string: Option<String>,
 }
 
 /// OpenSearch 3.10.1 JSON-serializable result for `percentiles` and `percentile_ranks`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PercentilesResult {
     /// Keyed object representation: `{ "values": { "50.0": 42.5 } }`.
     Keyed {
         /// Map from formatted key (e.g. `"50.0"`) to computed value (`null` when empty).
         values: BTreeMap<String, Option<f64>>,
+        /// Formatted values by the same key; each one is written as `"<key>_as_string"`.
+        as_strings: BTreeMap<String, String>,
     },
     /// Unkeyed array representation: `{ "values": [{ "key": 50.0, "value": 42.5 }] }`.
     Unkeyed {
         /// List of `{ "key", "value" }` entries preserving requested order.
         values: Vec<PercentileBucket>,
     },
+}
+
+impl PercentilesResult {
+    /// Keyed result without formatted companions.
+    #[must_use]
+    pub const fn keyed(values: BTreeMap<String, Option<f64>>) -> Self {
+        Self::Keyed {
+            values,
+            as_strings: BTreeMap::new(),
+        }
+    }
+}
+
+impl Serialize for PercentilesResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeStruct};
+
+        struct Merged<'a> {
+            values: &'a BTreeMap<String, Option<f64>>,
+            as_strings: &'a BTreeMap<String, String>,
+        }
+        impl Serialize for Merged<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map =
+                    serializer.serialize_map(Some(self.values.len() + self.as_strings.len()))?;
+                for (key, value) in self.values {
+                    map.serialize_entry(key, value)?;
+                    if let Some(text) = self.as_strings.get(key) {
+                        map.serialize_entry(&format!("{key}_as_string"), text)?;
+                    }
+                }
+                map.end()
+            }
+        }
+        let mut out = serializer.serialize_struct("PercentilesResult", 1)?;
+        match self {
+            Self::Keyed { values, as_strings } => {
+                out.serialize_field("values", &Merged { values, as_strings })?;
+            }
+            Self::Unkeyed { values } => out.serialize_field("values", values)?,
+        }
+        out.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PercentilesResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        #[derive(Deserialize)]
+        struct Raw {
+            values: serde_json::Value,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match raw.values {
+            serde_json::Value::Array(_) => Ok(Self::Unkeyed {
+                values: serde_json::from_value(raw.values).map_err(D::Error::custom)?,
+            }),
+            serde_json::Value::Object(map) => {
+                let mut values = BTreeMap::new();
+                let mut as_strings = BTreeMap::new();
+                for (key, value) in map {
+                    match (key.strip_suffix("_as_string"), &value) {
+                        (Some(base), serde_json::Value::String(text)) => {
+                            as_strings.insert(base.to_owned(), text.clone());
+                        }
+                        _ => {
+                            values.insert(
+                                key,
+                                serde_json::from_value(value).map_err(D::Error::custom)?,
+                            );
+                        }
+                    }
+                }
+                Ok(Self::Keyed { values, as_strings })
+            }
+            other => Err(D::Error::custom(format!(
+                "invalid percentiles values [{other}]"
+            ))),
+        }
+    }
 }
 
 /// Formats a percentile or rank key matching OpenSearch (`50.0` -> `"50.0"`, `99.9` -> `"99.9"`).
@@ -1374,6 +1493,9 @@ pub struct RareTermsResult {
 pub struct SignificantTermsBucket {
     /// Bucket term key.
     pub key: BucketKey,
+    /// Formatted key (emitted when the aggregation has a `format`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_as_string: Option<String>,
     /// Foreground document count for this term.
     pub doc_count: u64,
     /// Computed significance score.
@@ -1438,6 +1560,41 @@ impl StdDeviationBounds {
             upper_sampling: None,
             lower_sampling: None,
         }
+    }
+}
+
+/// `std_deviation_bounds_as_string` sub-object emitted next to a formatted `extended_stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StdDeviationBoundsText {
+    /// Formatted `upper`.
+    pub upper: Option<String>,
+    /// Formatted `lower`.
+    pub lower: Option<String>,
+    /// Formatted `upper_population`.
+    pub upper_population: Option<String>,
+    /// Formatted `lower_population`.
+    pub lower_population: Option<String>,
+    /// Formatted `upper_sampling`.
+    pub upper_sampling: Option<String>,
+    /// Formatted `lower_sampling`.
+    pub lower_sampling: Option<String>,
+}
+
+impl StdDeviationBounds {
+    /// Renders every bound with `render`; `None` when none of them renders.
+    pub fn as_text(
+        &self,
+        render: impl Fn(Option<f64>) -> Option<String>,
+    ) -> Option<StdDeviationBoundsText> {
+        let text = StdDeviationBoundsText {
+            upper: render(self.upper),
+            lower: render(self.lower),
+            upper_population: render(self.upper_population),
+            lower_population: render(self.lower_population),
+            upper_sampling: render(self.upper_sampling),
+            lower_sampling: render(self.lower_sampling),
+        };
+        (text.upper.is_some() || text.lower.is_some()).then_some(text)
     }
 }
 
@@ -2335,6 +2492,9 @@ pub struct ExtendedStatsResult {
     /// Optional formatted `std_deviation_sampling`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub std_deviation_sampling_as_string: Option<String>,
+    /// Optional formatted `std_deviation_bounds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub std_deviation_bounds_as_string: Option<StdDeviationBoundsText>,
 }
 
 /// Serializes a statistic like OpenSearch: non-finite values render as the strings `"NaN"`,
@@ -2353,19 +2513,10 @@ fn serialize_stat_f64<S: serde::Serializer>(
     }
 }
 
-/// Formats an optional `f64` when an aggregation `format` metadata string is configured.
-///
-/// uses canonical minimal decimal formatting (leaving full JVM `DecimalFormat` and
-/// date-format pattern compilation to later parity tickets).
+/// Formats an optional `f64` with the configured decimal `format` pattern.
 #[must_use]
 pub fn format_optional_value(value: Option<f64>, format: Option<&str>) -> Option<String> {
-    let _pattern = format?;
-    let v = value?;
-    if v.is_finite() {
-        Some(format!("{v}"))
-    } else {
-        None
-    }
+    crate::decimal_format::format_decimal(value?, format?)
 }
 
 // ================================================================================================
@@ -2832,6 +2983,9 @@ pub struct IpRangeSpec {
 pub struct HistogramBucket {
     /// Numeric bucket lower-bound key.
     pub key: f64,
+    /// Formatted key (emitted when the aggregation has a `format`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_as_string: Option<String>,
     /// Number of documents in this bucket.
     pub doc_count: u64,
     /// Flattened nested sub-aggregation results.
@@ -2903,9 +3057,15 @@ pub struct RangeBucket {
     /// Optional inclusive lower bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<f64>,
+    /// Formatted lower bound (emitted when the aggregation has a `format`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_as_string: Option<String>,
     /// Optional exclusive upper bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<f64>,
+    /// Formatted upper bound (emitted when the aggregation has a `format`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_as_string: Option<String>,
     /// Number of documents in this bucket.
     pub doc_count: u64,
     /// Flattened nested sub-aggregation results.
@@ -3447,6 +3607,19 @@ pub enum CompositeSourceOrder {
     Desc,
 }
 
+/// Where the `null` key of a `composite` source sorts (`missing_order`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompositeMissingOrder {
+    /// First in ascending order, last in descending order.
+    #[default]
+    Default,
+    /// Before every other key.
+    First,
+    /// After every other key.
+    Last,
+}
+
 /// `terms` source configuration inside a `composite` aggregation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompositeTermsSourceSpec {
@@ -3565,6 +3738,9 @@ pub struct CompositeSource {
     pub name: String,
     /// Source operator specification.
     pub spec: CompositeSourceSpec,
+    /// Where the `null` key of this source sorts.
+    #[serde(default)]
+    pub missing_order: CompositeMissingOrder,
 }
 
 /// Typed key value emitted in `composite` bucket `key` maps and `after_key` cursors.
@@ -3812,7 +3988,8 @@ fn default_geo_distance_type() -> String {
 /// Single distance ring bucket emitted by a `geo_distance` aggregation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeoDistanceBucket {
-    /// Bucket key string.
+    /// Bucket key string (empty, and not written, in a keyed result).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// Inclusive lower distance bound (`from`).
     #[serde(skip_serializing_if = "Option::is_none")]

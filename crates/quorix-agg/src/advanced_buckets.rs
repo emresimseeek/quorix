@@ -1054,6 +1054,18 @@ where
         });
     }
 
+    let floating = segments.iter().any(|segment| {
+        segment
+            .field_id_by_name(&spec.field, sec)
+            .and_then(|fid| segment.agg_doc_values(fid, sec))
+            .is_some_and(|dv| dv.column_kind() == ColumnKind::NumericF64)
+    });
+    if floating {
+        return Err(QuorixError::IllegalArgument {
+            reason: "RareTerms aggregation does not support floating point fields.".to_owned(),
+        });
+    }
+
     let filters = CompiledFilterPair::from_options(spec.include.as_ref(), spec.exclude.as_ref())?;
     let mut counts: HashMap<HashBucketKey, u64> = HashMap::new();
     let mut mask = SelectionMask::new_empty();
@@ -1300,6 +1312,7 @@ where
         .iter()
         .map(|(k, fg_c, bg_c, score)| SignificantTermsBucket {
             key: k.to_bucket_key(),
+            key_as_string: None,
             doc_count: *fg_c,
             score: *score,
             bg_count: *bg_c,
@@ -1534,15 +1547,50 @@ fn extract_source_texts_sax(bytes: &[u8], target_fields: &[&str]) -> Vec<String>
     out
 }
 
-/// FNV-1a 64-bit content hash for `filter_duplicate_text` deduplication.
-#[inline]
-fn hash_text_content(text: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+/// Spots token sequences seen before (`filter_duplicate_text`): every token is reduced to one
+/// byte and a run of six bytes that occurred earlier marks its tokens as copied text.
+#[derive(Default)]
+struct DuplicateSpotter {
+    seen: HashMap<[u8; DuplicateSpotter::DEPTH], u16>,
+    window: [u8; DuplicateSpotter::DEPTH],
+    filled: usize,
+}
+
+impl DuplicateSpotter {
+    const DEPTH: usize = 6;
+
+    /// Forgets the bytes of the previous document; counted sequences stay.
+    fn start_new_sequence(&mut self) {
+        self.filled = 0;
     }
-    h
+
+    /// Adds a byte; returns how often the run ending here was seen before.
+    fn add_byte(&mut self, byte: u8) -> u16 {
+        self.window.rotate_left(1);
+        self.window[Self::DEPTH - 1] = byte;
+        self.filled = (self.filled + 1).min(Self::DEPTH);
+        if self.filled < Self::DEPTH {
+            return 0;
+        }
+        let count = self.seen.entry(self.window).or_insert(0);
+        let before = *count;
+        *count = count.saturating_add(1);
+        before
+    }
+
+    /// Keeps the tokens of `terms` that are not part of a sequence seen before.
+    fn retain_new(&mut self, terms: &[String]) -> Vec<bool> {
+        let mut dup = vec![false; terms.len()];
+        for (at, term) in terms.iter().enumerate() {
+            let byte = (crate::cardinality::hash64(term.as_bytes()) & 0xFF) as u8;
+            if self.add_byte(byte) >= 1 {
+                for flag in &mut dup[at.saturating_sub(Self::DEPTH - 1)..=at] {
+                    *flag = true;
+                }
+            }
+        }
+        dup.iter().map(|d| !d).collect()
+    }
 }
 
 fn fetch_sources_batch_sync(
@@ -1648,7 +1696,7 @@ fn finalize_significant_text(
         spec.min_doc_count
     };
 
-    let mut seen_text_hashes: HashSet<u64> = HashSet::new();
+    let mut spotter = spec.filter_duplicate_text.then(DuplicateSpotter::default);
     let mut fg_counts: HashMap<String, u64> = HashMap::new();
     let mut fg_doc_tokens: Vec<Vec<Vec<String>>> = Vec::with_capacity(segments.len());
 
@@ -1659,20 +1707,24 @@ fn finalize_significant_text(
             if let Some(bytes) = src_opt {
                 let texts = extract_source_texts_sax(bytes, &source_fields);
                 for text in texts {
-                    if spec.filter_duplicate_text {
-                        let normalized = text.trim().to_ascii_lowercase();
-                        let h = hash_text_content(&normalized);
-                        if !seen_text_hashes.insert(h) {
-                            continue;
-                        }
-                    }
                     let tokens = analyze_phrase_tokens(analyzers, &spec.analyzer, &text)?;
-                    for tok in tokens {
-                        if filters.accepts(&tok.term) {
+                    let keep = match spotter.as_mut() {
+                        Some(spotter) => {
+                            let terms: Vec<String> =
+                                tokens.iter().map(|t| t.term.clone()).collect();
+                            spotter.retain_new(&terms)
+                        }
+                        None => vec![true; tokens.len()],
+                    };
+                    for (tok, keep) in tokens.into_iter().zip(keep) {
+                        if keep && filters.accepts(&tok.term) {
                             doc_terms_set.insert(tok.term);
                         }
                     }
                 }
+            }
+            if let Some(spotter) = spotter.as_mut() {
+                spotter.start_new_sequence();
             }
             for term in &doc_terms_set {
                 if let Some(c) = fg_counts.get_mut(term) {
@@ -1735,6 +1787,7 @@ fn finalize_significant_text(
         .iter()
         .map(|(term, fg_c, bg_c, score)| SignificantTermsBucket {
             key: BucketKey::String(term.clone()),
+            key_as_string: None,
             doc_count: *fg_c,
             score: *score,
             bg_count: *bg_c,
@@ -2004,4 +2057,33 @@ where
     }
 
     Ok(AdjacencyMatrixResult { buckets })
+}
+
+#[cfg(test)]
+mod duplicate_spotter_tests {
+    use super::DuplicateSpotter;
+
+    #[test]
+    fn repeated_run_of_six_tokens_is_dropped_on_second_document() {
+        let doc: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|t| (*t).to_owned())
+            .collect();
+        let mut spotter = DuplicateSpotter::default();
+        spotter.start_new_sequence();
+        assert!(spotter.retain_new(&doc).iter().all(|keep| *keep));
+        spotter.start_new_sequence();
+        let kept = spotter.retain_new(&doc);
+        assert!(kept.iter().filter(|keep| **keep).count() < doc.len());
+    }
+
+    #[test]
+    fn short_documents_are_never_duplicates() {
+        let doc: Vec<String> = ["a", "b", "c"].iter().map(|t| (*t).to_owned()).collect();
+        let mut spotter = DuplicateSpotter::default();
+        for _ in 0..3 {
+            spotter.start_new_sequence();
+            assert!(spotter.retain_new(&doc).iter().all(|keep| *keep));
+        }
+    }
 }

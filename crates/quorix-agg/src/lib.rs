@@ -7,12 +7,14 @@ pub mod advanced_buckets;
 pub mod ast;
 pub mod cardinality;
 pub mod composite;
+pub(crate) mod decimal_format;
 pub mod executor;
 pub(crate) mod field_names;
 pub mod geo_buckets;
 pub mod geo_matrix;
 pub mod histogram;
 pub mod joining;
+pub(crate) mod key_format;
 pub mod match_source;
 pub mod metrics;
 pub(crate) mod parallel;
@@ -25,6 +27,7 @@ pub mod star_tree;
 pub mod terms;
 pub mod top_hits;
 pub mod traits;
+pub(crate) mod value_source;
 pub mod wrapper_buckets;
 
 pub use advanced_buckets::{
@@ -37,16 +40,17 @@ pub use ast::{
     AutoDateHistogramResult, AutoDateHistogramSpec, Bounds, BucketKey, BucketSortSpec,
     CalendarInterval, CardinalitySpec, CompositeBucket, CompositeDateHistogramSourceSpec,
     CompositeGeotileGridSourceSpec, CompositeHistogramSourceSpec, CompositeKeyValue,
-    CompositeResult, CompositeSource, CompositeSourceOrder, CompositeSourceSpec, CompositeSpec,
-    CompositeTermsSourceSpec, CumulativeSumSpec, DEFAULT_ADJACENCY_MATRIX_SEPARATOR,
-    DEFAULT_AUTO_DATE_HISTOGRAM_BUCKETS, DEFAULT_CARDINALITY_PRECISION_THRESHOLD,
-    DEFAULT_COMPOSITE_SIZE, DEFAULT_DENSE_BUCKET_LIMIT, DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE,
-    DEFAULT_EXTENDED_STATS_BUCKET_SIGMA, DEFAULT_EXTENDED_STATS_SIGMA,
-    DEFAULT_FILTERS_OTHER_BUCKET_KEY, DEFAULT_GEO_GRID_SIZE, DEFAULT_GEOHASH_GRID_PRECISION,
-    DEFAULT_GEOHEX_GRID_PRECISION, DEFAULT_GEOTILE_GRID_PRECISION, DEFAULT_HDR_SIGNIFICANT_DIGITS,
-    DEFAULT_MAD_COMPRESSION, DEFAULT_MOVING_FN_ALPHA, DEFAULT_MOVING_FN_BETA, DEFAULT_PERCENTILES,
-    DEFAULT_RARE_TERMS_MAX_DOC_COUNT, DEFAULT_RARE_TERMS_PRECISION, DEFAULT_SAMPLER_SHARD_SIZE,
-    DEFAULT_SERIAL_DIFF_LAG, DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT, DEFAULT_TDIGEST_COMPRESSION,
+    CompositeMissingOrder, CompositeResult, CompositeSource, CompositeSourceOrder,
+    CompositeSourceSpec, CompositeSpec, CompositeTermsSourceSpec, CumulativeSumSpec,
+    DEFAULT_ADJACENCY_MATRIX_SEPARATOR, DEFAULT_AUTO_DATE_HISTOGRAM_BUCKETS,
+    DEFAULT_CARDINALITY_PRECISION_THRESHOLD, DEFAULT_COMPOSITE_SIZE, DEFAULT_DENSE_BUCKET_LIMIT,
+    DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE, DEFAULT_EXTENDED_STATS_BUCKET_SIGMA,
+    DEFAULT_EXTENDED_STATS_SIGMA, DEFAULT_FILTERS_OTHER_BUCKET_KEY, DEFAULT_GEO_GRID_SIZE,
+    DEFAULT_GEOHASH_GRID_PRECISION, DEFAULT_GEOHEX_GRID_PRECISION, DEFAULT_GEOTILE_GRID_PRECISION,
+    DEFAULT_HDR_SIGNIFICANT_DIGITS, DEFAULT_MAD_COMPRESSION, DEFAULT_MOVING_FN_ALPHA,
+    DEFAULT_MOVING_FN_BETA, DEFAULT_PERCENTILES, DEFAULT_RARE_TERMS_MAX_DOC_COUNT,
+    DEFAULT_RARE_TERMS_PRECISION, DEFAULT_SAMPLER_SHARD_SIZE, DEFAULT_SERIAL_DIFF_LAG,
+    DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT, DEFAULT_TDIGEST_COMPRESSION,
     DEFAULT_TERMS_MIN_DOC_COUNT, DEFAULT_TERMS_SIZE, DEFAULT_TOP_HITS_SIZE,
     DEFAULT_TOP_METRICS_SIZE, DEFAULT_VARIABLE_WIDTH_HISTOGRAM_BUCKETS, DateBound,
     DateHistogramBucket, DateHistogramResult, DateHistogramSpec, DateRangeBucket, DateRangeEntry,
@@ -83,7 +87,8 @@ pub use composite::execute_composite_agg;
 pub use executor::{
     execute_aggs, execute_aggs_async, execute_aggs_per_index, execute_aggs_with_masks,
     execute_aggs_with_masks_and_scores, execute_aggs_with_masks_async, execute_aggs_with_matches,
-    execute_aggs_with_matches_and_scores, format_aggregations_json, needs_index_names,
+    execute_aggs_with_matches_and_scores, format_aggregations_json,
+    format_aggregations_json_with_meta, needs_index_names,
 };
 pub use geo_buckets::{
     encode_geohash, encode_geohex, encode_geotile, execute_geo_distance_agg,

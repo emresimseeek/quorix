@@ -414,6 +414,11 @@ where
 {
     let _load_scope = crate::parallel::LoadScope::enter();
     let mut tracker = AggMemoryTracker::new(ctx.breaker());
+    let prepared = crate::value_source::prepare(tree, segments, sec, &mut tracker, &mut fill_mask)?;
+    let (tree, segments) = match &prepared {
+        Some(prepared) => (&prepared.tree, prepared.segments.as_slice()),
+        None => (tree, segments),
+    };
     let mut global_accs: Vec<(String, AnyMetricAccumulator)> = Vec::new();
     let mut metric_specs: Vec<&MetricAggSpec> = Vec::new();
     let mut sketch_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
@@ -1450,6 +1455,7 @@ where
     // Post-reduce phase: execute parent and sibling pipeline aggregations in topological order.
     resolve_and_execute_pipelines(tree, &mut out)?;
 
+    crate::key_format::apply_formats(tree, segments, sec, &mut out)?;
     Ok(out)
 }
 
@@ -1556,6 +1562,56 @@ pub fn format_aggregations_json(
     results: &BTreeMap<String, AggResult>,
 ) -> Result<String, serde_json::Error> {
     serde_json::to_string(results)
+}
+
+/// [`format_aggregations_json`] that also writes back the `meta` of the aggregations of `tree`.
+pub fn format_aggregations_json_with_meta(
+    results: &BTreeMap<String, AggResult>,
+    tree: &AggTree,
+) -> Result<String, serde_json::Error> {
+    if !has_meta(tree) {
+        return serde_json::to_string(results);
+    }
+    let mut value = serde_json::to_value(results)?;
+    attach_meta(tree, &mut value);
+    serde_json::to_string(&value)
+}
+
+fn has_meta(tree: &AggTree) -> bool {
+    tree.iter()
+        .any(|(_, spec)| spec.meta.is_some() || has_meta(&spec.sub_aggs))
+}
+
+/// Writes `meta` into the result objects of the aggregations of `tree`; `node` is the object
+/// that holds their results (the response, a bucket, or a single-bucket aggregation).
+fn attach_meta(tree: &AggTree, node: &mut serde_json::Value) {
+    let Some(map) = node.as_object_mut() else {
+        return;
+    };
+    for (name, spec) in tree.iter() {
+        let Some(child) = map.get_mut(name) else {
+            continue;
+        };
+        if let (Some(meta), Some(object)) = (&spec.meta, child.as_object_mut()) {
+            object.insert("meta".to_owned(), meta.clone());
+        }
+        if !spec.sub_aggs.is_empty() {
+            attach_meta(&spec.sub_aggs, child);
+        }
+    }
+    match map.get_mut("buckets") {
+        Some(serde_json::Value::Array(items)) => {
+            for bucket in items {
+                attach_meta(tree, bucket);
+            }
+        }
+        Some(serde_json::Value::Object(keyed)) => {
+            for bucket in keyed.values_mut() {
+                attach_meta(tree, bucket);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_numeric_values(
