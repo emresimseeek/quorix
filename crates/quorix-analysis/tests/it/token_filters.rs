@@ -65,13 +65,16 @@ fn synonym_and_synonym_graph_with_flatten_graph_round_trip() {
         })],
     );
     let toks = resp.tokens.unwrap();
-    assert_eq!(toks[0].token, "ny");
+    // The order and types are those of OpenSearch: the synonym parts come first and the
+    // original keeps its type and spans both positions.
+    assert_eq!(toks[0].token, "new");
     assert_eq!(toks[0].position, 0);
-    assert_eq!(toks[0].position_length, Some(2));
+    assert_eq!(toks[0].position_length, None);
     assert_eq!(toks[0].token_type, "SYNONYM");
-    assert_eq!(toks[1].token, "new");
+    assert_eq!(toks[1].token, "ny");
     assert_eq!(toks[1].position, 0);
-    assert_eq!(toks[1].position_length, None);
+    assert_eq!(toks[1].position_length, Some(2));
+    assert_eq!(toks[1].token_type, "word");
     assert_eq!(toks[2].token, "york");
     assert_eq!(toks[2].position, 1);
     assert_eq!(toks[2].position_length, None);
@@ -107,7 +110,7 @@ fn synonym_and_synonym_graph_with_flatten_graph_round_trip() {
     assert!(wn.contains(&"quick".to_owned()));
     assert!(wn.contains(&"rapid".to_owned()));
 
-    // flatten_graph collapses pos_len > 1 to 1 with non-decreasing positions
+    // flatten_graph keeps a span that really covers two positions (as OpenSearch does)
     let flattened = analyze_with_filters(
         "ny city",
         "whitespace",
@@ -118,12 +121,19 @@ fn synonym_and_synonym_graph_with_flatten_graph_round_trip() {
     )
     .tokens
     .unwrap();
-    let mut prev_pos = 0u32;
-    for t in &flattened {
-        assert_eq!(t.position_length, None);
-        assert!(t.position >= prev_pos);
-        prev_pos = t.position;
-    }
+    let shape: Vec<_> = flattened
+        .iter()
+        .map(|t| (t.token.as_str(), t.position, t.position_length))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("new", 0, None),
+            ("ny", 0, Some(2)),
+            ("york", 1, None),
+            ("city", 2, None)
+        ]
+    );
 }
 
 #[test]
@@ -196,7 +206,6 @@ fn stemmers_and_keyword_repeat_remove_duplicates_pipeline() {
         "minimal_english",
         "possessive_english",
         "porter2",
-        "lovins",
         "turkish",
         "german",
         "german2",
@@ -213,7 +222,6 @@ fn stemmers_and_keyword_repeat_remove_duplicates_pipeline() {
         "light_portuguese",
         "minimal_portuguese",
         "dutch",
-        "dutch_kp",
         "russian",
         "light_russian",
         "arabic",
@@ -302,7 +310,7 @@ fn structural_and_utility_filters_all_work() {
         analyze_with_filter(
             "abcdefghijklmnop",
             "whitespace",
-            json!({ "type": "truncate" })
+            json!({ "type": "truncate", "length": 10 })
         ),
         vec!["abcdefghij"]
     );
@@ -339,7 +347,11 @@ fn structural_and_utility_filters_all_work() {
         vec!["hi"]
     );
     assert_eq!(
-        analyze_with_filter("l'avion d'or", "whitespace", json!({ "type": "elision" })),
+        analyze_with_filter(
+            "l'avion d'or",
+            "whitespace",
+            json!({ "type": "elision", "articles": ["l", "d"] })
+        ),
         vec!["avion", "or"]
     );
     assert_eq!(

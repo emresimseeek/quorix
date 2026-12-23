@@ -662,7 +662,7 @@ fn invalid_configs_unknown_components_and_conflicts_return_400_envelopes() {
                 ..Default::default()
             })
             .unwrap_err(),
-        "max_token_length",
+        "maxTokenLen must be greater than 0",
     );
     assert_illegal_argument_envelope(
         registry
@@ -677,18 +677,16 @@ fn invalid_configs_unknown_components_and_conflicts_return_400_envelopes() {
                 ..Default::default()
             })
             .unwrap_err(),
-        "buffer_size",
+        "maxTokenLen must be greater than 0",
     );
-    assert_illegal_argument_envelope(
-        registry
-            .apply_index_settings_json(&json!({
-                "analyzer": {
-                    "bad_stop": { "type": "stop", "stopwords": "_unknown_" }
-                }
-            }))
-            .unwrap_err(),
-        "_unknown_",
-    );
+    // An unknown `_name_` stop list is taken as a literal word, as in OpenSearch.
+    registry
+        .apply_index_settings_json(&json!({
+            "analyzer": {
+                "literal_stop": { "type": "stop", "stopwords": "_unknown_" }
+            }
+        }))
+        .expect("unknown stop list name is a literal word");
     assert_illegal_argument_envelope(
         registry
             .apply_index_settings_json(&json!("not_an_object"))
