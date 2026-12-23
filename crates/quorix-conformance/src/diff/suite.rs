@@ -656,6 +656,8 @@ impl CoreGoldenSuite {
             )
             .with_mask(
                 DiffMaskConfig::default()
+                    // The clock of the answering node; the second can change between the two requests.
+                    .mask_path("$[0].epoch")
                     .mask_path("$[0].pri")
                     .mask_path("$[0].shards"),
             ),
