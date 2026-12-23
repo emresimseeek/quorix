@@ -56,6 +56,7 @@ pub fn strip_pipeline_sub_aggs(tree: &AggTree) -> AggTree {
                     kind: spec.kind.clone(),
                     sub_aggs,
                     value_sources: spec.value_sources.clone(),
+                    meta: None,
                 },
             );
         }
@@ -727,7 +728,7 @@ fn bucket_key_as_f64(key: &BucketKey, path_raw: &str) -> QuorixResult<f64> {
 fn extract_percentiles_value(pct: &PercentilesResult, selector: &str) -> QuorixResult<Option<f64>> {
     let normalized = selector.parse::<f64>().ok().map(format_percentile_key);
     match pct {
-        PercentilesResult::Keyed { values } => {
+        PercentilesResult::Keyed { values, .. } => {
             if let Some(v) = values.get(selector) {
                 return Ok(*v);
             }
@@ -1568,6 +1569,7 @@ fn execute_sibling_pipeline(
                         std_deviation_as_string: None,
                         std_deviation_population_as_string: None,
                         std_deviation_sampling_as_string: None,
+                        std_deviation_bounds_as_string: None,
                     },
                 )));
             }
@@ -1617,6 +1619,17 @@ fn execute_sibling_pipeline(
                     std_deviation_as_string: format_optional_value(std_pop, fmt),
                     std_deviation_population_as_string: format_optional_value(std_pop, fmt),
                     std_deviation_sampling_as_string: format_optional_value(std_samp, fmt),
+                    std_deviation_bounds_as_string: fmt.and_then(|f| {
+                        StdDeviationBounds {
+                            upper: upper_pop,
+                            lower: lower_pop,
+                            upper_population: upper_pop,
+                            lower_population: lower_pop,
+                            upper_sampling: upper_samp,
+                            lower_sampling: lower_samp,
+                        }
+                        .as_text(|v| format_optional_value(v, Some(f)))
+                    }),
                 },
             )))
         }
@@ -1628,7 +1641,7 @@ fn execute_sibling_pipeline(
                 for &p in &spec.percents {
                     map.insert(format_percentile_key(p), exact_percentile(&sorted, p));
                 }
-                PercentilesResult::Keyed { values: map }
+                PercentilesResult::keyed(map)
             } else {
                 let list = spec
                     .percents
@@ -1636,6 +1649,7 @@ fn execute_sibling_pipeline(
                     .map(|&p| PercentileBucket {
                         key: p,
                         value: exact_percentile(&sorted, p),
+                        value_as_string: None,
                     })
                     .collect();
                 PercentilesResult::Unkeyed { values: list }

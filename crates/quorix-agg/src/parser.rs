@@ -16,8 +16,8 @@ use crate::ast::{
     AdjacencyMatrixSpec, AggKind, AggSpec, AggTree, AutoDateHistogramSpec, Bounds, BucketSortSpec,
     CalendarInterval, CardinalitySpec, ChildrenAggSpec, CompositeDateHistogramSourceSpec,
     CompositeGeotileGridSourceSpec, CompositeHistogramSourceSpec, CompositeKeyValue,
-    CompositeSource, CompositeSourceOrder, CompositeSourceSpec, CompositeSpec,
-    CompositeTermsSourceSpec, CumulativeSumSpec, DEFAULT_ADJACENCY_MATRIX_SEPARATOR,
+    CompositeMissingOrder, CompositeSource, CompositeSourceOrder, CompositeSourceSpec,
+    CompositeSpec, CompositeTermsSourceSpec, CumulativeSumSpec, DEFAULT_ADJACENCY_MATRIX_SEPARATOR,
     DEFAULT_AUTO_DATE_HISTOGRAM_BUCKETS, DEFAULT_CARDINALITY_PRECISION_THRESHOLD,
     DEFAULT_COMPOSITE_SIZE, DEFAULT_DIVERSIFIED_MAX_DOCS_PER_VALUE,
     DEFAULT_EXTENDED_STATS_BUCKET_SIGMA, DEFAULT_EXTENDED_STATS_SIGMA, DEFAULT_GEO_GRID_SIZE,
@@ -104,6 +104,8 @@ struct AggParser<'a> {
     value_sources: Vec<ValueSourceExt>,
     /// Value source of the aggregation the parser is in (`0` unless it has several).
     value_slot: u32,
+    /// `missing_order` met in the composite source being parsed.
+    composite_missing_order: Option<CompositeMissingOrder>,
 }
 
 impl<'a> AggParser<'a> {
@@ -125,6 +127,7 @@ impl<'a> AggParser<'a> {
             agg_type: String::new(),
             value_sources: Vec::new(),
             value_slot: 0,
+            composite_missing_order: None,
         })
     }
 
@@ -308,9 +311,29 @@ impl<'a> AggParser<'a> {
             "script",
             "order",
         ];
-        if key == "value_type" {
-            self.read_string()?;
-            return Ok(());
+        match key {
+            "value_type" | "script" => return self.other_param("composite", key, &[COMMON]),
+            "missing_order" => {
+                let value = self.read_string()?;
+                self.composite_missing_order = Some(match value.to_ascii_lowercase().as_str() {
+                    "default" => CompositeMissingOrder::Default,
+                    "first" => CompositeMissingOrder::First,
+                    "last" => CompositeMissingOrder::Last,
+                    _ => {
+                        return Err(names::failed_field(
+                            source,
+                            "missing_order",
+                            "illegal_argument_exception",
+                            format!(
+                                "No enum constant org.opensearch.search.aggregations.bucket.missing.MissingOrder.{}",
+                                value.to_uppercase()
+                            ),
+                        ));
+                    }
+                });
+                return Ok(());
+            }
+            _ => {}
         }
         if COMMON.contains(&key) || extra.contains(&key) {
             return Err(names::unsupported("composite", &format!("{source}.{key}")));
@@ -565,6 +588,7 @@ impl<'a> AggParser<'a> {
         let mut has_sub_aggs = false;
         let mut sub_aggs = AggTree::new();
         let mut value_sources: Vec<ValueSourceExt> = Vec::new();
+        let mut meta: Option<serde_json::Value> = None;
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -613,7 +637,8 @@ impl<'a> AggParser<'a> {
                     sub_aggs = self.parse_agg_map(depth + 1)?;
                 }
                 "meta" => {
-                    self.skip_json_value(depth + 1)?;
+                    let raw = self.capture_raw(depth + 1)?;
+                    meta = serde_json::from_str(&raw).ok();
                 }
                 "avg" => {
                     kind = Some(AggKind::Metric(MetricAggSpec::Avg(
@@ -913,6 +938,7 @@ impl<'a> AggParser<'a> {
             kind,
             sub_aggs,
             value_sources,
+            meta,
         })
     }
 
@@ -5425,6 +5451,7 @@ impl<'a> AggParser<'a> {
                 Ok(CompositeKeyValue::Bool(false))
             }
             Some(b) if b.is_ascii_digit() || b == b'-' => {
+                self.parser.read.eat(1);
                 let raw = self.read_number_raw(b)?;
                 if raw.contains(['.', 'e', 'E']) {
                     let f = raw.parse::<f64>().map_err(|_| {
@@ -5513,11 +5540,7 @@ impl<'a> AggParser<'a> {
                             other => self.composite_other("terms", other, &[])?,
                         }
                     }
-                    let field = field.ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "missing [field] in composite terms source [{source_name}]"
-                        ))
-                    })?;
+                    let field = self.field_or_script(field, self.value_slot)?;
                     spec = Some(CompositeSourceSpec::Terms(CompositeTermsSourceSpec {
                         field,
                         order,
@@ -5558,11 +5581,7 @@ impl<'a> AggParser<'a> {
                             other => self.composite_other("histogram", other, &["interval"])?,
                         }
                     }
-                    let field = field.ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "missing [field] in composite histogram source [{source_name}]"
-                        ))
-                    })?;
+                    let field = self.field_or_script(field, self.value_slot)?;
                     let interval = interval.ok_or_else(|| {
                         self.error_at_prev(format!(
                             "missing [interval] in composite histogram source [{source_name}]"
@@ -5654,11 +5673,7 @@ impl<'a> AggParser<'a> {
                             )?,
                         }
                     }
-                    let field = field.ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "missing [field] in composite date_histogram source [{source_name}]"
-                        ))
-                    })?;
+                    let field = self.field_or_script(field, self.value_slot)?;
                     if calendar_interval.is_some() && fixed_interval.is_some() {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
@@ -5818,11 +5833,23 @@ impl<'a> AggParser<'a> {
                         self.expect_byte(b'{', "composite.sources[]")?;
                         let src_name = self.read_string()?;
                         self.expect_byte(b':', "composite.sources[]")?;
+                        self.value_slot = u32::try_from(sources.len()).unwrap_or(u32::MAX);
+                        self.composite_missing_order = None;
                         let src_spec = self.parse_composite_source_body(&src_name, depth + 1)?;
+                        self.value_slot = 0;
                         self.expect_byte(b'}', "composite.sources[]")?;
+                        let missing_order = self.composite_missing_order.take().unwrap_or_default();
+                        if missing_order != CompositeMissingOrder::Default
+                            && !src_spec.missing_bucket()
+                        {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: "missing_order require missing_bucket is true".to_owned(),
+                            });
+                        }
                         sources.push(CompositeSource {
                             name: src_name,
                             spec: src_spec,
+                            missing_order,
                         });
                     }
                 }

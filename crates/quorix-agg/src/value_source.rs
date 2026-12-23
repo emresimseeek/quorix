@@ -6,7 +6,6 @@
 //! reads script results and replacements exactly like a stored field, with its own sub
 //! aggregations, ordering and formatting.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jiff::tz::TimeZone;
@@ -20,10 +19,7 @@ use quorix_query::{
     SegmentDocValuesBridge, SelectionMask,
 };
 
-use crate::ast::{
-    AggKind, AggResult, AggSpec, AggTree, BucketKey, CompositeSourceSpec, MetricAggSpec,
-    TermsBucket, ValueSourceExt,
-};
+use crate::ast::{AggKind, AggSpec, AggTree, CompositeSourceSpec, MetricAggSpec, ValueSourceExt};
 use crate::field_names as names;
 use crate::traits::AggMemoryTracker;
 
@@ -44,6 +40,8 @@ enum Expect {
     Terms,
     /// Whatever the values are.
     Any,
+    /// Points of a `geo_point` field.
+    Geo,
 }
 
 /// Type of the values of a built column.
@@ -54,6 +52,8 @@ enum Target {
     Date,
     Keyword,
     Bool,
+    /// Packed coordinates, as a `geo_point` column holds them.
+    Geo,
 }
 
 /// A value of a document before it is stored in its column.
@@ -63,6 +63,8 @@ enum Raw {
     Double(f64),
     Text(String),
     Bool(bool),
+    /// A point packed like the doc values of a `geo_point` field.
+    Packed(u64),
 }
 
 /// One column to build for every segment.
@@ -129,8 +131,12 @@ where
 }
 
 fn has_value_sources(tree: &AggTree) -> bool {
-    tree.iter()
-        .any(|(_, spec)| !spec.value_sources.is_empty() || has_value_sources(&spec.sub_aggs))
+    tree.iter().any(|(_, spec)| {
+        spec.value_sources
+            .iter()
+            .any(|ext| ext.script.is_some() || ext.missing.is_some() || ext.value_type.is_some())
+            || has_value_sources(&spec.sub_aggs)
+    })
 }
 
 /// Whether some aggregation of the tree reads documents the query did not match.
@@ -201,7 +207,18 @@ fn rewrite_tree(
         let mut copy = AggSpec {
             kind: spec.kind.clone(),
             sub_aggs: AggTree::new(),
-            value_sources: Vec::new(),
+            meta: None,
+            // Only the output `format` stays: the rest is resolved into the columns.
+            value_sources: spec
+                .value_sources
+                .iter()
+                .filter(|ext| ext.format.is_some())
+                .map(|ext| ValueSourceExt {
+                    slot: ext.slot,
+                    format: ext.format.clone(),
+                    ..ValueSourceExt::default()
+                })
+                .collect(),
         };
         for ext in &spec.value_sources {
             if let Some(def) = plan_column(&copy.kind, ext, defs.len(), segments, sec)? {
@@ -237,6 +254,24 @@ fn plan_column(
                     .is_some_and(|dv| dv.column_kind() != ColumnKind::SortedKeyword)
             })
         });
+    if ext.script.is_none()
+        && matches!(hint, Some(Target::Long | Target::Double | Target::Date))
+        && let Some(name) = &field
+    {
+        let keyword = segments.iter().find_map(|s| {
+            let fid = s.field_id_by_name(name, sec)?;
+            let dv = s.doc_values(fid, sec)?;
+            (dv.column_kind() == ColumnKind::SortedKeyword).then(|| {
+                s.field_info(fid, sec)
+                    .map_or_else(String::new, |info| info.field_type.clone())
+            })
+        });
+        if let Some(type_name) = keyword {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("Expected numeric type on field [{name}], but got [{type_name}]"),
+            });
+        }
+    }
     if ext.script.is_none() && !wants_missing && !wants_string_hint {
         return Ok(None);
     }
@@ -248,6 +283,9 @@ fn plan_column(
         };
         return Err(names::unsupported(agg_type_name(kind), parameter));
     };
+    if expect == Expect::Geo && ext.script.is_some() {
+        return Err(names::unsupported(agg_type_name(kind), "script"));
+    }
     let (script, uses_value) = match &ext.script {
         Some(spec) => {
             let (source, used) = rewrite_value_references(&spec.source);
@@ -298,14 +336,25 @@ fn missing_needs_column(kind: &AggKind, missing: &serde_json::Value) -> bool {
         | AggKind::SignificantTerms(_)
         | AggKind::AutoDateHistogram(_)
         | AggKind::Missing(_)
-        | AggKind::DiversifiedSampler(_) => true,
+        | AggKind::DiversifiedSampler(_)
+        | AggKind::GeoDistance(_)
+        | AggKind::GeohashGrid(_)
+        | AggKind::GeotileGrid(_)
+        | AggKind::GeohexGrid(_)
+        | AggKind::Metric(MetricAggSpec::GeoBounds(_) | MetricAggSpec::GeoCentroid(_)) => true,
         AggKind::Metric(_) | AggKind::Histogram(_) | AggKind::Range(_) => !numeric,
         _ => false,
     }
 }
 
-fn expect_of(kind: &AggKind, _slot: u32) -> Option<Expect> {
+fn expect_of(kind: &AggKind, slot: u32) -> Option<Expect> {
     match kind {
+        AggKind::Composite(s) => match &s.sources.get(slot as usize)?.spec {
+            CompositeSourceSpec::Terms(_) => Some(Expect::Terms),
+            CompositeSourceSpec::Histogram(_) => Some(Expect::Numeric),
+            CompositeSourceSpec::DateHistogram(_) => Some(Expect::Date),
+            CompositeSourceSpec::GeotileGrid(_) => None,
+        },
         AggKind::Metric(m) => match m {
             MetricAggSpec::Avg(_)
             | MetricAggSpec::Sum(_)
@@ -319,6 +368,7 @@ fn expect_of(kind: &AggKind, _slot: u32) -> Option<Expect> {
             | MetricAggSpec::MedianAbsoluteDeviation(_)
             | MetricAggSpec::VariableWidthHistogram(_) => Some(Expect::Numeric),
             MetricAggSpec::ValueCount(_) | MetricAggSpec::Cardinality(_) => Some(Expect::Any),
+            MetricAggSpec::GeoBounds(_) | MetricAggSpec::GeoCentroid(_) => Some(Expect::Geo),
             _ => None,
         },
         AggKind::Terms(_)
@@ -331,6 +381,10 @@ fn expect_of(kind: &AggKind, _slot: u32) -> Option<Expect> {
             Some(Expect::Date)
         }
         AggKind::Missing(_) => Some(Expect::Any),
+        AggKind::GeoDistance(_)
+        | AggKind::GeohashGrid(_)
+        | AggKind::GeotileGrid(_)
+        | AggKind::GeohexGrid(_) => Some(Expect::Geo),
         _ => None,
     }
 }
@@ -359,7 +413,7 @@ fn agg_type_name(kind: &AggKind) -> &'static str {
     }
 }
 
-fn slot_field(kind: &AggKind, slot: u32) -> Option<String> {
+pub(crate) fn slot_field(kind: &AggKind, slot: u32) -> Option<String> {
     let mut copy = kind.clone();
     slot_field_mut(&mut copy, slot).map(|f| f.clone())
 }
@@ -529,7 +583,12 @@ fn build_column(
                     if def.uses_value {
                         source_values.clear();
                         if let Some(dv) = &field_dv {
-                            read_field_values(dv, doc, &mut source_values)?;
+                            read_field_values(
+                                dv,
+                                doc,
+                                &mut source_values,
+                                def.expect == Expect::Geo,
+                            )?;
                         }
                         for value in &source_values {
                             let extra = [(VALUE_PARAM.to_owned(), raw_param(value))];
@@ -553,7 +612,7 @@ fn build_column(
                 }
                 _ => {
                     if let Some(dv) = &field_dv {
-                        read_field_values(dv, doc, &mut values)?;
+                        read_field_values(dv, doc, &mut values, def.expect == Expect::Geo)?;
                     }
                 }
             }
@@ -594,6 +653,7 @@ fn raw_param(value: &Raw) -> ScriptParam {
         Raw::Double(v) => ScriptParam::Float(*v),
         Raw::Text(v) => ScriptParam::String(v.clone()),
         Raw::Bool(v) => ScriptParam::Bool(*v),
+        Raw::Packed(v) => ScriptParam::Int(*v as i64),
     }
 }
 
@@ -618,9 +678,24 @@ fn push_script_value(value: &ScriptValue, out: &mut Vec<Raw>) -> QuorixResult<()
     Ok(())
 }
 
-fn read_field_values(dv: &ScopedDocValues<'_>, doc: u32, out: &mut Vec<Raw>) -> QuorixResult<()> {
+fn read_field_values(
+    dv: &ScopedDocValues<'_>,
+    doc: u32,
+    out: &mut Vec<Raw>,
+    geo: bool,
+) -> QuorixResult<()> {
     let bad = |err: quorix_index::DocValuesError| script_error(format!("doc values: {err}"));
     match dv.column_kind() {
+        ColumnKind::NumericI64 if geo => {
+            out.extend(
+                dv.iter_doc_values_i64(doc)
+                    .map_err(bad)?
+                    .map(|v| Raw::Packed(v as u64)),
+            );
+        }
+        ColumnKind::NumericU64 if geo => {
+            out.extend(dv.iter_doc_values_u64(doc).map_err(bad)?.map(Raw::Packed));
+        }
         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
             out.extend(dv.iter_doc_values_i64(doc).map_err(bad)?.map(Raw::Long));
         }
@@ -648,6 +723,9 @@ fn read_field_values(dv: &ScopedDocValues<'_>, doc: u32, out: &mut Vec<Raw>) -> 
 
 /// The type a column gets: the hint, else what the field holds, else what the values are.
 fn decide_target(def: &ColumnDef, source: Option<ColumnKind>, values: &[Raw]) -> Target {
+    if def.expect == Expect::Geo {
+        return Target::Geo;
+    }
     if let Some(hint) = def.hint {
         return hint;
     }
@@ -703,6 +781,7 @@ fn coerce_missing(
     }
     .ok_or_else(bad)?;
     match target {
+        Target::Geo => parse_point(&text).map(Raw::Packed).ok_or_else(bad),
         Target::Keyword => Ok(Raw::Text(text)),
         Target::Long => text
             .trim()
@@ -742,6 +821,7 @@ fn coerce_missing(
 
 fn to_long(value: &Raw) -> QuorixResult<i64> {
     match value {
+        Raw::Packed(v) => Ok(*v as i64),
         Raw::Long(v) => Ok(*v),
         Raw::Double(v) => Ok(*v as i64),
         Raw::Bool(v) => Ok(i64::from(*v)),
@@ -755,6 +835,7 @@ fn to_long(value: &Raw) -> QuorixResult<i64> {
 
 fn to_double(value: &Raw) -> QuorixResult<f64> {
     match value {
+        Raw::Packed(v) => Ok(*v as f64),
         Raw::Long(v) => Ok(*v as f64),
         Raw::Double(v) => Ok(*v),
         Raw::Bool(v) => Ok(f64::from(u8::from(*v))),
@@ -777,7 +858,28 @@ fn to_text(value: &Raw) -> String {
         }
         Raw::Bool(v) => v.to_string(),
         Raw::Text(v) => v.clone(),
+        Raw::Packed(v) => v.to_string(),
     }
+}
+
+/// A point given as `"lat,lon"` or as a geohash, packed like the doc values of a `geo_point`.
+fn parse_point(text: &str) -> Option<u64> {
+    let (lat, lon) = match text.split_once(',') {
+        Some((lat, lon)) => (
+            lat.trim().parse::<f64>().ok()?,
+            lon.trim().parse::<f64>().ok()?,
+        ),
+        None => {
+            let cell = quorix_query::decode_geohash_bbox(text).ok()?;
+            (
+                (cell.min_lat + cell.max_lat) / 2.0,
+                (cell.min_lon + cell.max_lon) / 2.0,
+            )
+        }
+    };
+    quorix_index::encode_geo_point(lat, lon)
+        .ok()
+        .map(u64::from_be_bytes)
 }
 
 fn store(
@@ -816,6 +918,20 @@ fn store(
             let docs: Vec<&[i64]> = ranges.iter().map(|&(a, b)| &flat[a..b]).collect();
             MemoryColumn::from_i64(id, target == Target::Date, &docs)
         }
+        Target::Geo => {
+            let flat = values
+                .iter()
+                .map(|v| match v {
+                    Raw::Packed(p) => Ok(*p as i64),
+                    Raw::Text(text) => parse_point(text)
+                        .map(|p| p as i64)
+                        .ok_or_else(|| script_error(format!("cannot read [{text}] as a point"))),
+                    other => to_long(other),
+                })
+                .collect::<QuorixResult<Vec<i64>>>()?;
+            let docs: Vec<&[i64]> = ranges.iter().map(|&(a, b)| &flat[a..b]).collect();
+            MemoryColumn::from_i64(id, false, &docs)
+        }
         Target::Double => {
             let flat = values
                 .iter()
@@ -851,51 +967,4 @@ fn store(
         }
     };
     built.map_err(|err| script_error(format!("value source column: {err}")))
-}
-
-/// Fills `key_as_string` of numeric term buckets from the `format` of their aggregation.
-pub(crate) fn apply_formats(tree: &AggTree, results: &mut BTreeMap<String, AggResult>) {
-    for (name, spec) in tree.iter() {
-        let Some(result) = results.get_mut(name) else {
-            continue;
-        };
-        let pattern = spec
-            .value_sources
-            .iter()
-            .find(|ext| ext.slot == 0)
-            .and_then(|ext| ext.format.as_deref());
-        match result {
-            AggResult::Terms(terms) => {
-                format_term_buckets(&mut terms.buckets, pattern, &spec.sub_aggs)
-            }
-            AggResult::RareTerms(rare) => {
-                format_term_buckets(&mut rare.buckets, pattern, &spec.sub_aggs)
-            }
-            AggResult::SignificantTerms(sig) | AggResult::SignificantText(sig) => {
-                for bucket in &mut sig.buckets {
-                    apply_formats(&spec.sub_aggs, &mut bucket.sub_aggs);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn format_term_buckets(buckets: &mut [TermsBucket], pattern: Option<&str>, subs: &AggTree) {
-    for bucket in buckets {
-        if let Some(pattern) = pattern {
-            let value = match bucket.key {
-                BucketKey::Integer(v) => Some(v as f64),
-                BucketKey::Unsigned(v) => Some(v as f64),
-                BucketKey::Float(v) => Some(v),
-                _ => None,
-            };
-            if let Some(text) =
-                value.and_then(|v| crate::decimal_format::format_decimal(v, pattern))
-            {
-                bucket.key_as_string = Some(text);
-            }
-        }
-        apply_formats(subs, &mut bucket.sub_aggs);
-    }
 }

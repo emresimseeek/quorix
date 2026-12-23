@@ -36,7 +36,7 @@ fn parse_err(reason: impl Into<String>) -> QuorixError {
     }
 }
 
-fn default_numeric_range_key(from: Option<f64>, to: Option<f64>) -> String {
+pub(crate) fn default_numeric_range_key(from: Option<f64>, to: Option<f64>) -> String {
     let f = from.map_or_else(|| "*".to_owned(), format_percentile_key);
     let t = to.map_or_else(|| "*".to_owned(), format_percentile_key);
     format!("{f}-{t}")
@@ -131,7 +131,9 @@ pub fn execute_range_agg(
             RangeBucket {
                 key: if spec.keyed { None } else { Some(key_str) },
                 from: entry.from,
+                from_as_string: None,
                 to: entry.to,
+                to_as_string: None,
                 doc_count: counts[i],
                 sub_aggs: sub_res,
             },

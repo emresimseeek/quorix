@@ -93,3 +93,36 @@ fn field_or_script_is_required() {
         "{err}"
     );
 }
+
+#[test]
+fn meta_is_echoed_back() {
+    let tree = parse_aggs(r#"{"a":{"avg":{"field":"price"},"meta":{"x":[1]}}}"#).expect("parse");
+    let out = execute_aggs(
+        &tree,
+        &[segment(&[Some(1.0)])],
+        &SecurityContext::unrestricted(),
+        None,
+    )
+    .expect("execute");
+    let json = quorix_agg::format_aggregations_json_with_meta(&out, &tree).expect("json");
+    let v: serde_json::Value = serde_json::from_str(&json).expect("value");
+    assert_eq!(v["a"]["meta"], serde_json::json!({"x": [1]}));
+}
+
+#[test]
+fn composite_after_reads_whole_numbers() {
+    let prices = [Some(5.0), Some(6.0), Some(7.0)];
+    let out = run(
+        r#"{"c":{"composite":{"sources":[{"p":{"histogram":{"field":"price","interval":1}}}],
+            "after":{"p":5}}}}"#,
+        &prices,
+    );
+    let json = serde_json::to_value(&out["c"]).expect("json");
+    let keys: Vec<f64> = json["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .map(|b| b["key"]["p"].as_f64().expect("key"))
+        .collect();
+    assert_eq!(keys, vec![6.0, 7.0]);
+}

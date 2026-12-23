@@ -152,7 +152,9 @@ fn hundred_k_stats_percentiles_and_date_histogram_exact() {
         other => panic!("unexpected stats result: {other:?}"),
     }
     let p50 = match &results["pct_price"] {
-        AggResult::Metric(MetricResult::Percentiles(PercentilesResult::Keyed { values })) => values
+        AggResult::Metric(MetricResult::Percentiles(PercentilesResult::Keyed {
+            values, ..
+        })) => values
             .get("50.0")
             .copied()
             .flatten()

@@ -524,14 +524,16 @@ fn format_metric_value(
     format: Option<&str>,
     render: &Render,
 ) -> Option<String> {
-    if format.is_some() {
+    if format.is_some() && !matches!(render, Render::Date(_)) {
         return format_optional_value(value, format);
     }
     let v = value?;
     match render {
         Render::Plain => None,
         Render::Date(fmt) => Some(
-            fmt.as_deref()
+            format
+                .or(fmt.as_deref())
+                .map(|f| f.split("||").next().unwrap_or(f).trim())
                 .and_then(|f| quorix_index::format_epoch_millis_with_format(v as i64, f))
                 .unwrap_or_else(|| {
                     crate::histogram::format_epoch_millis(v as i64, &jiff::tz::TimeZone::UTC)
@@ -834,6 +836,7 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
                 std_deviation_as_string: None,
                 std_deviation_population_as_string: None,
                 std_deviation_sampling_as_string: None,
+                std_deviation_bounds_as_string: None,
             }));
         }
         let min = Some(self.state.min);
@@ -852,6 +855,19 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
         let upper_samp = std_samp.map(|sd| avg_val + sigma * sd);
         let lower_samp = std_samp.map(|sd| avg_val - sigma * sd);
 
+        let bounds = StdDeviationBounds {
+            upper: upper_pop,
+            lower: lower_pop,
+            upper_population: upper_pop,
+            lower_population: lower_pop,
+            upper_sampling: upper_samp,
+            lower_sampling: lower_samp,
+        };
+        // A date column renders every statistic as a date, like OpenSearch does.
+        let text = |v: Option<f64>| match &self.is_date {
+            Render::Date(_) => format_metric_value(v, fmt, &self.is_date),
+            _ => format_optional_value(v, fmt),
+        };
         MetricResult::ExtendedStats(Box::new(ExtendedStatsResult {
             count: self.state.count,
             min,
@@ -865,25 +881,19 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
             std_deviation: std_pop,
             std_deviation_population: std_pop,
             std_deviation_sampling: std_samp,
-            std_deviation_bounds: StdDeviationBounds {
-                upper: upper_pop,
-                lower: lower_pop,
-                upper_population: upper_pop,
-                lower_population: lower_pop,
-                upper_sampling: upper_samp,
-                lower_sampling: lower_samp,
-            },
+            std_deviation_bounds: bounds.clone(),
             min_as_string: format_stats_value(min, fmt, &self.is_date),
             max_as_string: format_stats_value(max, fmt, &self.is_date),
-            avg_as_string: format_optional_value(avg, fmt).map(AsString::from),
-            sum_as_string: format_optional_value(Some(sum), fmt).map(AsString::from),
-            sum_of_squares_as_string: format_optional_value(sum_of_squares, fmt),
-            variance_as_string: format_optional_value(var_pop, fmt),
-            variance_population_as_string: format_optional_value(var_pop, fmt),
-            variance_sampling_as_string: format_optional_value(var_samp, fmt),
-            std_deviation_as_string: format_optional_value(std_pop, fmt),
-            std_deviation_population_as_string: format_optional_value(std_pop, fmt),
-            std_deviation_sampling_as_string: format_optional_value(std_samp, fmt),
+            avg_as_string: text(avg).map(AsString::from),
+            sum_as_string: text(Some(sum)).map(AsString::from),
+            sum_of_squares_as_string: text(sum_of_squares),
+            variance_as_string: text(var_pop),
+            variance_population_as_string: text(var_pop),
+            variance_sampling_as_string: text(var_samp),
+            std_deviation_as_string: text(std_pop),
+            std_deviation_population_as_string: text(std_pop),
+            std_deviation_sampling_as_string: text(std_samp),
+            std_deviation_bounds_as_string: bounds.as_text(text),
         }))
     }
 

@@ -326,8 +326,9 @@ where
 
     if spec.keyed {
         let mut map = BTreeMap::new();
-        for b in buckets {
-            map.insert(b.key.clone(), b);
+        for mut b in buckets {
+            let key = std::mem::take(&mut b.key);
+            map.insert(key, b);
         }
         Ok(GeoDistanceResult::Keyed { buckets: map })
     } else {

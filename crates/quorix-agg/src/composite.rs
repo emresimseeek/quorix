@@ -14,8 +14,8 @@ use quorix_index::{ColumnKind, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask};
 
 use crate::ast::{
-    AggTree, CompositeBucket, CompositeKeyValue, CompositeResult, CompositeSourceOrder,
-    CompositeSourceSpec, CompositeSpec,
+    AggTree, CompositeBucket, CompositeKeyValue, CompositeMissingOrder, CompositeResult,
+    CompositeSourceOrder, CompositeSourceSpec, CompositeSpec,
 };
 use crate::geo_buckets::{encode_geotile, for_each_geo_point_doc_batch, run_doc_list_sub_aggs};
 use crate::histogram::{floor_calendar_ms, parse_offset_ms, resolve_time_zone};
@@ -60,21 +60,33 @@ impl CanonicalKeyVal {
         }
     }
 
-    fn cmp_with_order(&self, other: &Self, order: CompositeSourceOrder) -> Ordering {
-        // A missing (`Null`) key is the smallest value: first in ascending, last in descending
-        // order, matching OpenSearch `composite` with `missing_bucket`.
+    fn cmp_with_order(
+        &self,
+        other: &Self,
+        order: CompositeSourceOrder,
+        missing: CompositeMissingOrder,
+    ) -> Ordering {
+        // A missing (`Null`) key is the smallest value by default: first in ascending, last in
+        // descending order; `missing_order` pins it to either end.
+        let null_first = matches!(
+            (missing, order),
+            (CompositeMissingOrder::First, _)
+                | (CompositeMissingOrder::Default, CompositeSourceOrder::Asc)
+        );
         match (self, other) {
             (Self::Null, Self::Null) => return Ordering::Equal,
             (Self::Null, _) => {
-                return match order {
-                    CompositeSourceOrder::Asc => Ordering::Less,
-                    CompositeSourceOrder::Desc => Ordering::Greater,
+                return if null_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
                 };
             }
             (_, Self::Null) => {
-                return match order {
-                    CompositeSourceOrder::Asc => Ordering::Greater,
-                    CompositeSourceOrder::Desc => Ordering::Less,
+                return if null_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
                 };
             }
             _ => {}
@@ -125,10 +137,10 @@ impl CanonicalKeyVal {
 fn cmp_tuple(
     a: &[CanonicalKeyVal],
     b: &[CanonicalKeyVal],
-    orders: &[CompositeSourceOrder],
+    orders: &[(CompositeSourceOrder, CompositeMissingOrder)],
 ) -> Ordering {
-    for ((va, vb), &order) in a.iter().zip(b.iter()).zip(orders.iter()) {
-        let c = va.cmp_with_order(vb, order);
+    for ((va, vb), &(order, missing)) in a.iter().zip(b.iter()).zip(orders.iter()) {
+        let c = va.cmp_with_order(vb, order, missing);
         if c != Ordering::Equal {
             return c;
         }
@@ -423,7 +435,9 @@ fn extract_source_keys_for_segment(
 
     for vals in out.values_mut() {
         if vals.len() > 1 {
-            vals.sort_by(|a, b| a.cmp_with_order(b, CompositeSourceOrder::Asc));
+            vals.sort_by(|a, b| {
+                a.cmp_with_order(b, CompositeSourceOrder::Asc, CompositeMissingOrder::Default)
+            });
             vals.dedup();
         }
     }
@@ -455,7 +469,11 @@ where
         });
     }
 
-    let orders: Vec<CompositeSourceOrder> = spec.sources.iter().map(|s| s.spec.order()).collect();
+    let orders: Vec<(CompositeSourceOrder, CompositeMissingOrder)> = spec
+        .sources
+        .iter()
+        .map(|s| (s.spec.order(), s.missing_order))
+        .collect();
     let after_tuple: Option<Vec<CanonicalKeyVal>> = spec.after_key.as_ref().map(|after_map| {
         spec.sources
             .iter()

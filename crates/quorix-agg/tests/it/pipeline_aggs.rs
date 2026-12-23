@@ -225,7 +225,10 @@ fn all_seven_sibling_pipeline_aggs_including_tied_min_max_keys() {
         other => panic!("unexpected ext_daily: {other:?}"),
     }
     match &res["pcts_keyed"] {
-        AggResult::Pipeline(PipelineResult::Percentiles(PercentilesResult::Keyed { values })) => {
+        AggResult::Pipeline(PipelineResult::Percentiles(PercentilesResult::Keyed {
+            values,
+            ..
+        })) => {
             assert_approx(values["0.0"].unwrap(), 10.0, 1e-9, "p0");
             assert_approx(values["50.0"].unwrap(), 30.0, 1e-9, "p50");
             assert_approx(values["100.0"].unwrap(), 50.0, 1e-9, "p100");
