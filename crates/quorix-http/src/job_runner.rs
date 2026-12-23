@@ -57,7 +57,9 @@ impl JobRunner {
 /// elected cluster manager.
 fn runs_jobs(engine: &SingleNodeEngine) -> bool {
     let cluster = engine.cluster();
-    !cluster.is_clustered() || cluster.cluster_manager() == Some(cluster.local_node_id())
+    !cluster.is_clustered()
+        || (cluster.cluster_manager() == Some(cluster.local_node_id())
+            && cluster.holds_manager_lease())
 }
 
 fn now_ms(engine: &SingleNodeEngine) -> u64 {

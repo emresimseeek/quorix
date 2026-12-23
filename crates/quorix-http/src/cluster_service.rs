@@ -20,6 +20,21 @@ pub struct NodeHttpRequest {
     pub body: Bytes,
     /// Longest time to wait for the answer.
     pub timeout: Duration,
+    /// The request is a call of a background job of a node: the node that runs it trusts it as
+    /// the node itself, acting for the user named in [`NODE_USER_HEADER`], if any. Only code of a
+    /// job sets it, or copies it from a request that arrived with the identity of a node.
+    pub node_identity: bool,
+}
+
+impl NodeHttpRequest {
+    /// Whether `headers` are those of a request that arrived with the identity of a node: the
+    /// server keeps [`NODE_IDENTITY_HEADER`] only after it checked the secret.
+    #[must_use]
+    pub fn identity_of(headers: &[(String, String)]) -> bool {
+        headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(NODE_IDENTITY_HEADER))
+    }
 }
 
 /// The answer to a [`NodeHttpRequest`].
@@ -45,6 +60,15 @@ pub struct Coordination {
 /// Header that marks a request as sent by a node of the cluster; its value is a secret of the
 /// receiving process.
 pub const NODE_CALL_HEADER: &str = "x-quorix-forwarded";
+
+/// Header that carries the secret of the receiving process: the request is a call of a background
+/// job and acts as the node. The server removes it from every request that does not carry the
+/// secret, and keeps it (with the value `1`) on the request that does.
+pub const NODE_IDENTITY_HEADER: &str = "x-quorix-node-identity";
+
+/// Header that names the user a job acts for (base64 of a JSON object); it counts only on a
+/// request that carries [`NODE_IDENTITY_HEADER`].
+pub const NODE_USER_HEADER: &str = "x-quorix-node-user";
 
 /// Access to the cluster this node belongs to.
 ///
@@ -77,6 +101,25 @@ pub trait ClusterService: Send + Sync {
         node: &NodeId,
         request: NodeHttpRequest,
     ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>>;
+
+    /// Whether this node may act as the cluster manager right now: it has had contact to a quorum
+    /// within the lease. A manager that was cut off must not run jobs the new one runs as well.
+    fn holds_manager_lease(&self) -> bool {
+        true
+    }
+
+    /// Runs a request of a background job and waits for the answer, at most `request.timeout`.
+    /// Without `node` it enters through the front handler of this node, which sends it where the
+    /// data is; with `node` that node answers it alone. Blocks the calling thread.
+    fn job_http(
+        &self,
+        _node: Option<&NodeId>,
+        _request: NodeHttpRequest,
+    ) -> QuorixResult<NodeHttpResponse> {
+        Err(QuorixError::IllegalArgument {
+            reason: "this node is not part of a cluster".to_owned(),
+        })
+    }
 }
 
 /// [`ClusterService`] of a node that runs alone.

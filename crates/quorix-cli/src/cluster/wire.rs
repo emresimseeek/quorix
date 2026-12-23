@@ -96,6 +96,9 @@ pub struct HttpCallHead {
     /// Version of the cluster state by which the sender chose the node.
     #[serde(default)]
     pub state_version: u64,
+    /// The request is a call of a background job: the receiver runs it as the node itself.
+    #[serde(default)]
+    pub node_identity: bool,
 }
 
 /// Head of the answer to a [`METHOD_HTTP`] call; the body follows it.

@@ -13,6 +13,12 @@ and replace nodes, restart them, and what happens when nodes fail.
   index has two copies, on the first two nodes in that order. In a cluster of three, the third node holds
   no copy of it. Adding a node does not move data to it; it takes copies when you raise
   `number_of_replicas`, or when one of the older nodes leaves.
+- **Background jobs run on the cluster manager** and work on indices of any node: index state management,
+  snapshot management, rollups, transforms, monitors and anomaly detectors read and write an index that has
+  no copy on the manager through the same node-to-node requests as a client request. With security on, a
+  job acts with the roles of the user who created it, and a job without a user acts as the node itself;
+  no client can take that identity. Their definitions and results are part of the cluster state, so every
+  node shows the same, and the next cluster manager continues where the last one stopped.
 - **The default is one replica**, so a single node shows `yellow`: the second copy has no node. With three
   nodes it is `green`.
 - **A majority must be reachable.** Nodes with the role `cluster_manager` (the default) vote. The cluster

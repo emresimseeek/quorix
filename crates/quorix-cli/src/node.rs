@@ -366,11 +366,6 @@ impl QuorixNode {
                 .with_max_content_length(config.http_max_content_length)
                 .with_security_mode(security_mode)
                 .with_handshake(handshake.clone());
-            let internal = QuorixHttpServer::bind(internal_cfg, breakers)
-                .await?
-                .with_observability_engine(Arc::clone(&engine))
-                .with_security_mode(security_mode)
-                .with_security_store(Arc::clone(engine.security_config_store()));
             let secret = {
                 let mut rng = OsRng::new();
                 format!(
@@ -379,6 +374,12 @@ impl QuorixNode {
                     IndexUuid::generate(&mut rng).to_hyphenated_string()
                 )
             };
+            let internal = QuorixHttpServer::bind(internal_cfg, breakers)
+                .await?
+                .with_node_identity_secret(&secret)
+                .with_observability_engine(Arc::clone(&engine))
+                .with_security_mode(security_mode)
+                .with_security_store(Arc::clone(engine.security_config_store()));
             let _ = core
                 .local_http
                 .set(LocalHttp::new(internal.local_addr(), secret));

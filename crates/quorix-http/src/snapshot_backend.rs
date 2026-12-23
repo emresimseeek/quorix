@@ -203,6 +203,16 @@ impl EngineSnapshotBackend {
         }
     }
 
+    /// Creates a backend for a background job: calls to other nodes act as the node itself.
+    #[must_use]
+    pub fn for_job(engine: Arc<SingleNodeEngine>) -> Self {
+        let marker = (
+            crate::cluster_service::NODE_IDENTITY_HEADER.to_owned(),
+            "1".to_owned(),
+        );
+        Self::new(engine, vec![marker])
+    }
+
     /// The names a create request selects; an empty list or `_all` selects every visible index.
     fn select(&self, patterns: &[String]) -> Vec<String> {
         let mut all: Vec<String> = self
@@ -340,6 +350,7 @@ impl EngineSnapshotBackend {
             headers,
             body: Bytes::from(body),
             timeout: NODE_CALL_TIMEOUT,
+            node_identity: NodeHttpRequest::identity_of(&self.headers),
         }
     }
 

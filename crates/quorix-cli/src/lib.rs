@@ -22,7 +22,7 @@ pub use config::{
     parse_cli_args, stripe_shard_dir,
 };
 pub use health::execute_health_command;
-pub use http_client::{HttpReply, http_request};
+pub use http_client::{HttpReply, http_request, http_request_with};
 pub use keystore::{
     DEFAULT_KEK_ID, DEFAULT_KEYSTORE_PATH, KeystoreCommand, execute_keystore_command,
     keystore_help_text, parse_keystore_args,
