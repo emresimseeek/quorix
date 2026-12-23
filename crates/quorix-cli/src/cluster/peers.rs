@@ -79,9 +79,23 @@ impl PeerBook {
         self.transport.register_peer(id.clone(), control, control);
     }
 
-    /// Registers a node, or updates its addresses. Does nothing for this node itself.
+    /// `true` when another node already owns the Raft id of `node`.
+    fn raft_id_taken(&self, node: &ClusterNode) -> bool {
+        ClusterNode::raft_id_for(&self.me) == node.raft_id
+            || self
+                .inner
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .by_raft
+                .get(&node.raft_id)
+                .is_some_and(|owner| *owner != node.id)
+    }
+
+    /// Registers a node, or updates its addresses. Does nothing for this node itself, and
+    /// nothing for a node whose Raft id belongs to another node: it would take over the
+    /// messages of that node.
     pub async fn register(&self, node: &ClusterNode) {
-        if node.id == self.me {
+        if node.id == self.me || self.raft_id_taken(node) {
             return;
         }
         let known = self

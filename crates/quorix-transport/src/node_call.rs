@@ -627,6 +627,9 @@ pub struct CallPeer {
     pub authenticated: bool,
     /// Network address of the peer.
     pub addr: SocketAddr,
+    /// Subject of the certificate the peer proved; `node_id` is bound to it. `None` without a
+    /// verified certificate.
+    pub certificate_subject: Option<String>,
 }
 
 /// Everything a handler receives for one call.
@@ -1282,7 +1285,13 @@ pub(crate) struct NodeCallServer {
     pub(crate) identity: HelloIdentity,
     pub(crate) authenticated: bool,
     pub(crate) limiter: Arc<PeerLimiter>,
+    /// Certificate subject that first called as a node id; another subject may not take the id.
+    bindings: Mutex<HashMap<NodeId, String>>,
 }
+
+/// Most node ids that are bound to a certificate subject; further ids are refused, so a peer
+/// cannot grow the table without end.
+const MAX_BOUND_NODES: usize = 4096;
 
 impl NodeCallServer {
     pub(crate) fn new(
@@ -1299,7 +1308,33 @@ impl NodeCallServer {
             // Honest callers stop at their own limit; the server allows twice as many so that
             // a call that just ended on the caller is never refused here.
             limiter: PeerLimiter::new(max_control.saturating_mul(2), max_bulk.saturating_mul(2)),
+            bindings: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Binds `node` to the certificate `subject` on its first call. A call that names a node by
+    /// a different subject acts under the id of another node and is refused.
+    fn bind_node(&self, node: &NodeId, subject: &str) -> Result<(), NodeCallError> {
+        let mut bound = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+        match bound.get(node) {
+            Some(owner) if owner == subject => Ok(()),
+            Some(_) => Err(NodeCallError::new(
+                403,
+                "security_exception",
+                format!("node [{node}] is bound to the certificate of another peer"),
+                false,
+            )),
+            None if bound.len() >= MAX_BOUND_NODES => Err(NodeCallError::new(
+                429,
+                "rejected_execution_exception",
+                "too many nodes announced themselves",
+                false,
+            )),
+            None => {
+                bound.insert(node.clone(), subject.to_owned());
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1348,9 +1383,22 @@ pub(crate) async fn serve_node_call(
     server: Arc<NodeCallServer>,
     plane: Plane,
     head_frame: TransportFrame,
+    read: CallRead,
+    write: CallWrite,
+    peer_addr: SocketAddr,
+) {
+    serve_node_call_as(server, plane, head_frame, read, write, peer_addr, None).await;
+}
+
+/// [`serve_node_call`] for a peer that proved the certificate with `peer_subject`.
+pub(crate) async fn serve_node_call_as(
+    server: Arc<NodeCallServer>,
+    plane: Plane,
+    head_frame: TransportFrame,
     mut read: CallRead,
     mut write: CallWrite,
     peer_addr: SocketAddr,
+    peer_subject: Option<String>,
 ) {
     if head_frame.payload.len() > MAX_CALL_HEADER_BYTES + 4096 {
         reply_error(
@@ -1410,6 +1458,23 @@ pub(crate) async fn serve_node_call(
     ) {
         reply_error(&mut write, &NodeCallError::refused(&err)).await;
         return;
+    }
+    if server.authenticated {
+        // With mutual TLS every call needs a verified certificate, and the node id of the call
+        // belongs to the certificate that first used it.
+        let bound = match peer_subject.as_deref() {
+            Some(subject) => server.bind_node(&caller, subject),
+            None => Err(NodeCallError::new(
+                403,
+                "security_exception",
+                "the peer did not prove a certificate",
+                false,
+            )),
+        };
+        if let Err(err) = bound {
+            reply_error(&mut write, &err).await;
+            return;
+        }
     }
     if head.target_node_id != server.identity.node_id.as_str() {
         reply_error(
@@ -1537,6 +1602,7 @@ pub(crate) async fn serve_node_call(
             node_name: head.caller_node_name,
             authenticated: server.authenticated,
             addr: peer_addr,
+            certificate_subject: peer_subject,
         },
         cancel: cancel.clone(),
         respond: ResponseSender {

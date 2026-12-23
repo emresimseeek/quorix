@@ -44,7 +44,8 @@ pub struct ReplicationSettings {
     /// Longest time a node may be without contact to a leader and still accept writes (the
     /// election timeout).
     pub lease: Duration,
-    /// Longest time for one call to one copy.
+    /// Longest time for one call to one copy: the time in which fault detection declares a
+    /// silent node dead, at most thirty seconds. A copy that swallows packets is failed after it.
     pub copy_call_timeout: Duration,
     /// Largest size of the operations in one `replica.apply` call.
     pub max_apply_bytes: usize,
@@ -58,10 +59,20 @@ impl ReplicationSettings {
         Self {
             write_timeout: super::settings::WRITE_TIMEOUT,
             lease: Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms),
-            copy_call_timeout: Duration::from_secs(30),
+            copy_call_timeout: copy_call_timeout(&core.settings.follower_check),
             max_apply_bytes: super::repl_wire::MAX_APPLY_BYTES,
         }
     }
+}
+
+/// Time a copy may stay silent before a write fails it.
+fn copy_call_timeout(check: &crate::config::FollowerCheckConfig) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(30);
+    const SHORTEST: Duration = Duration::from_secs(1);
+    check
+        .timeout
+        .saturating_mul(check.retry_count.max(1))
+        .clamp(SHORTEST, LONGEST)
 }
 
 /// The error of a write that ran on this node and could not be confirmed. It must not look
@@ -390,5 +401,27 @@ impl ReplicationHook for Replicator {
         let result = block_on(&self.runtime, self.replicate_to_copies(&tracker, batch));
         self.after_replication(&tracker);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FollowerCheckConfig;
+
+    fn check(timeout_secs: u64, retries: u32) -> FollowerCheckConfig {
+        FollowerCheckConfig {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(timeout_secs),
+            retry_count: retries,
+        }
+    }
+
+    #[test]
+    fn a_silent_copy_is_failed_when_fault_detection_would_drop_it() {
+        assert_eq!(copy_call_timeout(&check(2, 2)), Duration::from_secs(4));
+        assert_eq!(copy_call_timeout(&check(10, 3)), Duration::from_secs(30));
+        assert_eq!(copy_call_timeout(&check(60, 3)), Duration::from_secs(30));
+        assert_eq!(copy_call_timeout(&check(0, 1)), Duration::from_secs(1));
     }
 }

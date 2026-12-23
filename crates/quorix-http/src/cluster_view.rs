@@ -121,6 +121,16 @@ impl ClusterView {
         }
     }
 
+    /// Uuid of the cluster. A node that joined learns it from the state after it has started,
+    /// so the text it was started with (`started_with`) can be an old one.
+    pub(crate) fn cluster_uuid(&self, started_with: &str) -> String {
+        if self.state.nodes.is_empty() || self.state.cluster_uuid.is_nil() {
+            started_with.to_owned()
+        } else {
+            self.state.cluster_uuid.to_hyphenated_string()
+        }
+    }
+
     /// Nodes that are connected, ordered by name.
     pub(crate) fn nodes(&self) -> &[Arc<ClusterNode>] {
         &self.nodes

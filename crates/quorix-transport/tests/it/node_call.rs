@@ -751,3 +751,33 @@ async fn mutual_tls_peers_are_reported_as_authenticated() {
         assert!(peer.authenticated, "{kind:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_id_stays_with_the_certificate_that_first_used_it() {
+    for kind in [Kind::Quic, Kind::Tcp] {
+        let ca = make_ca();
+        let a = start(kind, config("node-a", "test", ""), mtls_tls(&ca, "node-a")).await;
+        let b = start(kind, config("node-b", "test", ""), mtls_tls(&ca, "node-b")).await;
+        // Another node with a valid certificate that names itself like the first one.
+        let imposter = start(kind, config("node-a", "test", ""), mtls_tls(&ca, "node-x")).await;
+        a.know(&b);
+        imposter.know(&b);
+        finish(a.call(&b, request(CallClass::Control, "echo", b"hi")), 16)
+            .await
+            .expect("the first node");
+        let err = finish(
+            imposter.call(&b, request(CallClass::Control, "echo", b"hi")),
+            16,
+        )
+        .await
+        .expect_err("the imposter");
+        assert_eq!(err.status, 403, "{kind:?}");
+        assert!(!err.may_have_executed);
+        finish(
+            a.call(&b, request(CallClass::Control, "echo", b"again")),
+            16,
+        )
+        .await
+        .expect("the first node keeps its id");
+    }
+}

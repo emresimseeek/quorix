@@ -438,12 +438,13 @@ fn op_cluster_state(
     out.push(b'{');
     write_key(&mut out, "cluster_name");
     write_json_str(&mut out, &info.cluster_name);
+    let uuid = view.cluster_uuid(&info.cluster_uuid);
     out.extend_from_slice(b",\"cluster_uuid\":");
-    write_json_str(&mut out, &info.cluster_uuid);
+    write_json_str(&mut out, &uuid);
     out.extend_from_slice(b",\"version\":");
     write_u64(&mut out, state.state_version);
     out.extend_from_slice(b",\"state_uuid\":");
-    write_json_str(&mut out, &info.cluster_uuid);
+    write_json_str(&mut out, &uuid);
 
     let manager_json = |out: &mut Vec<u8>| match view.manager_node() {
         Some(node) => write_json_str(out, node.id.as_str()),
@@ -467,7 +468,7 @@ fn op_cluster_state(
     }
     if want("metadata") {
         out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
-        write_json_str(&mut out, &info.cluster_uuid);
+        write_json_str(&mut out, &uuid);
         out.extend_from_slice(b",\"templates\":{},\"indices\":{");
         for (i, (name, meta)) in selected_indices.iter().enumerate() {
             if i > 0 {

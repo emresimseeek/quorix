@@ -110,6 +110,26 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
             false,
         ));
     }
+    // A verified certificate proves a peer of the cluster, not a member: only a node that the
+    // state knows may change the state, forward requests or replicate. Raft and the calls that
+    // let a node join or find the cluster come before the state knows it.
+    if core.settings.mutual_tls
+        && !matches!(
+            call.method.as_str(),
+            METHOD_RAFT | METHOD_DISCOVER | METHOD_JOIN | METHOD_LEAVE | METHOD_PING
+        )
+        && core.state().node(&call.peer.node_id).is_none()
+    {
+        return Err(NodeCallError::new(
+            403,
+            "security_exception",
+            format!(
+                "node [{}] is not a member of the cluster",
+                call.peer.node_id
+            ),
+            false,
+        ));
+    }
     if let Some(gate) = core.gate.get() {
         gate.admit(&call.peer.node_id, &call.method).await?;
     }

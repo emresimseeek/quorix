@@ -43,6 +43,18 @@ pub async fn open(
                 .to_owned(),
         });
     }
+    if let Some(tls) = &config.transport_tls
+        && !tls.client_auth
+        && tls.nodes_dn.is_empty()
+    {
+        // Every call of a node needs a verified peer certificate; without client authentication
+        // the cluster would refuse all of them.
+        return Err(QuorixError::IllegalArgument {
+            reason: "a cluster with transport TLS needs transport.tls.client_auth: nodes verify \
+                     the certificates of their peers"
+                .to_owned(),
+        });
+    }
     let raft_dir = state_dir.join("raft");
     // The directory does not exist before the first start.
     let has_raft = raft_dir.try_exists()?

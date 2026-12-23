@@ -1,0 +1,390 @@
+//! Gaps of the cluster that were found by reading and then proven by a test here: the cluster
+//! uuid on a node that joined, a closed index as the source of a recovery, and transient
+//! settings across a full restart.
+
+use quorix_cli::cluster::repl_wire::PREFIX_REPLICA;
+use quorix_cli::http_request;
+
+use super::cluster_support::{Cluster, Kind, NAMES, wait_for};
+
+fn uuid_of(json: &serde_json::Value, path: &[&str]) -> String {
+    path.iter()
+        .fold(json, |at, key| &at[*key])
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_reports_the_uuid_of_the_cluster() {
+    let cluster = Cluster::start("uuid").await;
+    let expected = cluster
+        .node("a")
+        .cluster_core()
+        .expect("core")
+        .state()
+        .cluster_uuid
+        .to_hyphenated_string();
+    for name in NAMES {
+        let root = cluster.http(name, "GET", "/", "").await;
+        assert_eq!(
+            uuid_of(&root.json().expect("json"), &["cluster_uuid"]),
+            expected
+        );
+        let state = cluster.http(name, "GET", "/_cluster/state", "").await;
+        let state = state.json().expect("json");
+        assert_eq!(
+            uuid_of(&state, &["cluster_uuid"]),
+            expected,
+            "state of {name}"
+        );
+        assert_eq!(
+            uuid_of(&state, &["metadata", "cluster_uuid"]),
+            expected,
+            "state metadata of {name}"
+        );
+        let stats = cluster.http(name, "GET", "/_cluster/stats", "").await;
+        assert_eq!(
+            uuid_of(&stats.json().expect("json"), &["cluster_uuid"]),
+            expected,
+            "stats of {name}"
+        );
+        let reroute = cluster.http(name, "POST", "/_cluster/reroute", "").await;
+        assert_eq!(
+            uuid_of(&reroute.json().expect("json"), &["state", "cluster_uuid"]),
+            expected,
+            "reroute of {name}"
+        );
+    }
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_index_is_the_source_of_a_recovery() {
+    let mut cluster = Cluster::start("closed").await;
+    cluster.create("a", "shut", 2).await;
+    cluster.wait_in_sync("shut", 3).await;
+    for i in 0..5 {
+        assert!(
+            cluster
+                .put("a", "shut", &format!("d{i}"), r#"{"n":1}"#)
+                .await
+        );
+    }
+    let closed = cluster.http("a", "POST", "/shut/_close", "").await;
+    assert_eq!(closed.status, 200, "{}", closed.body);
+    // Every copy has to be recovered from the closed primary.
+    let primary = cluster.agreed_primary("shut").expect("primary");
+    let other = NAMES
+        .iter()
+        .copied()
+        .find(|n| *n != primary)
+        .expect("other");
+    cluster.stop(other).await;
+    cluster.restart(other).await;
+    cluster.wait_formed().await;
+    cluster.wait_in_sync("shut", 3).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_settings_are_gone_after_a_full_restart() {
+    let mut cluster = Cluster::start("transient").await;
+    let body = r#"{"persistent":{"cluster.max_shards_per_node":"1111"},"transient":{"cluster.routing.allocation.enable":"all"}}"#;
+    let reply = cluster.http("a", "PUT", "/_cluster/settings", body).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    for name in NAMES.iter().rev() {
+        cluster.stop(name).await;
+    }
+    for name in NAMES {
+        cluster.restart(name).await;
+    }
+    cluster.wait_formed().await;
+    wait_for("the transient settings dropped on every node", || async {
+        for name in NAMES {
+            let reply = cluster.http(name, "GET", "/_cluster/settings", "").await;
+            let json = reply.json().expect("json");
+            if !json["transient"].as_object().is_some_and(|o| o.is_empty()) {
+                return false;
+            }
+            if json["persistent"]["cluster"]["max_shards_per_node"] != "1111" {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    cluster.shutdown().await;
+}
+
+/// A primary applies a write that its copies never confirm, and is deposed meanwhile. When it
+/// returns, its copy and the others end equal; a write that was acknowledged is on all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_the_deposed_primary_could_not_confirm_does_not_make_the_copies_differ() {
+    let cluster = Cluster::start("deposed").await;
+    cluster.create("a", "ledger", 2).await;
+    let old = cluster.wait_in_sync("ledger", 3).await;
+    let rest: Vec<&'static str> = NAMES.iter().copied().filter(|n| *n != old).collect();
+    assert!(cluster.put(rest[0], "ledger", "before", "{}").await);
+
+    for name in &rest {
+        cluster.net.set(
+            &cluster.id(old),
+            &cluster.id(name),
+            PREFIX_REPLICA,
+            Kind::Hold,
+        );
+    }
+    let addr = cluster.node(old).local_addr();
+    let write = tokio::spawn(async move {
+        http_request(addr, "PUT", "/ledger/_doc/inflight", r#"{"n":1}"#).await
+    });
+    for name in &rest {
+        cluster
+            .net
+            .wait_held(&cluster.id(name), PREFIX_REPLICA)
+            .await;
+    }
+    for name in &rest {
+        cluster.net.cut_both(&cluster.id(old), &cluster.id(name));
+    }
+    let old_id = cluster.id(old);
+    wait_for("a new primary among the others", || async {
+        rest.iter().all(|name| {
+            cluster
+                .allocation(name, "ledger")
+                .is_some_and(|(_, alloc)| {
+                    alloc.primary.as_ref().is_some_and(|p| *p != old_id) && alloc.in_sync.len() == 2
+                })
+        })
+    })
+    .await;
+    assert!(cluster.put(rest[1], "ledger", "after", "{}").await);
+
+    cluster.net.lift_all();
+    let reply = write.await.expect("write task").expect("reply");
+    cluster.wait_in_sync("ledger", 3).await;
+    let ids = [
+        "before".to_owned(),
+        "after".to_owned(),
+        "inflight".to_owned(),
+    ];
+    let existing = cluster.assert_copies_equal(&NAMES, "ledger", &ids);
+    if reply.status == 200 || reply.status == 201 {
+        assert_eq!(existing, 3, "an acknowledged write is on every copy");
+    } else {
+        assert!(existing >= 2);
+    }
+    cluster.shutdown().await;
+}
+
+/// Writes that one request makes into more than one index run on every node, also where the
+/// node is not the primary of the index it writes to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_another_index_work_on_a_node_that_is_not_its_primary() {
+    let cluster = Cluster::start("elsewhere").await;
+    cluster.create("a", "src", 2).await;
+    cluster.create("a", "dst", 2).await;
+    let src_primary = cluster.wait_in_sync("src", 3).await;
+    let dst_primary = cluster.wait_in_sync("dst", 3).await;
+    // Whatever the placement, the node that is the primary of `src` and not of `dst`, and the
+    // node that is the primary of neither, are both used when they exist.
+    let neither: Vec<&'static str> = NAMES
+        .iter()
+        .copied()
+        .filter(|n| *n != src_primary && *n != dst_primary)
+        .collect();
+    let mut vias = vec![src_primary, dst_primary];
+    vias.extend(neither);
+    for via in vias {
+        for i in 0..3 {
+            assert!(
+                cluster
+                    .put(via, "src", &format!("{via}{i}"), r#"{"n":1}"#)
+                    .await
+            );
+        }
+        let update = cluster
+            .http(
+                via,
+                "POST",
+                &format!("/src/_update/{via}0?refresh=true"),
+                r#"{"doc":{"n":2}}"#,
+            )
+            .await;
+        assert_eq!(update.status, 200, "update on {via}: {}", update.body);
+        let ubq = cluster
+            .http(
+                via,
+                "POST",
+                "/src/_update_by_query?refresh=true&conflicts=proceed",
+                r#"{"script":{"source":"ctx._source.n = ctx._source.n + 10","lang":"painless"}}"#,
+            )
+            .await;
+        assert_eq!(ubq.status, 200, "update_by_query on {via}: {}", ubq.body);
+        assert_eq!(ubq.json().expect("json")["failures"], serde_json::json!([]));
+        let reindex = cluster
+            .http(
+                via,
+                "POST",
+                "/_reindex?refresh=true",
+                r#"{"source":{"index":"src"},"dest":{"index":"dst"}}"#,
+            )
+            .await;
+        assert_eq!(reindex.status, 200, "reindex on {via}: {}", reindex.body);
+        assert_eq!(
+            reindex.json().expect("json")["failures"],
+            serde_json::json!([]),
+            "reindex on {via}"
+        );
+        let dbq = cluster
+            .http(
+                via,
+                "POST",
+                "/dst/_delete_by_query?refresh=true&conflicts=proceed",
+                r#"{"query":{"match_all":{}}}"#,
+            )
+            .await;
+        assert_eq!(dbq.status, 200, "delete_by_query on {via}: {}", dbq.body);
+        assert_eq!(dbq.json().expect("json")["failures"], serde_json::json!([]));
+    }
+    let ids: Vec<String> = NAMES
+        .iter()
+        .flat_map(|n| (0..3).map(move |i| format!("{n}{i}")))
+        .collect();
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "src", &ids), ids.len());
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "dst", &ids), 0);
+
+    // A pipeline that sends the document to another index.
+    let pipeline = cluster
+        .http(
+            "a",
+            "PUT",
+            "/_ingest/pipeline/redirect",
+            r#"{"processors":[{"set":{"field":"_index","value":"dst"}}]}"#,
+        )
+        .await;
+    assert_eq!(pipeline.status, 200, "{}", pipeline.body);
+    for via in NAMES {
+        let put = cluster
+            .http(
+                via,
+                "PUT",
+                &format!("/src/_doc/p-{via}?pipeline=redirect"),
+                r#"{"n":1}"#,
+            )
+            .await;
+        assert!(
+            put.status == 200 || put.status == 201,
+            "pipeline write on {via}: {} {}",
+            put.status,
+            put.body
+        );
+    }
+    let routed: Vec<String> = NAMES.iter().map(|n| format!("p-{n}")).collect();
+    assert_eq!(cluster.assert_copies_equal(&NAMES, "dst", &routed), 3);
+    cluster.shutdown().await;
+}
+
+/// Reports and requests that name several indices answer for the whole cluster from every node,
+/// also when the indices have their only copy on different nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_wide_answers_come_from_every_node() {
+    let cluster = Cluster::start("wide").await;
+    cluster.create("a", "s1", 0).await;
+    cluster.create("a", "s2", 0).await;
+    cluster.wait_in_sync("s1", 1).await;
+    cluster.wait_in_sync("s2", 1).await;
+    for index in ["s1", "s2"] {
+        let put = cluster
+            .http(
+                "a",
+                "PUT",
+                &format!("/{index}/_doc/1?refresh=true"),
+                r#"{"n":1}"#,
+            )
+            .await;
+        assert!(put.status == 200 || put.status == 201, "{}", put.body);
+    }
+    let mut problems = Vec::new();
+    for via in NAMES {
+        for path in [
+            "/_stats",
+            "/_segments",
+            "/_recovery",
+            "/_cat/recovery?format=json",
+            "/_cat/indices?format=json",
+        ] {
+            let reply = cluster.http(via, "GET", path, "").await;
+            for index in ["s1", "s2"] {
+                if reply.status != 200 || !reply.body.contains(index) {
+                    problems.push(format!("{via} {path} lacks {index} ({})", reply.status));
+                }
+            }
+        }
+        let tasks = cluster.http(via, "GET", "/_tasks", "").await;
+        if tasks.status != 200 {
+            problems.push(format!("{via} /_tasks {}", tasks.status));
+        }
+        let mget = cluster
+            .http(
+                via,
+                "POST",
+                "/_mget",
+                r#"{"docs":[{"_index":"s1","_id":"1"},{"_index":"s2","_id":"1"}]}"#,
+            )
+            .await;
+        let found = mget.body.matches("\"found\":true").count();
+        if mget.status != 200 || found != 2 {
+            problems.push(format!("{via} _mget found {found}: {}", mget.body));
+        }
+        let msearch = cluster
+            .http(
+                via,
+                "POST",
+                "/_msearch",
+                "{\"index\":\"s1\"}\n{\"query\":{\"match_all\":{}}}\n{\"index\":\"s2\"}\n{\"query\":{\"match_all\":{}}}\n",
+            )
+            .await;
+        let hits = msearch.body.matches("\"_id\":\"1\"").count();
+        if msearch.status != 200 || hits != 2 {
+            problems.push(format!("{via} _msearch hits {hits}: {}", msearch.body));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    cluster.shutdown().await;
+}
+
+/// The settings of SQL are kept in the cluster state: a change reaches every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_settings_reach_every_node() {
+    let cluster = Cluster::start("sqlset").await;
+    cluster.create("a", "sqlt", 2).await;
+    cluster.wait_in_sync("sqlt", 3).await;
+    assert!(cluster.put("a", "sqlt", "1", r#"{"n":1}"#).await);
+    let query = r#"{"query":"SELECT * FROM sqlt"}"#;
+    for name in NAMES {
+        let reply = cluster.http(name, "POST", "/_plugins/_sql", query).await;
+        assert_eq!(reply.status, 200, "{name}: {}", reply.body);
+    }
+    let off = cluster
+        .http(
+            "b",
+            "PUT",
+            "/_plugins/_sql/settings",
+            r#"{"transient":{"plugins.sql.enabled":false}}"#,
+        )
+        .await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    wait_for("sql refused on every node", || async {
+        for name in NAMES {
+            let reply = cluster.http(name, "POST", "/_plugins/_sql", query).await;
+            if reply.status == 200 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    cluster.shutdown().await;
+}

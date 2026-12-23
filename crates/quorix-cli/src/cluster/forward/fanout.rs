@@ -4,31 +4,42 @@ use serde_json::Value;
 
 const COUNTS: [&str; 4] = ["total", "successful", "skipped", "failed"];
 
-/// Merges answers that carry `_shards`: the counts are added, everything else comes from the
-/// first answer. `None` when the first answer is not a JSON object.
+/// Merges answers that carry `_shards` and `indices`: the shard counts are added, the indices of
+/// every answer are put together (the first answer wins for an index that several report), and
+/// everything else comes from the first answer. `None` when the first answer is not a JSON
+/// object.
 #[must_use]
 pub fn merge_shards(bodies: &[&[u8]]) -> Option<Vec<u8>> {
     let (first, rest) = bodies.split_first()?;
     let mut merged: Value = serde_json::from_slice(first).ok()?;
     let root = merged.as_object_mut()?;
-    let shards = root
-        .entry("_shards")
+    root.entry("_shards")
         .or_insert_with(|| Value::Object(serde_json::Map::new()))
         .as_object_mut()?;
     for body in rest {
         let Ok(Value::Object(other)) = serde_json::from_slice::<Value>(body) else {
             continue;
         };
-        let Some(Value::Object(counts)) = other.get("_shards") else {
-            continue;
-        };
-        for key in COUNTS {
-            let add = counts.get(key).and_then(Value::as_u64).unwrap_or(0);
-            if add == 0 {
-                continue;
+        if let Some(Value::Object(counts)) = other.get("_shards")
+            && let Some(Value::Object(shards)) = root.get_mut("_shards")
+        {
+            for key in COUNTS {
+                let add = counts.get(key).and_then(Value::as_u64).unwrap_or(0);
+                if add == 0 {
+                    continue;
+                }
+                let have = shards.get(key).and_then(Value::as_u64).unwrap_or(0);
+                shards.insert(key.to_owned(), Value::from(have.saturating_add(add)));
             }
-            let have = shards.get(key).and_then(Value::as_u64).unwrap_or(0);
-            shards.insert(key.to_owned(), Value::from(have.saturating_add(add)));
+        }
+        if let Some(Value::Object(theirs)) = other.get("indices")
+            && let Value::Object(mine) = root
+                .entry("indices")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        {
+            for (name, value) in theirs {
+                mine.entry(name.clone()).or_insert_with(|| value.clone());
+            }
         }
     }
     serde_json::to_vec(&merged).ok()
@@ -47,6 +58,17 @@ mod tests {
         assert_eq!(value["_shards"]["total"], 6);
         assert_eq!(value["_shards"]["successful"], 5);
         assert_eq!(value["_shards"]["failed"], 1);
+    }
+
+    #[test]
+    fn the_indices_of_all_answers_are_put_together() {
+        let a = br#"{"_shards":{"total":1},"indices":{"x":{"n":1}}}"#;
+        let b = br#"{"_shards":{"total":1},"indices":{"x":{"n":2},"y":{"n":3}}}"#;
+        let merged = merge_shards(&[a, b]).expect("merged");
+        let value: Value = serde_json::from_slice(&merged).expect("json");
+        assert_eq!(value["indices"]["x"]["n"], 1);
+        assert_eq!(value["indices"]["y"]["n"], 3);
+        assert_eq!(value["_shards"]["total"], 2);
     }
 
     #[test]

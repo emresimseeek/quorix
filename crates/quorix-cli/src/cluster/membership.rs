@@ -99,8 +99,6 @@ pub async fn handle_join(
                 "another membership change is still running",
             )
         })?;
-    core.peers.register(&node).await;
-
     // The state learns the node first: a refusal (raft id of another node, unknown role text)
     // must come before the node becomes a member of the Raft group.
     let delta = ClusterStateDelta::NodeJoined { node: node.clone() };
@@ -117,6 +115,7 @@ pub async fn handle_join(
         Err(err) => return Err(NodeCallError::from_quorix(&err, true)),
     }
 
+    core.peers.register(&node).await;
     let as_voter = node
         .roles
         .iter()

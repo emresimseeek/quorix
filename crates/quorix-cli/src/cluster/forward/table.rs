@@ -73,6 +73,8 @@ const SEARCHES: &[&str] = &[
 ];
 const BY_QUERY: &[&str] = &["delete_by_query", "update_by_query", "reindex"];
 const FAN_OUT: &[&str] = &[
+    "indices.segments",
+    "indices.recovery",
     "indices.refresh",
     "indices.flush",
     "indices.forcemerge",
@@ -294,6 +296,16 @@ mod tests {
             decide(&view("indices.refresh", "POST", None)),
             Plan::FanOut { indices: None }
         );
+        // Reports of copies are put together from every node that holds one.
+        for group in ["indices.segments", "indices.recovery"] {
+            assert_eq!(
+                decide(&view(group, "GET", Some("x"))),
+                Plan::FanOut {
+                    indices: Some("x".to_owned())
+                },
+                "{group}"
+            );
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod core_handler;
 pub mod data_stream_handler;
 mod docvalue_wildcards;
 mod durable_state;
+pub use durable_state::{CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS};
 pub mod engine;
 mod fetch_fields;
 mod field_query_checks;

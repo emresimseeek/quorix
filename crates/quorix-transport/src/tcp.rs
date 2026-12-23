@@ -34,7 +34,7 @@ use crate::network::{PeerCapabilities, QuorixNetwork, SearchStreamReceiver, Segm
 use crate::node_call::{
     CallAttemptError, CallClass, CallRead, CallWrite, ConnectBackoff, NodeCallError,
     NodeCallRequest, NodeCallResponse, NodeCallServer, PeerCallLimits, run_client_call,
-    serve_node_call,
+    serve_node_call_as,
 };
 use crate::proto_codec::{
     HelloRequest, HelloResponse, SegmentFetchRequest, TransportSearchRequest, decode_message,
@@ -1300,17 +1300,20 @@ async fn serve_control_connection(
     ctx: Arc<ServerContext>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let subject = connection.peer_subject();
     while let Some(stream) = accept_or_shutdown(&connection, &mut shutdown).await {
         let ctx = Arc::clone(&ctx);
         let stream = Arc::new(stream);
+        let subject = subject.clone();
         tokio::spawn(async move {
-            let _ = handle_control_stream(peer, &stream, ctx).await;
+            let _ = handle_control_stream(peer, subject, &stream, ctx).await;
         });
     }
 }
 
 async fn handle_control_stream(
     peer: SocketAddr,
+    subject: Option<String>,
     stream: &Arc<MuxStream>,
     ctx: Arc<ServerContext>,
 ) -> QuorixResult<()> {
@@ -1327,13 +1330,14 @@ async fn handle_control_stream(
     };
 
     if request.header.opcode == RpcOpcode::NodeCall {
-        serve_node_call(
+        serve_node_call_as(
             Arc::clone(&ctx.calls),
             Plane::Control,
             request,
             CallRead::Mux(Arc::clone(stream)),
             CallWrite::Mux(Arc::clone(stream)),
             peer,
+            subject,
         )
         .await;
         return Ok(());
@@ -1376,11 +1380,13 @@ async fn serve_data_connection(
     ctx: Arc<ServerContext>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let subject = connection.peer_subject();
     while let Some(stream) = accept_or_shutdown(&connection, &mut shutdown).await {
         let ctx = Arc::clone(&ctx);
         let stream = Arc::new(stream);
+        let subject = subject.clone();
         tokio::spawn(async move {
-            let _ = handle_data_stream(plane, peer, &stream, ctx).await;
+            let _ = handle_data_stream(plane, peer, subject, &stream, ctx).await;
         });
     }
 }
@@ -1388,6 +1394,7 @@ async fn serve_data_connection(
 async fn handle_data_stream(
     plane: Plane,
     peer: SocketAddr,
+    subject: Option<String>,
     stream: &Arc<MuxStream>,
     ctx: Arc<ServerContext>,
 ) -> QuorixResult<()> {
@@ -1404,13 +1411,14 @@ async fn handle_data_stream(
     };
 
     if plane == Plane::Bulk && request.header.opcode == RpcOpcode::NodeCall {
-        serve_node_call(
+        serve_node_call_as(
             Arc::clone(&ctx.calls),
             Plane::Bulk,
             request,
             CallRead::Mux(Arc::clone(stream)),
             CallWrite::Mux(Arc::clone(stream)),
             peer,
+            subject,
         )
         .await;
         return Ok(());

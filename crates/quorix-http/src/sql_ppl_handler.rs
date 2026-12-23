@@ -748,6 +748,12 @@ fn op_ppl_stats(engine: &SingleNodeEngine) -> Resp {
 fn op_settings_update(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx)?;
     let updated = engine.sql_ppl_service.update_settings(&body);
+    // The other nodes of a cluster follow the state; a restart reads it back.
+    engine.persist_own_custom(
+        crate::durable_state::KIND_SQL_SETTINGS,
+        crate::durable_state::SQL_SETTINGS_ID,
+        updated.to_json().to_string(),
+    )?;
     Ok(json_val_response(
         StatusCode::OK,
         json!({

@@ -32,7 +32,7 @@ pub trait RemoteWriter: Send + Sync {
 
 /// `true` for the refusal of a node that is not the primary or holds no copy: nothing was
 /// executed.
-fn not_executed(err: &QuorixError) -> bool {
+pub(crate) fn not_executed(err: &QuorixError) -> bool {
     matches!(
         err,
         QuorixError::Replication {

@@ -781,6 +781,8 @@ pub struct MuxConnection {
     incoming_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<MuxStream>>>,
     remote_addr: SocketAddr,
     alpn: Option<Vec<u8>>,
+    /// Subject of the certificate that the peer proved; `None` without a client certificate.
+    peer_subject: Option<String>,
 }
 
 impl std::fmt::Debug for MuxConnection {
@@ -801,6 +803,7 @@ impl MuxConnection {
         remote_addr: SocketAddr,
     ) -> Arc<Self> {
         let alpn = tls.alpn_protocol();
+        let peer_subject = tls.peer_subject();
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -830,6 +833,7 @@ impl MuxConnection {
             incoming_rx: tokio::sync::Mutex::new(Some(incoming_rx)),
             remote_addr,
             alpn,
+            peer_subject,
         });
         tokio::spawn(run_mux_actor(tls, core, out_rx, shutdown_rx));
         connection
@@ -839,6 +843,12 @@ impl MuxConnection {
     #[must_use]
     pub fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
+    }
+
+    /// Subject of the client certificate the peer proved in the handshake.
+    #[must_use]
+    pub fn peer_subject(&self) -> Option<String> {
+        self.peer_subject.clone()
     }
 
     /// Returns the ALPN protocol negotiated by the TLS 1.3 handshake.
@@ -1120,6 +1130,11 @@ enum ReadOnce {
 }
 
 impl TlsStream {
+    fn peer_subject(&self) -> Option<String> {
+        let certs = self.conn.peer_certificates()?;
+        crate::mtls::certificate_subject(certs.first()?.as_ref())
+    }
+
     fn new_client(
         sock: TcpStream,
         config: Arc<rustls::ClientConfig>,

@@ -56,8 +56,13 @@ impl SingleNodeEngine {
             .ok_or_else(|| unsupported("serving a recovery"))?;
         // The commit is written even when no segment changed: a delete of a missing document
         // takes a sequence number too, and the commit has to say that it is covered.
-        Self::lock(&shard).commit_pending = true;
-        self.flush_index(&shard.name)?;
+        // A closed index refuses a flush from outside, but its copies must be recoverable.
+        {
+            let mut state = Self::lock(&shard);
+            state.commit_pending = true;
+            Self::refresh_locked_with(&shard, &mut state, self.persistence.as_deref(), true)?;
+        }
+        shard.flush_total.fetch_add(1, Ordering::Relaxed);
         let pin = persistence.pin_commit(&shard.name, shard.uuid)?;
         let vmap = shard.pool.live_version_map();
         Ok(RecoverySource::new(

@@ -110,6 +110,10 @@ pub struct ClusterCore {
     pub logger: NodeLogger,
     /// Set when the node stops.
     pub shutting_down: AtomicBool,
+    /// Set while the transient cluster settings of the stored state are still to be dropped: the
+    /// node restarted and has not met a leader since. The first leader that finds it set drops
+    /// them, as a full restart of the cluster does in OpenSearch.
+    pub drop_transient: AtomicBool,
     /// Serialises changes of the Raft membership.
     pub membership_lock: tokio::sync::Mutex<()>,
     /// The state directory of the node.
@@ -270,6 +274,7 @@ impl ClusterCore {
             forwarder,
             logger,
             shutting_down: AtomicBool::new(false),
+            drop_transient: AtomicBool::new(restarted),
             membership_lock: tokio::sync::Mutex::new(()),
             state_dir,
             own_cluster_uuid: cluster_uuid,

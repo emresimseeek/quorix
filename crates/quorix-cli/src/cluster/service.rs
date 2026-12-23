@@ -70,7 +70,16 @@ pub fn is_node_call(core: &ClusterCore, marker: Option<&str>) -> bool {
     let Some(local) = core.local_http.get() else {
         return false;
     };
-    marker.is_some_and(|v| v == local.secret())
+    marker.is_some_and(|v| same_secret(v, local.secret()))
+}
+
+/// Compares two secrets without stopping at the first difference.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
 }
 
 /// `ClusterService` backed by the cluster core.

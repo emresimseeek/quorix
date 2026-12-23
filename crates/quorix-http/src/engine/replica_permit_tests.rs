@@ -85,3 +85,45 @@ fn the_raise_waits_for_a_batch_that_passed_the_check() {
         .expect_err("refused");
     assert!(is_stale(&err));
 }
+
+#[test]
+fn a_late_duplicate_does_not_bring_back_a_deleted_document_after_its_tombstone_is_gone() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("index")
+        .uuid;
+    let index_op = ReplicatedOp {
+        id: "x".to_owned(),
+        ..op(0, 1)
+    };
+    let delete_op = ReplicatedOp {
+        seq_no: 1,
+        id: "x".to_owned(),
+        kind: OpKind::Delete,
+        ..op(1, 1)
+    };
+    engine
+        .apply_replicated_ops(&uuid, 1, vec![index_op.clone()], true)
+        .expect("index");
+    engine
+        .apply_replicated_ops(&uuid, 1, vec![delete_op], true)
+        .expect("delete");
+    let shard = engine.shard_by_uuid(&uuid).expect("shard");
+    let vmap = shard.pool.live_version_map();
+    // The tombstone is forgotten, as `index.gc_deletes` does after its time.
+    assert_eq!(vmap.prune_deleted_at(u64::MAX / 2, 0), 1);
+    assert!(vmap.get("x").is_none());
+    engine
+        .apply_replicated_ops(&uuid, 1, vec![index_op], true)
+        .expect("late duplicate");
+    assert!(
+        engine
+            .get_doc("idx", "x", true, false)
+            .expect("get")
+            .is_none()
+    );
+}

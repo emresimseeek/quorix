@@ -21,11 +21,15 @@ pub(crate) const KIND_STORED_SCRIPT: &str = "stored_script";
 /// Custom-state kind for search pipelines (value is the canonical definition JSON).
 pub(crate) const KIND_SEARCH_PIPELINE: &str = "search_pipeline";
 /// Custom-state kind for persistent cluster settings.
-pub(crate) const KIND_CLUSTER_SETTINGS: &str = "cluster_settings";
+pub const KIND_CLUSTER_SETTINGS: &str = "cluster_settings";
 /// Identifier of the persistent settings document within [`KIND_CLUSTER_SETTINGS`].
 pub(crate) const CLUSTER_SETTINGS_PERSISTENT_ID: &str = "persistent";
 /// Identifier of the transient settings document within [`KIND_CLUSTER_SETTINGS`].
-pub(crate) const CLUSTER_SETTINGS_TRANSIENT_ID: &str = "transient";
+pub const CLUSTER_SETTINGS_TRANSIENT_ID: &str = "transient";
+/// Custom-state kind for the settings of SQL and PPL.
+pub(crate) const KIND_SQL_SETTINGS: &str = "sql_settings";
+/// Identifier of the one settings document within [`KIND_SQL_SETTINGS`].
+pub(crate) const SQL_SETTINGS_ID: &str = "settings";
 /// Custom-state kind for k-NN model records.
 pub(crate) const KIND_KNN_MODEL: &str = "knn_model";
 /// Custom-state kind for security configuration (one document per resource kind).
