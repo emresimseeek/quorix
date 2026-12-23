@@ -699,7 +699,7 @@ impl SecurityConfigStore {
     /// Returns a sanitized read-only snapshot of a collection/singleton resource.
     #[must_use]
     pub fn get_collection(&self, kind: &str) -> Value {
-        sanitize_for_kind(kind, self.get_raw(kind))
+        sanitize_collection(kind, self.get_raw(kind))
     }
 
     /// Alias for [`Self::get_collection`] for singleton resources.
@@ -715,7 +715,7 @@ impl SecurityConfigStore {
         raw.as_object()
             .and_then(|map| map.get(id))
             .cloned()
-            .map(|value| sanitize_for_kind(kind, value))
+            .map(|value| sanitize_resource(kind, value))
     }
 
     /// Returns `true` when `id` exists in collection `kind`.
@@ -835,7 +835,7 @@ impl SecurityConfigStore {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Map::new();
         for (kind, value) in &state.resources {
-            out.insert(kind.clone(), sanitize_for_kind(kind, value.clone()));
+            out.insert(kind.clone(), sanitize_collection(kind, value.clone()));
         }
         Value::Object(out)
     }
@@ -853,7 +853,7 @@ impl SecurityConfigStore {
                 reason: format!("[{kind}] resource id must not be empty"),
             });
         }
-        let prepared = prepare_resource_value(kind, value)?;
+        let mut prepared = prepare_resource_value(kind, value)?;
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let mut collection = state.get(kind);
         ensure_mutable(kind, &collection, id)?;
@@ -864,6 +864,9 @@ impl SecurityConfigStore {
                     reason: format!("resource kind [{kind}] is not a named collection"),
                 })?;
         let created = !map.contains_key(id);
+        if let Some(existing) = map.get(id) {
+            keep_password_hash(kind, existing, &mut prepared);
+        }
         map.insert(id.to_owned(), prepared.clone());
         let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
         let status = if created { "CREATED" } else { "OK" };
@@ -898,7 +901,7 @@ impl SecurityConfigStore {
         Ok(SecurityMutationOutcome {
             created,
             security_epoch: next_epoch,
-            value: Some(sanitize_for_kind(kind, prepared)),
+            value: Some(sanitize_resource(kind, prepared)),
             audit_event: event,
         })
     }
@@ -1006,7 +1009,7 @@ impl SecurityConfigStore {
         Ok(SecurityMutationOutcome {
             created: false,
             security_epoch: next_epoch,
-            value: Some(sanitize_for_kind(kind, prepared)),
+            value: Some(sanitize_resource(kind, prepared)),
             audit_event: event,
         })
     }
@@ -1048,7 +1051,7 @@ impl SecurityConfigStore {
             resource_kind: kind.to_owned(),
             resource_id: "*".to_owned(),
             status: "OK".to_owned(),
-            value: Some(sanitize_for_kind(kind, working.clone())),
+            value: Some(working.clone()),
         };
         self.persist_before_commit(&mutation)?;
         self.persist_audit_before_commit(&event)?;
@@ -1065,7 +1068,7 @@ impl SecurityConfigStore {
         Ok(SecurityMutationOutcome {
             created: false,
             security_epoch: next_epoch,
-            value: Some(sanitize_for_kind(kind, collection)),
+            value: Some(sanitize_collection(kind, collection)),
             audit_event: event,
         })
     }
@@ -1117,7 +1120,7 @@ impl SecurityConfigStore {
             resource_kind: kind.to_owned(),
             resource_id: id.to_owned(),
             status: "OK".to_owned(),
-            value: Some(sanitize_for_kind(kind, prepared.clone())),
+            value: Some(prepared.clone()),
         };
         self.persist_before_commit(&mutation)?;
         self.persist_audit_before_commit(&event)?;
@@ -1133,7 +1136,7 @@ impl SecurityConfigStore {
         Ok(SecurityMutationOutcome {
             created: false,
             security_epoch: next_epoch,
-            value: Some(sanitize_for_kind(kind, prepared)),
+            value: Some(sanitize_resource(kind, prepared)),
             audit_event: event,
         })
     }
@@ -1182,7 +1185,7 @@ impl SecurityConfigStore {
         Ok(SecurityMutationOutcome {
             created: false,
             security_epoch: next_epoch,
-            value: Some(sanitize_for_kind(kind, working)),
+            value: Some(sanitize_collection(kind, working)),
             audit_event: event,
         })
     }
@@ -1575,23 +1578,44 @@ fn prepare_internal_user(value: Value) -> Result<Value, SecurityConfigError> {
     Ok(Value::Object(map))
 }
 
-fn sanitize_for_kind(kind: &str, mut value: Value) -> Value {
-    if canonical_resource_kind(kind) == "internalusers" {
-        match &mut value {
-            Value::Object(map) => {
-                map.remove("password");
-            }
-            Value::Array(items) => {
-                for item in items {
-                    if let Value::Object(map) = item {
-                        map.remove("password");
-                    }
-                }
-            }
-            _ => {}
+/// An update of an internal user without a password, or with the blank hash of an answer, keeps
+/// the password.
+fn keep_password_hash(kind: &str, existing: &Value, updated: &mut Value) {
+    if canonical_resource_kind(kind) != "internalusers" {
+        return;
+    }
+    let (Some(hash), Some(updated)) = (existing.get("hash"), updated.as_object_mut()) else {
+        return;
+    };
+    let blank = |value: &Value| value.is_null() || value.as_str() == Some("");
+    if updated.get("hash").is_none_or(blank) {
+        updated.insert("hash".to_owned(), hash.clone());
+    }
+}
+
+/// One entry as an answer shows it: the password hash of an internal user is blank.
+fn sanitize_resource(kind: &str, mut value: Value) -> Value {
+    if canonical_resource_kind(kind) == "internalusers"
+        && let Value::Object(user) = &mut value
+    {
+        user.remove("password");
+        if let Some(hash) = user.get_mut("hash") {
+            *hash = Value::String(String::new());
         }
     }
     value
+}
+
+/// All entries of a kind as an answer shows them.
+fn sanitize_collection(kind: &str, value: Value) -> Value {
+    match value {
+        Value::Object(entries) if canonical_resource_kind(kind) == "internalusers" => entries
+            .into_iter()
+            .map(|(name, entry)| (name, sanitize_resource(kind, entry)))
+            .collect::<Map<_, _>>()
+            .into(),
+        other => other,
+    }
 }
 
 /// Applies an RFC 6902 JSON Patch atomically to `document`.
@@ -1960,6 +1984,28 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_written_back_keeps_the_password() {
+        let store = SecurityConfigStore::new();
+        store
+            .upsert_resource(
+                "internalusers",
+                "alice",
+                json!({"password": "s3cret"}),
+                "admin",
+            )
+            .expect("create user");
+        let hash = store.get_raw("internalusers")["alice"]["hash"].clone();
+        let mut shown = store.get_resource("internalusers", "alice").unwrap();
+        shown["backend_roles"] = json!(["reader"]);
+        store
+            .upsert_resource("internalusers", "alice", shown, "admin")
+            .expect("update user");
+        let kept = store.get_raw("internalusers");
+        assert_eq!(kept["alice"]["hash"], hash);
+        assert_eq!(kept["alice"]["backend_roles"], json!(["reader"]));
+    }
+
+    #[test]
     fn internal_user_passwords_are_hashed_and_never_returned_plaintext() {
         let store = SecurityConfigStore::new();
         let outcome = store
@@ -1983,6 +2029,11 @@ mod tests {
                 .get("password"),
             None
         );
+        assert_eq!(
+            store.get_resource("internalusers", "alice").unwrap()["hash"],
+            ""
+        );
+        assert_eq!(store.get_collection("internalusers")["alice"]["hash"], "");
 
         let patched = store
             .patch_resource(
