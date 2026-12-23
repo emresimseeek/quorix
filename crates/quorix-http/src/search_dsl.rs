@@ -566,7 +566,13 @@ fn parse_sort_value(
                             let ArenaValue::Str(kind) = numeric_type else {
                                 return Err(parse_err("[numeric_type] must be a string"));
                             };
-                            spec.numeric_type = Some((*kind).to_ascii_lowercase());
+                            let kind = kind.to_ascii_lowercase();
+                            if !matches!(kind.as_str(), "long" | "double" | "date" | "date_nanos") {
+                                return Err(parse_err(format!(
+                                    "invalid value for [numeric_type], must be [long, double, date, date_nanos], got {kind}"
+                                )));
+                            }
+                            spec.numeric_type = Some(kind);
                         }
                         if let Some(nested_val) = opts.get("nested") {
                             let ArenaValue::Object(nested_obj) = nested_val else {

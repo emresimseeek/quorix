@@ -2389,6 +2389,11 @@ pub(crate) fn run_search(
     validate_search_params(params)?;
     let ignore = param_bool(params, "ignore_unavailable", false)?;
     let allow = param_bool(params, "allow_no_indices", true)?;
+    let dated = match expr {
+        Some(names) if names.contains('<') => Some(crate::index_date_math::resolve_text(names)?),
+        _ => None,
+    };
+    let expr = dated.as_deref().or(expr);
     let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
         engine
             .get_stored_script(id)
@@ -2409,6 +2414,13 @@ pub(crate) fn run_search(
         .unwrap_or(body);
     let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
     let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
+    let percolated = if effective_body.windows(11).any(|w| w == b"\"percolate\"") {
+        let targets = engine.resolve_search_targets(expr, ignore, allow)?.indices;
+        engine.resolve_percolate_in_body(&targets, effective_body, sec)?
+    } else {
+        None
+    };
+    let effective_body = percolated.as_deref().unwrap_or(effective_body);
     let (mut parsed, shard_parse_error) = match parse_search_request_with_limit(
         effective_body,
         params,
@@ -3316,7 +3328,15 @@ fn execute_bulk(
                 op: item_op(meta),
                 require_alias: meta.require_alias,
                 source_filter: meta.source.as_ref().map(|c| c.to_string()),
-                index: meta.index.as_ref().map(|c| c.to_string()),
+                index: meta.index.as_ref().map(|c| {
+                    let name = c.to_string();
+                    // A name that cannot be resolved fails later as an invalid index name.
+                    if name.contains('<') {
+                        crate::index_date_math::resolve_text(&name).unwrap_or(name)
+                    } else {
+                        name
+                    }
+                }),
                 id: meta.id.as_ref().map(|c| c.to_string()),
                 routing: meta.routing.as_ref().map(|c| c.to_string()),
                 if_seq_no: meta.if_seq_no,
@@ -3342,7 +3362,15 @@ fn execute_bulk(
                 op: item_op(meta),
                 require_alias: meta.require_alias,
                 source_filter: meta.source.as_ref().map(|c| c.to_string()),
-                index: meta.index.as_ref().map(|c| c.to_string()),
+                index: meta.index.as_ref().map(|c| {
+                    let name = c.to_string();
+                    // A name that cannot be resolved fails later as an invalid index name.
+                    if name.contains('<') {
+                        crate::index_date_math::resolve_text(&name).unwrap_or(name)
+                    } else {
+                        name
+                    }
+                }),
                 id: meta.id.as_ref().map(|c| c.to_string()),
                 routing: meta.routing.as_ref().map(|c| c.to_string()),
                 if_seq_no: meta.if_seq_no,

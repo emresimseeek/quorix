@@ -1030,6 +1030,11 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
             .cloned()
             .ok_or_else(|| illegal("[dest] must be an object"))?;
     }
+    for body in [&mut source, &mut dest_body] {
+        if let Some(index) = body.get_mut("index") {
+            crate::index_date_math::resolve_json_names(index)?;
+        }
+    }
     for key in ["size", "max_docs"] {
         if let Some(value) = root.remove(key) {
             let n = value

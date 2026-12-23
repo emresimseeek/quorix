@@ -9545,6 +9545,9 @@ impl SingleNodeEngine {
         };
         req.query = self.resolve_terms_lookups(&req.query, sec)?;
         crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
+        if crate::index_field_query::mentions(&req.query) {
+            crate::index_field_query::resolve(&mut req.query, name);
+        }
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if let Some(meta) = self.store.current_state().index_by_name(name)
             && meta.settings.number_of_shards > 1
@@ -10317,7 +10320,12 @@ impl SingleNodeEngine {
                         names
                             .into_iter()
                             .map(|(name, score)| {
-                                let number = serde_json::Number::from_f64(f64::from(score))
+                                // The shortest text of the 32-bit score, as OpenSearch prints it.
+                                let number = score
+                                    .to_string()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .and_then(serde_json::Number::from_f64)
                                     .map_or(serde_json::Value::Null, serde_json::Value::Number);
                                 (name, number)
                             })

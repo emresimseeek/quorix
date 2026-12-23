@@ -324,7 +324,12 @@ fn parse_item(object: &serde_json::Map<String, Value>) -> QuorixResult<MgetItem>
     let mut item = MgetItem::default();
     for (key, value) in object {
         match key.as_str() {
-            "_index" => item.index = scalar_text(value),
+            "_index" => {
+                item.index = match scalar_text(value) {
+                    Some(name) => Some(crate::index_date_math::resolve_text(&name)?),
+                    None => None,
+                };
+            }
             "_id" => item.id = scalar_text(value),
             "routing" => item.routing = scalar_text(value),
             "fields" => {

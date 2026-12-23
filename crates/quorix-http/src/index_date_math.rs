@@ -29,6 +29,29 @@ pub(crate) fn resolve_route(matched: &mut MatchedRoute) -> QuorixResult<()> {
     Ok(())
 }
 
+/// Resolves a single name or list read from a request body; a text without `<` stays as it is.
+pub(crate) fn resolve_text(text: &str) -> QuorixResult<String> {
+    if text.contains('<') {
+        resolve_list(text, now_millis())
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+/// Resolves the names of a JSON string or array of strings in place.
+pub(crate) fn resolve_json_names(value: &mut serde_json::Value) -> QuorixResult<()> {
+    match value {
+        serde_json::Value::String(text) => *text = resolve_text(text)?,
+        serde_json::Value::Array(items) => {
+            for item in items {
+                resolve_json_names(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -187,6 +210,15 @@ mod tests {
         assert_eq!(resolve_expression("plain", NOW).unwrap(), "plain");
         assert!(resolve_expression("<a-{now/d>", NOW).is_err());
         assert!(resolve_expression("<a}>", NOW).is_err());
+    }
+
+    #[test]
+    fn json_names_resolve_in_place() {
+        let mut value = serde_json::json!(["plain", "<a-{now/y}>"]);
+        resolve_json_names(&mut value).unwrap();
+        assert_eq!(value[0], "plain");
+        assert!(value[1].as_str().unwrap().starts_with("a-"));
+        assert!(!value[1].as_str().unwrap().contains('<'));
     }
 
     #[test]

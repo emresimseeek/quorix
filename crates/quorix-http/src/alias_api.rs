@@ -75,7 +75,7 @@ fn names_of(value: &Value, field: &str, plural: bool) -> QuorixResult<Vec<String
         .map(|item| match item.as_str() {
             Some("") if plural => Err(bad(format!("[{field}] can't contain empty string"))),
             Some("") => Err(bad(format!("[{field}] can't be empty string"))),
-            Some(text) => Ok(text.to_owned()),
+            Some(text) => crate::index_date_math::resolve_text(text),
             None => Err(parse_error(format!("[{field}] must be a string"))),
         })
         .collect()
