@@ -2249,15 +2249,7 @@ impl<F> AdminHttpHandler<F> {
                 out.push(b'}');
             }
             out.push(b']');
-            out.extend_from_slice(b",\"modules\":[{\"name\":\"transport-netty4\",\"version\":");
-            write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
-            out.extend_from_slice(b",\"opensearch_version\":");
-            write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
-            out.extend_from_slice(b",\"description\":\"Netty 4 based transport implementation\",\"classname\":\"org.opensearch.transport.Netty4Plugin\",\"extended_plugins\":[],\"has_native_controller\":false}]");
-        }
-        if want_metric(metrics, "plugins") {
-            out.extend_from_slice(b",\"modules\":");
-            out.extend_from_slice(&crate::ingest::node_info::modules_json());
+            crate::node_modules::write_modules(&mut out);
         }
         if want_metric(metrics, "search_pipelines") {
             out.extend_from_slice(b",\"search_pipelines\":");

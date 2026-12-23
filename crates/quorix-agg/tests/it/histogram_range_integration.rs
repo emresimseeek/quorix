@@ -49,7 +49,7 @@ fn build_test_segment(
         fields: vec![
             field_entry(1, "price", "double"),
             field_entry(2, "ts", "date"),
-            field_entry(3, "client_ip", "keyword"),
+            field_entry(3, "client_ip", "ip"),
             field_entry(4, "category", "keyword"),
         ],
     };
@@ -337,12 +337,9 @@ fn utc_calendar_histogram_counts_uniform_and_mixed_windows() {
             ("2022-01-01T00:00:00.000Z".to_owned(), dec_docs),
         ]
     );
-    // Hard bounds keep only the January boundary documents; windows that straddle the bounds
-    // are decoded and filtered per document.
-    assert_eq!(
-        counts("bounded"),
-        vec![("2021-01-01T00:00:00.000Z".to_owned(), 512)]
-    );
+    // The bounds are rounded down to the interval and the maximum is exclusive: a maximum inside
+    // January leaves no bucket.
+    assert!(counts("bounded").is_empty());
 }
 
 #[test]

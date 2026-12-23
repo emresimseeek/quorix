@@ -428,6 +428,17 @@ where
     let now_ms = jiff::Timestamp::now().as_millisecond();
 
     for (name, spec) in tree.iter() {
+        crate::term_filters::require_number_or_date_field(&spec.kind, segments, sec)?;
+        crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
+        if let AggKind::AutoDateHistogram(auto) = &spec.kind {
+            // The largest inner interval below years is 30.
+            let ceiling = ctx.max_buckets() / 30;
+            if auto.buckets as u64 > ceiling {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("buckets must be less than {ceiling}"),
+                });
+            }
+        }
         match spec.kind {
             AggKind::Metric(MetricAggSpec::Cardinality(ref c)) if c.script.is_some() => {
                 let script = c.script.as_ref().expect("checked is_some");
@@ -990,6 +1001,7 @@ where
                 );
             }
             MetricAggSpec::GeoBounds(spec) => {
+                crate::term_filters::require_geo_field("geo_bounds", &spec.field, segments, sec)?;
                 let mut global = GeoBoundsAccumulator::new(spec.clone());
                 tracker.reserve(MetricAccumulator::estimated_bytes(&global))?;
                 let mut mask = SelectionMask::new_empty();
@@ -1017,6 +1029,7 @@ where
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
             }
             MetricAggSpec::GeoCentroid(spec) => {
+                crate::term_filters::require_geo_field("geo_centroid", &spec.field, segments, sec)?;
                 let mut global = GeoCentroidAccumulator::new(spec.clone());
                 tracker.reserve(MetricAccumulator::estimated_bytes(&global))?;
                 let mut mask = SelectionMask::new_empty();
@@ -1102,8 +1115,16 @@ where
                 out.insert(name.clone(), AggResult::Terms(result));
             }
             AggKind::Terms(ref terms_spec) => {
+                crate::term_filters::reject_pattern_on_non_string(
+                    name,
+                    &terms_spec.field,
+                    terms_spec.include.as_ref(),
+                    terms_spec.exclude.as_ref(),
+                    segments,
+                    sec,
+                )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
-                let result = execute_terms_agg_matched(
+                let mut result = execute_terms_agg_matched(
                     terms_spec,
                     &sub,
                     segments,
@@ -1113,6 +1134,13 @@ where
                     &mut fill_mask,
                     matches,
                 )?;
+                crate::term_filters::apply_value_type(
+                    &mut result,
+                    spec.value_sources
+                        .iter()
+                        .find(|source| source.slot == 0)
+                        .and_then(|source| source.value_type.as_deref()),
+                );
                 out.insert(name.clone(), AggResult::Terms(result));
             }
             AggKind::MultiTerms(ref mt_spec) => {
@@ -1129,6 +1157,14 @@ where
                 out.insert(name.clone(), AggResult::MultiTerms(result));
             }
             AggKind::RareTerms(ref rt_spec) => {
+                crate::term_filters::reject_pattern_on_non_string(
+                    name,
+                    &rt_spec.field,
+                    rt_spec.include.as_ref(),
+                    rt_spec.exclude.as_ref(),
+                    segments,
+                    sec,
+                )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
                 let result = execute_rare_terms_agg(
                     rt_spec,
@@ -1142,6 +1178,14 @@ where
                 out.insert(name.clone(), AggResult::RareTerms(result));
             }
             AggKind::SignificantTerms(ref st_spec) => {
+                crate::term_filters::reject_pattern_on_non_string(
+                    name,
+                    &st_spec.field,
+                    st_spec.include.as_ref(),
+                    st_spec.exclude.as_ref(),
+                    segments,
+                    sec,
+                )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
                 let result = execute_significant_terms_agg(
                     st_spec,

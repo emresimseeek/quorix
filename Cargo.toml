@@ -59,7 +59,7 @@ openraft = "0.10.2"
 prost = "0.14.6"
 rkyv = { version = "0.8.18", features = ["little_endian"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # Storage, compression, SIMD & indexing
 pulp = "0.22.3"

@@ -85,6 +85,9 @@ pub struct CausedBy {
     /// Script fields, for a `script_exception`.
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptDetails>,
+    /// Bucket limit that was exceeded (`too_many_buckets_exception`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_buckets: Option<u64>,
     /// Optional deeper underlying cause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<Box<CausedBy>>,
@@ -100,6 +103,7 @@ impl CausedBy {
             index_uuid: None,
             index: None,
             script: None,
+            max_buckets: None,
             caused_by: None,
         }
     }
@@ -699,9 +703,16 @@ impl QuorixError {
             | Self::ResourceAlreadyExists { .. }
             | Self::InvalidIndexName { .. }
             | Self::TaskCancelled { .. }
-            | Self::AggregationExecution { .. }
             | Self::TooComplexToDeterminize { .. }
             | Self::Script(_) => 400,
+            // The aggregations of a request that cannot add up are a failure of the node.
+            Self::AggregationExecution { reason }
+                if reason.starts_with("buckets_path must reference")
+                    || reason.starts_with("Aggregation [") =>
+            {
+                500
+            }
+            Self::AggregationExecution { .. } => 400,
             Self::Unauthorized { .. } => 401,
             Self::Forbidden { .. } | Self::ClusterBlock { .. } => 403,
             Self::IndexNotFound { .. }
@@ -1104,6 +1115,7 @@ impl QuorixError {
                         index_uuid: None,
                         index: None,
                         script: inner.script,
+                        max_buckets: None,
                         caused_by: inner.caused_by,
                     })
                 });

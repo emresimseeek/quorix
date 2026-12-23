@@ -351,7 +351,11 @@ pub fn parse_date_bound_ms_with_format(
     format: Option<&str>,
 ) -> QuorixResult<i64> {
     match bound {
-        DateBound::EpochMillis(ms) => Ok(*ms),
+        DateBound::Unbounded => Ok(i64::MIN),
+        DateBound::EpochMillis(ms) => Ok(format
+            .filter(|f| !f.trim().is_empty())
+            .and_then(|f| quorix_index::parse_date_with_format(&ms.to_string(), f))
+            .unwrap_or(*ms)),
         DateBound::Expression(expr) => parse_date_math_ms_with_format(expr, tz, now_ms, format),
     }
 }
@@ -1227,6 +1231,53 @@ fn order_buckets_by_criteria(
 // 1. Numeric `histogram` Execution
 // ================================================================================================
 
+/// How the buckets of a `date_histogram` are cut when the zone decides where they start.
+#[derive(Clone, Copy)]
+enum Step {
+    Calendar(CalendarInterval),
+    Fixed(i64),
+}
+
+impl Step {
+    fn floor(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
+        match self {
+            Self::Calendar(cal) => floor_calendar_ms(ms, cal, tz),
+            Self::Fixed(interval) => crate::fixed_local::floor_fixed_local_ms(ms, interval, tz),
+        }
+    }
+
+    fn next(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
+        match self {
+            Self::Calendar(cal) => next_calendar_ms(ms, cal, tz),
+            Self::Fixed(interval) => crate::fixed_local::next_fixed_local_ms(ms, interval, tz),
+        }
+    }
+}
+
+/// Fails when zero-filling a range of `span` buckets would pass `search.max_buckets`.
+fn check_empty_bucket_span(
+    min_doc_count: u64,
+    span: i128,
+    ctx: &AggContext<'_>,
+) -> QuorixResult<()> {
+    let limit = ctx.max_buckets();
+    if min_doc_count == 0 && span > i128::from(limit) {
+        return Err(crate::traits::too_many_buckets_error(
+            limit,
+            limit.saturating_add(1),
+        ));
+    }
+    Ok(())
+}
+
+/// `hard_bounds` hold on the key of the bucket (the lower edge), and the maximum is exclusive.
+fn outside_hard_bounds(spec: &HistogramSpec, bucket: i64, interval: f64, offset: f64) -> bool {
+    spec.hard_bounds.as_ref().is_some_and(|hb| {
+        let key = bucket as f64 * interval + offset;
+        key < hb.min || key > hb.max
+    })
+}
+
 #[inline]
 fn numeric_bucket_index(value: f64, interval: f64, offset: f64) -> i64 {
     ((value - offset) / interval).floor() as i64
@@ -1274,12 +1325,10 @@ pub fn execute_histogram_agg(
                 if !v.is_finite() {
                     return;
                 }
-                if let Some(ref hb) = spec.hard_bounds
-                    && (v < hb.min || v > hb.max)
-                {
+                let b = numeric_bucket_index(v, interval, offset);
+                if outside_hard_bounds(spec, b, interval, offset) {
                     return;
                 }
-                let b = numeric_bucket_index(v, interval, offset);
                 min_idx = Some(min_idx.map_or(b, |m| m.min(b)));
                 max_idx = Some(max_idx.map_or(b, |m| m.max(b)));
             },
@@ -1287,10 +1336,14 @@ pub fn execute_histogram_agg(
     }
 
     if let Some(ref eb) = spec.extended_bounds {
-        let eb_min = numeric_bucket_index(eb.min, interval, offset);
-        let eb_max = numeric_bucket_index(eb.max, interval, offset);
-        min_idx = Some(min_idx.map_or(eb_min, |m| m.min(eb_min)));
-        max_idx = Some(max_idx.map_or(eb_max, |m| m.max(eb_max)));
+        if eb.min.is_finite() {
+            let eb_min = numeric_bucket_index(eb.min, interval, offset);
+            min_idx = Some(min_idx.map_or(eb_min, |m| m.min(eb_min)));
+        }
+        if eb.max.is_finite() {
+            let eb_max = numeric_bucket_index(eb.max, interval, offset);
+            max_idx = Some(max_idx.map_or(eb_max, |m| m.max(eb_max)));
+        }
     }
 
     let (Some(lo_idx), Some(hi_idx)) = (min_idx, max_idx) else {
@@ -1318,6 +1371,7 @@ pub fn execute_histogram_agg(
     }
 
     let span_i128 = i128::from(hi_idx) - i128::from(lo_idx) + 1;
+    check_empty_bucket_span(spec.min_doc_count, span_i128, &ctx)?;
     let use_dense = span_i128 > 0 && span_i128 <= DEFAULT_DENSE_BUCKET_LIMIT as i128;
 
     let mut raw_buckets: Vec<(i64, u64)> = Vec::new();
@@ -1341,12 +1395,10 @@ pub fn execute_histogram_agg(
                     if !v.is_finite() {
                         return;
                     }
-                    if let Some(ref hb) = spec.hard_bounds
-                        && (v < hb.min || v > hb.max)
-                    {
+                    let b = numeric_bucket_index(v, interval, offset);
+                    if outside_hard_bounds(spec, b, interval, offset) {
                         return;
                     }
-                    let b = numeric_bucket_index(v, interval, offset);
                     if b >= lo_idx && b <= hi_idx {
                         counts[(b - lo_idx) as usize] += 1;
                         if has_sub_aggs {
@@ -1383,12 +1435,10 @@ pub fn execute_histogram_agg(
                     if !v.is_finite() {
                         return;
                     }
-                    if let Some(ref hb) = spec.hard_bounds
-                        && (v < hb.min || v > hb.max)
-                    {
+                    let b = numeric_bucket_index(v, interval, offset);
+                    if outside_hard_bounds(spec, b, interval, offset) {
                         return;
                     }
-                    let b = numeric_bucket_index(v, interval, offset);
                     *map.entry(b).or_insert(0) += 1;
                     if has_sub_aggs {
                         let entry = bucket_docs
@@ -1424,7 +1474,8 @@ pub fn execute_histogram_agg(
             if let Some(seg_docs) = bucket_docs.get(&b) {
                 run_sub_aggs_for_bucket(sub_aggs, segments, seg_docs, sec, ctx)?
             } else {
-                BTreeMap::new()
+                let empty = vec![Vec::new(); segments.len()];
+                run_sub_aggs_for_bucket(sub_aggs, segments, &empty, sec, ctx)?
             }
         } else {
             BTreeMap::new()
@@ -1501,7 +1552,11 @@ pub(crate) fn execute_date_histogram_agg_matched(
         .map(|hb| {
             Ok::<_, QuorixError>((
                 parse_date_bound_ms_with_format(&hb.min, &tz, now_ms, fmt)?,
-                parse_date_bound_ms_with_format(&hb.max, &tz, now_ms, fmt)?,
+                if matches!(hb.max, DateBound::Unbounded) {
+                    i64::MAX
+                } else {
+                    parse_date_bound_ms_with_format(&hb.max, &tz, now_ms, fmt)?
+                },
             ))
         })
         .transpose()?;
@@ -1511,10 +1566,75 @@ pub(crate) fn execute_date_histogram_agg_matched(
         .map(|eb| {
             Ok::<_, QuorixError>((
                 parse_date_bound_ms_with_format(&eb.min, &tz, now_ms, fmt)?,
-                parse_date_bound_ms_with_format(&eb.max, &tz, now_ms, fmt)?,
+                if matches!(eb.max, DateBound::Unbounded) {
+                    i64::MAX
+                } else {
+                    parse_date_bound_ms_with_format(&eb.max, &tz, now_ms, fmt)?
+                },
             ))
         })
         .transpose()?;
+
+    // `hard_bounds` hold on the key of a bucket and the maximum is exclusive: as bounds of the
+    // values this is the first bucket start at or after each rounded bound.
+    let hard_bounds_ms = match (
+        hard_bounds_ms,
+        spec.fixed_interval
+            .map(|f| Step::Fixed(f.millis))
+            .or(spec.calendar_interval.map(Step::Calendar)),
+    ) {
+        (Some((lo, hi)), Some(step)) => {
+            if let Some((emin, emax)) = ext_bounds_ms {
+                let round = |x: i64| step.floor(x, &tz);
+                let outside = (emax != i64::MAX && hi != i64::MAX && round(emax)? > round(hi)?)
+                    || (emin != i64::MIN && lo != i64::MIN && round(emin)? < round(lo)?);
+                if outside {
+                    let text = |bound: &DateBound| match bound {
+                        DateBound::Expression(e) => e.clone(),
+                        DateBound::EpochMillis(ms) => ms.to_string(),
+                        DateBound::Unbounded => "null".to_owned(),
+                    };
+                    let both = |b: &Option<crate::ast::Bounds<DateBound>>| {
+                        b.as_ref().map_or_else(String::new, |b| {
+                            format!("{}--{}", text(&b.min), text(&b.max))
+                        })
+                    };
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Extended bounds have to be inside hard bounds, hard bounds: [{}], extended bounds: [{}]",
+                            both(&spec.hard_bounds),
+                            both(&spec.extended_bounds)
+                        ),
+                    });
+                }
+            }
+            let first_key_from = |x: i64| -> QuorixResult<i64> {
+                let key = step
+                    .floor(x.wrapping_sub(offset_ms), &tz)?
+                    .saturating_add(offset_ms);
+                if key >= x {
+                    Ok(key)
+                } else {
+                    Ok(step
+                        .next(key.wrapping_sub(offset_ms), &tz)?
+                        .saturating_add(offset_ms))
+                }
+            };
+            // The bounds are rounded without the offset first.
+            let lo = if lo == i64::MIN {
+                lo
+            } else {
+                first_key_from(step.floor(lo, &tz)?)?
+            };
+            let hi = if hi == i64::MAX {
+                hi
+            } else {
+                first_key_from(step.floor(hi, &tz)?)?.saturating_sub(1)
+            };
+            Some((lo, hi))
+        }
+        (bounds, _) => bounds,
+    };
 
     check_field_fls(segments, &spec.field, sec)?;
 
@@ -1522,7 +1642,12 @@ pub(crate) fn execute_date_histogram_agg_matched(
     let mut raw_buckets: Vec<(i64, u64)> = Vec::new();
     let mut bucket_docs: HashMap<i64, Vec<Vec<u32>>> = HashMap::new();
 
-    if let Some(fixed) = spec.fixed_interval {
+    // A fixed interval in a zone other than UTC is cut on the local clock of the zone.
+    let local_step = spec
+        .fixed_interval
+        .filter(|_| tz != TimeZone::UTC)
+        .map(|fixed| Step::Fixed(fixed.millis));
+    if let Some(fixed) = spec.fixed_interval.filter(|_| local_step.is_none()) {
         let interval_ms = fixed.millis;
         let mut min_b: Option<i64> = None;
         let mut max_b: Option<i64> = None;
@@ -1654,10 +1779,14 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 }
             }
             if let Some((emin, emax)) = ext_bounds_ms {
-                let eb_min = (emin.wrapping_sub(offset_ms)).div_euclid(interval_ms);
-                let eb_max = (emax.wrapping_sub(offset_ms)).div_euclid(interval_ms);
-                min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
-                max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
+                if emin != i64::MIN {
+                    let eb_min = emin.div_euclid(interval_ms);
+                    min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
+                }
+                if emax != i64::MAX {
+                    let eb_max = emax.div_euclid(interval_ms);
+                    max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
+                }
             }
             let (Some(lo_b), Some(hi_b)) = (min_b, max_b) else {
                 return Ok(empty_date_histogram_result(spec.keyed));
@@ -1666,6 +1795,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 return Ok(empty_date_histogram_result(spec.keyed));
             }
             let span_i128 = i128::from(hi_b) - i128::from(lo_b) + 1;
+            check_empty_bucket_span(spec.min_doc_count, span_i128, &ctx)?;
             let use_dense = span_i128 > 0 && span_i128 <= DEFAULT_DENSE_BUCKET_LIMIT as i128;
             if use_dense {
                 let span = span_i128 as usize;
@@ -1716,10 +1846,14 @@ pub(crate) fn execute_date_histogram_agg_matched(
             }
 
             if let Some((emin, emax)) = ext_bounds_ms {
-                let eb_min = (emin.wrapping_sub(offset_ms)).div_euclid(interval_ms);
-                let eb_max = (emax.wrapping_sub(offset_ms)).div_euclid(interval_ms);
-                min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
-                max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
+                if emin != i64::MIN {
+                    let eb_min = emin.div_euclid(interval_ms);
+                    min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
+                }
+                if emax != i64::MAX {
+                    let eb_max = emax.div_euclid(interval_ms);
+                    max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
+                }
             }
 
             let (Some(lo_b), Some(hi_b)) = (min_b, max_b) else {
@@ -1730,6 +1864,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
             }
 
             let span_i128 = i128::from(hi_b) - i128::from(lo_b) + 1;
+            check_empty_bucket_span(spec.min_doc_count, span_i128, &ctx)?;
             let use_dense = span_i128 > 0 && span_i128 <= DEFAULT_DENSE_BUCKET_LIMIT as i128;
 
             if use_dense {
@@ -1826,9 +1961,10 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 raw_buckets.sort_by_key(|&(k, _)| k);
             }
         }
-    } else if let Some(cal) = spec.calendar_interval {
+    } else if let Some(step) = local_step.or(spec.calendar_interval.map(Step::Calendar)) {
         if tz == TimeZone::UTC
             && !has_sub_aggs
+            && let Step::Calendar(cal) = step
             && matches!(
                 cal,
                 CalendarInterval::Month | CalendarInterval::Quarter | CalendarInterval::Year
@@ -1846,6 +1982,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 fill_mask,
                 matches,
                 tracker,
+                ctx.max_buckets(),
             )?;
         } else {
             let mut map: HashMap<i64, u64> = HashMap::new();
@@ -1874,7 +2011,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             return;
                         }
                         let shifted = ts.wrapping_sub(offset_ms);
-                        match floor_calendar_ms(shifted, cal, &tz) {
+                        match step.floor(shifted, &tz) {
                             Ok(floored) => {
                                 let key_ms = floored.saturating_add(offset_ms);
                                 *map.entry(key_ms).or_insert(0) += 1;
@@ -1902,24 +2039,34 @@ pub(crate) fn execute_date_histogram_agg_matched(
             }
 
             if let Some((emin, emax)) = ext_bounds_ms {
-                let kmin = floor_calendar_ms(emin.wrapping_sub(offset_ms), cal, &tz)?
-                    .saturating_add(offset_ms);
-                let kmax = floor_calendar_ms(emax.wrapping_sub(offset_ms), cal, &tz)?
-                    .saturating_add(offset_ms);
-                min_key = Some(min_key.map_or(kmin, |m| m.min(kmin)));
-                max_key = Some(max_key.map_or(kmax, |m| m.max(kmax)));
+                if emin != i64::MIN {
+                    let kmin = step.floor(emin, &tz)?.saturating_add(offset_ms);
+                    min_key = Some(min_key.map_or(kmin, |m| m.min(kmin)));
+                }
+                if emax != i64::MAX {
+                    let kmax = step.floor(emax, &tz)?.saturating_add(offset_ms);
+                    max_key = Some(max_key.map_or(kmax, |m| m.max(kmax)));
+                }
             }
 
             if let (Some(lo_k), Some(hi_k)) = (min_key, max_key) {
                 if spec.min_doc_count == 0 && lo_k <= hi_k {
                     // Zero-fill every calendar bucket in [lo_k, hi_k] with DST-safe stepping.
                     let mut cur = lo_k;
-                    let mut generated = 0_usize;
-                    while cur <= hi_k && generated < DEFAULT_DENSE_BUCKET_LIMIT {
+                    let mut generated = 0_u64;
+                    let limit = ctx.max_buckets();
+                    while cur <= hi_k {
+                        if generated >= limit {
+                            return Err(crate::traits::too_many_buckets_error(
+                                limit,
+                                limit.saturating_add(1),
+                            ));
+                        }
                         let cnt = map.get(&cur).copied().unwrap_or(0);
                         raw_buckets.push((cur, cnt));
                         generated += 1;
-                        let next = next_calendar_ms(cur.wrapping_sub(offset_ms), cal, &tz)?
+                        let next = step
+                            .next(cur.wrapping_sub(offset_ms), &tz)?
                             .saturating_add(offset_ms);
                         if next <= cur {
                             break;
@@ -1953,7 +2100,8 @@ pub(crate) fn execute_date_histogram_agg_matched(
             if let Some(seg_docs) = bucket_docs.get(&key_ms) {
                 run_sub_aggs_for_bucket(sub_aggs, segments, seg_docs, sec, ctx)?
             } else {
-                BTreeMap::new()
+                let empty = vec![Vec::new(); segments.len()];
+                run_sub_aggs_for_bucket(sub_aggs, segments, &empty, sec, ctx)?
             }
         } else {
             BTreeMap::new()
@@ -2328,6 +2476,7 @@ fn execute_utc_calendar_dense_buckets(
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     matches: Option<&MatchSource>,
     tracker: &mut AggMemoryTracker<'_>,
+    max_buckets: u64,
 ) -> QuorixResult<Vec<(i64, u64)>> {
     let bucket_count = match cal {
         CalendarInterval::Month => UTC_CALENDAR_YEARS * 12,
@@ -2454,12 +2603,14 @@ fn execute_utc_calendar_dense_buckets(
         max_key = Some(max_key.map_or(key, |m| m.max(key)));
     }
     if let Some((emin, emax)) = ext_bounds_ms {
-        let kmin =
-            floor_calendar_ms(emin.wrapping_sub(offset_ms), cal, tz)?.saturating_add(offset_ms);
-        let kmax =
-            floor_calendar_ms(emax.wrapping_sub(offset_ms), cal, tz)?.saturating_add(offset_ms);
-        min_key = Some(min_key.map_or(kmin, |m| m.min(kmin)));
-        max_key = Some(max_key.map_or(kmax, |m| m.max(kmax)));
+        if emin != i64::MIN {
+            let kmin = floor_calendar_ms(emin, cal, tz)?.saturating_add(offset_ms);
+            min_key = Some(min_key.map_or(kmin, |m| m.min(kmin)));
+        }
+        if emax != i64::MAX {
+            let kmax = floor_calendar_ms(emax, cal, tz)?.saturating_add(offset_ms);
+            max_key = Some(max_key.map_or(kmax, |m| m.max(kmax)));
+        }
     }
 
     let count_for_key = |key_ms: i64| -> u64 {
@@ -2475,8 +2626,14 @@ fn execute_utc_calendar_dense_buckets(
     if let (Some(lo_k), Some(hi_k)) = (min_key, max_key) {
         if spec.min_doc_count == 0 && lo_k <= hi_k {
             let mut cur = lo_k;
-            let mut generated = 0_usize;
-            while cur <= hi_k && generated < DEFAULT_DENSE_BUCKET_LIMIT {
+            let mut generated = 0_u64;
+            while cur <= hi_k {
+                if generated >= max_buckets {
+                    return Err(crate::traits::too_many_buckets_error(
+                        max_buckets,
+                        max_buckets.saturating_add(1),
+                    ));
+                }
                 raw_buckets.push((cur, count_for_key(cur)));
                 generated += 1;
                 let next = next_calendar_ms(cur.wrapping_sub(offset_ms), cal, tz)?
@@ -2522,24 +2679,19 @@ fn empty_date_histogram_result(keyed: bool) -> DateHistogramResult {
 // 3. `auto_date_histogram` Execution
 // ================================================================================================
 
-/// OpenSearch-compatible rounding interval ladder for `auto_date_histogram`.
-const AUTO_LADDER: &[(&str, i64, Option<CalendarInterval>)] = &[
-    ("1s", 1_000, Some(CalendarInterval::Second)),
-    ("5s", 5_000, None),
-    ("10s", 10_000, None),
-    ("30s", 30_000, None),
-    ("1m", 60_000, Some(CalendarInterval::Minute)),
-    ("5m", 5 * 60_000, None),
-    ("10m", 10 * 60_000, None),
-    ("30m", 30 * 60_000, None),
-    ("1h", 3_600_000, Some(CalendarInterval::Hour)),
-    ("3h", 3 * 3_600_000, None),
-    ("12h", 12 * 3_600_000, None),
-    ("1d", 86_400_000, Some(CalendarInterval::Day)),
-    ("1w", 7 * 86_400_000, Some(CalendarInterval::Week)),
-    ("1M", 30 * 86_400_000, Some(CalendarInterval::Month)),
-    ("3M", 91 * 86_400_000, Some(CalendarInterval::Quarter)),
-    ("1y", 365 * 86_400_000, Some(CalendarInterval::Year)),
+/// Rounding units of `auto_date_histogram`: suffix, rough length in ms, inner intervals, unit.
+const AUTO_UNITS: [(&str, i64, &[i64], CalendarInterval); 6] = [
+    ("s", 1_000, &[1, 5, 10, 30], CalendarInterval::Second),
+    ("m", 60_000, &[1, 5, 10, 30], CalendarInterval::Minute),
+    ("h", 3_600_000, &[1, 3, 12], CalendarInterval::Hour),
+    ("d", 86_400_000, &[1, 7], CalendarInterval::Day),
+    ("M", 2_592_000_000, &[1, 3], CalendarInterval::Month),
+    (
+        "y",
+        31_536_000_000,
+        &[1, 5, 10, 20, 50, 100],
+        CalendarInterval::Year,
+    ),
 ];
 
 /// Executes an `auto_date_histogram` aggregation, picking the finest interval that keeps the
@@ -2580,10 +2732,6 @@ pub fn execute_auto_date_histogram_agg(
         )?;
     }
 
-    let min_allowed_ms = spec
-        .minimum_interval
-        .map_or(0_i64, CalendarInterval::approx_millis);
-
     let Some((lo, hi)) = min_ms.zip(max_ms) else {
         let label = match spec.minimum_interval {
             Some(CalendarInterval::Quarter) => "3M",
@@ -2596,52 +2744,120 @@ pub fn execute_auto_date_histogram_agg(
         });
     };
 
-    let span_ms = i128::from(hi) - i128::from(lo);
-    let target = spec.buckets.max(1) as i128;
-
-    let mut chosen = *AUTO_LADDER.last().expect("ladder non-empty");
-    for &candidate in AUTO_LADDER {
-        if candidate.1 < min_allowed_ms {
-            continue;
+    let target = i64::try_from(spec.buckets.max(1)).unwrap_or(i64::MAX);
+    let span = hi.saturating_sub(lo);
+    let mut idx = match spec.minimum_interval {
+        None | Some(CalendarInterval::Second) => 0,
+        Some(CalendarInterval::Minute) => 1,
+        Some(CalendarInterval::Hour) => 2,
+        Some(CalendarInterval::Day | CalendarInterval::Week) => 3,
+        Some(CalendarInterval::Month | CalendarInterval::Quarter) => 4,
+        Some(CalendarInterval::Year) => 5,
+    };
+    // The coarsest inner interval of a unit must keep both the covered time and the number of
+    // buckets within the target before that unit is used.
+    let max_inner = |i: usize| *AUTO_UNITS[i].2.last().unwrap_or(&1);
+    while idx < AUTO_UNITS.len() - 1 {
+        let cap = target.saturating_mul(max_inner(idx));
+        let rough_ok = span <= cap.saturating_mul(AUTO_UNITS[idx].1);
+        let cal = AUTO_UNITS[idx].3;
+        let mut steps = 0_i64;
+        if rough_ok {
+            let mut cur = floor_calendar_ms(lo, cal, &tz)?;
+            let last = floor_calendar_ms(hi, cal, &tz)?;
+            while cur < last && steps <= cap {
+                steps += 1;
+                cur = next_calendar_ms(cur, cal, &tz)?;
+            }
         }
-        let est_buckets = (span_ms / i128::from(candidate.1)) + 1;
-        chosen = candidate;
-        if est_buckets <= target {
+        if rough_ok && steps <= cap {
             break;
         }
+        idx += 1;
+    }
+    let (suffix, _, inner, cal) = AUTO_UNITS[idx];
+
+    let mut keys = Vec::new();
+    let mut cur = floor_calendar_ms(lo, cal, &tz)?;
+    let last = floor_calendar_ms(hi, cal, &tz)?;
+    let limit = ctx.max_buckets();
+    loop {
+        if keys.len() as u64 >= limit {
+            return Err(crate::traits::too_many_buckets_error(
+                limit,
+                limit.saturating_add(1),
+            ));
+        }
+        keys.push(cur);
+        if cur >= last {
+            break;
+        }
+        let next = next_calendar_ms(cur, cal, &tz)?;
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    // Consecutive buckets are folded together, counted from the first one.
+    let mut merge = 1_usize;
+    if keys.len() as i64 > target {
+        for &candidate in inner {
+            let groups = keys.len().div_ceil(candidate as usize);
+            if groups as i64 <= target {
+                merge = candidate as usize;
+                break;
+            }
+        }
+    }
+    let starts: Vec<i64> = keys.iter().copied().step_by(merge).collect();
+    tracker.reserve((starts.len() as u64).saturating_mul(16))?;
+
+    let has_sub_aggs = !sub_aggs.is_empty();
+    let mut counts = vec![0_u64; starts.len()];
+    let mut bucket_docs: Vec<Vec<Vec<u32>>> = if has_sub_aggs {
+        (0..starts.len())
+            .map(|_| vec![Vec::new(); segments.len()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        for_each_segment_i64(
+            seg_idx,
+            segment.as_ref(),
+            &spec.field,
+            sec,
+            missing_ms,
+            fill_mask,
+            |doc_id, ts| {
+                let g = starts.partition_point(|&s| s <= ts).saturating_sub(1);
+                counts[g] += 1;
+                if has_sub_aggs {
+                    bucket_docs[g][seg_idx].push(doc_id);
+                }
+            },
+        )?;
     }
 
-    let (label, fixed_ms, cal_opt) = chosen;
-    let dh_spec = DateHistogramSpec {
-        field: spec.field.clone(),
-        fixed_interval: if cal_opt.is_none() {
-            FixedInterval::parse(label)
+    let fmt_owned = effective_date_format(spec.format.as_deref(), &spec.field, segments, sec);
+    let fmt = fmt_owned.as_deref();
+    let mut buckets = Vec::with_capacity(starts.len());
+    for (g, &key_ms) in starts.iter().enumerate() {
+        let sub_res = if has_sub_aggs {
+            run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[g], sec, ctx)?
         } else {
-            None
-        },
-        calendar_interval: cal_opt,
-        time_zone: spec.time_zone.clone(),
-        offset: None,
-        min_doc_count: 1,
-        extended_bounds: None,
-        hard_bounds: None,
-        format: spec.format.clone(),
-        keyed: false,
-        missing: spec.missing.clone(),
-        order: Vec::new(),
-    };
-    let _ = fixed_ms;
-
-    let dh_res = execute_date_histogram_agg(
-        &dh_spec, sub_aggs, segments, sec, ctx, tracker, fill_mask, now_ms,
-    )?;
-    let buckets = match dh_res {
-        DateHistogramResult::Unkeyed { buckets } => buckets,
-        DateHistogramResult::Keyed { buckets } => buckets.into_values().collect(),
-    };
+            BTreeMap::new()
+        };
+        buckets.push(DateHistogramBucket {
+            key_as_string: format_epoch_millis_with_format(key_ms, &tz, first_date_format(fmt)),
+            key: key_ms,
+            doc_count: counts[g],
+            sub_aggs: sub_res,
+        });
+    }
     Ok(AutoDateHistogramResult {
         buckets,
-        interval: label.to_owned(),
+        interval: format!("{merge}{suffix}"),
     })
 }
 

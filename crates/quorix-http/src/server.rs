@@ -610,16 +610,8 @@ fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
 }
 
 fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
-    if let QuorixError::CircuitBreaking { reason, .. } = err
-        && let Some(detail) = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
-    {
-        return OpenSearchErrorEnvelope {
-            error: OpenSearchErrorBody::from_root_cause(
-                RootCause::new("too_many_buckets_exception", detail),
-                None,
-            ),
-            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-        };
+    if let Some(envelope) = crate::core_handler::too_many_buckets_envelope(err) {
+        return envelope;
     }
     let mut envelope = err.to_envelope();
     if let QuorixError::ClusterBlock { reason, .. } = err
@@ -753,7 +745,7 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || reason.starts_with("[slice] ")
             || reason.starts_with("[collapse] ")
             || reason.starts_with("[inner_hits] ")
-            || reason.starts_with("[query] failed to parse field [")
+            || (reason.starts_with('[') && reason.contains("] failed to parse field ["))
             || reason.starts_with("[reindex] unknown field [")
         {
             retype_envelope(&mut envelope, "x_content_parse_exception");

@@ -493,6 +493,12 @@ pub struct MultiTermField {
     /// Optional missing value substitution for this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<TermsMissing>,
+    /// Terms of this item that are left out of the composite keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<TermsFilter>,
+    /// Time zone a date item renders its key in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 impl MultiTermField {
@@ -502,6 +508,8 @@ impl MultiTermField {
         Self {
             field: field.into(),
             missing: None,
+            exclude: None,
+            time_zone: None,
         }
     }
 }
@@ -1506,10 +1514,12 @@ pub struct SignificantTermsBucket {
 /// OpenSearch 3.10.1 JSON-serializable `significant_terms` / `significant_text` result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignificantTermsResult {
-    /// Total foreground document count.
-    pub doc_count: u64,
-    /// Total background document count.
-    pub bg_count: u64,
+    /// Total foreground document count; absent when no segment maps the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_count: Option<u64>,
+    /// Total background document count; absent when no segment maps the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_count: Option<u64>,
     /// Ranked significant term buckets.
     pub buckets: Vec<SignificantTermsBucket>,
 }
@@ -2389,6 +2399,31 @@ pub struct GeoCentroidResult {
     pub count: u64,
 }
 
+/// A number that is not a number is written as the text `"NaN"`, like OpenSearch does.
+fn nan_as_string_opt<S: serde::Serializer>(value: &Option<f64>, ser: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) if v.is_nan() => ser.serialize_str("NaN"),
+        Some(v) => ser.serialize_f64(*v),
+        None => ser.serialize_none(),
+    }
+}
+
+fn nan_as_string_map<S: serde::Serializer>(
+    map: &BTreeMap<String, f64>,
+    ser: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut out = ser.serialize_map(Some(map.len()))?;
+    for (key, value) in map {
+        if value.is_nan() {
+            out.serialize_entry(key, "NaN")?;
+        } else {
+            out.serialize_entry(key, value)?;
+        }
+    }
+    out.end()
+}
+
 /// Per-field statistics entry inside `matrix_stats.fields`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatrixStatsFieldResult {
@@ -2400,13 +2435,17 @@ pub struct MatrixStatsFieldResult {
     pub mean: Option<f64>,
     /// Sample variance (`null` if `count < 2`).
     pub variance: Option<f64>,
-    /// Standardized 3rd central moment skewness (`null` if `count == 0` or zero variance).
+    /// Standardized 3rd central moment skewness (`"NaN"` for zero variance).
+    #[serde(serialize_with = "nan_as_string_opt")]
     pub skewness: Option<f64>,
-    /// Standardized 4th central moment kurtosis (`null` if `count == 0` or zero variance).
+    /// Standardized 4th central moment kurtosis (`"NaN"` for zero variance).
+    #[serde(serialize_with = "nan_as_string_opt")]
     pub kurtosis: Option<f64>,
     /// Pairwise sample covariance map.
+    #[serde(serialize_with = "nan_as_string_map")]
     pub covariance: BTreeMap<String, f64>,
     /// Pairwise Pearson correlation map.
+    #[serde(serialize_with = "nan_as_string_map")]
     pub correlation: BTreeMap<String, f64>,
 }
 
@@ -2416,6 +2455,7 @@ pub struct MatrixStatsResult {
     /// Number of documents contributing at least one value (or missing substitution).
     pub doc_count: u64,
     /// Per-field multivariate statistics entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<MatrixStatsFieldResult>,
 }
 
@@ -2701,6 +2741,8 @@ impl CalendarInterval {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DateBound {
+    /// The side of a one-sided bounds object that is left out.
+    Unbounded,
     /// Epoch milliseconds.
     EpochMillis(i64),
     /// ISO-8601 timestamp or OpenSearch date-math expression (e.g. `"now-7d/d"`,

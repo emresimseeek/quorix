@@ -467,8 +467,8 @@ fn significant_terms_all_five_heuristics_and_background_filter() {
         let AggResult::SignificantTerms(res) = &results["sig"] else {
             panic!("expected SignificantTerms result");
         };
-        assert_eq!(res.doc_count, 3);
-        assert_eq!(res.bg_count, 4); // 4 US docs in background_filter
+        assert_eq!(res.doc_count, Some(3));
+        assert_eq!(res.bg_count, Some(4)); // 4 US docs in background_filter
         assert_eq!(res.buckets.len(), 1);
         assert_eq!(res.buckets[0].key, BucketKey::String("books".to_owned()));
         assert_eq!(res.buckets[0].doc_count, 3);
@@ -641,8 +641,8 @@ fn significant_text_reanalysis_duplicate_filter_and_async() {
     let AggResult::SignificantText(st_dedup) = &res_dedup["sig_txt"] else {
         panic!("expected SignificantText");
     };
-    assert_eq!(st_dedup.doc_count, 3);
-    assert_eq!(st_dedup.bg_count, 7);
+    assert_eq!(st_dedup.doc_count, Some(3));
+    assert_eq!(st_dedup.bg_count, Some(7));
     let mem_dedup = st_dedup
         .buckets
         .iter()

@@ -4,31 +4,6 @@
 
 use crate::json_out::{write_json_str, write_key, write_u64};
 
-/// Modules whose behaviour the node provides.
-const MODULES: [&str; 11] = [
-    "aggs-matrix-stats",
-    "analysis-common",
-    "geo",
-    "ingest-common",
-    "ingest-geoip",
-    "lang-expression",
-    "lang-mustache",
-    "lang-painless",
-    "mapper-extras",
-    "parent-join",
-    "search-pipeline-common",
-];
-
-/// Further modules of the same list.
-const MORE_MODULES: [&str; 6] = [
-    "opensearch-dashboards",
-    "percolator",
-    "rank-eval",
-    "reindex",
-    "repository-url",
-    "transport-netty4",
-];
-
 /// `,"ingest":{...}` of the statistics of a node.
 pub fn write_ingest_stats(out: &mut Vec<u8>) {
     let one = |out: &mut Vec<u8>, (docs, failed, millis): (u64, u64, u64)| {
@@ -51,28 +26,6 @@ pub fn write_ingest_stats(out: &mut Vec<u8>) {
         one(out, *counters);
     }
     out.extend_from_slice(b"}}");
-}
-
-/// `modules` of a node.
-#[must_use]
-pub fn modules_json() -> Vec<u8> {
-    let mut out = Vec::with_capacity(2048);
-    out.push(b'[');
-    for (i, name) in MODULES.iter().chain(MORE_MODULES.iter()).enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        out.push(b'{');
-        write_key(&mut out, "name");
-        write_json_str(&mut out, name);
-        out.extend_from_slice(b",\"version\":\"3.10.1\",\"opensearch_version\":\"3.10.1\",\"java_version\":\"21\",\"description\":");
-        write_json_str(&mut out, name);
-        out.extend_from_slice(
-            b",\"classname\":\"\",\"extended_plugins\":[],\"has_native_controller\":false}",
-        );
-    }
-    out.push(b']');
-    out
 }
 
 /// `ingest` of a node: the processor types it can run.

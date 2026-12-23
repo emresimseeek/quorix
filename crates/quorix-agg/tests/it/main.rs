@@ -7,6 +7,7 @@ mod histogram_range_integration;
 mod hot_path_100k;
 mod joining_aggs;
 mod metric_aggs_integration;
+mod parse_errors;
 mod pipeline_aggs;
 mod scripted_aggs_integration;
 mod sketches_integration;

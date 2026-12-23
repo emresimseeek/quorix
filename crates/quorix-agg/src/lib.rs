@@ -10,6 +10,7 @@ pub mod composite;
 pub(crate) mod decimal_format;
 pub mod executor;
 pub(crate) mod field_names;
+mod fixed_local;
 pub mod geo_buckets;
 pub mod geo_matrix;
 pub mod histogram;
@@ -19,11 +20,13 @@ pub mod match_source;
 pub mod metrics;
 pub(crate) mod parallel;
 pub mod parser;
+mod path_errors;
 pub mod percentiles;
 pub mod pipeline;
 pub mod range_agg;
 pub mod scripted;
 pub mod star_tree;
+mod term_filters;
 pub mod terms;
 pub mod top_hits;
 pub mod traits;
@@ -137,6 +140,7 @@ pub use terms::{
 pub use top_hits::{TopHitsCollector, TopMetricsCollector, filter_source_json};
 pub use traits::{
     AggContext, AggMemoryTracker, MetricAccumulator, ScoreSource, SegmentAggregator, ShardReduce,
+    TOO_MANY_BUCKETS_MARKER, too_many_buckets_error,
 };
 pub use wrapper_buckets::{
     execute_diversified_sampler_agg, execute_filter_agg, execute_filters_agg, execute_global_agg,

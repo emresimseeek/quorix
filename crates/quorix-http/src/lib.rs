@@ -66,6 +66,7 @@ mod nested_split;
 pub mod neural_handler;
 mod node_aggregations;
 mod node_fanout;
+mod node_modules;
 mod nodes_report;
 mod operation_permits;
 pub mod otlp_tracer;

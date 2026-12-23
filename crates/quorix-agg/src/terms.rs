@@ -471,12 +471,8 @@ pub fn streaming_kway_merge_streams<S: SortedTermStream>(
 
         stats.total_unique_terms_merged = stats.total_unique_terms_merged.saturating_add(1);
 
+        // Terms below `min_doc_count` are no part of `sum_other_doc_count`.
         if merged_count < stream_min {
-            if let Ok(key_str) = std::str::from_utf8(&cur_term)
-                && filters.accepts(key_str)
-            {
-                sum_other_doc_count = sum_other_doc_count.saturating_add(merged_count);
-            }
             continue;
         }
         let Ok(key_str) = std::str::from_utf8(&cur_term) else {
@@ -1854,6 +1850,28 @@ fn execute_numeric_terms(
 ) -> QuorixResult<TermsResult> {
     let track_missing = spec.missing.is_some();
     let collect_docs = !sub_aggs.is_empty();
+    // Indices that map the field as integers and as floats count their values as doubles.
+    let unify_f64 = {
+        let mut has_float = false;
+        let mut has_integer = false;
+        for segment in segments {
+            let kind = segment
+                .field_id_by_name(&spec.field, sec)
+                .and_then(|fid| segment.agg_doc_values(fid, sec))
+                .map(|dv| dv.column_kind());
+            match kind {
+                Some(ColumnKind::NumericF64) => has_float = true,
+                Some(ColumnKind::NumericI64 | ColumnKind::NumericU64) => has_integer = true,
+                _ => {}
+            }
+        }
+        has_float && has_integer
+    };
+    let col_kind = if unify_f64 {
+        ColumnKind::NumericF64
+    } else {
+        col_kind
+    };
     let date_format = (col_kind == ColumnKind::DateMillis)
         .then(|| {
             segments.iter().find_map(|s| {
@@ -1862,6 +1880,21 @@ fn execute_numeric_terms(
             })
         })
         .flatten();
+    let date_filters;
+    let filters = if col_kind == ColumnKind::DateMillis
+        && (matches!(spec.include, Some(TermsFilter::Values(_)))
+            || matches!(spec.exclude, Some(TermsFilter::Values(_))))
+    {
+        date_filters = CompiledFilterPair::from_options(
+            crate::term_filters::dates_to_millis(spec.include.as_ref(), date_format.as_deref())
+                .as_ref(),
+            crate::term_filters::dates_to_millis(spec.exclude.as_ref(), date_format.as_deref())
+                .as_ref(),
+        )?;
+        &date_filters
+    } else {
+        filters
+    };
     let mut counts: HashMap<AnyBucketKey, u64> = HashMap::new();
     let mut doc_lists: HashMap<AnyBucketKey, Vec<Vec<u32>>> = HashMap::new();
     let mut reserved_keys = 0_usize;
@@ -1929,16 +1962,18 @@ fn execute_numeric_terms(
                     effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
                 if active > 0 {
                     let mut present_mask = [0_u64; MICRO_BATCH_WORDS];
-                    match col_kind {
+                    match dv.column_kind() {
                         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
-                            let is_date = col_kind == ColumnKind::DateMillis;
+                            let is_date = dv.column_kind() == ColumnKind::DateMillis;
                             dv.for_each_batch_1024_i64(base_doc, &eff_mask, |doc_id, vals| {
                                 if track_missing {
                                     let rel = (doc_id - base_doc) as usize;
                                     present_mask[rel >> 6] |= 1_u64 << (rel & 63);
                                 }
                                 for &v in vals {
-                                    let nk = if is_date {
+                                    let nk = if unify_f64 {
+                                        NumericBucketKey::from_f64(v as f64)
+                                    } else if is_date {
                                         NumericBucketKey::DateMillis(v)
                                     } else {
                                         NumericBucketKey::I64(v)
@@ -1962,7 +1997,11 @@ fn execute_numeric_terms(
                                     present_mask[rel >> 6] |= 1_u64 << (rel & 63);
                                 }
                                 for &v in vals {
-                                    let k = AnyBucketKey::Numeric(NumericBucketKey::U64(v));
+                                    let k = AnyBucketKey::Numeric(if unify_f64 {
+                                        NumericBucketKey::from_f64(v as f64)
+                                    } else {
+                                        NumericBucketKey::U64(v)
+                                    });
                                     *counts.entry(k.clone()).or_insert(0) += 1;
                                     if collect_docs {
                                         doc_lists
@@ -2071,7 +2110,11 @@ fn execute_numeric_terms(
     }
 
     let mut pairs: Vec<(AnyBucketKey, TermsBucket)> = Vec::new();
-    let mut skipped_other_doc_count = 0_u64;
+    let key_ordered = min_doc_count > 1
+        && spec
+            .order
+            .first()
+            .is_some_and(|c| matches!(c.key, TermsOrderKey::Key));
     for (k, count) in counts {
         let (bucket_key, key_as_string, filter_str) = match &k {
             AnyBucketKey::Numeric(nk) => (
@@ -2095,8 +2138,8 @@ fn execute_numeric_terms(
         if !accepted {
             continue;
         }
-        if count < min_doc_count {
-            skipped_other_doc_count = skipped_other_doc_count.saturating_add(count);
+        // Ordered by key, the top `size` terms are cut before `min_doc_count` is applied.
+        if count < min_doc_count && !key_ordered {
             continue;
         }
         pairs.push((
@@ -2112,7 +2155,7 @@ fn execute_numeric_terms(
     }
 
     let use_sub_agg_order = has_sub_agg_order(spec) && !sub_aggs.is_empty();
-    let mut sum_other_doc_count = skipped_other_doc_count;
+    let mut sum_other_doc_count = 0_u64;
 
     if use_sub_agg_order {
         let mut buckets: Vec<TermsBucket> = Vec::with_capacity(pairs.len());
@@ -2145,6 +2188,9 @@ fn execute_numeric_terms(
         for (_, d) in dropped {
             sum_other_doc_count = sum_other_doc_count.saturating_add(d.doc_count);
         }
+    }
+    if key_ordered {
+        buckets_with_keys.retain(|(_, b)| b.doc_count >= min_doc_count);
     }
 
     let mut buckets: Vec<TermsBucket> = Vec::with_capacity(buckets_with_keys.len());
