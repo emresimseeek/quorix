@@ -208,7 +208,7 @@ async fn cluster_allocation_explain_and_reroute_http() {
         .send(
             Method::GET,
             "/_cluster/allocation/explain",
-            r#"{"index":"orders","shard":0,"primary":false}"#,
+            r#"{"index":"orders","shard":0,"primary":true}"#,
         )
         .await;
     assert_eq!(explain.status, StatusCode::OK);
