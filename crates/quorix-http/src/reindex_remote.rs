@@ -22,8 +22,9 @@ const SCROLL_KEEP_ALIVE: &str = "5m";
 /// Default of `socket_timeout` and `connect_timeout`.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A timeout of `-1` has no end in OpenSearch; it is a day here.
-const UNLIMITED_TIMEOUT: Duration = Duration::from_secs(86_400);
+/// A timeout of `-1` has no end in OpenSearch, and no timeout may hold a worker longer than
+/// this here.
+const UNLIMITED_TIMEOUT: Duration = Duration::from_secs(3600);
 
 static ALLOWLIST: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
@@ -139,6 +140,9 @@ fn extract_string(map: &mut Map<String, Value>, name: &str) -> QuorixResult<Opti
 
 /// `scheme://host:port/path` as `java.net.URI` reads it: the port is required.
 fn split_host(host: &str) -> Option<(String, String, u16, String)> {
+    if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
     let (scheme, rest) = host.split_once("://")?;
     let mut chars = scheme.chars();
     let first = chars.next()?;
@@ -195,9 +199,9 @@ fn time_number_part(raw: &str) -> String {
 
 fn time_value(raw: &str, name: &str) -> QuorixResult<Duration> {
     match crate::async_search::parse_time_value(raw, name) {
-        Ok(value) => {
-            Ok(u64::try_from(value.millis()).map_or(UNLIMITED_TIMEOUT, Duration::from_millis))
-        }
+        Ok(value) => Ok(u64::try_from(value.millis())
+            .map_or(UNLIMITED_TIMEOUT, Duration::from_millis)
+            .min(UNLIMITED_TIMEOUT)),
         Err(QuorixError::IllegalArgument { reason })
             if reason == format!("failed to parse [{raw}]") =>
         {
@@ -664,6 +668,7 @@ mod tests {
         assert!(split_host("badremote").is_none());
         assert!(split_host("http://nohost").is_none());
         assert!(split_host("http://host:port").is_none());
+        assert!(split_host("http://h:9200/x HTTP/1.1\r\nX: y").is_none());
     }
 
     #[test]

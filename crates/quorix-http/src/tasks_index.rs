@@ -29,11 +29,13 @@ const TASK_FIELDS: [&str; 14] = [
     "resource_stats",
 ];
 
-fn creation_body() -> Value {
+fn creation_body(single_node: bool) -> Value {
     json!({
         "settings": {
             "index": {
                 "number_of_shards": 1,
+                // `0-1` expands to the nodes there are; this node has no other copy.
+                "number_of_replicas": u32::from(!single_node),
                 "auto_expand_replicas": "0-1",
                 "priority": i32::MAX
             }
@@ -71,10 +73,11 @@ fn ensure_index(engine: &SingleNodeEngine) -> QuorixResult<()> {
     if engine.exists_index(TASK_INDEX) {
         return Ok(());
     }
-    let body = serde_json::to_vec(&creation_body()).map_err(|e| QuorixError::Internal {
-        reason: format!("failed to write the mapping of [{TASK_INDEX}]: {e}"),
-        caused_by: None,
-    })?;
+    let body = serde_json::to_vec(&creation_body(engine.replication_hook.get().is_none()))
+        .map_err(|e| QuorixError::Internal {
+            reason: format!("failed to write the mapping of [{TASK_INDEX}]: {e}"),
+            caused_by: None,
+        })?;
     match engine.create_index(TASK_INDEX, &body) {
         Ok(_) | Err(QuorixError::ResourceAlreadyExists { .. }) => Ok(()),
         Err(err) => Err(err),
