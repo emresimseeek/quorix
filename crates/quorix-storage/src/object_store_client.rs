@@ -406,6 +406,14 @@ impl CloudObjectStore {
     /// Returns [`ObjectStoreError::Io`] if a local root cannot be created, or
     /// [`ObjectStoreError::Backend`] if backend builder configuration is invalid.
     pub fn from_config(config: &ObjectStoreBackendConfig) -> Result<Self, ObjectStoreError> {
+        if matches!(
+            config,
+            ObjectStoreBackendConfig::S3 { .. }
+                | ObjectStoreBackendConfig::Gcs { .. }
+                | ObjectStoreBackendConfig::Azure { .. }
+        ) {
+            install_tls_provider();
+        }
         let (store, label): (Arc<dyn ObjectStore>, String) = match config {
             ObjectStoreBackendConfig::Local { root } => {
                 std::fs::create_dir_all(root).map_err(|err| ObjectStoreError::Io {
@@ -503,6 +511,16 @@ impl CloudObjectStore {
     pub fn inner(&self) -> Arc<dyn ObjectStore> {
         Arc::clone(&self.store)
     }
+}
+
+/// Installs the `ring` crypto provider the HTTPS client of the cloud backends needs.
+///
+/// A provider installed earlier by the process stays in place. [`CloudObjectStore::from_config`]
+/// calls it for every cloud backend; callers that build an `object_store` builder themselves
+/// call it first.
+#[allow(deprecated)] // The workspace uses the ring provider everywhere (no aws-lc-rs).
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn parse_object_path(path: &str) -> Result<ObjectPath, ObjectStoreError> {

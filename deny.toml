@@ -22,6 +22,8 @@ allow = [
 ]
 exceptions = [
   { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+  # Mozilla root certificate data used by the rustls platform verifier; the data licence is permissive.
+  { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
 ]
 
 [bans]
@@ -29,6 +31,8 @@ multiple-versions = "warn"
 wildcards = "allow"
 deny = [
   { crate = "imbl", reason = "MPL-2.0+ copyleft license is forbidden; use Arc<hashbrown::HashMap<...>> coarse CoW instead." },
+  { crate = "openssl-sys", reason = "TLS is rustls everywhere; the Linux build must not link the system OpenSSL." },
+  { crate = "native-tls", reason = "TLS is rustls everywhere; native-tls pulls in the system OpenSSL on Linux." },
 ]
 
 [sources]
