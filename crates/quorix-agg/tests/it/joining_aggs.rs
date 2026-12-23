@@ -319,7 +319,7 @@ fn multilevel_nested_and_reverse_nested_path_aggs() {
             ..Doc::default()
         },
     ];
-    let seg = build_segment(3002, &docs, Some(&[(0, 3)]), &[&[1, 3]], &[], None);
+    let seg = build_segment(3002, &docs, Some(&[(0, 3)]), &[&[1, 2, 3]], &[], None);
     let sec = SecurityContext::unrestricted();
     let tree = parse_aggs(
         r#"{

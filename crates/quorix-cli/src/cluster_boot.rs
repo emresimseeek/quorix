@@ -383,6 +383,7 @@ fn apply_replicated_batch(inner: &Arc<NodeInner>, batch: &BulkWalBatch) -> Quori
         let opts = WriteOptions {
             create_only: matches!(op.kind, BulkWalOpKind::Create),
             refresh: RefreshPolicy::None,
+            routing: op.routing.clone(),
             ..WriteOptions::default()
         };
         match op.kind {
@@ -575,6 +576,7 @@ async fn replicate_document_write(
                 BulkWalOpKind::Index
             },
             doc_id: id.to_owned(),
+            routing: routing.map(str::to_owned),
             source: body.to_vec(),
             seq_no,
             primary_term,
@@ -593,6 +595,7 @@ async fn replicate_delete(node: &Arc<NodeInner>, index: &str, id: &str, routing:
         operations: vec![BulkWalOp {
             kind: BulkWalOpKind::Delete,
             doc_id: id.to_owned(),
+            routing: routing.map(str::to_owned),
             source: Vec::new(),
             seq_no: 0,
             primary_term: 1,

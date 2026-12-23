@@ -660,6 +660,7 @@ async fn replica_rejects_stale_term_and_waits_on_mapping_version_barrier() {
         operations: vec![quorix_transport::BulkWalOp {
             kind: quorix_transport::BulkWalOpKind::Index,
             doc_id: "u1".to_owned(),
+            routing: None,
             source: br#"{"name":"alice"}"#.to_vec(),
             seq_no: 0,
             primary_term: 4,
@@ -687,6 +688,7 @@ async fn replica_rejects_stale_term_and_waits_on_mapping_version_barrier() {
             operations: vec![quorix_transport::BulkWalOp {
                 kind: quorix_transport::BulkWalOpKind::Index,
                 doc_id: "u2".to_owned(),
+                routing: None,
                 source: br#"{"name":"bob"}"#.to_vec(),
                 seq_no: 0,
                 primary_term: 5,

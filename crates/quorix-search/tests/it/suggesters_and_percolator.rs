@@ -859,10 +859,18 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         &|_| None,
     )
     .expect_err("fls completion");
-    assert!(matches!(
-        err,
-        quorix_common::QuorixError::IllegalArgument { .. }
-    ));
+    assert_eq!(
+        shard_cause(&err),
+        "illegal_argument_exception (400): no mapping found for field [body]"
+    );
+}
+
+/// Type and reason of the shard failure in `err`.
+fn shard_cause(err: &quorix_common::QuorixError) -> String {
+    let quorix_common::QuorixError::ShardFailed { failure, .. } = err else {
+        panic!("no shard failure: {err:?}");
+    };
+    failure.cause.to_string()
 }
 
 #[test]
@@ -956,8 +964,8 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
 
     let err = run(r#"{"s":{"prefix":"fo","completion":{"field":"body"}}}"#)
         .expect_err("contexts are mandatory");
-    assert!(
-        err.to_string()
-            .contains("Missing mandatory contexts in context query")
+    assert_eq!(
+        shard_cause(&err),
+        "illegal_argument_exception (400): Missing mandatory contexts in context query"
     );
 }

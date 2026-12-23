@@ -244,3 +244,20 @@ async fn nested_aggregations_count_the_documents_of_their_own_path() {
     assert_eq!(keys, vec!["x", "y", "z"]);
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_query_on_an_unmapped_path_is_refused_unless_told_to_ignore_it() {
+    let node = fixture().await;
+    let body = r#"{"query":{"nested":{"path":"nope","query":{"match_all":{}}}}}"#;
+    let (status, value) = node.call("POST", "/nl/_search", body).await;
+    assert_eq!(status.as_u16(), 400);
+    assert_eq!(
+        value["error"]["root_cause"][0]["reason"],
+        "failed to create query: [nested] failed to find nested object under path [nope]"
+    );
+    let body =
+        r#"{"query":{"nested":{"path":"nope","ignore_unmapped":true,"query":{"match_all":{}}}}}"#;
+    let (_, value) = node.call("POST", "/nl/_search", body).await;
+    assert_eq!(value["hits"]["total"]["value"], 0);
+    node.shutdown().await;
+}

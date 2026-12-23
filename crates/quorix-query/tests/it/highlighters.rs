@@ -405,14 +405,14 @@ fn boundary_scanners_number_of_fragments_zero_and_no_match_size() {
         "First sentence here. Second sentence mentions <em>quorix</em>. Third sentence is plain."
     );
 
-    // Sentence boundary returns the matching sentence.
+    // The passage ends at the last word of the matching sentence that fits.
     let req_sent = HighlightRequest {
         fragment_size: 20,
         boundary_scanner: BoundaryScanner::Sentence,
         ..Default::default()
     };
     let frags = highlight_field("body", text, &query, &req_sent, &ctx).unwrap();
-    assert_eq!(frags[0], "Second sentence mentions <em>quorix</em>.");
+    assert_eq!(frags[0], "Second sentence mentions <em>quorix</em>");
 
     // no_match_size returns a safe prefix when nothing matches.
     let miss_query = parse_query_dsl(r#"{"match":{"body":"nonexistent"}}"#).unwrap();
@@ -461,7 +461,7 @@ fn require_field_match_highlight_query_and_order() {
     assert_eq!(frags.len(), 1);
     assert!(frags[0].contains("<em>beta</em>"));
 
-    // order = score puts the higher-scoring second sentence first.
+    // order = score puts the passage with both terms first.
     let multi_query = parse_query_dsl(r#"{"match":{"body":"alpha beta"}}"#).unwrap();
     let req_score = HighlightRequest {
         fragment_size: 30,
@@ -469,8 +469,14 @@ fn require_field_match_highlight_query_and_order() {
         ..Default::default()
     };
     let frags = highlight_field("body", text, &multi_query, &req_score, &ctx).unwrap();
-    assert_eq!(frags.len(), 2);
-    assert!(frags[0].contains("<em>beta</em>"), "got: {:?}", frags);
+    assert_eq!(
+        frags,
+        vec![
+            "<em>beta</em> <em>alpha</em>.",
+            "Intro sentence mentions <em>alpha</em> once",
+            "High score sentence has <em>alpha</em> and",
+        ]
+    );
 }
 
 #[test]

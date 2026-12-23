@@ -1191,18 +1191,25 @@ mod tests {
         assert_eq!(java_hash_order(&["c", "a", "b"], 16), vec!["a", "b", "c"]);
     }
 
-    /// Orders of equal keys that OpenSearch 3.10.1 returned for one input in separate documents.
+    /// Orders that OpenSearch 3.10.1 returned with `size` 5 for one input in separate documents:
+    /// the heap decides which of the equal weights enter the queue, the document id orders them.
     #[test]
     fn equal_weights_follow_the_heap_array_of_lucene() {
         let order = |weights: &[u32]| {
             let rank = heap_array_order(weights);
             let mut docs: Vec<usize> = (0..weights.len()).collect();
             docs.sort_by_key(|&d| (std::cmp::Reverse(weights[d]), rank[d]));
+            docs.truncate(5);
+            docs.sort_by_key(|&d| (std::cmp::Reverse(weights[d]), d));
             docs
         };
         assert_eq!(order(&[5, 1, 1, 0, 5]), vec![0, 4, 1, 2, 3]);
         assert_eq!(order(&[3, 3, 5, 5, 5]), vec![2, 3, 4, 0, 1]);
-        assert_eq!(order(&[2, 5, 2, 5, 2, 5]), vec![1, 3, 5, 0, 2, 4]);
+        assert_eq!(order(&[3, 3, 1, 1, 2, 2, 0, 0]), vec![0, 1, 4, 5, 3]);
+        assert_eq!(
+            order(&[2, 2, 1, 0, 2, 1, 0, 2, 2, 1, 1, 2]),
+            vec![0, 1, 4, 7, 11]
+        );
     }
 
     #[test]

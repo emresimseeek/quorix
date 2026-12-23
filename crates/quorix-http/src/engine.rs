@@ -11763,11 +11763,12 @@ fn rewrite_scaled_and_root_nested_inner(
                 if q.ignore_unmapped {
                     return Ok(match_none());
                 }
-                return Err(QuorixError::IllegalArgument {
+                return Err(QuorixError::QueryShard {
                     reason: format!(
-                        "[nested] failed to find nested object under path [{}]",
+                        "failed to create query: [nested] failed to find nested object under path [{}]",
                         q.path
                     ),
+                    cause: None,
                 });
             }
             let mut out = q.clone();
