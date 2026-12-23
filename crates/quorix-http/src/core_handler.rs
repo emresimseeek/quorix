@@ -22,14 +22,14 @@ use quorix_index::{ConcurrencyCheck, VersionType};
 use quorix_query::{Query, RangeBound, RangeValue, TermValue};
 use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
 
+use crate::doc_reads::{ReadParams, hides_source, stored_field_names, stored_fields_json};
 use crate::engine::{
     DocSnapshot, RefreshPolicy, SearchScope, SingleNodeEngine, UpdateRequest, WriteOptions,
     WriteOutcome, WriteResult,
 };
 use crate::handshake::NodeHandshakeInfo;
 use crate::json_out::{
-    write_arena_value, write_bool, write_item_error, write_json_str, write_key, write_quorix_error,
-    write_u64,
+    write_arena_value, write_bool, write_json_str, write_key, write_quorix_error, write_u64,
 };
 use crate::sax::{
     ArenaValue, BulkOp, DocArenaPool, SourceCodecPath, parse_bulk_ndjson_stream_with_item_errors,
@@ -144,7 +144,11 @@ fn empty(status: StatusCode) -> Resp {
     json_response(status, Bytes::new())
 }
 
-fn param_bool(params: &BTreeMap<String, String>, name: &str, default: bool) -> QuorixResult<bool> {
+pub(crate) fn param_bool(
+    params: &BTreeMap<String, String>,
+    name: &str,
+    default: bool,
+) -> QuorixResult<bool> {
     match params.get(name).map(String::as_str) {
         None => Ok(default),
         Some("" | "true") => Ok(true),
@@ -187,6 +191,21 @@ fn write_options(
     };
     let version: Option<u64> = param_num(params, "version")?;
     let version_type = params.get("version_type").cloned();
+    if create_only {
+        let invalid = |msg: &str| QuorixError::ActionRequestValidation {
+            reason: format!("Validation Failed: 1: {msg};"),
+        };
+        if !matches!(version_type.as_deref(), None | Some("internal")) {
+            return Err(invalid(
+                "create operations only support internal versioning. use index instead",
+            ));
+        }
+        if version.is_some() {
+            return Err(invalid(
+                "create operations do not support explicit versions. use index instead",
+            ));
+        }
+    }
     if version.is_some() && matches!(version_type.as_deref(), None | Some("internal")) {
         return Err(QuorixError::ActionRequestValidation {
             reason: "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;".to_owned(),
@@ -208,7 +227,7 @@ fn write_options(
 
 /// Applies the source filter of a request to a document of the engine, which holds only what the
 /// user may see.
-fn project(filter: &SourceFilter, source: &Bytes) -> QuorixResult<Option<Bytes>> {
+pub(crate) fn project(filter: &SourceFilter, source: &Bytes) -> QuorixResult<Option<Bytes>> {
     match filter {
         SourceFilter::All => Ok(Some(source.clone())),
         SourceFilter::None => Ok(None),
@@ -291,7 +310,12 @@ fn status_of(code: u16) -> StatusCode {
     StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-fn write_get_doc(out: &mut Vec<u8>, snap: &DocSnapshot, source: Option<&Bytes>) {
+pub(crate) fn write_get_doc(
+    out: &mut Vec<u8>,
+    snap: &DocSnapshot,
+    source: Option<&Bytes>,
+    fields: Option<&[u8]>,
+) {
     out.push(b'{');
     write_key(out, "_index");
     write_json_str(out, &snap.index);
@@ -313,10 +337,14 @@ fn write_get_doc(out: &mut Vec<u8>, snap: &DocSnapshot, source: Option<&Bytes>) 
         out.extend_from_slice(b",\"_source\":");
         out.extend_from_slice(source);
     }
+    if let Some(fields) = fields {
+        out.extend_from_slice(b",\"fields\":");
+        out.extend_from_slice(fields);
+    }
     out.push(b'}');
 }
 
-fn write_missing_doc(out: &mut Vec<u8>, index: &str, id: &str) {
+pub(crate) fn write_missing_doc(out: &mut Vec<u8>, index: &str, id: &str) {
     out.push(b'{');
     write_key(out, "_index");
     write_json_str(out, index);
@@ -324,13 +352,6 @@ fn write_missing_doc(out: &mut Vec<u8>, index: &str, id: &str) {
     write_key(out, "_id");
     write_json_str(out, id);
     out.extend_from_slice(b",\"found\":false}");
-}
-
-/// Returns `true` when `stored_fields` was requested without `_source`.
-fn stored_fields_suppress_source(params: &BTreeMap<String, String>) -> bool {
-    params
-        .get("stored_fields")
-        .is_some_and(|raw| !raw.split(',').any(|f| f.trim() == "_source"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -393,12 +414,18 @@ impl<F> CoreHttpHandler<F> {
         let params = &ctx.query.extra;
         let realtime = param_bool(params, "realtime", true)?;
         let refresh = param_bool(params, "refresh", false)?;
+        let reads = ReadParams::from_params(params)?;
         let engine = Arc::clone(&self.engine);
         let (i2, d2) = (index.clone(), id.clone());
         let sec = ctx.security_context.clone();
-        let snap =
-            blocking(move || engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec))
-                .await?;
+        let engine2 = Arc::clone(&engine);
+        let snap = blocking(move || {
+            match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
+                Some(snap) => reads.visible(&engine, snap),
+                None => Ok(None),
+            }
+        })
+        .await?;
         if head_only {
             return Ok(empty(if snap.is_some() {
                 StatusCode::OK
@@ -414,17 +441,22 @@ impl<F> CoreHttpHandler<F> {
             }
             Some(snap) => {
                 let filter = source_filter_from_params(params, SourceFilter::All);
-                let projected = if stored_fields_suppress_source(params) {
+                let stored = stored_field_names(params);
+                let projected = if hides_source(&stored)
+                    || crate::doc_reads::source_hidden(&engine2, &snap.index)
+                {
                     None
                 } else {
-                    project(&filter, &snap.source)?
+                    match &filter {
+                        SourceFilter::None => None,
+                        f => project(f, &snap.source)?,
+                    }
                 };
-                let projected = match (&filter, projected) {
-                    (SourceFilter::None, _) => None,
-                    (_, Some(p)) => Some(p),
-                    (_, None) => None,
-                };
-                write_get_doc(&mut out, &snap, projected.as_ref());
+                let fields = stored.as_deref().and_then(|names| {
+                    let meta = engine2.get_index_metadata(&snap.index).ok()?;
+                    stored_fields_json(&meta, &snap.source, names)
+                });
+                write_get_doc(&mut out, &snap, projected.as_ref(), fields.as_deref());
                 Ok(ok_json(StatusCode::OK, out))
             }
         }
@@ -436,12 +468,30 @@ impl<F> CoreHttpHandler<F> {
         let params = &ctx.query.extra;
         let realtime = param_bool(params, "realtime", true)?;
         let refresh = param_bool(params, "refresh", false)?;
+        let reads = ReadParams::from_params(params)?;
         let engine = Arc::clone(&self.engine);
         let (i2, d2) = (index.clone(), id.clone());
         let sec = ctx.security_context.clone();
-        let snap =
-            blocking(move || engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec))
-                .await?;
+        let engine2 = Arc::clone(&engine);
+        let snap = blocking(move || {
+            match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
+                Some(snap) => reads.visible(&engine, snap),
+                None => Ok(None),
+            }
+        })
+        .await?;
+        if let Some(found) = &snap
+            && crate::doc_reads::source_hidden(&engine2, &found.index)
+        {
+            if head_only {
+                return Ok(empty(StatusCode::NOT_FOUND));
+            }
+            return Err(QuorixError::ResourceNotFound {
+                resource_type: "document".to_owned(),
+                resource_id: id.clone(),
+                reason: format!("Source not found [{index}]/[{id}]"),
+            });
+        }
         let Some(snap) = snap else {
             if head_only {
                 return Ok(empty(StatusCode::NOT_FOUND));
@@ -531,6 +581,8 @@ impl<F> CoreHttpHandler<F> {
         }
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
+        let default_source = source_filter_from_params(&ctx.query.extra, SourceFilter::None);
+        let error_trace = ctx.query.error_trace;
         let body = blocking(move || {
             execute_bulk(
                 &engine,
@@ -541,6 +593,8 @@ impl<F> CoreHttpHandler<F> {
                 require_alias,
                 wait_for_active_shards,
                 &sec,
+                &default_source,
+                error_trace,
             )
         })
         .await?;
@@ -553,8 +607,16 @@ impl<F> CoreHttpHandler<F> {
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
+        let error_trace = ctx.query.error_trace;
         let body = blocking(move || {
-            execute_mget(&engine, &payload, default_index.as_deref(), &params, &sec)
+            crate::doc_reads::execute_mget(
+                &engine,
+                &payload,
+                default_index.as_deref(),
+                &params,
+                &sec,
+                error_trace,
+            )
         })
         .await?;
         Ok(ok_json(StatusCode::OK, body))
@@ -2802,14 +2864,7 @@ fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceF
                     excludes: list("excludes"),
                 });
             }
-            (other, _) => {
-                return Err(QuorixError::Parsing {
-                    reason: format!("[UpdateRequest] unknown field [{other}]"),
-                    line: None,
-                    col: None,
-                    caused_by: None,
-                });
-            }
+            (other, _) => return Err(crate::doc_checks::unknown_update_field(other)),
         }
     }
     if request.doc.is_none() && request.upsert.is_none() && request.script.is_none() {
@@ -2857,6 +2912,8 @@ struct OwnedBulkItem {
     version_type: Option<String>,
     retry_on_conflict: u32,
     pipeline: Option<String>,
+    require_alias: Option<bool>,
+    source_filter: Option<String>,
     source_loc: BulkSourceLoc,
     parse_error: Option<String>,
 }
@@ -3088,6 +3145,29 @@ fn with_shard_answers(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The `get` object of an `update` item that asked for the source back.
+fn update_get_json(seq_no: i64, primary_term: u64, source: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(source.len() + 64);
+    out.extend_from_slice(b"{\"_seq_no\":");
+    crate::json_out::write_i64(&mut out, seq_no);
+    out.extend_from_slice(b",\"_primary_term\":");
+    write_u64(&mut out, primary_term);
+    out.extend_from_slice(b",\"found\":true,\"_source\":");
+    out.extend_from_slice(source);
+    out.push(b'}');
+    out
+}
+
+/// An `index` action with `op_type=create` is a `create`, and answers as one.
+fn item_op(meta: &crate::sax::BulkActionMeta<'_>) -> BulkOp {
+    if meta.op == BulkOp::Index && meta.op_type_create {
+        BulkOp::Create
+    } else {
+        meta.op
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_bulk(
     engine: &SingleNodeEngine,
     payload: &Bytes,
@@ -3097,6 +3177,8 @@ fn execute_bulk(
     require_alias: bool,
     wait_for_active_shards: Option<String>,
     sec: &SecurityContext,
+    default_source: &SourceFilter,
+    error_trace: bool,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
     // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
@@ -3129,7 +3211,9 @@ fn execute_bulk(
                 },
             };
             items.borrow_mut().push(OwnedBulkItem {
-                op: meta.op,
+                op: item_op(meta),
+                require_alias: meta.require_alias,
+                source_filter: meta.source.as_ref().map(|c| c.to_string()),
                 index: meta.index.as_ref().map(|c| c.to_string()),
                 id: meta.id.as_ref().map(|c| c.to_string()),
                 routing: meta.routing.as_ref().map(|c| c.to_string()),
@@ -3153,7 +3237,9 @@ fn execute_bulk(
                 other => other.to_string(),
             };
             items.borrow_mut().push(OwnedBulkItem {
-                op: meta.op,
+                op: item_op(meta),
+                require_alias: meta.require_alias,
+                source_filter: meta.source.as_ref().map(|c| c.to_string()),
                 index: meta.index.as_ref().map(|c| c.to_string()),
                 id: meta.id.as_ref().map(|c| c.to_string()),
                 routing: meta.routing.as_ref().map(|c| c.to_string()),
@@ -3314,7 +3400,7 @@ fn execute_bulk(
         // per-id ordering is always preserved.
         for (idx, item) in items.iter().enumerate() {
             let item_index = item.index.as_deref().or(default_index);
-            let missing_required_alias = require_alias
+            let missing_required_alias = item.require_alias.unwrap_or(require_alias)
                 && item_index.is_some_and(|name| {
                     engine
                         .metadata_store()
@@ -3432,6 +3518,7 @@ fn execute_bulk(
         let item_start = results.len();
         results.push(b'{');
         write_key(&mut results, action);
+        let mut update_get: Option<Vec<u8>> = None;
         let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
             errors = true;
             let err_index = index.unwrap_or("");
@@ -3456,7 +3543,7 @@ fn execute_bulk(
             write_json_str(&mut results, parse_reason);
             results.extend_from_slice(b"}}}}");
             continue;
-        } else if require_alias
+        } else if item.require_alias.unwrap_or(require_alias)
             && let Some(idx_name) = index
             && engine
                 .metadata_store()
@@ -3569,18 +3656,47 @@ fn execute_bulk(
                                 None => Err(QuorixError::ActionRequestValidation {
                                     reason: "Validation Failed: 1: id is missing;".to_owned(),
                                 }),
-                                Some(id) => parse_update_body(source).and_then(|(mut req, _)| {
-                                    req.retry_on_conflict = item.retry_on_conflict;
-                                    engine
-                                        .update_doc_with_batch(
-                                            index,
-                                            id,
-                                            &req,
-                                            &opts,
-                                            Some(&mut wal_batch),
-                                        )
-                                        .map(|(o, _)| o)
-                                }),
+                                Some(id) => {
+                                    parse_update_body(source).and_then(|(mut req, body_filter)| {
+                                        req.retry_on_conflict = item.retry_on_conflict;
+                                        let filter = match &item.source_filter {
+                                            Some(raw) => serde_json::from_str(raw)
+                                                .map_err(|err| QuorixError::Parsing {
+                                                    reason: err.to_string(),
+                                                    line: None,
+                                                    col: None,
+                                                    caused_by: None,
+                                                })
+                                                .and_then(|v| {
+                                                    crate::doc_reads::source_filter_of(&v)
+                                                })?,
+                                            None => body_filter
+                                                .unwrap_or_else(|| default_source.clone()),
+                                        };
+                                        engine
+                                            .update_doc_with_batch(
+                                                index,
+                                                id,
+                                                &req,
+                                                &opts,
+                                                Some(&mut wal_batch),
+                                            )
+                                            .map(|(o, snap)| {
+                                                if !matches!(filter, SourceFilter::None)
+                                                    && let Some(snap) = snap
+                                                    && let Ok(Some(projected)) =
+                                                        project(&filter, &snap.source)
+                                                {
+                                                    update_get = Some(update_get_json(
+                                                        snap.seq_no,
+                                                        snap.primary_term,
+                                                        &projected,
+                                                    ));
+                                                }
+                                                o
+                                            })
+                                    })
+                                }
                             },
                         }
                     }
@@ -3623,6 +3739,10 @@ fn execute_bulk(
                 }
                 results.extend_from_slice(b",\"status\":");
                 write_u64(&mut results, u64::from(o.http_status()));
+                if let Some(get) = &update_get {
+                    results.extend_from_slice(b",\"get\":");
+                    results.extend_from_slice(get);
+                }
                 results.push(b'}');
                 if let Some(shards_at) = shards_at {
                     marks.push(ItemMark {
@@ -3663,7 +3783,13 @@ fn execute_bulk(
                 let status = write_quorix_error(&mut err_json, &err);
                 write_u64(&mut results, u64::from(status));
                 results.extend_from_slice(b",\"error\":");
-                results.extend_from_slice(&err_json);
+                if error_trace {
+                    results.extend_from_slice(&crate::doc_reads::item_error_json(
+                        &err, &err_index, true, true, false,
+                    ));
+                } else {
+                    results.extend_from_slice(&err_json);
+                }
                 results.push(b'}');
             }
         }
@@ -3705,216 +3831,6 @@ fn execute_bulk(
 // ---------------------------------------------------------------------------------------------
 // _mget
 // ---------------------------------------------------------------------------------------------
-
-/// Permission for one document of an `_mget` request.
-const MGET_SHARD: &str = "indices:data/read/mget[shard]";
-
-struct MgetSpec {
-    index: Option<String>,
-    id: String,
-    filter: Option<SourceFilter>,
-    stored_fields: bool,
-}
-
-fn execute_mget(
-    engine: &SingleNodeEngine,
-    payload: &[u8],
-    default_index: Option<&str>,
-    params: &BTreeMap<String, String>,
-    sec: &SecurityContext,
-) -> QuorixResult<Vec<u8>> {
-    let trimmed = payload.trim_ascii();
-    if trimmed.is_empty() {
-        return Err(QuorixError::ActionRequestValidation {
-            reason: "Validation Failed: 1: no documents to get;".to_owned(),
-        });
-    }
-    let mut pool = DocArenaPool::new();
-    let doc = parse_document_dedup(trimmed, &mut pool)?;
-    let mut specs: Vec<MgetSpec> = Vec::new();
-    for field in doc.root.iter() {
-        match (field.key, &field.value) {
-            ("docs", ArenaValue::Array(items)) => {
-                for item in items.iter() {
-                    let ArenaValue::Object(obj) = item else {
-                        return Err(QuorixError::Parsing {
-                            reason: "[docs] entries must be objects".to_owned(),
-                            line: None,
-                            col: None,
-                            caused_by: None,
-                        });
-                    };
-                    let id = obj
-                        .get("_id")
-                        .and_then(ArenaValue::scalar_text)
-                        .ok_or_else(|| QuorixError::ActionRequestValidation {
-                            reason: "Validation Failed: 1: id is missing;".to_owned(),
-                        })?;
-                    let mut filter = None;
-                    if let Some(v) = obj.get("_source") {
-                        filter = Some(match v {
-                            ArenaValue::Bool(true) => SourceFilter::All,
-                            ArenaValue::Bool(false) => SourceFilter::None,
-                            ArenaValue::Str(s) => SourceFilter::Filtered {
-                                includes: vec![(*s).to_owned()],
-                                excludes: Vec::new(),
-                            },
-                            ArenaValue::Array(a) => SourceFilter::Filtered {
-                                includes: a
-                                    .iter()
-                                    .filter_map(|x| x.as_str().map(str::to_owned))
-                                    .collect(),
-                                excludes: Vec::new(),
-                            },
-                            ArenaValue::Object(o) => {
-                                let list = |k: &str| -> Vec<String> {
-                                    match o.get(k) {
-                                        Some(ArenaValue::Str(s)) => vec![(*s).to_owned()],
-                                        Some(ArenaValue::Array(a)) => a
-                                            .iter()
-                                            .filter_map(|x| x.as_str().map(str::to_owned))
-                                            .collect(),
-                                        _ => Vec::new(),
-                                    }
-                                };
-                                SourceFilter::Filtered {
-                                    includes: list("includes"),
-                                    excludes: list("excludes"),
-                                }
-                            }
-                            _ => SourceFilter::All,
-                        });
-                    }
-                    let list = |k: &str| -> Option<Vec<String>> {
-                        obj.get(k).map(|v| match v {
-                            ArenaValue::Str(s) => {
-                                s.split(',').map(|p| p.trim().to_owned()).collect()
-                            }
-                            ArenaValue::Array(a) => a
-                                .iter()
-                                .filter_map(|x| x.as_str().map(str::to_owned))
-                                .collect(),
-                            _ => Vec::new(),
-                        })
-                    };
-                    let inc = list("_source_includes");
-                    let exc = list("_source_excludes");
-                    if inc.is_some() || exc.is_some() {
-                        filter = Some(SourceFilter::Filtered {
-                            includes: inc.unwrap_or_default(),
-                            excludes: exc.unwrap_or_default(),
-                        });
-                    }
-                    specs.push(MgetSpec {
-                        index: obj
-                            .get("_index")
-                            .and_then(ArenaValue::as_str)
-                            .map(str::to_owned),
-                        id: id.to_owned(),
-                        filter,
-                        stored_fields: obj.get("stored_fields").is_some(),
-                    });
-                }
-            }
-            ("ids", ArenaValue::Array(items)) => {
-                for item in items.iter() {
-                    let id =
-                        item.scalar_text()
-                            .ok_or_else(|| QuorixError::ActionRequestValidation {
-                                reason: "Validation Failed: 1: id is missing;".to_owned(),
-                            })?;
-                    specs.push(MgetSpec {
-                        index: None,
-                        id: id.to_owned(),
-                        filter: None,
-                        stored_fields: false,
-                    });
-                }
-            }
-            (other, _) => {
-                return Err(QuorixError::Parsing {
-                    reason: format!("Unknown key for a mget request in [{other}]."),
-                    line: None,
-                    col: None,
-                    caused_by: None,
-                });
-            }
-        }
-    }
-    if specs.is_empty() {
-        return Err(QuorixError::ActionRequestValidation {
-            reason: "Validation Failed: 1: no documents to get;".to_owned(),
-        });
-    }
-
-    let realtime = param_bool(params, "realtime", true)?;
-    let refresh = param_bool(params, "refresh", false)?;
-    let default_filter = source_filter_from_params(params, SourceFilter::All);
-    let mut out = Vec::with_capacity(specs.len() * 160 + 16);
-    out.extend_from_slice(b"{\"docs\":[");
-    for (i, spec) in specs.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        let index = spec.index.as_deref().or(default_index);
-        let Some(index) = index else {
-            out.push(b'{');
-            write_key(&mut out, "_id");
-            write_json_str(&mut out, &spec.id);
-            out.extend_from_slice(b",\"error\":");
-            let err = QuorixError::ActionRequestValidation {
-                reason: "Validation Failed: 1: index is missing;".to_owned(),
-            };
-            let envelope = err.to_envelope();
-            match serde_json::to_vec(&envelope.error) {
-                Ok(bytes) => out.extend_from_slice(&bytes),
-                Err(_) => write_item_error(&mut out, &envelope),
-            }
-            out.push(b'}');
-            continue;
-        };
-        let found = crate::access::check_expression(engine, sec, index, &[MGET_SHARD])
-            .and_then(|()| engine.get_doc_with_security(index, &spec.id, realtime, refresh, sec));
-        match found {
-            Ok(None) => write_missing_doc(&mut out, index, &spec.id),
-            Ok(Some(snap)) => {
-                let filter = spec.filter.as_ref().unwrap_or(&default_filter);
-                let projected = if spec.stored_fields {
-                    None
-                } else {
-                    match filter {
-                        SourceFilter::None => None,
-                        f => project(f, &snap.source)?,
-                    }
-                };
-                write_get_doc(&mut out, &snap, projected.as_ref());
-            }
-            Err(err) => {
-                out.push(b'{');
-                write_key(&mut out, "_index");
-                write_json_str(&mut out, index);
-                out.push(b',');
-                write_key(&mut out, "_id");
-                write_json_str(&mut out, &spec.id);
-                out.extend_from_slice(b",\"error\":");
-                let mut envelope = err.to_envelope();
-                if matches!(err, QuorixError::IndexNotFound { .. }) {
-                    envelope.error.resource_type = Some("index_expression".to_owned());
-                    for rc in &mut envelope.error.root_cause {
-                        rc.resource_type = Some("index_expression".to_owned());
-                    }
-                }
-                match serde_json::to_vec(&envelope.error) {
-                    Ok(bytes) => out.extend_from_slice(&bytes),
-                    Err(_) => write_item_error(&mut out, &envelope),
-                }
-                out.push(b'}');
-            }
-        }
-    }
-    out.extend_from_slice(b"]}");
-    Ok(out)
-}
 
 // ---------------------------------------------------------------------------------------------
 // HttpHandler

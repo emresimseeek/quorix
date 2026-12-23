@@ -26,7 +26,7 @@ use quorix_common::{
     CausedBy, DocMappingGroup, DynamicMappingMode, FieldMapping, FieldType, IndexMapping,
     IndexUuid, JoinConfig, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
     KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
-    PutMappingDelta, QuorixError, QuorixResult,
+    MappingRootUpdate, PutMappingDelta, QuorixError, QuorixResult,
 };
 use quorix_vector::ScoreTransform;
 use regex::Regex;
@@ -562,6 +562,15 @@ struct RawMappingBody {
     properties: Option<BTreeMap<String, RawFieldDef>>,
     #[serde(default)]
     derived: Option<BTreeMap<String, DerivedFieldSpec>>,
+    #[serde(default, rename = "_source")]
+    source: Option<RawSourceMapping>,
+}
+
+/// The `_source` object of a mapping; only `enabled` has an effect.
+#[derive(Debug, Default, Deserialize)]
+struct RawSourceMapping {
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -807,6 +816,11 @@ struct RenderedDerivedFieldDef<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct RenderedSource {
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct RenderedMappingBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamic: Option<&'a str>,
@@ -816,6 +830,8 @@ struct RenderedMappingBody<'a> {
     dynamic_date_formats: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     numeric_detection: Option<bool>,
+    #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
+    source: Option<RenderedSource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dynamic_templates: Vec<BTreeMap<&'a str, RenderedDynamicTemplateDef<'a>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -951,6 +967,9 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     if let Some(numeric_detection) = raw.numeric_detection {
         mapping.numeric_detection = numeric_detection;
     }
+    if let Some(enabled) = raw.source.and_then(|source| source.enabled) {
+        mapping.source_enabled = enabled;
+    }
     if let Some(raw_templates) = raw.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
     }
@@ -1004,6 +1023,9 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
     if let Some(numeric_detection) = body.numeric_detection {
         mapping.numeric_detection = numeric_detection;
     }
+    if let Some(enabled) = body.source.and_then(|source| source.enabled) {
+        mapping.source_enabled = enabled;
+    }
     if let Some(raw_templates) = body.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
     }
@@ -1036,64 +1058,48 @@ pub fn parse_put_mapping_delta(
     if json.iter().all(u8::is_ascii_whitespace) {
         return Err(mapper_err(index_name, "mapping body must not be empty"));
     }
+    if let Ok(serde_json::Value::Object(root)) = serde_json::from_slice::<serde_json::Value>(json)
+        && root.len() == 1
+        && root.contains_key("_doc")
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Types cannot be provided in put mapping requests".to_owned(),
+        });
+    }
     let raw: RawMappingBody = serde_json::from_slice(json)
         .map_err(|err| mapper_err(index_name, format!("failed to parse mapping JSON: {err}")))?;
 
-    if let Some(dynamic) = raw.dynamic
-        && dynamic != existing.dynamic
-    {
-        return Err(mapper_err(
-            index_name,
-            format!(
-                "updating top-level dynamic from [{}] to [{}] via PUT /_mapping is not supported yet",
-                existing.dynamic, dynamic
-            ),
-        ));
-    }
-    if let Some(date_detection) = raw.date_detection
-        && date_detection != existing.date_detection
-    {
-        return Err(mapper_err(
-            index_name,
-            format!(
-                "updating date_detection from [{}] to [{}] via PUT /_mapping is not supported yet",
-                existing.date_detection, date_detection
-            ),
-        ));
-    }
-    if let Some(numeric_detection) = raw.numeric_detection
-        && numeric_detection != existing.numeric_detection
-    {
-        return Err(mapper_err(
-            index_name,
-            format!(
-                "updating numeric_detection from [{}] to [{}] via PUT /_mapping is not supported yet",
-                existing.numeric_detection, numeric_detection
-            ),
-        ));
-    }
-    if let Some(formats) = raw.dynamic_date_formats
-        && Some(&formats) != existing.dynamic_date_formats.as_ref()
-    {
-        return Err(mapper_err(
-            index_name,
-            "updating dynamic_date_formats via PUT /_mapping is not supported",
-        ));
-    }
-    if let Some(raw_templates) = raw.dynamic_templates {
-        let parsed = parse_dynamic_templates(index_name, raw_templates)?;
-        if parsed != existing.dynamic_templates {
-            return Err(mapper_err(
-                index_name,
-                "updating dynamic_templates via PUT /_mapping is not supported",
-            ));
+    // A template with a known name replaces that one; the others are appended.
+    let dynamic_templates = match raw.dynamic_templates {
+        Some(raw_templates) => {
+            let mut merged = existing.dynamic_templates.clone();
+            for template in parse_dynamic_templates(index_name, raw_templates)? {
+                match merged.iter_mut().find(|t| t.name == template.name) {
+                    Some(slot) => *slot = template,
+                    None => merged.push(template),
+                }
+            }
+            Some(merged)
         }
-    }
+        None => None,
+    };
+    let root = MappingRootUpdate {
+        dynamic: raw.dynamic,
+        date_detection: raw.date_detection,
+        numeric_detection: raw.numeric_detection,
+        dynamic_date_formats: raw.dynamic_date_formats,
+        dynamic_templates,
+    };
+    let root = root.changes(existing).then_some(root);
+    let with_root = |delta: PutMappingDelta| match root.clone() {
+        Some(root) => delta.with_root(root),
+        None => delta,
+    };
 
     let properties = raw.properties.unwrap_or_default();
     let derived = raw.derived.unwrap_or_default();
     if properties.is_empty() && derived.is_empty() {
-        return Ok(PutMappingDelta::new(index_uuid, Vec::new()));
+        return Ok(with_root(PutMappingDelta::new(index_uuid, Vec::new())));
     }
 
     let mut staged: BTreeMap<String, FieldMapping> = BTreeMap::new();
@@ -1105,7 +1111,16 @@ pub fn parse_put_mapping_delta(
             "",
             Some(&existing.fields),
         )
-        .map_err(put_mapping_date_format_error)?;
+        .map_err(put_mapping_date_format_error)
+        .map_err(|err| match err {
+            QuorixError::MapperParsing {
+                caused_by: Some(cause),
+                ..
+            } if cause.reason == EMPTY_FIELD_NAME => QuorixError::IllegalArgument {
+                reason: EMPTY_FIELD_NAME.to_owned(),
+            },
+            other => other,
+        })?;
     }
     if !derived.is_empty() {
         insert_derived_fields(index_name, &mut staged, derived)?;
@@ -1114,7 +1129,7 @@ pub fn parse_put_mapping_delta(
     super::join::validate_join_fields(index_name, &staged, &existing.fields)?;
 
     let group = DocMappingGroup::new(0, staged.into_values().collect());
-    Ok(PutMappingDelta::new(index_uuid, vec![group]))
+    Ok(with_root(PutMappingDelta::new(index_uuid, vec![group])))
 }
 
 /// Renders an [`IndexMapping`] into OpenSearch 3.10.1 `GET /{index}/_mapping` inner JSON format.
@@ -1259,6 +1274,7 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
         date_detection: (!mapping.date_detection).then_some(false),
         dynamic_date_formats: mapping.dynamic_date_formats.as_deref(),
         numeric_detection: mapping.numeric_detection.then_some(true),
+        source: (!mapping.source_enabled).then_some(RenderedSource { enabled: false }),
         dynamic_templates,
         derived,
         properties,
@@ -1547,6 +1563,9 @@ fn parse_dynamic_templates(
     Ok(templates)
 }
 
+/// What OpenSearch answers for a field without a name.
+const EMPTY_FIELD_NAME: &str = "name cannot be empty string";
+
 fn insert_raw_properties(
     index_name: &str,
     target: &mut BTreeMap<String, FieldMapping>,
@@ -1556,10 +1575,14 @@ fn insert_raw_properties(
 ) -> QuorixResult<()> {
     for (raw_key, raw_def) in raw_props {
         if raw_key.is_empty() {
-            return Err(mapper_err(
-                index_name,
-                format!("empty field name inside [{parent_path}]"),
-            ));
+            return Err(QuorixError::MapperParsing {
+                reason: "Failed to parse mapping [_doc]: name cannot be empty string".to_owned(),
+                index: Some(index_name.to_owned()),
+                caused_by: Some(Box::new(CausedBy::new(
+                    "illegal_argument_exception",
+                    EMPTY_FIELD_NAME,
+                ))),
+            });
         }
         if raw_key.contains('.') {
             let segments: Vec<&str> = raw_key.split('.').collect();
@@ -1983,7 +2006,9 @@ fn build_field_mapping(
         field.knn = Some(knn_cfg);
     }
     if let Some(meta) = raw.meta {
+        // The meta of a field is replaced as a whole; only internal keys stay.
         let target = field.meta.get_or_insert_with(BTreeMap::new);
+        target.retain(|k, _| is_reserved_meta_key(k));
         for (k, v) in meta {
             target.insert(k, v);
         }

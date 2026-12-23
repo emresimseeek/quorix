@@ -15,6 +15,23 @@ const DEFAULT_NESTED_FIELDS: usize = 50;
 /// Metadata field names OpenSearch counts against the name length limit, longest last.
 const METADATA_NAMES: [&str; 2] = ["_routing", "_data_stream_timestamp"];
 
+const DEFAULT_NESTED_OBJECTS: usize = 10_000;
+
+/// Fails a document whose nested objects exceed `index.mapping.nested_objects.limit`.
+pub(crate) fn check_nested_objects(settings: &IndexSettings, count: usize) -> QuorixResult<()> {
+    let max = limit(
+        &settings.extra,
+        "mapping.nested_objects.limit",
+        DEFAULT_NESTED_OBJECTS,
+    );
+    if count > max {
+        return Err(illegal(format!(
+            "The number of nested documents has exceeded the allowed limit of [{max}]. This limit can be set by changing the [index.mapping.nested_objects.limit] index level setting."
+        )));
+    }
+    Ok(())
+}
+
 struct Limits {
     depth: usize,
     name_length: usize,
@@ -155,6 +172,18 @@ mod tests {
             reason(check(&[(key, "3")], body)),
             "Limit of total fields [3] has been exceeded"
         );
+    }
+
+    #[test]
+    fn nested_objects_are_limited_per_document() {
+        let mut s = IndexSettings::new(1, 0);
+        s.extra.insert(
+            "index.mapping.nested_objects.limit".to_owned(),
+            "2".to_owned(),
+        );
+        assert!(check_nested_objects(&s, 2).is_ok());
+        assert!(reason(check_nested_objects(&s, 3)).contains("allowed limit of [2]"));
+        assert!(check_nested_objects(&IndexSettings::new(1, 0), 3).is_ok());
     }
 
     #[test]

@@ -3171,8 +3171,12 @@ impl SingleNodeEngine {
                 .map(str::to_owned)
                 .unwrap_or_else(|| index.to_owned())
         } else {
-            self.resolve_write_alias_target(index)?
-                .unwrap_or_else(|| index.to_owned())
+            // An alias without a write index fails the item, not the whole request.
+            match self.resolve_write_alias_target(index) {
+                Ok(target) => target.unwrap_or_else(|| index.to_owned()),
+                Err(QuorixError::IllegalArgument { .. }) => return Ok(()),
+                Err(err) => return Err(err),
+            }
         };
         let shard = self
             .indices
@@ -3701,15 +3705,14 @@ impl SingleNodeEngine {
 
     fn resolve_write_alias_target(&self, name: &str) -> QuorixResult<Option<String>> {
         let state = self.store.current_state();
-        let Some(bindings) = state.alias(name) else {
+        if state.alias(name).is_none() {
             return Ok(None);
-        };
+        }
         match state.write_index_for_alias(name) {
             Some(target) => Ok(Some(target.to_owned())),
             None => Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "no write index is defined for alias [{name}]. The write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index [{}]",
-                    bindings.keys().cloned().collect::<Vec<_>>().join(", ")
+                    "no write index is defined for alias [{name}]. The write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index"
                 ),
             }),
         }
@@ -7328,7 +7331,8 @@ impl SingleNodeEngine {
     ) -> QuorixResult<bool> {
         if refresh.refreshes() {
             Self::refresh_locked(shard, state, self.persistence.as_deref())?;
-            return Ok(true);
+            // `wait_for` makes the write visible but does not force a refresh.
+            return Ok(refresh == RefreshPolicy::Immediate);
         }
         Ok(false)
     }
@@ -7473,6 +7477,10 @@ impl SingleNodeEngine {
         } else {
             (None, Vec::new())
         };
+        crate::mapping_limits::check_nested_objects(
+            &state.metadata.settings,
+            extracted_nested_children.len(),
+        )?;
         let parent_input = parent_canonical_owned.as_deref().unwrap_or(canonical);
         let prepared = MappingEngine::new()
             .prepare_document_with_scratch_and_settings(
@@ -7810,6 +7818,33 @@ impl SingleNodeEngine {
         self.begin_primary_write(batch, &shard, opts)?;
         let mut state = Self::lock(&shard);
         self.check_write_allowed(&state.metadata)?;
+        if state.metadata.settings.number_of_shards > 1
+            && let Some(doc) = Self::read_locked(
+                &shard,
+                &mut state,
+                id,
+                true,
+                &SecurityContext::unrestricted(),
+            )?
+            && crate::doc_checks::misrouted(
+                &state.metadata,
+                id,
+                doc.routing.as_deref(),
+                opts.routing.as_deref(),
+            )
+        {
+            // The delete reaches a shard that does not hold the document.
+            return Ok(WriteOutcome {
+                index: shard.name.clone(),
+                id: id.to_owned(),
+                version: 1,
+                result: WriteResult::NotFound,
+                seq_no: 0,
+                primary_term: shard.repl.term(),
+                forced_refresh: false,
+                shards: ShardAck::single(),
+            });
+        }
         let (outcome, sequenced) =
             self.delete_locked_inner(&shard, &mut state, id, concurrency, !defer_wal)?;
         if sequenced {
@@ -7965,6 +8000,9 @@ impl SingleNodeEngine {
             });
         }
         let target = self.resolve_write_alias_target(index)?;
+        if target.is_none() && !self.exists_index(index) {
+            self.ensure_index(index)?;
+        }
         let shard = self.shard_to_write(target.as_deref().unwrap_or(index))?;
         let user_concurrency = opts.concurrency()?;
         self.begin_primary_write(batch, &shard, opts)?;
@@ -7973,7 +8011,14 @@ impl SingleNodeEngine {
         let state = &mut *guard;
 
         let unrestricted = SecurityContext::unrestricted();
-        let existing = Self::read_locked(&shard, state, id, true, &unrestricted)?;
+        let existing = Self::read_locked(&shard, state, id, true, &unrestricted)?.filter(|doc| {
+            !crate::doc_checks::misrouted(
+                &state.metadata,
+                id,
+                doc.routing.as_deref(),
+                opts.routing.as_deref(),
+            )
+        });
         // An update keeps the routing of the document unless the request names one.
         let update_routing = opts
             .routing

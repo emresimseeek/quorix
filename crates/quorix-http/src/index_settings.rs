@@ -357,6 +357,7 @@ const STORED: &[&str] = &[
     "index.highlight.max_analyzed_offset",
     "index.analyze.max_token_count",
     "index.mapping.field_name_length.limit",
+    "index.mapping.nested_objects.limit",
     "index.mapping.nested_fields.limit",
     "index.query.max_nested_depth",
     "index.max_slices_per_scroll",
@@ -451,7 +452,7 @@ pub(crate) fn is_list(key: &str) -> bool {
 }
 
 /// Similarity of two keys as Lucene's spell checker computes it: `1 - edits / longer length`.
-fn similarity(a: &str, b: &str) -> f32 {
+pub(crate) fn similarity(a: &str, b: &str) -> f32 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.is_empty() || b.is_empty() {

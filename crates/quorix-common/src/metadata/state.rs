@@ -290,6 +290,10 @@ pub enum DynamicMappingMode {
     False,
     /// Reject documents introducing unknown fields with `400 strict_dynamic_mapping_exception`.
     Strict,
+    /// Like `False`, but a field that a dynamic template matches is mapped.
+    FalseAllowTemplates,
+    /// Like `Strict`, but a field that a dynamic template matches is mapped.
+    StrictAllowTemplates,
 }
 
 impl DynamicMappingMode {
@@ -300,6 +304,27 @@ impl DynamicMappingMode {
             Self::True => "true",
             Self::False => "false",
             Self::Strict => "strict",
+            Self::FalseAllowTemplates => "false_allow_templates",
+            Self::StrictAllowTemplates => "strict_allow_templates",
+        }
+    }
+}
+
+impl DynamicMappingMode {
+    /// Whether a dynamic template can map a field this mode would otherwise refuse or ignore.
+    #[must_use]
+    pub const fn allows_templates(self) -> bool {
+        matches!(self, Self::FalseAllowTemplates | Self::StrictAllowTemplates)
+    }
+
+    /// The mode that decides about one unmapped field; `template_matches` tells whether a
+    /// dynamic template covers it.
+    #[must_use]
+    pub const fn resolved(self, template_matches: bool) -> Self {
+        if self.allows_templates() && template_matches {
+            Self::True
+        } else {
+            self
         }
     }
 }
@@ -330,7 +355,9 @@ impl<'de> Deserialize<'de> for DynamicMappingMode {
             type Value = DynamicMappingMode;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(r#"boolean true/false or string "true", "false", or "strict""#)
+                formatter.write_str(
+                    r#"boolean true/false or string "true", "false", "strict", "false_allow_templates" or "strict_allow_templates""#,
+                )
             }
 
             fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
@@ -352,6 +379,8 @@ impl<'de> Deserialize<'de> for DynamicMappingMode {
                     "true" => Ok(DynamicMappingMode::True),
                     "false" => Ok(DynamicMappingMode::False),
                     "strict" => Ok(DynamicMappingMode::Strict),
+                    "false_allow_templates" => Ok(DynamicMappingMode::FalseAllowTemplates),
+                    "strict_allow_templates" => Ok(DynamicMappingMode::StrictAllowTemplates),
                     other => Err(E::invalid_value(de::Unexpected::Str(other), &self)),
                 }
             }
@@ -363,6 +392,11 @@ impl<'de> Deserialize<'de> for DynamicMappingMode {
 
 const fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 const fn default_mapping_depth_limit() -> usize {
@@ -1471,6 +1505,9 @@ pub struct IndexMapping {
     /// Ordered dynamic templates evaluated on newly discovered fields (first match wins).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_templates: Vec<DynamicTemplate>,
+    /// Whether `_source` is kept (`_source.enabled`); `false` hides it from reads.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub source_enabled: bool,
     /// Top-level field mappings in canonical alphabetical order.
     #[serde(default)]
     pub fields: BTreeMap<String, FieldMapping>,
@@ -1487,6 +1524,7 @@ impl IndexMapping {
             dynamic_date_formats: None,
             numeric_detection: false,
             dynamic_templates: Vec::new(),
+            source_enabled: true,
             fields: BTreeMap::new(),
         }
     }
@@ -1868,15 +1906,72 @@ pub struct PutMappingDelta {
     pub index_uuid: IndexUuid,
     /// Document mapping groups evaluated atomically per group.
     pub groups: Vec<DocMappingGroup>,
+    /// Changes of the root of the mapping (`dynamic`, `dynamic_templates`, ...).
+    #[serde(default)]
+    pub root: Option<MappingRootUpdate>,
+}
+
+/// The parameters of the mapping root that a mapping update may change. A field that is `None`
+/// stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingRootUpdate {
+    /// New `dynamic` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<DynamicMappingMode>,
+    /// New `date_detection`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_detection: Option<bool>,
+    /// New `numeric_detection`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_detection: Option<bool>,
+    /// New `dynamic_date_formats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_date_formats: Option<Vec<String>>,
+    /// The complete `dynamic_templates` list after the update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_templates: Option<Vec<DynamicTemplate>>,
+}
+
+impl MappingRootUpdate {
+    /// Whether applying this update changes `mapping`.
+    #[must_use]
+    pub fn changes(&self, mapping: &IndexMapping) -> bool {
+        self.dynamic.is_some_and(|v| v != mapping.dynamic)
+            || self
+                .date_detection
+                .is_some_and(|v| v != mapping.date_detection)
+            || self
+                .numeric_detection
+                .is_some_and(|v| v != mapping.numeric_detection)
+            || self
+                .dynamic_date_formats
+                .as_ref()
+                .is_some_and(|v| mapping.dynamic_date_formats.as_ref() != Some(v))
+            || self
+                .dynamic_templates
+                .as_ref()
+                .is_some_and(|v| *v != mapping.dynamic_templates)
+    }
 }
 
 impl PutMappingDelta {
     /// Creates a canonically ordered [`PutMappingDelta`].
     #[must_use]
     pub fn new(index_uuid: IndexUuid, groups: Vec<DocMappingGroup>) -> Self {
-        let mut delta = Self { index_uuid, groups };
+        let mut delta = Self {
+            index_uuid,
+            groups,
+            root: None,
+        };
         delta.canonicalize();
         delta
+    }
+
+    /// Adds changes of the mapping root to this delta.
+    #[must_use]
+    pub fn with_root(mut self, root: MappingRootUpdate) -> Self {
+        self.root = Some(root);
+        self
     }
 
     /// Canonicalizes every group's field ordering and sorts groups deterministically in place.
@@ -1934,6 +2029,8 @@ impl Serialize for PutMappingDelta {
         struct CanonicalPutMappingDelta<'a> {
             index_uuid: IndexUuid,
             groups: Vec<CanonicalGroupRef<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            root: Option<&'a MappingRootUpdate>,
         }
 
         let mut groups: Vec<CanonicalGroupRef<'_>> = self
@@ -1949,6 +2046,7 @@ impl Serialize for PutMappingDelta {
         CanonicalPutMappingDelta {
             index_uuid: self.index_uuid,
             groups,
+            root: self.root.as_ref(),
         }
         .serialize(serializer)
     }
@@ -2633,6 +2731,12 @@ impl ClusterState {
             }
         }
 
+        let root = put
+            .root
+            .as_ref()
+            .filter(|root| root.changes(&existing_meta.mapping));
+        any_mutated |= root.is_some();
+
         if !any_mutated {
             let outcome = ApplyOutcome {
                 state_version: self.state_version,
@@ -2666,11 +2770,22 @@ impl ClusterState {
             settings: existing_meta.settings.clone(),
             mapping: IndexMapping {
                 version: next_mapping_version,
-                dynamic: existing_meta.mapping.dynamic,
-                date_detection: existing_meta.mapping.date_detection,
-                dynamic_date_formats: existing_meta.mapping.dynamic_date_formats.clone(),
-                numeric_detection: existing_meta.mapping.numeric_detection,
-                dynamic_templates: existing_meta.mapping.dynamic_templates.clone(),
+                dynamic: root
+                    .and_then(|r| r.dynamic)
+                    .unwrap_or(existing_meta.mapping.dynamic),
+                date_detection: root
+                    .and_then(|r| r.date_detection)
+                    .unwrap_or(existing_meta.mapping.date_detection),
+                dynamic_date_formats: root
+                    .and_then(|r| r.dynamic_date_formats.clone())
+                    .or_else(|| existing_meta.mapping.dynamic_date_formats.clone()),
+                numeric_detection: root
+                    .and_then(|r| r.numeric_detection)
+                    .unwrap_or(existing_meta.mapping.numeric_detection),
+                dynamic_templates: root
+                    .and_then(|r| r.dynamic_templates.clone())
+                    .unwrap_or_else(|| existing_meta.mapping.dynamic_templates.clone()),
+                source_enabled: existing_meta.mapping.source_enabled,
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),

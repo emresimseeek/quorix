@@ -407,6 +407,20 @@ fn default_qs_opts() -> QueryStringParseOptions {
 }
 
 #[test]
+fn query_string_wildcard_is_lowercased_on_analyzed_fields_only() {
+    let mut opts = default_qs_opts();
+    opts.normalized_fields = vec!["body".to_owned()];
+    match parse_query_string_expr("body:BA*", &opts).expect("parse") {
+        Query::Wildcard(w) => assert_eq!(w.value, "ba*"),
+        other => panic!("expected Wildcard, got {other:?}"),
+    }
+    match parse_query_string_expr("title:BA*", &opts).expect("parse") {
+        Query::Wildcard(w) => assert_eq!(w.value, "BA*"),
+        other => panic!("expected Wildcard, got {other:?}"),
+    }
+}
+
+#[test]
 fn query_string_boolean_groups_and_prefixes() {
     let opts = default_qs_opts();
     let q = parse_query_string_expr("(+alpha -beta) AND (title:rust || body:search)", &opts)

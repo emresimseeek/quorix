@@ -1174,10 +1174,32 @@ impl<F> AdminHttpHandler<F> {
     }
 
     async fn op_indices_get_mapping(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        let expr = ctx.matched.param("index").map(str::to_owned);
+        let mut expr = ctx.matched.param("index").map(str::to_owned);
+        let ignore_unavailable = param_bool(&ctx.query.extra, "ignore_unavailable", false)?;
+        let allow_no_indices = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
+        if ctx.query.extra.get("expand_wildcards").map(String::as_str) == Some("none")
+            && let Some(names) = &expr
+        {
+            // Without wildcard expansion only the concrete names remain.
+            let concrete: Vec<&str> = names
+                .split(',')
+                .filter(|part| !part.contains('*') && *part != "_all")
+                .collect();
+            if concrete.is_empty() {
+                if !allow_no_indices {
+                    return Err(QuorixError::IndexNotFound {
+                        index: names.clone(),
+                        index_uuid: Some("_na_".to_owned()),
+                    });
+                }
+                return Ok(ok_json(StatusCode::OK, b"{}".to_vec()));
+            }
+            expr = Some(concrete.join(","));
+        }
         let engine = Arc::clone(&self.engine);
         let metas = blocking(move || {
-            let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
+            let targets =
+                engine.resolve_indices(expr.as_deref(), ignore_unavailable, allow_no_indices)?;
             targets
                 .into_iter()
                 .map(|name| engine.get_index_metadata(&name))

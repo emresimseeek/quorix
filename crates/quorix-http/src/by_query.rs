@@ -1272,7 +1272,11 @@ fn fetch_page(
         docs.push(SourceDoc {
             index: hit.index.clone(),
             id: hit.id.clone(),
-            source: hit.source.as_ref().map(|b| b.to_vec()),
+            source: if crate::doc_reads::source_hidden(engine, &hit.index) {
+                None
+            } else {
+                hit.source.as_ref().map(|b| b.to_vec())
+            },
             version: entry.as_ref().map(|e| e.version),
             seq_no: entry.as_ref().map(|e| e.seq_no.as_i64()),
             primary_term: entry.as_ref().map(|e| e.primary_term.as_u64()),

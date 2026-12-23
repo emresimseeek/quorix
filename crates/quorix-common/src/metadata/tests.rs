@@ -117,6 +117,7 @@ fn canonical_put_mapping_delta_is_byte_deterministic() {
                 fields: vec![field_a, field_z_rebuilt],
             },
         ],
+        root: None,
     };
 
     let bytes_1 = delta_1.to_canonical_bytes().expect("canonical bytes 1");
