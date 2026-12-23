@@ -268,13 +268,26 @@ impl HttpSecurityState {
             .ok()
             .and_then(|keys| on_behalf_of::verify(&keys, token, &store.cluster_name(), now))
             .ok_or_else(invalid)?;
+        // The token never outlives a change of its user: roles the user lost are dropped and a
+        // deleted internal user is refused.
+        let roles =
+            match crate::security_token_handler::internal_user_roles(store, &verified.subject) {
+                Some(current) => verified
+                    .roles
+                    .iter()
+                    .filter(|role| current.contains(role))
+                    .cloned()
+                    .collect(),
+                None if verified.internal_user => return Err(invalid()),
+                None => verified.roles.clone(),
+            };
         let identity = UserIdentity::new(verified.subject)
             .with_host(client_ip.to_string())
             .with_attribute(
                 on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE,
                 on_behalf_of::AUTHENTICATED_BY_TOKEN,
             );
-        Ok(context_for(store, identity, &verified.roles))
+        Ok(context_for(store, identity, &roles))
     }
 
     fn authenticate_api_key(

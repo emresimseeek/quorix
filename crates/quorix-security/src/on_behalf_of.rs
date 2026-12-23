@@ -24,8 +24,12 @@ pub const AUTHENTICATED_BY_ATTRIBUTE: &str = "authenticated_by";
 /// Value of [`AUTHENTICATED_BY_ATTRIBUTE`] for on-behalf-of tokens.
 pub const AUTHENTICATED_BY_TOKEN: &str = "onbehalfof_jwt";
 
+/// Longest token that is parsed at all.
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
 /// Shortest accepted signing key.
 const MIN_SIGNING_KEY_BYTES: usize = 64;
+const INTERNAL_USER_CLAIM: &str = "internal_user";
 const HKDF_INFO: &[u8] = b"opensearch-obo-jwt-encryption";
 
 /// Why a token cannot be issued or checked with the configured keys.
@@ -131,6 +135,8 @@ pub struct TokenRequest<'a> {
     pub audience: &'a str,
     /// Mapped roles of the user.
     pub roles: &'a [String],
+    /// Whether `subject` is an internal user; the check at use time then needs that user to exist.
+    pub internal_user: bool,
     /// Lifetime in seconds, already limited to [`MAX_DURATION_SECS`].
     pub duration_secs: u64,
     /// Issue time in seconds since the epoch.
@@ -162,6 +168,9 @@ pub fn issue(
         "exp".into(),
         json!(request.now_secs.checked_add(request.duration_secs)?),
     );
+    if request.internal_user {
+        claims.insert(INTERNAL_USER_CLAIM.into(), json!(true));
+    }
     match &keys.encryption {
         Some(key) => {
             let mut sealed = joined.into_bytes();
@@ -196,6 +205,8 @@ pub struct VerifiedToken {
     pub subject: String,
     /// Roles carried by the token.
     pub roles: Vec<String>,
+    /// The subject was an internal user when the token was issued.
+    pub internal_user: bool,
 }
 
 /// Checks signature, validity window, issuer, subject, audience and roles of `token`.
@@ -206,6 +217,9 @@ pub fn verify(
     issuer: &str,
     now_secs: u64,
 ) -> Option<VerifiedToken> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
     let mut parts = token.split('.');
     let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -255,6 +269,7 @@ pub fn verify(
     Some(VerifiedToken {
         subject: subject.to_owned(),
         roles,
+        internal_user: claims.get(INTERNAL_USER_CLAIM) == Some(&Value::Bool(true)),
     })
 }
 

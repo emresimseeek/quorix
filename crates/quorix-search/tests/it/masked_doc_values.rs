@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use quorix_agg::{AggResult, execute_aggs, parse_aggs};
 use quorix_common::{
     FieldId, FieldMaskingRule, MaskingAlgorithm, Principal, SecurityContext, SegmentUlid, Tenant,
 };
@@ -139,4 +140,54 @@ fn masked_numbers_stay_hidden_and_other_fields_unchanged() {
     assert!(restricted.doc_values(AMOUNT, &sec).is_some());
     let email = restricted.doc_values(EMAIL, &sec).expect("masked column");
     assert_eq!(email.doc_terms(0).unwrap(), vec![b"[REDACTED]".to_vec()]);
+}
+
+#[test]
+fn masked_keyword_columns_have_no_dense_dictionary() {
+    let raw = segment();
+    let only_email = Arc::new(
+        SecurityContext::new(Principal::new("u"), Tenant::Global, 1)
+            .with_masking_rule(FieldMaskingRule::new("email", MaskingAlgorithm::Redact)),
+    );
+    let restricted = RestrictedSegment::new(&raw, only_email, None);
+    let sec = SecurityContext::unrestricted();
+    assert_eq!(
+        restricted
+            .doc_values(EMAIL, &sec)
+            .unwrap()
+            .term_count()
+            .unwrap(),
+        None
+    );
+    assert!(
+        restricted
+            .doc_values(CITY, &sec)
+            .unwrap()
+            .term_count()
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn terms_buckets_of_a_masked_field_merge_equal_masked_values() {
+    let raw = segment();
+    let only_email = Arc::new(
+        SecurityContext::new(Principal::new("u"), Tenant::Global, 1)
+            .with_masking_rule(FieldMaskingRule::new("email", MaskingAlgorithm::Redact)),
+    );
+    let segments: Vec<Arc<dyn SegmentReader>> =
+        vec![Arc::new(RestrictedSegment::new(&raw, only_email, None))];
+    let tree = parse_aggs(r#"{"by_email": {"terms": {"field": "email"}}}"#).expect("parse");
+    let sec = SecurityContext::unrestricted();
+    let results = execute_aggs(&tree, &segments, &sec, None).expect("terms");
+    let Some(AggResult::Terms(terms)) = results.get("by_email") else {
+        panic!("terms result expected");
+    };
+    assert_eq!(terms.buckets.len(), 1, "one bucket per masked value");
+    assert_eq!(terms.buckets[0].doc_count, 2);
+    assert_eq!(
+        terms.buckets[0].key.as_filter_string().as_ref(),
+        "[REDACTED]"
+    );
 }

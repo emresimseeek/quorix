@@ -2392,7 +2392,8 @@ impl<'a> ScopedDocValues<'a> {
     /// Returns the raw sorted-keyword dictionary `term_count` only when DLS is inactive.
     pub fn term_count(&self) -> Result<Option<u32>, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
-        Ok((!self.dls_active).then_some(kw.term_count()))
+        // A mask breaks the order of the dictionary and can give two terms one value.
+        Ok((!self.dls_active && self.value_mask.is_none()).then_some(kw.term_count()))
     }
 
     /// Writes all ordinals for `doc_id` into `out` (cleared/empty if excluded).

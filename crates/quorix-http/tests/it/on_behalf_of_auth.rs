@@ -17,6 +17,13 @@ fn clock() -> u64 {
 }
 
 fn gate(section: serde_json::Value) -> (HttpSecurityState, OnBehalfOfKeys) {
+    let (state, keys, _) = gate_with_store(section);
+    (state, keys)
+}
+
+fn gate_with_store(
+    section: serde_json::Value,
+) -> (HttpSecurityState, OnBehalfOfKeys, Arc<SecurityConfigStore>) {
     let store = Arc::new(SecurityConfigStore::new());
     store.set_cluster_name("cluster-a");
     store
@@ -30,9 +37,9 @@ fn gate(section: serde_json::Value) -> (HttpSecurityState, OnBehalfOfKeys) {
         "signing_key": quorix_security::base64_encode(&[7u8; 64]),
     }))
     .unwrap();
-    let mut state = HttpSecurityState::enforced(store);
+    let mut state = HttpSecurityState::enforced(Arc::clone(&store));
     state.set_clock_secs(clock);
-    (state, keys)
+    (state, keys, store)
 }
 
 fn headers(token: &str) -> HeaderMap {
@@ -45,7 +52,17 @@ fn headers(token: &str) -> HeaderMap {
 }
 
 fn token(keys: &OnBehalfOfKeys, now_secs: u64, duration_secs: u64) -> String {
-    let roles = vec!["readall".to_owned()];
+    token_for(keys, &["readall"], false, now_secs, duration_secs)
+}
+
+fn token_for(
+    keys: &OnBehalfOfKeys,
+    roles: &[&str],
+    internal_user: bool,
+    now_secs: u64,
+    duration_secs: u64,
+) -> String {
+    let roles: Vec<String> = roles.iter().map(|role| (*role).to_owned()).collect();
     issue(
         keys,
         &TokenRequest {
@@ -53,6 +70,7 @@ fn token(keys: &OnBehalfOfKeys, now_secs: u64, duration_secs: u64) -> String {
             subject: "alice",
             audience: "self-issued",
             roles: &roles,
+            internal_user,
             duration_secs,
             now_secs,
         },
@@ -113,4 +131,59 @@ async fn expired_unknown_or_disabled_tokens_are_refused() {
             .await
             .is_err()
     );
+}
+
+fn alice(store: &SecurityConfigStore, roles: &[&str]) {
+    store
+        .upsert_resource(
+            "internalusers",
+            "alice",
+            json!({"password": "Str0ng!Passw0rd", "opendistro_security_roles": roles}),
+            "test",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_token_never_outlives_a_change_of_its_user() {
+    let (state, keys, store) = gate_with_store(enabled());
+    alice(&store, &["readall", "logstash"]);
+    let token = token_for(&keys, &["readall", "logstash"], true, 1_000, 300);
+    let roles = |state: &HttpSecurityState| {
+        let state = state.clone();
+        let token = token.clone();
+        async move {
+            state
+                .authenticate_and_authorize(&headers(&token), "security.who_am_i", IP)
+                .await
+                .map(|context| context.principal.roles)
+        }
+    };
+    let both = roles(&state).await.expect("token accepted");
+    assert!(both.contains(&"readall".to_owned()) && both.contains(&"logstash".to_owned()));
+
+    // The user loses a role: the token loses it too.
+    alice(&store, &["readall"]);
+    let fewer = roles(&state).await.expect("token accepted");
+    assert!(fewer.contains(&"readall".to_owned()));
+    assert!(!fewer.contains(&"logstash".to_owned()));
+
+    // The user is deleted: the token is refused.
+    store
+        .delete_resource("internalusers", "alice", "test")
+        .unwrap();
+    assert_eq!(roles(&state).await.expect_err("deleted user").status(), 401);
+}
+
+#[tokio::test]
+async fn a_token_cannot_add_roles_to_an_internal_user() {
+    let (state, keys, store) = gate_with_store(enabled());
+    alice(&store, &["readall"]);
+    // Not marked as an internal user, but the name belongs to one.
+    let token = token_for(&keys, &["readall", "all_access"], false, 1_000, 300);
+    let context = state
+        .authenticate_and_authorize(&headers(&token), "security.who_am_i", IP)
+        .await
+        .expect("token accepted");
+    assert!(!context.principal.roles.contains(&"all_access".to_owned()));
 }

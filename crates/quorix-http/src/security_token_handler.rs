@@ -144,6 +144,10 @@ pub(crate) fn on_behalf_of_response(
             subject: &caller.username,
             audience,
             roles: &roles,
+            internal_user: store
+                .get_raw("internalusers")
+                .get(&caller.username)
+                .is_some(),
             duration_secs,
             now_secs,
         },
@@ -176,31 +180,37 @@ fn requested_duration(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// Roles an internal user has now (assigned and mapped), or `None` when there is no such user.
+pub(crate) fn internal_user_roles(store: &SecurityConfigStore, name: &str) -> Option<Vec<String>> {
+    let users = store.get_raw("internalusers");
+    let user = users.get(name)?;
+    let mut assigned = string_list(user.get("roles"));
+    assigned.extend(string_list(user.get("opendistro_security_roles")));
+    let identity = UserIdentity::new(name.to_owned())
+        .with_backend_roles(string_list(user.get("backend_roles")));
+    Some(store.access_for(identity, &assigned).roles().to_vec())
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Roles of the caller without those a client address would add.
 fn mapped_roles(store: &SecurityConfigStore, caller: &Principal) -> Vec<String> {
-    let users = store.get_raw("internalusers");
-    let list = |value: Option<&Value>| -> Vec<String> {
-        value
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let (assigned, backend_roles) = match users.get(&caller.username) {
-        Some(user) => {
-            let mut assigned = list(user.get("roles"));
-            assigned.extend(list(user.get("opendistro_security_roles")));
-            (assigned, list(user.get("backend_roles")))
-        }
-        None => (caller.roles.clone(), caller.backend_roles.clone()),
-    };
-    let identity = UserIdentity::new(caller.username.clone()).with_backend_roles(backend_roles);
-    store.access_for(identity, &assigned).roles().to_vec()
+    internal_user_roles(store, &caller.username).unwrap_or_else(|| {
+        let identity = UserIdentity::new(caller.username.clone())
+            .with_backend_roles(caller.backend_roles.clone());
+        store.access_for(identity, &caller.roles).roles().to_vec()
+    })
 }
 
 /// `POST .../internalusers/{username}/authtoken`: sets a new password on a service account and

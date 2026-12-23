@@ -111,6 +111,7 @@ fn request<'a>(roles: &'a [String], now_secs: u64, duration_secs: u64) -> TokenR
         subject: "alice",
         audience: "self-issued",
         roles,
+        internal_user: false,
         duration_secs,
         now_secs,
     }
@@ -139,6 +140,7 @@ fn tokens_round_trip_with_and_without_encrypted_roles() {
             VerifiedToken {
                 subject: "alice".to_owned(),
                 roles: vec!["readall".to_owned(), "logstash".to_owned()],
+                internal_user: false,
             }
         );
     }
@@ -217,4 +219,40 @@ fn keys_must_be_usable() {
         &json!({"signing_key": "x", "enabled": false})
     ));
     assert!(!verification_enabled(&json!({"enabled": true})));
+}
+
+#[test]
+fn oversized_tokens_are_not_parsed() {
+    let (keys, token) = token(false);
+    let padded = format!(
+        "{token}{}",
+        "A".repeat(quorix_security::on_behalf_of::MAX_TOKEN_BYTES)
+    );
+    assert!(verify(&keys, &padded, "cluster-a", 1_100).is_none());
+}
+
+#[test]
+fn the_internal_user_mark_is_signed_and_returned() {
+    let keys = OnBehalfOfKeys::from_section(&section(false)).unwrap();
+    let roles = vec!["readall".to_owned()];
+    let mut asked = request(&roles, 1_000, 300);
+    asked.internal_user = true;
+    let token = issue(&keys, &asked, [3u8; 12]).unwrap();
+    assert!(
+        verify(&keys, &token, "cluster-a", 1_100)
+            .unwrap()
+            .internal_user
+    );
+    // Dropping the mark invalidates the signature.
+    let parts: Vec<&str> = token.split('.').collect();
+    let payload = String::from_utf8(quorix_security::base64url_decode(parts[1]).unwrap()).unwrap();
+    let stripped = payload.replace(r#","internal_user":true"#, "");
+    assert_ne!(payload, stripped);
+    let forged = format!(
+        "{}.{}.{}",
+        parts[0],
+        quorix_security::base64url_encode(stripped.as_bytes()),
+        parts[2]
+    );
+    assert!(verify(&keys, &forged, "cluster-a", 1_100).is_none());
 }
