@@ -265,7 +265,10 @@ fn finished_json(task: &crate::by_query::FinishedTask) -> Value {
 }
 
 /// `GET /_tasks/{task_id}`.
-pub(crate) async fn get(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+pub(crate) async fn get(
+    engine: &crate::engine::SingleNodeEngine,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Value> {
     let params = &ctx.query.extra;
     let raw = ctx.matched.param("task_id").unwrap_or_default().to_owned();
     let node = parse_task_id(&raw)?.to_owned();
@@ -284,7 +287,8 @@ pub(crate) async fn get(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         ));
     }
     let kept = |sec: &quorix_common::SecurityContext| -> QuorixResult<Option<Value>> {
-        let Some(task) = finished_task(&raw) else {
+        let Some(task) = finished_task(&raw).or_else(|| crate::tasks_index::load(engine, &raw))
+        else {
             return Ok(None);
         };
         if !task.owner.can_view(sec) {

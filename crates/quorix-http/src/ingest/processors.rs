@@ -295,6 +295,7 @@ pub const SUPPORTED_PROCESSORS: &[&str] = &[
     "acl_routing",
     "temporal_routing",
     "geoip",
+    "user_agent",
 ];
 
 /// Returns `true` for the supported processors.
@@ -494,6 +495,10 @@ fn validate_processor_params(
         }
         "geoip" => {
             crate::ingest::geoip::validate(params)
+                .map_err(|(name, reason)| prop(&name, &reason))?;
+        }
+        "user_agent" => {
+            crate::ingest::user_agent::validate(params)
                 .map_err(|(name, reason)| prop(&name, &reason))?;
         }
         "community_id" => {
@@ -1131,6 +1136,7 @@ fn execute_single_processor(
         "acl_routing" => extra::proc_acl_routing(p, doc),
         "temporal_routing" => extra::proc_temporal_routing(p, doc),
         "geoip" => crate::ingest::geoip::execute(p, doc),
+        "user_agent" => crate::ingest::user_agent::execute(p, doc),
         "json" => proc_json(p, doc),
         "dot_expander" => proc_dot_expander(p, doc),
         "drop" => {

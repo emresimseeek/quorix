@@ -40,7 +40,7 @@ impl TimeValue {
         i64::try_from(millis).unwrap_or(if millis < 0 { i64::MIN } else { i64::MAX })
     }
 
-    fn from_millis(millis: i64) -> Self {
+    pub(crate) fn from_millis(millis: i64) -> Self {
         Self {
             duration: millis,
             unit_nanos: 1_000_000,
@@ -48,7 +48,7 @@ impl TimeValue {
     }
 
     /// `TimeValue#toString`: the largest unit that fits, one fraction digit.
-    fn display(self) -> String {
+    pub(crate) fn display(self) -> String {
         if self.duration < 0 {
             return self.duration.to_string();
         }

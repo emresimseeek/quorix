@@ -629,6 +629,18 @@ pub enum QuorixError {
         /// Determinization failure explanation.
         reason: String,
     },
+    /// A failure that comes with its own type and status, such as the answer of a remote
+    /// cluster or a wrapped parse error.
+    Typed {
+        /// HTTP status.
+        status: u16,
+        /// OpenSearch exception type.
+        error_type: String,
+        /// What is wrong.
+        reason: String,
+        /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
     /// A failure while a shard ran a search request. It becomes a failed shard in
     /// `_shards.failures`, or `search_phase_execution_exception` when no shard can answer.
     ShardFailed {
@@ -718,6 +730,7 @@ impl QuorixError {
                 | ReplicationFault::RecoveryBufferFull => 500,
             },
             Self::ShardFailed { failure, .. } => failure.cause.status_code(),
+            Self::Typed { status, .. } => *status,
             Self::QueryShard { .. } => 400,
             Self::SearchPhase { failures, .. } => phase_status(failures),
             Self::CircuitBreaking { .. } | Self::RejectedExecution { .. } => 429,
@@ -776,6 +789,7 @@ impl QuorixError {
             Self::UnsupportedOperation { .. } => "unsupported_operation_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
+            Self::Typed { .. } => "exception",
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
             Self::TooComplexToDeterminize { .. } => "too_complex_to_determinize_exception",
             Self::StaleWriteIndex { .. } => "stale_write_index_exception",
@@ -819,6 +833,7 @@ impl QuorixError {
             | Self::IllegalState { reason }
             | Self::UnsupportedOperation { reason }
             | Self::Replication { reason, .. }
+            | Self::Typed { reason, .. }
             | Self::TaskCancelled { reason }
             | Self::Timeout { reason }
             | Self::AggregationExecution { reason }
@@ -971,6 +986,14 @@ impl QuorixError {
             | Self::Timeout { .. }
             | Self::AggregationExecution { .. }
             | Self::TooComplexToDeterminize { .. } => {}
+            Self::Typed {
+                error_type,
+                caused_by,
+                ..
+            } => {
+                error_type.clone_into(&mut root_cause.error_type);
+                outer_cause = caused_by.clone();
+            }
             Self::Parsing {
                 line,
                 col,

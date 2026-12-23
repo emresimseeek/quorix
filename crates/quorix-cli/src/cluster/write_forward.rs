@@ -108,6 +108,7 @@ pub fn options_of(request: &WriteOpsRequest, kind: WriteKind) -> QuorixResult<Wr
         pipeline: None,
         user: None,
         wait_for_active_shards: request.wait_for_active_shards.clone(),
+        ..Default::default()
     })
 }
 

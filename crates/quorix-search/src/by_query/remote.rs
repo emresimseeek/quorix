@@ -528,7 +528,8 @@ fn remote_http_status_error(status: u16, body: &[u8]) -> QuorixError {
     }
 }
 
-fn parse_http_response(raw: &[u8], authority: &str) -> QuorixResult<(u16, Vec<u8>)> {
+/// Splits a complete HTTP/1.1 response into its status and its decoded body.
+pub fn parse_http_response(raw: &[u8], authority: &str) -> QuorixResult<(u16, Vec<u8>)> {
     let Some(header_end) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(QuorixError::Internal {
             reason: format!(

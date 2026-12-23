@@ -209,7 +209,7 @@ impl SingleNodeEngine {
         opts: &WriteOptions,
     ) -> QuorixResult<()> {
         let Some(hook) = self.replication_hook.get() else {
-            return Ok(());
+            return self.check_local_active_copies(batch, shard, opts);
         };
         if batch.permits.contains_key(&shard.name) {
             return Ok(());
@@ -237,6 +237,50 @@ impl SingleNodeEngine {
         self.raise_shard_term(shard, permit.term)?;
         batch.permits.insert(shard.name.clone(), permit);
         Ok(())
+    }
+
+    /// `wait_for_active_shards` on a node that has no other copy: only the primary is active, so
+    /// a value above one waits for the timeout of the request and then fails, as OpenSearch does
+    /// when the copies stay unassigned. The answer is kept per index for the rest of the batch.
+    fn check_local_active_copies(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        opts: &WriteOptions,
+    ) -> QuorixResult<()> {
+        if let Some(done) = batch.active_checks.get(&shard.name) {
+            return done.clone();
+        }
+        let (replicas, setting) = {
+            let guard = Self::lock(shard);
+            let extra = &guard.metadata.settings.extra;
+            (
+                u64::from(guard.metadata.settings.number_of_replicas),
+                extra
+                    .get("index.write.wait_for_active_shards")
+                    .or_else(|| extra.get("write.wait_for_active_shards"))
+                    .cloned(),
+            )
+        };
+        let request = opts
+            .wait_for_active_shards
+            .as_deref()
+            .or(batch.wait_for_active_shards.as_deref());
+        let timeout = opts
+            .write_timeout
+            .or(batch.write_timeout)
+            .unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT);
+        let result = crate::active_shards::wait_for_local_copies(
+            &shard.name,
+            request,
+            setting.as_deref(),
+            replicas,
+            timeout,
+        );
+        batch
+            .active_checks
+            .insert(shard.name.clone(), result.clone());
+        result
     }
 
     /// Notes an index or create operation of the primary: its WAL record when the `_bulk`

@@ -137,6 +137,7 @@ fn main() -> ExitCode {
                     std::path::Path::to_path_buf,
                 );
             quorix_http::ingest::geoip::set_database_dir(config_dir.join("ingest-geoip"));
+            quorix_http::ingest::user_agent::set_config_dir(config_dir.join("ingest-user-agent"));
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)

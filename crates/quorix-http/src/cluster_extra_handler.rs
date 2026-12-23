@@ -852,9 +852,13 @@ fn op_reload_secure_settings(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let trimmed = ctx.effective_body.trim_ascii();
+    // The keystore of a node has no password: a non-empty one cannot open it.
+    let mut wrong_password = false;
     if !trimmed.is_empty() {
         let mut pool = DocArenaPool::new();
-        let _doc = parse_document_dedup(trimmed, &mut pool)?;
+        let doc = parse_document_dedup(trimmed, &mut pool)?;
+        wrong_password =
+            arena_string(&doc.root, "secure_settings_password").is_some_and(|p| !p.is_empty());
     }
     let node_filter = ctx.matched.param("node_id");
     let nodes = crate::cluster_view::ClusterView::of(engine).resolve_nodes(node_filter);
@@ -874,6 +878,11 @@ fn op_reload_secure_settings(
         write_key(&mut out, node.id.as_str());
         out.extend_from_slice(b"{\"name\":");
         write_json_str(&mut out, &node.name);
+        if wrong_password {
+            out.extend_from_slice(
+                b",\"reload_exception\":{\"type\":\"security_exception\",\"reason\":\"Provided keystore password was incorrect\",\"caused_by\":{\"type\":\"i_o_exception\",\"reason\":\"javax.crypto.AEADBadTagException: Tag mismatch\",\"caused_by\":{\"type\":\"a_e_a_d_bad_tag_exception\",\"reason\":\"Tag mismatch\"}}}",
+            );
+        }
         out.push(b'}');
     }
     out.extend_from_slice(b"}}");

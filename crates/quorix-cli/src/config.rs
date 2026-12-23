@@ -439,6 +439,8 @@ pub struct NodeConfig {
     pub path_repo: Option<PathBuf>,
     /// Patterns of `repositories.url.allowed_urls`.
     pub repo_allowed_urls: Vec<String>,
+    /// Patterns of `reindex.remote.allowlist` (`host:port`, `*` matches any run of characters).
+    pub reindex_remote_allowlist: Vec<String>,
     /// Workload memory budget profile (`node.memory.profile`).
     pub memory_profile: MemoryProfile,
     /// Optional explicit memory ceiling override (`quorix.memory.limit`).
@@ -513,6 +515,7 @@ impl Default for NodeConfig {
             path_logs: None,
             path_repo: None,
             repo_allowed_urls: Vec::new(),
+            reindex_remote_allowlist: Vec::new(),
             memory_profile: MemoryProfile::Balanced,
             memory_limit_bytes: None,
             index_buffer_size: None,
@@ -1452,15 +1455,29 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             cfg.path_repo = value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
         }
         "repositories.url.allowed_urls" => {
-            cfg.repo_allowed_urls = match value.as_str() {
-                Some(s) => s
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-                None => Vec::new(),
-            };
+            cfg.repo_allowed_urls = value
+                .into_list()
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        "reindex.remote.allowlist" => {
+            let patterns: Vec<String> = value
+                .into_list()
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if patterns.iter().any(|p| p.chars().all(|c| c == '*')) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Refusing to start because allowlist [{}] accepts all addresses. This would allow users to reindex-from-remote any URL they like effectively having OpenSearch make HTTP GETs for them.",
+                        patterns.join(", ")
+                    ),
+                });
+            }
+            cfg.reindex_remote_allowlist = patterns;
         }
         "node.memory.profile" => {
             let s = value.as_str().unwrap_or_default();
@@ -1585,6 +1602,7 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         "path.logs",
         "path.repo",
         "repositories.url.allowed_urls",
+        "reindex.remote.allowlist",
         "node.memory.profile",
         "quorix.memory.limit",
         "indices.memory.index_buffer_size",

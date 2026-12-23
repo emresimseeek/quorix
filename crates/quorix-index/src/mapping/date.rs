@@ -92,6 +92,8 @@ pub fn is_default_dynamic_date(input: &str) -> Option<i64> {
         return None;
     }
     match bytes[4] {
+        // `strict_date_optional_time` needs a `T` between the date and the time.
+        b'-' if bytes.get(10) == Some(&b' ') => None,
         b'-' => parse_strict_date_optional_time(input),
         b'/' => parse_slash_date(input),
         _ => None,
@@ -792,10 +794,8 @@ mod tests {
             is_default_dynamic_date("2024-01-01T12:30Z"),
             Some(1_704_112_200_000)
         );
-        assert_eq!(
-            is_default_dynamic_date("2024-01-01 12:30:45Z"),
-            Some(1_704_112_245_000)
-        );
+        assert_eq!(is_default_dynamic_date("2024-01-01 12:30:45Z"), None);
+        assert_eq!(is_default_dynamic_date("2018-01-06 16:56:14.295748"), None);
         assert_eq!(
             is_default_dynamic_date("1970-01-01T00:00:01.5Z"),
             Some(1_500)

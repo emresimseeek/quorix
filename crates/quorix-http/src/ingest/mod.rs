@@ -15,6 +15,7 @@ pub mod hash;
 pub mod mmdb;
 pub mod node_info;
 pub mod processors;
+pub mod user_agent;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

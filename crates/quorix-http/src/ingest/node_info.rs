@@ -5,12 +5,13 @@
 use crate::json_out::{write_json_str, write_key, write_u64};
 
 /// Modules whose behaviour the node provides.
-const MODULES: [&str; 11] = [
+const MODULES: [&str; 12] = [
     "aggs-matrix-stats",
     "analysis-common",
     "geo",
     "ingest-common",
     "ingest-geoip",
+    "ingest-user-agent",
     "lang-expression",
     "lang-mustache",
     "lang-painless",
