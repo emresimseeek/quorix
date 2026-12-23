@@ -60,6 +60,8 @@ struct QueryPhase {
     total_hits: TotalHits,
     max_score: Option<f32>,
     explain_plan: Option<Arc<PreparedShardPlan>>,
+    /// A segment stopped at the deadline of the request; the candidates are the partial result.
+    timed_out: bool,
 }
 
 /// Best score first; equal scores keep the segment and document order.
@@ -543,7 +545,13 @@ impl LocalSearchCoordinator {
             });
         };
         let eff_cancel = effective_cancel(cancel, request.timeout);
-        eff_cancel.check()?;
+        if let Err(err) = eff_cancel.check() {
+            return if is_timeout(&err) {
+                Ok(timed_out_response(start))
+            } else {
+                Err(err)
+            };
+        }
 
         // Validate pagination window (`from + size <= max_result_window`).
         let k = request.from.saturating_add(request.size);
@@ -614,7 +622,7 @@ impl LocalSearchCoordinator {
             merge_query_phases(merged, request, force_shard_doc)
         };
 
-        eff_cancel.check()?;
+        check_not_cancelled(&eff_cancel)?;
         if request.collapse.is_some() {
             // The same value can be the best of a group in several indices.
             phase.winners = keep_first_of_group(
@@ -689,7 +697,7 @@ impl LocalSearchCoordinator {
 
         Ok(SearchResponse {
             took_ms: start.elapsed().as_millis() as u64,
-            timed_out: false,
+            timed_out: phase.timed_out,
             total_hits: phase.total_hits,
             max_score,
             hits,
@@ -773,7 +781,22 @@ impl LocalSearchCoordinator {
             opts.cancel = Some(eff_cancel);
             opts.stats_segments = stats_segments;
 
-            let res = execute_top_k_on_shard(active_query, &seg_refs, opts)?;
+            let res = match execute_top_k_on_shard(active_query, &seg_refs, opts) {
+                Ok(res) => res,
+                Err(err) if is_timeout(&err) => {
+                    return Ok(QueryPhase {
+                        winners: Vec::new(),
+                        total_hits: TotalHits {
+                            value: 0,
+                            relation: TotalHitsRelation::Eq,
+                        },
+                        max_score: None,
+                        explain_plan: None,
+                        timed_out: true,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
             let winners: Vec<SortCandidate> = res
                 .hits
                 .into_iter()
@@ -793,6 +816,7 @@ impl LocalSearchCoordinator {
                 total_hits: res.total_hits,
                 max_score: res.max_score,
                 explain_plan: None,
+                timed_out: false,
             }
         } else {
             // Concurrent Multi-Segment Path: prepare once, fan out per segment on PoolKind::Search.
@@ -843,10 +867,11 @@ impl LocalSearchCoordinator {
                 ))
             });
 
+            let mut timed_out = false;
             let per_seg_results = if segments.len() <= 1 {
                 let mut out = Vec::with_capacity(segments.len());
                 for (seg_idx, seg) in segments.iter().enumerate() {
-                    out.push(eval_single_segment_sorted(
+                    let result = eval_single_segment_sorted(
                         seg_idx,
                         offsets[seg_idx],
                         seg.as_ref(),
@@ -863,7 +888,15 @@ impl LocalSearchCoordinator {
                         sec,
                         analyzers,
                         eff_cancel,
-                    )?);
+                    );
+                    match result {
+                        Ok(seg_res) => out.push(seg_res),
+                        Err(err) if is_timeout(&err) => {
+                            timed_out = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 out
             } else if total_docs >= PARALLEL_MIN_SEGMENT_DOCS
@@ -892,7 +925,11 @@ impl LocalSearchCoordinator {
                 });
                 let mut collected = Vec::with_capacity(segments.len());
                 for result in results {
-                    collected.push(result?);
+                    match result {
+                        Ok(seg_res) => collected.push(seg_res),
+                        Err(err) if is_timeout(&err) => timed_out = true,
+                        Err(err) => return Err(err),
+                    }
                 }
                 collected
             } else {
@@ -948,6 +985,7 @@ impl LocalSearchCoordinator {
                 for h in handles {
                     match h.wait() {
                         Ok(Ok(seg_res)) => collected.push(seg_res),
+                        Ok(Err(e)) if is_timeout(&e) => timed_out = true,
                         Ok(Err(e)) => {
                             eff_cancel.cancel();
                             if first_err.is_none() {
@@ -968,7 +1006,7 @@ impl LocalSearchCoordinator {
                 collected
             };
 
-            eff_cancel.check()?;
+            check_not_cancelled(eff_cancel)?;
 
             // Merge per-segment bounded Top-K heaps into global Top-K.
             let mut total_matched = 0_u64;
@@ -1034,6 +1072,7 @@ impl LocalSearchCoordinator {
                 total_hits,
                 max_score: global_max_score,
                 explain_plan: request.explain.then_some(plan),
+                timed_out,
             }
         };
         self.apply_rescore(&mut phase, segments, request, analyzers, sec, eff_cancel)?;
@@ -1396,6 +1435,7 @@ impl LocalSearchCoordinator {
             total_hits,
             max_score: raw_max_score,
             explain_plans,
+            timed_out: false,
         })
     }
 }
@@ -1714,6 +1754,7 @@ struct MergedPhase {
     total_hits: TotalHits,
     max_score: Option<f32>,
     explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
+    timed_out: bool,
 }
 
 fn merge_query_phases(
@@ -1733,6 +1774,7 @@ fn merge_query_phases(
             total_hits: phase.total_hits,
             max_score: phase.max_score,
             explain_plans,
+            timed_out: phase.timed_out,
         };
     }
     let total_hits = sum_total_hits(
@@ -1743,6 +1785,7 @@ fn merge_query_phases(
         .iter()
         .filter_map(|p| p.max_score)
         .reduce(|a, b| if b > a { b } else { a });
+    let timed_out = phases.iter().any(|p| p.timed_out);
     let mut winners: Vec<SortCandidate> = phases.into_iter().flat_map(|p| p.winners).collect();
     if request.rescore.is_empty() && !(request.sort.is_empty() && !force_shard_doc) {
         let sort_specs = if force_shard_doc {
@@ -1759,6 +1802,7 @@ fn merge_query_phases(
         total_hits,
         max_score,
         explain_plans,
+        timed_out,
     }
 }
 
@@ -2899,11 +2943,43 @@ fn push_bounded<'a>(
     }
 }
 
+/// OpenSearch compares the deadline of a search with a cached clock that advances in steps of
+/// 200 ms, so a shorter timeout never ends a search that is done within that step.
+const TIMEOUT_CLOCK_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Whether `err` is the deadline of the request, which ends a search with a partial result.
+fn is_timeout(err: &QuorixError) -> bool {
+    matches!(err, QuorixError::Timeout { .. })
+}
+
+/// Fails for a cancelled search; an expired deadline is no failure after the segments ran.
+fn check_not_cancelled(token: &CancellationToken) -> QuorixResult<()> {
+    if token.is_cancelled() {
+        token.check()?;
+    }
+    Ok(())
+}
+
+/// The answer of a search whose deadline had passed before it started.
+fn timed_out_response(start: Instant) -> SearchResponse {
+    SearchResponse {
+        took_ms: start.elapsed().as_millis() as u64,
+        timed_out: true,
+        total_hits: TotalHits {
+            value: 0,
+            relation: TotalHitsRelation::Eq,
+        },
+        max_score: None,
+        hits: Vec::new(),
+        rag_answer: None,
+    }
+}
+
 fn effective_cancel(
     cancel: CancellationToken,
     timeout: Option<std::time::Duration>,
 ) -> CancellationToken {
-    match timeout {
+    match timeout.map(|dur| dur.max(TIMEOUT_CLOCK_STEP)) {
         Some(dur) => {
             if let Some(deadline) = Instant::now().checked_add(dur) {
                 cancel.child_with_deadline(deadline)

@@ -4379,6 +4379,7 @@ impl<'de> QueryParser<'de> {
                 }
                 "lenient" => {
                     q.lenient = self.parse_bool_literal("query_string lenient")?;
+                    q.lenient_set = true;
                 }
                 "max_determinized_states" => {
                     q.max_determinized_states =

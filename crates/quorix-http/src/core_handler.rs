@@ -1527,6 +1527,7 @@ pub(crate) fn apply_index_limits(
         if let Some(aggs) = &parsed.aggs {
             crate::search_limits::check_expensive_aggs(aggs, &string_field)?;
         }
+        crate::search_limits::forbid_expensive_query_strings(&mut request.query);
     }
     if request.timeout.is_none() {
         request.timeout = engine.default_search_timeout();
