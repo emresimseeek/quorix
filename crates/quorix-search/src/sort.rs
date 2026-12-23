@@ -771,27 +771,65 @@ fn shortest_f32_as_f64(v: f64) -> f64 {
     f.to_string().parse::<f64>().unwrap_or(v)
 }
 
+/// Applies `numeric_type` of a sort clause to a present value; false when the value is left as
+/// it is. Floating point values become whole numbers, whole numbers become doubles, and dates
+/// change their resolution.
+fn convert_numeric_type(
+    field_type: &str,
+    kind: &str,
+    spec: &SortSpec,
+    key: &mut SortValue,
+) -> bool {
+    const NANOS_PER_MILLI: i64 = 1_000_000;
+    let floating = matches!(
+        field_type,
+        "scaled_float" | "float" | "half_float" | "double"
+    );
+    let decoded = match (&*key, spec.scaled_float_factor) {
+        (SortValue::I64(scaled), Some(factor)) if field_type == "scaled_float" => {
+            Some(quorix_index::decode_scaled_float(*scaled, factor))
+        }
+        (SortValue::F64(value), _) if floating => Some(*value),
+        _ => None,
+    };
+    let converted = match (kind, field_type) {
+        ("long" | "date" | "date_nanos", _) if floating => {
+            decoded.map(|value| SortValue::I64(value as i64))
+        }
+        ("double", "date_nanos") => match key {
+            SortValue::I64(v) => Some(SortValue::F64((*v / NANOS_PER_MILLI) as f64)),
+            _ => None,
+        },
+        ("double", "long" | "integer" | "short" | "byte" | "date") => match key {
+            SortValue::I64(v) => Some(SortValue::F64(*v as f64)),
+            _ => None,
+        },
+        ("date_nanos", "date") => match key {
+            SortValue::I64(v) => Some(SortValue::I64(v.saturating_mul(NANOS_PER_MILLI))),
+            _ => None,
+        },
+        ("date", "date_nanos") => match key {
+            SortValue::I64(v) => Some(SortValue::I64(v.div_euclid(NANOS_PER_MILLI))),
+            _ => None,
+        },
+        _ => None,
+    };
+    match converted {
+        Some(value) => {
+            *key = value;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Renders a present sort value of a mapped numeric field the way OpenSearch does: 32-bit
 /// precision for `float` / `half_float`, and the decoded double for `scaled_float`.
 fn render_present_sort_value(field_type: &str, spec: &SortSpec, key: &mut SortValue) {
-    // `numeric_type: long` reads the values of a floating point field as whole numbers.
-    if spec.numeric_type.as_deref() == Some("long")
-        && matches!(
-            field_type,
-            "scaled_float" | "float" | "half_float" | "double"
-        )
+    if let Some(kind) = spec.numeric_type.as_deref()
+        && convert_numeric_type(field_type, kind, spec, key)
     {
-        let decoded = match (&*key, spec.scaled_float_factor) {
-            (SortValue::I64(scaled), Some(factor)) if field_type == "scaled_float" => {
-                Some(quorix_index::decode_scaled_float(*scaled, factor))
-            }
-            (SortValue::F64(value), _) => Some(*value),
-            _ => None,
-        };
-        if let Some(value) = decoded {
-            *key = SortValue::I64(value as i64);
-            return;
-        }
+        return;
     }
     match (field_type, &*key) {
         ("float" | "half_float", SortValue::F64(v)) => {
@@ -1500,6 +1538,21 @@ pub(crate) fn wildcard_field_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod reduce_tests {
     use super::*;
+
+    #[test]
+    fn numeric_type_changes_the_unit_of_a_value() {
+        let spec = SortSpec::new(SortField::Field("f".to_owned()));
+        let mut key = SortValue::F64(-2.9);
+        assert!(convert_numeric_type("double", "long", &spec, &mut key));
+        assert_eq!(key, SortValue::I64(-2));
+        let mut key = SortValue::I64(5);
+        assert!(convert_numeric_type("long", "double", &spec, &mut key));
+        assert_eq!(key, SortValue::F64(5.0));
+        let mut key = SortValue::I64(1_500);
+        assert!(convert_numeric_type("date", "date_nanos", &spec, &mut key));
+        assert_eq!(key, SortValue::I64(1_500_000_000));
+        assert!(!convert_numeric_type("keyword", "long", &spec, &mut key));
+    }
 
     #[test]
     fn integer_modes_follow_opensearch() {
