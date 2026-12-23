@@ -376,3 +376,54 @@ async fn parents_and_children_written_and_refreshed_one_by_one_still_join() {
     assert_eq!(value["_routing"], "q2");
     node.shutdown().await;
 }
+
+/// The names `jan` and `jc0` have the same Java string hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_over_several_indices_joins_each_index_on_its_own() {
+    let node = node().await;
+    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{
+"j":{"type":"join","relations":{"q":"a"}},"t":{"type":"text"}}}}"#;
+    for index in ["jan", "jc0", "jplain"] {
+        let (status, _) = node.call("PUT", &format!("/{index}"), mapping).await;
+        assert_eq!(status, StatusCode::OK, "{index}");
+    }
+    let parent = r#"{"j":"q","t":"red"}"#;
+    let child = |parent: &str| format!(r#"{{"j":{{"name":"a","parent":"{parent}"}},"t":"red"}}"#);
+    let docs = [
+        ("jan", "q1", parent.to_owned()),
+        ("jan", "q2", parent.to_owned()),
+        ("jan", "a2", child("q2")),
+        ("jc0", "a1", child("q1")),
+        ("jplain", "p1", r#"{"t":"red"}"#.to_owned()),
+    ];
+    for (index, id, doc) in &docs {
+        let path = format!("/{index}/_doc/{id}?routing=r&refresh=true");
+        let (status, _) = node.call("PUT", &path, doc).await;
+        assert!(status.is_success(), "{index}/{id}");
+    }
+    let cases = [
+        (
+            r#"{"query":{"has_child":{"type":"a","query":{"match_all":{}}}}}"#,
+            vec!["jan/q2"],
+        ),
+        (
+            r#"{"query":{"has_parent":{"parent_type":"q","query":{"match_all":{}}}}}"#,
+            vec!["jan/a2"],
+        ),
+    ];
+    for (body, expected) in cases {
+        let (_, value) = node.call("POST", "/jan,jc0,jplain/_search", body).await;
+        let found: Vec<String> = value["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| {
+                let part = |key: &str| h[key].as_str().expect("text").to_owned();
+                format!("{}/{}", part("_index"), part("_id"))
+            })
+            .collect();
+        assert_eq!(found, expected, "{body}");
+        assert_eq!(value["_shards"]["failed"], 0, "{body}");
+    }
+    node.shutdown().await;
+}

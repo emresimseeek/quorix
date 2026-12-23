@@ -8,17 +8,30 @@ use super::*;
 use crate::dsl::ResolvedJoin;
 
 /// The segments of each index among `segments`, as positions in `segments`; an index is told by
-/// the salt its readers carry.
+/// the number its readers carry.
 fn index_groups(segments: &[&dyn SegmentReader]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<(i32, Vec<usize>)> = Vec::new();
+    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
     for (pos, segment) in segments.iter().enumerate() {
-        let salt = segment.random_score_salt();
-        match groups.iter_mut().find(|(s, _)| *s == salt) {
+        let token = segment.index_token();
+        match groups.iter_mut().find(|(t, _)| *t == token) {
             Some((_, members)) => members.push(pos),
-            None => groups.push((salt, vec![pos])),
+            None => groups.push((token, vec![pos])),
         }
     }
     groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The key of a segment in [`ResolvedJoin::per_segment`]. A copied index can hold segments with the
+/// ids of the original.
+fn segment_key(segment: &dyn SegmentReader) -> (u64, quorix_common::SegmentUlid) {
+    (segment.index_token(), segment.segment_ulid())
+}
+
+/// `true` when a segment of `group` holds a join field.
+fn has_join_data(segments: &[&dyn SegmentReader], group: &[usize], sec: &SecurityContext) -> bool {
+    group
+        .iter()
+        .any(|&pos| resolve_join_field(segments[pos], sec).is_some())
 }
 
 /// The matches of `query` in each segment of `group` (by position in the group), scored with the
@@ -225,10 +238,16 @@ pub(crate) fn resolve_has_child(
         return Ok(());
     }
     let mut resolved = ResolvedJoin::default();
+    // An index without join documents has no matches and must not keep the others from theirs.
+    let mut found = false;
     for group in index_groups(segments) {
         let Some(matches) = has_child_across(q, segments, &group, sec, analyzers, bm25)? else {
-            return Ok(());
+            if has_join_data(segments, &group, sec) {
+                return Ok(());
+            }
+            continue;
         };
+        found = true;
         for m in matches {
             let scores: Vec<(u32, f32)> = m.children.iter().map(|((_, d), s)| (*d, *s)).collect();
             let score = if matches!(q.score_mode, NestedScoreMode::None) {
@@ -238,12 +257,14 @@ pub(crate) fn resolve_has_child(
             };
             resolved
                 .per_segment
-                .entry(segments[group[m.parent.0]].segment_ulid())
+                .entry(segment_key(segments[group[m.parent.0]]))
                 .or_default()
                 .push((m.parent.1, score));
         }
     }
-    q.resolved = Some(Arc::new(resolved));
+    if found {
+        q.resolved = Some(Arc::new(resolved));
+    }
     Ok(())
 }
 
@@ -259,19 +280,27 @@ pub(crate) fn resolve_has_parent(
         return Ok(());
     }
     let mut resolved = ResolvedJoin::default();
+    // An index without join documents has no matches and must not keep the others from theirs.
+    let mut found = false;
     for group in index_groups(segments) {
         let Some(matches) = has_parent_across(q, segments, &group, sec, analyzers, bm25)? else {
-            return Ok(());
+            if has_join_data(segments, &group, sec) {
+                return Ok(());
+            }
+            continue;
         };
+        found = true;
         for m in matches {
             resolved
                 .per_segment
-                .entry(segments[group[m.child.0]].segment_ulid())
+                .entry(segment_key(segments[group[m.child.0]]))
                 .or_default()
                 .push((m.child.1, m.parent_score));
         }
     }
-    q.resolved = Some(Arc::new(resolved));
+    if found {
+        q.resolved = Some(Arc::new(resolved));
+    }
     Ok(())
 }
 
@@ -284,7 +313,7 @@ pub(crate) fn resolved_in_window<'a>(
     let end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     let docs = resolved
         .per_segment
-        .get(&segment.segment_ulid())
+        .get(&segment_key(segment))
         .map_or(&[][..], Vec::as_slice);
     docs.iter()
         .copied()

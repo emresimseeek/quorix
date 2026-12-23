@@ -771,11 +771,15 @@ pub(crate) struct PublishedReaders {
     constant_keywords: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
     /// `random_score` salt of the shard, applied to every reader published here.
     random_score_salt: std::sync::atomic::AtomicI32,
+    /// Number of this open index, applied to every reader published here.
+    index_token: u64,
 }
 
 impl PublishedReaders {
     fn new() -> Self {
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            index_token: NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             readers: quorix_index::arc_swap::ArcSwap::from_pointee(Vec::new()),
             scaled_fields: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             field_aliases: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
@@ -854,6 +858,7 @@ impl PublishedReaders {
             .load(std::sync::atomic::Ordering::Relaxed);
         for reader in &readers {
             reader.set_random_score_salt(salt);
+            reader.set_index_token(self.index_token);
             reader.set_scaled_fields(&factors);
             reader.set_field_aliases(&aliases);
             reader.set_date_formats(&formats);

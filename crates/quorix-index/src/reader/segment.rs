@@ -130,6 +130,12 @@ pub trait SegmentReader: Send + Sync {
         0
     }
 
+    /// Number of the index copy this segment is read from, different for every open index of the
+    /// process; `0` when unknown. Segments with the same number belong to the same index.
+    fn index_token(&self) -> u64 {
+        0
+    }
+
     /// Doc Values view for aggregations: a `date_nanos` column reads as epoch milliseconds
     /// (OpenSearch aggregates `date_nanos` at millisecond resolution); every other column is
     /// [`Self::doc_values`].
@@ -991,6 +997,8 @@ struct QsegSegmentInner {
     constant_keywords: crate::arc_swap::ArcSwap<std::collections::BTreeMap<String, String>>,
     /// Shard salt mixed into `random_score` seeds.
     random_score_salt: std::sync::atomic::AtomicI32,
+    /// Number of the open index this reader belongs to.
+    index_token: std::sync::atomic::AtomicU64,
     bkd_fields: BTreeSet<u32>,
     bkd_nd_fields: BTreeSet<u32>,
     norms_decoded: Option<Arc<[u8]>>,
@@ -1271,6 +1279,7 @@ impl QsegSegmentInner {
                 std::collections::BTreeMap::new(),
             ),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
+            index_token: std::sync::atomic::AtomicU64::new(0),
             bkd_fields,
             bkd_nd_fields,
             norms_decoded,
@@ -1509,6 +1518,14 @@ impl QsegSegmentReader {
         self.inner
             .random_score_salt
             .store(salt, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the number of the open index this reader belongs to. Shared by all clones of this
+    /// reader.
+    pub fn set_index_token(&self, token: u64) {
+        self.inner
+            .index_token
+            .store(token, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Declares the explicit `format` of the mapping's `date` fields (`field path -> format`),
@@ -1951,6 +1968,12 @@ impl SegmentReader for QsegSegmentReader {
     fn random_score_salt(&self) -> i32 {
         self.inner
             .random_score_salt
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn index_token(&self) -> u64 {
+        self.inner
+            .index_token
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

@@ -1057,84 +1057,57 @@ fn has_child_match_groups(
 ) -> QuorixResult<ParentChildGroups> {
     let join_state = load_join_state(segment, sec)?;
     let bj = segment.block_join(sec);
-    let has_join_field = join_state.join_field.is_some();
-    if !has_join_field && bj.is_none() {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "failed to find join child type [{}]: no join field or block-join metadata",
-                q.type_name
-            ),
-        });
+    // The mapping has been checked before the search runs: a segment without a visible join field
+    // has no match. Its blocks, if any, hold nested documents.
+    if join_state.join_field.is_none() {
+        return Ok(Vec::new());
     }
     let live = segment.effective_live_docs(sec);
     let inner = eval_inner_query(segment, &q.query, sec, analyzers, bm25, stats)?;
     let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
 
-    if has_join_field {
-        for (child_doc, score) in inner {
-            if !live.is_live(child_doc) {
-                continue;
-            }
-            let Some(raw) = join_state.values.get(&child_doc) else {
-                continue;
-            };
-            let Some(JoinFieldValue::Child {
-                relation,
-                parent_id,
-            }) = parse_join_field_value(raw)
-            else {
-                continue;
-            };
-            if relation != q.type_name {
-                continue;
-            }
-            let parent_doc = if let Some(seg_bj) = &bj
-                && let Some(pb) = seg_bj.parent_bitset(0)
-                && let Some(p) = pb.next_set_bit(child_doc)
-                && p != child_doc
-            {
-                p
-            } else if let Some(p) = id_lookup(segment, sec, parent_id) {
-                p
-            } else {
-                continue;
-            };
-            if parent_doc == child_doc || !live.is_live(parent_doc) {
-                continue;
-            }
-            if !is_relation_of(
-                &join_state,
-                parent_doc,
-                join_state.parent_relation.get(&child_doc),
-            ) {
-                continue;
-            }
-            groups
-                .entry(parent_doc)
-                .or_default()
-                .push((child_doc, score));
+    for (child_doc, score) in inner {
+        if !live.is_live(child_doc) {
+            continue;
         }
-    } else if let Some(seg_bj) = &bj
-        && let Some(pb) = seg_bj.parent_bitset(0)
-    {
-        for (child_doc, score) in inner {
-            if !live.is_live(child_doc) {
-                continue;
-            }
-            let Some(parent_doc) = pb.next_set_bit(child_doc) else {
-                continue;
-            };
-            if parent_doc == child_doc || !live.is_live(parent_doc) {
-                continue;
-            }
-            groups
-                .entry(parent_doc)
-                .or_default()
-                .push((child_doc, score));
+        let Some(raw) = join_state.values.get(&child_doc) else {
+            continue;
+        };
+        let Some(JoinFieldValue::Child {
+            relation,
+            parent_id,
+        }) = parse_join_field_value(raw)
+        else {
+            continue;
+        };
+        if relation != q.type_name {
+            continue;
         }
+        let parent_doc = if let Some(seg_bj) = &bj
+            && let Some(pb) = seg_bj.parent_bitset(0)
+            && let Some(p) = pb.next_set_bit(child_doc)
+            && p != child_doc
+        {
+            p
+        } else if let Some(p) = id_lookup(segment, sec, parent_id) {
+            p
+        } else {
+            continue;
+        };
+        if parent_doc == child_doc || !live.is_live(parent_doc) {
+            continue;
+        }
+        if !is_relation_of(
+            &join_state,
+            parent_doc,
+            join_state.parent_relation.get(&child_doc),
+        ) {
+            continue;
+        }
+        groups
+            .entry(parent_doc)
+            .or_default()
+            .push((child_doc, score));
     }
 
     let min_children = q.min_children as usize;
@@ -1166,42 +1139,25 @@ fn has_parent_matches(
 ) -> QuorixResult<Vec<(u32, u32, f32)>> {
     let join_state = load_join_state(segment, sec)?;
     let bj = segment.block_join(sec);
-    let has_join_field = join_state.join_field.is_some();
-    if !has_join_field && bj.is_none() {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "failed to find join parent type [{}]: no join field or block-join metadata",
-                q.parent_type
-            ),
-        });
+    // The mapping has been checked before the search runs: a segment without a visible join field
+    // has no match. Its blocks, if any, hold nested documents.
+    if join_state.join_field.is_none() {
+        return Ok(Vec::new());
     }
     let live = segment.effective_live_docs(sec);
     let inner = eval_inner_query(segment, &q.query, sec, analyzers, bm25, stats)?;
 
     // 1. Identify matching parents.
     let mut matched_parents: HashMap<u32, f32> = HashMap::new();
-    if has_join_field {
-        for (doc, score) in inner {
-            if !live.is_live(doc) {
-                continue;
-            }
-            let Some(raw) = join_state.values.get(&doc) else {
-                continue;
-            };
-            if relation_of(raw) == q.parent_type {
-                matched_parents.insert(doc, score);
-            }
+    for (doc, score) in inner {
+        if !live.is_live(doc) {
+            continue;
         }
-    } else if let Some(seg_bj) = &bj
-        && let Some(pb) = seg_bj.parent_bitset(0)
-    {
-        for (doc, score) in inner {
-            if pb.is_parent(doc) && live.is_live(doc) {
-                matched_parents.insert(doc, score);
-            }
+        let Some(raw) = join_state.values.get(&doc) else {
+            continue;
+        };
+        if relation_of(raw) == q.parent_type {
+            matched_parents.insert(doc, score);
         }
     }
     if matched_parents.is_empty() {
@@ -1210,52 +1166,33 @@ fn has_parent_matches(
 
     // 2. Map matching parents to their visible children.
     let mut out = Vec::new();
-    if has_join_field {
-        for (&child_doc, raw) in &join_state.values {
-            if !live.is_live(child_doc) {
-                continue;
-            }
-            let Some(JoinFieldValue::Child { parent_id, .. }) = parse_join_field_value(raw) else {
-                continue;
-            };
-            let parent_doc = if let Some(seg_bj) = &bj
-                && let Some(pb) = seg_bj.parent_bitset(0)
-                && let Some(p) = pb.next_set_bit(child_doc)
-                && p != child_doc
-            {
-                p
-            } else if let Some(p) = id_lookup(segment, sec, parent_id) {
-                p
-            } else {
-                continue;
-            };
-            if join_state
-                .parent_relation
-                .get(&child_doc)
-                .is_some_and(|r| *r != q.parent_type)
-            {
-                continue;
-            }
-            if let Some(&parent_score) = matched_parents.get(&parent_doc) {
-                out.push((child_doc, parent_doc, parent_score));
-            }
+    for (&child_doc, raw) in &join_state.values {
+        if !live.is_live(child_doc) {
+            continue;
         }
-    } else if let Some(seg_bj) = &bj
-        && let Some(pb) = seg_bj.parent_bitset(0)
-    {
-        let mut doc = 0_u32;
-        while doc < live.max_doc() {
-            if live.is_live(doc)
-                && let Some(parent_doc) = pb.next_set_bit(doc)
-                && parent_doc != doc
-                && let Some(&parent_score) = matched_parents.get(&parent_doc)
-            {
-                out.push((doc, parent_doc, parent_score));
-            }
-            let Some(next) = doc.checked_add(1) else {
-                break;
-            };
-            doc = next;
+        let Some(JoinFieldValue::Child { parent_id, .. }) = parse_join_field_value(raw) else {
+            continue;
+        };
+        let parent_doc = if let Some(seg_bj) = &bj
+            && let Some(pb) = seg_bj.parent_bitset(0)
+            && let Some(p) = pb.next_set_bit(child_doc)
+            && p != child_doc
+        {
+            p
+        } else if let Some(p) = id_lookup(segment, sec, parent_id) {
+            p
+        } else {
+            continue;
+        };
+        if join_state
+            .parent_relation
+            .get(&child_doc)
+            .is_some_and(|r| *r != q.parent_type)
+        {
+            continue;
+        }
+        if let Some(&parent_score) = matched_parents.get(&parent_doc) {
+            out.push((child_doc, parent_doc, parent_score));
         }
     }
     out.sort_by_key(|(child, _, _)| *child);
@@ -1269,75 +1206,48 @@ fn parent_id_matches(
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<(u32, f32)>> {
     let join_state = load_join_state(segment, sec)?;
-    let bj = segment.block_join(sec);
     let live = segment.effective_live_docs(sec);
-    let has_join_field = join_state.join_field.is_some();
-    if !has_join_field && bj.is_none() {
-        if q.ignore_unmapped {
-            return Ok(Vec::new());
-        }
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "failed to find join type [{}]: no join field or block-join metadata",
-                q.type_name
-            ),
-        });
+    // The mapping has been checked before the search runs: a segment without a visible join field
+    // has no match. Its blocks, if any, hold nested documents.
+    if join_state.join_field.is_none() {
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    if has_join_field {
-        for (&doc, raw) in &join_state.values {
-            if !live.is_live(doc) {
-                continue;
-            }
-            let Some(parsed) = parse_join_field_value(raw) else {
-                continue;
-            };
-            if let JoinFieldValue::Child {
-                relation,
-                parent_id,
-            } = parsed
-                && parent_id == q.id
-                && (q.type_name.is_empty() || relation == q.type_name)
+    for (&doc, raw) in &join_state.values {
+        if !live.is_live(doc) {
+            continue;
+        }
+        let Some(parsed) = parse_join_field_value(raw) else {
+            continue;
+        };
+        if let JoinFieldValue::Child {
+            relation,
+            parent_id,
+        } = parsed
+            && parent_id == q.id
+            && (q.type_name.is_empty() || relation == q.type_name)
+        {
+            out.push((doc, q.boost));
+        }
+    }
+    // If no child relation matched `type`, fall back to treating `type` as a parent relation:
+    // locate parent by `_id` and select its children.
+    if out.is_empty()
+        && let Some(parent_doc) = id_lookup(segment, sec, &q.id)
+        && live.is_live(parent_doc)
+    {
+        let mut doc = 0_u32;
+        while doc < live.max_doc() {
+            if live.is_live(doc)
+                && doc != parent_doc
+                && owning_parent_doc(segment, sec, &join_state, doc) == Some(parent_doc)
             {
                 out.push((doc, q.boost));
             }
-        }
-        // If no child relation matched `type`, fall back to treating `type` as a parent relation:
-        // locate parent by `_id` and select its children.
-        if out.is_empty()
-            && let Some(parent_doc) = id_lookup(segment, sec, &q.id)
-            && live.is_live(parent_doc)
-        {
-            let mut doc = 0_u32;
-            while doc < live.max_doc() {
-                if live.is_live(doc)
-                    && doc != parent_doc
-                    && owning_parent_doc(segment, sec, &join_state, doc) == Some(parent_doc)
-                {
-                    out.push((doc, q.boost));
-                }
-                let Some(next) = doc.checked_add(1) else {
-                    break;
-                };
-                doc = next;
-            }
-        }
-    } else if let Some(seg_bj) = &bj {
-        let Some(parent_doc) = id_lookup(segment, sec, &q.id) else {
-            return Ok(Vec::new());
-        };
-        if !live.is_live(parent_doc) {
-            return Ok(Vec::new());
-        }
-        let Some(pb) = seg_bj.parent_bitset(0) else {
-            return Ok(Vec::new());
-        };
-        if let Some(range) = pb.children_range(parent_doc) {
-            for doc in range {
-                if live.is_live(doc) {
-                    out.push((doc, q.boost));
-                }
-            }
+            let Some(next) = doc.checked_add(1) else {
+                break;
+            };
+            doc = next;
         }
     }
     out.sort_by_key(|(doc, _)| *doc);

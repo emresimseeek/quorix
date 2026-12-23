@@ -144,6 +144,10 @@ impl SegmentReader for RestrictedSegment {
         self.segment.random_score_salt()
     }
 
+    fn index_token(&self) -> u64 {
+        self.segment.index_token()
+    }
+
     fn agg_doc_values(
         &self,
         field_id: FieldId,

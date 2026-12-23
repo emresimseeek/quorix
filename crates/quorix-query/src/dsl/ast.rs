@@ -2976,7 +2976,7 @@ pub struct HasChildQuery {
 pub struct ResolvedJoin {
     /// Matching documents of each segment with their score, in document order: the parents for
     /// `has_child`, the children for `has_parent`.
-    pub per_segment: std::collections::HashMap<quorix_common::SegmentUlid, Vec<(u32, f32)>>,
+    pub per_segment: std::collections::HashMap<(u64, quorix_common::SegmentUlid), Vec<(u32, f32)>>,
 }
 
 impl HasChildQuery {
