@@ -179,9 +179,7 @@ pub(crate) fn check_unsigned_long_mix(
             .map(|index| engine.field_type_for_targets(std::slice::from_ref(index), name))
             .collect();
         let mapped: Vec<quorix_common::FieldType> = types.into_iter().flatten().collect();
-        let unsigned = mapped
-            .iter()
-            .any(|kind| *kind == quorix_common::FieldType::UnsignedLong);
+        let unsigned = mapped.contains(&quorix_common::FieldType::UnsignedLong);
         if unsigned
             && mapped
                 .iter()

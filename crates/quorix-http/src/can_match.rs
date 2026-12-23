@@ -33,6 +33,7 @@ fn needs_all_shards(aggs: Option<&AggTree>) -> bool {
 }
 
 /// Skipped shard count of a search over `scope`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn skipped_shards(
     engine: &SingleNodeEngine,
     scope: &SearchScope,
