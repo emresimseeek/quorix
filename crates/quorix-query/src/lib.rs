@@ -97,11 +97,11 @@ pub use dsl::{
     PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
     RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
     RegexpQuery, ResolvedJoin, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery,
-    ScriptScoreQuery, SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery,
-    SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery,
-    SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue,
-    TermsLookupQuery, TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
-    parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
+    ScriptScoreQuery, ShardSelection, SimpleQueryStringFlags, SimpleQueryStringQuery, SliceLayout,
+    SliceQuery, SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery,
+    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery,
+    TermValue, TermsLookupQuery, TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery,
+    contains_hybrid, parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
     DisjunctionStrategy, PreparedShardPlan, QueryExecOptions, QueryExecutionResult,

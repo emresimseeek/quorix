@@ -122,20 +122,19 @@ mod rollup_search;
 ))]
 mod rollup_time;
 pub mod router;
+mod routing_ops;
 pub mod sax;
 pub mod script_context_api;
 pub mod scripts_handler;
 pub mod search_dsl;
 mod search_limits;
 pub mod search_pipeline_handler;
-mod search_shards_aliases;
 mod search_template;
 pub mod security_api_handler;
 pub mod security_gate;
 mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
-mod slice_shards;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod sm_runner;
 pub mod snapshot_backend;

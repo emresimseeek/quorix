@@ -623,6 +623,22 @@ impl SingleNodeEngine {
         shard: &Arc<IndexShard>,
         ops: Vec<ReplicatedOp>,
     ) -> QuorixResult<(Vec<ReplicaItem>, bool)> {
+        if ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Index {
+                    routing: Some(_),
+                    ..
+                }
+            )
+        }) {
+            // The routing of a document is kept in a hidden field, as on the primary.
+            shard
+                .registry
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_assign(crate::join_field::ROUTING_FIELD);
+        }
         let (mapping, settings, registry) = {
             let mut state = Self::lock(shard);
             let cluster = self.store.current_state();
@@ -1031,8 +1047,18 @@ fn apply_replica_chunk(
         match &op.kind {
             OpKind::Index { source, routing } => {
                 let prepared = prepared.ok_or_else(|| mapping_missing_error(&shard.name))?;
-                let fields = resolve_dwpt_fields_snapshot(registry, &prepared)
+                let mut fields = resolve_dwpt_fields_snapshot(registry, &prepared)
                     .ok_or_else(|| mapping_missing_error(&shard.name))?;
+                if let Some(routing) = routing.as_deref() {
+                    let fid = registry
+                        .get(crate::join_field::ROUTING_FIELD)
+                        .ok_or_else(|| mapping_missing_error(&shard.name))?;
+                    fields.push((
+                        fid,
+                        crate::join_field::ROUTING_FIELD,
+                        DwptFieldValue::Keyword(routing),
+                    ));
+                }
                 let doc = DwptDocument {
                     id: DocumentId::user_provided(&op.id)?,
                     op_type: DocOpType::Index,

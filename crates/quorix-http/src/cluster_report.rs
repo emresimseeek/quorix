@@ -726,8 +726,8 @@ pub(crate) fn write_search_shards(
     out: &mut Vec<u8>,
     view: &ClusterView,
     indices: &[&IndexView],
-    keep: &dyn Fn(&IndexView, u32) -> bool,
-    details: &dyn Fn(&IndexView) -> serde_json::Map<String, serde_json::Value>,
+    selected: &std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
+    aliases: &std::collections::BTreeMap<String, serde_json::Value>,
 ) {
     let mut used: Vec<&NodeId> = Vec::new();
     let mut shards = Vec::new();
@@ -741,7 +741,10 @@ pub(crate) fn write_search_shards(
                 .iter()
                 .position(|r| r.shard_id != shard)
                 .map_or(index.routing.len(), |len| at + len);
-            if !keep(index, shard.into()) {
+            if selected
+                .get(&index.name)
+                .is_some_and(|shards| !shards.contains(&shard.as_u32()))
+            {
                 at = end;
                 continue;
             }
@@ -801,13 +804,9 @@ pub(crate) fn write_search_shards(
             out.push(b',');
         }
         write_key(out, &index.name);
-        let detail = details(index);
-        if detail.is_empty() {
-            out.extend_from_slice(b"{}");
-        } else if let Ok(text) = serde_json::to_vec(&detail) {
-            out.extend_from_slice(&text);
-        } else {
-            out.extend_from_slice(b"{}");
+        match aliases.get(&index.name) {
+            Some(body) => out.extend_from_slice(body.to_string().as_bytes()),
+            None => out.extend_from_slice(b"{}"),
         }
     }
     out.extend_from_slice(b"},\"shards\":");

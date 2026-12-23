@@ -118,6 +118,10 @@ fn list_permitted_fields(
         for id in 0..MAX_FIELD_ID_SCAN {
             if let Some(info) = seg.field_info(FieldId::new(id), sec) {
                 misses = 0;
+                // Internal fields are never reached by a name pattern or the default field list.
+                if info.name.starts_with("_quorix_") {
+                    continue;
+                }
                 if seen.insert(info.name.clone()) {
                     out.push((info.name.clone(), info.field_type.clone(), info.indexed));
                 }

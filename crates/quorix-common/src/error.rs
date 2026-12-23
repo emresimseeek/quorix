@@ -493,6 +493,14 @@ pub enum QuorixError {
         /// Missing document `_id`.
         doc_id: String,
     },
+    /// An operation on an index that requires routing came without one (`400`,
+    /// `routing_missing_exception`).
+    RoutingMissing {
+        /// Target index name.
+        index: String,
+        /// Document `_id`.
+        doc_id: String,
+    },
     /// Generic missing resource (`404`, `resource_not_found_exception`).
     ResourceNotFound {
         /// Resource kind.
@@ -711,6 +719,7 @@ impl QuorixError {
             | Self::MapperParsing { .. }
             | Self::StrictDynamicMapping { .. }
             | Self::ActionRequestValidation { .. }
+            | Self::RoutingMissing { .. }
             | Self::IndexRuleViolation { .. }
             | Self::ResourceAlreadyExists { .. }
             | Self::InvalidIndexName { .. }
@@ -776,6 +785,7 @@ impl QuorixError {
             Self::ClusterBlock { .. } => "cluster_block_exception",
             Self::IndexNotFound { .. } => "index_not_found_exception",
             Self::DocumentMissing { .. } => "document_missing_exception",
+            Self::RoutingMissing { .. } => "routing_missing_exception",
             Self::ResourceNotFound { .. } => "resource_not_found_exception",
             Self::NotAcceptable { .. } => "not_acceptable_exception",
             Self::VersionConflict { .. } => "version_conflict_engine_exception",
@@ -860,6 +870,9 @@ impl QuorixError {
             }
             Self::DocumentMissing { doc_id, .. } => {
                 Cow::Owned(format!("[{doc_id}]: document missing"))
+            }
+            Self::RoutingMissing { index, doc_id } => {
+                Cow::Owned(format!("routing is required for [{index}]/[{doc_id}]"))
             }
             Self::StaleWriteIndex {
                 data_stream,
@@ -1056,6 +1069,10 @@ impl QuorixError {
             }
             Self::NoLocalCopy { index } => {
                 root_cause.index = Some(index.clone());
+            }
+            Self::RoutingMissing { index, .. } => {
+                root_cause.index = Some(index.clone());
+                root_cause.index_uuid = Some("_na_".to_owned());
             }
             Self::IndexNotFound { index, index_uuid } => {
                 root_cause.resource_type = Some("index_or_alias".to_owned());

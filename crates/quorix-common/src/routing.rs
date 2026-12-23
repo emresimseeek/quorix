@@ -167,6 +167,49 @@ pub fn calculate_partitioned_shard_id(
     Ok(ShardId::new(slot / routing_factor))
 }
 
+/// How an index maps routing values to shards: the routing slots and the partition size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardMath {
+    /// Routing slots of the index (`index.number_of_routing_shards`).
+    pub routing_num_shards: u32,
+    /// Slots that belong to one shard.
+    pub routing_factor: u32,
+    /// `index.routing_partition_size` (1 when the index is not partitioned).
+    pub partition_size: u32,
+}
+
+impl ShardMath {
+    fn shard_of_hash(self, hash: i32) -> u32 {
+        let slots = self.routing_num_shards.clamp(1, i32::MAX as u32);
+        hash.rem_euclid(slots as i32) as u32 / self.routing_factor.max(1)
+    }
+
+    /// The shard that holds the document `id` written with `routing` (the id itself when there
+    /// is no routing).
+    #[must_use]
+    pub fn doc_shard(self, id: &str, routing: Option<&str>) -> u32 {
+        let offset = if self.partition_size > 1 {
+            opensearch_routing_hash(id).rem_euclid(self.partition_size.min(i32::MAX as u32) as i32)
+        } else {
+            0
+        };
+        let hash = opensearch_routing_hash(routing.unwrap_or(id)).wrapping_add(offset);
+        self.shard_of_hash(hash)
+    }
+
+    /// The shards that a search with `routing` looks at.
+    #[must_use]
+    pub fn search_shards(self, routing: &str) -> Vec<u32> {
+        let base = opensearch_routing_hash(routing);
+        let mut shards: Vec<u32> = (0..self.partition_size.max(1))
+            .map(|offset| self.shard_of_hash(base.wrapping_add(offset as i32)))
+            .collect();
+        shards.sort_unstable();
+        shards.dedup();
+        shards
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -366,5 +409,27 @@ mod tests {
         assert!(calculate_shard_id("k", 5, 2).is_err());
         assert!(calculate_partitioned_shard_id("id", "k", 0, 6, 1).is_err());
         assert!(calculate_partitioned_shard_id("id", "k", 4, 6, 2).is_err()); // 4 > 6/2=3
+    }
+
+    #[test]
+    fn shard_math_places_every_document_in_a_searched_shard() {
+        let math = ShardMath {
+            routing_num_shards: 1024,
+            routing_factor: 341,
+            partition_size: 2,
+        };
+        for id in ["a", "b", "doc-7", "x y"] {
+            let shard = math.doc_shard(id, Some("route"));
+            assert!(math.search_shards("route").contains(&shard));
+        }
+        let plain = ShardMath {
+            partition_size: 1,
+            ..math
+        };
+        assert_eq!(plain.search_shards("route").len(), 1);
+        assert_eq!(
+            plain.doc_shard("a", Some("route")),
+            plain.doc_shard("b", Some("route"))
+        );
     }
 }

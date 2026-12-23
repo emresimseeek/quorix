@@ -13,49 +13,77 @@ use crate::dsl::SliceQuery;
 /// Seed OpenSearch hashes `_id` terms with.
 const ID_HASH_SEED: u32 = 7919;
 
+/// Where a document sits among the shards that a sliced search looks at.
+#[derive(Clone, Copy)]
+enum Place {
+    /// One shard is searched: the slices split its documents.
+    Whole,
+    /// In the shard at `ordinal` of `count` searched shards.
+    Shard { ordinal: u32, count: u32 },
+    /// In a shard that is not searched.
+    Outside,
+}
+
 impl SliceQuery {
-    /// `hash` is the hash of the document's value; `shard` the shard its `_id` routes to.
-    fn contains(&self, hash: i64, shard: Option<u32>) -> bool {
-        let (Some((num_shards, _)), Some(shard)) = (self.shards, shard) else {
-            return hash.rem_euclid(i64::from(self.max)) == i64::from(self.id);
-        };
-        if self.max >= num_shards {
+    /// `hash` is the hash of the document's value. Shards share the slices first; a shard that
+    /// holds several slices splits its documents by the hash.
+    fn contains(&self, hash: i64, place: Place) -> bool {
+        match place {
+            Place::Outside => false,
+            Place::Whole => hash.rem_euclid(i64::from(self.max)) == i64::from(self.id),
             // The slices are spread over the shards.
-            let target = self.id % num_shards;
-            if shard != target {
-                return false;
+            Place::Shard { ordinal, count } if self.max >= count => {
+                if self.id % count != ordinal {
+                    return false;
+                }
+                let in_shard = self.max / count + u32::from(self.max % count > ordinal);
+                in_shard == 1 || hash.rem_euclid(i64::from(in_shard)) == i64::from(self.id / count)
             }
-            let rest = self.max % num_shards;
-            let in_shard = self.max / num_shards + u32::from(rest > target);
-            return in_shard == 1
-                || hash.rem_euclid(i64::from(in_shard)) == i64::from(self.id / num_shards);
+            // The shards are spread over the slices; a shard of the slice belongs to it whole.
+            Place::Shard { ordinal, .. } => ordinal % self.max == self.id,
         }
-        // The shards are spread over the slices; a shard of the slice belongs to it whole.
-        shard % self.max == self.id
     }
 
-    /// Shard that OpenSearch routes `id` to.
-    fn shard_of(&self, id: &str) -> Option<u32> {
-        let (num_shards, routing_shards) = self.shards?;
-        let mut bytes = Vec::with_capacity(id.len() * 2);
-        for unit in id.encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        let hash = i64::from(murmurhash3_x86_32(&bytes, 0) as i32);
-        let routing_shards = i64::from(routing_shards.max(num_shards));
-        let factor = routing_shards / i64::from(num_shards);
-        u32::try_from(hash.rem_euclid(routing_shards) / factor).ok()
-    }
-
-    fn contains_id(&self, id: &str, term: &mut Vec<u8>) -> bool {
+    fn contains_id(&self, id: &str, term: &mut Vec<u8>, place: Place) -> bool {
         encode_id_term(id, term);
-        let hash = i64::from(murmurhash3_x86_32(term, ID_HASH_SEED));
-        self.contains(hash, self.shard_of(id))
+        self.contains(i64::from(murmurhash3_x86_32(term, ID_HASH_SEED)), place)
     }
 
     /// `value` is the number as OpenSearch stores it in doc values.
-    fn contains_number(&self, value: i64, shard: Option<u32>) -> bool {
-        self.contains(i64::from(bit_mixer_mix64(value) as i32), shard)
+    fn contains_number(&self, value: i64, place: Place) -> bool {
+        self.contains(i64::from(bit_mixer_mix64(value) as i32), place)
+    }
+}
+
+/// Finds the place of the documents of `segment` for the slice `q`.
+fn places<'a>(q: &'a SliceQuery, segment: &'a dyn SegmentReader) -> impl Fn(u32) -> Place + 'a {
+    let layout = q.layout.as_ref().filter(|layout| layout.shards.len() > 1);
+    // Ids and routing are read whatever the security rules hide: they only pick the slice.
+    let routing_values = layout.and_then(|_| {
+        let sec = SecurityContext::unrestricted();
+        let fid = segment.field_id_by_name(ROUTING_FIELD, &sec)?;
+        segment.doc_values(fid, &sec)
+    });
+    move |doc| {
+        let Some(layout) = layout else {
+            return Place::Whole;
+        };
+        let Some(id) = segment.primary_id_for_doc(doc, &SecurityContext::unrestricted()) else {
+            return Place::Outside;
+        };
+        let routing = routing_values
+            .as_ref()
+            .and_then(|dv| dv.doc_terms(doc).ok())
+            .and_then(|terms| terms.into_iter().next())
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let shard = layout.math.doc_shard(id, routing.as_deref());
+        match layout.shards.binary_search(&shard) {
+            Ok(ordinal) => Place::Shard {
+                ordinal: ordinal as u32,
+                count: layout.shards.len() as u32,
+            },
+            Err(_) => Place::Outside,
+        }
     }
 }
 
@@ -68,6 +96,10 @@ pub(crate) fn eval_slice_window(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
 ) -> QuorixResult<()> {
+    if let Some(shards) = &q.shards {
+        return eval_shard_window(shards, base_doc, active_mask, out_mask, segment);
+    }
+    let place = places(q, segment);
     if q.field == "_id" {
         let mut term = Vec::with_capacity(32);
         for (word_idx, &word) in active_mask.as_words().iter().enumerate() {
@@ -75,8 +107,9 @@ pub(crate) fn eval_slice_window(
             while rest != 0 {
                 let rel = word_idx * 64 + rest.trailing_zeros() as usize;
                 rest &= rest - 1;
-                if let Some(id) = segment.primary_id_for_doc(base_doc + rel as u32, sec)
-                    && q.contains_id(id, &mut term)
+                let doc = base_doc + rel as u32;
+                if let Some(id) = segment.primary_id_for_doc(doc, sec)
+                    && q.contains_id(id, &mut term, place(doc))
                 {
                     out_mask.set(rel);
                 }
@@ -91,10 +124,6 @@ pub(crate) fn eval_slice_window(
     {
         let words = active_mask.as_words();
         let mut present = SelectionMask::new_empty();
-        let shard_of_doc = |doc_id: u32| -> Option<u32> {
-            q.shards?;
-            q.shard_of(segment.primary_id_for_doc(doc_id, sec)?)
-        };
         let mut visit = |doc_id: u32, matches: Option<bool>| {
             if let Some(matches) = matches {
                 let rel = (doc_id - base_doc) as usize;
@@ -109,7 +138,7 @@ pub(crate) fn eval_slice_window(
                 dv.for_each_batch_1024_i64(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| q.contains_number(v, shard_of_doc(doc_id))),
+                        any_value(values, |&v| q.contains_number(v, place(doc_id))),
                     );
                 })?;
             }
@@ -117,9 +146,7 @@ pub(crate) fn eval_slice_window(
                 dv.for_each_batch_1024_u64(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| {
-                            q.contains_number(v as i64, shard_of_doc(doc_id))
-                        }),
+                        any_value(values, |&v| q.contains_number(v as i64, place(doc_id))),
                     );
                 })?;
             }
@@ -127,9 +154,7 @@ pub(crate) fn eval_slice_window(
                 dv.for_each_batch_1024_bool(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| {
-                            q.contains_number(i64::from(v), shard_of_doc(doc_id))
-                        }),
+                        any_value(values, |&v| q.contains_number(i64::from(v), place(doc_id))),
                     );
                 })?;
             }
@@ -145,9 +170,7 @@ pub(crate) fn eval_slice_window(
                 dv.for_each_batch_1024_f64(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| {
-                            q.contains_number(sortable(v), shard_of_doc(doc_id))
-                        }),
+                        any_value(values, |&v| q.contains_number(sortable(v), place(doc_id))),
                     );
                 })?;
             }
@@ -156,8 +179,8 @@ pub(crate) fn eval_slice_window(
         missing.and_not_assign(&present);
     }
     // Documents without a value all go to the first slice.
-    if q.shards.is_none() {
-        if q.contains(0, None) {
+    if !q.layout.as_ref().is_some_and(|l| l.shards.len() > 1) {
+        if q.contains(0, Place::Whole) {
             out_mask.or_assign(&missing);
         }
     } else {
@@ -166,13 +189,56 @@ pub(crate) fn eval_slice_window(
             while rest != 0 {
                 let rel = word_idx * 64 + rest.trailing_zeros() as usize;
                 rest &= rest - 1;
-                let doc_id = base_doc + rel as u32;
-                let shard = segment
-                    .primary_id_for_doc(doc_id, sec)
-                    .and_then(|id| q.shard_of(id));
-                if q.contains(0, shard) {
+                if q.contains(0, place(base_doc + rel as u32)) {
                     out_mask.set(rel);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hidden keyword field that holds the routing a document was written with.
+pub const ROUTING_FIELD: &str = "_quorix_routing";
+
+/// The routing the document `doc` of `segment` was written with.
+pub(crate) fn stored_routing(segment: &dyn SegmentReader, doc: u32) -> Option<String> {
+    let sec = SecurityContext::unrestricted();
+    let fid = segment.field_id_by_name(ROUTING_FIELD, &sec)?;
+    let terms = segment.doc_values(fid, &sec)?.doc_terms(doc).ok()?;
+    String::from_utf8(terms.into_iter().next()?).ok()
+}
+
+/// Selects the documents of `active_mask` that sit in one of the selected shards.
+fn eval_shard_window(
+    shards: &crate::dsl::ShardSelection,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    segment: &dyn SegmentReader,
+) -> QuorixResult<()> {
+    // The routing of a document is internal: it is read whatever the security rules hide.
+    let sec = SecurityContext::unrestricted();
+    let routing_values = segment
+        .field_id_by_name(ROUTING_FIELD, &sec)
+        .and_then(|fid| segment.doc_values(fid, &sec));
+    for (word_idx, &word) in active_mask.as_words().iter().enumerate() {
+        let mut rest = word;
+        while rest != 0 {
+            let rel = word_idx * 64 + rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let doc = base_doc + rel as u32;
+            let Some(id) = segment.primary_id_for_doc(doc, &sec) else {
+                continue;
+            };
+            let routing = routing_values
+                .as_ref()
+                .and_then(|dv| dv.doc_terms(doc).ok())
+                .and_then(|terms| terms.into_iter().next())
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let shard = shards.math.doc_shard(id, routing.as_deref());
+            if shards.selected.contains(&shard) {
+                out_mask.set(rel);
             }
         }
     }
@@ -295,18 +361,48 @@ mod tests {
             id,
             max: 2,
             shards: None,
+            layout: None,
         };
         let first = slice("_id", 0);
         let mut buf = Vec::new();
         let ids: Vec<u32> = (0..10)
-            .filter(|n| first.contains_id(&n.to_string(), &mut buf))
+            .filter(|n| first.contains_id(&n.to_string(), &mut buf, Place::Whole))
             .collect();
         assert_eq!(ids, [3, 4, 5, 6, 7, 8, 9]);
         let first = slice("n", 0);
         let numbers: Vec<i64> = (0..10)
-            .filter(|&n| first.contains_number(n, None))
+            .filter(|&n| first.contains_number(n, Place::Whole))
             .collect();
         assert_eq!(numbers, [0, 3, 4, 5, 6, 7, 9]);
+    }
+
+    #[test]
+    fn slices_share_out_the_shards_so_that_every_document_has_one_slice() {
+        for shards in 2..=6_u32 {
+            for max in 2..=9_u32 {
+                for ordinal in 0..shards {
+                    for hash in 0..max * shards {
+                        let owners = (0..max)
+                            .filter(|&id| {
+                                let slice = SliceQuery {
+                                    field: "_id".to_owned(),
+                                    id,
+                                    max,
+                                    shards: None,
+                                    layout: None,
+                                };
+                                let place = Place::Shard {
+                                    ordinal,
+                                    count: shards,
+                                };
+                                slice.contains(i64::from(hash), place)
+                            })
+                            .count();
+                        assert_eq!(owners, 1, "shards {shards} max {max} ordinal {ordinal}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

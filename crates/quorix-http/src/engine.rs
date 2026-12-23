@@ -74,6 +74,8 @@ mod recovery;
 mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
+#[cfg(test)]
+mod replica_routing_tests;
 mod reroute;
 mod snapshot_restore;
 mod stats;
@@ -1749,10 +1751,18 @@ impl SearchScope {
             .filter(|(name, _)| indices.contains(name))
             .map(|(name, filters)| (name.clone(), filters.clone()))
             .collect();
+        let index_shards = self
+            .resolved
+            .index_shards
+            .iter()
+            .filter(|(name, _)| indices.contains(name))
+            .map(|(name, shards)| (name.clone(), shards.clone()))
+            .collect();
         SearchScope {
             resolved: ResolvedTarget {
                 indices,
                 index_filters,
+                index_shards,
             },
             snapshot: Arc::new(snapshot),
             request_derived: Arc::clone(&self.request_derived),
@@ -3672,15 +3682,18 @@ impl SingleNodeEngine {
         Ok(current)
     }
 
-    /// Shards searched when a request covers `indices`: the sum of their `number_of_shards`.
-    pub(crate) fn shard_total(&self, indices: &[String]) -> u32 {
+    /// Number of shards that a search over `targets` looks at: all shards of an index, or the
+    /// ones its routing selects.
+    pub(crate) fn shard_total_of(&self, targets: &ResolvedTarget) -> u32 {
         let state = self.store.current_state();
-        let total: u64 = indices
+        let total: u64 = targets
+            .indices
             .iter()
-            .map(|name| {
-                state
+            .map(|name| match targets.index_shards.get(name) {
+                Some(selected) => selected.len() as u64,
+                None => state
                     .index_by_name(name)
-                    .map_or(1, |meta| u64::from(meta.settings.number_of_shards.max(1)))
+                    .map_or(1, |meta| u64::from(meta.settings.number_of_shards.max(1))),
             })
             .sum();
         u32::try_from(total).unwrap_or(u32::MAX)
@@ -3813,6 +3826,55 @@ impl SingleNodeEngine {
             index: name.to_owned(),
             index_uuid: Some("_na_".to_owned()),
         })
+    }
+
+    /// `opts` with the routing of the alias `index` names, when the alias has one.
+    fn with_alias_routing<'a>(
+        &self,
+        index: &str,
+        opts: &'a WriteOptions,
+    ) -> QuorixResult<std::borrow::Cow<'a, WriteOptions>> {
+        let state = self.store.current_state();
+        if state.index_by_name(index).is_some() || state.alias(index).is_none() {
+            return Ok(std::borrow::Cow::Borrowed(opts));
+        }
+        let routing =
+            crate::routing_ops::alias_index_routing(&state, index, opts.routing.as_deref())?;
+        if routing == opts.routing {
+            return Ok(std::borrow::Cow::Borrowed(opts));
+        }
+        let mut with_routing = opts.clone();
+        with_routing.routing = routing;
+        Ok(std::borrow::Cow::Owned(with_routing))
+    }
+
+    /// The routing that a read through `index` uses: the one of the request, or the one the
+    /// alias `index` adds.
+    pub(crate) fn read_routing(
+        &self,
+        index: &str,
+        routing: Option<&str>,
+    ) -> QuorixResult<Option<String>> {
+        let state = self.store.current_state();
+        if state.index_by_name(index).is_some() || state.alias(index).is_none() {
+            return Ok(routing.map(str::to_owned));
+        }
+        crate::routing_ops::alias_index_routing(&state, index, routing)
+    }
+
+    /// Refuses a read, delete or update of `id` that names no routing where the mapping of the
+    /// index requires one.
+    pub(crate) fn check_routing_given(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> QuorixResult<()> {
+        let Ok(shard) = self.shard(index) else {
+            return Ok(());
+        };
+        let meta = Self::lock(&shard).metadata.clone();
+        crate::routing_ops::check_read(&meta, id, routing)
     }
 
     fn resolve_write_alias_target(&self, name: &str) -> QuorixResult<Option<String>> {
@@ -3971,6 +4033,7 @@ impl SingleNodeEngine {
         };
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
+        crate::routing_ops::check_partitioned_mapping(name, &merged_body, &settings, &mapping)?;
         if let Some(routing) = routing_num_shards {
             settings.routing_num_shards = routing;
             settings.routing_factor = routing / settings.number_of_shards.max(1);
@@ -6835,8 +6898,13 @@ impl SingleNodeEngine {
         &self,
         index: &str,
     ) -> QuorixResult<Option<Arc<BulkIndexTarget>>> {
-        if self.store.current_state().data_stream(index).is_some() {
-            return Ok(None);
+        {
+            let state = self.store.current_state();
+            if state.data_stream(index).is_some()
+                || crate::routing_ops::alias_sets_routing(&state, index)
+            {
+                return Ok(None);
+            }
         }
         let target_name = match self.resolve_write_alias_target(index)? {
             Some(target) => target,
@@ -6860,6 +6928,11 @@ impl SingleNodeEngine {
         // These indices answer to rules the sequential path checks per item.
         if crate::join_field::join_field(&mapping).is_some()
             || crate::doc_checks::is_append_only(&metadata.settings)
+            || metadata.mapping.routing_required
+            || metadata
+                .settings
+                .extra
+                .contains_key("index.routing_partition_size")
         {
             return Ok(None);
         }
@@ -7264,6 +7337,8 @@ impl SingleNodeEngine {
         batch: &mut WriteBatch,
         defer_wal: bool,
     ) -> QuorixResult<WriteOutcome> {
+        let opts_with_routing = self.with_alias_routing(index, opts)?;
+        let opts = &*opts_with_routing;
         let effective_create_only = opts.create_only || id.is_none();
         match self.pipelines_before_creation(index, id, source, opts)? {
             Some(reroute::Rerouted::Dropped(outcome)) => return Ok(*outcome),
@@ -7333,6 +7408,8 @@ impl SingleNodeEngine {
         opts: &WriteOptions,
         wal_batch: Option<&mut WriteBatch>,
     ) -> QuorixResult<WriteOutcome> {
+        let opts_with_routing = self.with_alias_routing(index, opts)?;
+        let opts = &*opts_with_routing;
         let mut local = WriteBatch::default();
         let defer_wal = wal_batch.is_some();
         let batch = wal_batch.unwrap_or(&mut local);
@@ -7770,6 +7847,7 @@ impl SingleNodeEngine {
             let mut guard = Self::lock(shard);
             if check_blocks {
                 self.check_write_allowed(&guard.metadata)?;
+                Self::check_routing_rules(shard, &guard.metadata, id, routing)?;
                 crate::join_field::check_routing(&guard.metadata.mapping, canonical, routing)?;
             }
             match self.write_locked_step(
@@ -7809,6 +7887,32 @@ impl SingleNodeEngine {
         Ok(())
     }
 
+    /// The rules of the mapping and settings for the routing of a write.
+    fn check_routing_rules(
+        shard: &IndexShard,
+        meta: &IndexMetadata,
+        id: Option<&str>,
+        routing: Option<&str>,
+    ) -> QuorixResult<()> {
+        if !meta.mapping.routing_required
+            && !meta
+                .settings
+                .extra
+                .contains_key("index.routing_partition_size")
+        {
+            return Ok(());
+        }
+        let auto;
+        let doc_id = match id {
+            Some(id) => id,
+            None => {
+                auto = DocumentId::auto_generated(shard.pool.next_auto_id()).to_id_string();
+                auto.as_str()
+            }
+        };
+        crate::routing_ops::check_write(meta, doc_id, routing)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_locked_step(
         &self,
@@ -7823,6 +7927,9 @@ impl SingleNodeEngine {
     ) -> QuorixResult<WriteStep> {
         if matches!(mode, WriteMode::Primary { .. }) && !create_only {
             crate::doc_checks::check_append_only(&state.metadata, "INDEX", id)?;
+        }
+        if matches!(mode, WriteMode::Primary { .. }) {
+            Self::check_routing_rules(shard, &state.metadata, id, routing)?;
         }
         let started = std::time::Instant::now();
         // The term is read once per operation.
@@ -8176,6 +8283,8 @@ impl SingleNodeEngine {
         batch: &mut WriteBatch,
         defer_wal: bool,
     ) -> QuorixResult<WriteOutcome> {
+        let opts_with_routing = self.with_alias_routing(index, opts)?;
+        let opts = &*opts_with_routing;
         if self.store.current_state().data_stream(index).is_some() {
             return Err(QuorixError::IllegalArgument {
                 reason: DATA_STREAM_CREATE_ONLY_ERR.to_owned(),
@@ -8187,6 +8296,7 @@ impl SingleNodeEngine {
         self.begin_primary_write(batch, &shard, opts)?;
         let mut state = Self::lock(&shard);
         self.check_write_allowed(&state.metadata)?;
+        crate::routing_ops::check_read(&state.metadata, id, opts.routing.as_deref())?;
         crate::doc_checks::check_append_only(&state.metadata, "DELETE", Some(id))?;
         if state.metadata.settings.number_of_shards > 1
             && let Some(doc) = Self::read_locked(
@@ -8368,6 +8478,8 @@ impl SingleNodeEngine {
         opts: &WriteOptions,
         batch: &mut WriteBatch,
     ) -> QuorixResult<(WriteOutcome, Option<DocSnapshot>)> {
+        let opts_with_routing = self.with_alias_routing(index, opts)?;
+        let opts = &*opts_with_routing;
         if self.store.current_state().data_stream(index).is_some() {
             return Err(QuorixError::IllegalArgument {
                 reason: DATA_STREAM_CREATE_ONLY_ERR.to_owned(),
@@ -8383,6 +8495,7 @@ impl SingleNodeEngine {
         let pipes = self.update_pipelines(&shard.name, opts.pipeline.as_deref());
         let mut guard = Self::lock(&shard);
         self.check_write_allowed(&guard.metadata)?;
+        crate::routing_ops::check_read(&guard.metadata, id, opts.routing.as_deref())?;
         crate::doc_checks::check_append_only(&guard.metadata, "UPDATE", Some(id))?;
         let state = &mut *guard;
 
@@ -8809,7 +8922,7 @@ impl SingleNodeEngine {
         Ok(doc)
     }
 
-    fn read_locked(
+    pub(crate) fn read_locked(
         shard: &IndexShard,
         state: &mut ShardState,
         id: &str,
@@ -8998,6 +9111,24 @@ impl SingleNodeEngine {
         Ok(resolved)
     }
 
+    /// Limits `resolved` to the shards that the `routing` and `preference` of a request, and the
+    /// search routing of the aliases it names, select.
+    pub fn restrict_search_routing(
+        &self,
+        resolved: &mut ResolvedTarget,
+        expr: Option<&str>,
+        params: &BTreeMap<String, String>,
+    ) -> QuorixResult<()> {
+        crate::routing_ops::restrict(
+            &self.store.current_state(),
+            expr,
+            params.get("routing").map(String::as_str),
+            params.get("preference").map(String::as_str),
+            resolved,
+        )
+        .map(drop)
+    }
+
     /// Generates an auto-generated document ID for the given index (or a UUID fallback if the
     /// index does not exist yet).
     pub(crate) fn next_auto_id(&self, index: Option<&str>) -> String {
@@ -9028,7 +9159,7 @@ impl SingleNodeEngine {
         let open = || {
             let targets = ResolvedTarget {
                 indices: names,
-                index_filters: BTreeMap::new(),
+                ..ResolvedTarget::default()
             };
             let scope = self.pin_targets(targets, |name, shard| {
                 if query.contains(&name.to_ascii_lowercase()) {
@@ -9107,7 +9238,7 @@ impl SingleNodeEngine {
     pub(crate) fn open_targets(&self, targets: &[String]) -> QuorixResult<SearchScope> {
         self.open_search_scope(ResolvedTarget {
             indices: targets.to_vec(),
-            index_filters: BTreeMap::new(),
+            ..ResolvedTarget::default()
         })
     }
 
@@ -9413,9 +9544,21 @@ impl SingleNodeEngine {
             ))
         };
         req.query = self.resolve_terms_lookups(&req.query, sec)?;
-        self.apply_slice_shards(name, &mut req.query);
         crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
+        if let Some(meta) = self.store.current_state().index_by_name(name)
+            && meta.settings.number_of_shards > 1
+        {
+            let searched: Vec<u32> = match scope.resolved.index_shards.get(name) {
+                Some(selected) => selected.iter().copied().collect(),
+                None => (0..meta.settings.number_of_shards).collect(),
+            };
+            crate::routing_ops::annotate_shards(
+                &mut req.query,
+                crate::routing_ops::math_of(meta),
+                &searched,
+            );
+        }
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;
         }
@@ -9518,7 +9661,7 @@ impl SingleNodeEngine {
         Ok(EngineSearchResult {
             response,
             hit_indices,
-            shards_total: self.shard_total(&scope.indices),
+            shards_total: self.shard_total_of(&scope.resolved),
             aggregations_json: None,
             pipeline_telemetry: None,
             profile: None,
@@ -9726,7 +9869,7 @@ impl SingleNodeEngine {
                     rag_answer: None,
                 },
                 hit_indices: Vec::new(),
-                shards_total: self.shard_total(&resolved.indices),
+                shards_total: self.shard_total_of(resolved),
                 aggregations_json: Some(json),
                 pipeline_telemetry: None,
                 profile: None,
@@ -10554,6 +10697,12 @@ impl SingleNodeEngine {
         if sort.is_empty() {
             return Ok(());
         }
+        if sort
+            .iter()
+            .any(|spec| matches!(&spec.field, quorix_search::SortField::Field(name) if name == "_routing"))
+        {
+            return Err(crate::routing_ops::fielddata_error());
+        }
         for spec in sort {
             match &spec.field {
                 quorix_search::SortField::Score
@@ -10748,6 +10897,9 @@ impl SingleNodeEngine {
         fields: &[quorix_search::DocValueFieldSpec],
     ) -> QuorixResult<()> {
         for spec in fields {
+            if spec.field == "_routing" {
+                return Err(crate::routing_ops::fielddata_error());
+            }
             if spec.field.contains('*') {
                 continue;
             }
@@ -10900,6 +11052,9 @@ impl SingleNodeEngine {
         }
         let mut fields = Vec::new();
         collect_agg_field_names(aggs, &mut fields);
+        if fields.iter().any(|field| field == "_routing") {
+            return Err(crate::routing_ops::fielddata_error());
+        }
         let mut restricted = Vec::new();
         collect_derived_restricted_aggs(aggs, &mut restricted);
         for (field, agg) in restricted {
@@ -11212,7 +11367,7 @@ impl SingleNodeEngine {
         }
         Ok(EngineCountResult {
             response,
-            shards_total: self.shard_total(&scope.indices),
+            shards_total: self.shard_total_of(&scope.resolved),
             failures,
             terminated_early: false,
         })
@@ -13482,6 +13637,10 @@ fn rewrite_query_aliases(
 ) -> QuorixResult<quorix_query::Query> {
     use quorix_query::Query;
     let resolve = |field: &str| -> QuorixResult<String> {
+        // `_routing` is answered from the hidden field that holds the routing of a document.
+        if field == "_routing" {
+            return Ok(crate::join_field::ROUTING_FIELD.to_owned());
+        }
         resolve_field_alias(mapping, field).map(str::to_owned)
     };
     let resolve_field_spec = |spec: &str| -> QuorixResult<String> {

@@ -41,6 +41,8 @@ pub struct ResolvedTarget {
     pub indices: Vec<String>,
     /// Per-index alias filter JSON DSL strings (empty or absent means unfiltered).
     pub index_filters: BTreeMap<String, Vec<String>>,
+    /// Per-index shards that the routing of a request limits the search to (absent means all).
+    pub index_shards: BTreeMap<String, BTreeSet<u32>>,
 }
 
 impl ResolvedTarget {
@@ -82,6 +84,7 @@ pub fn resolve_targets(
         return Ok(ResolvedTarget {
             indices: all_indices,
             index_filters: BTreeMap::new(),
+            index_shards: BTreeMap::new(),
         });
     }
     if raw == "_none" {
@@ -184,6 +187,7 @@ pub fn resolve_targets(
     Ok(ResolvedTarget {
         indices,
         index_filters,
+        index_shards: BTreeMap::new(),
     })
 }
 

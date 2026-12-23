@@ -53,14 +53,14 @@ pub(crate) fn skipped_shards(
         return 0;
     }
     let mut skipped = 0u32;
-    for (position, name) in scope.indices.iter().enumerate() {
+    for position in 0..scope.indices.len() {
         let one = scope.restrict(&[position]);
         let request = CountRequest::new(query.clone());
         let Ok(counted) = engine.count_scope(&one, &request, sec) else {
             continue;
         };
         if counted.response.count == 0 {
-            skipped = skipped.saturating_add(engine.shard_total(std::slice::from_ref(name)));
+            skipped = skipped.saturating_add(engine.shard_total_of(&one.resolved));
         }
     }
     // One shard always runs to produce the empty result.

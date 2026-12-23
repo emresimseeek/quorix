@@ -376,6 +376,8 @@ pub struct TermVectorsResult {
 pub struct TermVectorsRequest {
     pub index: String,
     pub id: Option<String>,
+    /// `routing` of the request.
+    pub routing: Option<String>,
     pub inline_doc: Option<Vec<u8>>,
     pub fields: Option<Vec<String>>,
     pub positions: bool,
@@ -1506,6 +1508,7 @@ impl SingleNodeEngine {
         &self,
         index: &str,
         id: &str,
+        routing: Option<&str>,
         query_dsl: &str,
         sec: &SecurityContext,
     ) -> QuorixResult<ExplainDocResult> {
@@ -1515,6 +1518,8 @@ impl SingleNodeEngine {
             check_read_allowed(&state.metadata)?;
             Arc::clone(&state.metadata)
         };
+        let routing = self.read_routing(index, routing)?;
+        crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
         let scope = Arc::new(self.open_targets(std::slice::from_ref(&shard.name))?);
         let (scope, sec) = self.limit_scope(scope, sec)?;
         let sec = &sec;
@@ -1537,6 +1542,16 @@ impl SingleNodeEngine {
             }
         }
 
+        if let Some((seg_idx, doc_id)) = found {
+            let stored = crate::join_field::routing_of(
+                readers[seg_idx].as_ref(),
+                doc_id,
+                &SecurityContext::unrestricted(),
+            );
+            if crate::routing_ops::misrouted(&meta, id, stored.as_deref(), routing.as_deref()) {
+                found = None;
+            }
+        }
         let Some((seg_idx, doc_id)) = found else {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: "document".to_owned(),
@@ -1587,6 +1602,7 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
     ) -> QuorixResult<TermVectorsResult> {
         let shard = self.shard(&req.index)?;
+        let routing = self.read_routing(&req.index, req.routing.as_deref())?;
         let sec = self.index_security(sec, &shard.name);
         // Rules are applied to segments: a user with rules sees refreshed documents only.
         let limited = if sec.access.is_some() && !sec.hides_nothing() {
@@ -1612,37 +1628,23 @@ impl SingleNodeEngine {
             } else if limited.is_some() {
                 limited_doc.map(|doc| (Some(doc.version), doc.source.to_vec()))
             } else if let Some(id) = &req.id {
-                let mut found = None;
-                if req.realtime
-                    && let Some(p) = state.pending.get(id)
-                {
-                    let vmap = shard.pool.live_version_map();
-                    let deleted = vmap.get(id).is_some_and(|e| e.deleted);
-                    if !deleted {
-                        let ver = vmap.get(id).map_or(1, |e| e.version);
-                        found = Some((Some(ver), p.source.to_vec()));
-                    }
-                }
-                if found.is_none() {
-                    // Fetch the raw stored source under an internal viewer context; field-level
-                    // projection below enforces fail-closed `sec.is_field_allowed(field)`.
-                    let raw_sec = SecurityContext::unrestricted();
-                    for seg in state.segments.iter().rev() {
-                        if let Some(entry) = seg.reader.id_primary_index(&raw_sec).lookup(id) {
-                            let srcs = futures_lite_block_on_stored_sources(
-                                seg.reader.as_ref(),
-                                &[entry.doc_id],
-                                &raw_sec,
-                            )?;
-                            if let Some(Some(bytes)) = srcs.into_iter().next() {
-                                found = Some((Some(1), bytes.to_vec()));
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = &mut state.arena;
-                found
+                crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
+                Self::read_locked(
+                    &shard,
+                    &mut state,
+                    id,
+                    req.realtime,
+                    &SecurityContext::unrestricted(),
+                )?
+                .filter(|doc| {
+                    !crate::routing_ops::misrouted(
+                        &meta,
+                        id,
+                        doc.routing.as_deref(),
+                        routing.as_deref(),
+                    )
+                })
+                .map(|doc| (Some(doc.version), doc.source.to_vec()))
             } else {
                 None
             };

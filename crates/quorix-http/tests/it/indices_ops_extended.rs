@@ -697,6 +697,7 @@ async fn validate_query_explain_and_termvectors_with_fls() {
             &TermVectorsRequest {
                 index: "art".to_owned(),
                 id: Some("1".to_owned()),
+                routing: None,
                 inline_doc: None,
                 fields: None,
                 positions: true,

@@ -461,6 +461,7 @@ impl<'de> QueryParser<'de> {
             "term" => self.parse_term(depth + 1)?,
             "terms" => self.parse_terms(depth + 1)?,
             "ids" => self.parse_ids(depth + 1)?,
+            "_quorix_shards" => self.parse_shard_selection(depth + 1)?,
             "exists" => self.parse_exists(depth + 1)?,
             "prefix" => self.parse_prefix(depth + 1)?,
             "range" => self.parse_range(depth + 1)?,
@@ -903,6 +904,55 @@ impl<'de> QueryParser<'de> {
         })?;
 
         Ok(Query::Ids(IdsQuery { values, boost }))
+    }
+
+    /// The hidden clause that limits a search to the documents of some shards of the index.
+    fn parse_shard_selection(&mut self, _depth: usize) -> QuorixResult<Query> {
+        let mut selected: Vec<u32> = Vec::new();
+        let mut math = quorix_common::ShardMath {
+            routing_num_shards: 1,
+            routing_factor: 1,
+            partition_size: 1,
+        };
+        self.for_each_object_field(|this, key| match key {
+            "shards" => {
+                this.expect_byte(b'[', "array of shards in [_quorix_shards]")?;
+                loop {
+                    match this.peek_ws() {
+                        Some(b']') => {
+                            this.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') => this.parser.read.eat(1),
+                        Some(_) => selected.push(this.parse_u32_value("shard")?),
+                        None => return Err(this.error("unterminated [_quorix_shards]")),
+                    }
+                }
+                Ok(())
+            }
+            "routing_num_shards" => {
+                math.routing_num_shards = this.parse_u32_value(key)?;
+                Ok(())
+            }
+            "routing_factor" => {
+                math.routing_factor = this.parse_u32_value(key)?;
+                Ok(())
+            }
+            "partition_size" => {
+                math.partition_size = this.parse_u32_value(key)?;
+                Ok(())
+            }
+            other => Err(this.error(format!(
+                "[_quorix_shards] query does not support field [{other}]"
+            ))),
+        })?;
+        Ok(Query::Slice(crate::dsl::SliceQuery {
+            field: "_id".to_owned(),
+            id: 0,
+            max: 1,
+            shards: Some(crate::dsl::ShardSelection { selected, math }),
+            layout: None,
+        }))
     }
 
     fn parse_exists(&mut self, _depth: usize) -> QuorixResult<Query> {
@@ -2396,6 +2446,7 @@ impl<'de> QueryParser<'de> {
                 let mut index = None;
                 let mut id = None;
                 let mut artificial: Option<String> = None;
+                let mut routing = None;
                 self.for_each_object_field(|p, key| match key {
                     "doc" => {
                         artificial = Some(p.capture_raw_json_str(depth + 1)?.to_owned());
@@ -2409,10 +2460,12 @@ impl<'de> QueryParser<'de> {
                         id = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
-                    // A shard answers for every document of its index, so the routing of the
-                    // item has no effect here; `fields` and `per_field_analyzer` only shape the
-                    // term vectors of the item.
-                    "routing" | "version" | "version_type" | "per_field_analyzer" => {
+                    "routing" => {
+                        routing = Some(p.parse_string_or_scalar_as_string()?);
+                        Ok(())
+                    }
+                    // `fields` and `per_field_analyzer` only shape the term vectors of the item.
+                    "version" | "version_type" | "per_field_analyzer" => {
                         p.skip_json_value(1)?;
                         Ok(())
                     }
@@ -2446,7 +2499,7 @@ impl<'de> QueryParser<'de> {
                     return Ok(MoreLikeThisLike::Artificial(source));
                 }
                 let id = id.unwrap_or_default();
-                Ok(MoreLikeThisLike::Doc(MltDocRef { index, id }))
+                Ok(MoreLikeThisLike::Doc(MltDocRef { index, id, routing }))
             }
             Some(_) => Err(self.error_at_prev(
                 "expected text string or document reference object in [more_like_this]",

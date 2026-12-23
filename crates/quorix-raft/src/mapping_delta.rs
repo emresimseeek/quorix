@@ -541,6 +541,7 @@ pub(crate) fn apply_mapping_groups(
                 numeric_detection: existing_meta.mapping.numeric_detection,
                 dynamic_templates: existing_meta.mapping.dynamic_templates.clone(),
                 source_enabled: existing_meta.mapping.source_enabled,
+                routing_required: existing_meta.mapping.routing_required,
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),

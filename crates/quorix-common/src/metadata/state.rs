@@ -1516,6 +1516,9 @@ pub struct IndexMapping {
     /// Whether `_source` is kept (`_source.enabled`); `false` hides it from reads.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub source_enabled: bool,
+    /// Whether every write and read must name a routing (`_routing.required`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub routing_required: bool,
     /// Top-level field mappings in canonical alphabetical order.
     #[serde(default)]
     pub fields: BTreeMap<String, FieldMapping>,
@@ -1533,6 +1536,7 @@ impl IndexMapping {
             numeric_detection: false,
             dynamic_templates: Vec::new(),
             source_enabled: true,
+            routing_required: false,
             fields: BTreeMap::new(),
         }
     }
@@ -1938,6 +1942,9 @@ pub struct MappingRootUpdate {
     /// The complete `dynamic_templates` list after the update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_templates: Option<Vec<DynamicTemplate>>,
+    /// New `_routing.required`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_required: Option<bool>,
 }
 
 impl MappingRootUpdate {
@@ -1959,6 +1966,9 @@ impl MappingRootUpdate {
                 .dynamic_templates
                 .as_ref()
                 .is_some_and(|v| *v != mapping.dynamic_templates)
+            || self
+                .routing_required
+                .is_some_and(|v| v != mapping.routing_required)
     }
 }
 
@@ -2794,6 +2804,9 @@ impl ClusterState {
                     .and_then(|r| r.dynamic_templates.clone())
                     .unwrap_or_else(|| existing_meta.mapping.dynamic_templates.clone()),
                 source_enabled: existing_meta.mapping.source_enabled,
+                routing_required: root
+                    .and_then(|r| r.routing_required)
+                    .unwrap_or(existing_meta.mapping.routing_required),
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),

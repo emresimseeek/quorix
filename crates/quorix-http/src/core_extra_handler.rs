@@ -278,6 +278,26 @@ fn op_search_shards(
 ) -> QuorixResult<Resp> {
     let requested = ctx.matched.param("index");
     let names = engine.resolve_indices(requested, false, true)?;
+    let mut resolved = engine.resolve_search_targets(requested, false, true)?;
+    engine.restrict_search_routing(&mut resolved, requested, &ctx.query.extra)?;
+    if let Ok(body) = serde_json::from_slice::<Value>(&ctx.effective_body)
+        && let Some(slice) = body.get("slice")
+    {
+        let number = |key: &str| {
+            slice
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        if let (Some(id), Some(max)) = (number("id"), number("max")) {
+            crate::routing_ops::restrict_by_slice(
+                &engine.metadata_store().current_state(),
+                &mut resolved,
+                id,
+                max,
+            );
+        }
+    }
     let view = crate::cluster_view::ClusterView::of(engine);
     let indices = view.select(Some(&names));
     let body = parse_body_json(ctx);
@@ -297,50 +317,18 @@ fn op_search_shards(
             });
         }
     }
-    // `_shards:0,2` limits the answer to those shards.
-    let only: Option<Vec<u32>> = ctx
-        .query
-        .extra
-        .get("preference")
-        .and_then(|p| p.strip_prefix("_shards:"))
-        .map(|list| {
-            list.split(',')
-                .take_while(|part| !part.starts_with('|'))
-                .filter_map(|part| part.trim().parse().ok())
-                .collect()
-        });
-    let keep = |index: &crate::cluster_view::IndexView, shard: u32| {
-        if only.as_ref().is_some_and(|only| !only.contains(&shard)) {
-            return false;
-        }
-        let Some((Some(id), Some(max))) = slice else {
-            return true;
-        };
-        // The slice is applied to the position among the shards that are searched.
-        let mut searched: Vec<u32> = index
-            .routing
-            .iter()
-            .map(|r| r.shard_id.as_u32())
-            .filter(|s| only.as_ref().is_none_or(|only| only.contains(s)))
-            .collect();
-        searched.sort_unstable();
-        searched.dedup();
-        let Some(ordinal) = searched.iter().position(|s| *s == shard) else {
-            return false;
-        };
-        let (id, max, count) = (id as usize, max as usize, searched.len());
-        // Same split as a `slice` query: spread over the shards, or the shards over the slices.
-        if max >= count {
-            ordinal == id % count
-        } else {
-            ordinal % max == id
-        }
-    };
-    let details = |index: &crate::cluster_view::IndexView| {
-        crate::search_shards_aliases::describe(&view.state, &index.name, requested)
-    };
     let mut out = Vec::with_capacity(512);
-    crate::cluster_report::write_search_shards(&mut out, &view, &indices, &keep, &details);
+    let aliases = crate::routing_ops::search_shards_aliases(
+        &engine.metadata_store().current_state(),
+        requested,
+    );
+    crate::cluster_report::write_search_shards(
+        &mut out,
+        &view,
+        &indices,
+        &resolved.index_shards,
+        &aliases,
+    );
     Ok(crate::server::json_response(
         StatusCode::OK,
         hyper::body::Bytes::from(out),

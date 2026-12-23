@@ -153,11 +153,17 @@ fn write_term_vectors_result(out: &mut Vec<u8>, res: &TermVectorsResult) {
     if let Some(ver) = res.version {
         out.extend_from_slice(b",\"_version\":");
         write_u64(out, ver);
+    } else if !res.found {
+        out.extend_from_slice(b",\"_version\":0");
     }
     out.extend_from_slice(b",\"found\":");
     write_bool(out, res.found);
     out.extend_from_slice(b",\"took\":");
     write_u64(out, res.took_ms);
+    if !res.found {
+        out.push(b'}');
+        return;
+    }
     out.extend_from_slice(b",\"term_vectors\":{");
     for (fi, ftv) in res.term_vectors.iter().enumerate() {
         if fi > 0 {
@@ -295,6 +301,7 @@ const MTV_ITEM_KEYS: &[&str] = &[
     "realtime",
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn parse_mtermvectors_requests(
     default_index: Option<&str>,
     body: &[u8],
@@ -303,6 +310,7 @@ fn parse_mtermvectors_requests(
     default_field_stats: bool,
     default_term_stats: bool,
     default_realtime: bool,
+    default_routing: Option<&str>,
 ) -> QuorixResult<Vec<TermVectorsRequest>> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Vec::new());
@@ -344,6 +352,13 @@ fn parse_mtermvectors_requests(
                 ArenaValue::Str(s) => Some((*s).to_owned()),
                 _ => None,
             });
+            let routing = obj
+                .get("routing")
+                .and_then(|v| match v {
+                    ArenaValue::Str(s) => Some((*s).to_owned()),
+                    _ => None,
+                })
+                .or_else(|| default_routing.map(str::to_owned));
             let inline_doc = obj.get("doc").map(|v| {
                 let mut buf = Vec::new();
                 crate::json_out::write_arena_value(&mut buf, v);
@@ -389,6 +404,7 @@ fn parse_mtermvectors_requests(
             reqs.push(TermVectorsRequest {
                 index,
                 id,
+                routing,
                 inline_doc,
                 fields,
                 positions,
@@ -453,6 +469,13 @@ fn parse_mtermvectors_requests(
                 reqs.push(TermVectorsRequest {
                     index: index.clone(),
                     id: Some((*id).to_owned()),
+                    routing: params_obj
+                        .and_then(|o| o.get("routing"))
+                        .and_then(|v| match v {
+                            ArenaValue::Str(s) => Some((*s).to_owned()),
+                            _ => None,
+                        })
+                        .or_else(|| default_routing.map(str::to_owned)),
                     inline_doc: None,
                     fields: fields.clone(),
                     positions,
@@ -1552,19 +1575,25 @@ async fn op_explain(
     let sec = ctx.security_context.clone();
     let index_for_err = index.clone();
     let id_for_err = id.clone();
-    let res = match blocking(move || eng.explain_doc(&index, &id, &query_dsl, &sec)).await {
-        Ok(res) => res,
-        Err(QuorixError::ResourceNotFound { resource_type, .. }) if resource_type == "document" => {
-            let mut out = Vec::with_capacity(96);
-            out.extend_from_slice(b"{\"_index\":");
-            write_json_str(&mut out, &index_for_err);
-            out.extend_from_slice(b",\"_id\":");
-            write_json_str(&mut out, &id_for_err);
-            out.extend_from_slice(b",\"matched\":false}");
-            return Ok(ok_json(StatusCode::NOT_FOUND, out));
-        }
-        Err(err) => return Err(err),
-    };
+    let routing = ctx.query.extra.get("routing").cloned();
+    let res =
+        match blocking(move || eng.explain_doc(&index, &id, routing.as_deref(), &query_dsl, &sec))
+            .await
+        {
+            Ok(res) => res,
+            Err(QuorixError::ResourceNotFound { resource_type, .. })
+                if resource_type == "document" =>
+            {
+                let mut out = Vec::with_capacity(96);
+                out.extend_from_slice(b"{\"_index\":");
+                write_json_str(&mut out, &index_for_err);
+                out.extend_from_slice(b",\"_id\":");
+                write_json_str(&mut out, &id_for_err);
+                out.extend_from_slice(b",\"matched\":false}");
+                return Ok(ok_json(StatusCode::NOT_FOUND, out));
+            }
+            Err(err) => return Err(err),
+        };
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(b"{\"_index\":");
     write_json_str(&mut out, &res.index);
@@ -1695,6 +1724,7 @@ async fn op_termvectors(
     let req = TermVectorsRequest {
         index,
         id,
+        routing: ctx.query.extra.get("routing").cloned(),
         inline_doc,
         fields: body_fields.or(query_fields),
         positions,
@@ -1739,6 +1769,7 @@ async fn op_mtermvectors(
         field_statistics,
         term_statistics,
         realtime,
+        ctx.query.extra.get("routing").map(String::as_str),
     )?;
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
@@ -1754,9 +1785,9 @@ async fn op_mtermvectors(
             list.push(match eng.term_vectors(req, &sec) {
                 Ok(done) => Ok(done),
                 // An unknown index fails that document only.
-                Err(err @ QuorixError::IndexNotFound { .. }) => {
-                    Err((req.index.clone(), req.id.clone(), err))
-                }
+                Err(
+                    err @ (QuorixError::IndexNotFound { .. } | QuorixError::RoutingMissing { .. }),
+                ) => Err((req.index.clone(), req.id.clone(), err)),
                 Err(err) => return Err(err),
             });
         }

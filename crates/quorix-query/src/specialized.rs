@@ -992,6 +992,7 @@ fn live_doc_freq(
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_mlt_tokens(
     items: &[MoreLikeThisLike],
     fields: &[String],
@@ -1000,6 +1001,7 @@ fn collect_mlt_tokens(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
     mut referenced_ids: Option<&mut Vec<String>>,
+    shards: Option<quorix_common::ShardMath>,
 ) -> QuorixResult<HashMap<String, HashMap<String, u32>>> {
     let mut out: HashMap<String, HashMap<String, u32>> = HashMap::new();
     for item in items {
@@ -1041,6 +1043,15 @@ fn collect_mlt_tokens(
                 }
                 if let Some((seg_idx, doc_id)) = find_doc_by_id(segments, sec, &doc_ref.id) {
                     let segment = segments[seg_idx];
+                    // A reference whose routing leads to another shard does not find the document.
+                    let wrong_shard = shards.is_some_and(|math| {
+                        let stored = crate::slice::stored_routing(segment, doc_id);
+                        math.doc_shard(&doc_ref.id, stored.as_deref())
+                            != math.doc_shard(&doc_ref.id, doc_ref.routing.as_deref())
+                    });
+                    if wrong_shard {
+                        continue;
+                    }
                     if let Some(raw) = fetch_doc_source(segment, doc_id, sec)? {
                         let extracted = parse_source_fields(&raw, fields)?;
                         for field in fields {
@@ -1131,6 +1142,7 @@ pub fn rewrite_more_like_this(
         sec,
         analyzers,
         Some(&mut referenced_ids),
+        q.shards,
     )?;
     let unlike_map = collect_mlt_tokens(
         &q.unlike,
@@ -1140,6 +1152,7 @@ pub fn rewrite_more_like_this(
         sec,
         analyzers,
         Some(&mut referenced_ids),
+        q.shards,
     )?;
 
     let num_docs = shard_stats.max_doc().max(1);
