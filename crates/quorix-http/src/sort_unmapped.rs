@@ -91,8 +91,11 @@ pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> Quo
     if fits {
         return Ok(());
     }
-    Err(QuorixError::IllegalArgument {
+    Err(QuorixError::Typed {
+        status: 400,
+        error_type: "number_format_exception".to_owned(),
         reason: format!("For input string: \"{text}\""),
+        caused_by: None,
     })
 }
 

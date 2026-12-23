@@ -593,6 +593,17 @@ fn parse_sort_value(
                                 nested_spec.max_children = Some(max_c);
                             }
                             spec = spec.with_nested(nested_spec);
+                        } else if let Some(path) =
+                            opts.get("nested_path").and_then(ArenaValue::as_str)
+                        {
+                            // The older spelling of `nested`.
+                            let mut nested_spec = quorix_search::NestedSortSpec::new(path);
+                            if let Some(filter_val) = opts.get("nested_filter") {
+                                let mut qbytes = Vec::new();
+                                write_arena_value(&mut qbytes, filter_val);
+                                nested_spec.filter = Some(parse_query_dsl_bytes(&qbytes)?);
+                            }
+                            spec = spec.with_nested(nested_spec);
                         }
                     }
                     _ => return Err(parse_err("malformed sort clause")),
