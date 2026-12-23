@@ -361,7 +361,7 @@ where
 
     let effective_shard_limit = match shard_size {
         Some(-1) => usize::MAX,
-        Some(n) if n > 0 => n as usize,
+        Some(n) if n > 0 => (n as usize).max(size),
         _ => size.saturating_mul(2).max(100),
     };
 

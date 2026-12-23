@@ -1314,13 +1314,15 @@ pub fn execute_histogram_agg(
 
     // Pass 1: discover bucket bounds so we can choose dense Vec<u64> vs sparse HashMap.
     for (seg_idx, segment) in segments.iter().enumerate() {
-        for_each_segment_f64(
+        crate::range_values::for_each_histogram_value(
             seg_idx,
             segment.as_ref(),
             &spec.field,
             sec,
             spec.missing,
             fill_mask,
+            interval,
+            offset,
             |_doc_id, v| {
                 if !v.is_finite() {
                     return;
@@ -1384,13 +1386,15 @@ pub fn execute_histogram_agg(
         let mut counts = vec![0_u64; span];
 
         for (seg_idx, segment) in segments.iter().enumerate() {
-            for_each_segment_f64(
+            crate::range_values::for_each_histogram_value(
                 seg_idx,
                 segment.as_ref(),
                 &spec.field,
                 sec,
                 spec.missing,
                 fill_mask,
+                interval,
+                offset,
                 |doc_id, v| {
                     if !v.is_finite() {
                         return;
@@ -1424,13 +1428,15 @@ pub fn execute_histogram_agg(
         let entry_bytes = (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
 
         for (seg_idx, segment) in segments.iter().enumerate() {
-            for_each_segment_f64(
+            crate::range_values::for_each_histogram_value(
                 seg_idx,
                 segment.as_ref(),
                 &spec.field,
                 sec,
                 spec.missing,
                 fill_mask,
+                interval,
+                offset,
                 |doc_id, v| {
                     if !v.is_finite() {
                         return;
@@ -2714,6 +2720,7 @@ pub fn execute_auto_date_histogram_agg(
         .map(|b| parse_date_bound_ms(b, &tz, now_ms))
         .transpose()?;
     check_field_fls(segments, &spec.field, sec)?;
+    crate::range_values::reject_range_field(segments, &spec.field, sec, "auto_date_histogram")?;
 
     let mut min_ms: Option<i64> = None;
     let mut max_ms: Option<i64> = None;

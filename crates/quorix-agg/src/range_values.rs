@@ -1,0 +1,296 @@
+//! Range fields (`integer_range`, `date_range`, ...) as the source of `histogram` and
+//! `date_histogram`: a document counts once in every bucket one of its ranges overlaps.
+//!
+//! Range values are kept as keyword text such as `[1,12]` or `(2024-01-15,2024-03-10)`; the
+//! bounds are made inclusive here the way the reference stores them.
+
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_index::{NO_MORE_DOCS, SegmentReader};
+use quorix_query::{MICRO_BATCH_DOCS, SelectionMask};
+
+use crate::histogram::{effective_mask_1024, for_each_segment_f64, parse_date_math_ms};
+use crate::traits::too_many_buckets_error;
+
+/// Most buckets one range may span before the request is refused.
+const MAX_BUCKETS_PER_RANGE: i128 = 65_536;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeKind {
+    Integer,
+    Float,
+    Date,
+    Ip,
+}
+
+/// The kind of the range field, `None` when `field` is not a range field in `segment`.
+pub(crate) fn range_kind(
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+) -> Option<RangeKind> {
+    let fid = segment.field_id_by_name(field, sec)?;
+    let info = segment.field_info(fid, sec)?;
+    match info.field_type.as_str() {
+        "integer_range" | "long_range" => Some(RangeKind::Integer),
+        "float_range" | "double_range" => Some(RangeKind::Float),
+        "date_range" => Some(RangeKind::Date),
+        "ip_range" => Some(RangeKind::Ip),
+        _ => None,
+    }
+}
+
+/// Refuses `agg` on a range field, as the reference does for aggregations without range support.
+pub(crate) fn reject_range_field(
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    field: &str,
+    sec: &SecurityContext,
+    agg: &str,
+) -> QuorixResult<()> {
+    for segment in segments {
+        if range_kind(segment.as_ref(), field, sec).is_some()
+            && let Some(info) = segment
+                .field_id_by_name(field, sec)
+                .and_then(|fid| segment.field_info(fid, sec))
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Field [{field}] of type [{}] is not supported for aggregation [{agg}]",
+                    info.field_type
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Parses one stored range text into inclusive `(from, to)` bounds as numbers.
+fn parse_range(text: &str, kind: RangeKind, float32: bool) -> Option<(f64, f64)> {
+    let lower_inclusive = text.starts_with('[');
+    let upper_inclusive = text.ends_with(']');
+    let inner = text.get(1..text.len().checked_sub(1)?)?;
+    let (lo, hi) = inner.split_once(',')?;
+    let bound = |raw: &str| -> Option<Option<f64>> {
+        if raw == "*" {
+            return Some(None);
+        }
+        match kind {
+            RangeKind::Integer => raw.parse::<i64>().ok().map(|v| Some(v as f64)),
+            RangeKind::Float => raw.parse::<f64>().ok().map(Some),
+            RangeKind::Date => parse_date_math_ms(raw, &jiff::tz::TimeZone::UTC, 0)
+                .ok()
+                .map(|v| Some(v as f64)),
+            RangeKind::Ip => None,
+        }
+    };
+    let from = bound(lo)?;
+    let to = bound(hi)?;
+    let step_up = |v: f64| match kind {
+        RangeKind::Float if float32 => f64::from((v as f32).next_up()),
+        RangeKind::Float => v.next_up(),
+        _ => v + 1.0,
+    };
+    let step_down = |v: f64| match kind {
+        RangeKind::Float if float32 => f64::from((v as f32).next_down()),
+        RangeKind::Float => v.next_down(),
+        _ => v - 1.0,
+    };
+    let from = match from {
+        None => f64::NEG_INFINITY,
+        Some(v) if lower_inclusive => v,
+        Some(v) => step_up(v),
+    };
+    let to = match to {
+        None => f64::INFINITY,
+        Some(v) if upper_inclusive => v,
+        Some(v) => step_down(v),
+    };
+    Some((from, to))
+}
+
+/// Calls `on_doc` with the ranges of every selected document of the segment.
+fn for_each_range_doc(
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    field: &str,
+    kind: RangeKind,
+    sec: &SecurityContext,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    mut on_doc: impl FnMut(u32, &mut Vec<(f64, f64)>) -> QuorixResult<()>,
+) -> QuorixResult<()> {
+    let max_doc = segment.effective_live_docs(sec).max_doc();
+    let Some(fid) = segment.field_id_by_name(field, sec) else {
+        return Ok(());
+    };
+    let float32 = segment
+        .field_info(fid, sec)
+        .is_some_and(|i| i.field_type == "float_range");
+    let live = segment.effective_live_docs(sec);
+    let mut per_doc: std::collections::HashMap<u32, Vec<(f64, f64)>> =
+        std::collections::HashMap::new();
+    if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    {
+        let mut iter = dict.iter_all();
+        while let Some((term, meta)) = iter.next_ref()? {
+            let Ok(text) = std::str::from_utf8(term) else {
+                continue;
+            };
+            let Some(range) = parse_range(text, kind, float32) else {
+                continue;
+            };
+            let mut cursor =
+                postings
+                    .open_cursor_from_term_meta(&meta)
+                    .map_err(|e| QuorixError::Internal {
+                        reason: format!("failed to open range term cursor: {e}"),
+                        caused_by: None,
+                    })?;
+            loop {
+                let doc = cursor.next_doc();
+                if doc == NO_MORE_DOCS {
+                    break;
+                }
+                if live.is_live(doc) {
+                    per_doc.entry(doc).or_default().push(range);
+                }
+            }
+        }
+    }
+    let mut mask = SelectionMask::new_empty();
+    let mut ranges = Vec::new();
+    let mut base_doc = 0_u32;
+    while base_doc < max_doc {
+        mask.clear_all();
+        fill_mask(seg_idx, base_doc, &mut mask);
+        let remaining = (max_doc - base_doc) as usize;
+        if remaining < MICRO_BATCH_DOCS {
+            mask.mask_tail(remaining);
+        }
+        if !mask.is_empty() {
+            let (eff, active) = effective_mask_1024(segment, sec, base_doc, &mask);
+            if active > 0 {
+                for (wi, &bits) in eff.iter().enumerate() {
+                    let mut w = bits;
+                    let base = base_doc + ((wi as u32) << 6);
+                    while w != 0 {
+                        let doc = base + w.trailing_zeros();
+                        w &= w - 1;
+                        ranges.clear();
+                        if let Some(found) = per_doc.get(&doc) {
+                            ranges.extend_from_slice(found);
+                        }
+                        if !ranges.is_empty() {
+                            ranges.sort_by(|a, b| {
+                                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            on_doc(doc, &mut ranges)?;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+            break;
+        };
+        base_doc = next;
+    }
+    Ok(())
+}
+
+/// Values of `histogram` buckets for one segment: the plain numbers of a numeric field, or for
+/// a range field one value inside every bucket a document's ranges overlap (each bucket once
+/// per document).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_histogram_value(
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+    missing: Option<f64>,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    interval: f64,
+    offset: f64,
+    mut on_value: impl FnMut(u32, f64),
+) -> QuorixResult<()> {
+    let Some(kind) = range_kind(segment, field, sec) else {
+        return for_each_segment_f64(seg_idx, segment, field, sec, missing, fill_mask, on_value);
+    };
+    if kind == RangeKind::Ip {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Expected numeric range type but found non-numeric range [ip_range]".to_owned(),
+        });
+    }
+    if missing.is_some() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Can't apply missing values on a class org.opensearch.search.aggregations.support.ValuesSource$Range".to_owned(),
+        });
+    }
+    for_each_range_doc(
+        seg_idx,
+        segment,
+        field,
+        kind,
+        sec,
+        fill_mask,
+        |doc, ranges| {
+            let mut previous = f64::NEG_INFINITY;
+            for &(from, to) in ranges.iter() {
+                let start = ((from - offset) / interval).floor();
+                let end = ((to - offset) / interval).floor();
+                if !start.is_finite() || !end.is_finite() {
+                    return Err(too_many_buckets_error(
+                        MAX_BUCKETS_PER_RANGE as u64,
+                        u64::MAX,
+                    ));
+                }
+                let span = (end - start.max(previous)) as i128 + 1;
+                if span > MAX_BUCKETS_PER_RANGE {
+                    return Err(too_many_buckets_error(
+                        MAX_BUCKETS_PER_RANGE as u64,
+                        u64::try_from(span).unwrap_or(u64::MAX),
+                    ));
+                }
+                let mut key = start.max(previous);
+                while key <= end {
+                    if key != previous {
+                        on_value(doc, key * interval + offset + interval / 2.0);
+                    }
+                    key += 1.0;
+                }
+                if end > previous {
+                    previous = end;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RangeKind, parse_range};
+
+    #[test]
+    fn integer_bounds_become_inclusive() {
+        assert_eq!(
+            parse_range("[1,12)", RangeKind::Integer, false),
+            Some((1.0, 11.0))
+        );
+        assert_eq!(
+            parse_range("(1,12]", RangeKind::Integer, false),
+            Some((2.0, 12.0))
+        );
+    }
+
+    #[test]
+    fn open_ends_are_infinite() {
+        let (from, to) = parse_range("[*,5]", RangeKind::Integer, false).unwrap();
+        assert!(from.is_infinite() && from < 0.0);
+        assert_eq!(to, 5.0);
+    }
+
+    #[test]
+    fn float_exclusive_bound_moves_one_step() {
+        let (from, _) = parse_range("(1.5,2.5]", RangeKind::Float, false).unwrap();
+        assert!(from > 1.5 && from < 1.5000001);
+    }
+}
