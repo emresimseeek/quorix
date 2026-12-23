@@ -365,11 +365,15 @@ impl ClusterCore {
         if !leads && !self.heard_leader.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let bound = if leads {
-            metrics.local_committed.as_ref().map(|id| id.index)
-        } else {
-            metrics.cluster_committed.as_ref().map(|id| id.index)
-        };
+        if leads {
+            // A new leader knows the commit index of its predecessors only after the first
+            // entry of its own term is applied; before that its state may lag.
+            return metrics
+                .last_applied
+                .as_ref()
+                .is_some_and(|id| id.committed_leader_id().term == metrics.current_term);
+        }
+        let bound = metrics.cluster_committed.as_ref().map(|id| id.index);
         metrics.current_leader.is_some()
             && bound.is_some()
             && metrics.last_applied.as_ref().map(|id| id.index) >= bound
