@@ -35,6 +35,8 @@ const MAX_LOCK_SLOTS: usize = 256;
 /// What a job needs from the node; shared by the alerting and the detector jobs.
 pub(crate) struct JobHooks {
     engine: OnceLock<Weak<SingleNodeEngine>>,
+    /// The handler of the node, for requests that a job makes to its own node.
+    handler: OnceLock<Weak<crate::admin_handler::UnifiedHttpHandler>>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
     alerting: OnceLock<Arc<quorix_plugins::AlertingEngine>>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
@@ -51,6 +53,7 @@ impl JobHooks {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             engine: OnceLock::new(),
+            handler: OnceLock::new(),
             #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
             alerting: OnceLock::new(),
             #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
@@ -69,6 +72,15 @@ impl JobHooks {
 
     pub(crate) fn engine(&self) -> Option<Arc<SingleNodeEngine>> {
         self.engine.get().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn bind_handler(&self, handler: Weak<crate::admin_handler::UnifiedHttpHandler>) {
+        let _ = self.handler.set(handler);
+    }
+
+    #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+    pub(crate) fn handler(&self) -> Option<Arc<crate::admin_handler::UnifiedHttpHandler>> {
+        self.handler.get().and_then(Weak::upgrade)
     }
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
@@ -598,21 +610,24 @@ impl quorix_plugins::AlertingSearchBackend for LiveBackend {
     fn cluster_metrics(
         &self,
         input: &quorix_plugins::MonitorInput,
-        _sec: &SecurityContext,
+        sec: &SecurityContext,
     ) -> Result<quorix_plugins::alerting::json::JsonValue, String> {
-        let quorix_plugins::MonitorInput::ClusterMetrics { api_type, .. } = input else {
+        let quorix_plugins::MonitorInput::ClusterMetrics {
+            api_type,
+            path_params,
+            ..
+        } = input
+        else {
             return Err("not a cluster metrics input".to_owned());
         };
-        if api_type != "CLUSTER_HEALTH" {
-            return Err(format!("the cluster API [{api_type}] is not available"));
-        }
         let engine = self.engine()?;
-        let name = engine.metadata_store().current_state().cluster_name.clone();
-        let mut out = Vec::with_capacity(512);
-        crate::cluster_view::ClusterView::of(&engine)
-            .health(None)
-            .write_json(&mut out, &name, "cluster", false);
-        let text = String::from_utf8(out).map_err(|err| err.to_string())?;
+        let handler = self
+            .hooks
+            .upgrade()
+            .and_then(|hooks| hooks.handler())
+            .ok_or_else(|| "the node is shutting down".to_owned())?;
+        let sec = job_security(&engine, sec);
+        let text = crate::cluster_metrics::run(&handler, api_type, path_params, sec)?;
         quorix_plugins::alerting::json::parse_json(&text)
     }
 
