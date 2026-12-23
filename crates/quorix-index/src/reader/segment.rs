@@ -46,6 +46,7 @@ use crate::reader::scoped::{
     ScopedBkdNdReader, ScopedBkdReader, ScopedDocValues, ScopedIdIndex, ScopedPositions,
     ScopedPostings, ScopedStarTree, ScopedTermDict, ScopedVectorReader,
 };
+use crate::reader::seq_no_column::{SEQ_NO_FIELD_ID, SeqNoColumn};
 use crate::star_tree::StarTreeReader;
 use crate::stored_fields::format::{
     BLOCK_INDEX_ENTRY_LEN, BlockIndexEntry, DEFAULT_MAX_UNCOMPRESSED_BLOCK_BYTES, DecodedBlock,
@@ -983,6 +984,10 @@ struct QsegSegmentInner {
     doc_values_decoded: Option<Arc<[u8]>>,
     doc_values_cache: CoarseMap<u32, CachedDocValuesEntry>,
     doc_values_doc_count: u32,
+    /// `_seq_no` as a numeric column, built from the `_id` index on first use.
+    seq_no_column: OnceLock<Option<SeqNoColumn>>,
+    /// Field information the `_seq_no` column reports: a `long` read from doc values.
+    seq_no_info: FieldInfoEntry,
     /// `(field_id, scaling_factor)` of the `scaled_float` columns, supplied from the index
     /// mapping; empty until [`QsegSegmentReader::set_scaled_fields`] runs.
     scaled_fields: crate::arc_swap::ArcSwap<Vec<(u32, f64)>>,
@@ -1269,6 +1274,8 @@ impl QsegSegmentInner {
             doc_values_decoded,
             doc_values_cache,
             doc_values_doc_count,
+            seq_no_column: OnceLock::new(),
+            seq_no_info: crate::reader::seq_no_column::seq_no_field_info(),
             scaled_fields: crate::arc_swap::ArcSwap::from_pointee(Vec::new()),
             field_aliases: crate::arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()),
             date_formats: crate::arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()),
@@ -1658,6 +1665,31 @@ impl QsegSegmentReader {
         vs.field_memory_breakdowns(sec)
     }
 
+    /// The `_seq_no` column, which is built on the first call.
+    fn seq_no_doc_values(&self, sec: &SecurityContext) -> Option<ScopedDocValues<'_>> {
+        let column = self
+            .inner
+            .seq_no_column
+            .get_or_init(|| {
+                let ids = IdPrimaryIndexReader::from_qseg(&self.inner.qseg).ok()?;
+                SeqNoColumn::build(&ids, self.inner.qseg.doc_count())
+            })
+            .as_ref()?;
+        let num = DocValuesSectionReader::open_numeric_column_cached(
+            &column.bytes,
+            column.doc_count,
+            &column.entry,
+            ColumnKind::NumericI64,
+            &column.block_offsets,
+            &column.window_bounds,
+        );
+        Some(ScopedDocValues::new_numeric(
+            num,
+            self.effective_live_docs(sec),
+            sec.has_dls(),
+        ))
+    }
+
     fn is_field_id_allowed(&self, field_id: FieldId, sec: &SecurityContext) -> bool {
         if !sec.has_fls() {
             return true;
@@ -1795,6 +1827,9 @@ impl SegmentReader for QsegSegmentReader {
     }
 
     fn doc_values(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedDocValues<'_>> {
+        if field_id == SEQ_NO_FIELD_ID {
+            return self.seq_no_doc_values(sec);
+        }
         if !self.is_field_id_allowed(field_id, sec) {
             return None;
         }
@@ -1945,6 +1980,9 @@ impl SegmentReader for QsegSegmentReader {
     }
 
     fn field_info(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&FieldInfoEntry> {
+        if field_id == SEQ_NO_FIELD_ID {
+            return self.inner.has_id_index.then_some(&self.inner.seq_no_info);
+        }
         let &idx = self.inner.field_info_by_id.get(&field_id.as_u32())?;
         let entry = self.inner.field_infos.as_ref()?.fields.get(idx)?;
         sec.is_field_allowed(&entry.name).then_some(entry)
@@ -1956,6 +1994,9 @@ impl SegmentReader for QsegSegmentReader {
         }
         if let Some(fid) = self.inner.field_id_by_name.get(field_name) {
             return Some(*fid);
+        }
+        if field_name == "_seq_no" && self.inner.has_id_index {
+            return Some(SEQ_NO_FIELD_ID);
         }
         let aliases = self.inner.field_aliases.load();
         let target = aliases.get(field_name)?;

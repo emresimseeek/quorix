@@ -1162,6 +1162,7 @@ fn validate_query_field_types(
     for index in indices {
         if let Ok(meta) = engine.get_index_metadata(index) {
             validate_query_against_meta(&meta, query)?;
+            crate::field_query_checks::check_field_queries(&meta, query)?;
         }
     }
     Ok(())

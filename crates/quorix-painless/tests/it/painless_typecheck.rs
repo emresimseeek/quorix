@@ -1118,3 +1118,54 @@ fn allowlist_resolution_reports_structured_errors() {
     assert!(allowlist::resolve_method(&matcher, "find", 1, &[PainlessType::Int]).is_ok());
     assert!(allowlist::resolve_method(&matcher, "find", 2, &[]).is_err());
 }
+
+#[test]
+fn variables_of_the_context_cannot_be_redefined() {
+    let already = ["variable [params] is already defined"];
+    for source in [
+        "int params = 1; return params",
+        "def params = 1; return params",
+        "for (params in [1]) { return params } return 0",
+        "return [1].stream().mapToInt(params -> params).sum()",
+    ] {
+        assert_compile_error(source, ScriptContext::Score, &already);
+    }
+    assert_compile_error(
+        "int doc = 1; return doc",
+        ScriptContext::Filter,
+        &["variable [doc] is already defined"],
+    );
+    assert_compile_error(
+        "int _score = 1; return _score",
+        ScriptContext::Score,
+        &["variable [_score] is already defined"],
+    );
+    assert_compile_error(
+        "int ctx = 1;",
+        ScriptContext::Update,
+        &["variable [ctx] is already defined"],
+    );
+    // Names that the context does not provide stay free.
+    compile("int doc = 1; return doc", ScriptContext::PainlessTest);
+    compile("int ctx = 1; return ctx", ScriptContext::Score);
+}
+
+#[test]
+fn instanceof_accepts_class_names_of_the_allowlist() {
+    compile(
+        "for (e in params.m.entrySet()) { if (e instanceof Map.Entry) { return 1 } } return 0",
+        ScriptContext::Score,
+    );
+}
+
+#[test]
+fn function_parameters_and_aggregation_scripts_may_reuse_context_names() {
+    compile(
+        "int f(int doc, int params) { return doc + params } return f(1, 2)",
+        ScriptContext::Score,
+    );
+    compile(
+        "def doc = 1; def state = 2; return doc + state",
+        ScriptContext::Aggs,
+    );
+}

@@ -12,6 +12,7 @@ mod data_streams_and_rollover;
 mod durable_config_restart;
 mod dynamic_limits_http;
 mod dynamic_mapping_http;
+mod field_metadata_http;
 mod field_values_wide;
 mod float_literal_queries;
 mod float_sort_values;

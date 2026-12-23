@@ -34,8 +34,9 @@ pub use completion::{
 };
 
 pub use date_pattern::{
-    format_epoch_millis_at_offset, format_epoch_nanos_at_offset, is_readable_date_format,
-    parse_date_format_bounds, unknown_date_pattern_letter,
+    LocalZone, format_epoch_millis_at_offset, format_epoch_millis_in_zone,
+    format_epoch_nanos_at_offset, format_epoch_nanos_in_zone, is_readable_date_format,
+    java_zone_id, parse_date_format_bounds, unknown_date_pattern_letter,
 };
 
 pub use date::{

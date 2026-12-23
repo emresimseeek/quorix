@@ -15,6 +15,7 @@ arc-swap.workspace = true
 bytes = "1.12.2"
 fst.workspace = true
 hashbrown.workspace = true
+jiff.workspace = true
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 prost.workspace = true
 pulp.workspace = true

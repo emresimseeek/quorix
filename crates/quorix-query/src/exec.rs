@@ -5601,6 +5601,12 @@ pub(crate) fn rejects_term_pattern_queries(field_type: &str) -> bool {
 }
 
 pub(crate) fn term_pattern_type_error(kind: &str, field: &str, field_type: &str) -> QuorixError {
+    // `_seq_no` is read like a `long` but is a field type of its own.
+    let field_type = if field == "_seq_no" {
+        "_seq_no"
+    } else {
+        field_type
+    };
     QuorixError::IllegalArgument {
         reason: format!(
             "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{field_type}]"

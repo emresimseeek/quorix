@@ -260,6 +260,18 @@ impl TypeChecker {
                 name,
             ));
         }
+        // The variables the context provides cannot be redefined; user functions do not see them.
+        let in_function = self
+            .return_targets
+            .iter()
+            .any(|target| matches!(target, ReturnTarget::Function { .. }));
+        // The aggregation context covers several scripts with different variables.
+        if !in_function
+            && self.context != ScriptContext::Aggs
+            && global_type(name, self.context).is_some()
+        {
+            return Err(self.error(span, format!("variable [{name}] is already defined"), name));
+        }
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_owned(), LocalBinding { meta });
         }
@@ -700,14 +712,14 @@ impl TypeChecker {
         }
         let saved_scopes = std::mem::take(&mut self.scopes);
         self.scopes.push(HashMap::new());
-        for (name, meta, span) in param_metas {
-            self.define_local(&name, meta, span)?;
-        }
         self.return_targets.push(ReturnTarget::Function {
             name: sig.name.clone(),
             return_ty: sig.return_ty.clone(),
         });
-        let body_result = self.check_block(&function.body);
+        let body_result = param_metas
+            .into_iter()
+            .try_for_each(|(name, meta, span)| self.define_local(&name, meta, span))
+            .and_then(|()| self.check_block(&function.body));
         self.return_targets.pop();
         self.scopes = saved_scopes;
         let body = body_result?;

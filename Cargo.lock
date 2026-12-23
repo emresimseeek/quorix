@@ -4585,6 +4585,7 @@ dependencies = [
  "criterion",
  "fst",
  "hashbrown 0.17.2",
+ "jiff",
  "lz4_flex",
  "prost",
  "pulp",
