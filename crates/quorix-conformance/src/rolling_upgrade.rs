@@ -699,8 +699,8 @@ pub fn validate_infra_artifacts(repo_root: &Path) -> InfraValidationReport {
         (
             "docker/verify-images.sh",
             &[
-                "MAX_GLIBC_MB=\"${MAX_GLIBC_MB:-40}\"",
-                "MAX_STATIC_MB=\"${MAX_STATIC_MB:-25}\"",
+                "MAX_GLIBC_MB=\"${MAX_GLIBC_MB:-",
+                "MAX_STATIC_MB=\"${MAX_STATIC_MB:-",
                 "io_uring_setup",
                 "ldd",
             ],

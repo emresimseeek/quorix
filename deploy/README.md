@@ -220,9 +220,22 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 
 ## Backup
 
-The snapshot API accepts repositories and snapshots, but a snapshot made today lists no indices and holds
-no index data, so it is not a backup. Copy the data to a second Quorix instance instead, with the migration
-tool, which also works the other way round to restore:
+Use the snapshot API. A repository of type `fs` is a directory that every node can write to under the same
+path, for example a network volume; name its parent in `path.repo` of every node:
+
+```bash
+curl -XPUT localhost:9200/_snapshot/backup -H 'content-type: application/json' \
+  -d '{"type":"fs","settings":{"location":"/mnt/backup/quorix"}}'
+curl -XPUT 'localhost:9200/_snapshot/backup/first?wait_for_completion=true'
+curl -XPOST localhost:9200/_snapshot/backup/first/_restore -H 'content-type: application/json' \
+  -d '{"indices":"books","rename_pattern":"(.+)","rename_replacement":"restored-$1"}'
+```
+
+Snapshots are incremental: segments that a former snapshot holds are not copied again. Snapshot policies
+(`_plugins/_sm/policies`) take and delete them on a schedule.
+
+Without a shared directory copy the data to a second Quorix instance with the migration tool, which also
+works the other way round to restore:
 
 ```bash
 quorix migrate clone-meta --from http://localhost:9200 --to http://backup:9200 --indices books,logs
@@ -250,9 +263,8 @@ a copy of one node's directory does not start as a node of another cluster.
 - Copies go to the nodes in the order they joined, so adding a node does not rebalance existing data.
 - Up to the number of copies minus one nodes may fail without losing an index; a majority of voters must
   stay up for writes and changes.
-- The snapshot API does not hold index data yet (see Backup).
 - Merged searches over indices on different nodes support the common aggregations (`terms`, `histogram`,
-  `date_histogram`, `range`, `filter`, `filters`, `missing`, `global`, `min`, `max`, `sum`, `avg`, `stats`,
+  `date_histogram`, `range`, `date_range`, `filter`, `filters`, `missing`, `global`, `min`, `max`, `sum`, `avg`, `stats`,
   `value_count`); others, and `collapse`, `rescore`, `suggest`, `profile`, `pit` and `scroll`, and a
   filtered alias, answer `400` when the indices are not on one node. Searches over indices that share a node are not limited.
 - Query data source credentials are kept in the cluster state in clear text.
