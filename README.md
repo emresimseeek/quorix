@@ -40,6 +40,9 @@ curl -s -XPOST 'localhost:9200/books/_doc/1?refresh=true' -H 'Content-Type: appl
 curl -s localhost:9200/books/_search -H 'Content-Type: application/json' -d '{"query":{"match":{"title":"rust"}}}'
 ```
 
+Each [release](https://github.com/emresimseeek/quorix/releases) also has Linux binaries and the image
+`ghcr.io/emresimseeek/quorix`.
+
 Security is off by default: publish on `127.0.0.1` only. To require login add `-e plugins.security.disabled=false
 -e QUORIX_INITIAL_ADMIN_PASSWORD=<password>` plus TLS (`http.tls.cert`, `http.tls.key`); the first user is `admin`.
 Also: `docker compose -f docker/compose.yml up -d`, or `cargo run --release -p quorix-cli -- -E path.data=./data`.
@@ -71,6 +74,7 @@ Answers are compared with a real OpenSearch 3.10.1 node; most requests match, so
 - the same `_id` written with two routings is one document, where OpenSearch keeps two when the routings lead to different shards
 - a `slice` on a field other than `_id` splits the whole index, not each shard, and `_cat/shards` shows the index document count on every shard
 - index files are Quorix segments, and JVM plugins do not load
+- Painless has no lambdas, and `histogram` aggregations cannot be sorted by a sub-aggregation
 - searches on indices of a remote cluster (`remote:index`) are refused
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).

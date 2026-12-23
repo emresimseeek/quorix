@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.0] - Unreleased
+## [1.0.0] - 2026-12-24
 
 First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 REST API
 (reporting a Lucene 10.6.0 compatibility handshake).
@@ -36,15 +36,32 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 - Cluster packaging: `docker/compose.cluster.yml` (three nodes, plus `docker/compose.cluster.security.yml` for
   login and TLS), a Helm chart for three or more nodes with `replicaCount`, `quorix health --joined` for
   readiness checks, and a guide in `deploy/README.md`.
-- Closer to OpenSearch: more of the aggregation, search, ingest, script, index administration, document API and
-  `_cat` behaviour and error answers now match OpenSearch 3.10.1.
 - Security: TLS/mTLS with `rustls`, RBAC, document/field-level security and masking, audit logging.
 - Plugins and ML: ISM, alerting, anomaly detection, rollups, transforms, WebAssembly plugins on
   `wasmtime`, remote and local ML inference.
 - `quorix` CLI: server (`--config`, `-E key=value`, `--check-config`), `keystore` and `migrate`
   (`preflight`, `clone-meta`, `reindex`, `snapshot-import`, `shadow-diff`, `verify`) subcommands.
 - Packaging: profile-guided optimised builds for Linux `x86_64` (glibc and static musl) and `aarch64`,
-  container images, a Helm chart, SPDX SBOM and `SHA256SUMS`.
+  container images, a Helm chart, SPDX SBOM and `SHA256SUMS`. The `x86_64` builds need x86-64-v2, the `aarch64`
+  build needs Armv8.2 (Neoverse N1 or newer).
+
+### Known differences
+
+Answers were compared with OpenSearch 3.10.1; what still differs is listed in the open issues. The main points:
+
+- An index is not split over nodes, so one node must hold all of it, and merged searches over indices on
+  different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
+- `date_histogram` and `histogram` ignore an `order` by a sub-aggregation
+  ([#39](https://github.com/emresimseeek/quorix/issues/39)), and a sort with `numeric_type` compares the values before
+  the conversion ([#40](https://github.com/emresimseeek/quorix/issues/40)).
+- Painless has no lambdas ([#41](https://github.com/emresimseeek/quorix/issues/41)).
+- `index_phrases` and `index_prefixes` score differently ([#25](https://github.com/emresimseeek/quorix/issues/25)).
+- A write fails with `500` when the node of the primary dies during the request; send it again
+  ([#50](https://github.com/emresimseeek/quorix/issues/50)).
+- The Helm chart has no value for a shared snapshot directory
+  ([#46](https://github.com/emresimseeek/quorix/issues/46)) and has not been tried on a real Kubernetes cluster
+  ([#47](https://github.com/emresimseeek/quorix/issues/47)).
+- Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/emresimseeek/quorix/releases/tag/v1.0.0
