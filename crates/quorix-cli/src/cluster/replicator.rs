@@ -212,10 +212,12 @@ impl Replicator {
                     ("error", &error.to_string()),
                 ],
             );
-            if let Err(err) = self
-                .commit_copy_failed(batch.uuid, &node, targets.term, deadline)
+            let version = match self
+                .commit_copy_failed_at(batch.uuid, &node, targets.term, deadline)
                 .await
             {
+                Ok(version) => version,
+                Err(err) => {
                 tracker.suspend();
                 self.core.logger.warn(
                     "replication",
@@ -226,8 +228,9 @@ impl Replicator {
                     &index,
                     "the failure of a copy could not be recorded, so this node stops acting as the primary",
                 ));
-            }
-            tracker.mark_failed(&node);
+                }
+            };
+            tracker.mark_failed(&node, version);
             failures.push(CopyFailure {
                 node: node.to_string(),
                 error,
