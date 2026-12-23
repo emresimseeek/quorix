@@ -87,6 +87,7 @@ pub mod otlp_tracer;
 pub mod params;
 mod plugin_index_settings;
 pub mod pprof_handler;
+mod query_param_errors;
 mod range_strict;
 mod rank_eval;
 pub mod recovery;

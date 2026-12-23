@@ -12569,13 +12569,35 @@ fn rewrite_scaled_and_root_nested(
 /// Makes `match` on a keyword field with `split_queries_on_whitespace` analyze the query text
 /// into whitespace separated terms.
 fn split_keyword_match(mapping: &IndexMapping, out: &mut quorix_query::Query) {
-    if let quorix_query::Query::Match(q) = out
-        && q.analyzer.is_none()
-        && let Some(f) = lookup_mapping_field(mapping, &q.field)
-        && f.field_type == FieldType::Keyword
-        && quorix_index::field_params(f).split_queries_on_whitespace
-    {
-        q.analyzer = Some("whitespace".to_owned());
+    let splits = |field: &str| {
+        let name = field.split('^').next().unwrap_or(field);
+        lookup_mapping_field(mapping, name).is_some_and(|f| {
+            f.field_type == FieldType::Keyword
+                && quorix_index::field_params(f).split_queries_on_whitespace
+        })
+    };
+    match out {
+        quorix_query::Query::Match(q) if q.analyzer.is_none() && splits(&q.field) => {
+            q.analyzer = Some("whitespace".to_owned());
+        }
+        quorix_query::Query::QueryString(q) if q.analyzer.is_none() => {
+            let targets: Vec<&str> = if q.fields.is_empty() {
+                q.default_field.iter().map(String::as_str).collect()
+            } else {
+                q.fields.iter().map(String::as_str).collect()
+            };
+            if !targets.is_empty() && targets.iter().all(|f| splits(f)) {
+                q.analyzer = Some("whitespace".to_owned());
+            }
+        }
+        quorix_query::Query::SimpleQueryString(q)
+            if q.analyzer.is_none()
+                && !q.fields.is_empty()
+                && q.fields.iter().all(|f| splits(f)) =>
+        {
+            q.analyzer = Some("whitespace".to_owned());
+        }
+        _ => {}
     }
 }
 

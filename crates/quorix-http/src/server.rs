@@ -694,6 +694,7 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
     }
     if let QuorixError::IllegalArgument { reason } = err {
         if reason.starts_with("unknown setting [")
+            || reason.starts_with("Failed to parse float setting [")
             || reason.starts_with("final index setting [")
             || reason.starts_with("can not update private setting [")
             || ((reason.starts_with("transient setting [")
@@ -722,6 +723,10 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             return envelope;
         }
         if reason == "the required field option [field] is missing" {
+            retype_envelope(&mut envelope, "parse_exception");
+            return envelope;
+        }
+        if reason.starts_with("failed to parse More Like This item. unknown field [") {
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }
