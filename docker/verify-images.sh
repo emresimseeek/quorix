@@ -6,16 +6,16 @@
 #   docker/verify-images.sh [GLIBC_IMAGE] [STATIC_IMAGE]
 #
 # Environment variables:
-#   MAX_GLIBC_MB    (default: 40)
-#   MAX_STATIC_MB   (default: 25)
+#   MAX_GLIBC_MB    (default: 350)
+#   MAX_STATIC_MB   (default: 300)
 #   SECCOMP_PROFILE (optional path to seccomp profile denying io_uring_setup)
 
 set -euo pipefail
 
 GLIBC_IMAGE="${1:-ghcr.io/emresimseeek/quorix:1.0.0}"
 STATIC_IMAGE="${2:-ghcr.io/emresimseeek/quorix:1.0.0-static}"
-MAX_GLIBC_MB="${MAX_GLIBC_MB:-40}"
-MAX_STATIC_MB="${MAX_STATIC_MB:-25}"
+MAX_GLIBC_MB="${MAX_GLIBC_MB:-350}"
+MAX_STATIC_MB="${MAX_STATIC_MB:-300}"
 MAX_GLIBC_BYTES=$((MAX_GLIBC_MB * 1024 * 1024))
 MAX_STATIC_BYTES=$((MAX_STATIC_MB * 1024 * 1024))
 

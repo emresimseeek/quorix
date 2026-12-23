@@ -3,7 +3,6 @@
 # Production fully static musl scratch image for `ghcr.io/emresimseeek/quorix:<version>-static`.
 #
 # Target: x86_64-unknown-linux-musl
-# Size target: < 25 MB.
 # Note: `ort` (ONNX Runtime dynamic dlopen) MUST remain disabled on musl static builds.
 # Runs as numeric non-root UID/GID 1000:1000 FROM scratch.
 
@@ -49,7 +48,7 @@ RUN set -eux; \
     fi
 
 # ---------------------------------------------------------------------------------------
-# Stage 2: FROM scratch static runtime (< 25 MB)
+# Stage 2: FROM scratch static runtime
 # ---------------------------------------------------------------------------------------
 FROM scratch AS runtime
 

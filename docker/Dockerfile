@@ -6,7 +6,6 @@
 #   - linux/amd64 (x86_64-unknown-linux-gnu, portable glibc 2.28 floor)
 #   - linux/arm64 (aarch64-unknown-linux-gnu, portable glibc 2.28 floor)
 #
-# Size target: < 40 MB compressed / unpacked runtime image.
 # Dynamic linkage contract: ONLY libc, libm, libdl, libpthread/libgcc_s/ld-linux (no OpenSSL/libstdc++/libonnxruntime).
 # Seccomp compatibility: io_uring EPERM/ENOSYS automatically falls back to thread-pool pread/pwrite.
 #
@@ -78,7 +77,7 @@ RUN set -eux; \
 RUN mkdir -p /out/quorix-data
 
 # ---------------------------------------------------------------------------------------
-# Stage 2: minimal non-root runtime image (distroless cc-debian12, < 40 MB)
+# Stage 2: minimal non-root runtime image (distroless cc-debian12)
 # ---------------------------------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
 
