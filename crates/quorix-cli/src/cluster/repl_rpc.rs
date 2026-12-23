@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use quorix_common::{BoxFuture, ClusterState, QuorixResult};
+use quorix_common::{BoxFuture, ClusterState, NodeId, QuorixResult};
 use quorix_http::SingleNodeEngine;
 use quorix_http::replication::ReplicationHook;
 use quorix_transport::{NodeCallContext, NodeCallError};
@@ -12,16 +12,17 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::call_limits::request_limit;
 use super::core::{ClusterCore, NodeCallHandler};
 use super::engine_port::EnginePort;
 use super::promotion::Promoter;
 use super::recovery::{RecoveryDriver, RecoveryService, RecoverySettings};
 use super::remote_writes::RemoteWrites;
 use super::repl_wire::{
-    Answer, Fault, MAX_REQUEST_BYTES, METHOD_RECOVERY_FINALIZE, METHOD_RECOVERY_READ,
-    METHOD_RECOVERY_RELEASE, METHOD_RECOVERY_START, METHOD_REPLICA_APPLY,
-    METHOD_REPLICA_CHECKPOINTS, METHOD_REPLICA_OPS, METHOD_WRITE_OPS, PREFIX_RECOVERY,
-    PREFIX_REPLICA, PREFIX_WRITE, decode_message, encode_message, handler_failure,
+    Answer, Fault, METHOD_RECOVERY_FINALIZE, METHOD_RECOVERY_READ, METHOD_RECOVERY_RELEASE,
+    METHOD_RECOVERY_START, METHOD_REPLICA_APPLY, METHOD_REPLICA_CHECKPOINTS, METHOD_REPLICA_OPS,
+    METHOD_WRITE_OPS, PREFIX_RECOVERY, PREFIX_REPLICA, PREFIX_WRITE, decode_message,
+    encode_message, handler_failure,
 };
 use super::replica::{ReplicaLimits, ReplicaService};
 use super::replicator::{ReplicationSettings, Replicator, WriteForwardService};
@@ -39,18 +40,19 @@ async fn serve<Q, A, F, Fut>(
 where
     Q: prost::Message + Default,
     A: Answer,
-    F: FnOnce(Q, Instant) -> Fut,
+    F: FnOnce(Q, Instant, NodeId) -> Fut,
     Fut: Future<Output = QuorixResult<A>>,
 {
     let NodeCallContext {
         body,
         respond,
         deadline,
+        peer,
         ..
     } = call;
     let bytes = body.collect(limit).await?;
     let request: Q = decode_message(&bytes)?;
-    let answer = match handler(request, deadline).await {
+    let answer = match handler(request, deadline, peer.node_id).await {
         Ok(answer) => answer,
         Err(err) => match Fault::from_error(&err) {
             Some(fault) => A::faulted(fault),
@@ -86,24 +88,42 @@ impl ReplicationRpc {
 impl NodeCallHandler for ReplicationRpc {
     fn handle(&self, call: NodeCallContext) -> BoxFuture<'_, Result<(), NodeCallError>> {
         Box::pin(async move {
-            let limit = MAX_REQUEST_BYTES;
+            let limit = request_limit(&call.method, self.replica.core.settings.max_request_body);
             match call.method.as_str() {
-                METHOD_REPLICA_APPLY => serve(call, limit, |q, dl| self.replica.apply(q, dl)).await,
+                METHOD_REPLICA_APPLY => {
+                    serve(call, limit, |q, dl, _| self.replica.apply(q, dl)).await
+                }
                 METHOD_REPLICA_CHECKPOINTS => {
-                    serve(call, limit, |q, dl| self.replica.checkpoints(q, dl)).await
+                    serve(call, limit, |q, dl, _| self.replica.checkpoints(q, dl)).await
                 }
-                METHOD_REPLICA_OPS => serve(call, limit, |q, dl| self.replica.ops(q, dl)).await,
+                METHOD_REPLICA_OPS => serve(call, limit, |q, dl, _| self.replica.ops(q, dl)).await,
                 METHOD_RECOVERY_START => {
-                    serve(call, limit, |q, dl| self.recovery.start(q, dl)).await
+                    serve(call, limit, |q, dl, from| async move {
+                        self.recovery.start(q, dl, &from).await
+                    })
+                    .await
                 }
-                METHOD_RECOVERY_READ => serve(call, limit, |q, dl| self.recovery.read(q, dl)).await,
+                METHOD_RECOVERY_READ => {
+                    serve(call, limit, |q, dl, from| async move {
+                        self.recovery.read(q, dl, &from).await
+                    })
+                    .await
+                }
                 METHOD_RECOVERY_FINALIZE => {
-                    serve(call, limit, |q, dl| self.recovery.finalize(q, dl)).await
+                    serve(call, limit, |q, dl, from| async move {
+                        self.recovery.finalize(q, dl, &from).await
+                    })
+                    .await
                 }
                 METHOD_RECOVERY_RELEASE => {
-                    serve(call, limit, |q, dl| self.recovery.release(q, dl)).await
+                    serve(call, limit, |q, dl, from| async move {
+                        self.recovery.release(q, dl, &from).await
+                    })
+                    .await
                 }
-                METHOD_WRITE_OPS => serve(call, limit, |q, dl| self.writes.write_ops(q, dl)).await,
+                METHOD_WRITE_OPS => {
+                    serve(call, limit, |q, dl, _| self.writes.write_ops(q, dl)).await
+                }
                 other => Err(NodeCallError::unsupported_method(other)),
             }
         })

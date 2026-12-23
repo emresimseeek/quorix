@@ -189,6 +189,30 @@ impl<T: Clone> Sources<T> {
         })
     }
 
+    /// Whether the source of `id` serves the copy on `caller`. A node may use only the handle of
+    /// its own recovery, so one node cannot read, finish or end the recovery of another.
+    pub(super) fn is_for(&self, id: &[u8], caller: &NodeId) -> bool {
+        let Ok(key) = <[u8; 16]>::try_from(id) else {
+            return false;
+        };
+        self.lock()
+            .get(&key)
+            .is_some_and(|entry| entry.target == *caller)
+    }
+
+    /// [`Self::touch`] for the node the source serves; any other caller sees no such source.
+    pub(super) fn touch_for(
+        &self,
+        id: &[u8],
+        caller: &NodeId,
+        now: StdInstant,
+    ) -> Result<Live<T>, Gone> {
+        if !self.is_for(id, caller) {
+            return Err(Gone::Unknown);
+        }
+        self.touch(id, now)
+    }
+
     /// Releases the source of `id`; `failed` takes its copy out of the set that writes go to.
     pub(super) fn release(&self, id: &[u8], failed: bool) {
         let Ok(key) = <[u8; 16]>::try_from(id) else {
@@ -355,10 +379,18 @@ impl RecoveryService {
         &self,
         request: RecoveryStartRequest,
         deadline: Instant,
+        caller: &NodeId,
     ) -> QuorixResult<RecoveryStartReply> {
         self.expire_sources();
         let (uuid, name) = index_of(request.index.as_ref())?;
         let target = NodeId::new(request.target)?;
+        if target != *caller {
+            return Err(QuorixError::Forbidden {
+                reason: format!(
+                    "node [{caller}] asked for the recovery of a copy on node [{target}]"
+                ),
+            });
+        }
         let tracker = self.trackers.get(&uuid).ok_or_else(|| not_primary(&name))?;
         if tracker.phase() != Phase::Active {
             return Err(TrackerRefusal::NotActive(tracker.phase()).into_error(&name));
@@ -456,10 +488,11 @@ impl RecoveryService {
         &self,
         request: RecoveryReadRequest,
         _deadline: Instant,
+        caller: &NodeId,
     ) -> QuorixResult<RecoveryReadReply> {
         let live = self
             .sources
-            .touch(&request.recovery_id, StdInstant::now())
+            .touch_for(&request.recovery_id, caller, StdInstant::now())
             .map_err(|gone| gone_error(gone, "the index"))?;
         let len = usize::try_from(request.len.min(MAX_READ_BYTES)).unwrap_or(0);
         let data = live.data;
@@ -482,10 +515,11 @@ impl RecoveryService {
         &self,
         request: RecoveryFinalizeRequest,
         deadline: Instant,
+        caller: &NodeId,
     ) -> QuorixResult<RecoveryFinalizeReply> {
         let live = self
             .sources
-            .touch(&request.recovery_id, StdInstant::now())
+            .touch_for(&request.recovery_id, caller, StdInstant::now())
             .map_err(|gone| gone_error(gone, "the index"))?;
         let name = live.tracker.name().to_owned();
         if request.primary_term != live.term {
@@ -560,8 +594,11 @@ impl RecoveryService {
         &self,
         request: RecoveryReleaseRequest,
         _deadline: Instant,
+        caller: &NodeId,
     ) -> QuorixResult<RecoveryReleaseReply> {
-        self.sources.release(&request.recovery_id, request.failed);
+        if self.sources.is_for(&request.recovery_id, caller) {
+            self.sources.release(&request.recovery_id, request.failed);
+        }
         Ok(RecoveryReleaseReply { fault: None })
     }
 }
@@ -625,6 +662,31 @@ mod tests {
         // An unknown handle and a handle of the wrong length are unknown.
         assert_eq!(sources.touch(&[1u8; 16], now).err(), Some(Gone::Unknown));
         assert_eq!(sources.touch(&[1u8; 3], now).err(), Some(Gone::Unknown));
+    }
+
+    #[test]
+    fn only_the_node_a_source_serves_may_use_its_handle() {
+        let index = uuid();
+        let tracker = active_tracker(index);
+        let sources: Sources<u32> = Sources::new();
+        let now = StdInstant::now();
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let id = sources
+            .register(index, 2, node("b"), Arc::clone(&tracker), 7, now)
+            .expect("registered");
+        assert!(sources.is_for(&id, &node("b")));
+        assert!(!sources.is_for(&id, &node("c")));
+        assert!(!sources.is_for(&[1u8; 16], &node("b")));
+        assert_eq!(
+            sources.touch_for(&id, &node("c"), now).err(),
+            Some(Gone::Unknown)
+        );
+        // The refused call neither used nor ended the source.
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources.touch_for(&id, &node("b"), now).expect("own").data,
+            7
+        );
     }
 
     #[test]

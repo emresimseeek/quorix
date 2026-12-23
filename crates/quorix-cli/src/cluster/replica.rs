@@ -91,25 +91,6 @@ fn index_uuid(index: Option<&IndexRef>) -> QuorixResult<IndexUuid> {
         .map_err(|err| bad_request(err.to_string()))
 }
 
-/// Cuts `ops` (in sequence order) into a page of at most `max_bytes` (one operation at least)
-/// and says whether operations are left.
-fn page_of(mut ops: Vec<ReplicatedOp>, max_bytes: u64) -> (Vec<ReplicatedOp>, bool) {
-    let limit = usize::try_from(max_bytes.clamp(1, MAX_OPS_PAGE_BYTES)).unwrap_or(usize::MAX);
-    let mut bytes = 0usize;
-    let mut keep = 0usize;
-    for op in &ops {
-        let size = op.heap_bytes();
-        if keep > 0 && bytes.saturating_add(size) > limit {
-            break;
-        }
-        bytes = bytes.saturating_add(size);
-        keep += 1;
-    }
-    let more = keep < ops.len();
-    ops.truncate(keep);
-    (ops, more)
-}
-
 impl ReplicaService {
     /// Creates the service.
     #[must_use]
@@ -253,8 +234,9 @@ impl ReplicaService {
         let above = request.above_seq_no;
         let max_bytes = request.max_bytes;
         tokio::task::spawn_blocking(move || {
-            let all = engine.ops_above(&uuid, above)?;
-            let (page, more) = page_of(all, max_bytes);
+            let limit =
+                usize::try_from(max_bytes.clamp(1, MAX_OPS_PAGE_BYTES)).unwrap_or(usize::MAX);
+            let (page, more) = engine.ops_page_above(&uuid, above, limit)?;
             Ok(OpsReply {
                 ops: ops_to_wire(&page),
                 more,
@@ -266,47 +248,5 @@ impl ReplicaService {
             reason: format!("answering the operations of a copy failed: {err}"),
             caused_by: None,
         })?
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn op(seq: u64) -> ReplicatedOp {
-        ReplicatedOp::no_op(seq, 1)
-    }
-
-    #[test]
-    fn a_page_holds_at_least_one_operation() {
-        let ops = vec![op(1), op(2), op(3)];
-        let (page, more) = page_of(ops, 1);
-        assert_eq!(page.len(), 1);
-        assert!(more);
-    }
-
-    #[test]
-    fn a_page_that_fits_everything_has_no_more() {
-        let ops = vec![op(1), op(2), op(3)];
-        let (page, more) = page_of(ops.clone(), u64::MAX);
-        assert_eq!(page, ops);
-        assert!(!more);
-    }
-
-    #[test]
-    fn a_page_keeps_the_order_and_cuts_at_the_limit() {
-        let ops: Vec<ReplicatedOp> = (0..10).map(op).collect();
-        let each = ops[0].heap_bytes() as u64;
-        let (page, more) = page_of(ops, each * 4);
-        let seqs: Vec<u64> = page.iter().map(|o| o.seq_no).collect();
-        assert_eq!(seqs, vec![0, 1, 2, 3]);
-        assert!(more);
-    }
-
-    #[test]
-    fn no_operations_make_an_empty_page_without_more() {
-        let (page, more) = page_of(Vec::new(), 10);
-        assert!(page.is_empty());
-        assert!(!more);
     }
 }

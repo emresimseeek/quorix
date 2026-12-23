@@ -24,13 +24,14 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::apply_frames::{ApplyHead, send_frames, split_frames};
-use super::blocking::block_on;
+use super::blocking::{block_on, in_place};
 use super::checkpoint_sync::ShardSync;
 use super::copy_outcomes::{CopyReport, settle};
 use super::core::ClusterCore;
 use super::repl_wire::IndexRef;
-use super::tracker::{Phase, ShardTracker, Trackers};
+use super::tracker::{Phase, ShardTracker, TrackerRefusal, Trackers};
 use super::write_gate::{ActiveShards, active_enough, check_lease};
+use super::write_settings::{effective_active_shards, stored_value};
 
 pub use super::write_forward::WriteForwardService;
 
@@ -348,16 +349,26 @@ impl ReplicationHook for Replicator {
         let Some(tracker) = self.trackers.get(uuid) else {
             return Err(not_primary(index));
         };
-        let wanted = wait_for_active_shards
-            .map(ActiveShards::parse)
-            .transpose()?;
-        let guard = tracker
-            .begin_write(self.settings.write_timeout)
-            .map_err(|refusal| refusal.into_error(index))?;
+        let setting = self
+            .core
+            .state()
+            .index_by_uuid(uuid)
+            .and_then(|meta| stored_value(&meta.settings.extra).map(str::to_owned));
+        let wanted = effective_active_shards(wait_for_active_shards, setting.as_deref())?;
+        // A write that can start at once does not leave the thread it runs on; one that has to
+        // wait for a promotion or a block does so without holding a worker of the runtime.
+        let guard = match tracker.begin_write(Duration::ZERO) {
+            Ok(guard) => guard,
+            Err(TrackerRefusal::NotActive(_)) => {
+                in_place(|| tracker.begin_write(self.settings.write_timeout))
+                    .map_err(|refusal| refusal.into_error(index))?
+            }
+            Err(refusal) => return Err(refusal.into_error(index)),
+        };
         // The lease is read after the wait: a promotion can take long.
         check_lease(&self.core, self.settings.lease)?;
         if let Some(wanted) = wanted {
-            self.wait_for_active(&tracker, index, wanted)?;
+            in_place(|| self.wait_for_active(&tracker, index, wanted))?;
         }
         Ok(WritePermit {
             term: guard.term(),

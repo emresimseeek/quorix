@@ -247,6 +247,34 @@ impl RetainedOps {
 
     /// The operations with a sequence number above `seq_no`, in sequence order.
     pub(crate) fn above(&self, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
+        self.check_retained(seq_no)?;
+        let from = u64::try_from(seq_no.saturating_add(1)).unwrap_or(0);
+        Ok(self.ops.range(from..).map(|(_, op)| op.clone()).collect())
+    }
+
+    /// The first operations above `seq_no`, in sequence order, of at most `max_bytes` (one
+    /// operation at least), and whether more follow. Only the page is copied.
+    pub(crate) fn above_page(
+        &self,
+        seq_no: i64,
+        max_bytes: usize,
+    ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
+        self.check_retained(seq_no)?;
+        let from = u64::try_from(seq_no.saturating_add(1)).unwrap_or(0);
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        for (_, op) in self.ops.range(from..) {
+            let size = op.heap_bytes();
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                return Ok((page, true));
+            }
+            bytes = bytes.saturating_add(size);
+            page.push(op.clone());
+        }
+        Ok((page, false))
+    }
+
+    fn check_retained(&self, seq_no: i64) -> QuorixResult<()> {
         if seq_no < self.gone_through {
             return Err(QuorixError::Replication {
                 fault: ReplicationFault::OpsNotRetained,
@@ -257,8 +285,7 @@ impl RetainedOps {
                 ),
             });
         }
-        let from = u64::try_from(seq_no.saturating_add(1)).unwrap_or(0);
-        Ok(self.ops.range(from..).map(|(_, op)| op.clone()).collect())
+        Ok(())
     }
 }
 
@@ -316,5 +343,50 @@ impl ShardReplication {
 
     pub(crate) fn lock_retained(&self) -> std::sync::MutexGuard<'_, RetainedOps> {
         self.retained.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod retained_page_tests {
+    use super::*;
+
+    fn held(seqs: std::ops::Range<u64>) -> RetainedOps {
+        let mut held = RetainedOps::new();
+        for seq in seqs {
+            held.insert(ReplicatedOp::no_op(seq, 1));
+        }
+        held
+    }
+
+    #[test]
+    fn a_page_is_cut_at_the_limit_and_says_that_more_follow() {
+        let held = held(0..10);
+        let each = ReplicatedOp::no_op(0, 1).heap_bytes();
+        let (page, more) = held.above_page(-1, each * 4).expect("page");
+        let seqs: Vec<u64> = page.iter().map(|op| op.seq_no).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        assert!(more);
+        let (rest, more) = held.above_page(3, each * 100).expect("rest");
+        assert_eq!(rest.len(), 6);
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_page_holds_one_operation_even_when_it_is_over_the_limit() {
+        let held = held(0..3);
+        let (page, more) = held.above_page(-1, 1).expect("page");
+        assert_eq!(page.len(), 1);
+        assert!(more);
+    }
+
+    #[test]
+    fn nothing_above_gives_an_empty_page_and_dropped_operations_are_refused() {
+        let mut held = held(0..3);
+        let (page, more) = held.above_page(5, 100).expect("page");
+        assert!(page.is_empty());
+        assert!(!more);
+        held.forget_through(1);
+        assert!(held.above_page(0, 100).is_err());
+        assert!(held.above_page(1, 100).is_ok());
     }
 }

@@ -476,6 +476,17 @@ impl ShardTracker {
         Ok(())
     }
 
+    /// The index is gone: the tracker is idle, its copies are forgotten, and writes that wait
+    /// for it are refused at once.
+    pub fn retire(&self) {
+        let mut inner = self.lock();
+        if inner.phase != Phase::Idle {
+            inner.phase = Phase::Idle;
+            inner.clear_copies();
+        }
+        self.touch(&mut inner);
+    }
+
     /// Stops writes until a newer state is applied: a commit of the cluster state failed, or a
     /// copy answered with a higher term. A promotion that runs is not touched.
     pub fn suspend(&self) {
@@ -781,10 +792,22 @@ impl Trackers {
             let effect = tracker.apply_state(alloc, state.state_version);
             effects.push((tracker, effect));
         }
+        let mut gone = Vec::new();
         self.map
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|uuid, _| state.indices.contains_key(uuid));
+            .retain(|uuid, tracker| {
+                let kept = state.indices.contains_key(uuid);
+                if !kept {
+                    gone.push(Arc::clone(tracker));
+                }
+                kept
+            });
+        // Whoever still holds a tracker of a deleted index (a waiting write, a source of a
+        // recovery) must see that the node is no primary of it any more.
+        for tracker in gone {
+            tracker.retire();
+        }
         effects
     }
 }
@@ -820,6 +843,47 @@ mod tests {
         );
         tracker.activate(2, &alloc, 5, 10, 10).expect("activate");
         tracker
+    }
+
+    #[test]
+    fn the_tracker_of_a_deleted_index_goes_idle_for_whoever_still_holds_it() {
+        let trackers = Trackers::new(node("a"));
+        let held = trackers.get_or_create(uuid(), "logs");
+        held.apply_state(&alloc(2, "a", &["a", "b"], &["c"]), 5);
+        held.activate(2, &alloc(2, "a", &["a", "b"], &["c"]), 5, 10, 10)
+            .expect("activate");
+        held.add_recovering_target(&node("c")).expect("target");
+        assert_eq!(held.phase(), Phase::Active);
+        let state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        assert!(trackers.apply_state(&state).is_empty());
+        assert!(trackers.get(&uuid()).is_none());
+        assert_eq!(held.phase(), Phase::Idle);
+        assert!(held.recovering_copies().is_empty());
+        assert_eq!(
+            held.begin_write(Duration::from_secs(60)).err(),
+            Some(TrackerRefusal::NotPrimary)
+        );
+    }
+
+    #[test]
+    fn a_write_that_can_start_at_once_does_not_wait_and_one_that_cannot_says_so() {
+        let tracker = active(&["a", "b"], &[]);
+        let guard = tracker
+            .begin_write(Duration::ZERO)
+            .expect("an active tracker lets a write start at once");
+        drop(guard);
+        let block = tracker.block_writes();
+        assert_eq!(
+            tracker.begin_write(Duration::ZERO).err(),
+            Some(TrackerRefusal::NotActive(Phase::Active))
+        );
+        drop(block);
+        assert!(tracker.begin_write(Duration::ZERO).is_ok());
+        let idle = ShardTracker::new(uuid(), "logs", node("a"));
+        assert_eq!(
+            idle.begin_write(Duration::ZERO).err(),
+            Some(TrackerRefusal::NotPrimary)
+        );
     }
 
     #[test]

@@ -160,6 +160,19 @@ impl SingleNodeEngine {
         retained.above(seq_no)
     }
 
+    /// A page of [`Self::ops_above`]: at most `max_bytes` of operations (one at least), and
+    /// whether more follow. Only the page is copied.
+    pub fn ops_page_above(
+        &self,
+        uuid: &IndexUuid,
+        seq_no: i64,
+        max_bytes: usize,
+    ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
+        let shard = self.shard_by_uuid(uuid)?;
+        let retained = shard.repl.lock_retained();
+        retained.above_page(seq_no, max_bytes)
+    }
+
     /// A new primary closes every hole up to its highest sequence number with a no-op of
     /// `term`, writes them to its log, and returns them for the other copies.
     pub fn fill_gaps(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<Vec<ReplicatedOp>> {
