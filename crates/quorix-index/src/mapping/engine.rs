@@ -2893,9 +2893,11 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             return Ok(());
         }
 
+        let mut was_staged = true;
         let mut node = if let Some(staged_root) = self.staged.remove(first) {
             staged_root
         } else if let Some(existing_root) = self.mapping.fields.get(first) {
+            was_staged = false;
             if matches!(
                 existing_root.field_type,
                 FieldType::FlatObject | FieldType::SearchAsYouType
@@ -2908,8 +2910,10 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         };
 
         let cur_existing = self.mapping.fields.get(first);
-        mark_sub_path_multi_valued(&mut node, cur_existing, &segments[1..]);
-        self.staged.insert(first.to_owned(), node);
+        // A change without content would be found again in every try to write the document.
+        if mark_sub_path_multi_valued(&mut node, cur_existing, &segments[1..]) || was_staged {
+            self.staged.insert(first.to_owned(), node);
+        }
         Ok(())
     }
 
@@ -3138,27 +3142,35 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
     }
 }
 
+/// Marks the field at `remaining` below `cur_staged`. `false` when there is nothing to mark: the
+/// path is no field of the mapping, or it lies in a field that does not keep the mark.
 fn mark_sub_path_multi_valued(
     cur_staged: &mut FieldMapping,
     cur_existing: Option<&FieldMapping>,
     remaining: &[&str],
-) {
+) -> bool {
     let head = remaining[0];
     let next_existing = cur_existing.and_then(|e| e.sub_fields.get(head));
-    if !cur_staged.sub_fields.contains_key(head) {
-        let Some(ex) = next_existing else {
-            return;
-        };
-        cur_staged
-            .sub_fields
-            .insert(head.to_owned(), field_shell_from_existing(ex));
-    }
-    let child = cur_staged.sub_fields.get_mut(head).expect("present");
-    if remaining.len() == 1 {
+    let staged = cur_staged.sub_fields.remove(head);
+    let was_staged = staged.is_some();
+    let Some(mut child) = staged.or_else(|| next_existing.map(field_shell_from_existing)) else {
+        return false;
+    };
+    let marked = if matches!(
+        child.field_type,
+        FieldType::FlatObject | FieldType::SearchAsYouType
+    ) {
+        false
+    } else if remaining.len() == 1 {
         child.multi_valued = true;
+        true
     } else {
-        mark_sub_path_multi_valued(child, next_existing, &remaining[1..]);
+        mark_sub_path_multi_valued(&mut child, next_existing, &remaining[1..])
+    };
+    if marked || was_staged {
+        cur_staged.sub_fields.insert(head.to_owned(), child);
     }
+    marked
 }
 
 /// Constructs a lightweight shell copying immutable structural flags from `existing` while
@@ -4295,6 +4307,31 @@ mod tests {
             .find(|f| f.name == "n")
             .expect("n staged");
         assert!(!n.multi_valued);
+    }
+
+    #[test]
+    fn arrays_in_a_flat_object_below_an_object_change_no_mapping() {
+        let mapping = crate::parse_create_index_mapping(
+            "logs",
+            br#"{"mappings":{"properties":{"issue":{"properties":{
+                "labels":{"type":"flat_object"},"tag":{"type":"keyword"}}}}}}"#,
+        )
+        .expect("mapping");
+        let prepare = |body: &[u8]| {
+            MappingEngine::new()
+                .prepare_document("logs", &mapping, 0, body)
+                .expect("prepare")
+                .discovered_delta
+        };
+        assert!(
+            prepare(br#"{"issue":{"labels":{"a":["x","y"],"b":[["x","y"],["z"]]}}}"#).is_none()
+        );
+        assert!(prepare(br#"{"issue":{"labels":[{"a":"x"},{"a":"y"}]}}"#).is_none());
+        let delta = prepare(br#"{"issue":{"tag":["x","y"],"labels":{"a":["x","y"]}}}"#)
+            .expect("the keyword is marked");
+        let issue = &delta.fields[0];
+        assert!(issue.sub_fields["tag"].multi_valued);
+        assert!(!issue.sub_fields.contains_key("labels"));
     }
 
     #[test]
