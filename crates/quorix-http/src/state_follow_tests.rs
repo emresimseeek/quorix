@@ -180,9 +180,60 @@ fn deleting_an_index_removes_the_local_copy() {
 }
 
 #[test]
+fn a_node_that_left_keeps_its_copy_until_the_state_places_it_elsewhere() {
+    let p = pair();
+    p.a.create_index("logs", TWO_COPIES).expect("create");
+    let (primary, other) = p.by_primary("logs");
+    let meta = primary.get_index_metadata("logs").expect("meta");
+    let (uuid, term) = (meta.uuid, meta.allocation.primary_term);
+    let (me, peer) = if Arc::ptr_eq(primary, &p.a) {
+        (&p.id_a, &p.id_b)
+    } else {
+        (&p.id_b, &p.id_a)
+    };
+    let commit = |delta| {
+        other
+            .metadata_store()
+            .apply_delta_sync(delta)
+            .expect("delta");
+    };
+    commit(ClusterStateDelta::CopyStarted {
+        index_uuid: uuid,
+        node_id: peer.clone(),
+        primary_term: term,
+    });
+    commit(ClusterStateDelta::NodeLeft {
+        node_id: me.clone(),
+    });
+    primary.apply_cluster_state().expect("follow");
+    assert!(
+        primary.has_local_copy(uuid),
+        "the leaving node still flushes it"
+    );
+
+    // Back with a copy that is not wanted any more: now it goes.
+    other
+        .update_settings(
+            "logs",
+            quorix_common::IndexSettingsUpdate {
+                number_of_replicas: Some(0),
+                ..quorix_common::IndexSettingsUpdate::default()
+            },
+        )
+        .expect("settings");
+    let node = (*unknown_node(me.clone())).clone();
+    commit(ClusterStateDelta::NodeJoined { node });
+    let meta = primary.index_metadata_from_state("logs").expect("meta");
+    let listed = meta.allocation.in_sync.contains(me) || meta.allocation.recovering.contains(me);
+    primary.apply_cluster_state().expect("follow");
+    assert_eq!(primary.has_local_copy(uuid), listed);
+}
+
+#[test]
 fn a_new_index_with_one_copy_is_created_only_on_its_primary() {
     let p = pair();
-    p.b.create_index("solo", b"").expect("create");
+    p.b.create_index("solo", br#"{"settings":{"number_of_replicas":0}}"#)
+        .expect("create");
     p.a.apply_cluster_state().expect("follow");
     let uuid = p.a.get_index_metadata("solo").expect("meta").uuid;
     let (primary, other) = p.by_primary("solo");

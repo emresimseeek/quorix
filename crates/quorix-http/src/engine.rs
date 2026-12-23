@@ -3601,6 +3601,20 @@ impl SingleNodeEngine {
         })
     }
 
+    /// [`Self::shard`] for a write, called outside all engine locks. A new index is in the
+    /// cluster state a moment before its copy is open here (a rollover makes it the write index
+    /// at once), so a copy that is missing is looked for again after the engine followed the
+    /// state.
+    fn shard_to_write(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
+        match self.shard(name) {
+            Err(QuorixError::NoLocalCopy { .. }) => {
+                self.apply_cluster_state()?;
+                self.shard(name)
+            }
+            found => found,
+        }
+    }
+
     /// Metadata of an index, or of the one index an alias points to, from the cluster state.
     /// Works on every node, whether it holds a copy or not.
     pub(crate) fn index_metadata_from_state(&self, name: &str) -> QuorixResult<Arc<IndexMetadata>> {
@@ -3778,7 +3792,7 @@ impl SingleNodeEngine {
             None => body.to_vec(),
         };
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
-        let mut settings = parse_create_settings(&merged_body)?;
+        let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -4238,7 +4252,7 @@ impl SingleNodeEngine {
         let merged_body = merge_create_index_body(&resolved, b"")?;
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         ensure_timestamp_field_mapping(&mut mapping, &timestamp_field);
-        let mut settings = parse_create_settings(&merged_body)?;
+        let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -4375,7 +4389,7 @@ impl SingleNodeEngine {
             };
             let mut mapping = parse_create_index_mapping(&new_backing_index, &merged_body)?;
             ensure_timestamp_field_mapping(&mut mapping, &ds.timestamp_field);
-            let mut settings = parse_create_settings(&merged_body)?;
+            let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
             quorix_index::resolve_field_similarities(
                 &new_backing_index,
                 mapping.fields.values_mut(),
@@ -6865,7 +6879,7 @@ impl SingleNodeEngine {
                 WriteTarget::DataStream { backing_index, .. } => backing_index.clone(),
             };
             let canonical = {
-                let shard = match self.shard(&target_name) {
+                let shard = match self.shard_to_write(&target_name) {
                     Ok(s) => s,
                     Err(_) if attempt < MAX_STALE_WRITE_INDEX_RETRIES => continue,
                     Err(e) => return Err(e),
@@ -6990,7 +7004,7 @@ impl SingleNodeEngine {
         match target {
             WriteTarget::Index { name } => {
                 let (default_pipeline, final_pipeline) = {
-                    let shard = self.shard(name)?;
+                    let shard = self.shard_to_write(name)?;
                     let guard = Self::lock(&shard);
                     self.check_write_allowed(&guard.metadata)?;
                     (
@@ -7103,7 +7117,7 @@ impl SingleNodeEngine {
                 expected_generation,
             } => {
                 if self.replication_hook.get().is_some()
-                    && let Ok(backing) = self.shard(backing_index)
+                    && let Ok(backing) = self.shard_to_write(backing_index)
                 {
                     self.begin_primary_write(batch, &backing, opts)?;
                 }
@@ -7126,7 +7140,7 @@ impl SingleNodeEngine {
                             .to_owned(),
                     });
                 }
-                let shard = self.shard(backing_index)?;
+                let shard = self.shard_to_write(backing_index)?;
                 let (default_pipeline, final_pipeline) = {
                     let guard = Self::lock(&shard);
                     (
@@ -7629,7 +7643,7 @@ impl SingleNodeEngine {
             });
         }
         let target = self.resolve_write_alias_target(index)?;
-        let shard = self.shard(target.as_deref().unwrap_or(index))?;
+        let shard = self.shard_to_write(target.as_deref().unwrap_or(index))?;
         let concurrency = opts.concurrency()?;
         self.begin_primary_write(batch, &shard, opts)?;
         let mut state = Self::lock(&shard);
@@ -7789,7 +7803,7 @@ impl SingleNodeEngine {
             });
         }
         let target = self.resolve_write_alias_target(index)?;
-        let shard = self.shard(target.as_deref().unwrap_or(index))?;
+        let shard = self.shard_to_write(target.as_deref().unwrap_or(index))?;
         let user_concurrency = opts.concurrency()?;
         self.begin_primary_write(batch, &shard, opts)?;
         let mut guard = Self::lock(&shard);
@@ -10155,7 +10169,7 @@ impl SingleNodeEngine {
         persistent: &[(String, Option<String>)],
         transient: &[(String, Option<String>)],
     ) -> QuorixResult<ClusterSettings> {
-        self.apply_cluster_settings(persistent, transient, true)
+        self.apply_cluster_settings(persistent, transient)
     }
 
     /// Returns the live effective `indices.query.bool.max_clause_count` limit
@@ -10790,7 +10804,7 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
     Ok(())
 }
 
-fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
+fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<IndexSettings> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Count {
@@ -10898,7 +10912,7 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
         }
     }
     let mut shards = 1u32;
-    let mut replicas = 0u32;
+    let mut replicas = default_replicas;
     let mut total_fields_limit: Option<usize> = None;
     let mut mapping_depth_limit: Option<usize> = None;
     let mut ignore_malformed: Option<bool> = None;

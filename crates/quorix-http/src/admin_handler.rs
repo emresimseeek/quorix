@@ -1553,9 +1553,9 @@ impl<F> AdminHttpHandler<F> {
                 reason: "Validation Failed: 1: no settings to update;".to_owned(),
             });
         }
-        let updated =
-            self.engine
-                .update_cluster_settings_with_changes(&persistent, &transient, true)?;
+        let updated = self
+            .engine
+            .update_cluster_settings_with_changes(&persistent, &transient)?;
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(b"{\"acknowledged\":true,\"persistent\":");
         write_settings_map(&mut out, &updated.persistent, flat_settings);

@@ -811,7 +811,7 @@ async fn op_shard_stores(
                 write_json_str(&mut out, node.id.as_str());
                 out.extend_from_slice(b",\"transport_address\":");
                 write_json_str(&mut out, &node.data_addr);
-                out.extend_from_slice(b",\"attributes\":{},\"allocation_id\":");
+                out.extend_from_slice(b",\"attributes\":{}},\"allocation_id\":");
                 write_json_str(
                     &mut out,
                     &crate::cluster_report::allocation_id(index, shard, node_id),
@@ -823,7 +823,7 @@ async fn op_shard_stores(
                     "replica"
                 };
                 write_json_str(&mut out, kind);
-                out.extend_from_slice(b"}}");
+                out.push(b'}');
             }
             out.extend_from_slice(b"]}");
         }

@@ -117,7 +117,7 @@ pub(crate) fn settings_in_state(
         }
     };
     Ok((
-        parse(CLUSTER_SETTINGS_PERSISTENT_ID)?,
+        crate::cluster_settings::archive_unreadable(parse(CLUSTER_SETTINGS_PERSISTENT_ID)?),
         parse(CLUSTER_SETTINGS_TRANSIENT_ID)?,
     ))
 }
@@ -277,12 +277,17 @@ impl SingleNodeEngine {
 
     /// Whether the local copy of `meta` is no longer wanted: the state lists copies on other
     /// nodes that are in sync and present, and not this node.
+    ///
+    /// A node that the state does not show as present keeps its copy: it leaves, or was cut off.
+    /// The copy still serves reads, is flushed at shutdown, and its files make the recovery
+    /// short when the node comes back.
     fn copy_moved_away(state: &ClusterState, meta: &IndexMetadata, me: &NodeId) -> bool {
         let allocation = &meta.allocation;
         let listed = allocation.in_sync.contains(me)
             || allocation.recovering.contains(me)
             || allocation.primary.as_ref() == Some(me);
         !listed
+            && state.node(me).is_some_and(|node| node.present)
             && allocation
                 .in_sync
                 .iter()

@@ -172,26 +172,8 @@ impl SingleNodeEngine {
     pub(crate) fn load_durable_state(&self) -> QuorixResult<()> {
         let state = self.store.current_state();
         self.install_scripts_and_pipelines(&state, None)?;
-        if let Some(raw) = state.custom_value(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_PERSISTENT_ID)
-        {
-            let map: BTreeMap<String, String> = serde_json::from_str(raw)
-                .map_err(|e| corrupt("cluster settings", CLUSTER_SETTINGS_PERSISTENT_ID, e))?;
-            let pairs: Vec<(String, Option<String>)> =
-                map.into_iter().map(|(k, v)| (k, Some(v))).collect();
-            self.apply_cluster_settings(&pairs, &[], false)?;
-        }
-        if let Some(raw) = state.custom_value(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_TRANSIENT_ID)
-        {
-            let transient: BTreeMap<String, String> = serde_json::from_str(raw)
-                .map_err(|e| corrupt("cluster settings", CLUSTER_SETTINGS_TRANSIENT_ID, e))?;
-            let persistent = self
-                .cluster_settings
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .persistent
-                .clone();
-            self.install_cluster_settings(persistent, transient);
-        }
+        let (persistent, transient) = crate::state_follow::settings_in_state(&state)?;
+        self.install_cluster_settings(persistent, transient);
         self.install_knn_models(&state, None)?;
         if let Some(raw) = state.custom_value(KIND_ML_STATE, "all") {
             self.ml_state
