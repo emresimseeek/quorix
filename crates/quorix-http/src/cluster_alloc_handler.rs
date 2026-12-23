@@ -4,8 +4,6 @@
 //! Uses streaming `parse_document_dedup` SAX parsing and `json_out` writers with zero JSON DOM
 //! allocations.
 
-use std::fmt::Write as _;
-
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -18,7 +16,7 @@ use quorix_common::{QuorixError, QuorixResult, ShardState};
 use crate::cluster_view::ClusterView;
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
-use crate::json_out::{write_bool, write_i64, write_json_str, write_key, write_u64};
+use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
 use crate::params::percent_decode_query_component;
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext};
@@ -99,21 +97,15 @@ fn arena_bool(obj: &DedupObject<'_>, key: &str) -> Option<bool> {
 }
 
 /// Nodes and copies as the cluster state holds them.
-fn snapshot_of_cluster(
-    engine: &SingleNodeEngine,
-    view: &ClusterView,
-) -> (Vec<NodeAllocationInfo>, Vec<ShardPlacement>) {
-    let stats = engine.node_stats();
+fn snapshot_of_cluster(view: &ClusterView) -> (Vec<NodeAllocationInfo>, Vec<ShardPlacement>) {
     let total = 100u64 * 1024 * 1024 * 1024;
     let nodes = view
         .nodes()
         .iter()
         .map(|node| {
-            let used = if node.id == view.local.id {
-                stats.store_size_bytes.min(total)
-            } else {
-                0
-            };
+            // Every node answers with the same numbers: the disk use of other nodes is not known
+            // here, so none is counted.
+            let used = 0u64;
             NodeAllocationInfo {
                 node_id: node.id.clone(),
                 name: node.name.clone(),
@@ -213,37 +205,37 @@ fn op_allocation_explain(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let view = ClusterView::of(engine);
-    let (nodes, placements) = snapshot_of_cluster(engine, &view);
+    let (nodes, placements) = snapshot_of_cluster(&view);
 
-    // Without a request body the first copy that has no node is explained, else the first copy.
-    let unassigned = view.indices().iter().find_map(|index| {
-        index
-            .routing
-            .iter()
-            .find(|r| r.node_id.is_none())
-            .map(|r| (index.name.clone(), r.shard_id.as_u32(), r.primary))
-    });
-    let (mut index, mut shard, mut primary) = unassigned
-        .or_else(|| {
-            placements
-                .first()
-                .map(|p| (p.index.clone(), p.shard_id, p.primary))
-        })
-        .unwrap_or_else(|| ("default".to_owned(), 0, true));
-
+    // Without a shard in the request the first copy that has no node is explained.
+    let mut target: Option<(String, u32, bool)> = None;
     if !ctx.body.is_empty() {
         let mut pool = DocArenaPool::new();
         let parsed = parse_document_dedup(ctx.body.as_ref(), &mut pool)?;
-        if let Some(s) = arena_str(&parsed.root, "index") {
-            index = s.to_owned();
-        }
-        if let Some(sh) = arena_u32(&parsed.root, "shard") {
-            shard = sh;
-        }
-        if let Some(p) = arena_bool(&parsed.root, "primary") {
-            primary = p;
+        if let (Some(index), Some(shard), Some(primary)) = (
+            arena_str(&parsed.root, "index"),
+            arena_u32(&parsed.root, "shard"),
+            arena_bool(&parsed.root, "primary"),
+        ) {
+            target = Some((index.to_owned(), shard, primary));
         }
     }
+    let (index, shard, primary) = match target {
+        Some(target) => target,
+        None => view
+            .indices()
+            .iter()
+            .find_map(|index| {
+                index
+                    .routing
+                    .iter()
+                    .find(|r| r.node_id.is_none())
+                    .map(|r| (index.name.clone(), r.shard_id.as_u32(), r.primary))
+            })
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: "unable to find any unassigned shards to explain [ClusterAllocationExplainRequest[useAnyUnassignedShard=true,includeYesDecisions?=false,includeDiskInfo?=false]]".to_owned(),
+            })?,
+    };
 
     let explanation = engine.shard_allocator().explain_allocation(
         &index,
@@ -254,8 +246,12 @@ fn op_allocation_explain(
         &AllocationFilter::default(),
     );
 
+    let current = placements
+        .iter()
+        .find(|p| p.index == index && p.shard_id == shard && p.primary == primary)
+        .map(|p| (p.node_id.clone(), p.state));
     let mut out = Vec::with_capacity(512);
-    write_explanation_json(&mut out, &explanation);
+    write_explanation_json(&mut out, &explanation, &view, current.as_ref());
     Ok(ok_json(StatusCode::OK, out))
 }
 
@@ -420,7 +416,71 @@ fn required_u32(obj: &DedupObject<'_>, key: &str, cmd: &str) -> QuorixResult<u32
     })
 }
 
-fn write_explanation_json(out: &mut Vec<u8>, ex: &AllocationExplanation) {
+fn write_node_fields(out: &mut Vec<u8>, view: &ClusterView, id: &str, name: &str, outer: bool) {
+    let node = quorix_common::NodeId::new(id)
+        .ok()
+        .and_then(|id| view.node(&id).cloned());
+    write_key(out, if outer { "id" } else { "node_id" });
+    write_json_str(out, id);
+    out.push(b',');
+    write_key(out, if outer { "name" } else { "node_name" });
+    write_json_str(out, name);
+    out.push(b',');
+    write_key(out, "transport_address");
+    write_json_str(out, node.as_ref().map_or("", |n| n.data_addr.as_str()));
+    if let Some(node) = node
+        && !node.attributes.is_empty()
+    {
+        out.push(b',');
+        write_key(
+            out,
+            if outer {
+                "attributes"
+            } else {
+                "node_attributes"
+            },
+        );
+        out.push(b'{');
+        for (i, (key, value)) in node.attributes.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            write_key(out, key);
+            write_json_str(out, value);
+        }
+        out.push(b'}');
+    }
+}
+
+fn write_deciders(out: &mut Vec<u8>, deciders: &[&quorix_cluster::DeciderResult]) {
+    out.push(b'[');
+    for (j, dec) in deciders.iter().enumerate() {
+        if j > 0 {
+            out.push(b',');
+        }
+        out.push(b'{');
+        write_key(out, "decider");
+        write_json_str(out, &dec.decider);
+        out.push(b',');
+        write_key(out, "decision");
+        write_json_str(out, dec.decision.as_explain_str());
+        out.push(b',');
+        write_key(out, "explanation");
+        write_json_str(out, &dec.explanation);
+        out.push(b'}');
+    }
+    out.push(b']');
+}
+
+/// Writes the answer in the shape of OpenSearch: a copy without a node is explained by what
+/// would allocate it, a started copy by whether it can stay and be moved.
+fn write_explanation_json(
+    out: &mut Vec<u8>,
+    ex: &AllocationExplanation,
+    view: &ClusterView,
+    current: Option<&(quorix_common::NodeId, ShardAllocationState)>,
+) {
+    use quorix_cluster::DeciderDecision;
     out.push(b'{');
     write_key(out, "index");
     write_json_str(out, &ex.index);
@@ -433,64 +493,164 @@ fn write_explanation_json(out: &mut Vec<u8>, ex: &AllocationExplanation) {
     out.push(b',');
     write_key(out, "current_state");
     write_json_str(out, &ex.current_state);
+    // Rank of every node by its weight, best first; the rank counts from one.
+    let mut ranked: Vec<&quorix_cluster::NodeAllocationDecision> = ex
+        .node_allocation_decisions
+        .iter()
+        .filter(|d| d.weight_ranking.is_some())
+        .collect();
+    ranked.sort_by_key(|d| d.weight_ranking);
+    let rank_of = |id: &str| {
+        ranked
+            .iter()
+            .position(|d| d.node_id == id)
+            .map_or(0, |pos| pos + 1)
+    };
+    let current_id = current.map(|(id, _)| id.as_str().to_owned());
     if let Some(info) = &ex.unassigned_info {
         out.push(b',');
         write_key(out, "unassigned_info");
-        write_json_str(out, info);
-    }
-    out.push(b',');
-    write_key(out, "can_allocate");
-    write_json_str(out, &ex.can_allocate);
-    out.push(b',');
-    write_key(out, "allocate_explanation");
-    write_json_str(out, &ex.allocate_explanation);
-    out.push(b',');
-    write_key(out, "node_allocation_decisions");
-    out.push(b'[');
-    for (i, nd) in ex.node_allocation_decisions.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
         out.push(b'{');
-        write_key(out, "node_id");
-        write_json_str(out, &nd.node_id);
+        write_key(out, "reason");
+        write_json_str(out, info);
         out.push(b',');
-        write_key(out, "node_name");
-        write_json_str(out, &nd.node_name);
+        write_key(out, "last_allocation_status");
+        write_json_str(out, "no_attempt");
+        out.push(b'}');
+    }
+    if let Some(id) = &current_id {
+        let name = ex
+            .node_allocation_decisions
+            .iter()
+            .find(|d| &d.node_id == id)
+            .map_or("", |d| d.node_name.as_str());
         out.push(b',');
-        write_key(out, "node_decision");
-        write_json_str(out, nd.node_decision.as_explain_str());
-        if let Some(rank) = nd.weight_ranking {
+        write_key(out, "current_node");
+        out.push(b'{');
+        write_node_fields(out, view, id, name, true);
+        let rank = rank_of(id);
+        if rank > 0 {
             out.push(b',');
             write_key(out, "weight_ranking");
-            write_i64(out, i64::from(rank));
+            write_u64(out, rank as u64);
         }
-        if let Some(weight) = nd.balance_weight {
+        out.push(b'}');
+    }
+    let state = current.map(|(_, state)| *state);
+    match (state, &current_id) {
+        (Some(ShardAllocationState::Started), Some(id)) => {
+            // The copy may stay unless a decider other than the one that keeps copies apart
+            // refuses its node.
+            let refusing: Vec<&quorix_cluster::DeciderResult> = ex
+                .node_allocation_decisions
+                .iter()
+                .find(|d| &d.node_id == id)
+                .map(|d| {
+                    d.deciders
+                        .iter()
+                        .filter(|r| r.decider != "same_shard" && r.decision == DeciderDecision::No)
+                        .collect()
+                })
+                .unwrap_or_default();
             out.push(b',');
-            write_key(out, "balance_weight");
-            let mut buf = String::new();
-            let _ = write!(&mut buf, "{weight:.6}");
-            out.extend_from_slice(buf.as_bytes());
+            write_key(out, "can_remain_on_current_node");
+            write_json_str(out, if refusing.is_empty() { "yes" } else { "no" });
+            if !refusing.is_empty() {
+                out.push(b',');
+                write_key(out, "can_remain_decisions");
+                write_deciders(out, &refusing);
+            }
+            out.push(b',');
+            write_key(out, "can_rebalance_cluster");
+            write_json_str(out, "yes");
+            out.push(b',');
+            write_key(out, "can_rebalance_to_other_node");
+            write_json_str(out, "no");
+            out.push(b',');
+            write_key(out, "rebalance_explanation");
+            write_json_str(
+                out,
+                "cannot rebalance as no target node exists that can both allocate this shard and improve the cluster balance",
+            );
         }
+        (Some(_), Some(id)) => {
+            let name = ex
+                .node_allocation_decisions
+                .iter()
+                .find(|d| &d.node_id == id)
+                .map_or("", |d| d.node_name.as_str());
+            out.push(b',');
+            write_key(out, "explanation");
+            write_json_str(
+                out,
+                &format!(
+                    "the shard is in the process of initializing on node [{name}], wait until initialization has completed"
+                ),
+            );
+            out.push(b'}');
+            return;
+        }
+        _ => {
+            out.push(b',');
+            write_key(out, "can_allocate");
+            write_json_str(out, &ex.can_allocate);
+            out.push(b',');
+            write_key(out, "allocate_explanation");
+            write_json_str(out, &ex.allocate_explanation);
+        }
+    }
+    // Nodes with a yes first, then by rank, then by id.
+    let started = matches!(state, Some(ShardAllocationState::Started));
+    let mut decisions: Vec<&quorix_cluster::NodeAllocationDecision> = ex
+        .node_allocation_decisions
+        .iter()
+        .filter(|d| current_id.as_deref() != Some(d.node_id.as_str()))
+        .collect();
+    let order = |d: &quorix_cluster::NodeAllocationDecision| match d.node_decision {
+        DeciderDecision::Yes => 0,
+        DeciderDecision::Throttle => 1,
+        DeciderDecision::No => 2,
+    };
+    decisions.sort_by(|a, b| {
+        order(a)
+            .cmp(&order(b))
+            .then_with(|| rank_of(&a.node_id).cmp(&rank_of(&b.node_id)))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    if !decisions.is_empty() {
         out.push(b',');
-        write_key(out, "deciders");
+        write_key(out, "node_allocation_decisions");
         out.push(b'[');
-        for (j, dec) in nd.deciders.iter().enumerate() {
-            if j > 0 {
+        for (i, nd) in decisions.iter().enumerate() {
+            if i > 0 {
                 out.push(b',');
             }
             out.push(b'{');
-            write_key(out, "decider");
-            write_json_str(out, &dec.decider);
+            write_node_fields(out, view, &nd.node_id, &nd.node_name, false);
             out.push(b',');
-            write_key(out, "decision");
-            write_json_str(out, dec.decision.as_explain_str());
-            out.push(b',');
-            write_key(out, "explanation");
-            write_json_str(out, &dec.explanation);
+            write_key(out, "node_decision");
+            // A node that could take the copy but would not improve the balance.
+            let text = if started && nd.node_decision == DeciderDecision::Yes {
+                "worse_balance"
+            } else {
+                nd.node_decision.as_explain_str()
+            };
+            write_json_str(out, text);
+            let rank = rank_of(&nd.node_id);
+            if rank > 0 {
+                out.push(b',');
+                write_key(out, "weight_ranking");
+                write_u64(out, rank as u64);
+            }
+            if !nd.deciders.is_empty() {
+                out.push(b',');
+                write_key(out, "deciders");
+                let all: Vec<&quorix_cluster::DeciderResult> = nd.deciders.iter().collect();
+                write_deciders(out, &all);
+            }
             out.push(b'}');
         }
-        out.extend_from_slice(b"]}");
+        out.push(b']');
     }
-    out.extend_from_slice(b"]}");
+    out.push(b'}');
 }

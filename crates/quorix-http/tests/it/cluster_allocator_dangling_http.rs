@@ -208,14 +208,17 @@ async fn cluster_allocation_explain_and_reroute_http() {
         .send(
             Method::GET,
             "/_cluster/allocation/explain",
-            r#"{"index":"orders","shard":0,"primary":true}"#,
+            r#"{"index":"orders","shard":0,"primary":false}"#,
         )
         .await;
     assert_eq!(explain.status, StatusCode::OK);
     let ej = explain.json();
     assert_eq!(ej["index"], "orders");
     assert_eq!(ej["shard"], 0);
-    assert_eq!(ej["primary"], true);
+    assert_eq!(ej["primary"], false);
+    assert_eq!(ej["current_state"], "unassigned");
+    assert!(ej["unassigned_info"]["reason"].is_string());
+    assert!(ej["node_allocation_decisions"][0]["transport_address"].is_string());
     assert!(
         ej["node_allocation_decisions"]
             .as_array()
@@ -226,6 +229,20 @@ async fn cluster_allocation_explain_and_reroute_http() {
             .as_array()
             .is_some_and(|d| !d.is_empty())
     );
+
+    // A started copy is explained by whether it can stay and be moved.
+    let started = node
+        .send(
+            Method::GET,
+            "/_cluster/allocation/explain",
+            r#"{"index":"orders","shard":0,"primary":true}"#,
+        )
+        .await
+        .json();
+    assert_eq!(started["current_state"], "started");
+    assert_eq!(started["can_remain_on_current_node"], "yes");
+    assert!(started["current_node"]["id"].is_string());
+    assert!(started.get("can_allocate").is_none());
 
     let reroute = node
         .send(
