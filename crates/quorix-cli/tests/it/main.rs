@@ -4,6 +4,7 @@ mod cli_lifecycle;
 mod cluster_nodes;
 mod cluster_replication;
 mod cluster_safety;
+mod cluster_snapshot;
 mod cluster_support;
 mod double_crash_recovery;
 mod migrate_cli;

@@ -58,6 +58,8 @@ pub fn config(name: &str, dir: &TempDir, seeds: Vec<String>, ports: Ports) -> No
         transport_port: ports.data,
         transport_control_port: ports.control,
         path_data: vec![dir.0.join(name)],
+        // One directory for the snapshots of all nodes, as a shared file system.
+        path_repo: Some(dir.0.join("repos")),
         discovery_seed_hosts: seeds,
         initial_cluster_manager_nodes: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
         follower_check: FollowerCheckConfig {
