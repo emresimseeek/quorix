@@ -251,6 +251,72 @@ pub(crate) fn for_each_range_doc(
     Ok(())
 }
 
+fn range_value_source(spec: &crate::ast::MetricAggSpec) -> Option<(&str, Option<usize>)> {
+    use crate::ast::MetricAggSpec;
+    match spec {
+        MetricAggSpec::ValueCount(f) if f.script.is_none() => Some((f.field.as_str(), None)),
+        MetricAggSpec::Cardinality(c) if c.script.is_none() => {
+            Some((c.field.as_str(), Some(c.precision_threshold)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `spec` is a `value_count` or `cardinality` over a range field.
+pub(crate) fn is_range_value_metric(
+    spec: &crate::ast::MetricAggSpec,
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> bool {
+    range_value_source(spec).is_some_and(|(field, _)| {
+        segments
+            .iter()
+            .any(|s| range_kind(s.as_ref(), field, sec).is_some())
+    })
+}
+
+/// `value_count` and `cardinality` on a range field: every range of a document is one value and
+/// two ranges are the same value when both bounds are equal.
+pub(crate) fn range_value_metric(
+    spec: &crate::ast::MetricAggSpec,
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+) -> QuorixResult<crate::ast::MetricResult> {
+    use crate::ast::MetricResult;
+    let Some((field, threshold)) = range_value_source(spec) else {
+        return Err(QuorixError::Internal {
+            reason: "not a range value metric".to_owned(),
+            caused_by: None,
+        });
+    };
+    let mut count = 0_u64;
+    let mut sketch = threshold.map(crate::cardinality::HllPlusPlus::new);
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let Some(kind) = range_kind(segment.as_ref(), field, sec) else {
+            continue;
+        };
+        for_each_range_doc(seg_idx, segment.as_ref(), field, kind, sec, fill_mask, |_, ranges| {
+            count = count.saturating_add(ranges.len() as u64);
+            if let Some(sk) = sketch.as_mut() {
+                for &(from, to) in ranges.iter() {
+                    let mut key = [0_u8; 16];
+                    key[..8].copy_from_slice(&from.to_bits().to_le_bytes());
+                    key[8..].copy_from_slice(&to.to_bits().to_le_bytes());
+                    sk.insert_bytes(&key);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(match sketch.as_mut() {
+        Some(sk) => MetricResult::Cardinality {
+            value: sk.finalize_estimate(),
+        },
+        None => MetricResult::ValueCount { value: count },
+    })
+}
+
 /// Values of `histogram` buckets for one segment: the plain numbers of a numeric field, or for
 /// a range field one value inside every bucket a document's ranges overlap (each bucket once
 /// per document).

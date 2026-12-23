@@ -433,7 +433,7 @@ where
     let mut global_accs: Vec<(String, AnyMetricAccumulator)> = Vec::new();
     let mut metric_specs: Vec<&MetricAggSpec> = Vec::new();
     let mut sketch_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
-    let mut advanced_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
+    let mut advanced_aggs: Vec<(&String, &MetricAggSpec, &AggTree)> = Vec::new();
     let mut out = BTreeMap::new();
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
@@ -462,6 +462,13 @@ where
                 )?;
                 out.insert(name.clone(), AggResult::Metric(result));
             }
+            AggKind::Metric(ref m @ (MetricAggSpec::ValueCount(_) | MetricAggSpec::Cardinality(_)))
+                if crate::range_values::is_range_value_metric(m, segments, sec) =>
+            {
+                let result =
+                    crate::range_values::range_value_metric(m, segments, sec, &mut fill_mask)?;
+                out.insert(name.clone(), AggResult::Metric(result));
+            }
             AggKind::Metric(
                 ref m @ (MetricAggSpec::Cardinality(_)
                 | MetricAggSpec::Percentiles(_)
@@ -478,7 +485,7 @@ where
                 | MetricAggSpec::MedianAbsoluteDeviation(_)
                 | MetricAggSpec::VariableWidthHistogram(_)),
             ) => {
-                advanced_aggs.push((name, m));
+                advanced_aggs.push((name, m, &spec.sub_aggs));
             }
             AggKind::Metric(ref m)
                 if matches!(
@@ -1001,7 +1008,7 @@ where
 
     // Execute advanced metric aggregations (top_hits, top_metrics, geo_bounds, geo_centroid,
     // matrix_stats).
-    for (name, metric_spec) in advanced_aggs {
+    for (name, metric_spec, own_sub_aggs) in advanced_aggs {
         match metric_spec {
             MetricAggSpec::TopHits(spec) => {
                 let mut collector = TopHitsCollector::new(spec.clone(), &mut tracker)?;
@@ -1128,7 +1135,15 @@ where
                 out.insert(name.clone(), AggResult::Metric(res));
             }
             MetricAggSpec::VariableWidthHistogram(spec) => {
-                let res = execute_variable_width_histogram(spec, segments, sec, &mut fill_mask)?;
+                let res = execute_variable_width_histogram(
+                    name,
+                    spec,
+                    own_sub_aggs,
+                    segments,
+                    sec,
+                    ctx,
+                    &mut fill_mask,
+                )?;
                 out.insert(name.clone(), AggResult::Metric(res));
             }
             _ => {}
@@ -1940,11 +1955,43 @@ impl HistogramCluster {
 }
 
 fn execute_variable_width_histogram(
+    name: &str,
     spec: &VariableWidthHistogramSpec,
+    sub_aggs: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<MetricResult> {
+    let max_buckets = ctx.max_buckets();
+    if spec.buckets as u64 > max_buckets {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("buckets must be less than {max_buckets}"),
+        });
+    }
+    let shard_size = spec
+        .shard_size
+        .unwrap_or_else(|| spec.buckets.saturating_mul(50));
+    let initial_buffer = spec
+        .initial_buffer
+        .unwrap_or_else(|| shard_size.saturating_mul(10).min(50_000));
+    if initial_buffer < spec.buckets {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "initial_buffer must be at least buckets but was [{initial_buffer}<{}] for [{name}]",
+                spec.buckets
+            ),
+        });
+    }
+    let merge_init = (shard_size as u128 * 3 / 4) as usize;
+    if merge_init < spec.buckets {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "3/4 of shard_size must be at least buckets but was [{merge_init}<{}] for [{name}]",
+                spec.buckets
+            ),
+        });
+    }
     let mut values = collect_numeric_values(&spec.field, spec.missing, segments, sec, fill_mask)?;
     if values.is_empty() {
         return Ok(MetricResult::VariableWidthHistogram(
@@ -1992,15 +2039,46 @@ fn execute_variable_width_histogram(
         left.max = left.max.max(right.max);
     }
 
-    let buckets = clusters
-        .into_iter()
-        .map(|c| VariableWidthHistogramBucket {
+    // Clusters do not overlap, so the documents of a bucket are those with a value in its range.
+    let mut bucket_docs: Vec<Vec<Vec<u32>>> = Vec::new();
+    if !sub_aggs.is_empty() {
+        bucket_docs = vec![vec![Vec::new(); segments.len()]; clusters.len()];
+        let mut dedup = crate::histogram::DocBucketDedup::new();
+        for (seg_idx, segment) in segments.iter().enumerate() {
+            crate::histogram::for_each_segment_f64(
+                seg_idx,
+                segment.as_ref(),
+                &spec.field,
+                sec,
+                spec.missing,
+                fill_mask,
+                |doc, v| {
+                    let i = clusters.partition_point(|c| c.max < v);
+                    if i < clusters.len()
+                        && clusters[i].min <= v
+                        && dedup.first_time(seg_idx, doc, i as i64)
+                    {
+                        bucket_docs[i][seg_idx].push(doc);
+                    }
+                },
+            )?;
+        }
+    }
+    let mut buckets = Vec::with_capacity(clusters.len());
+    for (i, c) in clusters.into_iter().enumerate() {
+        let sub = if sub_aggs.is_empty() {
+            BTreeMap::new()
+        } else {
+            crate::histogram::run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
+        };
+        buckets.push(VariableWidthHistogramBucket {
             key: c.key(),
             min: c.min,
             max: c.max,
             doc_count: c.count,
-        })
-        .collect();
+            sub_aggs: sub,
+        });
+    }
 
     Ok(MetricResult::VariableWidthHistogram(
         VariableWidthHistogramResult { buckets },

@@ -1213,12 +1213,58 @@ fn check_field_fls(
     Ok(())
 }
 
+fn orders_by_sub_agg(order: &[TermsOrderCriterion]) -> bool {
+    order
+        .iter()
+        .any(|c| matches!(c.key, TermsOrderKey::SubAgg(_)))
+}
+
+/// Tells whether a document already counted for a bucket, so that several values of one
+/// document in the same bucket count it once.
+pub(crate) struct DocBucketDedup {
+    seg: usize,
+    doc: u32,
+    first: i64,
+    more: Vec<i64>,
+    live: bool,
+}
+
+impl DocBucketDedup {
+    pub(crate) fn new() -> Self {
+        Self {
+            seg: 0,
+            doc: 0,
+            first: 0,
+            more: Vec::new(),
+            live: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn first_time(&mut self, seg: usize, doc: u32, bucket: i64) -> bool {
+        if self.live && self.seg == seg && self.doc == doc {
+            if self.first == bucket || self.more.contains(&bucket) {
+                return false;
+            }
+            self.more.push(bucket);
+            return true;
+        }
+        self.live = true;
+        self.seg = seg;
+        self.doc = doc;
+        self.first = bucket;
+        self.more.clear();
+        true
+    }
+}
+
 #[inline]
 fn order_buckets_by_criteria(
     order: &[TermsOrderCriterion],
     key_cmp: Ordering,
     count_a: u64,
     count_b: u64,
+    subs: Option<(&BTreeMap<String, AggResult>, &BTreeMap<String, AggResult>)>,
 ) -> Ordering {
     if order.is_empty() {
         return key_cmp;
@@ -1227,7 +1273,20 @@ fn order_buckets_by_criteria(
         let ord = match &crit.key {
             TermsOrderKey::Count => count_a.cmp(&count_b),
             TermsOrderKey::Key => key_cmp,
-            TermsOrderKey::SubAgg(_) => Ordering::Equal,
+            TermsOrderKey::SubAgg(path) => {
+                if let Some((sa, sb)) = subs {
+                    // Direction is applied inside the comparison, missing values go last.
+                    let o = crate::terms::compare_opt_f64(
+                        crate::terms::resolve_sub_agg_metric(sa, path),
+                        crate::terms::resolve_sub_agg_metric(sb, path),
+                        crit.dir,
+                    );
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                continue;
+            }
         };
         let directed = match crit.dir {
             TermsOrderDir::Asc => ord,
@@ -1422,6 +1481,7 @@ pub fn execute_histogram_agg(
 
     let mut raw_buckets: Vec<(i64, u64)> = Vec::new();
     let mut bucket_docs: HashMap<i64, Vec<Vec<u32>>> = HashMap::new();
+    let mut dedup = DocBucketDedup::new();
 
     if use_dense {
         let span = span_i128 as usize;
@@ -1449,6 +1509,9 @@ pub fn execute_histogram_agg(
                         return;
                     }
                     if b >= lo_idx && b <= hi_idx {
+                        if !dedup.first_time(seg_idx, doc_id, b) {
+                            return;
+                        }
                         counts[(b - lo_idx) as usize] += 1;
                         if has_sub_aggs {
                             let entry = bucket_docs
@@ -1491,6 +1554,9 @@ pub fn execute_histogram_agg(
                     if outside_hard_bounds(spec, b, interval, offset) {
                         return;
                     }
+                    if !dedup.first_time(seg_idx, doc_id, b) {
+                        return;
+                    }
                     *map.entry(b).or_insert(0) += 1;
                     if has_sub_aggs {
                         let entry = bucket_docs
@@ -1516,7 +1582,7 @@ pub fn execute_histogram_agg(
     }
 
     raw_buckets.sort_by(|&(ba, ca), &(bb, cb)| {
-        order_buckets_by_criteria(&spec.order, ba.cmp(&bb), ca, cb)
+        order_buckets_by_criteria(&spec.order, ba.cmp(&bb), ca, cb, None)
     });
 
     let mut out_buckets = Vec::with_capacity(raw_buckets.len());
@@ -1537,6 +1603,18 @@ pub fn execute_histogram_agg(
             key_as_string: date_keys.then(|| format_epoch_millis(key as i64, &TimeZone::UTC)),
             doc_count,
             sub_aggs: sub_res,
+        });
+    }
+
+    if orders_by_sub_agg(&spec.order) {
+        out_buckets.sort_by(|a, b| {
+            order_buckets_by_criteria(
+                &spec.order,
+                a.key.total_cmp(&b.key),
+                a.doc_count,
+                b.doc_count,
+                Some((&a.sub_aggs, &b.sub_aggs)),
+            )
         });
     }
 
@@ -1804,6 +1882,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             cursor.fill(base_doc, max_doc, mask);
                         }
                     };
+                    let mut dedup = DocBucketDedup::new();
                     for_each_segment_i64(
                         0,
                         segment.as_ref(),
@@ -1811,13 +1890,16 @@ pub(crate) fn execute_date_histogram_agg_matched(
                         sec,
                         missing_ms,
                         &mut planned,
-                        |_doc_id, ts| {
+                        |doc_id, ts| {
                             if let Some((hmin, hmax)) = hard_bounds_ms
                                 && (ts < hmin || ts > hmax)
                             {
                                 return;
                             }
-                            runs.add(ts.wrapping_sub(offset_ms).div_euclid(interval_ms), 1);
+                            let b = ts.wrapping_sub(offset_ms).div_euclid(interval_ms);
+                            if dedup.first_time(0, doc_id, b) {
+                                runs.add(b, 1);
+                            }
                         },
                     )?;
                 }
@@ -1935,6 +2017,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 let d = interval_ms as u64;
                 let fast_div = FastDivU64::new(d, (span as u64).saturating_mul(d));
                 let span_u64 = (span as u64).saturating_mul(d);
+                let mut dedup = DocBucketDedup::new();
 
                 for (seg_idx, segment) in segments.iter().enumerate() {
                     for_each_segment_i64(
@@ -1953,6 +2036,9 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             let delta = (ts.wrapping_sub(origin_ms)) as u64;
                             if delta < span_u64 {
                                 let idx = fast_div.div(delta) as usize;
+                                if !dedup.first_time(seg_idx, doc_id, idx as i64) {
+                                    return;
+                                }
                                 counts[idx] += 1;
                                 if has_sub_aggs {
                                     let key_ms =
@@ -1979,6 +2065,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 let mut reserved = 0_usize;
                 let entry_bytes =
                     (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
+                let mut dedup = DocBucketDedup::new();
 
                 for (seg_idx, segment) in segments.iter().enumerate() {
                     for_each_segment_i64(
@@ -1996,6 +2083,9 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             }
                             let b = (ts.wrapping_sub(offset_ms)).div_euclid(interval_ms);
                             let key_ms = b.saturating_mul(interval_ms).saturating_add(offset_ms);
+                            if !dedup.first_time(seg_idx, doc_id, b) {
+                                return;
+                            }
                             *map.entry(key_ms).or_insert(0) += 1;
                             if has_sub_aggs {
                                 let entry = bucket_docs
@@ -2055,6 +2145,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
 
             // Range fields hold the bounds on the bucket key, which includes the last bucket.
             let range_slack = i64::from(is_range);
+            let mut dedup = DocBucketDedup::new();
             for (seg_idx, segment) in segments.iter().enumerate() {
                 let mut on_ts = |doc_id: u32, ts: i64| {
                     if err_slot.is_some() {
@@ -2069,6 +2160,9 @@ pub(crate) fn execute_date_histogram_agg_matched(
                     match step.floor(shifted, &tz) {
                         Ok(floored) => {
                             let key_ms = floored.saturating_add(offset_ms);
+                            if !is_range && !dedup.first_time(seg_idx, doc_id, key_ms) {
+                                return;
+                            }
                             *map.entry(key_ms).or_insert(0) += 1;
                             min_key = Some(min_key.map_or(key_ms, |m| m.min(key_ms)));
                             max_key = Some(max_key.map_or(key_ms, |m| m.max(key_ms)));
@@ -2230,7 +2324,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
     }
 
     raw_buckets.sort_by(|&(ka, ca), &(kb, cb)| {
-        order_buckets_by_criteria(&spec.order, ka.cmp(&kb), ca, cb)
+        order_buckets_by_criteria(&spec.order, ka.cmp(&kb), ca, cb, None)
     });
 
     let mut out_buckets = Vec::with_capacity(raw_buckets.len());
@@ -2251,6 +2345,18 @@ pub(crate) fn execute_date_histogram_agg_matched(
             key: key_ms,
             doc_count,
             sub_aggs: sub_res,
+        });
+    }
+
+    if orders_by_sub_agg(&spec.order) {
+        out_buckets.sort_by(|a, b| {
+            order_buckets_by_criteria(
+                &spec.order,
+                a.key.cmp(&b.key),
+                a.doc_count,
+                b.doc_count,
+                Some((&a.sub_aggs, &b.sub_aggs)),
+            )
         });
     }
 
@@ -2538,6 +2644,7 @@ fn scan_utc_calendar_dense_segment(
         }
     } else {
         let mut err_slot: Option<QuorixError> = None;
+        let mut dedup = DocBucketDedup::new();
         for_each_segment_i64(
             seg_idx,
             segment.as_ref(),
@@ -2545,7 +2652,12 @@ fn scan_utc_calendar_dense_segment(
             sec,
             missing_ms,
             fill,
-            |_doc_id, ts| {
+            |doc_id, ts| {
+                if let Some(b) = counter.bucket_of(ts)
+                    && !dedup.first_time(seg_idx, doc_id, b as i64)
+                {
+                    return;
+                }
                 if err_slot.is_none()
                     && let Err(e) = counter.add_value(ts)
                 {
