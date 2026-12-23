@@ -21,7 +21,7 @@ use super::ast::{
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HasChildQuery,
     HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec, IntervalAllOfRule, IntervalAnyOfRule,
-    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRule,
+    IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalPrefixRule, IntervalRegexpRule, IntervalRule,
     IntervalWildcardRule, IntervalsQuery, KnnMethodParameters, KnnQuery, MatchAllQuery,
     MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery,
     MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause,
@@ -30,7 +30,8 @@ use super::ast::{
     PinnedQuery, PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
     RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
     RegexpQuery, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
-    SimpleQueryStringQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
+    SimpleQueryStringQuery, TermQuery, TermValue, TermsLookupQuery, TermsQuery, TermsSetQuery,
+    WildcardQuery,
     ZeroTermsQuery,
 };
 use super::span_ast::{
@@ -663,9 +664,11 @@ impl<'de> QueryParser<'de> {
         })
     }
 
-    fn parse_terms(&mut self, _depth: usize) -> QuorixResult<Query> {
+    fn parse_terms(&mut self, depth: usize) -> QuorixResult<Query> {
         let mut field: Option<String> = None;
         let mut values: Vec<TermValue> = Vec::new();
+        let mut lookup: Option<TermsLookupQuery> = None;
+        let mut bitmap = false;
         let mut boost = 1.0_f32;
 
         self.for_each_object_field(|this, key| match key {
@@ -677,6 +680,20 @@ impl<'de> QueryParser<'de> {
                 let _ = this.read_string()?;
                 Ok(())
             }
+            "value_type" => {
+                let v = this.read_string()?;
+                bitmap = match v.to_ascii_lowercase().as_str() {
+                    "default" => false,
+                    "bitmap" => true,
+                    other => {
+                        return Err(this.error_at_prev(format!(
+                            "No enum constant ValueType.{}",
+                            other.to_ascii_uppercase()
+                        )));
+                    }
+                };
+                Ok(())
+            }
             other => {
                 if field.is_some() {
                     return Err(this.error(format!(
@@ -684,6 +701,10 @@ impl<'de> QueryParser<'de> {
                     )));
                 }
                 field = Some(other.to_owned());
+                if this.peek_ws() == Some(b'{') {
+                    lookup = Some(this.parse_terms_lookup(other, depth)?);
+                    return Ok(());
+                }
                 this.expect_byte(b'[', "array of values in [terms] query")?;
                 let mut first = true;
                 loop {
@@ -705,13 +726,93 @@ impl<'de> QueryParser<'de> {
             }
         })?;
 
-        let field =
-            field.ok_or_else(|| self.error_at_prev("[terms] query requires a field array"))?;
+        let field = field.ok_or_else(|| {
+            self.error_at_prev(
+                "[terms] query requires a field name, followed by array of terms or a document lookup specification",
+            )
+        })?;
+        if let Some(mut lookup) = lookup {
+            lookup.bitmap = bitmap;
+            lookup.boost = boost;
+            return Ok(Query::TermsLookup(Box::new(lookup)));
+        }
+        if bitmap {
+            let [TermValue::String(encoded)] = values.as_slice() else {
+                return Err(self.error_at_prev(
+                    "Invalid value for bitmap type: Expected a single-element array with a base64 encoded serialized bitmap.",
+                ));
+            };
+            values = crate::terms_lookup::decode_bitmap(encoded)
+                .map_err(|e| self.error_at_prev(e.to_string()))?;
+        }
         Ok(Query::Terms(TermsQuery {
             field,
             values,
             boost,
         }))
+    }
+
+    fn parse_terms_lookup(&mut self, field: &str, depth: usize) -> QuorixResult<TermsLookupQuery> {
+        let mut index: Option<String> = None;
+        let mut id: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut routing: Option<String> = None;
+        let mut store = false;
+        let mut query: Option<Box<Query>> = None;
+        self.for_each_object_field(|p, key| match key {
+            "index" => {
+                index = Some(p.read_string()?);
+                Ok(())
+            }
+            "id" => {
+                id = Some(p.parse_string_or_scalar_as_string()?);
+                Ok(())
+            }
+            "path" => {
+                path = Some(p.read_string()?);
+                Ok(())
+            }
+            "routing" => {
+                routing = Some(p.parse_string_or_scalar_as_string()?);
+                Ok(())
+            }
+            "store" => {
+                store = p.parse_bool_value()?;
+                Ok(())
+            }
+            "query" => {
+                query = Some(Box::new(p.parse_query_object(depth + 1)?));
+                Ok(())
+            }
+            other => Err(p.error(format!(
+                "[terms] query does not support [{other}] in the lookup specification"
+            ))),
+        })?;
+        let index = index
+            .ok_or_else(|| self.error_at_prev("[terms] query lookup requires [index]"))?;
+        let path =
+            path.ok_or_else(|| self.error_at_prev("[terms] query lookup requires [path]"))?;
+        if id.is_none() && query.is_none() {
+            return Err(self.error_at_prev(
+                "[terms] query lookup requires either [id] or [query]",
+            ));
+        }
+        if id.is_some() && query.is_some() {
+            return Err(self.error_at_prev(
+                "[terms] query lookup cannot specify both [id] and [query]",
+            ));
+        }
+        Ok(TermsLookupQuery {
+            field: field.to_owned(),
+            index,
+            id,
+            path,
+            routing,
+            store,
+            query,
+            bitmap: false,
+            boost: 1.0,
+        })
     }
 
     fn parse_ids(&mut self, _depth: usize) -> QuorixResult<Query> {
@@ -5009,7 +5110,7 @@ impl<'de> QueryParser<'de> {
             let mut rule: Option<IntervalRule> = None;
             let mut boost = 1.0_f32;
             this.for_each_object_field(|p, key| match key {
-                "match" | "prefix" | "wildcard" | "fuzzy" | "all_of" | "any_of" => {
+                "match" | "prefix" | "wildcard" | "fuzzy" | "regexp" | "all_of" | "any_of" => {
                     if rule.is_some() {
                         return Err(p.error(format!(
                             "[intervals] field [{field}] must contain exactly one rule, found duplicate [{key}]"
@@ -5061,6 +5162,7 @@ impl<'de> QueryParser<'de> {
             "prefix" => self.parse_interval_prefix(),
             "wildcard" => self.parse_interval_wildcard(),
             "fuzzy" => self.parse_interval_fuzzy(),
+            "regexp" => self.parse_interval_regexp(),
             "all_of" => self.parse_interval_all_of(depth),
             "any_of" => self.parse_interval_any_of(depth),
             other => Err(self.error(format!("[intervals] unsupported rule [{other}]"))),
@@ -5071,12 +5173,17 @@ impl<'de> QueryParser<'de> {
         if self.peek_ws() == Some(b'{') {
             let mut query: Option<String> = None;
             let mut max_gaps = -1_i32;
-            let mut ordered = false;
+            let mut ordered: Option<bool> = None;
+            let mut mode: Option<String> = None;
             let mut analyzer: Option<String> = None;
             let mut use_field: Option<String> = None;
             let mut filter: Option<Box<IntervalFilter>> = None;
 
             self.for_each_object_field(|p, key| match key {
+                "mode" => {
+                    mode = Some(p.read_string()?);
+                    Ok(())
+                }
                 "query" => {
                     query = Some(p.parse_string_or_scalar_as_string()?);
                     Ok(())
@@ -5086,7 +5193,7 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "ordered" => {
-                    ordered = p.parse_bool_value()?;
+                    ordered = Some(p.parse_bool_value()?);
                     Ok(())
                 }
                 "analyzer" => {
@@ -5109,10 +5216,12 @@ impl<'de> QueryParser<'de> {
             let query = query.ok_or_else(|| {
                 self.error_at_prev("[intervals.match] requires [query] parameter")
             })?;
+            let (ordered, no_overlap) = self.resolve_interval_mode(ordered, mode.as_deref())?;
             Ok(IntervalRule::Match(IntervalMatchRule {
                 query,
                 max_gaps,
                 ordered,
+                no_overlap,
                 analyzer,
                 use_field,
                 filter,
@@ -5288,7 +5397,8 @@ impl<'de> QueryParser<'de> {
     fn parse_interval_all_of(&mut self, depth: usize) -> QuorixResult<IntervalRule> {
         let mut intervals: Option<Vec<IntervalRule>> = None;
         let mut max_gaps = -1_i32;
-        let mut ordered = false;
+        let mut ordered: Option<bool> = None;
+        let mut mode: Option<String> = None;
         let mut filter: Option<Box<IntervalFilter>> = None;
 
         self.for_each_object_field(|p, key| match key {
@@ -5300,8 +5410,12 @@ impl<'de> QueryParser<'de> {
                 max_gaps = p.parse_i32_value("max_gaps")?;
                 Ok(())
             }
+            "mode" => {
+                mode = Some(p.read_string()?);
+                Ok(())
+            }
             "ordered" => {
-                ordered = p.parse_bool_value()?;
+                ordered = Some(p.parse_bool_value()?);
                 Ok(())
             }
             "filter" => {
@@ -5315,11 +5429,78 @@ impl<'de> QueryParser<'de> {
 
         let intervals = intervals
             .ok_or_else(|| self.error_at_prev("[intervals.all_of] requires [intervals] array"))?;
+        let (ordered, no_overlap) = self.resolve_interval_mode(ordered, mode.as_deref())?;
         Ok(IntervalRule::AllOf(IntervalAllOfRule {
             intervals,
             max_gaps,
             ordered,
+            no_overlap,
             filter,
+        }))
+    }
+
+    /// `ordered` (deprecated) wins over `mode`; the default is `unordered`.
+    fn resolve_interval_mode(
+        &self,
+        ordered: Option<bool>,
+        mode: Option<&str>,
+    ) -> QuorixResult<(bool, bool)> {
+        if let Some(o) = ordered {
+            return Ok((o, false));
+        }
+        match mode {
+            None => Ok((false, false)),
+            Some(m) if m.eq_ignore_ascii_case("ordered") => Ok((true, false)),
+            Some(m) if m.eq_ignore_ascii_case("unordered") => Ok((false, false)),
+            Some(m) if m.eq_ignore_ascii_case("unordered_no_overlap") => Ok((false, true)),
+            Some(m) => Err(self.error_at_prev(format!(
+                "no mode can be parsed from ordinal {m}"
+            ))),
+        }
+    }
+
+    fn parse_interval_regexp(&mut self) -> QuorixResult<IntervalRule> {
+        let mut pattern: Option<String> = None;
+        let mut flags = RegexpFlags::ALL;
+        let mut case_insensitive = false;
+        let mut use_field: Option<String> = None;
+        let mut max_expansions: Option<usize> = None;
+        self.for_each_object_field(|p, key| match key {
+            "pattern" => {
+                pattern = Some(p.parse_string_or_scalar_as_string()?);
+                Ok(())
+            }
+            "flags" => {
+                let s = p.read_string()?;
+                flags = RegexpFlags::parse(&s)
+                    .ok_or_else(|| p.error_at_prev(format!("invalid [regexp] flags [{s}]")))?;
+                Ok(())
+            }
+            "case_insensitive" => {
+                case_insensitive = p.parse_bool_value()?;
+                Ok(())
+            }
+            "use_field" => {
+                use_field = Some(p.read_string()?);
+                Ok(())
+            }
+            "max_expansions" => {
+                let n = p.parse_i32_value("max_expansions")?;
+                max_expansions = usize::try_from(n).ok().filter(|n| *n > 0);
+                Ok(())
+            }
+            other => Err(p.error(format!(
+                "[intervals.regexp] does not support parameter [{other}]"
+            ))),
+        })?;
+        let pattern = pattern
+            .ok_or_else(|| self.error_at_prev("[intervals.regexp] requires [pattern] parameter"))?;
+        Ok(IntervalRule::Regexp(IntervalRegexpRule {
+            pattern,
+            flags,
+            case_insensitive,
+            use_field,
+            max_expansions,
         }))
     }
 

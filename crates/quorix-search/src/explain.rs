@@ -714,6 +714,11 @@ fn explain_query(
                 details: Vec::new(),
             }
         }
+        Query::TermsLookup(q) => ScoreExplanation {
+            value: fallback_score,
+            description: format!("terms_lookup(field={}, index={})", q.field, q.index),
+            details: Vec::new(),
+        },
         Query::Neural(q) => {
             if !field_visible(sec, &q.field) {
                 return suppressed_field_explanation();

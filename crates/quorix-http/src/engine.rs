@@ -8871,6 +8871,7 @@ impl SingleNodeEngine {
                 boost: 1.0,
             });
         }
+        req.query = self.resolve_terms_lookups(&req.query, sec)?;
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;
@@ -9022,7 +9023,8 @@ impl SingleNodeEngine {
                 };
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
-                    q = rewrite_query_for_index(&q, &mapping)?;
+                    q = self.resolve_terms_lookups(&q, sec)?;
+                q = rewrite_query_for_index(&q, &mapping)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
@@ -9229,7 +9231,8 @@ impl SingleNodeEngine {
                 }
                 if let Some(shard) = shards.get(idx_pos) {
                     let mapping = shard.mapping_snapshot.load();
-                    q = rewrite_query_for_index(&q, &mapping)?;
+                    q = self.resolve_terms_lookups(&q, sec)?;
+                q = rewrite_query_for_index(&q, &mapping)?;
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
@@ -9489,6 +9492,7 @@ impl SingleNodeEngine {
             };
             if let Some(shard) = shards.get(idx_pos) {
                 let mapping = shard.mapping_snapshot.load();
+                q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
             }
             q = self.rewrite_neural_for_search(&q, false)?;
@@ -9554,7 +9558,8 @@ impl SingleNodeEngine {
                 .map(|&(_, segment, doc_id)| (segment - range.start, doc_id))
                 .collect();
             for (name, query) in named_queries {
-                let query = rewrite_query_for_index(query, &mapping)?;
+                let query = self.resolve_terms_lookups(query, sec)?;
+                let query = rewrite_query_for_index(&query, &mapping)?;
                 let query = self.rewrite_neural_for_search(&query, false)?;
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
@@ -10504,6 +10509,7 @@ impl SingleNodeEngine {
                         req.query = wrap_query_with_alias_filters(&req.query, filters)?;
                     }
                 }
+                req.query = self.resolve_terms_lookups(&req.query, sec)?;
                 req.query = rewrite_query_for_index(&req.query, &mapping)?;
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&req.query, &mapping, sec)?;
@@ -11674,7 +11680,7 @@ fn keyword_normalizer_filters(
             } else {
                 format!("{prefix}.{name}")
             };
-            if field.field_type == FieldType::Keyword
+            if matches!(field.field_type, FieldType::Keyword | FieldType::Wildcard)
                 && quorix_index::field_normalizer(field).is_some()
                 && let Some(filters) = quorix_index::field_normalizer_filters(field)
             {
@@ -11803,7 +11809,8 @@ fn is_under_nested_path(mapping: &IndexMapping, path: &str) -> bool {
 /// Returns the mapping of `path` when it is a keyword field with a `normalizer`.
 fn normalized_keyword_field<'a>(mapping: &'a IndexMapping, path: &str) -> Option<&'a FieldMapping> {
     lookup_mapping_field(mapping, path).filter(|f| {
-        f.field_type == FieldType::Keyword && quorix_index::field_normalizer(f).is_some()
+        matches!(f.field_type, FieldType::Keyword | FieldType::Wildcard)
+            && quorix_index::field_normalizer(f).is_some()
     })
 }
 
@@ -12143,6 +12150,16 @@ fn rewrite_scaled_and_root_nested_inner(
         }
         Query::Regexp(q) if !in_nested && is_under_nested_path(mapping, &q.field) => {
             Ok(match_none())
+        }
+        Query::Regexp(q)
+            if normalized_keyword_field(mapping, &q.field)
+                .is_some_and(|f| f.field_type == FieldType::Wildcard) =>
+        {
+            // Only a `wildcard` field normalizes the pattern of a regexp query.
+            let f = normalized_keyword_field(mapping, &q.field).expect("checked above");
+            let mut out = q.clone();
+            out.value = quorix_index::normalize_keyword_query_value(f, &q.value).into_owned();
+            Ok(Query::Regexp(out))
         }
         Query::Fuzzy(q) if !in_nested && is_under_nested_path(mapping, &q.field) => {
             Ok(match_none())
@@ -12872,6 +12889,7 @@ fn rewrite_query_aliases(
             }
             Query::Neural(out)
         }
+        Query::TermsLookup(_) => query.clone(),
         Query::Hybrid(q) => {
             let mut out = q.clone();
             out.queries = q
@@ -12917,6 +12935,11 @@ fn rewrite_interval_rule_aliases(
             }
         }
         IntervalRule::Fuzzy(r) => {
+            if let Some(ref mut uf) = r.use_field {
+                *uf = resolve(uf)?;
+            }
+        }
+        IntervalRule::Regexp(r) => {
             if let Some(ref mut uf) = r.use_field {
                 *uf = resolve(uf)?;
             }

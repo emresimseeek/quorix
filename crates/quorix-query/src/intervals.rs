@@ -17,13 +17,13 @@ use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{PositionOccurrence, ScopedPositionsReader, SegmentReader, TermMeta};
 
 use crate::automaton::{
-    DEFAULT_FUZZY_MAX_EXPANSIONS, DEFAULT_MAX_DETERMINIZED_STATES, compile_wildcard,
+    DEFAULT_FUZZY_MAX_EXPANSIONS, DEFAULT_MAX_DETERMINIZED_STATES, compile_regexp, compile_wildcard,
     expand_fuzzy_terms,
 };
 use crate::batch::{ScoreBuffer, SelectionMask};
 use crate::dsl::{
     IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
-    IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery,
+    IntervalPrefixRule, IntervalRegexpRule, IntervalRule, IntervalWildcardRule, IntervalsQuery,
 };
 use crate::exec::QueryExecutionStats;
 use crate::phrase::{analyze_phrase_tokens, expand_prefix_terms};
@@ -684,6 +684,23 @@ struct PreparedTermGroup {
     metas: Vec<TermMeta>,
 }
 
+/// Upper bound on `unordered_no_overlap` clauses: the fold rebuilds its left side twice per step.
+const MAX_NO_OVERLAP_CHILDREN: usize = 8;
+
+enum Children<'a> {
+    Slots(&'a [PreparedTermGroup]),
+    Rules(&'a [PreparedRule]),
+}
+
+impl Children<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Slots(s) => s.len(),
+            Self::Rules(r) => r.len(),
+        }
+    }
+}
+
 enum PreparedRule {
     Empty,
     Match {
@@ -691,6 +708,7 @@ enum PreparedRule {
         slots: Vec<PreparedTermGroup>,
         max_gaps: i32,
         ordered: bool,
+        no_overlap: bool,
         filter: Option<Box<(FilterRelation, PreparedRule)>>,
     },
     TermUnion {
@@ -700,6 +718,7 @@ enum PreparedRule {
         rules: Vec<PreparedRule>,
         max_gaps: i32,
         ordered: bool,
+        no_overlap: bool,
         filter: Option<Box<(FilterRelation, PreparedRule)>>,
     },
     AnyOf {
@@ -722,6 +741,7 @@ fn prepare_rule(
             prepare_wildcard_rule(r, default_field, segment, sec, analyzers)
         }
         IntervalRule::Fuzzy(r) => prepare_fuzzy_rule(r, default_field, segment, sec, analyzers),
+        IntervalRule::Regexp(r) => prepare_regexp_rule(r, default_field, segment, sec),
         IntervalRule::AllOf(r) => prepare_all_of_rule(r, default_field, segment, sec, analyzers),
         IntervalRule::AnyOf(r) => prepare_any_of_rule(r, default_field, segment, sec, analyzers),
     }
@@ -801,6 +821,7 @@ fn prepare_match_rule(
         slots,
         max_gaps: r.max_gaps,
         ordered: r.ordered,
+        no_overlap: r.no_overlap,
         filter,
     })
 }
@@ -857,6 +878,39 @@ fn prepare_wildcard_rule(
     let _ = (r.analyzer.as_deref(), analyzers);
     let dfa = compile_wildcard(&r.pattern, false, DEFAULT_MAX_DETERMINIZED_STATES)?;
     let expanded = dfa.intersect_term_dict(&dict, Some(DEFAULT_INTERVAL_MAX_EXPANSIONS))?;
+    if expanded.is_empty() {
+        return Ok(PreparedRule::Empty);
+    }
+    let metas = expanded.into_iter().map(|(_, m)| m).collect();
+    Ok(PreparedRule::TermUnion {
+        group: PreparedTermGroup {
+            field: field.to_owned(),
+            metas,
+        },
+    })
+}
+
+fn prepare_regexp_rule(
+    r: &IntervalRegexpRule,
+    default_field: &str,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> QuorixResult<PreparedRule> {
+    let field = r.use_field.as_deref().unwrap_or(default_field);
+    let Some(fid) = segment.field_id_by_name(field, sec) else {
+        return Ok(PreparedRule::Empty);
+    };
+    let Some(dict) = segment.term_dict(fid, sec) else {
+        return Ok(PreparedRule::Empty);
+    };
+    let dfa = compile_regexp(
+        &r.pattern,
+        r.flags,
+        r.case_insensitive,
+        DEFAULT_MAX_DETERMINIZED_STATES,
+    )?;
+    let cap = r.max_expansions.unwrap_or(DEFAULT_INTERVAL_MAX_EXPANSIONS);
+    let expanded = dfa.intersect_term_dict(&dict, Some(cap))?;
     if expanded.is_empty() {
         return Ok(PreparedRule::Empty);
     }
@@ -934,6 +988,7 @@ fn prepare_all_of_rule(
         rules,
         max_gaps: r.max_gaps,
         ordered: r.ordered,
+        no_overlap: r.no_overlap,
         filter,
     })
 }
@@ -1188,41 +1243,30 @@ impl<'a> DocPosCache<'a> {
                 slots,
                 max_gaps,
                 ordered,
+                no_overlap,
                 filter,
             } => {
-                let mut subs = Vec::with_capacity(slots.len());
-                for slot in slots {
-                    let pos = self.read_group(doc_id, slot)?;
-                    if pos.is_empty() {
-                        return Ok(Box::new(EmptyIntervalIterator));
-                    }
-                    subs.push(Box::new(TermIntervalIterator::from_sorted_unique(pos))
-                        as Box<dyn IntervalIterator>);
-                }
-                let raw = if *ordered {
-                    OrderedIntervalIterator::new(subs)
-                } else {
-                    UnorderedIntervalIterator::new(subs)
+                let children = Children::Slots(slots);
+                let Some(gated) =
+                    self.combine(doc_id, &children, *ordered, *no_overlap, *max_gaps)?
+                else {
+                    return Ok(Box::new(EmptyIntervalIterator));
                 };
-                let gated = MaxGapsIntervalIterator::new(raw, *max_gaps);
                 self.wrap_filter(doc_id, gated, filter.as_deref())
             }
             PreparedRule::AllOf {
                 rules,
                 max_gaps,
                 ordered,
+                no_overlap,
                 filter,
             } => {
-                let mut subs = Vec::with_capacity(rules.len());
-                for child in rules {
-                    subs.push(self.build_iter(doc_id, child)?);
-                }
-                let raw = if *ordered {
-                    OrderedIntervalIterator::new(subs)
-                } else {
-                    UnorderedIntervalIterator::new(subs)
+                let children = Children::Rules(rules);
+                let Some(gated) =
+                    self.combine(doc_id, &children, *ordered, *no_overlap, *max_gaps)?
+                else {
+                    return Ok(Box::new(EmptyIntervalIterator));
                 };
-                let gated = MaxGapsIntervalIterator::new(raw, *max_gaps);
                 self.wrap_filter(doc_id, gated, filter.as_deref())
             }
             PreparedRule::AnyOf { rules, filter } => {
@@ -1234,6 +1278,90 @@ impl<'a> DocPosCache<'a> {
                 self.wrap_filter(doc_id, raw, filter.as_deref())
             }
         }
+    }
+
+    fn child_iter(
+        &mut self,
+        doc_id: u32,
+        children: &Children<'_>,
+        idx: usize,
+    ) -> QuorixResult<Option<Box<dyn IntervalIterator>>> {
+        match children {
+            Children::Slots(slots) => {
+                let pos = self.read_group(doc_id, &slots[idx])?;
+                if pos.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(Box::new(TermIntervalIterator::from_sorted_unique(pos))))
+            }
+            Children::Rules(rules) => self.build_iter(doc_id, &rules[idx]).map(Some),
+        }
+    }
+
+    /// Combines the children as `ordered`, `unordered` or `unordered_no_overlap`, then bounds the
+    /// gaps. `None` means a child has no positions in this document.
+    fn combine(
+        &mut self,
+        doc_id: u32,
+        children: &Children<'_>,
+        ordered: bool,
+        no_overlap: bool,
+        max_gaps: i32,
+    ) -> QuorixResult<Option<Box<dyn IntervalIterator>>> {
+        let n = children.len();
+        let raw = if no_overlap && !ordered && n >= 2 {
+            if n > MAX_NO_OVERLAP_CHILDREN {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "unordered_no_overlap supports at most {MAX_NO_OVERLAP_CHILDREN} clauses"
+                    ),
+                });
+            }
+            self.no_overlap_iter(doc_id, children, n, max_gaps)?
+        } else {
+            let mut subs = Vec::with_capacity(n);
+            for i in 0..n {
+                match self.child_iter(doc_id, children, i)? {
+                    Some(it) => subs.push(it),
+                    None => return Ok(None),
+                }
+            }
+            if ordered {
+                Some(OrderedIntervalIterator::new(subs))
+            } else {
+                Some(UnorderedIntervalIterator::new(subs))
+            }
+        };
+        Ok(raw.map(|r| MaxGapsIntervalIterator::new(r, max_gaps)))
+    }
+
+    /// `or(ordered(a, b), ordered(b, a))`, folded left over the first `k` children.
+    fn no_overlap_iter(
+        &mut self,
+        doc_id: u32,
+        children: &Children<'_>,
+        k: usize,
+        max_gaps: i32,
+    ) -> QuorixResult<Option<Box<dyn IntervalIterator>>> {
+        let pair = |this: &mut Self| -> QuorixResult<Option<[Box<dyn IntervalIterator>; 2]>> {
+            let left = if k == 2 {
+                this.child_iter(doc_id, children, 0)?
+            } else {
+                match this.no_overlap_iter(doc_id, children, k - 1, max_gaps)? {
+                    Some(inner) => Some(MaxGapsIntervalIterator::new(inner, max_gaps)),
+                    None => None,
+                }
+            };
+            let right = this.child_iter(doc_id, children, k - 1)?;
+            Ok(left.zip(right).map(|(l, r)| [l, r]))
+        };
+        let (Some([a1, b1]), Some([a2, b2])) = (pair(self)?, pair(self)?) else {
+            return Ok(None);
+        };
+        Ok(Some(DisjunctionIntervalIterator::new(vec![
+            OrderedIntervalIterator::new(vec![a1, b1]),
+            OrderedIntervalIterator::new(vec![b2, a2]),
+        ])))
     }
 
     fn wrap_filter(

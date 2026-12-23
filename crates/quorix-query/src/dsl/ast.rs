@@ -122,6 +122,8 @@ pub enum Query {
     Knn(Box<KnnQuery>),
     /// OpenSearch 3.10.1 `neural` query rewritten to `knn` via an `EmbeddingProvider`.
     Neural(Box<NeuralQuery>),
+    /// `terms` query whose values are fetched from a document or a query before the search runs.
+    TermsLookup(Box<TermsLookupQuery>),
     /// OpenSearch 3.10 native `hybrid` query combining 1..=5 sub-queries.
     Hybrid(HybridQuery),
     /// OpenSearch `script` boolean filter query executed via Painless.
@@ -206,6 +208,7 @@ impl Query {
             Self::ParentId(q) => q.boost,
             Self::Knn(q) => q.boost,
             Self::Neural(q) => q.boost,
+            Self::TermsLookup(q) => q.boost,
             Self::Hybrid(q) => q.boost,
             Self::Script(q) => q.boost,
             Self::ScriptScore(q) => q.boost,
@@ -262,6 +265,7 @@ impl Query {
             Self::ParentId(q) => q.boost *= factor,
             Self::Knn(q) => q.boost *= factor,
             Self::Neural(q) => q.boost *= factor,
+            Self::TermsLookup(q) => q.boost *= factor,
             Self::Hybrid(q) => q.boost *= factor,
             Self::Script(q) => q.boost *= factor,
             Self::ScriptScore(q) => q.boost *= factor,
@@ -474,6 +478,7 @@ impl Query {
             (Self::ParentId(a), Self::ParentId(b)) => a.canonical_eq(b),
             (Self::Knn(a), Self::Knn(b)) => a.canonical_eq(b),
             (Self::Neural(a), Self::Neural(b)) => a.canonical_eq(b),
+            (Self::TermsLookup(a), Self::TermsLookup(b)) => a.canonical_eq(b),
             (Self::Hybrid(a), Self::Hybrid(b)) => a.canonical_eq(b),
             (Self::Script(a), Self::Script(b)) => {
                 a.script == b.script && a.boost.to_bits() == b.boost.to_bits()
@@ -585,6 +590,49 @@ pub struct TermsQuery {
     pub values: Vec<TermValue>,
     /// Constant score assigned to matching documents (default `1.0`).
     pub boost: f32,
+}
+
+/// `terms` query that takes its values from another document or from the hits of a query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TermsLookupQuery {
+    /// Target field name.
+    pub field: String,
+    /// Index to read the values from.
+    pub index: String,
+    /// Document to read; `query` is used when it is absent.
+    pub id: Option<String>,
+    /// Path of the field that holds the values.
+    pub path: String,
+    /// Routing of the document.
+    pub routing: Option<String>,
+    /// Reads the values as stored fields.
+    pub store: bool,
+    /// Query whose hits supply the values.
+    pub query: Option<Box<Query>>,
+    /// The fetched value is one serialized roaring bitmap (`value_type: bitmap`).
+    pub bitmap: bool,
+    /// Constant score assigned to matching documents (default `1.0`).
+    pub boost: f32,
+}
+
+impl TermsLookupQuery {
+    /// Structural equality with `-0.0` treated as `+0.0` in the boost.
+    #[must_use]
+    pub fn canonical_eq(&self, other: &Self) -> bool {
+        self.field == other.field
+            && self.index == other.index
+            && self.id == other.id
+            && self.path == other.path
+            && self.routing == other.routing
+            && self.store == other.store
+            && self.bitmap == other.bitmap
+            && match (&self.query, &other.query) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.canonical_eq(b),
+                _ => false,
+            }
+            && canonical_f32_bits(self.boost) == canonical_f32_bits(other.boost)
+    }
 }
 
 /// `ids` query.
@@ -2142,6 +2190,8 @@ pub enum IntervalRule {
     Wildcard(IntervalWildcardRule),
     /// Bounded edit-distance `fuzzy` interval source.
     Fuzzy(IntervalFuzzyRule),
+    /// Lucene regular expression `regexp` interval source.
+    Regexp(IntervalRegexpRule),
     /// Conjunction (`all_of`) combinator over child interval rules.
     AllOf(IntervalAllOfRule),
     /// Disjunction (`any_of`) combinator over child interval rules.
@@ -2157,6 +2207,7 @@ impl IntervalRule {
             (Self::Prefix(a), Self::Prefix(b)) => a == b,
             (Self::Wildcard(a), Self::Wildcard(b)) => a == b,
             (Self::Fuzzy(a), Self::Fuzzy(b)) => a == b,
+            (Self::Regexp(a), Self::Regexp(b)) => a == b,
             (Self::AllOf(a), Self::AllOf(b)) => a.canonical_eq(b),
             (Self::AnyOf(a), Self::AnyOf(b)) => a.canonical_eq(b),
             _ => false,
@@ -2173,6 +2224,8 @@ pub struct IntervalMatchRule {
     pub max_gaps: i32,
     /// Whether terms must appear in query order (default `false`).
     pub ordered: bool,
+    /// Unordered, but matched intervals may not overlap (`mode: unordered_no_overlap`).
+    pub no_overlap: bool,
     /// Optional analyzer override.
     pub analyzer: Option<String>,
     /// Optional field override for this rule.
@@ -2189,6 +2242,7 @@ impl IntervalMatchRule {
             query: query.into(),
             max_gaps: -1,
             ordered: false,
+            no_overlap: false,
             analyzer: None,
             use_field: None,
             filter: None,
@@ -2201,6 +2255,7 @@ impl IntervalMatchRule {
         self.query == other.query
             && self.max_gaps == other.max_gaps
             && self.ordered == other.ordered
+            && self.no_overlap == other.no_overlap
             && self.analyzer == other.analyzer
             && self.use_field == other.use_field
             && opt_filter_canonical_eq(&self.filter, &other.filter)
@@ -2227,6 +2282,21 @@ pub struct IntervalWildcardRule {
     pub analyzer: Option<String>,
     /// Optional field override for this rule.
     pub use_field: Option<String>,
+}
+
+/// `regexp` leaf rule inside an `intervals` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntervalRegexpRule {
+    /// Lucene regular expression matched against whole terms.
+    pub pattern: String,
+    /// Enabled regexp syntax flags.
+    pub flags: RegexpFlags,
+    /// ASCII case-insensitive matching.
+    pub case_insensitive: bool,
+    /// Optional field override for this rule.
+    pub use_field: Option<String>,
+    /// Optional cap on the expanded terms.
+    pub max_expansions: Option<usize>,
 }
 
 /// `fuzzy` leaf rule inside an `intervals` query.
@@ -2270,6 +2340,8 @@ pub struct IntervalAllOfRule {
     pub max_gaps: i32,
     /// Whether child intervals must occur strictly in listed order (default `false`).
     pub ordered: bool,
+    /// Unordered, but child intervals may not overlap (`mode: unordered_no_overlap`).
+    pub no_overlap: bool,
     /// Optional relational filter applied to matched intervals.
     pub filter: Option<Box<IntervalFilter>>,
 }
@@ -2280,6 +2352,7 @@ impl IntervalAllOfRule {
     pub fn canonical_eq(&self, other: &Self) -> bool {
         self.max_gaps == other.max_gaps
             && self.ordered == other.ordered
+            && self.no_overlap == other.no_overlap
             && self.intervals.len() == other.intervals.len()
             && self
                 .intervals

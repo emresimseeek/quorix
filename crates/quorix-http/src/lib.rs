@@ -78,6 +78,7 @@ pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;
 mod sort_unmapped;
+mod terms_lookup_fetch;
 pub mod sql_ppl_handler;
 mod state_follow;
 mod suggest_parse;

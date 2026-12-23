@@ -1767,6 +1767,7 @@ fn collect_plan_stats(
                 )?;
             }
         }
+        Query::TermsLookup(_) => {}
         Query::Neural(q) => {
             if let Some(filter) = q.filter.as_deref() {
                 collect_plan_stats(
@@ -4454,6 +4455,9 @@ fn eval_query_window(
             out_scores,
             ctx,
         ),
+        Query::TermsLookup(_) => Err(QuorixError::IllegalArgument {
+            reason: "[terms] lookup must be resolved before execution".to_owned(),
+        }),
         Query::Neural(_) => Err(QuorixError::IllegalArgument {
             reason:
                 "[neural] query requires an EmbeddingProvider rewrite to [knn] before execution"

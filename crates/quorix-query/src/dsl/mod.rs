@@ -11,7 +11,7 @@ pub use ast::{
     DisMaxQuery, DistanceFeatureQuery, DistanceOrigin, ExistsQuery, FieldValueFactorFunction,
     FieldValueFactorModifier, FunctionScoreQuery, FuzzyOptions, FuzzyQuery, HYBRID_MAX_QUERIES,
     HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec,
-    IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
+    IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule, IntervalRegexpRule,
     IntervalPrefixRule, IntervalRule, IntervalWildcardRule, IntervalsQuery, KnnMethodParameters,
     KnnQuery, MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator,
     MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch, MltDocRef,
@@ -21,7 +21,7 @@ pub use ast::{
     QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
     RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin,
     ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
-    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, TermQuery, TermValue, TermsQuery,
+    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, TermQuery, TermValue, TermsLookupQuery, TermsQuery,
     TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
 };
 pub use parser::{

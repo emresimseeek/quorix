@@ -669,6 +669,7 @@ fn extract_query_recursive(
         | Query::NeuralSparse(_)
         | Query::ParentId(_)
         | Query::Knn(_)
+        | Query::TermsLookup(_)
         | Query::Neural(_) => {}
         Query::Span(span) => {
             extract_span_recursive(
@@ -850,6 +851,20 @@ fn extract_interval_recursive(
                     transpositions: r.transpositions,
                     term_id: id,
                 });
+            }
+        }
+        IntervalRule::Regexp(r) => {
+            let f = r.use_field.as_deref().unwrap_or(parent_field);
+            if field_matches(f, target_field, require_field_match)
+                && let Ok(dfa) = crate::automaton::compile_regexp(
+                    &r.pattern,
+                    r.flags,
+                    r.case_insensitive,
+                    10_000,
+                )
+            {
+                let id = out.alloc_id();
+                out.wildcards.push((dfa, id));
             }
         }
         IntervalRule::AllOf(r) => {

@@ -2290,7 +2290,7 @@ fn validate_field_parameters(
     }
 
     if let Some(normalizer) = raw.normalizer.as_deref() {
-        if field_type != FieldType::Keyword {
+        if !matches!(field_type, FieldType::Keyword | FieldType::Wildcard) {
             return Err(mapper_err(
                 index_name,
                 format!(

@@ -1674,7 +1674,10 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 Ok(Some(MappedValue::Keyword(Cow::Owned(expected.to_owned()))))
             }
-            FieldType::Wildcard | FieldType::FlatObject | FieldType::Completion => {
+            FieldType::Wildcard => Ok(Some(MappedValue::Keyword(
+                self.normalize_keyword(field, self.scalar_as_cow(node)),
+            ))),
+            FieldType::FlatObject | FieldType::Completion => {
                 Ok(Some(MappedValue::Keyword(self.scalar_as_cow(node))))
             }
             FieldType::MatchOnlyText | FieldType::SearchAsYouType => {

@@ -327,7 +327,8 @@ pub fn estimate_cost(query: &Query, stats: &dyn QueryCostStats) -> u64 {
         Query::DistanceFeature(_)
         | Query::RankFeature(_)
         | Query::RankFeatures(_)
-        | Query::NeuralSparse(_) => (max_doc / 2).saturating_add(2),
+        | Query::NeuralSparse(_)
+        | Query::TermsLookup(_) => (max_doc / 2).saturating_add(2),
         Query::Nested(q) => estimate_cost(&q.query, stats)
             .saturating_mul(2)
             .saturating_add(4),
