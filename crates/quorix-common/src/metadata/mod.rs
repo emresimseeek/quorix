@@ -57,7 +57,7 @@ pub use state::{
 pub use templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD,
     DataStreamMetadata, DataStreamSpec, IndexTemplate, IngestPipelineMetadata, LegacyIndexTemplate,
-    TemplateBody, patterns_overlap, wildcard_match,
+    TemplateBody, patterns_actually_overlap, patterns_overlap, wildcard_match,
 };
 
 /// Object-safe boxed `Send` future alias used on polymorphic boundary traits.

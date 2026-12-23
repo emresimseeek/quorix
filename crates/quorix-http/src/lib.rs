@@ -8,6 +8,8 @@ pub use hyper::{Method, Response, StatusCode};
 
 mod access;
 pub mod admin_handler;
+mod admin_task;
+mod alias_api;
 mod async_search;
 mod by_query;
 mod cat_cluster;
@@ -35,6 +37,7 @@ mod field_defaults;
 mod field_query_checks;
 pub mod filter_path;
 pub mod handshake;
+mod index_expr;
 mod index_settings;
 pub mod indices_ops;
 pub mod indices_ops_handler;

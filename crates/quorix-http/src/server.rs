@@ -640,10 +640,17 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
         envelope.error.reason = stripped.to_owned();
         envelope.error.resource_type = None;
         envelope.error.resource_id = None;
+        let keep_index = stripped.contains("an index exists");
+        if !keep_index {
+            envelope.error.index = None;
+        }
         for rc in &mut envelope.error.root_cause {
             rc.reason = stripped.to_owned();
             rc.resource_type = None;
             rc.resource_id = None;
+            if !keep_index {
+                rc.index = None;
+            }
         }
         return envelope;
     }
@@ -652,6 +659,23 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || reason.contains("index_template_missing_exception"))
     {
         retype_envelope(&mut envelope, "index_template_missing_exception");
+        if let QuorixError::ResourceNotFound {
+            reason,
+            resource_id,
+            ..
+        } = err
+            && reason.contains("__index_template_missing__")
+        {
+            let text = format!("index_template [{resource_id}] missing");
+            envelope.error.reason.clone_from(&text);
+            envelope.error.resource_type = None;
+            envelope.error.resource_id = None;
+            for rc in &mut envelope.error.root_cause {
+                rc.reason.clone_from(&text);
+                rc.resource_type = None;
+                rc.resource_id = None;
+            }
+        }
     }
     if let QuorixError::ResourceNotFound { reason, .. } = err
         && (reason.contains("No search context found")
@@ -662,6 +686,13 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             rc.error_type = "search_context_missing_exception".to_owned();
         }
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
+    }
+    if let QuorixError::IllegalArgument { reason } = err
+        && reason.starts_with("index_template [")
+        && reason.contains("] invalid, cause [")
+    {
+        retype_envelope(&mut envelope, "invalid_index_template_exception");
+        return envelope;
     }
     if let QuorixError::IllegalArgument { reason } = err
         && reason.starts_with("Validation Failed: 1: this action would add [")
@@ -1786,7 +1817,13 @@ async fn handle_request<H: HttpHandler + ?Sized>(
         );
     };
 
-    let matched = match router.match_route(http_method, parts.uri.path()) {
+    // An empty index list leaves `//` at the front of the path; it reads as `/`.
+    let route_path: std::borrow::Cow<'_, str> = if parts.uri.path().starts_with("//") {
+        std::borrow::Cow::Owned(format!("/{}", parts.uri.path().trim_start_matches('/')))
+    } else {
+        std::borrow::Cow::Borrowed(parts.uri.path())
+    };
+    let matched = match router.match_route(http_method, &route_path) {
         Ok(m) => MatchedRoute::from_route_match(m),
         Err(err) => {
             if let Some(extra) =

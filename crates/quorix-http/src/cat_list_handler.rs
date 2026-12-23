@@ -175,6 +175,14 @@ async fn op_cat_aliases(
 ) -> QuorixResult<RenderedTable> {
     let filter = ctx.matched.param("name").map(str::to_owned);
     let indices = ctx.matched.param("index").map(str::to_owned);
+    let wildcards = crate::index_expr::options_of(
+        ctx,
+        quorix_index::IndicesOptions {
+            expand_closed: true,
+            expand_hidden: true,
+            ..quorix_index::IndicesOptions::strict_expand_open()
+        },
+    )?;
     let engine = Arc::clone(engine);
     let rows = blocking(move || {
         let state = engine.metadata_store().current_state();
@@ -191,6 +199,21 @@ async fn op_cat_aliases(
                 if indices
                     .as_ref()
                     .is_some_and(|all| !all.contains(index_name))
+                {
+                    continue;
+                }
+                let hidden_index = state.index_by_name(index_name).is_some_and(|meta| {
+                    meta.settings
+                        .extra
+                        .get("index.hidden")
+                        .is_some_and(|value| value == "true")
+                });
+                let named = filter
+                    .as_deref()
+                    .is_some_and(|f| f.split(',').any(|part| part.trim() == alias_name));
+                if (hidden_index || def.is_hidden == Some(true))
+                    && !wildcards.expand_hidden
+                    && !named
                 {
                     continue;
                 }

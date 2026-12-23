@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use super::cluster::{ClusterNode, IndexAllocation};
 use super::templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DataStreamMetadata, IndexTemplate,
-    IngestPipelineMetadata, LegacyIndexTemplate, patterns_overlap, wildcard_match,
+    IngestPipelineMetadata, LegacyIndexTemplate, patterns_actually_overlap, wildcard_match,
 };
 use crate::CoarseMap;
 use crate::error::{QuorixError, QuorixResult};
@@ -3051,7 +3051,7 @@ impl ClusterState {
             users.sort();
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "unable to remove composable template [{name}] as it is in use by index templates [{}]",
+                    "component templates [{name}] cannot be removed as they are still in use by index templates [{}]",
                     users.join(", ")
                 ),
             });
@@ -3096,14 +3096,6 @@ impl ClusterState {
                 reason: "index template name must not be empty".to_owned(),
             });
         }
-        if template.index_patterns.is_empty() {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "index template [{}] must specify at least one index_pattern",
-                    template.name
-                ),
-            });
-        }
         for pattern in &template.index_patterns {
             if pattern.is_empty() {
                 return Err(QuorixError::IllegalArgument {
@@ -3114,36 +3106,52 @@ impl ClusterState {
                 });
             }
         }
-        for component in &template.composed_of {
-            if !self.component_templates.contains_key(component) {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "composable template [{}] template [{}] is missing",
-                        template.name, component
-                    ),
-                });
-            }
+        let missing: Vec<&str> = template
+            .composed_of
+            .iter()
+            .filter(|component| !self.component_templates.contains_key(*component))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index_template [{name}] invalid, cause [index template [{name}] specifies component templates [{}] that do not exist]",
+                    missing.join(", "),
+                    name = template.name
+                ),
+            });
         }
-        for (other_name, other) in self.index_templates.iter() {
-            if other_name == &template.name || other.priority != template.priority {
-                continue;
-            }
-            for pat_a in &template.index_patterns {
-                for pat_b in &other.index_patterns {
-                    if patterns_overlap(pat_a, pat_b) {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "index template [{}] has index patterns [{}] matching patterns from existing older template [{}] with patterns [{}] and identical priority [{}]",
-                                template.name,
-                                template.index_patterns.join(", "),
-                                other_name,
-                                other.index_patterns.join(", "),
-                                template.priority
-                            ),
-                        });
-                    }
-                }
-            }
+        let same_priority: Vec<(&String, &Arc<IndexTemplate>)> = self
+            .index_templates
+            .iter()
+            .filter(|(name, other)| {
+                *name != &template.name
+                    && other.priority == template.priority
+                    && patterns_actually_overlap(&template.index_patterns, &other.index_patterns)
+            })
+            .collect();
+        if !same_priority.is_empty() {
+            let mut names: Vec<&str> = same_priority
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            names.sort_unstable();
+            let patterns: Vec<String> = names
+                .iter()
+                .filter_map(|name| self.index_templates.get(*name))
+                .zip(&names)
+                .map(|(other, name)| format!("{name} => [{}]", other.index_patterns.join(", ")))
+                .collect();
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index template [{}] has index patterns [{}] matching patterns from existing templates [{}] with patterns ({}) that have the same priority [{}], multiple index templates may not match during index creation, please use a different priority",
+                    template.name,
+                    template.index_patterns.join(", "),
+                    names.join(","),
+                    patterns.join(","),
+                    template.priority
+                ),
+            });
         }
 
         let mut next = (*self.index_templates).clone();
@@ -3186,6 +3194,20 @@ impl ClusterState {
                 resource_type: "index_template".to_owned(),
                 resource_id: name.clone(),
                 reason: format!("index template [{name}] missing"),
+            });
+        }
+        let streams: Vec<&str> = self
+            .data_streams
+            .values()
+            .filter(|ds| ds.template == name)
+            .map(|ds| ds.name.as_str())
+            .collect();
+        if !streams.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "unable to remove composable templates [{name}] as they are in use by a data streams [{}]",
+                    streams.join(", ")
+                ),
             });
         }
         let mut next = (*self.index_templates).clone();
@@ -3333,7 +3355,7 @@ impl ClusterState {
                     alias,
                     definition,
                 } => {
-                    validate_index_name(alias)?;
+                    validate_alias_name(alias)?;
                     if !next_by_name.contains_key(index) {
                         return Err(QuorixError::IndexNotFound {
                             index: index.clone(),
@@ -4049,6 +4071,47 @@ impl ClusterState {
 #[must_use]
 pub fn custom_key(kind: &str, id: &str) -> String {
     format!("{kind}/{id}")
+}
+
+/// Alias names follow the rules of index names, except that upper case letters are allowed.
+fn validate_alias_name(alias: &str) -> QuorixResult<()> {
+    let invalid = |reason: String| {
+        Err(QuorixError::ResourceAlreadyExists {
+            resource_type: "index_or_alias".to_owned(),
+            resource_id: alias.to_owned(),
+            index_uuid: None,
+            reason: format!("__invalid_alias_name__: Invalid alias name [{alias}]: {reason}"),
+        })
+    };
+    if alias.chars().any(|ch| {
+        matches!(
+            ch,
+            ' ' | '"' | '*' | '\\' | '<' | '|' | ',' | '>' | '/' | '?'
+        )
+    }) {
+        return invalid(
+            "must not contain the following characters [ , \", *, \\, <, |, ,, >, /, ?]".to_owned(),
+        );
+    }
+    if alias.is_empty() {
+        return invalid("must not be empty".to_owned());
+    }
+    if alias.contains('#') {
+        return invalid("must not contain '#'".to_owned());
+    }
+    if alias.contains(':') {
+        return invalid("must not contain ':'".to_owned());
+    }
+    if alias.starts_with(['_', '-', '+']) {
+        return invalid("must not start with '_', '-', or '+'".to_owned());
+    }
+    if alias.len() > 255 {
+        return invalid(format!("index name is too long, ({} > 255)", alias.len()));
+    }
+    if alias == "." || alias == ".." {
+        return invalid("must not be '.' or '..'".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_index_name(name: &str) -> QuorixResult<()> {

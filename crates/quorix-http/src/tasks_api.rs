@@ -243,6 +243,20 @@ pub(crate) async fn get(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         }
         return Ok(json!({ "completed": true, "task": task_info_json(&info.task) }));
     }
+    if let Some(mut signal) = crate::admin_task::finished_signal(&raw) {
+        let info = registry().get_task(&raw, true, sec)?;
+        if wait {
+            let _ = tokio::time::timeout(timeout, signal.wait_for(|finished| *finished)).await;
+            if let Some(value) = kept(sec)? {
+                return Ok(value);
+            }
+        }
+        return Ok(json!({ "completed": false, "task": task_info_json(&info.task) }));
+    }
+    // The task may have finished between the first look and the signal.
+    if let Some(value) = kept(sec)? {
+        return Ok(value);
+    }
     Err(not_found(
         &raw,
         format!("task [{raw}] isn't running and hasn't stored its results"),

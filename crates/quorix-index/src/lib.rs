@@ -236,8 +236,9 @@ pub use stored_fields::{
     ZSTD_DICT_HEADER_LEN, for_each_source_in_section,
 };
 pub use templates::{
-    ResolvedTarget, ResolvedTemplate, TargetOptions, deep_merge_json_objects,
-    merge_create_index_body, resolve_delete_targets, resolve_targets, resolve_template,
+    IndicesOptions, ResolvedTarget, ResolvedTemplate, TargetOptions, deep_merge_json_objects,
+    flatten_index_settings, merge_create_index_body, nest_settings, resolve_composable,
+    resolve_delete_targets, resolve_indices_with, resolve_targets, resolve_template, setting_text,
 };
 pub use term_dict::{
     DEFAULT_MAX_BLOCK_TERMS, DEFAULT_MIN_BLOCK_TERMS, FieldTermDictReader, FieldTermStats,

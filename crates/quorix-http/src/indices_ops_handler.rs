@@ -492,10 +492,32 @@ pub async fn dispatch_indices_extended(
 
 async fn op_close(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let index = required_param(ctx, "index")?;
+    let opts = crate::index_expr::options_of(
+        ctx,
+        quorix_index::IndicesOptions {
+            allow_data_streams: false,
+            ..quorix_index::IndicesOptions::strict_expand_open()
+        },
+    )?;
     let eng = Arc::clone(engine);
     let targets = blocking(move || {
         eng.fail_destructive(&index)?;
-        let targets = eng.resolve_indices(Some(&index), false, false)?;
+        let state = eng.metadata_store().current_state();
+        let targets = quorix_index::resolve_indices_with(&state, Some(&index), &opts)?;
+        let write_indices: Vec<&str> = state
+            .data_streams
+            .values()
+            .filter_map(|ds| ds.current_write_index())
+            .filter(|write| targets.iter().any(|name| name == write))
+            .collect();
+        if !write_indices.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "cannot close the following data stream write indices [{}]",
+                    write_indices.join(",")
+                ),
+            });
+        }
         for name in &targets {
             eng.close_index(name)?;
         }
@@ -517,19 +539,47 @@ async fn op_close(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Q
 
 async fn op_open(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let index = required_param(ctx, "index")?;
+    let opts = crate::index_expr::options_of(
+        ctx,
+        quorix_index::IndicesOptions {
+            expand_closed: true,
+            expand_open: false,
+            allow_data_streams: false,
+            ..quorix_index::IndicesOptions::strict_expand_open()
+        },
+    )?;
+    let wait = param_bool(&ctx.query.extra, "wait_for_completion", true)?;
     let eng = Arc::clone(engine);
-    blocking(move || {
+    let work = move || -> QuorixResult<serde_json::Value> {
         eng.fail_destructive(&index)?;
-        let targets = eng.resolve_indices(Some(&index), false, false)?;
+        let state = eng.metadata_store().current_state();
+        let targets = quorix_index::resolve_indices_with(&state, Some(&index), &opts)?;
         for name in &targets {
             eng.open_index(name)?;
         }
-        Ok(())
-    })
-    .await?;
+        Ok(serde_json::json!({"acknowledged": true, "shards_acknowledged": true}))
+    };
+    if !wait {
+        let description = format!(
+            "open indices [{}]",
+            ctx.matched.param("index").unwrap_or_default()
+        );
+        let id = crate::admin_task::start(
+            &ctx.security_context,
+            "indices:admin/open",
+            description,
+            Vec::new(),
+            work,
+        );
+        return Ok(ok_json(
+            StatusCode::OK,
+            serde_json::to_vec(&crate::admin_task::started(&id)).unwrap_or_default(),
+        ));
+    }
+    let body = blocking(work).await?;
     Ok(ok_json(
         StatusCode::OK,
-        b"{\"acknowledged\":true,\"shards_acknowledged\":true}".to_vec(),
+        serde_json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -563,31 +613,64 @@ async fn op_add_block(
     Ok(ok_json(StatusCode::OK, out))
 }
 
-async fn op_shrink(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+type ResizeFn =
+    fn(&SingleNodeEngine, &str, &str, &[u8]) -> QuorixResult<Arc<quorix_common::IndexMetadata>>;
+
+async fn resize(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    verb: &'static str,
+    run: ResizeFn,
+) -> QuorixResult<Resp> {
+    if ctx
+        .query
+        .extra
+        .get("copy_settings")
+        .is_some_and(|v| v == "false")
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: "[copySettings] can not be explicitly set to [false]".to_owned(),
+        });
+    }
     let index = required_param(ctx, "index")?;
     let target = required_param(ctx, "target")?;
     let body = ctx.effective_body.clone();
+    let wait = param_bool(&ctx.query.extra, "wait_for_completion", true)?;
     let eng = Arc::clone(engine);
-    let meta = blocking(move || eng.shrink_index(&index, &target, &body)).await?;
+    let (src, dst) = (index.clone(), target.clone());
+    let work = move || run(&eng, &src, &dst, &body);
+    if !wait {
+        let id = crate::admin_task::start(
+            &ctx.security_context,
+            "indices:admin/resize",
+            format!("{verb} from [{index}] to [{target}]"),
+            vec![index.clone(), target.clone()],
+            move || {
+                let meta = work()?;
+                Ok(
+                    serde_json::json!({"acknowledged": true, "shards_acknowledged": true, "index": meta.name}),
+                )
+            },
+        );
+        return Ok(ok_json(
+            StatusCode::OK,
+            serde_json::to_vec(&crate::admin_task::started(&id)).unwrap_or_default(),
+        ));
+    }
+    let meta = blocking(work).await?;
     Ok(ok_json(StatusCode::OK, write_ack_with_index(&meta.name)))
+}
+
+async fn op_shrink(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+    resize(engine, ctx, "shrink", |e, i, t, b| e.shrink_index(i, t, b)).await
 }
 
 async fn op_split(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let index = required_param(ctx, "index")?;
-    let target = required_param(ctx, "target")?;
-    let body = ctx.effective_body.clone();
-    let eng = Arc::clone(engine);
-    let meta = blocking(move || eng.split_index(&index, &target, &body)).await?;
-    Ok(ok_json(StatusCode::OK, write_ack_with_index(&meta.name)))
+    resize(engine, ctx, "split", |e, i, t, b| e.split_index(i, t, b)).await
 }
 
 async fn op_clone(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let index = required_param(ctx, "index")?;
-    let target = required_param(ctx, "target")?;
-    let body = ctx.effective_body.clone();
-    let eng = Arc::clone(engine);
-    let meta = blocking(move || eng.clone_index(&index, &target, &body)).await?;
-    Ok(ok_json(StatusCode::OK, write_ack_with_index(&meta.name)))
+    resize(engine, ctx, "clone", |e, i, t, b| e.clone_index(i, t, b)).await
 }
 
 async fn op_forcemerge(
@@ -598,17 +681,51 @@ async fn op_forcemerge(
     let max_num_segments = param_u64(&ctx.query.extra, "max_num_segments")?;
     let only_expunge_deletes = param_bool(&ctx.query.extra, "only_expunge_deletes", false)?;
     let flush = param_bool(&ctx.query.extra, "flush", true)?;
+    let primary_only = param_bool(&ctx.query.extra, "primary_only", false)?;
+    let wait = param_bool(&ctx.query.extra, "wait_for_completion", true)?;
+    let opts =
+        crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
     let eng = Arc::clone(engine);
-    let outcome = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        eng.forcemerge_indices(&targets, max_num_segments, only_expunge_deletes, flush)
-    })
-    .await?;
-    let mut out = Vec::with_capacity(64);
-    out.push(b'{');
-    write_shards_header(&mut out, outcome.shards_total, outcome.shards_successful);
-    out.push(b'}');
-    Ok(ok_json(StatusCode::OK, out))
+    let work = move || -> QuorixResult<serde_json::Value> {
+        let state = eng.metadata_store().current_state();
+        let targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        eng.forcemerge_indices(&targets, max_num_segments, only_expunge_deletes, flush)?;
+        let counts = crate::cluster_view::ClusterView::of(&eng)
+            .health(Some(&targets))
+            .counts;
+        let (total, ok) = if primary_only {
+            (counts.active_primary, counts.active_primary)
+        } else {
+            (
+                counts.active + counts.initializing + counts.unassigned,
+                counts.active,
+            )
+        };
+        Ok(serde_json::json!({"_shards": {"total": total, "successful": ok, "failed": 0}}))
+    };
+    if !wait {
+        let shown = ctx.matched.param("index").unwrap_or_default();
+        let description = format!(
+            "Force-merge indices [{shown}], maxSegments[{}], onlyExpungeDeletes[{only_expunge_deletes}], flush[{flush}], primaryOnly[{primary_only}]",
+            max_num_segments.map_or_else(|| "-1".to_owned(), |n| n.to_string()),
+        );
+        let id = crate::admin_task::start(
+            &ctx.security_context,
+            "indices:admin/forcemerge",
+            description,
+            Vec::new(),
+            work,
+        );
+        return Ok(ok_json(
+            StatusCode::OK,
+            serde_json::to_vec(&crate::admin_task::started(&id)).unwrap_or_default(),
+        ));
+    }
+    let body = blocking(work).await?;
+    Ok(ok_json(
+        StatusCode::OK,
+        serde_json::to_vec(&body).unwrap_or_default(),
+    ))
 }
 
 async fn op_clear_cache(
@@ -875,8 +992,16 @@ async fn op_resolve_index(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let name = required_param(ctx, "name")?;
+    let opts = crate::index_expr::options_of(
+        ctx,
+        quorix_index::IndicesOptions {
+            ignore_unavailable: true,
+            allow_no_indices: true,
+            ..quorix_index::IndicesOptions::strict_expand_open()
+        },
+    )?;
     let eng = Arc::clone(engine);
-    let info = blocking(move || Ok(eng.resolve_index_info(&name))).await?;
+    let info = blocking(move || Ok(eng.resolve_index_info(&name, &opts))).await?;
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(b"{\"indices\":[");
     for (i, idx) in info.indices.iter().enumerate() {
@@ -885,8 +1010,16 @@ async fn op_resolve_index(
         }
         out.extend_from_slice(b"{\"name\":");
         write_json_str(&mut out, &idx.name);
+        if !idx.aliases.is_empty() {
+            out.extend_from_slice(b",\"aliases\":");
+            write_string_array(&mut out, &idx.aliases);
+        }
         out.extend_from_slice(b",\"attributes\":");
         write_str_slice_array(&mut out, &idx.attributes);
+        if let Some(stream) = &idx.data_stream {
+            out.extend_from_slice(b",\"data_stream\":");
+            write_json_str(&mut out, stream);
+        }
         out.push(b'}');
     }
     out.extend_from_slice(b"],\"aliases\":[");
@@ -1160,18 +1293,41 @@ async fn op_upgrade(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
+    let opts =
+        crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
     let eng = Arc::clone(engine);
-    let infos = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        eng.upgrade_info(&targets)
+    let (infos, counts) = blocking(move || {
+        let state = eng.metadata_store().current_state();
+        let targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        let infos = eng.upgrade_info(&targets)?;
+        let counts = crate::cluster_view::ClusterView::of(&eng)
+            .health(Some(&targets))
+            .counts;
+        Ok((infos, counts))
     })
     .await?;
-    let total = infos.len() as u64;
-    let mut out = Vec::with_capacity(64);
-    out.push(b'{');
-    write_shards_header(&mut out, total, total);
-    out.push(b'}');
-    Ok(ok_json(StatusCode::OK, out))
+    let mut upgraded = serde_json::Map::new();
+    for info in &infos {
+        upgraded.insert(
+            info.index.clone(),
+            serde_json::json!({
+                "upgrade_version": "3.10.1",
+                "oldest_lucene_segment_version": "10.6.0",
+            }),
+        );
+    }
+    let body = serde_json::json!({
+        "_shards": {
+            "total": counts.active + counts.initializing + counts.unassigned,
+            "successful": counts.active,
+            "failed": 0,
+        },
+        "upgraded_indices": upgraded,
+    });
+    Ok(ok_json(
+        StatusCode::OK,
+        serde_json::to_vec(&body).unwrap_or_default(),
+    ))
 }
 
 async fn op_get_upgrade(

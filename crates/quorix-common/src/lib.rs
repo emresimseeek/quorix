@@ -49,7 +49,8 @@ pub use metadata::{
     KnnSpaceType, KnnVectorConfig, KnnVectorMode, LegacyIndexTemplate, LocalWalMetadataStore,
     MAX_CLUSTER_NODES, MappingGroupRejection, MappingRejectionReason, MappingRootUpdate,
     MetadataStore, PutMappingDelta, ShardRouting, ShardState, StateTransition, TemplateBody,
-    WalRecoveryStats, patterns_overlap, stage_mapping_group, wildcard_match,
+    WalRecoveryStats, patterns_actually_overlap, patterns_overlap, stage_mapping_group,
+    wildcard_match,
 };
 pub use routing::{
     bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id, double_to_sortable_long,

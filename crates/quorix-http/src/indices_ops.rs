@@ -21,7 +21,7 @@ use quorix_query::{Query, QueryExecOptions, parse_query_dsl};
 use quorix_search::{ScoreExplanation, explain_hit};
 
 use crate::engine::{RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name};
-use crate::json_out::{write_bool, write_i64, write_key, write_u64};
+use crate::json_out::{write_i64, write_key, write_u64};
 use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
 
 /// Sentinel prefix used on `QuorixError::IllegalArgument` when rejecting ops on a closed index
@@ -171,12 +171,6 @@ pub(crate) fn check_delete_index_allowed(meta: &IndexMetadata) -> QuorixResult<(
     Ok(())
 }
 
-fn is_source_read_only_for_transform(meta: &IndexMetadata) -> bool {
-    has_index_block(meta, "write")
-        || has_index_block(meta, "read_only")
-        || has_index_block(meta, "read_only_allow_delete")
-}
-
 // ---------------------------------------------------------------------------------------------
 // Output data structures
 // ---------------------------------------------------------------------------------------------
@@ -200,7 +194,9 @@ pub struct ResolvedIndexInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedIndexEntry {
     pub name: String,
+    pub data_stream: Option<String>,
     pub attributes: Vec<&'static str>,
+    pub aliases: Vec<String>,
 }
 
 /// Single alias entry in `GET /_resolve/index/{name}`.
@@ -432,89 +428,248 @@ fn matches_any_glob(name: &str, patterns: &[String]) -> bool {
         .any(|p| p == "*" || p == "_all" || wildcard_match(p, name))
 }
 
-fn parse_target_shards_override(body: &[u8]) -> QuorixResult<Option<u32>> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(None);
-    }
-    let mut arena = DocArenaPool::new();
-    let parsed = parse_document_dedup(body, &mut arena)?;
-    // Support both {"settings":{"index":{"number_of_shards":N}}} and
-    // {"settings":{"index.number_of_shards":N}} and {"settings":{"number_of_shards":N}}.
-    let Some(ArenaValue::Object(settings)) = parsed.root.get("settings") else {
-        return Ok(None);
-    };
-    if let Some(v) = settings
-        .get("index.number_of_shards")
-        .or_else(|| settings.get("number_of_shards"))
-    {
-        return parse_u32_arena(v, "index.number_of_shards").map(Some);
-    }
-    if let Some(ArenaValue::Object(idx)) = settings.get("index")
-        && let Some(v) = idx.get("number_of_shards")
-    {
-        return parse_u32_arena(v, "index.number_of_shards").map(Some);
-    }
-    Ok(None)
+/// The settings and aliases that a resize request carries.
+struct ResizeRequest {
+    /// Flat settings with the `index.` prefix; `null` values stay as `Value::Null`.
+    settings: BTreeMap<String, serde_json::Value>,
+    aliases: Option<serde_json::Value>,
 }
 
-fn parse_u32_arena(val: &ArenaValue<'_>, name: &str) -> QuorixResult<u32> {
-    match val {
-        ArenaValue::Number(n) => n
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| QuorixError::IllegalArgument {
-                reason: format!("invalid integer value for [{name}]"),
+impl ResizeRequest {
+    fn parse(body: &[u8], target: &str) -> QuorixResult<Self> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self {
+                settings: BTreeMap::new(),
+                aliases: None,
+            });
+        }
+        let root: serde_json::Value =
+            serde_json::from_slice(body).map_err(|err| QuorixError::Parsing {
+                reason: format!("failed to parse resize request: {err}"),
+                line: None,
+                col: None,
+                caused_by: None,
+            })?;
+        let settings = match root.get("settings") {
+            Some(serde_json::Value::Object(map)) => quorix_index::flatten_index_settings(map),
+            _ => BTreeMap::new(),
+        };
+        let request = Self {
+            settings,
+            aliases: root.get("aliases").filter(|a| a.is_object()).cloned(),
+        };
+        request.validate(target)?;
+        Ok(request)
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.settings.get(key).is_some_and(|v| match v {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::String(s) => s.eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+    }
+
+    /// Whether the request names `key`, even with `null` (which clears the copied value).
+    fn sets(&self, key: &str) -> bool {
+        self.settings.contains_key(key)
+    }
+
+    fn shards(&self) -> QuorixResult<Option<u32>> {
+        match self.settings.get("index.number_of_shards") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Number(n)) => n
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .map(Some)
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "invalid integer value for [index.number_of_shards]".to_owned(),
+                }),
+            Some(serde_json::Value::String(s)) => {
+                s.trim()
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(|_| QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Failed to parse value [{s}] for setting [index.number_of_shards]"
+                        ),
+                    })
+            }
+            Some(_) => Err(QuorixError::IllegalArgument {
+                reason: "invalid value for [index.number_of_shards]".to_owned(),
             }),
-        ArenaValue::Str(s) => s.parse::<u32>().map_err(|_| QuorixError::IllegalArgument {
-            reason: format!("invalid integer value [{s}] for [{name}]"),
-        }),
-        _ => Err(QuorixError::IllegalArgument {
-            reason: format!("expected integer value for [{name}]"),
-        }),
+        }
+    }
+
+    fn validate(&self, target: &str) -> QuorixResult<()> {
+        let mut errors: Vec<String> = Vec::new();
+        if self.settings.keys().any(|k| k.starts_with("index.sort.")) {
+            errors.push("can't override index sort when resizing an index".to_owned());
+        }
+        if self.sets("index.routing_partition_size") {
+            errors.push(
+                "cannot provide a routing partition size value when resizing an index".to_owned(),
+            );
+        }
+        if self.flag("index.blocks.read_only") {
+            errors.push(format!(
+                "target index [{target}] will be blocked by [index.blocks.read_only=true], this will disable metadata writes and cause the shards to be unassigned"
+            ));
+        }
+        if self.flag("index.blocks.metadata") {
+            errors.push(format!(
+                "target index [{target}] will be blocked by [index.blocks.metadata=true], this will disable metadata writes and cause the shards to be unassigned"
+            ));
+        }
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let numbered: Vec<String> = errors
+            .iter()
+            .enumerate()
+            .map(|(i, e)| format!("{}: {e};", i + 1))
+            .collect();
+        Err(QuorixError::ActionRequestValidation {
+            reason: format!("Validation Failed: {}", numbered.join("")),
+        })
     }
 }
 
-/// Builds a create-index JSON body containing the source settings (with blocks cleared and
-/// optional shard count override) and source mappings using zero DOM allocations.
-fn build_transformed_create_body(
+/// `IndexMetadata.getRoutingFactor` of OpenSearch; `Ok(())` when one count divides the other.
+fn routing_factor(source: u32, target: u32) -> QuorixResult<()> {
+    if source == target {
+        return Ok(());
+    }
+    let (small, large, word) = if source < target {
+        (source, target, "factor")
+    } else {
+        (target, source, "multiple")
+    };
+    if small == 0 || large % small != 0 || large / small <= 1 {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "the number of source shards [{source}] must be a {word} of [{target}]"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Settings of the source that a resize copies as given (the index's own identity and the
+/// number of replicas are not part of it).
+fn copyable(key: &str) -> bool {
+    !(key.starts_with("__quorix_")
+        || matches!(
+            key,
+            "index.state"
+                | "index.number_of_routing_shards"
+                | "index.number_of_shards"
+                | "index.number_of_replicas"
+                | "index.uuid"
+                | "index.creation_date"
+                | "index.provided_name"
+        )
+        || key.starts_with("index.version.")
+        || key.starts_with("index.resize.")
+        || key.starts_with("index.analysis."))
+}
+
+/// Create body of a resize target and the blocks to apply once the documents are copied.
+type ResizeBody = (Vec<u8>, Vec<(String, String)>);
+
+/// The create body of the target of a resize: the mapping and settings of the source, changed by
+/// the request. The blocks of the final settings come back separately, because they are applied
+/// once the documents are copied.
+fn build_resize_create_body(
     source_meta: &IndexMetadata,
     target_shards: u32,
-    extra_body: &[u8],
-) -> QuorixResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(b"{\"settings\":{\"index\":{");
-    out.extend_from_slice(b"\"number_of_shards\":");
-    write_u64(&mut out, u64::from(target_shards));
-    out.extend_from_slice(b",\"number_of_replicas\":");
-    write_u64(&mut out, u64::from(source_meta.settings.number_of_replicas));
-    out.extend_from_slice(b",\"mapping\":{\"total_fields\":{\"limit\":");
-    write_u64(&mut out, source_meta.settings.total_fields_limit as u64);
-    out.extend_from_slice(b"},\"depth\":{\"limit\":");
-    write_u64(&mut out, source_meta.settings.mapping_depth_limit as u64);
-    out.extend_from_slice(b"},\"ignore_malformed\":");
-    write_bool(&mut out, source_meta.settings.ignore_malformed);
-    out.extend_from_slice(b",\"coerce\":");
-    write_bool(&mut out, source_meta.settings.coerce);
-    out.push(b'}');
-    if source_meta.settings.refresh_interval_ms == u64::MAX {
-        out.extend_from_slice(b",\"refresh_interval\":\"-1\"");
-    } else {
-        out.extend_from_slice(b",\"refresh_interval\":\"");
-        write_u64(&mut out, source_meta.settings.refresh_interval_ms);
-        out.extend_from_slice(b"ms\"");
+    request: &ResizeRequest,
+) -> QuorixResult<ResizeBody> {
+    use serde_json::{Map, Value, json};
+    let src = &source_meta.settings;
+    let mut flat: BTreeMap<String, Value> = BTreeMap::new();
+    for (key, value) in &src.extra {
+        if copyable(key) {
+            flat.insert(key.clone(), Value::String(value.clone()));
+        }
     }
-    out.extend_from_slice(b"}},\"mappings\":");
-    let mapping_json = render_mapping_json(&source_meta.mapping)?;
-    out.extend_from_slice(mapping_json.as_bytes());
-    out.push(b'}');
-
-    // Validate caller extra_body if provided (must be a JSON object if non-empty).
-    if !extra_body.iter().all(u8::is_ascii_whitespace) {
-        let mut arena = DocArenaPool::new();
-        let _ = parse_document_dedup(extra_body, &mut arena)?;
+    flat.insert(
+        "index.mapping.total_fields.limit".into(),
+        json!(src.total_fields_limit),
+    );
+    flat.insert(
+        "index.mapping.depth.limit".into(),
+        json!(src.mapping_depth_limit),
+    );
+    flat.insert(
+        "index.mapping.ignore_malformed".into(),
+        json!(src.ignore_malformed),
+    );
+    flat.insert("index.mapping.coerce".into(), json!(src.coerce));
+    if src.extra.contains_key("__quorix_refresh_interval_explicit") {
+        let text = if src.refresh_interval_ms == u64::MAX {
+            "-1".to_owned()
+        } else {
+            format!("{}ms", src.refresh_interval_ms)
+        };
+        flat.insert("index.refresh_interval".into(), Value::String(text));
     }
+    for (key, value) in &request.settings {
+        if value.is_null() {
+            flat.remove(key);
+        } else {
+            flat.insert(key.clone(), value.clone());
+        }
+    }
+    flat.remove("index.number_of_shards");
+    flat.remove("index.number_of_routing_shards");
 
-    Ok(out)
+    let mut blocks = Vec::new();
+    let mut settings = Map::new();
+    for (key, value) in flat {
+        if key.starts_with("index.blocks.") {
+            let on = match &value {
+                Value::Bool(b) => *b,
+                Value::String(s) => s.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            if on {
+                blocks.push((key, "true".to_owned()));
+            }
+        } else {
+            settings.insert(key, value);
+        }
+    }
+    settings.insert("index.number_of_shards".into(), json!(target_shards));
+    if let Some(replicas) = request.settings.get("index.number_of_replicas")
+        && !replicas.is_null()
+    {
+        settings.insert("index.number_of_replicas".into(), replicas.clone());
+    }
+    if let Some(raw) = src.extra.get("__quorix_analysis")
+        && let Ok(analysis) = serde_json::from_str::<Value>(raw)
+    {
+        settings.insert("index".into(), json!({ "analysis": analysis }));
+    }
+    for (key, value) in &request.settings {
+        if key.starts_with("index.analysis.") && !value.is_null() {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    let mut body = Map::new();
+    body.insert("settings".into(), Value::Object(settings));
+    body.insert(
+        "mappings".into(),
+        serde_json::from_str(&render_mapping_json(&source_meta.mapping)?).unwrap_or(Value::Null),
+    );
+    if let Some(aliases) = &request.aliases {
+        body.insert("aliases".into(), aliases.clone());
+    }
+    let bytes = serde_json::to_vec(&Value::Object(body)).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to build the target index: {err}"),
+        caused_by: None,
+    })?;
+    Ok((bytes, blocks))
 }
 
 fn build_metadata_fields() -> [(&'static str, &'static str, bool, bool); 6] {
@@ -625,9 +780,9 @@ impl SingleNodeEngine {
     /// unrefreshed docs) and refreshes `target`.
     fn copy_index_docs(&self, source: &str, target: &str) -> QuorixResult<u64> {
         let src_shard = self.shard(source)?;
-        let docs: Vec<(String, Vec<u8>)> = {
+        let docs: Vec<(String, Vec<u8>, Option<String>)> = {
             let mut state = Self::lock(&src_shard);
-            let mut collected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let mut collected: BTreeMap<String, (Vec<u8>, Option<String>)> = BTreeMap::new();
             let sec = SecurityContext::unrestricted();
             for seg in &state.segments {
                 let id_idx = seg.reader.id_primary_index(&sec);
@@ -644,9 +799,10 @@ impl SingleNodeEngine {
                 let doc_ids: Vec<u32> = pairs.iter().map(|(_, d)| *d).collect();
                 let sources =
                     futures_lite_block_on_stored_sources(seg.reader.as_ref(), &doc_ids, &sec)?;
-                for ((id, _), src_opt) in pairs.into_iter().zip(sources) {
+                for ((id, doc), src_opt) in pairs.into_iter().zip(sources) {
                     if let Some(bytes) = src_opt {
-                        collected.insert(id, bytes.to_vec());
+                        let routing = crate::join_field::routing_of(seg.reader.as_ref(), doc, &sec);
+                        collected.insert(id, (bytes.to_vec(), routing));
                     }
                 }
             }
@@ -658,20 +814,27 @@ impl SingleNodeEngine {
                 {
                     collected.remove(id);
                 } else {
-                    collected.insert(id.clone(), pending.source.to_vec());
+                    collected.insert(
+                        id.clone(),
+                        (pending.source.to_vec(), pending.routing.clone()),
+                    );
                 }
             }
             // Ensure deleted IDs in vmap are removed even if not in pending.
             let _ = &mut state.arena;
-            collected.into_iter().collect()
+            collected
+                .into_iter()
+                .map(|(id, (src, routing))| (id, src, routing))
+                .collect()
         };
 
-        let opts = WriteOptions {
-            refresh: RefreshPolicy::None,
-            ..WriteOptions::default()
-        };
         let count = docs.len() as u64;
-        for (id, src) in docs {
+        for (id, src, routing) in docs {
+            let opts = WriteOptions {
+                refresh: RefreshPolicy::None,
+                routing,
+                ..WriteOptions::default()
+            };
             self.index_doc_canonical_by_name(target, Some(&id), &src, &opts)?;
         }
         self.refresh_index(target)?;
@@ -687,70 +850,123 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(target)?;
         let src_meta = self.get_index_metadata(source)?;
-        if !is_source_read_only_for_transform(&src_meta) {
+        let request = ResizeRequest::parse(body, target)?;
+        let src_shards = src_meta.settings.number_of_shards;
+        let src_routing = src_meta.settings.routing_num_shards;
+
+        if has_index_block(&src_meta, "read_only") && !request.sets("index.blocks.read_only") {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "index [{source}] must be read-only (index.blocks.write, index.blocks.read_only, or index.blocks.read_only_allow_delete) to perform {}",
-                    mode.as_str()
+                    "target index [{target}] will be blocked by [index.blocks.read_only=true] which is copied from the source index [{source}], this will disable metadata writes and cause the shards to be unassigned"
                 ),
             });
         }
-        if self.exists_index(target) {
-            return Err(QuorixError::ResourceAlreadyExists {
-                reason: format!("index [{target}/_na_] already exists"),
-                resource_type: "index_already_exists_exception".to_owned(),
-                resource_id: target.to_owned(),
-                index_uuid: None,
+        let requested = request.shards()?;
+        if mode == TransformMode::Split && requested.is_none() {
+            return Err(QuorixError::ActionRequestValidation {
+                reason:
+                    "Validation Failed: 1: index.number_of_shards is required for split operations;"
+                        .to_owned(),
             });
         }
-        let src_shards = src_meta.settings.number_of_shards;
-        let requested = parse_target_shards_override(body)?;
         let target_shards = match mode {
-            TransformMode::Clone => {
-                if let Some(n) = requested
-                    && n != src_shards
-                {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "clone target [{target}] must have the same number_of_shards [{src_shards}] as source [{source}], got [{n}]"
-                        ),
-                    });
-                }
-                src_shards
+            TransformMode::Clone => requested.unwrap_or(src_shards),
+            TransformMode::Shrink => requested.unwrap_or(1),
+            TransformMode::Split => requested.unwrap_or(src_shards),
+        };
+        match mode {
+            TransformMode::Clone if target_shards != src_shards => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "the number of target shards ({target_shards}) must be the same as the number of source shards ({src_shards})"
+                    ),
+                });
             }
-            TransformMode::Shrink => {
-                let n = requested.unwrap_or(1);
-                if n == 0 || n >= src_shards || !src_shards.is_multiple_of(n) {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "the number of target shards [{n}] must be strictly less than and a factor of the number of source shards [{src_shards}]"
-                        ),
-                    });
-                }
-                n
+            TransformMode::Shrink if target_shards == 0 || target_shards > src_shards => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "the number of target shards [{target_shards}] must be less that the number of source shards [{src_shards}]"
+                    ),
+                });
+            }
+            TransformMode::Shrink => routing_factor(src_shards, target_shards)?,
+            TransformMode::Split if src_shards > target_shards => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "the number of source shards [{src_shards}] must be less that the number of target shards [{target_shards}]"
+                    ),
+                });
             }
             TransformMode::Split => {
-                let n = requested.ok_or_else(|| QuorixError::IllegalArgument {
-                    reason: format!(
-                        "split target [{target}] must specify settings.index.number_of_shards as a strict multiple of source shards [{src_shards}]"
-                    ),
-                })?;
-                if n <= src_shards || !n.is_multiple_of(src_shards) {
-                    return Err(QuorixError::IllegalArgument {
+                let routing = if src_shards == 1 {
+                    target_shards
+                } else {
+                    src_routing
+                };
+                if !routing.is_multiple_of(target_shards) {
+                    return Err(QuorixError::IllegalState {
                         reason: format!(
-                            "the number of target shards [{n}] must be a strict multiple of the number of source shards [{src_shards}]"
+                            "the number of routing shards [{routing}] must be a multiple of the target shards [{target_shards}]"
                         ),
                     });
                 }
-                n
+                if src_shards != 1 {
+                    routing_factor(src_shards, target_shards)?;
+                }
             }
-        };
+            TransformMode::Clone => {}
+        }
+        if request.sets("index.number_of_routing_shards")
+            && !(mode == TransformMode::Split && src_shards == 1)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: "cannot provide index.number_of_routing_shards on resize".to_owned(),
+            });
+        }
+        let state = self.store.current_state();
+        if let Some(existing) = state.index_by_name(target) {
+            return Err(QuorixError::ResourceAlreadyExists {
+                reason: format!("index [{target}/{}] already exists", existing.uuid),
+                resource_type: "index_or_alias".to_owned(),
+                resource_id: target.to_owned(),
+                index_uuid: Some(existing.uuid.to_string()),
+            });
+        }
+        if !has_index_block(&src_meta, "write")
+            && !has_index_block(&src_meta, "read_only")
+            && !has_index_block(&src_meta, "read_only_allow_delete")
+        {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "index {source} must block write operations to resize index. use \"index.blocks.write=true\""
+                ),
+            });
+        }
+        if mode == TransformMode::Shrink && src_shards == 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "can't shrink an index with only one shard".to_owned(),
+            });
+        }
+        if state.alias(target).is_some() {
+            return Err(QuorixError::InvalidIndexName {
+                index: target.to_owned(),
+                reason: format!("Invalid index name [{target}], already exists as alias"),
+            });
+        }
 
-        let create_body = build_transformed_create_body(&src_meta, target_shards, body)?;
-        let target_meta = self.create_index(target, &create_body)?;
+        let (create_body, blocks) = build_resize_create_body(&src_meta, target_shards, &request)?;
+        let routing = (!(mode == TransformMode::Split && src_shards == 1)).then_some(src_routing);
+        let target_meta = self.create_index_routed(target, &create_body, routing)?;
         if let Err(err) = self.copy_index_docs(source, target) {
             let _ = self.delete_index(target);
             return Err(err);
+        }
+        if !blocks.is_empty() {
+            let mut update = IndexSettingsUpdate::default();
+            for (key, value) in blocks {
+                update = update.set_extra(key, value);
+            }
+            self.update_settings(target, update)?;
         }
         Ok(target_meta)
     }
@@ -796,12 +1012,11 @@ impl SingleNodeEngine {
         let mut successful = 0u64;
         for name in targets {
             let shard = self.shard(name)?;
-            {
-                let state = Self::lock(&shard);
-                if is_index_closed(&state.metadata) {
-                    continue;
-                }
-            }
+            let state = Self::lock(&shard);
+            check_not_closed(&state.metadata)?;
+        }
+        for name in targets {
+            let shard = self.shard(name)?;
             self.forcemerge_shard(&shard, max_num_segments, only_expunge_deletes, flush)?;
             successful += 1;
         }
@@ -824,7 +1039,11 @@ impl SingleNodeEngine {
 
     /// Resolves indices, aliases, and data streams matching `name` (`GET /_resolve/index/{name}`).
     #[must_use]
-    pub fn resolve_index_info(&self, name: &str) -> ResolvedIndexInfo {
+    pub fn resolve_index_info(
+        &self,
+        name: &str,
+        opts: &quorix_index::IndicesOptions,
+    ) -> ResolvedIndexInfo {
         let state = self.store.current_state();
         let patterns: Vec<&str> = name
             .split(',')
@@ -839,24 +1058,61 @@ impl SingleNodeEngine {
 
         let mut indices = Vec::new();
         for (idx_name, meta) in state.indices_by_name.iter() {
-            if matches(idx_name) {
-                let mut attrs = vec!["open"];
-                if let Some(m) = state.index_by_uuid(meta)
-                    && is_index_closed(m)
-                {
-                    attrs[0] = "closed";
-                }
-                indices.push(ResolvedIndexEntry {
-                    name: idx_name.clone(),
-                    attributes: attrs,
-                });
+            if !matches(idx_name) {
+                continue;
             }
+            let Some(m) = state.index_by_uuid(meta) else {
+                continue;
+            };
+            let closed = is_index_closed(m);
+            let hidden = idx_name.starts_with(".ds-")
+                || m.settings
+                    .extra
+                    .get("index.hidden")
+                    .is_some_and(|v| v == "true");
+            // A name given as is stays in; wildcards follow `expand_wildcards`.
+            let named = patterns.iter().any(|p| p == idx_name);
+            let shown = named
+                || ((if closed {
+                    opts.expand_closed
+                } else {
+                    opts.expand_open
+                }) && (!hidden || opts.expand_hidden));
+            if !shown {
+                continue;
+            }
+            let mut attributes = vec![if closed { "closed" } else { "open" }];
+            if hidden {
+                attributes.insert(0, "hidden");
+            }
+            let mut index_aliases: Vec<String> = state
+                .aliases
+                .iter()
+                .filter(|(_, bindings)| bindings.contains_key(idx_name))
+                .map(|(alias, _)| alias.clone())
+                .collect();
+            index_aliases.sort();
+            indices.push(ResolvedIndexEntry {
+                data_stream: state
+                    .data_streams
+                    .values()
+                    .find(|ds| ds.backing_indices.contains(idx_name))
+                    .map(|ds| ds.name.clone()),
+                name: idx_name.clone(),
+                attributes,
+                aliases: index_aliases,
+            });
         }
         indices.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut aliases = Vec::new();
         for (alias_name, bindings) in state.aliases.iter() {
-            if matches(alias_name) {
+            let hidden = !bindings.is_empty()
+                && bindings
+                    .values()
+                    .all(|definition| definition.is_hidden == Some(true));
+            let named = patterns.iter().any(|p| p == alias_name);
+            if matches(alias_name) && (named || opts.expand_hidden || !hidden) {
                 let mut targets: Vec<String> = bindings.keys().cloned().collect();
                 targets.sort();
                 aliases.push(ResolvedAliasEntry {
@@ -1660,16 +1916,6 @@ enum TransformMode {
     Shrink,
     Split,
     Clone,
-}
-
-impl TransformMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Shrink => "shrink",
-            Self::Split => "split",
-            Self::Clone => "clone",
-        }
-    }
 }
 
 /// Polls `SegmentReader::fetch_stored_sources` synchronously for in-memory segment readers.
