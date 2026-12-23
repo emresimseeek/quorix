@@ -234,7 +234,10 @@ pub fn run(
         journal.note(&format!("hold the fault for {dwell}s"));
         wait_with_watch(cluster, Duration::from_secs(dwell));
         if frozen_primary.is_some()
-            && (0..cluster.len()).filter(|i| cluster.life(*i) == RUNNING).count() > cluster.len() / 2
+            && (0..cluster.len())
+                .filter(|i| cluster.life(*i) == RUNNING)
+                .count()
+                > cluster.len() / 2
         {
             // The frozen primary wakes up only after another copy took over.
             let end = Instant::now() + Duration::from_secs(60);
@@ -303,7 +306,10 @@ fn bounce(
     let mut hit = Vec::new();
     for (t, fault) in faults {
         if *fault != Fault::Freeze && cluster.life(*t) == RUNNING {
-            journal.note(&format!("bounce: SIGKILL {} during recovery", cluster.name(*t)));
+            journal.note(&format!(
+                "bounce: SIGKILL {} during recovery",
+                cluster.name(*t)
+            ));
             cluster.kill(*t);
             hit.push(*t);
         }

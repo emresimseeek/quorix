@@ -15,10 +15,10 @@ use super::calls::call_json;
 use super::core::ClusterCore;
 use super::membership::commit_delta;
 use super::takeover;
-use super::write_gate::check_lease;
 use super::wire::{
     DiscoverReply, DiscoverRequest, JoinReply, JoinRequest, METHOD_DISCOVER, METHOD_JOIN,
 };
+use super::write_gate::check_lease;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);

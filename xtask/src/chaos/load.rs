@@ -202,7 +202,10 @@ pub fn maintenance(load: &Load, seed: u64) {
         let (path, label) = match rng.below(4) {
             0 => (format!("/{INDEX}/_flush"), "flush"),
             1 => (format!("/{INDEX}/_refresh"), "refresh"),
-            2 => (format!("/{INDEX}/_forcemerge?max_num_segments=1"), "forcemerge"),
+            2 => (
+                format!("/{INDEX}/_forcemerge?max_num_segments=1"),
+                "forcemerge",
+            ),
             _ => (format!("/{INDEX}/_flush?force=true"), "forced flush"),
         };
         match load.send(view, "POST", &path, "") {
