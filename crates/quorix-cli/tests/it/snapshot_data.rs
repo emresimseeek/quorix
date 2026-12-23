@@ -360,7 +360,7 @@ async fn a_closed_index_is_snapshotted_and_restored_closed() {
     )
     .await;
     assert_eq!(st, 200, "{body}");
-    let (st, _) = call(addr, "GET", "/again/_doc/1", Value::Null).await;
+    let (st, _) = call(addr, "POST", "/again/_search", json!({})).await;
     assert_eq!(st, 400, "a restored closed index is closed");
     let (st, _) = call(addr, "POST", "/again/_open", Value::Null).await;
     assert_eq!(st, 200);
