@@ -191,14 +191,14 @@ const KNOWN: &[(&str, bool)] = &[
     ("index.routing_partition_size", false),
     ("index.search.concurrent.max_slice_count", true),
     ("index.search.concurrent_segment_search.enabled", true),
-    ("index.search.concurrent_segment_search.mode", false),
+    ("index.search.concurrent_segment_search.mode", true),
     (
         "index.search.concurrent_segment_search.partition_min_segment_size",
         true,
     ),
     (
         "index.search.concurrent_segment_search.partition_strategy",
-        false,
+        true,
     ),
     ("index.search.default_pipeline", true),
     ("index.search.idle.after", true),
@@ -495,9 +495,29 @@ pub(crate) fn unknown_setting(key: &str) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }
 
+/// Settings that take one of a fixed set of values.
+const ENUM_VALUES: &[(&str, &[&str])] = &[
+    (
+        "index.search.concurrent_segment_search.mode",
+        &["all", "none", "auto"],
+    ),
+    (
+        "index.search.concurrent_segment_search.partition_strategy",
+        &["segment", "balanced", "force"],
+    ),
+];
+
 /// Checks a value like the setting of OpenSearch parses it.
 pub(crate) fn validate_value(key: &str, value: &str) -> QuorixResult<()> {
     let key = full_key(key);
+    if let Some((_, allowed)) = ENUM_VALUES.iter().find(|(k, _)| *k == key) {
+        if !allowed.contains(&value) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("Setting value must be one of [{}]", allowed.join(", ")),
+            });
+        }
+        return Ok(());
+    }
     let Some((_, min)) = INT_MIN.iter().find(|(k, _)| *k == key) else {
         return Ok(());
     };

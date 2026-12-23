@@ -56,7 +56,7 @@ pub use engine::{
 };
 pub use schema::{
     FIELD_META_DATE_FORMAT, FIELD_META_NORMALIZER, FIELD_META_SEARCH_ANALYZER,
-    apply_normalizer_filters, field_date_format, field_normalizer, field_normalizer_filters,
+    apply_normalizer_filters, field_date_format, field_max_shingle_size, field_normalizer, field_normalizer_filters,
     field_search_analyzer, field_term_vector, mapping_with_normalizer_filters,
     normalize_keyword_query_value, parse_create_index_mapping, parse_mapping_body,
     parse_put_mapping_delta, render_index_mapping_response, render_mapping_json,

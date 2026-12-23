@@ -120,7 +120,7 @@ pub use mapping::{
     completion_preserve_position_increments, completion_preserve_separators, completion_term_input,
     days_from_civil, days_in_month, decode_base64_rfc4648, decode_completion_term,
     decode_scaled_float, encode_completion_term, encode_scaled_float, encode_version_sortable,
-    extract_wildcard_trigrams, field_date_format, field_normalizer, field_normalizer_filters,
+    extract_wildcard_trigrams, field_date_format, field_max_shingle_size, field_normalizer, field_normalizer_filters,
     field_params, field_search_analyzer, field_term_vector, format_epoch_millis_at_offset,
     format_epoch_millis_in_zone, format_epoch_millis_with_format, format_epoch_nanos_at_offset,
     format_epoch_nanos_in_zone, generate_search_as_you_type_tokens, geohash_bounds, geohash_center,

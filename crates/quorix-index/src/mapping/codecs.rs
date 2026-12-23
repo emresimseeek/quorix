@@ -248,39 +248,54 @@ pub fn extract_wildcard_trigrams(value: &str) -> Vec<String> {
     grams
 }
 
+/// Longest edge n-gram of the `_index_prefix` sub-field.
+const SAYT_MAX_PREFIX_CHARS: usize = 20;
+
 /// Generated sub-field tokens for a `search_as_you_type` field.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchAsYouTypeTokens {
-    /// 2-token shingles (`_2gram`).
-    pub two_grams: Vec<String>,
-    /// 3-token shingles (`_3gram`).
-    pub three_grams: Vec<String>,
-    /// Character edge n-gram prefixes (`_index_prefix`).
+    /// Shingles of `_2gram` up to `_<max_shingle_size>gram`: entry `i` holds the shingles of
+    /// `i + 2` words.
+    pub shingles: Vec<Vec<String>>,
+    /// Edge n-grams of the shingles of the longest size, and of the shorter shingles at the end
+    /// of the text (`_index_prefix`).
     pub index_prefixes: Vec<String>,
 }
 
-/// Generates `_2gram`, `_3gram`, and `_index_prefix` tokens from analyzed input text.
+/// Generates the `_<n>gram` and `_index_prefix` tokens of `text` for a field with the given
+/// `max_shingle_size`.
 #[must_use]
-pub fn generate_search_as_you_type_tokens(text: &str) -> SearchAsYouTypeTokens {
+pub fn generate_search_as_you_type_tokens(
+    text: &str,
+    max_shingle_size: usize,
+) -> SearchAsYouTypeTokens {
     let words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
+    let max = max_shingle_size.clamp(2, 4);
     let mut out = SearchAsYouTypeTokens::default();
-    for win in words.windows(2) {
-        out.two_grams.push(format!("{} {}", win[0], win[1]));
+    for size in 2..=max {
+        out.shingles
+            .push(words.windows(size).map(|w| w.join(" ")).collect());
     }
-    for win in words.windows(3) {
-        out.three_grams
-            .push(format!("{} {} {}", win[0], win[1], win[2]));
+    let mut prefixes: Vec<String> = Vec::new();
+    for start in 0..words.len() {
+        let end = (start + max).min(words.len());
+        let shingle = words[start..end].join(" ");
+        let mut gram = String::new();
+        for (count, ch) in shingle.chars().enumerate() {
+            if count >= SAYT_MAX_PREFIX_CHARS {
+                break;
+            }
+            gram.push(ch);
+            prefixes.push(gram.clone());
+        }
     }
-    let joined = words.join(" ");
-    let mut prefix = String::new();
-    for ch in joined.chars().take(20) {
-        prefix.push(ch);
-        out.index_prefixes.push(prefix.clone());
-    }
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    out.index_prefixes = prefixes;
     out
 }
 

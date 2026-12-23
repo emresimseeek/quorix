@@ -6641,7 +6641,17 @@ fn eval_exists_window(
     out_scores: &mut ScoreBuffer,
     ctx: &mut ExecCtx<'_, '_>,
 ) -> QuorixResult<()> {
-    if let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
+    if matches!(q.field.as_str(), "_id" | "_index" | "_version") {
+        // Every document has these metadata fields.
+        *out_mask = *active_mask;
+    } else if q.field == "_source" {
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: "Field [_source] of type [_source] does not support exists queries"
+                    .to_owned(),
+            },
+        ));
+    } else if let Some(fid) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
         eval_exists_single_field_window(fid, base_doc, active_mask, out_mask, ctx)?;
     } else {
         // Object field fallback: match any document that has a value in any FLS-visible

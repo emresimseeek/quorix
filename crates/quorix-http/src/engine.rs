@@ -11806,6 +11806,20 @@ fn is_under_nested_path(mapping: &IndexMapping, path: &str) -> bool {
     false
 }
 
+/// The `search_as_you_type` field that `field` is, or whose `_<n>gram` sub-field it is.
+fn search_as_you_type_parent<'a>(mapping: &IndexMapping, field: &'a str) -> Option<&'a str> {
+    let is_sayt = |path: &str| {
+        lookup_mapping_field(mapping, path)
+            .is_some_and(|f| f.field_type == FieldType::SearchAsYouType)
+    };
+    if is_sayt(field) {
+        return Some(field);
+    }
+    let (parent, suffix) = field.rsplit_once("._")?;
+    let size = suffix.strip_suffix("gram")?;
+    (matches!(size, "2" | "3" | "4") && is_sayt(parent)).then_some(parent)
+}
+
 /// Returns the mapping of `path` when it is a keyword field with a `normalizer`.
 fn normalized_keyword_field<'a>(mapping: &'a IndexMapping, path: &str) -> Option<&'a FieldMapping> {
     lookup_mapping_field(mapping, path).filter(|f| {
@@ -12129,6 +12143,20 @@ fn rewrite_scaled_and_root_nested_inner(
         Query::Prefix(q) => {
             if !in_nested && is_under_nested_path(mapping, &q.field) {
                 return Ok(match_none());
+            }
+            if let Some(parent) = search_as_you_type_parent(mapping, &q.field)
+                && (1..=20).contains(&q.value.chars().count())
+            {
+                // A prefix of a `search_as_you_type` field is a term of its `_index_prefix` field.
+                return Ok(Query::ConstantScore(quorix_query::ConstantScoreQuery {
+                    filter: Box::new(Query::Term(quorix_query::TermQuery {
+                        field: format!("{parent}._index_prefix"),
+                        value: quorix_query::TermValue::String(q.value.clone()),
+                        doc_freq: None,
+                        boost: 1.0,
+                    })),
+                    boost: q.boost,
+                }));
             }
             if let Some(f) = normalized_keyword_field(mapping, &q.field) {
                 let mut out = q.clone();
