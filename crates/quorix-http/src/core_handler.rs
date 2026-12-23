@@ -844,10 +844,11 @@ pub(crate) fn compute_highlights(
     request: &quorix_query::HighlightRequest,
     query: &quorix_query::Query,
     hits: &[quorix_search::SearchHitDocument],
+    extra_sources: &[serde_json::Map<String, serde_json::Value>],
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<Option<serde_json::Map<String, serde_json::Value>>>> {
     let mut out = Vec::with_capacity(hits.len());
-    for hit in hits {
+    for (hit_pos, hit) in hits.iter().enumerate() {
         let analyzers = engine.analyzers_for_index(&hit.index);
         let meta = engine.get_index_metadata(&hit.index).ok();
         let offsets_mapped = |field: &str| {
@@ -871,10 +872,16 @@ pub(crate) fn compute_highlights(
             out.push(None);
             continue;
         };
-        let Ok(source) = serde_json::from_slice::<serde_json::Value>(source_bytes) else {
+        let Ok(mut source) = serde_json::from_slice::<serde_json::Value>(source_bytes) else {
             out.push(None);
             continue;
         };
+        // Values of derived fields are read like stored fields.
+        if let (Some(extra), Some(object)) = (extra_sources.get(hit_pos), source.as_object_mut()) {
+            for (name, value) in extra {
+                object.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+        }
         let expanded = expand_highlight_request(request, &source);
         if expanded.fields.is_empty() {
             out.push(None);
@@ -1046,6 +1053,7 @@ fn validate_query_against_meta(
         Query::Wildcard(q) => {
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && !is_text_like_field(mapping.field_type)
+                && mapping.field_type != quorix_common::FieldType::Derived
             {
                 return Err(QuorixError::QueryShard {
                     reason: format!(
@@ -1060,6 +1068,7 @@ fn validate_query_against_meta(
         Query::Prefix(q) => {
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && !is_text_like_field(mapping.field_type)
+                && mapping.field_type != quorix_common::FieldType::Derived
             {
                 return Err(QuorixError::QueryShard {
                     reason: format!(
@@ -1832,6 +1841,14 @@ impl SearchRun<'_> {
             let skip = request.derived.keys().map(String::as_str).collect();
             crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)
                 .map_err(|err| run.fetch_failed(err))?;
+            crate::derived_overlay::populate_fields(
+                scope,
+                &parsed.fetch_fields,
+                &request.derived,
+                &mut result,
+                sec,
+            )
+            .map_err(|err| run.fetch_failed(err))?;
         }
         engine
             .populate_matched_queries(scope, named_queries, &mut result, sec)
@@ -1845,11 +1862,21 @@ impl SearchRun<'_> {
                 .map_err(|err| run.fetch_failed(err))?;
         }
         if let Some(highlight) = &parsed.highlight {
+            let highlight_fields: Vec<String> = highlight.fields.keys().cloned().collect();
+            let derived_sources = crate::derived_overlay::highlight_sources(
+                scope,
+                &highlight_fields,
+                &request.derived,
+                &result.response.hits,
+                sec,
+            )
+            .map_err(|err| run.fetch_failed(err))?;
             let highlights = compute_highlights(
                 engine,
                 highlight,
                 &request.query,
                 &result.response.hits,
+                &derived_sources,
                 sec,
             )
             .map_err(|err| run.fetch_failed(err))?;

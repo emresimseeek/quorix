@@ -22,6 +22,7 @@ pub mod stdlib_collections;
 pub mod stdlib_math;
 pub mod stdlib_time;
 pub mod string_utf16;
+mod system_clock;
 pub mod token;
 pub mod typecheck;
 pub mod value;

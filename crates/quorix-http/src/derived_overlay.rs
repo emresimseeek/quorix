@@ -34,7 +34,7 @@ use crate::segment_sink::SearchSegmentSink;
 const FIELD_ID_OFFSET: u32 = 1 << 30;
 
 /// Documents of one segment above which derived fields are refused instead of materialized.
-const MAX_DERIVED_DOCS: u32 = 10_000_000;
+const MAX_DERIVED_DOCS: u32 = 2_000_000;
 
 /// The real field type of a derived field type.
 fn indexed_type(ty: DerivedFieldType) -> FieldType {
@@ -665,4 +665,258 @@ impl crate::engine::SingleNodeEngine {
             request_derived: Arc::new(request_derived.clone()),
         })
     }
+}
+
+type HitValues = BTreeMap<String, Vec<quorix_search::FieldValue>>;
+
+/// An `object` is emitted as JSON text: replaces it by the values of the properties that
+/// `patterns` ask for (`name.property`).
+fn expand_object_values(
+    values: &mut HitValues,
+    specs: &BTreeMap<String, DerivedFieldSpec>,
+    patterns: &[&str],
+) {
+    use quorix_search::FieldValue;
+    fn leaves(value: &serde_json::Value, out: &mut Vec<FieldValue>) {
+        match value {
+            serde_json::Value::Bool(b) => out.push(FieldValue::Bool(*b)),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => out.push(FieldValue::I64(i)),
+                None => out.extend(n.as_f64().map(FieldValue::F64)),
+            },
+            serde_json::Value::String(s) => out.push(FieldValue::Keyword(s.clone())),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| leaves(v, out)),
+            _ => {}
+        }
+    }
+    let objects: Vec<String> = values
+        .keys()
+        .filter(|name| {
+            specs
+                .get(*name)
+                .is_some_and(|spec| spec.field_type == DerivedFieldType::Object)
+        })
+        .cloned()
+        .collect();
+    for name in objects {
+        let Some(found) = values.get(&name).cloned() else {
+            continue;
+        };
+        if !patterns
+            .iter()
+            .any(|p| crate::fetch_fields::simple_match(p, &name))
+        {
+            values.remove(&name);
+        }
+        let object = found.iter().find_map(|v| match v {
+            FieldValue::Keyword(raw) => serde_json::Deserializer::from_str(raw)
+                .into_iter::<serde_json::Value>()
+                .next()
+                .and_then(Result::ok)
+                .filter(serde_json::Value::is_object),
+            _ => None,
+        });
+        let Some(object) = object else {
+            continue;
+        };
+        let prefix = format!("{name}.");
+        for pattern in patterns {
+            let Some(path) = pattern.strip_prefix(&prefix) else {
+                continue;
+            };
+            let mut current = Some(&object);
+            for part in path.split('.') {
+                current = current.and_then(|v| v.get(part));
+            }
+            let mut out = Vec::new();
+            if let Some(leaf) = current {
+                leaves(leaf, &mut out);
+            }
+            if !out.is_empty() {
+                values.insert((*pattern).to_owned(), out);
+            }
+        }
+    }
+}
+
+/// The values of the derived fields whose names match one of `patterns`, for each hit.
+fn derived_values(
+    scope: &crate::engine::SearchScope,
+    patterns: &[&str],
+    request_derived: &BTreeMap<String, DerivedFieldSpec>,
+    hits: &[quorix_search::SearchHitDocument],
+    expand_objects: bool,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<HitValues>> {
+    let mut per_shard: BTreeMap<usize, (BTreeMap<String, DerivedFieldSpec>, Vec<String>)> =
+        BTreeMap::new();
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let mut values = HitValues::new();
+        let found = (
+            scope.snapshot.owners.get(hit.segment_index),
+            scope.snapshot.segments.get(hit.segment_index),
+        );
+        if let (Some(&index), Some(segment)) = found
+            && let Some(shard) = scope.snapshot.shards.get(index)
+        {
+            let (specs, wanted) = per_shard.entry(index).or_insert_with(|| {
+                let mut specs =
+                    crate::engine::extract_mapped_derived_fields(&shard.mapping_snapshot.load());
+                specs.extend(request_derived.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let wanted = specs
+                    .keys()
+                    .filter(|name| {
+                        patterns.iter().any(|p| {
+                            crate::fetch_fields::simple_match(p, name)
+                                || p.strip_prefix(name.as_str())
+                                    .is_some_and(|rest| rest.starts_with('.'))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                (specs, wanted)
+            });
+            if !wanted.is_empty() {
+                quorix_search::extract_derived_fields(
+                    segment.as_ref(),
+                    hit.doc_id,
+                    specs,
+                    wanted,
+                    sec,
+                    &mut values,
+                )?;
+                if expand_objects {
+                    expand_object_values(&mut values, specs, patterns);
+                }
+                for (name, found) in &mut values {
+                    if specs
+                        .get(name)
+                        .is_some_and(|spec| spec.field_type == DerivedFieldType::GeoPoint)
+                    {
+                        // Each emit of a geo point is a `lat, lon` pair.
+                        *found = found
+                            .chunks(2)
+                            .filter_map(|pair| {
+                                let degrees = |v: &quorix_search::FieldValue| match v {
+                                    quorix_search::FieldValue::F64(f) => Some(*f),
+                                    quorix_search::FieldValue::I64(i) => Some(*i as f64),
+                                    _ => None,
+                                };
+                                let [lat, lon] = pair else {
+                                    return None;
+                                };
+                                Some(quorix_search::FieldValue::Map(vec![
+                                    (
+                                        "lat".to_owned(),
+                                        quorix_search::FieldValue::F64(degrees(lat)?),
+                                    ),
+                                    (
+                                        "lon".to_owned(),
+                                        quorix_search::FieldValue::F64(degrees(lon)?),
+                                    ),
+                                ]))
+                            })
+                            .collect();
+                        continue;
+                    }
+                    let Some(spec) = specs
+                        .get(name)
+                        .filter(|spec| spec.field_type == DerivedFieldType::Date)
+                    else {
+                        continue;
+                    };
+                    let format = spec
+                        .format
+                        .as_deref()
+                        .unwrap_or("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
+                    for value in found.iter_mut() {
+                        if let quorix_search::FieldValue::I64(ms) = value
+                            && let Some(text) =
+                                quorix_index::mapping::date::format_epoch_millis_with_format(
+                                    *ms, format,
+                                )
+                        {
+                            *value = quorix_search::FieldValue::Keyword(text);
+                        }
+                    }
+                }
+            }
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
+/// Adds the values of the derived fields that `requests` ask for to the `fields` of each hit.
+/// `request_derived` holds the fields the request defines; mapped ones come from the shard.
+pub(crate) fn populate_fields(
+    scope: &crate::engine::SearchScope,
+    requests: &[crate::fetch_fields::FieldAndFormat],
+    request_derived: &BTreeMap<String, DerivedFieldSpec>,
+    result: &mut crate::engine::EngineSearchResult,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    let patterns: Vec<&str> = requests.iter().map(|r| r.field.as_str()).collect();
+    let values = derived_values(
+        scope,
+        &patterns,
+        request_derived,
+        &result.response.hits,
+        true,
+        sec,
+    )?;
+    for (hit, found) in result.response.hits.iter_mut().zip(values) {
+        hit.fields.extend(found);
+    }
+    Ok(())
+}
+
+/// The text values of the derived fields that a highlight asks for, for each hit, shaped like
+/// `_source` so that the highlighter reads them like stored fields.
+pub(crate) fn highlight_sources(
+    scope: &crate::engine::SearchScope,
+    highlight_fields: &[String],
+    request_derived: &BTreeMap<String, DerivedFieldSpec>,
+    hits: &[quorix_search::SearchHitDocument],
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<serde_json::Map<String, serde_json::Value>>> {
+    let patterns: Vec<&str> = highlight_fields.iter().map(String::as_str).collect();
+    Ok(
+        derived_values(scope, &patterns, request_derived, hits, false, sec)?
+            .into_iter()
+            .map(|found| {
+                found
+                    .into_iter()
+                    .filter_map(|(name, values)| {
+                        // An `object` is emitted as JSON text; its properties are highlighted.
+                        let prefix = format!("{name}.");
+                        if highlight_fields.iter().any(|f| f.starts_with(&prefix)) {
+                            let object = values.iter().find_map(|v| match v {
+                                quorix_search::FieldValue::Keyword(raw) => {
+                                    serde_json::Deserializer::from_str(raw)
+                                        .into_iter::<serde_json::Value>()
+                                        .next()
+                                        .and_then(Result::ok)
+                                        .filter(serde_json::Value::is_object)
+                                }
+                                _ => None,
+                            })?;
+                            return Some((name, object));
+                        }
+                        let texts: Vec<serde_json::Value> = values
+                            .into_iter()
+                            .filter_map(|v| match v {
+                                quorix_search::FieldValue::Keyword(text) => {
+                                    Some(serde_json::Value::String(text))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        (!texts.is_empty()).then_some((name, serde_json::Value::Array(texts)))
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
 }

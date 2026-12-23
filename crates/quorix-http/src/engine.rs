@@ -9861,15 +9861,30 @@ impl SingleNodeEngine {
                 continue;
             }
             let reason = match self.field_or_flat_leaf_type_for_targets(targets, &field) {
-                None => format!("painless runtime error: No field found for [{field}] in mapping"),
+                None => format!("No field found for [{field}] in mapping"),
                 Some(FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType)
                     if !self.fielddata_enabled_for_targets(targets, &field) =>
                 {
-                    format!("painless runtime error: Fielddata is disabled on [{field}]")
+                    format!("Fielddata is disabled on [{field}]")
                 }
                 Some(_) => continue,
             };
-            return Err(QuorixError::IllegalArgument { reason });
+            let spec = script_fields
+                .values()
+                .find(|spec| spec.source.contains(field.as_str()))
+                .or_else(|| script_fields.values().next());
+            let (source, lang) =
+                spec.map_or(("", "painless"), |s| (s.source.as_str(), s.lang.as_str()));
+            return Err(quorix_search::quorix_painless::script_failure(
+                "runtime error",
+                source,
+                lang,
+                None,
+                Some(quorix_common::CausedBy::new(
+                    "illegal_argument_exception",
+                    reason,
+                )),
+            ));
         }
         Ok(())
     }
@@ -9882,6 +9897,35 @@ impl SingleNodeEngine {
     ) -> QuorixResult<()> {
         let mut fields = Vec::new();
         collect_agg_field_names(aggs, &mut fields);
+        let mut restricted = Vec::new();
+        collect_derived_restricted_aggs(aggs, &mut restricted);
+        for (field, agg) in restricted {
+            let root = field.split('.').next().unwrap_or(&field);
+            for idx in targets {
+                let Ok(shard) = self.shard(idx) else {
+                    continue;
+                };
+                let state = Self::lock(&shard);
+                let derived = [field.as_str(), root].iter().any(|name| {
+                    state
+                        .metadata
+                        .mapping
+                        .get_field_path(name)
+                        .is_some_and(|fm| fm.field_type == FieldType::Derived)
+                });
+                if !derived {
+                    continue;
+                }
+                let reason = format!(
+                    "Field [{field}] of type [derived] is not supported for aggregation [{agg}]"
+                );
+                return Err(if agg == "geo_distance" {
+                    QuorixError::AggregationExecution { reason }
+                } else {
+                    QuorixError::IllegalArgument { reason }
+                });
+            }
+        }
         for field in fields {
             for idx in targets {
                 let Ok(shard) = self.shard(idx) else {
@@ -10717,6 +10761,23 @@ fn parse_refresh_interval_setting(raw: &str) -> QuorixResult<u64> {
         return parse_num(num, 3_600_000);
     }
     parse_num(s, 1)
+}
+
+/// Fields of the aggregations that cannot read a derived field, with the aggregation name.
+fn collect_derived_restricted_aggs(
+    tree: &quorix_agg::AggTree,
+    out: &mut Vec<(String, &'static str)>,
+) {
+    use quorix_agg::AggKind;
+    for (_, spec) in tree.iter() {
+        match &spec.kind {
+            AggKind::SignificantTerms(s) => out.push((s.field.clone(), "significant_terms")),
+            AggKind::SignificantText(s) => out.push((s.field.clone(), "significant_text")),
+            AggKind::GeoDistance(s) => out.push((s.field.clone(), "geo_distance")),
+            _ => {}
+        }
+        collect_derived_restricted_aggs(&spec.sub_aggs, out);
+    }
 }
 
 fn collect_agg_field_names(tree: &quorix_agg::AggTree, out: &mut Vec<String>) {

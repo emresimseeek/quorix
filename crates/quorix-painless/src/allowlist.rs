@@ -355,6 +355,11 @@ const STRING_METHODS: &[MethodSig] = &[
     ),
 ];
 
+const SYSTEM_METHODS: &[MethodSig] = &[
+    sm("currentTimeMillis", 0, TypeDesc::Long, &[]),
+    sm("nanoTime", 0, TypeDesc::Long, &[]),
+];
+
 const MATH_METHODS: &[MethodSig] = &[
     sm("abs", 1, TypeDesc::Int, &[TypeDesc::Int]),
     sm("abs", 1, TypeDesc::Long, &[TypeDesc::Long]),
@@ -2257,6 +2262,12 @@ pub static ALLOWLIST_CLASSES: &[ClassSpec] = &[
         methods: NUMBER_METHODS,
     },
     ClassSpec {
+        name: "System",
+        constructors: &[],
+        fields: &[],
+        methods: SYSTEM_METHODS,
+    },
+    ClassSpec {
         name: "Objects",
         constructors: &[],
         fields: &[],
@@ -3134,13 +3145,24 @@ mod tests {
             "Socket",
             "URL",
             "Thread",
-            "System",
             "Unsafe",
             "java.lang.reflect.Field",
             "java.lang.Runtime",
         ] {
             assert!(!is_class_allowed(class), "{class} must be rejected");
         }
+    }
+
+    #[test]
+    fn system_offers_only_the_clocks() {
+        assert!(is_class_allowed("System"));
+        let spec = ALLOWLIST_CLASSES
+            .iter()
+            .find(|c| c.name == "System")
+            .expect("System");
+        let mut names: Vec<_> = spec.methods.iter().map(|m| m.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["currentTimeMillis", "nanoTime"]);
     }
 
     #[test]

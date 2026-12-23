@@ -571,7 +571,7 @@ impl TypeChecker {
                 body,
                 span,
             } => {
-                if is_true_literal(condition) && !can_leave_loop(body) {
+                if is_true_literal(condition) && is_empty_body(body) {
                     return Err(self.error(*span, "no paths escape from while loop", "while"));
                 }
                 let condition = self.check_expr(condition)?;
@@ -2676,34 +2676,11 @@ fn is_true_literal(expr: &Expr) -> bool {
     )
 }
 
-/// Whether a loop body has a `break`, `return` or `throw` that can end the loop.
-fn can_leave_loop(stmt: &Stmt) -> bool {
+/// Whether a loop body has no statement at all.
+fn is_empty_body(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Break { .. } | Stmt::Return { .. } | Stmt::Throw { .. } => true,
-        Stmt::Block(block) => block.statements.iter().any(can_leave_loop),
-        Stmt::If {
-            then_branch,
-            else_branch,
-            ..
-        } => can_leave_loop(then_branch) || else_branch.as_deref().is_some_and(can_leave_loop),
-        Stmt::For { body, .. }
-        | Stmt::ForEach { body, .. }
-        | Stmt::While { body, .. }
-        | Stmt::DoWhile { body, .. } => can_leave_loop(body),
-        Stmt::Try {
-            body,
-            catches,
-            finally,
-            ..
-        } => {
-            body.statements.iter().any(can_leave_loop)
-                || catches
-                    .iter()
-                    .any(|c| c.body.statements.iter().any(can_leave_loop))
-                || finally
-                    .as_ref()
-                    .is_some_and(|f| f.statements.iter().any(can_leave_loop))
-        }
+        Stmt::Block(block) => block.statements.is_empty(),
+        Stmt::Empty { .. } => true,
         _ => false,
     }
 }
@@ -2729,10 +2706,10 @@ mod tests {
 
     #[test]
     fn endless_loop_without_exit_is_refused() {
-        let err = compile_to_ir("while (true) { int x = 1; }", ScriptContext::Field)
-            .expect_err("must not compile");
+        let err =
+            compile_to_ir("while (true) {}", ScriptContext::Field).expect_err("must not compile");
         assert!(err.to_string().contains("no paths escape from while loop"));
-        compile_to_ir("while (true) { break; }", ScriptContext::Field).expect("compile");
+        compile_to_ir("while (true) { int x = 1; }", ScriptContext::Field).expect("compile");
     }
 
     #[test]

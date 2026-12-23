@@ -1052,7 +1052,21 @@ impl CompiledSearchScript {
             .lang
             .eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG)
         {
-            crate::expression_lang::to_painless(&spec.source)?
+            crate::expression_lang::to_painless(&spec.source).map_err(|err| {
+                quorix_painless::script_failure(
+                    "compile error",
+                    &spec.source,
+                    &spec.lang,
+                    Some(0),
+                    Some(quorix_common::CausedBy::new(
+                        "parse_exception",
+                        match &err {
+                            QuorixError::IllegalArgument { reason } => reason.clone(),
+                            other => other.to_string(),
+                        },
+                    )),
+                )
+            })?
         } else {
             spec.source.clone()
         };
@@ -1550,10 +1564,10 @@ fn runtime_failure(err: &quorix_painless::ScriptError, source: &str, lang: &str)
         source,
         lang,
         None,
-        Some(quorix_common::CausedBy::new(
-            err.cause_type(),
-            err.to_string(),
-        )),
+        Some({
+            let (kind, reason) = err.java_cause();
+            quorix_common::CausedBy::new(kind, reason)
+        }),
     )
 }
 

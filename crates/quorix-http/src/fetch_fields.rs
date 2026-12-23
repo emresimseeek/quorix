@@ -548,7 +548,7 @@ impl Plan {
 
 // ---- patterns ----
 
-fn simple_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn simple_match(pattern: &str, text: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == text,
         Some((head, rest)) => {

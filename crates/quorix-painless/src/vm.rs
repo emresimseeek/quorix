@@ -2383,6 +2383,7 @@ impl<'a, 'i> Executor<'a, 'i> {
         let owner = canonical_name(&site.owner).to_owned();
         match owner.as_str() {
             "Math" => self.invoke_math_static(&site.method, &site.return_type, args),
+            "System" => Ok(RegValue::I64(crate::system_clock::read(&site.method)?)),
             "String" => self.invoke_string_static(&site.method, args),
             "Integer" => self.invoke_integer_static(&site.method, args),
             "Long" => self.invoke_long_static(&site.method, args),
