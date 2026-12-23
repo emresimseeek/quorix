@@ -883,6 +883,9 @@ mod tests {
         let rows = allocation_rows(&view, view.nodes(), &sizes, |b| b.to_string(), true);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "2");
-        assert_eq!(node_rows(&view, view.nodes())[0][8], "*");
+        assert_eq!(
+            node_rows(&view, view.nodes(), false, |b| b.to_string())[0][8],
+            "*"
+        );
     }
 }

@@ -215,7 +215,8 @@ pub(crate) async fn cat_thread_pool(
     let engine = Arc::clone(engine);
     let live = blocking(move || Ok(engine.node_stats().thread_pools)).await?;
     // (name, type, minimum, maximum, queue size) of the pools of an OpenSearch node.
-    const POOLS: &[(&str, &str, Option<u32>, Option<u32>, i64)] = &[
+    type PoolRow = (&'static str, &'static str, Option<u32>, Option<u32>, i64);
+    const POOLS: &[PoolRow] = &[
         ("analyze", "fixed", Some(1), Some(1), 16),
         ("fetch_shard_started", "scaling", Some(1), Some(16), -1),
         ("fetch_shard_store", "scaling", Some(1), Some(16), -1),

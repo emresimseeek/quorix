@@ -2311,7 +2311,7 @@ fn node_stats_json(
         let total = crate::host_stats::total_memory();
         let used = crate::host_stats::process_rss().min(total);
         let free = total - used;
-        let pct = |part: u64| if total == 0 { 0 } else { part * 100 / total };
+        let pct = |part: u64| (part * 100).checked_div(total).unwrap_or(0);
         sections.push((
             "os",
             Obj::new(h)
