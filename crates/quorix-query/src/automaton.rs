@@ -1443,6 +1443,14 @@ impl RegexpParser {
                 let escaped = self.bump().ok_or_else(|| QuorixError::IllegalArgument {
                     reason: "trailing '\\' in regexp pattern".to_owned(),
                 })?;
+                if let Some((ranges, negated)) = predefined_class(escaped) {
+                    return self.class_dfa(&ranges, negated);
+                }
+                if escaped.is_ascii_alphabetic() {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid character class \\{escaped}"),
+                    });
+                }
                 let mut nfa = Nfa::new(self.max_states);
                 let f = nfa.char_variants(escaped, self.case_insensitive)?;
                 nfa.determinize(f)
@@ -1492,9 +1500,24 @@ impl RegexpParser {
                 continue;
             }
             let start_c = if c == '\\' {
-                self.bump().ok_or_else(|| QuorixError::IllegalArgument {
+                let escaped = self.bump().ok_or_else(|| QuorixError::IllegalArgument {
                     reason: "trailing '\\' in regexp character class".to_owned(),
-                })?
+                })?;
+                if let Some((class, negated)) = predefined_class(escaped) {
+                    // Only the ASCII part of a negated class fits a bracket expression.
+                    if negated {
+                        ranges.extend(ascii_complement(&class));
+                    } else {
+                        ranges.extend(class);
+                    }
+                    continue;
+                }
+                if escaped.is_ascii_alphabetic() {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid character class \\{escaped}"),
+                    });
+                }
+                escaped
             } else {
                 c
             };
@@ -1533,10 +1556,14 @@ impl RegexpParser {
             });
         }
 
+        self.class_dfa(&ranges, negated)
+    }
+
+    fn class_dfa(&self, ranges: &[(char, char)], negated: bool) -> QuorixResult<Dfa> {
         let mut nfa = Nfa::new(self.max_states);
         if negated {
             // Match any single UTF-8 char NOT in `ranges`.
-            let pos = build_char_class_nfa(&mut nfa, &ranges, self.case_insensitive)?;
+            let pos = build_char_class_nfa(&mut nfa, ranges, self.case_insensitive)?;
             let pos_dfa = nfa.determinize(pos)?;
             let any_char = {
                 let mut n2 = Nfa::new(self.max_states);
@@ -1547,7 +1574,7 @@ impl RegexpParser {
             return any_char.intersect(&comp, self.max_states);
         }
 
-        let frag = build_char_class_nfa(&mut nfa, &ranges, self.case_insensitive)?;
+        let frag = build_char_class_nfa(&mut nfa, ranges, self.case_insensitive)?;
         nfa.determinize(frag)
     }
 
@@ -1605,6 +1632,39 @@ impl RegexpParser {
         };
         compile_numeric_interval(lo, hi, fixed_width, self.max_states)
     }
+}
+
+/// `\d \s \w` and their negations, as Lucene reads them; the flag says the class is negated.
+fn predefined_class(c: char) -> Option<(Vec<(char, char)>, bool)> {
+    let digits = vec![('0', '9')];
+    let space = vec![('\t', '\n'), ('\r', '\r'), (' ', ' ')];
+    let word = vec![('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
+    match c {
+        'd' => Some((digits, false)),
+        'D' => Some((digits, true)),
+        's' => Some((space, false)),
+        'S' => Some((space, true)),
+        'w' => Some((word, false)),
+        'W' => Some((word, true)),
+        _ => None,
+    }
+}
+
+fn ascii_complement(ranges: &[(char, char)]) -> Vec<(char, char)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut out = Vec::new();
+    let mut next = 0u8;
+    for (lo, hi) in sorted {
+        if (lo as u8) > next {
+            out.push((next as char, (lo as u8 - 1) as char));
+        }
+        next = (hi as u8).saturating_add(1);
+    }
+    if next <= 0x7f {
+        out.push((next as char, '\u{7f}'));
+    }
+    out
 }
 
 fn build_char_class_nfa(

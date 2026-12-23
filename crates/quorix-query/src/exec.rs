@@ -5626,9 +5626,17 @@ fn integral_literal(value: &TermValue) -> Option<i128> {
         TermValue::Float(v) => from_f64(*v),
         TermValue::String(s) => {
             let s = s.trim();
-            s.parse::<i128>()
-                .ok()
-                .or_else(|| s.parse::<f64>().ok().and_then(from_f64))
+            s.parse::<i128>().ok().or_else(|| {
+                // A fraction that a double can show names no value; beyond a double's reach the
+                // decimal text is cut off exactly.
+                let as_double = s.parse::<f64>().ok()?;
+                if !as_double.is_finite() || as_double.fract() != 0.0 {
+                    return None;
+                }
+                quorix_common::decimal::truncated_decimal(s)
+                    .map(|(value, _)| value)
+                    .or_else(|| from_f64(as_double))
+            })
         }
         TermValue::Bool(_) => None,
     }

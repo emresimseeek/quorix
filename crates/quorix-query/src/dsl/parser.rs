@@ -509,7 +509,10 @@ impl<'de> QueryParser<'de> {
             "script" => self.parse_script_query()?,
             "script_score" => self.parse_script_score_query(depth + 1)?,
             other => {
-                return Err(self.error(format!("unknown query [{other}]")));
+                return Err(self.error(format!(
+                    "unknown query [{other}]{}",
+                    quorix_common::suggest::did_you_mean(other, QUERY_NAMES)
+                )));
             }
         };
 
@@ -3691,6 +3694,7 @@ impl<'de> QueryParser<'de> {
                 self.parse_literal_after_first(b"false")?;
                 Ok(false)
             }
+            Some(b'"') => self.parse_quoted_bool(&format!("expected boolean for [{what}]")),
             Some(_) => Err(self.error_at_prev(format!("expected boolean for [{what}]"))),
             None => Err(self.error(format!("unexpected EOF while parsing [{what}]"))),
         }
@@ -4010,6 +4014,15 @@ impl<'de> QueryParser<'de> {
         })
     }
 
+    /// A boolean written as the string `"true"` or `"false"`, which OpenSearch accepts too.
+    fn parse_quoted_bool(&mut self, message: &str) -> QuorixResult<bool> {
+        match self.read_string_after_quote()?.as_ref() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(self.error_at_prev(message)),
+        }
+    }
+
     fn parse_bool_value(&mut self) -> QuorixResult<bool> {
         match self.skip_ws() {
             Some(b't') => {
@@ -4020,6 +4033,7 @@ impl<'de> QueryParser<'de> {
                 self.parse_literal_after_first(b"false")?;
                 Ok(false)
             }
+            Some(b'"') => self.parse_quoted_bool("expected boolean value (`true` or `false`)"),
             Some(_) => Err(self.error_at_prev("expected boolean value (`true` or `false`)")),
             None => Err(self.error("unexpected EOF while parsing boolean value")),
         }
@@ -6421,6 +6435,67 @@ impl<'de> QueryParser<'de> {
         }
     }
 }
+
+/// Names of the queries the parser reads, for the hint on an unknown one.
+const QUERY_NAMES: &[&str] = &[
+    "bool",
+    "boosting",
+    "combined_fields",
+    "common",
+    "constant_score",
+    "dis_max",
+    "distance_feature",
+    "exists",
+    "function_score",
+    "fuzzy",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_grid",
+    "geo_polygon",
+    "geo_shape",
+    "has_child",
+    "has_parent",
+    "hybrid",
+    "ids",
+    "intervals",
+    "knn",
+    "match",
+    "match_all",
+    "match_bool_prefix",
+    "match_none",
+    "match_phrase",
+    "match_phrase_prefix",
+    "more_like_this",
+    "multi_match",
+    "nested",
+    "neural",
+    "neural_sparse",
+    "parent_id",
+    "pinned",
+    "prefix",
+    "query_string",
+    "range",
+    "rank_feature",
+    "regexp",
+    "script",
+    "script_score",
+    "shape",
+    "simple_query_string",
+    "span_containing",
+    "span_field_masking",
+    "span_first",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
+    "term",
+    "terms",
+    "terms_set",
+    "wildcard",
+    "wrapper",
+];
 
 #[cfg(test)]
 mod partial_date_range_tests {
