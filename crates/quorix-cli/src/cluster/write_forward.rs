@@ -110,6 +110,7 @@ pub fn options_of(request: &WriteOpsRequest, kind: WriteKind) -> QuorixResult<Wr
         user: None,
         wait_for_active_shards: request.wait_for_active_shards.clone(),
         timeout: (request.timeout_ms > 0).then(|| Duration::from_millis(request.timeout_ms)),
+        ..Default::default()
     })
 }
 

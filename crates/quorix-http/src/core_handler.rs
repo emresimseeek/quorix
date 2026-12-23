@@ -225,6 +225,7 @@ fn write_options(
         user: None,
         wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
         timeout: request_timeout(params)?,
+        require_alias: false,
     })
 }
 
@@ -375,11 +376,21 @@ impl<F> CoreHttpHandler<F> {
     async fn op_index(&self, ctx: &HttpRequestContext, force_create: bool) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
         let id = ctx.matched.param("id").map(str::to_owned);
-        let opts = WriteOptions {
+        let mut opts = WriteOptions {
             user: Some(ctx.security_context.clone()),
             ..write_options(&ctx.query.extra, force_create)?
         };
-        crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
+        // A pipeline can change the index: the engine checks the alias for the final index.
+        if ctx
+            .query
+            .extra
+            .get("pipeline")
+            .is_some_and(|name| name != "_none")
+        {
+            opts.require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
+        } else {
+            crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
+        }
         if ctx.effective_body.trim_ascii().is_empty() {
             return Err(QuorixError::Parsing {
                 reason: "request body is required".to_owned(),
@@ -3800,6 +3811,7 @@ fn execute_bulk(
                                     user: None,
                                     wait_for_active_shards: None,
                                     timeout: None,
+                                    ..Default::default()
                                 };
                                 engine.index_doc_canonical_by_name_with_wal_batch(
                                     &eff_index,
@@ -3826,6 +3838,7 @@ fn execute_bulk(
                             user: sec.access.is_some().then(|| sec.clone()),
                             wait_for_active_shards: None,
                             timeout: None,
+                            ..Default::default()
                         };
                         match item.op {
                             BulkOp::Index | BulkOp::Create => engine

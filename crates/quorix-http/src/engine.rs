@@ -74,6 +74,7 @@ mod recovery;
 mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
+mod reroute;
 mod snapshot_restore;
 mod stats;
 
@@ -235,6 +236,23 @@ impl WalBatchEntry {
     }
 }
 
+/// `index.default_pipeline` and `index.final_pipeline` of the merged settings of a template.
+fn template_pipelines(settings_json: &str) -> (Option<String>, Option<String>) {
+    let Ok(serde_json::Value::Object(settings)) = serde_json::from_str(settings_json) else {
+        return (None, None);
+    };
+    let find = |name: &str| -> Option<String> {
+        let flat = format!("index.{name}");
+        settings
+            .get(&flat)
+            .or_else(|| settings.get(name))
+            .or_else(|| settings.get("index").and_then(|i| i.get(name)))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    (find("default_pipeline"), find("final_pipeline"))
+}
+
 /// What a write request collects while it runs: the WAL records of a `_bulk` whose group
 /// commit comes at the end, the operations to replicate, and the permits to write as primary.
 #[derive(Default)]
@@ -251,6 +269,8 @@ pub(crate) struct WriteBatch {
     pub(crate) wait_for_active_shards: Option<String>,
     /// `timeout` of the request, for the writes that carry none of their own.
     pub(crate) timeout: Option<std::time::Duration>,
+    /// Outcome of the check of the active copies per index, on a node without other copies.
+    pub(crate) active_checks: BTreeMap<String, QuorixResult<()>>,
 }
 
 /// Outcome of the replication of the operations of one index.
@@ -593,6 +613,8 @@ pub struct WriteOptions {
     pub wait_for_active_shards: Option<String>,
     /// `timeout` of the request: the longest wait for the primary and for the active copies.
     pub timeout: Option<std::time::Duration>,
+    /// `require_alias`: the index the write ends at (after the pipelines) must be an alias.
+    pub require_alias: bool,
 }
 
 impl WriteOptions {
@@ -3576,12 +3598,17 @@ impl SingleNodeEngine {
             .and_then(|ds| ds.current_write_index())
             .unwrap_or(index);
         let Ok(meta) = self.index_metadata_from_state(target_idx) else {
-            return (
-                override_pipeline
-                    .filter(|p| *p != "_none")
-                    .map(str::to_owned),
-                None,
-            );
+            let from_template = resolve_template(&state, index)
+                .filter(|tpl| tpl.data_stream.is_none())
+                .and_then(|tpl| tpl.settings_json)
+                .map(|json| template_pipelines(&json))
+                .unwrap_or_default();
+            let initial = match override_pipeline {
+                Some("_none") => None,
+                Some(p) => Some(p.to_owned()),
+                None => from_template.0.filter(|p| p != "_none"),
+            };
+            return (initial, from_template.1.filter(|p| p != "_none"));
         };
         let default_p = meta.settings.extra.get("index.default_pipeline").cloned();
         let final_p = meta.settings.extra.get("index.final_pipeline").cloned();
@@ -6959,6 +6986,7 @@ impl SingleNodeEngine {
                         user: None,
                         wait_for_active_shards: None,
                         timeout: None,
+                        ..Default::default()
                     };
                     let result = self.index_doc_canonical_by_name_with_wal_batch(
                         &target.shard.name,
@@ -7204,6 +7232,25 @@ impl SingleNodeEngine {
         defer_wal: bool,
     ) -> QuorixResult<WriteOutcome> {
         let effective_create_only = opts.create_only || id.is_none();
+        match self.pipelines_before_creation(index, id, source, opts)? {
+            Some(reroute::Rerouted::Dropped(outcome)) => return Ok(*outcome),
+            Some(reroute::Rerouted::To {
+                index,
+                id,
+                source,
+                opts,
+            }) => {
+                return self.index_doc_into(
+                    &index,
+                    id.as_deref(),
+                    &source,
+                    &opts,
+                    batch,
+                    defer_wal,
+                );
+            }
+            None => {}
+        }
         for attempt in 0..=MAX_STALE_WRITE_INDEX_RETRIES {
             let target = self.resolve_write_target(index, effective_create_only)?;
             let target_name = match &target {

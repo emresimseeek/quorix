@@ -449,6 +449,11 @@ impl<'de> QueryParser<'de> {
 
         let query_name = self.read_string()?;
         self.expect_colon()?;
+        if self.peek_ws() != Some(b'{') {
+            return Err(self.error(format!(
+                "[{query_name}] query malformed, no start_object after query name"
+            )));
+        }
 
         let query = match query_name.as_str() {
             "match_all" => self.parse_match_all(depth + 1)?,

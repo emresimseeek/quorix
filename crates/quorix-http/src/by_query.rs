@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hyper::StatusCode;
 use quorix_common::{CancellationToken, QuorixError, QuorixResult, SecurityContext};
@@ -149,18 +149,22 @@ fn finished_tasks() -> &'static Mutex<FinishedStore> {
     FINISHED.get_or_init(|| Mutex::new(FinishedStore::default()))
 }
 
-pub(crate) fn store_finished(id: &str, task: FinishedTask) {
+/// Keeps the result of task `id`; returns the tasks that fell out of the bound.
+pub(crate) fn store_finished(id: &str, task: FinishedTask) -> Vec<String> {
     let mut store = finished_tasks()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if store.tasks.insert(id.to_owned(), task).is_none() {
         store.order.push_back(id.to_owned());
     }
+    let mut evicted = Vec::new();
     while store.order.len() > MAX_FINISHED_TASKS {
         if let Some(oldest) = store.order.pop_front() {
             store.tasks.remove(&oldest);
+            evicted.push(oldest);
         }
     }
+    evicted
 }
 
 /// Kept result of the finished task `id`.
@@ -505,6 +509,12 @@ struct Plan {
     pipeline: Option<String>,
     wait_for_completion: bool,
     wait_for_active_shards: Option<String>,
+    /// `timeout` of the request: how long a write waits for the active copies.
+    write_timeout: Option<Duration>,
+    /// The cluster to read from, for `_reindex` from a remote.
+    remote: Option<crate::reindex_remote::RemoteSpec>,
+    /// `_source` of the remote search, as the request gave it.
+    remote_source: Option<Value>,
 }
 
 fn illegal(reason: impl Into<String>) -> QuorixError {
@@ -728,6 +738,7 @@ struct Common {
     url_max_docs: Option<i64>,
     wait_for_completion: bool,
     wait_for_active_shards: Option<String>,
+    write_timeout: Option<Duration>,
 }
 
 fn parse_common(params: &BTreeMap<String, String>) -> QuorixResult<Common> {
@@ -756,6 +767,10 @@ fn parse_common(params: &BTreeMap<String, String>) -> QuorixResult<Common> {
         url_max_docs,
         wait_for_completion: param_bool(params, "wait_for_completion", true)?,
         wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
+        write_timeout: match params.get("timeout") {
+            Some(raw) => crate::search_dsl::parse_timeout(raw)?,
+            None => None,
+        },
     })
 }
 
@@ -877,50 +892,10 @@ fn parse_by_query(
         pipeline: params.get("pipeline").cloned(),
         wait_for_completion: common.wait_for_completion,
         wait_for_active_shards: common.wait_for_active_shards.clone(),
+        write_timeout: common.write_timeout,
+        remote: None,
+        remote_source: None,
     })
-}
-
-/// Checks `source.remote`. Reading from another cluster is not supported: the allowlist of
-/// remote hosts is empty, which OpenSearch answers with the same error.
-fn check_remote(remote: &Value) -> QuorixResult<()> {
-    let Value::Object(remote) = remote else {
-        return Err(illegal("[remote] must be an object"));
-    };
-    let host = remote
-        .get("host")
-        .ok_or_else(|| illegal("[host] must be specified to reindex from a remote cluster"))?
-        .as_str()
-        .ok_or_else(|| illegal("Expected [host] to be a string"))?;
-    let unknown: Vec<&str> = remote
-        .keys()
-        .map(String::as_str)
-        .filter(|k| {
-            !matches!(
-                *k,
-                "host" | "username" | "password" | "headers" | "socket_timeout" | "connect_timeout"
-            )
-        })
-        .collect();
-    let bad_host = || {
-        illegal(format!(
-            "[host] must be of the form [scheme]://[host]:[port](/[pathPrefix])? but was [{host}]"
-        ))
-    };
-    let (_, rest) = host.split_once("://").ok_or_else(bad_host)?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    let (name, port) = authority.rsplit_once(':').ok_or_else(bad_host)?;
-    if name.is_empty() || port.parse::<u16>().is_err() {
-        return Err(bad_host());
-    }
-    if !unknown.is_empty() {
-        return Err(illegal(format!(
-            "Unsupported fields in [remote]: [{}]",
-            unknown.join(",")
-        )));
-    }
-    Err(illegal(format!(
-        "[{name}:{port}] not allowlisted in reindex.remote.allowlist"
-    )))
 }
 
 /// Keys of the `source` object that are not part of a search body.
@@ -1083,7 +1058,11 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         Some(value) => string_list(&value, "index")?,
         None => Vec::new(),
     };
-    let remote = source.remove("remote");
+    let remote = match source.remove("remote") {
+        Some(value) => Some(crate::reindex_remote::parse_remote(&value, &mut source)?),
+        None => None,
+    };
+    let remote_source = source.get("_source").cloned();
 
     let mut dest = Dest {
         index: String::new(),
@@ -1203,7 +1182,7 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         return Err(validation(&errors));
     }
     if let Some(remote) = &remote {
-        check_remote(remote)?;
+        remote.check_allowed()?;
     }
 
     let batch_size = usize::try_from(batch.unwrap_or(DEFAULT_BATCH_SIZE as i64).max(1))
@@ -1234,6 +1213,9 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         pipeline: None,
         wait_for_completion: common.wait_for_completion,
         wait_for_active_shards: common.wait_for_active_shards.clone(),
+        write_timeout: common.write_timeout,
+        remote,
+        remote_source,
     })
 }
 
@@ -1251,14 +1233,14 @@ struct View {
     manual_slice: Option<usize>,
 }
 
-struct SourceDoc {
-    index: String,
-    id: String,
-    source: Option<Vec<u8>>,
-    routing: Option<String>,
-    version: Option<u64>,
-    seq_no: Option<i64>,
-    primary_term: Option<u64>,
+pub(crate) struct SourceDoc {
+    pub(crate) index: String,
+    pub(crate) id: String,
+    pub(crate) source: Option<Vec<u8>>,
+    pub(crate) routing: Option<String>,
+    pub(crate) version: Option<u64>,
+    pub(crate) seq_no: Option<i64>,
+    pub(crate) primary_term: Option<u64>,
 }
 
 struct Page {
@@ -1284,6 +1266,13 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
             return Err(validation(&[format!(
                 "reindex cannot write into an index its reading from [{target}]"
             )]));
+        }
+        let state = engine.metadata_store().current_state();
+        if !engine.exists_index(&dest.index)
+            && state.alias(&dest.index).is_none()
+            && state.data_stream(&dest.index).is_none()
+        {
+            engine.check_auto_create(&dest.index)?;
         }
     }
     let scope = Arc::new(engine.open_search_scope(resolved)?);
@@ -1376,13 +1365,7 @@ fn fetch_page(
             if !crate::engine::is_shard_error(&err) {
                 return err;
             }
-            let failures = view
-                .scope
-                .indices
-                .iter()
-                .map(|index| engine.shard_failure(index, err.clone()))
-                .collect();
-            crate::engine::failed_phase(view.scope.indices.len(), failures)
+            failed_shards(engine, view, &err)
         })?;
     let total = result.response.total_hits.value;
     let last_sort = result.response.hits.last().map(|h| h.sort.clone());
@@ -1413,6 +1396,33 @@ fn fetch_page(
         last_sort,
         total,
     })
+}
+
+/// The failure of a search over the view: the shards of the indices that hold documents fail,
+/// the empty ones do not, so a single document makes a partial failure on a sharded index.
+fn failed_shards(engine: &SingleNodeEngine, view: &View, err: &QuorixError) -> QuorixError {
+    let mut total = 0usize;
+    let mut failures = Vec::new();
+    for index in &view.scope.indices {
+        let shards = engine
+            .get_index_metadata(index)
+            .map_or(1, |meta| meta.settings.number_of_shards.max(1)) as usize;
+        total += shards;
+        let docs = engine
+            .count_with_security(
+                std::slice::from_ref(index),
+                &quorix_search::CountRequest::new(Query::match_all()),
+                &view.sec,
+            )
+            .map_or(1, |counted| counted.response.count);
+        let failing = usize::try_from(docs).unwrap_or(usize::MAX).clamp(1, shards);
+        for shard in 0..failing {
+            let mut failure = engine.shard_failure(index, err.clone());
+            failure.shard = u32::try_from(shard).unwrap_or(0);
+            failures.push(failure);
+        }
+    }
+    crate::engine::failed_phase(total, failures)
 }
 
 fn slice_request(base: &SearchRequest, id: usize, max: usize) -> SearchRequest {
@@ -1543,6 +1553,7 @@ impl Writer<'_> {
             routing: doc.routing.clone(),
             refresh: RefreshPolicy::None,
             wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
+            timeout: self.plan.write_timeout,
             user: Some(self.sec.clone()),
             ..Default::default()
         };
@@ -1597,6 +1608,7 @@ impl Writer<'_> {
                 routing: doc.routing.clone(),
                 refresh: RefreshPolicy::None,
                 wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
+                timeout: self.plan.write_timeout,
                 user: Some(self.sec.clone()),
                 ..Default::default()
             };
@@ -1613,6 +1625,7 @@ impl Writer<'_> {
             pipeline: self.plan.pipeline.clone(),
             refresh: RefreshPolicy::None,
             wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
+            timeout: self.plan.write_timeout,
             user: Some(self.sec.clone()),
             ..Default::default()
         };
@@ -1689,6 +1702,7 @@ impl Writer<'_> {
                 routing,
                 refresh: RefreshPolicy::None,
                 wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
+                timeout: self.plan.write_timeout,
                 user: Some(self.sec.clone()),
                 ..Default::default()
             };
@@ -1707,6 +1721,7 @@ impl Writer<'_> {
             pipeline: dest.pipeline.clone(),
             refresh: RefreshPolicy::None,
             wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
+            timeout: self.plan.write_timeout,
             user: Some(self.sec.clone()),
             ..Default::default()
         };
@@ -1741,21 +1756,88 @@ struct WorkerOutcome {
     dest_indices: BTreeSet<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a worker reads its pages from.
+trait Pager {
+    /// The next page; `first` is set for the first call.
+    fn next_page(&mut self, first: bool) -> QuorixResult<Page>;
+    /// Called once when the worker is done, also after an error.
+    fn finish(&mut self) {}
+}
+
+/// Pages of the local indices, one search after the other.
+struct LocalPager<'a> {
+    engine: &'a SingleNodeEngine,
+    view: &'a View,
+    request: SearchRequest,
+    search_after: Option<Vec<SortValue>>,
+}
+
+impl Pager for LocalPager<'_> {
+    fn next_page(&mut self, first: bool) -> QuorixResult<Page> {
+        let page = fetch_page(
+            self.engine,
+            self.view,
+            &self.request,
+            self.search_after.take(),
+        )?;
+        if first {
+            // Only the first page needs the exact total; counting again per page would make the
+            // whole run quadratic.
+            self.request.track_total_hits = quorix_query::TrackTotalHits::Count(1);
+        }
+        self.search_after.clone_from(&page.last_sort);
+        Ok(page)
+    }
+}
+
+/// Pages of a remote cluster, read through a scroll.
+struct RemotePager {
+    reader: crate::reindex_remote::RemoteReader,
+    handle: Handle,
+}
+
+impl Pager for RemotePager {
+    fn next_page(&mut self, first: bool) -> QuorixResult<Page> {
+        let page = if first {
+            self.reader.first_page(&self.handle)?
+        } else {
+            self.reader.next_page(&self.handle)?
+        };
+        Ok(Page {
+            docs: page.docs,
+            last_sort: None,
+            total: page.total,
+        })
+    }
+
+    fn finish(&mut self) {
+        self.reader.finish(&self.handle);
+    }
+}
+
 fn run_worker(
     handle: &Handle,
     engine: &SingleNodeEngine,
     sec: &SecurityContext,
     plan: &Plan,
-    view: &View,
+    pager: &mut dyn Pager,
     worker: &Worker,
-    slice: Option<(usize, usize)>,
     max_docs: Option<u64>,
 ) -> QuorixResult<WorkerOutcome> {
-    let mut request = match slice {
-        Some((id, max)) => slice_request(&view.request, id, max),
-        None => view.request.clone(),
-    };
+    let result = drain_pages(handle, engine, sec, plan, pager, worker, max_docs);
+    pager.finish();
+    result
+}
+
+fn drain_pages(
+    handle: &Handle,
+    engine: &SingleNodeEngine,
+    sec: &SecurityContext,
+    plan: &Plan,
+    pager: &mut dyn Pager,
+    worker: &Worker,
+    max_docs: Option<u64>,
+) -> QuorixResult<WorkerOutcome> {
     let mutator = match &plan.script {
         Some(spec) => Some(CompiledSourceMutator::compile_update(spec)?),
         None => None,
@@ -1771,7 +1853,6 @@ fn run_worker(
         failures: Vec::new(),
         dest_indices: BTreeSet::new(),
     };
-    let mut search_after: Option<Vec<SortValue>> = None;
     let mut last_requests = 0usize;
     let mut first = true;
     loop {
@@ -1788,12 +1869,9 @@ fn run_worker(
         {
             break;
         }
-        let page = fetch_page(engine, view, &request, search_after.take())?;
+        let page = pager.next_page(first)?;
         if first {
             first = false;
-            // Only the first page needs the exact total; counting again per page would make the
-            // whole run quadratic.
-            request.track_total_hits = quorix_query::TrackTotalHits::Count(1);
             let total = max_docs.map_or(page.total, |m| m.min(page.total));
             worker.counters.total.store(total, Ordering::Relaxed);
         }
@@ -1802,7 +1880,6 @@ fn run_worker(
         }
         worker.counters.batches.fetch_add(1, Ordering::Relaxed);
         let exhausted = page.docs.len() < plan.batch_size;
-        search_after = page.last_sort;
         let take = match max_docs {
             Some(limit) => {
                 let remaining = limit.saturating_sub(worker.successfully_processed());
@@ -1915,6 +1992,9 @@ impl Run {
         let engine = Arc::clone(&self.engine);
         let sec = self.sec.clone();
         let plan = Arc::clone(&self.plan);
+        if plan.remote.is_some() {
+            return self.run_remote(started).await;
+        }
         let view = tokio::task::spawn_blocking({
             let (engine, sec, plan) = (Arc::clone(&engine), sec.clone(), Arc::clone(&plan));
             move || prepare(&engine, &sec, &plan)
@@ -1959,14 +2039,19 @@ impl Run {
                     handle.clone(),
                 );
                 joins.push(tokio::task::spawn_blocking(move || {
+                    let mut pager = LocalPager {
+                        engine: &engine,
+                        view: &view,
+                        request: slice_request(&view.request, slice, view.slices),
+                        search_after: None,
+                    };
                     let result = run_worker(
                         &handle,
                         &engine,
                         &sec,
                         &plan,
-                        &view,
+                        &mut pager,
                         &worker,
-                        Some((slice, view.slices)),
                         per_slice_docs,
                     );
                     worker.done.store(true, Ordering::Release);
@@ -2008,14 +2093,19 @@ impl Run {
                 handle.clone(),
             );
             let outcome = tokio::task::spawn_blocking(move || {
+                let mut pager = LocalPager {
+                    engine: &engine,
+                    view: &view,
+                    request: view.request.clone(),
+                    search_after: None,
+                };
                 run_worker(
                     &handle,
                     &engine,
                     &sec,
                     &plan,
-                    &view,
+                    &mut pager,
                     &live.main,
-                    None,
                     plan.max_docs,
                 )
             })
@@ -2025,6 +2115,58 @@ impl Run {
             dest_indices = outcome.dest_indices;
         }
 
+        self.finish_run(started, failures, dest_indices).await
+    }
+
+    /// `_reindex` from a remote cluster: one worker, reading through a scroll.
+    async fn run_remote(&self, started: Instant) -> QuorixResult<Outcome> {
+        let handle = Handle::current();
+        let engine = Arc::clone(&self.engine);
+        let sec = self.sec.clone();
+        let plan = Arc::clone(&self.plan);
+        let live = Arc::clone(&self.live);
+        let Some(spec) = plan.remote.clone() else {
+            return Err(internal("reindex from a remote without a remote"));
+        };
+        let size = plan.max_docs.map_or(plan.batch_size, |m| {
+            plan.batch_size
+                .min(usize::try_from(m).unwrap_or(usize::MAX))
+        });
+        let reader = crate::reindex_remote::RemoteReader::new(
+            spec,
+            plan.target_indices.clone(),
+            size,
+            plan.remote_source.clone(),
+        );
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut pager = RemotePager {
+                reader,
+                handle: handle.clone(),
+            };
+            run_worker(
+                &handle,
+                &engine,
+                &sec,
+                &plan,
+                &mut pager,
+                &live.main,
+                plan.max_docs,
+            )
+        })
+        .await
+        .map_err(|e| internal(format!("engine task failed: {e}")))??;
+        self.finish_run(started, outcome.failures, outcome.dest_indices)
+            .await
+    }
+
+    /// Refreshes what was written, when the request asks for it, and builds the answer.
+    async fn finish_run(
+        &self,
+        started: Instant,
+        failures: Vec<(Value, u16)>,
+        dest_indices: BTreeSet<String>,
+    ) -> QuorixResult<Outcome> {
+        let plan = Arc::clone(&self.plan);
         let cancelled = self.live.main.cancel.is_cancelled();
         if plan.refresh && !cancelled {
             let targets: Vec<String> = if dest_indices.is_empty() {
@@ -2092,15 +2234,23 @@ impl Run {
                 Ok(outcome) => (Some(outcome.body.clone()), None),
                 Err(err) => (None, Some(script_aware_error(err))),
             };
-            store_finished(
-                &id,
-                FinishedTask {
-                    owner: TaskOwner::from_security(&self.sec, self.plan.target_indices.clone()),
-                    task,
-                    response,
-                    error,
-                },
-            );
+            let finished = FinishedTask {
+                owner: TaskOwner::from_security(&self.sec, self.plan.target_indices.clone()),
+                task,
+                response,
+                error,
+            };
+            let evicted = store_finished(&id, finished.clone());
+            let engine = Arc::clone(&self.engine);
+            let kept = id.clone();
+            // Best effort: a failure to write the index does not change the result.
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::tasks_index::store(&engine, &kept, &finished);
+                for old in evicted {
+                    crate::tasks_index::remove(&engine, &old);
+                }
+            })
+            .await;
         }
         self.live.main.done.store(true, Ordering::Release);
         live_tasks()

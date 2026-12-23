@@ -53,7 +53,7 @@ pub async fn dispatch_core_extra(
     match group {
         // Tasks API (4 ops)
         "tasks.list" => Some(tasks_json(crate::tasks_api::list(ctx))),
-        "tasks.get" => Some(tasks_json(crate::tasks_api::get(ctx).await)),
+        "tasks.get" => Some(tasks_json(crate::tasks_api::get(engine, ctx).await)),
         "tasks.cancel" => Some(tasks_json(crate::tasks_api::cancel(ctx))),
 
         // Asynchronous Search API (8 ops: /_plugins/_asynchronous_search* + /_opendistro/_asynchronous_search*)
