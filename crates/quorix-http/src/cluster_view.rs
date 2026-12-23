@@ -50,10 +50,11 @@ pub(crate) struct ClusterView {
 impl ClusterView {
     /// Reads the current state of `engine`.
     pub(crate) fn of(engine: &SingleNodeEngine) -> Self {
-        Self::from_parts(
+        Self::from_parts_placed(
             engine.metadata_store().current_state(),
             engine.local_node(),
             engine.cluster().cluster_manager(),
+            Some(&engine.placement()),
         )
     }
 
@@ -61,12 +62,24 @@ impl ClusterView {
     ///
     /// A state that knows no node at all belongs to an engine that was never registered in a
     /// cluster: it is one node that holds the primary of every index.
+    #[cfg(test)]
     pub(crate) fn from_parts(
         state: Arc<ClusterState>,
         local: Arc<ClusterNode>,
         manager: Option<NodeId>,
     ) -> Self {
+        Self::from_parts_placed(state, local, manager, None)
+    }
+
+    /// Like [`Self::from_parts`]; primaries that `placement` leaves unallocated stay unassigned.
+    pub(crate) fn from_parts_placed(
+        state: Arc<ClusterState>,
+        local: Arc<ClusterNode>,
+        manager: Option<NodeId>,
+        placement: Option<&crate::allocation::Placement>,
+    ) -> Self {
         let unregistered = state.nodes.is_empty();
+        let lone_data_node = state.nodes.values().filter(|node| node.is_data()).count() <= 1;
         let mut nodes: Vec<Arc<ClusterNode>> = state
             .nodes
             .values()
@@ -96,11 +109,22 @@ impl ClusterView {
                         meta.settings.number_of_shards,
                         meta.settings.number_of_replicas,
                         &local.id,
+                        &|shard| placement.is_none_or(|p| p.primary_active(meta.uuid, shard)),
                     ),
                     allocation,
                 )
             } else {
-                (meta.shards.to_vec(), meta.allocation.clone())
+                let mut routing = meta.shards.to_vec();
+                if let Some(placement) = placement.filter(|_| lone_data_node) {
+                    for copy in routing.iter_mut().filter(|copy| copy.primary) {
+                        if !placement.primary_active(meta.uuid, copy.shard_id.as_u32()) {
+                            copy.node_id = None;
+                            copy.state = ShardState::Unassigned;
+                            copy.primary_term = PrimaryTerm::UNASSIGNED;
+                        }
+                    }
+                }
+                (routing, meta.allocation.clone())
             };
             indices.push(IndexView {
                 name: name.clone(),
@@ -285,16 +309,26 @@ fn implied_routing(
     shards: u32,
     replicas: u32,
     local: &NodeId,
+    primary_placed: &dyn Fn(u32) -> bool,
 ) -> Vec<ShardRouting> {
     let mut routing = Vec::with_capacity(shards as usize * (replicas as usize + 1));
     for shard in 0..shards {
+        let placed = primary_placed(shard);
         routing.push(ShardRouting {
             index_uuid: uuid,
             shard_id: ShardId::new(shard),
             primary: true,
-            node_id: Some(local.clone()),
-            state: ShardState::Started,
-            primary_term: PrimaryTerm::INITIAL,
+            node_id: placed.then(|| local.clone()),
+            state: if placed {
+                ShardState::Started
+            } else {
+                ShardState::Unassigned
+            },
+            primary_term: if placed {
+                PrimaryTerm::INITIAL
+            } else {
+                PrimaryTerm::UNASSIGNED
+            },
         });
         for _ in 0..replicas {
             routing.push(ShardRouting {

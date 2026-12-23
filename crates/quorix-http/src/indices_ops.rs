@@ -1398,7 +1398,7 @@ impl SingleNodeEngine {
                         .iter()
                         .map(|idx| {
                             let index = std::slice::from_ref(idx);
-                            let string_field = |f: &str| self.field_is_string(index, f);
+                            let string_field = |f: &str| self.field_kind(index, f);
                             crate::search_limits::check_expensive(&query, &string_field)
                                 .err()
                                 .map(|e| match QuorixError::query_creation_failed(e) {
@@ -1495,7 +1495,7 @@ impl SingleNodeEngine {
         let mut query = parse_query_dsl(query_dsl)?;
         if !self.allow_expensive_queries() {
             let index = std::slice::from_ref(&shard.name);
-            let string_field = |f: &str| self.field_is_string(index, f);
+            let string_field = |f: &str| self.field_kind(index, f);
             crate::search_limits::check_expensive(&query, &string_field)
                 .map_err(QuorixError::query_creation_failed)?;
             crate::search_limits::forbid_expensive_query_strings(&mut query);

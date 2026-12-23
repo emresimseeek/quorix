@@ -719,8 +719,11 @@ impl<F> CoreHttpHandler<F> {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
             let allow = param_bool(&params, "allow_no_indices", true)?;
             let resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
-            let parsed =
+            let mut parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
+            if parsed.request.timeout.is_none() && !params.contains_key("timeout") {
+                parsed.request.timeout = engine.default_search_timeout();
+            }
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
             let allow_partial = allow_partial_results(&engine, &params)?;
@@ -1717,7 +1720,7 @@ pub(crate) fn apply_index_limits(
         crate::search_limits::check_query(post_filter, &limits)?;
     }
     if !engine.allow_expensive_queries() {
-        let string_field = |field: &str| engine.field_is_string(indices, field);
+        let string_field = |field: &str| engine.field_kind(indices, field);
         crate::search_limits::check_expensive(&request.query, &string_field)
             .map_err(QuorixError::query_creation_failed)?;
         if let Some(post_filter) = &parsed.post_filter {
@@ -1727,9 +1730,18 @@ pub(crate) fn apply_index_limits(
         if let Some(aggs) = &parsed.aggs {
             crate::search_limits::check_expensive_aggs(aggs, &string_field)?;
         }
+        for clause in &request.rescore {
+            crate::search_limits::check_expensive(&clause.query, &string_field)
+                .map_err(QuorixError::query_creation_failed)?;
+        }
+        if !request.derived.is_empty() {
+            return Err(QuorixError::query_creation_failed(
+                crate::search_limits::expensive_derived(),
+            ));
+        }
         crate::search_limits::forbid_expensive_query_strings(&mut request.query);
     }
-    if request.timeout.is_none() {
+    if request.timeout.is_none() && !parsed.timeout_off {
         request.timeout = engine.default_search_timeout();
     }
     if let Some(aggs) = &parsed.aggs {
@@ -2621,6 +2633,22 @@ pub(crate) fn run_search(
             .map(|index| engine.shard_failure(index, err.clone()))
             .collect();
         return Err(crate::engine::failed_phase(total_indices, failures));
+    }
+    if !engine.allow_expensive_queries() {
+        let mut refused = Vec::new();
+        for index in &scope.indices {
+            let one = std::slice::from_ref(index);
+            let kind = |field: &str| engine.field_kind(one, field);
+            if let Some(err) = scope.filters_for(index).iter().find_map(|filter| {
+                let filter = quorix_query::parse_query_dsl(filter).ok()?;
+                crate::search_limits::check_expensive(&filter, &kind).err()
+            }) {
+                refused.push(engine.shard_failure(index, QuorixError::query_creation_failed(err)));
+            }
+        }
+        if !refused.is_empty() {
+            return Err(crate::engine::failed_phase(total_indices, refused));
+        }
     }
     // Every index checks the request alone; the ones that fail are left out.
     let (kept, mut failures) = check_indices(
