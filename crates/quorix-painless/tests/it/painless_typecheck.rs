@@ -608,7 +608,8 @@ fn all_eight_script_contexts_accept_valid_scripts() {
     let update = compile("ctx._source.likes += params.count;", ScriptContext::Update);
     assert_eq!(update.context, ScriptContext::Update);
     let update_op = compile("ctx.op = 'noop';", ScriptContext::Update);
-    assert_eq!(returned_expr(&update_op).ty, PainlessType::String);
+    // The update `ctx` is a plain map too, so its entries are `def`.
+    assert_eq!(returned_expr(&update_op).ty, PainlessType::Def);
 
     let ingest = compile("ctx._source.tags.add(params.tag);", ScriptContext::Ingest);
     assert_eq!(ingest.context, ScriptContext::Ingest);

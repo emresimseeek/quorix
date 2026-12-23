@@ -784,9 +784,14 @@ fn uncaught_thrown_exception_keeps_its_class_and_message() {
 #[test]
 fn ctx_accepts_any_key_and_null_in_update_scripts() {
     for source in [
-        "ctx.junk = 'stuff'; return 1;",
-        "ctx._version = null; return 1;",
+        "ctx.junk = 'stuff';",
+        "ctx._version = null;",
+        "ctx.junk = 'stuff'; return;",
     ] {
         compile_tier0(source, ScriptContext::Update).expect(source);
     }
+    // `UpdateScript.execute` is void, so a returned value does not compile.
+    let err = compile_tier0("ctx.junk = 'stuff'; return 1;", ScriptContext::Update)
+        .expect_err("an update script returns nothing");
+    assert_eq!(err.position, 20);
 }

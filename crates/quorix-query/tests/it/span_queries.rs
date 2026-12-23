@@ -431,15 +431,26 @@ fn span_near_nested_and_repeated_clauses() {
 }
 
 #[test]
-fn span_near_requires_clauses_and_slop() {
+fn span_near_requires_clauses_and_defaults_slop_to_zero() {
     assert!(matches!(
         parse_err(r#"{"span_near":{"clauses":[],"slop":1}}"#),
         QuorixError::Parsing { .. } | QuorixError::IllegalArgument { .. }
     ));
     assert!(matches!(
-        parse_err(&format!(r#"{{"span_near":{{"clauses":[{FOX}]}}}}"#)),
-        QuorixError::Parsing { .. }
+        parse_err(r#"{"span_near":{"slop":1}}"#),
+        QuorixError::Parsing { .. } | QuorixError::IllegalArgument { .. }
     ));
+
+    let seg = corpus();
+    let clauses = format!("{QUICK},{FOX}");
+    let without_slop = format!(r#"{{"span_near":{{"clauses":[{clauses}]}}}}"#);
+    // Only doc 5 has `quick fox` side by side; a larger slop also finds `quick brown fox`.
+    assert_eq!(docs(&seg, &without_slop), vec![5]);
+    assert_eq!(
+        run(&seg, &without_slop),
+        run(&seg, &near(&clauses, 0, true))
+    );
+    assert_eq!(docs(&seg, &near(&clauses, 1, true)), vec![0, 1, 2, 5]);
 }
 
 // ---------------------------------------------------------------------------
