@@ -144,7 +144,7 @@ pub async fn dispatch_cat_or_list_with_security(
         "cat.segments" => op_cat_segments(engine, ctx, &opts, sec).await,
         "cat.shards" => op_cat_shards(engine, ctx, &opts, sec).await,
         "cat.snapshots" => op_cat_snapshots(engine, ctx, &opts, sec).await,
-        "cat.tasks" => render_table(COLS_CAT_TASKS, Vec::new(), &opts, sec, None),
+        "cat.tasks" => op_cat_tasks(engine, ctx, &opts, sec),
         "cat.templates" => op_cat_templates(engine, ctx, &opts, sec).await,
         "cat.thread_pool" => cat_cluster::cat_thread_pool(engine, ctx, &opts, sec).await,
         "list.help" => op_list_help(&opts),
@@ -421,6 +421,73 @@ async fn op_cat_segments(
         })
         .collect();
     render_table(COLS_CAT_SEGMENTS, rows, opts, sec, Some("index"))
+}
+
+fn op_cat_tasks(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let local = engine.local_node();
+    let host = crate::cluster_view::host_of(&local.data_addr).to_owned();
+    let port = match local.data_addr.rsplit(':').next() {
+        Some(p) if !p.is_empty() => p.to_owned(),
+        _ => "-".to_owned(),
+    };
+    let detailed = ctx
+        .query
+        .extra
+        .get("detailed")
+        .is_some_and(|v| v.is_empty() || v == "true");
+    let rows = crate::tasks_api::current_tasks(ctx)?
+        .into_iter()
+        .map(|task| {
+            let start = task.start_time_in_millis;
+            row_of(
+                COLS_CAT_TASKS,
+                vec![
+                    ("id", task.id.to_string()),
+                    ("action", task.action.clone()),
+                    ("task_id", task.task_id()),
+                    ("parent_task_id", task.parent_task_id.clone().unwrap_or_else(|| "-".to_owned())),
+                    ("type", task.task_type.clone()),
+                    ("start_time", start.to_string()),
+                    ("timestamp", format_hms_utc(start / 1_000)),
+                    ("running_time_ns", task.running_time_in_nanos.to_string()),
+                    (
+                        "running_time",
+                        crate::cat_list::format_time_nanos(task.running_time_in_nanos, opts.time),
+                    ),
+                    ("node_id", local.id.as_str().to_owned()),
+                    ("ip", host.clone()),
+                    ("port", port.clone()),
+                    ("node", local.name.clone()),
+                    ("version", local.version.clone()),
+                    (
+                        "x_opaque_id",
+                        task.headers.get("X-Opaque-Id").cloned().unwrap_or_else(|| "-".to_owned()),
+                    ),
+                    (
+                        "description",
+                        if detailed { task.description.clone().unwrap_or_default() } else { String::new() },
+                    ),
+                    ("resource_stats", String::new()),
+                ],
+            )
+        })
+        .collect();
+    let mut opts = opts.clone();
+    if detailed && opts.headers.is_none() {
+        let mut names: Vec<String> = COLS_CAT_TASKS
+            .iter()
+            .filter(|c| c.default_visible)
+            .map(|c| c.name.to_owned())
+            .collect();
+        names.push("description".to_owned());
+        opts.headers = Some(names);
+    }
+    render_table(COLS_CAT_TASKS, rows, &opts, sec, None)
 }
 
 async fn op_cat_snapshots(

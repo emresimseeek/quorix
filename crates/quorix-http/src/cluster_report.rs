@@ -189,6 +189,20 @@ pub(crate) async fn gather_copy_sizes(
 
 // ----- _cat rows ----------------------------------------------------------------------------
 
+/// Milliseconds since the epoch.
+pub(crate) fn now_millis() -> u64 {
+    #[cfg(miri)]
+    {
+        1_700_000_000_000
+    }
+    #[cfg(not(miri))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
 /// Index uuid as OpenSearch prints it: 22 characters of URL-safe base64 without padding.
 pub(crate) fn uuid_base64(uuid: &quorix_common::IndexUuid) -> String {
     const ALPHABET: &[u8; 64] =

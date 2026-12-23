@@ -627,6 +627,11 @@ async fn op_recovery(
         .extra
         .get("active_only")
         .is_some_and(|v| v.is_empty() || v == "true");
+    let detailed = ctx
+        .query
+        .extra
+        .get("detailed")
+        .is_some_and(|v| v.is_empty() || v == "true");
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     let mut first_index = true;
@@ -656,10 +661,17 @@ async fn op_recovery(
             let peer = !routing.primary && primary_node.is_some();
             body.extend_from_slice(b"{\"id\":");
             write_u64(&mut body, u64::from(routing.shard_id.as_u32()));
+            let closed = engine
+                .metadata_store()
+                .current_state()
+                .index_by_name(&info.index)
+                .is_some_and(|m| crate::indices_ops::is_index_closed(m));
             body.extend_from_slice(if peer {
                 b",\"type\":\"PEER\""
-            } else {
+            } else if closed {
                 b",\"type\":\"EXISTING_STORE\""
+            } else {
+                b",\"type\":\"EMPTY_STORE\""
             });
             body.extend_from_slice(if done {
                 b",\"stage\":\"DONE\""
@@ -668,7 +680,12 @@ async fn op_recovery(
             });
             body.extend_from_slice(b",\"primary\":");
             write_bool(&mut body, routing.primary);
-            body.extend_from_slice(b",\"start_time_in_millis\":0,\"stop_time_in_millis\":0,\"total_time_in_millis\":0,\"source\":");
+            let now = crate::cluster_report::now_millis();
+            body.extend_from_slice(b",\"start_time_in_millis\":");
+            write_u64(&mut body, now);
+            body.extend_from_slice(b",\"stop_time_in_millis\":");
+            write_u64(&mut body, now);
+            body.extend_from_slice(b",\"total_time_in_millis\":0,\"source\":");
             match primary_node.filter(|_| peer) {
                 Some(source) => write_recovery_node(&mut body, source),
                 None => body.extend_from_slice(b"{}"),
@@ -688,7 +705,11 @@ async fn op_recovery(
             write_u64(&mut body, recovered);
             body.extend_from_slice(b",\"recovered_from_snapshot_in_bytes\":0,\"percent\":");
             write_json_str(&mut body, percent);
-            body.extend_from_slice(b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}");
+            body.extend_from_slice(b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"");
+            if detailed {
+                body.extend_from_slice(b",\"details\":[]");
+            }
+            body.extend_from_slice(b"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}");
         }
         if body.is_empty() && active_only {
             continue;
@@ -706,14 +727,39 @@ async fn op_recovery(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+/// Lucene's name of the segment with this generation: `_` and the number in base 36.
+fn segment_name(generation: u64) -> String {
+    let mut digits = Vec::new();
+    let mut n = generation;
+    loop {
+        digits.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    digits.push('_');
+    digits.iter().rev().collect()
+}
+
 async fn op_segments(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
+    let flag = |key: &str, default: bool| {
+        ctx.query
+            .extra
+            .get(key)
+            .map_or(default, |v| v.is_empty() || v == "true")
+    };
+    let (ignore_unavailable, allow_no_indices) =
+        (flag("ignore_unavailable", false), flag("allow_no_indices", true));
     let eng = Arc::clone(engine);
     let infos = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        let targets = eng
+            .resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)?
+            .indices;
         eng.segments_info(&targets)
     })
     .await?;
@@ -747,7 +793,7 @@ async fn op_segments(
             if si > 0 {
                 out.push(b',');
             }
-            write_key(&mut out, &seg.name);
+            write_key(&mut out, &segment_name(si as u64));
             out.extend_from_slice(b"{\"generation\":");
             write_u64(&mut out, si as u64);
             out.extend_from_slice(b",\"num_docs\":");
@@ -779,8 +825,20 @@ async fn op_shard_stores(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
+    let flag = |key: &str, default: bool| {
+        ctx.query
+            .extra
+            .get(key)
+            .map_or(default, |v| v.is_empty() || v == "true")
+    };
+    let (ignore_unavailable, allow_no_indices) =
+        (flag("ignore_unavailable", false), flag("allow_no_indices", true));
     let eng = Arc::clone(engine);
-    let names = blocking(move || eng.resolve_indices(expr.as_deref(), false, true)).await?;
+    let names = blocking(move || {
+        eng.resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)
+            .map(|t| t.indices)
+    })
+    .await?;
     let view = crate::cluster_view::ClusterView::of(engine);
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(b"{\"indices\":{");

@@ -500,6 +500,7 @@ impl Default for NodeConfig {
                 "cluster_manager".to_owned(),
                 "data".to_owned(),
                 "ingest".to_owned(),
+                "remote_cluster_client".to_owned(),
             ],
             network_host: DEFAULT_NETWORK_HOST.to_owned(),
             http_port: DEFAULT_HTTP_PORT,
@@ -1804,7 +1805,10 @@ mod tests {
         let cfg = NodeConfig::from_yaml_str(yaml, &[]).expect("parse quorix.yml.example");
         assert_eq!(cfg.cluster_name, "quorix-cluster");
         assert_eq!(cfg.node_name, "quorix-node-1");
-        assert_eq!(cfg.node_roles, vec!["cluster_manager", "data", "ingest"]);
+        assert_eq!(
+            cfg.node_roles,
+            vec!["cluster_manager", "data", "ingest", "remote_cluster_client"]
+        );
         assert_eq!(cfg.memory_profile, MemoryProfile::Balanced);
         assert_eq!(cfg.http_port, 9200);
         assert_eq!(cfg.transport_port, 9300);

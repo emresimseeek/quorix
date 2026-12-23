@@ -160,10 +160,39 @@ fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
     }
 }
 
-/// `GET /_tasks`.
-pub(crate) fn list(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+/// Ids of the requests that list tasks; they show up in their own listing while they run.
+static LISTING_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+
+/// The task a listing request is itself.
+fn listing_task(ctx: &HttpRequestContext, detailed: bool) -> TaskInfo {
+    let mut headers = BTreeMap::new();
+    if let Some(opaque) = ctx
+        .headers
+        .get("x-opaque-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        headers.insert("X-Opaque-Id".to_owned(), opaque.to_owned());
+    }
+    TaskInfo {
+        node: node_id().to_owned(),
+        id: LISTING_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        task_type: "transport".to_owned(),
+        action: "cluster:monitor/tasks/lists".to_owned(),
+        description: detailed.then(String::new),
+        start_time_in_millis: crate::cluster_report::now_millis(),
+        running_time_in_nanos: 1_000,
+        cancellable: false,
+        cancelled: false,
+        parent_task_id: None,
+        headers,
+        status: None,
+        children: Vec::new(),
+    }
+}
+
+/// The running tasks the request may see, including the listing request itself.
+pub(crate) fn current_tasks(ctx: &HttpRequestContext) -> QuorixResult<Vec<TaskInfo>> {
     let params = &ctx.query.extra;
-    let group = group_by(params)?;
     let request = ListTasksRequest {
         nodes: csv(params, "nodes"),
         actions: csv(params, "actions"),
@@ -175,11 +204,52 @@ pub(crate) fn list(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         group_by: TaskGroupBy::None,
     };
     let listing = registry().list_tasks(&request, &ctx.security_context)?;
-    let infos: Vec<TaskInfo> = listing
+    let mut infos: Vec<TaskInfo> = listing
         .tasks
         .map(|tasks| tasks.into_values().collect())
         .unwrap_or_default();
-    Ok(render(&infos, group))
+    let me = listing_task(ctx, request.detailed);
+    let wanted = request.actions.is_empty()
+        || request
+            .actions
+            .iter()
+            .any(|pattern| quorix_common::wildcard_match(pattern, &me.action));
+    if wanted && request.parent_task_id.is_none() {
+        infos.push(me);
+    }
+    Ok(infos)
+}
+
+/// `GET /_tasks`.
+pub(crate) fn list(ctx: &HttpRequestContext) -> QuorixResult<Value> {
+    let params = &ctx.query.extra;
+    let group = group_by(params)?;
+    let detailed = param_bool(params, "detailed", false)?;
+    let infos = current_tasks(ctx)?;
+    let mut value = render(&infos, group);
+    if detailed {
+        add_resource_stats(&mut value);
+    }
+    Ok(value)
+}
+
+/// Adds `resource_stats` to every task object of a listing.
+fn add_resource_stats(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("action") && map.contains_key("running_time_in_nanos") {
+                map.insert(
+                    "resource_stats".to_owned(),
+                    json!({ "total": { "cpu_time_in_nanos": 0, "memory_in_bytes": 0 } }),
+                );
+            }
+            for child in map.values_mut() {
+                add_resource_stats(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(add_resource_stats),
+        _ => {}
+    }
 }
 
 fn finished_json(task: &crate::by_query::FinishedTask) -> Value {

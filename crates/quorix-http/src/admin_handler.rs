@@ -1532,7 +1532,11 @@ impl<F> AdminHttpHandler<F> {
         out.extend_from_slice(b",\"transient\":");
         write_settings_map(&mut out, &settings.transient, flat_settings);
         if include_defaults {
-            let defaults = crate::cluster_settings::defaults(&settings, &self.info.cluster_name);
+            let defaults = crate::cluster_settings::defaults(
+                &settings,
+                &self.info.cluster_name,
+                &self.engine.local_node().attributes,
+            );
             if !defaults.is_empty() {
                 out.extend_from_slice(b",\"defaults\":");
                 write_settings_map(&mut out, &defaults, flat_settings);
@@ -1706,7 +1710,18 @@ impl<F> AdminHttpHandler<F> {
             write_u64(&mut out, *count);
             out.push(b'}');
         }
-        out.extend_from_slice(b"]},\"jvm\":null}}");
+        let answered = answers.entries.len() as u64;
+        out.extend_from_slice(b"]},\"jvm\":null,\"network_types\":{\"transport_types\":{\"netty4\":");
+        write_u64(&mut out, answered);
+        out.extend_from_slice(b"},\"http_types\":{\"netty4\":");
+        write_u64(&mut out, answered);
+        out.extend_from_slice(b"}},\"discovery_types\":{");
+        write_json_str(&mut out, if answered > 1 { "zen" } else { "single-node" });
+        out.push(b':');
+        write_u64(&mut out, answered);
+        out.extend_from_slice(b"},\"packaging_types\":[{\"type\":\"tar\",\"count\":");
+        write_u64(&mut out, answered);
+        out.extend_from_slice(b"}]}}");
         Ok(ok_json(StatusCode::OK, out))
     }
 
@@ -1749,6 +1764,13 @@ impl<F> AdminHttpHandler<F> {
         };
 
         let metrics = parse_metric_filter(metric_filter);
+        let flag = |key: &str| {
+            ctx.query
+                .extra
+                .get(key)
+                .is_some_and(|v| v.is_empty() || v == "true")
+        };
+        let (human, flat) = (ctx.query.human, flag("flat_settings"));
         let view = crate::cluster_view::ClusterView::of(&self.engine);
         let nodes = view.resolve_nodes(node_filter);
         let remote_path = match metric_filter {
@@ -1762,7 +1784,7 @@ impl<F> AdminHttpHandler<F> {
             &nodes,
             &remote_path,
             true,
-            |node| self.node_info_json(node, metrics.as_ref()),
+            |node| self.node_info_json(node, metrics.as_ref(), human, flat),
         )
         .await;
         let mut out = Vec::with_capacity(512);
@@ -1774,6 +1796,8 @@ impl<F> AdminHttpHandler<F> {
         &self,
         node: &quorix_common::ClusterNode,
         metrics: Option<&BTreeSet<String>>,
+        human: bool,
+        flat: bool,
     ) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
         out.push(b'{');
@@ -1785,13 +1809,53 @@ impl<F> AdminHttpHandler<F> {
         out.extend_from_slice(b",\"build_type\":");
         write_json_str(&mut out, OPENSEARCH_BUILD_TYPE);
         crate::nodes_report::write_roles(&mut out, node);
+        let buffer = crate::host_stats::total_memory() / 10;
+        if human {
+            out.extend_from_slice(b",\"total_indexing_buffer\":");
+            write_json_str(&mut out, &crate::cat_list::format_bytes(buffer, None));
+        }
+        out.extend_from_slice(b",\"total_indexing_buffer_in_bytes\":");
+        write_u64(&mut out, buffer);
 
         if want_metric(metrics, "settings") {
-            out.extend_from_slice(b",\"settings\":{\"cluster\":{\"name\":");
-            write_json_str(&mut out, &self.info.cluster_name);
-            out.extend_from_slice(b"},\"node\":{\"name\":");
-            write_json_str(&mut out, &node.name);
-            out.extend_from_slice(b"}}");
+            if flat {
+                out.extend_from_slice(b",\"settings\":{\"client.type\":\"node\",\"cluster.name\":");
+                write_json_str(&mut out, &self.info.cluster_name);
+                out.extend_from_slice(b",\"node.name\":");
+                write_json_str(&mut out, &node.name);
+                out.push(b'}');
+            } else {
+                out.extend_from_slice(b",\"settings\":{\"client\":{\"type\":\"node\"},\"cluster\":{\"name\":");
+                write_json_str(&mut out, &self.info.cluster_name);
+                out.extend_from_slice(b"},\"node\":{\"name\":");
+                write_json_str(&mut out, &node.name);
+                out.extend_from_slice(b"}}");
+            }
+        }
+        if want_metric(metrics, "transport") {
+            out.extend_from_slice(b",\"transport\":{\"bound_address\":[");
+            write_json_str(&mut out, &node.data_addr);
+            out.extend_from_slice(b"],\"publish_address\":");
+            write_json_str(&mut out, &node.data_addr);
+            out.extend_from_slice(b",\"profiles\":{}}");
+        }
+        if want_metric(metrics, "aggregations") {
+            out.extend_from_slice(b",\"aggregations\":{");
+            for (i, (name, types)) in crate::node_aggregations::AGGREGATIONS.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_key(&mut out, name);
+                out.extend_from_slice(b"{\"types\":[");
+                for (j, ty) in types.iter().enumerate() {
+                    if j > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str(&mut out, ty);
+                }
+                out.extend_from_slice(b"]}");
+            }
+            out.push(b'}');
         }
         if want_metric(metrics, "os") {
             let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -1863,6 +1927,11 @@ impl<F> AdminHttpHandler<F> {
                 out.push(b'}');
             }
             out.push(b']');
+            out.extend_from_slice(b",\"modules\":[{\"name\":\"transport-netty4\",\"version\":");
+            write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
+            out.extend_from_slice(b",\"opensearch_version\":");
+            write_json_str(&mut out, OPENSEARCH_COMPAT_VERSION);
+            out.extend_from_slice(b",\"description\":\"Netty 4 based transport implementation\",\"classname\":\"org.opensearch.transport.Netty4Plugin\",\"extended_plugins\":[],\"has_native_controller\":false}]");
         }
         out.push(b'}');
         out

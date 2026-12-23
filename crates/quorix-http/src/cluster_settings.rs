@@ -566,8 +566,18 @@ pub struct SettingsUpdate {
 }
 
 /// The settings with the defaults of OpenSearch that are not set, as `key -> JSON value`.
-pub(crate) fn defaults(settings: &ClusterSettings, cluster_name: &str) -> BTreeMap<String, String> {
+pub(crate) fn defaults(
+    settings: &ClusterSettings,
+    cluster_name: &str,
+    node_attributes: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    for (name, value) in node_attributes {
+        out.insert(
+            format!("node.attr.{name}"),
+            serde_json::Value::String(value.clone()).to_string(),
+        );
+    }
     for spec in table::SPECS {
         if matches!(spec.kind, Kind::Group | Kind::Affix) {
             continue;
@@ -593,6 +603,65 @@ pub(crate) fn defaults(settings: &ClusterSettings, cluster_name: &str) -> BTreeM
         );
     }
     out
+}
+
+/// One setting as `_cluster/settings/_describe` lists it.
+pub(crate) struct Described {
+    pub key: String,
+    pub dynamic: bool,
+    pub default: Option<&'static str>,
+}
+
+/// The registered settings that `selectors` (a comma separated list of keys or `prefix.*`)
+/// name. Keys that no setting has are left out; any other wildcard is refused.
+pub(crate) fn describe(selectors: &str) -> QuorixResult<Vec<Described>> {
+    let mut out: BTreeMap<String, Described> = BTreeMap::new();
+    for raw in selectors.split(',') {
+        let selector = raw.trim();
+        if selector.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = selector.strip_suffix('*') {
+            if prefix.is_empty()
+                || !prefix.ends_with('.')
+                || prefix.contains(['*', '?'])
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "wildcard [{selector}] is not supported; only a trailing '.*' prefix is allowed"
+                    ),
+                });
+            }
+            for spec in table::SPECS {
+                if spec.key.starts_with(prefix) && !spec.key.contains('*') {
+                    out.insert(
+                        spec.key.to_owned(),
+                        Described {
+                            key: spec.key.to_owned(),
+                            dynamic: spec.dynamic,
+                            default: spec.default,
+                        },
+                    );
+                }
+            }
+        } else if selector.contains(['*', '?']) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "wildcard [{selector}] is not supported; only a trailing '.*' prefix is allowed"
+                ),
+            });
+        } else if let Some(Known::Core(spec)) = lookup(selector) {
+            out.insert(
+                selector.to_owned(),
+                Described {
+                    key: selector.to_owned(),
+                    dynamic: spec.dynamic,
+                    default: spec.default,
+                },
+            );
+        }
+    }
+    Ok(out.into_values().collect())
 }
 
 /// The persistent settings of a stored document as this version reads them: entries that are

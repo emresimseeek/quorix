@@ -605,7 +605,7 @@ pub const COLS_CAT_TASKS: &[ColumnDef] = &[
     col("node", &["n"], "node name", true, false),
     col("version", &["v"], "es version", false, false),
     col("x_opaque_id", &["x"], "X-Opaque-ID header", false, false),
-    col("description", &["desc"], "task action", true, false),
+    col("description", &["desc"], "task action", false, false),
     col("resource_stats", &[], "resource consumption info of the task", false, false),
 ];
 

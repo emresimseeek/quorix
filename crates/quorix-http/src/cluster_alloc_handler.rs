@@ -4,21 +4,17 @@
 //! Uses streaming `parse_document_dedup` SAX parsing and `json_out` writers with zero JSON DOM
 //! allocations.
 
-use std::fmt::Write as _;
 
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
-use quorix_cluster::{
-    AllocationExplanation, AllocationFilter, NodeAllocationInfo, RerouteCommand,
-    ShardAllocationState, ShardPlacement,
-};
-use quorix_common::{QuorixError, QuorixResult, ShardState};
+use quorix_cluster::RerouteCommand;
+use quorix_common::{QuorixError, QuorixResult};
 
 use crate::cluster_view::ClusterView;
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
-use crate::json_out::{write_bool, write_i64, write_json_str, write_key, write_u64};
+use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
 use crate::params::percent_decode_query_component;
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext};
@@ -98,55 +94,6 @@ fn arena_bool(obj: &DedupObject<'_>, key: &str) -> Option<bool> {
     }
 }
 
-/// Nodes and copies as the cluster state holds them.
-fn snapshot_of_cluster(
-    engine: &SingleNodeEngine,
-    view: &ClusterView,
-) -> (Vec<NodeAllocationInfo>, Vec<ShardPlacement>) {
-    let stats = engine.node_stats();
-    let total = 100u64 * 1024 * 1024 * 1024;
-    let nodes = view
-        .nodes()
-        .iter()
-        .map(|node| {
-            let used = if node.id == view.local.id {
-                stats.store_size_bytes.min(total)
-            } else {
-                0
-            };
-            NodeAllocationInfo {
-                node_id: node.id.clone(),
-                name: node.name.clone(),
-                attributes: node.attributes.clone(),
-                disk_usage_ratio: used as f64 / total as f64,
-                total_disk_bytes: total,
-                free_disk_bytes: total - used,
-                is_data_node: node.is_data(),
-            }
-        })
-        .collect();
-    let mut placements = Vec::new();
-    for index in view.indices() {
-        for routing in &index.routing {
-            let Some(node) = &routing.node_id else {
-                continue;
-            };
-            placements.push(ShardPlacement {
-                index: index.name.clone(),
-                shard_id: routing.shard_id.as_u32(),
-                primary: routing.primary,
-                node_id: node.clone(),
-                state: match routing.state {
-                    ShardState::Started => ShardAllocationState::Started,
-                    ShardState::Initializing => ShardAllocationState::Initializing,
-                    ShardState::Relocating => ShardAllocationState::Relocating,
-                    ShardState::Unassigned => ShardAllocationState::Unassigned,
-                },
-            });
-        }
-    }
-    (nodes, placements)
-}
 
 fn op_list_dangling(engine: &SingleNodeEngine) -> QuorixResult<Resp> {
     let list = engine.dangling_indices().list_dangling();
@@ -208,54 +155,121 @@ fn op_delete_dangling(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
     Ok(ok_json(StatusCode::OK, b"{\"acknowledged\":true}".to_vec()))
 }
 
+/// `2026-12-23T04:00:00.000Z` for a time in milliseconds since the epoch.
+fn iso_utc(ms: u64) -> String {
+    let days = i64::try_from(ms / 86_400_000).unwrap_or(0);
+    let day_ms = ms % 86_400_000;
+    // Civil date from days since 1970-01-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        day_ms / 3_600_000,
+        day_ms % 3_600_000 / 60_000,
+        day_ms % 60_000 / 1_000,
+        day_ms % 1_000
+    )
+}
+
 fn op_allocation_explain(
     engine: &SingleNodeEngine,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let view = ClusterView::of(engine);
-    let (nodes, placements) = snapshot_of_cluster(engine, &view);
-
-    // Without a request body the first copy that has no node is explained, else the first copy.
-    let unassigned = view.indices().iter().find_map(|index| {
-        index
-            .routing
-            .iter()
-            .find(|r| r.node_id.is_none())
-            .map(|r| (index.name.clone(), r.shard_id.as_u32(), r.primary))
-    });
-    let (mut index, mut shard, mut primary) = unassigned
-        .or_else(|| {
-            placements
-                .first()
-                .map(|p| (p.index.clone(), p.shard_id, p.primary))
-        })
-        .unwrap_or_else(|| ("default".to_owned(), 0, true));
-
+    let mut target: Option<(String, u32, bool)> = None;
     if !ctx.body.is_empty() {
         let mut pool = DocArenaPool::new();
         let parsed = parse_document_dedup(ctx.body.as_ref(), &mut pool)?;
-        if let Some(s) = arena_str(&parsed.root, "index") {
-            index = s.to_owned();
-        }
-        if let Some(sh) = arena_u32(&parsed.root, "shard") {
-            shard = sh;
-        }
-        if let Some(p) = arena_bool(&parsed.root, "primary") {
-            primary = p;
+        if let Some(index) = arena_str(&parsed.root, "index") {
+            target = Some((
+                index.to_owned(),
+                arena_u32(&parsed.root, "shard").unwrap_or(0),
+                arena_bool(&parsed.root, "primary").unwrap_or(true),
+            ));
         }
     }
-
-    let explanation = engine.shard_allocator().explain_allocation(
-        &index,
-        shard,
-        primary,
-        &nodes,
-        &placements,
-        &AllocationFilter::default(),
-    );
+    let (index_name, shard, primary) = match target {
+        Some(t) => t,
+        None => view
+            .indices()
+            .iter()
+            .find_map(|index| {
+                index
+                    .routing
+                    .iter()
+                    .find(|r| r.node_id.is_none())
+                    .map(|r| (index.name.clone(), r.shard_id.as_u32(), r.primary))
+            })
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: "unable to find any unassigned shards to explain".to_owned(),
+            })?,
+    };
+    let index = view.index(&index_name).ok_or_else(|| QuorixError::IllegalArgument {
+        reason: format!("unable to find the index [{index_name}] to explain"),
+    })?;
+    let routing = index
+        .routing
+        .iter()
+        .find(|r| r.shard_id.as_u32() == shard && r.primary == primary)
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!(
+                "unable to find the {} copy of shard [{shard}] of index [{index_name}] to explain",
+                if primary { "primary" } else { "replica" }
+            ),
+        })?;
+    let include_disk = query_bool(ctx.uri.query(), "include_disk_info", false);
 
     let mut out = Vec::with_capacity(512);
-    write_explanation_json(&mut out, &explanation);
+    out.extend_from_slice(b"{\"index\":");
+    write_json_str(&mut out, &index_name);
+    out.extend_from_slice(b",\"shard\":");
+    write_u64(&mut out, u64::from(shard));
+    out.extend_from_slice(b",\"primary\":");
+    write_bool(&mut out, primary);
+    match routing.node_id.as_ref().and_then(|id| view.node(id)) {
+        Some(node) => {
+            out.extend_from_slice(b",\"current_state\":\"started\",\"current_node\":{\"id\":");
+            write_json_str(&mut out, node.id.as_str());
+            out.extend_from_slice(b",\"name\":");
+            write_json_str(&mut out, &node.name);
+            out.extend_from_slice(b",\"transport_address\":");
+            write_json_str(&mut out, &node.data_addr);
+            out.extend_from_slice(b",\"weight_ranking\":1}");
+            if include_disk {
+                out.extend_from_slice(b",\"cluster_info\":{\"nodes\":{},\"shard_sizes\":{}}");
+            }
+            out.extend_from_slice(b",\"can_remain_on_current_node\":\"yes\",\"can_rebalance_cluster\":\"yes\",\"can_rebalance_to_other_node\":\"no\",\"rebalance_explanation\":\"Rebalancing is not needed: the copy is on the only node that may hold it\"}");
+        }
+        None => {
+            out.extend_from_slice(b",\"current_state\":\"unassigned\",\"unassigned_info\":{\"reason\":\"INDEX_CREATED\",\"at\":");
+            write_json_str(&mut out, &iso_utc(crate::cluster_report::now_millis()));
+            out.extend_from_slice(b",\"last_allocation_status\":\"no_attempt\"}");
+            if include_disk {
+                out.extend_from_slice(b",\"cluster_info\":{\"nodes\":{},\"shard_sizes\":{}}");
+            }
+            out.extend_from_slice(b",\"can_allocate\":\"no\",\"allocate_explanation\":\"Cannot allocate because allocation is not permitted to any of the nodes: a node holds one copy of a shard\",\"node_allocation_decisions\":[");
+            for (i, node) in view.nodes().iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"node_id\":");
+                write_json_str(&mut out, node.id.as_str());
+                out.extend_from_slice(b",\"node_name\":");
+                write_json_str(&mut out, &node.name);
+                out.extend_from_slice(b",\"transport_address\":");
+                write_json_str(&mut out, &node.data_addr);
+                out.extend_from_slice(b",\"node_decision\":\"no\"}");
+            }
+            out.extend_from_slice(b"]}");
+        }
+    }
     Ok(ok_json(StatusCode::OK, out))
 }
 
@@ -287,26 +301,57 @@ fn op_reroute(
     // Copies are placed by the cluster from `number_of_replicas`; a command cannot move them.
     let view = ClusterView::of(engine);
     let mut out = Vec::with_capacity(512);
+    let metrics: Option<Vec<String>> = ctx.query.extra.get("metric").map(|raw| {
+        raw.split(',')
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .collect()
+    });
+    // Without `metric` everything but the metadata is returned, as OpenSearch does.
+    let want = |name: &str| match &metrics {
+        None => name != "metadata",
+        Some(list) => list.iter().any(|m| m == "_all" || m == name),
+    };
     out.extend_from_slice(b"{\"acknowledged\":true,\"state\":{\"cluster_uuid\":");
     write_json_str(&mut out, &info.cluster_uuid);
     out.extend_from_slice(b",\"version\":");
     write_u64(&mut out, view.state.state_version);
     out.extend_from_slice(b",\"state_uuid\":");
     write_json_str(&mut out, &info.cluster_uuid);
-    out.extend_from_slice(b",\"master_node\":");
-    match view.manager_node() {
-        Some(node) => write_json_str(&mut out, node.id.as_str()),
+    let manager = |out: &mut Vec<u8>| match view.manager_node() {
+        Some(node) => write_json_str(out, node.id.as_str()),
         None => out.extend_from_slice(b"null"),
+    };
+    if want("master_node") {
+        out.extend_from_slice(b",\"master_node\":");
+        manager(&mut out);
     }
-    out.push(b',');
-    crate::cluster_report::write_blocks(&mut out, &view);
-    out.push(b',');
-    crate::cluster_report::write_state_nodes(&mut out, &view);
+    if want("cluster_manager_node") {
+        out.extend_from_slice(b",\"cluster_manager_node\":");
+        manager(&mut out);
+    }
+    if want("blocks") {
+        out.push(b',');
+        crate::cluster_report::write_blocks(&mut out, &view);
+    }
+    if want("nodes") {
+        out.push(b',');
+        crate::cluster_report::write_state_nodes(&mut out, &view);
+    }
+    if want("metadata") {
+        out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
+        write_json_str(&mut out, &info.cluster_uuid);
+        out.extend_from_slice(b",\"templates\":{},\"indices\":{}}");
+    }
     let indices = view.select(None);
-    out.push(b',');
-    crate::cluster_report::write_routing_table(&mut out, &indices);
-    out.push(b',');
-    crate::cluster_report::write_routing_nodes(&mut out, &view, &indices);
+    if want("routing_table") {
+        out.push(b',');
+        crate::cluster_report::write_routing_table(&mut out, &indices);
+    }
+    if want("routing_nodes") {
+        out.push(b',');
+        crate::cluster_report::write_routing_nodes(&mut out, &view, &indices);
+    }
     out.push(b'}');
     if explain {
         out.extend_from_slice(b",\"explanations\":[");
@@ -324,25 +369,60 @@ fn op_reroute(
 }
 
 fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
-    let (name, index, shard, nodes): (&str, &str, u32, Vec<&str>) = match command {
+    let (name, index, shard, params): (&str, &str, u32, Vec<(&str, String)>) = match command {
         RerouteCommand::Move {
             index,
             shard,
             from_node,
             to_node,
-        } => ("move", index, *shard, vec![from_node, to_node]),
+        } => (
+            "move",
+            index,
+            *shard,
+            vec![("from_node", from_node.clone()), ("to_node", to_node.clone())],
+        ),
         RerouteCommand::Cancel {
-            index, shard, node, ..
-        } => ("cancel", index, *shard, vec![node]),
+            index,
+            shard,
+            node,
+            allow_primary,
+        } => (
+            "cancel",
+            index,
+            *shard,
+            vec![("node", node.clone()), ("allow_primary", allow_primary.to_string())],
+        ),
         RerouteCommand::AllocateReplica { index, shard, node } => {
-            ("allocate_replica", index, *shard, vec![node])
+            ("allocate_replica", index, *shard, vec![("node", node.clone())])
         }
         RerouteCommand::AllocateStalePrimary {
-            index, shard, node, ..
-        } => ("allocate_stale_primary", index, *shard, vec![node]),
+            index,
+            shard,
+            node,
+            accept_data_loss,
+        } => (
+            "allocate_stale_primary",
+            index,
+            *shard,
+            vec![
+                ("node", node.clone()),
+                ("accept_data_loss", accept_data_loss.to_string()),
+            ],
+        ),
         RerouteCommand::AllocateEmptyPrimary {
-            index, shard, node, ..
-        } => ("allocate_empty_primary", index, *shard, vec![node]),
+            index,
+            shard,
+            node,
+            accept_data_loss,
+        } => (
+            "allocate_empty_primary",
+            index,
+            *shard,
+            vec![
+                ("node", node.clone()),
+                ("accept_data_loss", accept_data_loss.to_string()),
+            ],
+        ),
     };
     out.extend_from_slice(b"{\"command\":");
     write_json_str(out, name);
@@ -350,14 +430,18 @@ fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
     write_json_str(out, index);
     out.extend_from_slice(b",\"shard\":");
     write_u64(out, u64::from(shard));
-    out.extend_from_slice(b",\"nodes\":[");
-    for (i, node) in nodes.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
+    for (key, value) in &params {
+        out.push(b',');
+        write_key(out, key);
+        if matches!(*key, "allow_primary" | "accept_data_loss") {
+            out.extend_from_slice(value.as_bytes());
+        } else {
+            write_json_str(out, value);
         }
-        write_json_str(out, node);
     }
-    out.extend_from_slice(b"]},\"decisions\":[{\"decider\":\"placement\",\"decision\":\"NO\",\"explanation\":\"copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of moving copies\"}]}");
+    out.extend_from_slice(b"},\"decisions\":[{\"decider\":");
+    write_json_str(out, &format!("{name}_allocation_command"));
+    out.extend_from_slice(b",\"decision\":\"NO\",\"explanation\":\"copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of moving copies\"}]}");
 }
 
 fn parse_reroute_command(cmd_obj: &DedupObject<'_>) -> QuorixResult<RerouteCommand> {
@@ -419,77 +503,3 @@ fn required_u32(obj: &DedupObject<'_>, key: &str, cmd: &str) -> QuorixResult<u32
     })
 }
 
-fn write_explanation_json(out: &mut Vec<u8>, ex: &AllocationExplanation) {
-    out.push(b'{');
-    write_key(out, "index");
-    write_json_str(out, &ex.index);
-    out.push(b',');
-    write_key(out, "shard");
-    write_u64(out, u64::from(ex.shard));
-    out.push(b',');
-    write_key(out, "primary");
-    write_bool(out, ex.primary);
-    out.push(b',');
-    write_key(out, "current_state");
-    write_json_str(out, &ex.current_state);
-    if let Some(info) = &ex.unassigned_info {
-        out.push(b',');
-        write_key(out, "unassigned_info");
-        write_json_str(out, info);
-    }
-    out.push(b',');
-    write_key(out, "can_allocate");
-    write_json_str(out, &ex.can_allocate);
-    out.push(b',');
-    write_key(out, "allocate_explanation");
-    write_json_str(out, &ex.allocate_explanation);
-    out.push(b',');
-    write_key(out, "node_allocation_decisions");
-    out.push(b'[');
-    for (i, nd) in ex.node_allocation_decisions.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        out.push(b'{');
-        write_key(out, "node_id");
-        write_json_str(out, &nd.node_id);
-        out.push(b',');
-        write_key(out, "node_name");
-        write_json_str(out, &nd.node_name);
-        out.push(b',');
-        write_key(out, "node_decision");
-        write_json_str(out, nd.node_decision.as_explain_str());
-        if let Some(rank) = nd.weight_ranking {
-            out.push(b',');
-            write_key(out, "weight_ranking");
-            write_i64(out, i64::from(rank));
-        }
-        if let Some(weight) = nd.balance_weight {
-            out.push(b',');
-            write_key(out, "balance_weight");
-            let mut buf = String::new();
-            let _ = write!(&mut buf, "{weight:.6}");
-            out.extend_from_slice(buf.as_bytes());
-        }
-        out.push(b',');
-        write_key(out, "deciders");
-        out.push(b'[');
-        for (j, dec) in nd.deciders.iter().enumerate() {
-            if j > 0 {
-                out.push(b',');
-            }
-            out.push(b'{');
-            write_key(out, "decider");
-            write_json_str(out, &dec.decider);
-            out.push(b',');
-            write_key(out, "decision");
-            write_json_str(out, dec.decision.as_explain_str());
-            out.push(b',');
-            write_key(out, "explanation");
-            write_json_str(out, &dec.explanation);
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"]}");
-    }
-    out.extend_from_slice(b"]}");
-}
