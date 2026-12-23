@@ -2972,7 +2972,20 @@ impl<'de> QueryParser<'de> {
                 Ok(())
             }
             "adjust_pure_negative" => {
-                adjust_pure_negative = this.parse_bool_value()?;
+                adjust_pure_negative = this.parse_bool_value().map_err(|err| match err {
+                    QuorixError::Parsing {
+                        reason, line, col, ..
+                    } if reason.starts_with("Failed to parse value [") => QuorixError::Parsing {
+                        reason: "[bool] failed to parse field [adjust_pure_negative]".to_owned(),
+                        line,
+                        col,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "illegal_argument_exception",
+                            reason,
+                        ))),
+                    },
+                    other => other,
+                })?;
                 Ok(())
             }
             "_name" => {
@@ -3790,6 +3803,18 @@ impl<'de> QueryParser<'de> {
     }
 
     fn parse_bool_literal(&mut self, what: &str) -> QuorixResult<bool> {
+        // A boolean written as the text `"true"` or `"false"` is accepted, like OpenSearch does.
+        if self.peek_ws() == Some(b'"') {
+            return match self.read_string()?.as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                    ),
+                }),
+            };
+        }
         match self.skip_ws() {
             Some(b't') => {
                 self.parse_literal_after_first(b"true")?;

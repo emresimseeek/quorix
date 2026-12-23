@@ -57,7 +57,9 @@ impl RewriteMode {
     pub fn parse(spec: &str) -> Option<Self> {
         let trimmed = spec.trim();
         match trimmed {
-            "constant_score" | "constant_score_filter" => Some(Self::ConstantScore),
+            "constant_score" | "constant_score_blended" | "constant_score_filter" => {
+                Some(Self::ConstantScore)
+            }
             "constant_score_boolean" => Some(Self::ConstantScoreBoolean),
             "scoring_boolean" => Some(Self::ScoringBoolean),
             _ => {

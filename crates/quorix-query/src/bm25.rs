@@ -43,6 +43,7 @@
 //! Everything here is 100% safe Rust.
 
 use pulp::{Arch, Simd, WithSimd};
+use quorix_common::similarity_model::{SimModel, SimStats};
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_index::{FieldBm25Stats, Impact, ImpactFrontier, byte4_to_int, int_to_byte4};
 
@@ -128,6 +129,7 @@ pub struct FieldSimilarity {
     kind: SimilarityMode,
     k1_bits: u32,
     b_bits: u32,
+    model: Option<SimModel>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,11 +152,17 @@ impl FieldSimilarity {
                     kind: SimilarityMode::Boolean,
                     k1_bits: 0.0_f32.to_bits(),
                     b_bits: 0.0_f32.to_bits(),
+                    model: None,
                 };
             }
             "BM25" if !rest.is_empty() => SimilarityMode::Bm25,
             "LegacyBM25" => SimilarityMode::LegacyBm25,
-            _ => return Self::default(),
+            _ => {
+                return Self {
+                    model: SimModel::from_segment_string(text),
+                    ..Self::default()
+                };
+            }
         };
         let mut k1 = Bm25Params::DEFAULT_K1;
         let mut b = Bm25Params::DEFAULT_B;
@@ -169,7 +177,14 @@ impl FieldSimilarity {
             kind,
             k1_bits: k1.to_bits(),
             b_bits: b.to_bits(),
+            model: None,
         }
+    }
+
+    /// The scoring model of a `DFR`, `DFI`, `IB` or language model similarity.
+    #[must_use]
+    pub const fn model(&self) -> Option<SimModel> {
+        self.model
     }
 
     /// The parameters this field scores with, given the request-level `base`.
@@ -213,6 +228,9 @@ pub struct ShardFieldStats {
     pub sum_total_term_freq: i64,
     /// Similarity the field is mapped with.
     pub similarity: FieldSimilarity,
+    /// Occurrences of the term being scored in all documents (`totalTermFreq`), `0` when the
+    /// statistics are not those of a term or the count is unknown.
+    pub term_total_freq: u64,
 }
 
 impl ShardFieldStats {
@@ -227,7 +245,9 @@ impl ShardFieldStats {
                 kind: SimilarityMode::Inherit,
                 k1_bits: 0,
                 b_bits: 0,
+                model: None,
             },
+            term_total_freq: 0,
         }
     }
 
@@ -235,6 +255,13 @@ impl ShardFieldStats {
     #[must_use]
     pub const fn with_similarity(mut self, similarity: FieldSimilarity) -> Self {
         self.similarity = similarity;
+        self
+    }
+
+    /// Returns these statistics for a term that occurs `total_term_freq` times in all documents.
+    #[must_use]
+    pub const fn with_term_total_freq(mut self, total_term_freq: u64) -> Self {
+        self.term_total_freq = total_term_freq;
         self
     }
 
@@ -455,6 +482,53 @@ pub struct Bm25Scorer {
     weight: f32,
     norm_lut: Bm25NormLut,
     arch: Arch,
+    model: Option<ModelState>,
+}
+
+/// A non-BM25 model with the statistics of one term and the field length of every norm byte.
+#[derive(Debug, Clone)]
+struct ModelState {
+    model: SimModel,
+    stats: SimStats,
+    lengths: [f32; NORM_LUT_LEN],
+}
+
+impl ModelState {
+    #[inline]
+    fn score(&self, tf: u32, norm_byte: u8) -> f32 {
+        self.model
+            .score(&self.stats, tf as f32, self.lengths[usize::from(norm_byte)])
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn run<L: Lanes, const ACCUM: bool, const SCATTER: bool>(
+        &self,
+        lanes: &L,
+        rel: &[u16],
+        out: &mut [f32],
+    ) {
+        for lane in 0..lanes.len() {
+            let score = self.score(lanes.tf(lane), lanes.norm_byte(lane));
+            let slot = if SCATTER {
+                usize::from(rel[lane])
+            } else {
+                lane
+            };
+            if ACCUM {
+                out[slot] += score;
+            } else {
+                out[slot] = score;
+            }
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn run_f64<L: Lanes>(&self, lanes: &L, rel: &[u16], out: &mut [f64; MICRO_BATCH_DOCS]) {
+        for lane in 0..lanes.len() {
+            let score = self.score(lanes.tf(lane), lanes.norm_byte(lane));
+            out[usize::from(rel[lane])] += f64::from(score);
+        }
+    }
 }
 
 impl Bm25Scorer {
@@ -469,6 +543,30 @@ impl Bm25Scorer {
         let params = similarity.params(params);
         params.validate()?;
         stats.validate()?;
+        let model = similarity.model().map(|model| {
+            let field = stats.field;
+            let ttf = if field.term_total_freq == 0 {
+                stats.doc_freq
+            } else {
+                field.term_total_freq
+            };
+            let docs = i64::try_from(field.doc_count.max(1)).unwrap_or(i64::MAX);
+            let mut lengths = [0.0_f32; NORM_LUT_LEN];
+            for (byte, slot) in lengths.iter_mut().enumerate() {
+                *slot = byte4_to_int(byte as u8) as f32;
+            }
+            ModelState {
+                model,
+                stats: SimStats::new(
+                    stats.boost,
+                    docs,
+                    field.sum_total_term_freq.max(1),
+                    i64::try_from(stats.doc_freq).unwrap_or(i64::MAX),
+                    i64::try_from(ttf).unwrap_or(i64::MAX),
+                ),
+                lengths,
+            }
+        });
         let (idf, weight) = if similarity.is_boolean() {
             (1.0, stats.boost)
         } else {
@@ -486,6 +584,7 @@ impl Bm25Scorer {
             weight,
             norm_lut,
             arch,
+            model,
         })
     }
 
@@ -540,6 +639,9 @@ impl Bm25Scorer {
     /// score equals `weight`, so the cap is also attained.
     #[must_use]
     pub fn score_cap(&self) -> f32 {
+        if self.model.is_some() {
+            return f32::INFINITY;
+        }
         let w = self.weight;
         if w.is_nan() || w == f32::INFINITY {
             f32::INFINITY
@@ -567,6 +669,9 @@ impl Bm25Scorer {
     #[must_use]
     #[inline]
     pub fn score_single(&self, tf: u32, norm_byte: u8) -> f32 {
+        if let Some(m) = &self.model {
+            return m.score(tf, norm_byte);
+        }
         let freq = tf as f32;
         self.weight - self.weight / (1.0_f32 + freq * self.norm_lut.get(norm_byte))
     }
@@ -606,7 +711,7 @@ impl Bm25Scorer {
     #[must_use]
     #[inline]
     pub fn max_score_upper_bound(&self, max_tf: u32, min_norm_byte: u8) -> f32 {
-        if !self.weight.is_finite() || self.weight < 0.0 {
+        if self.model.is_some() || !self.weight.is_finite() || self.weight < 0.0 {
             return f32::INFINITY;
         }
         if max_tf == 0 {
@@ -721,6 +826,15 @@ impl Bm25Scorer {
             active_tfs.len()
         );
         let rel = &active_docs.0[..active_len];
+        if let Some(m) = &self.model {
+            let lanes = MaskedLanes {
+                rel,
+                window_norms,
+                tfs: &active_tfs[..active_len],
+            };
+            m.run_f64(&lanes, rel, acc);
+            return;
+        }
         self.arch.dispatch(ScoreKernelF64 {
             weight: self.weight,
             lut: &self.norm_lut.0,
@@ -802,6 +916,10 @@ impl Bm25Scorer {
         tfs: &[u32; MICRO_BATCH_DOCS],
         scores: &mut ScoreBuffer,
     ) {
+        if let Some(m) = &self.model {
+            m.run::<_, ACCUM, false>(&DenseLanes { norms, tfs }, &[], &mut scores.0);
+            return;
+        }
         self.arch.dispatch(ScoreKernel::<_, ACCUM, false> {
             weight: self.weight,
             lut: &self.norm_lut.0,
@@ -830,6 +948,15 @@ impl Bm25Scorer {
             active_tfs.len()
         );
         let rel = &active_docs.0[..active_len];
+        if let Some(m) = &self.model {
+            let lanes = MaskedLanes {
+                rel,
+                window_norms,
+                tfs: &active_tfs[..active_len],
+            };
+            m.run::<_, ACCUM, true>(&lanes, rel, scores);
+            return;
+        }
         self.arch.dispatch(ScoreKernel::<_, ACCUM, true> {
             weight: self.weight,
             lut: &self.norm_lut.0,
@@ -857,6 +984,15 @@ impl Bm25Scorer {
             "active_len {active_len} exceeds {MICRO_BATCH_DOCS}"
         );
         let rel = &active_docs.0[..active_len];
+        if let Some(m) = &self.model {
+            let lanes = ConstantTfLanes {
+                rel,
+                window_norms,
+                tf,
+            };
+            m.run::<_, ACCUM, true>(&lanes, rel, &mut scores.0);
+            return;
+        }
         self.arch.dispatch(ScoreKernel::<_, ACCUM, true> {
             weight: self.weight,
             lut: &self.norm_lut.0,
@@ -884,6 +1020,15 @@ impl Bm25Scorer {
             "batch of {} docs exceeds {MICRO_BATCH_DOCS}",
             doc_ids.len()
         );
+        if let Some(m) = &self.model {
+            let lanes = IndexedLanes {
+                doc_ids,
+                segment_norms,
+                tfs,
+            };
+            m.run::<_, ACCUM, false>(&lanes, &[], &mut scores.0[..doc_ids.len()]);
+            return;
+        }
         self.arch.dispatch(ScoreKernel::<_, ACCUM, false> {
             weight: self.weight,
             lut: &self.norm_lut.0,

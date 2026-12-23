@@ -158,6 +158,8 @@ pub struct ShardStatsView<'a> {
     /// Segments whose mapping decides the similarity of a field, when the statistics come from
     /// more indices than the ones that are scored.
     similarity_segments: Vec<&'a dyn SegmentReader>,
+    /// Occurrences of the term the last document frequency lookup was for.
+    last_term_total_freq: u64,
     /// Scoring parameters of the query that is being lowered, for the joins it resolves.
     bm25: Bm25Params,
 }
@@ -204,6 +206,7 @@ impl<'a> ShardStatsView<'a> {
             seg_term_metas: FastHashMap::new(),
             text_tokens: std::collections::HashSet::new(),
             similarity_segments: Vec::new(),
+            last_term_total_freq: 0,
             bm25: Bm25Params::default(),
         }
     }
@@ -332,12 +335,15 @@ impl<'a> ShardStatsView<'a> {
                 .contains(&(field.to_owned(), term.to_vec())))
             && self.mixed_scoring(field);
         let mut total = 0_u64;
+        let mut total_freq = 0_u64;
+        self.last_term_total_freq = 0;
         for seg in &self.segments {
             let seg_ulid = seg.segment_ulid();
             if let Some(cached) = lookup_seg_term_meta(&self.seg_term_metas, seg_ulid, field, term)
             {
                 if let Some(meta) = cached {
                     total = total.saturating_add(u64::from(meta.doc_freq));
+                    total_freq = total_freq.saturating_add(meta.total_term_freq);
                 }
                 continue;
             }
@@ -369,6 +375,7 @@ impl<'a> ShardStatsView<'a> {
             let meta = dict.seek_exact(term)?;
             if let Some(m) = meta {
                 total = total.saturating_add(u64::from(m.doc_freq));
+                total_freq = total_freq.saturating_add(m.total_term_freq);
             }
             self.seg_term_metas.insert(
                 SegTermMetaKey {
@@ -379,6 +386,7 @@ impl<'a> ShardStatsView<'a> {
                 meta,
             );
         }
+        self.last_term_total_freq = total_freq;
         Ok(total)
     }
 
@@ -1850,6 +1858,7 @@ pub(crate) fn cache_term_stat_of(
     }
     let fs = shard_stats.field_stats(field);
     let df = shard_stats.term_doc_freq_exact_caching(field, term, whole_text)?;
+    let ttf = shard_stats.last_term_total_freq;
     // When a field omits BM25 stats (e.g. `boolean`), prefer the true per-field document count
     // for boolean fields and otherwise fall back to root-level doc count so `df` is not clamped
     // to 0 and BM25 IDF stays aligned with OpenSearch 3.10.1.
@@ -1870,7 +1879,7 @@ pub(crate) fn cache_term_stat_of(
     } else {
         (fs, df.min(fs.doc_count))
     };
-    cache.insert(key, (eff_field, clamped_df));
+    cache.insert(key, (eff_field.with_term_total_freq(ttf), clamped_df));
     Ok(())
 }
 
@@ -7033,7 +7042,9 @@ fn eval_expanded_terms_window(
                     };
                     let doc_count = field_stats.doc_count.max(df);
                     let eff_field =
-                        ShardFieldStats::new(doc_count, field_stats.sum_total_term_freq);
+                        ShardFieldStats::new(doc_count, field_stats.sum_total_term_freq)
+                            .with_similarity(field_stats.similarity)
+                            .with_term_total_freq(cand.meta.total_term_freq);
                     let term_stats = TermBm25Stats::new(eff_field, df, boost * cand.term_boost);
                     Some(Bm25Scorer::new(ctx.bm25, term_stats)?)
                 } else {

@@ -16,6 +16,7 @@ pub mod metadata;
 pub mod routing;
 pub mod security;
 pub mod simd;
+pub mod similarity_model;
 pub mod thread_pool;
 
 pub use arena::{Aligned64, BoundedQueryArena, CACHE_LINE_ALIGN};

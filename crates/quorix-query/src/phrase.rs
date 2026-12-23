@@ -1132,7 +1132,8 @@ fn compute_phrase_scoring<'a>(
 
     for (i, slot) in slots.iter().enumerate() {
         if expand_last_prefix && i == last_slot_idx {
-            let mut slot_df = 0_u64;
+            // Every expanded term weighs in with the idf of its own document frequency.
+            let mut term_dfs = Vec::with_capacity(slot_resolved[i].len());
             for (term_str, meta) in &slot_resolved[i] {
                 if let Some((fs, df)) =
                     term_stat_cache.get(&(field.to_owned(), term_str.as_bytes().to_vec()))
@@ -1140,9 +1141,9 @@ fn compute_phrase_scoring<'a>(
                     if field_stats.doc_count == 0 {
                         field_stats = *fs;
                     }
-                    slot_df = slot_df.saturating_add(*df);
+                    term_dfs.push(*df);
                 } else {
-                    slot_df = slot_df.saturating_add(u64::from(meta.doc_freq));
+                    term_dfs.push(u64::from(meta.doc_freq));
                 }
             }
             if field_stats.doc_count == 0
@@ -1150,11 +1151,15 @@ fn compute_phrase_scoring<'a>(
             {
                 field_stats = ShardFieldStats::from_segment_stats(std::iter::once(fs));
             }
-            let eff_doc_count = field_stats.doc_count.max(slot_df).max(1);
-            let eff_df = slot_df.min(eff_doc_count);
-            total_idf += f64::from(compute_idf(eff_doc_count, eff_df) as f32);
+            let eff_doc_count = field_stats
+                .doc_count
+                .max(term_dfs.iter().copied().max().unwrap_or(0))
+                .max(1);
+            for df in term_dfs {
+                total_idf += f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+            }
         } else {
-            let mut slot_df = 0_u64;
+            let mut term_dfs = Vec::with_capacity(slot.terms.len());
             for t in &slot.terms {
                 if let Some((fs, df)) =
                     term_stat_cache.get(&(field.to_owned(), t.as_bytes().to_vec()))
@@ -1162,7 +1167,7 @@ fn compute_phrase_scoring<'a>(
                     if field_stats.doc_count == 0 {
                         field_stats = *fs;
                     }
-                    slot_df = slot_df.saturating_add(*df);
+                    term_dfs.push(*df);
                 }
             }
             if field_stats.doc_count == 0
@@ -1170,14 +1175,19 @@ fn compute_phrase_scoring<'a>(
             {
                 field_stats = ShardFieldStats::from_segment_stats(std::iter::once(fs));
             }
-            if slot_df == 0 {
-                for (_, meta) in &slot_resolved[i] {
-                    slot_df = slot_df.saturating_add(u64::from(meta.doc_freq));
-                }
+            if term_dfs.iter().all(|&df| df == 0) {
+                term_dfs = slot_resolved[i]
+                    .iter()
+                    .map(|(_, meta)| u64::from(meta.doc_freq))
+                    .collect();
             }
-            let eff_doc_count = field_stats.doc_count.max(slot_df).max(1);
-            let eff_df = slot_df.min(eff_doc_count);
-            total_idf += f64::from(compute_idf(eff_doc_count, eff_df) as f32);
+            let eff_doc_count = field_stats
+                .doc_count
+                .max(term_dfs.iter().copied().max().unwrap_or(0))
+                .max(1);
+            for df in term_dfs {
+                total_idf += f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+            }
         }
     }
 
