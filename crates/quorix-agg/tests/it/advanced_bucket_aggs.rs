@@ -578,10 +578,14 @@ fn aggregation_structure_and_value_errors_follow_opensearch() {
 
 #[test]
 fn significant_text_reanalysis_duplicate_filter_and_async() {
-    let seg = build_segment(4, &sample_docs(), None);
+    // Docs 0 and 2 have the same text of six tokens, the shortest run that counts as a duplicate.
+    let mut docs = sample_docs();
+    for doc in [0, 2] {
+        docs[doc].source = r#"{"region":"us","category":"books","body":"rust memory safety ownership systems language"}"#;
+    }
+    let seg = build_segment(4, &docs, None);
     let sec = SecurityContext::unrestricted();
 
-    // Docs 0 and 2 have IDENTICAL body text: "rust memory safety ownership systems".
     // With filter_duplicate_text: true, "memory" has fg doc_count == 1 (deduped).
     // With filter_duplicate_text: false, "memory" has fg doc_count == 2.
     let tree_dedup = parse_aggs(

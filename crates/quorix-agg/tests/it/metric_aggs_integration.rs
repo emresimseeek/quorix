@@ -211,7 +211,11 @@ fn zero_dom_parser_parses_all_8_metrics_and_nested_aggs() {
     );
 
     let missing_field = parse_aggs(r#"{"x": {"avg": {}}}"#).unwrap_err();
-    assert!(matches!(missing_field, QuorixError::Parsing { .. }));
+    assert!(
+        matches!(&missing_field, QuorixError::IllegalArgument { reason, .. }
+            if reason == "Required one of fields [field, script], but none were specified. "),
+        "{missing_field:?}"
+    );
 
     let neg_sigma =
         parse_aggs(r#"{"x": {"extended_stats": {"field": "p", "sigma": -1}}}"#).unwrap_err();

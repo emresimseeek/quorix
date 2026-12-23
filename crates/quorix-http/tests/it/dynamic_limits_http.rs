@@ -292,7 +292,7 @@ async fn total_fields_limit_is_enforced_and_dynamically_updatable() {
     );
 
     // Dynamic field indexing exceeding the limit fails with 400 illegal_argument_exception
-    // mentioning index.mapping.total_fields.limit.
+    // that names the limit.
     let doc = r#"{"f1":"a","f2":"b","f3":"c","f4":"d"}"#;
     let rejected = n.put("/limits/_doc/1", doc).await;
     assert_eq!(
@@ -306,11 +306,8 @@ async fn total_fields_limit_is_enforced_and_dynamically_updatable() {
         rejected_json["error"]["type"],
         json!("illegal_argument_exception")
     );
-    assert!(
-        rejected.text().contains("total_fields.limit"),
-        "expected total_fields.limit mention: {}",
-        rejected.text()
-    );
+    let reason = json!("Limit of total fields [3] has been exceeded");
+    assert_eq!(rejected_json["error"]["reason"], reason);
 
     // Explicit mapping update also enforces the live limit.
     let map_rejected = n
@@ -325,7 +322,7 @@ async fn total_fields_limit_is_enforced_and_dynamically_updatable() {
         "{}",
         map_rejected.text()
     );
-    assert!(map_rejected.text().contains("total_fields.limit"));
+    assert_eq!(map_rejected.json()["error"]["reason"], reason);
 
     // Raise the limit dynamically and verify the same indexing succeeds immediately.
     let raise = n
