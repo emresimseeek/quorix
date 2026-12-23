@@ -52,8 +52,23 @@ fn indexed_type(ty: DerivedFieldType) -> FieldType {
 }
 
 fn typed_field(name: &str, spec: &DerivedFieldSpec) -> FieldMapping {
+    typed_field_with(name, spec, &BTreeMap::new())
+}
+
+/// The field of a derived field; `inferred` holds the sub-fields of an `object` that its
+/// `properties` do not declare.
+fn typed_field_with(
+    name: &str,
+    spec: &DerivedFieldSpec,
+    inferred: &BTreeMap<String, DerivedFieldType>,
+) -> FieldMapping {
     let mut field = FieldMapping::new(name, indexed_type(spec.field_type));
     if spec.field_type == DerivedFieldType::Object {
+        for (sub, ty) in inferred {
+            field
+                .sub_fields
+                .insert(sub.clone(), FieldMapping::new(sub, indexed_type(*ty)));
+        }
         for (sub, ty) in &spec.properties {
             if let Ok(ty) = DerivedFieldType::parse(ty) {
                 field
@@ -65,17 +80,34 @@ fn typed_field(name: &str, spec: &DerivedFieldSpec) -> FieldMapping {
     field
 }
 
-/// The mapping of the derived fields as the real fields their values are indexed as.
-pub(crate) fn typed_mapping(derived: &BTreeMap<String, DerivedFieldSpec>) -> IndexMapping {
-    let mut mapping = IndexMapping::new();
-    mapping.dynamic = DynamicMappingMode::False;
-    for (name, spec) in derived {
-        mapping
-            .fields
-            .insert(name.clone(), typed_field(name, spec));
+/// The type a value of an undeclared property gets, like dynamic mapping does.
+fn infer_type(value: &serde_json::Value) -> Option<DerivedFieldType> {
+    match value {
+        serde_json::Value::Bool(_) => Some(DerivedFieldType::Boolean),
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Some(DerivedFieldType::Long),
+        serde_json::Value::Number(_) => Some(DerivedFieldType::Float),
+        serde_json::Value::String(s) => Some(if looks_like_date(s) {
+            DerivedFieldType::Date
+        } else {
+            DerivedFieldType::Keyword
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(infer_type),
+        _ => None,
     }
-    mapping
 }
+
+/// `yyyy-MM-dd` with an optional time part, the format dynamic date detection accepts.
+fn looks_like_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b.len() == 10 || b[10] == b'T')
+}
+
 
 /// `mapping` with its derived fields replaced by the real fields they are indexed as, so that
 /// queries are prepared for the type of the values.
@@ -216,26 +248,8 @@ impl DerivedOverlaySegment {
         let ty = slot.spec.field_type;
         let name = slot.name.as_str();
 
-        let mut specs = BTreeMap::new();
-        specs.insert(slot.name.clone(), slot.spec.clone());
-        let mapping = typed_mapping(&specs);
-        let sink = Arc::new(SearchSegmentSink::with_capture(false));
-        sink.sync_mapping(&mapping);
-        let config = DwptPoolConfig::new(&self.index_name, ShardId::new(0), usize::MAX / 4)
-            .with_max_active_dwpts(1);
-        let mut pool = DwptPool::new(config, Arc::clone(&sink) as Arc<dyn DwptFlushSink>)?;
-        let mut registry = FieldIdRegistry::from_mapping(&mapping);
-        for (path, field) in flatten(&mapping) {
-            let Some(id) = registry.get(&path) else {
-                continue;
-            };
-            if matches!(field.field_type, FieldType::Text)
-                && let Ok(analyzer) = self.analyzers.resolve("default")
-            {
-                pool.register_field_analyzer(id, "default", analyzer);
-            }
-        }
-        let engine = MappingEngine;
+        // Pass one: the values of every live document.
+        let mut per_doc: Vec<Vec<serde_json::Value>> = Vec::with_capacity(max_doc as usize);
         let mut chunk_start = 0u32;
         while chunk_start < max_doc {
             let chunk_end = (chunk_start + 512).min(max_doc);
@@ -255,7 +269,7 @@ impl DerivedOverlaySegment {
                 by_doc.insert(*doc, projected);
             }
             for doc in chunk_start..chunk_end {
-                let mut fields = serde_json::Map::new();
+                let mut values = Vec::new();
                 if let Some(source) = by_doc.get(&doc) {
                     let emitted = quorix_search::derived::eval_derived_for_doc(
                         self.inner.as_ref(),
@@ -264,35 +278,78 @@ impl DerivedOverlaySegment {
                         sec,
                         source.as_deref(),
                     )?;
-                    let values: Vec<serde_json::Value> =
-                        emitted.iter().filter_map(|v| emitted_json(ty, v)).collect();
-                    if !values.is_empty() {
-                        fields.insert(name.to_owned(), serde_json::Value::Array(values));
-                    }
+                    values = emitted.iter().filter_map(|v| emitted_json(ty, v)).collect();
                 }
-                let raw = serde_json::to_vec(&serde_json::Value::Object(fields)).map_err(
-                    |err| QuorixError::Internal {
-                        reason: format!("derived document: {err}"),
-                        caused_by: None,
-                    },
-                )?;
-                let prepared = engine.prepare_document(&self.index_name, &mapping, 0, &raw)?;
-                let tuples = prepared.to_dwpt_fields(&mut registry);
-                pool.index_document(&DwptDocument {
-                    id: DocumentId::user_provided(doc.to_string()).map_err(|e| {
-                        QuorixError::Internal {
-                            reason: e.to_string(),
-                            caused_by: None,
-                        }
-                    })?,
-                    op_type: DocOpType::Index,
-                    concurrency: quorix_index::ConcurrencyCheck::None,
-                    primary_term: quorix_common::PrimaryTerm::INITIAL,
-                    fields: &tuples,
-                    raw_source: &raw,
-                })?;
+                per_doc.push(values);
             }
             chunk_start = chunk_end;
+        }
+
+        // Properties that an `object` does not declare get the type of their first value.
+        let mut inferred: BTreeMap<String, DerivedFieldType> = BTreeMap::new();
+        if ty == DerivedFieldType::Object {
+            for object in per_doc.iter().flatten() {
+                let Some(map) = object.as_object() else {
+                    continue;
+                };
+                for (key, value) in map {
+                    if !slot.spec.properties.contains_key(key)
+                        && !inferred.contains_key(key)
+                        && let Some(found) = infer_type(value)
+                    {
+                        inferred.insert(key.clone(), found);
+                    }
+                }
+            }
+        }
+
+        let mut mapping = IndexMapping::new();
+        mapping.dynamic = DynamicMappingMode::False;
+        mapping.fields.insert(
+            slot.name.clone(),
+            typed_field_with(&slot.name, &slot.spec, &inferred),
+        );
+        let sink = Arc::new(SearchSegmentSink::with_capture(false));
+        sink.sync_mapping(&mapping);
+        let config = DwptPoolConfig::new(&self.index_name, ShardId::new(0), usize::MAX / 4)
+            .with_max_active_dwpts(1);
+        let mut pool = DwptPool::new(config, Arc::clone(&sink) as Arc<dyn DwptFlushSink>)?;
+        let mut registry = FieldIdRegistry::from_mapping(&mapping);
+        for (path, field) in flatten(&mapping) {
+            let Some(id) = registry.get(&path) else {
+                continue;
+            };
+            if matches!(field.field_type, FieldType::Text)
+                && let Ok(analyzer) = self.analyzers.resolve("default")
+            {
+                pool.register_field_analyzer(id, "default", analyzer);
+            }
+        }
+        let engine = MappingEngine;
+        for (doc, values) in per_doc.into_iter().enumerate() {
+            let mut fields = serde_json::Map::new();
+            if !values.is_empty() {
+                fields.insert(name.to_owned(), serde_json::Value::Array(values));
+            }
+            let raw = serde_json::to_vec(&serde_json::Value::Object(fields)).map_err(|err| {
+                QuorixError::Internal {
+                    reason: format!("derived document: {err}"),
+                    caused_by: None,
+                }
+            })?;
+            let prepared = engine.prepare_document(&self.index_name, &mapping, 0, &raw)?;
+            let tuples = prepared.to_dwpt_fields(&mut registry);
+            pool.index_document(&DwptDocument {
+                id: DocumentId::user_provided(doc.to_string()).map_err(|e| QuorixError::Internal {
+                    reason: e.to_string(),
+                    caused_by: None,
+                })?,
+                op_type: DocOpType::Index,
+                concurrency: quorix_index::ConcurrencyCheck::None,
+                primary_term: quorix_common::PrimaryTerm::INITIAL,
+                fields: &tuples,
+                raw_source: &raw,
+            })?;
         }
         let flushed = pool.refresh()?;
         let [segment] = flushed.as_slice() else {
@@ -490,7 +547,16 @@ impl SegmentReader for DerivedOverlaySegment {
     }
 
     fn field_id_by_name(&self, field_name: &str, sec: &SecurityContext) -> Option<FieldId> {
-        if let Some(&slot) = self.by_name.get(field_name) {
+        let slot = self.by_name.get(field_name).copied().or_else(|| {
+            // A property of an `object` that its mapping does not declare.
+            self.slots.iter().position(|slot| {
+                slot.spec.field_type == DerivedFieldType::Object
+                    && field_name
+                        .strip_prefix(slot.name.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        });
+        if let Some(slot) = slot {
             let overlay = self.overlay(slot, sec)?;
             let id = overlay.field_id_by_name(field_name, sec)?;
             let slot = u32::try_from(slot).ok()?;
@@ -589,6 +655,7 @@ impl crate::engine::SingleNodeEngine {
         Arc::new(crate::engine::SearchScope {
             resolved: scope.resolved.clone(),
             snapshot: Arc::new(snapshot),
+            request_derived: Arc::new(request_derived.clone()),
         })
     }
 }

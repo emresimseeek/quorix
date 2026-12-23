@@ -108,6 +108,7 @@ impl SingleNodeEngine {
         let limited = SearchScope {
             resolved: scope.resolved.clone(),
             snapshot: Arc::new(snapshot),
+            request_derived: Arc::clone(&scope.request_derived),
         };
         Ok((Arc::new(limited), sec.enforced_by_segments()))
     }

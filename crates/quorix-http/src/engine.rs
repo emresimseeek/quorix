@@ -1503,6 +1503,8 @@ fn named_tables(query: &str) -> Vec<&str> {
 pub struct SearchScope {
     pub(crate) resolved: ResolvedTarget,
     pub(crate) snapshot: Arc<TargetSnapshot>,
+    /// Derived fields of the request; their overlays are already in the snapshot.
+    pub(crate) request_derived: Arc<BTreeMap<String, quorix_index::DerivedFieldSpec>>,
 }
 
 impl std::ops::Deref for SearchScope {
@@ -1562,6 +1564,7 @@ impl SearchScope {
                 index_filters,
             },
             snapshot: Arc::new(snapshot),
+            request_derived: Arc::clone(&self.request_derived),
         }
     }
 
@@ -8194,6 +8197,7 @@ impl SingleNodeEngine {
         Ok(SearchScope {
             resolved,
             snapshot: Arc::new(snapshot),
+            request_derived: Arc::default(),
         })
     }
 
@@ -8491,6 +8495,7 @@ impl SingleNodeEngine {
         let loaded = shard.mapping_snapshot.load();
         // Derived fields are indexed as the type of their values.
         let mut derived = extract_mapped_derived_fields(&loaded);
+        derived.extend(scope.request_derived.iter().map(|(k, v)| (k.clone(), v.clone())));
         derived.extend(request.derived.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mapping: Arc<IndexMapping> = if derived.is_empty() {
             Arc::clone(&loaded)
