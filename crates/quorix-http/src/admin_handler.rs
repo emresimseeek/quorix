@@ -2603,6 +2603,8 @@ fn node_stats_json(
             .sum::<u64>()
             + 1;
         let rss = crate::host_stats::process_rss();
+        // The process has no heap limit of its own, the memory of the machine is the limit.
+        let memory = crate::host_stats::total_memory().max(rss);
         sections.push((
             "jvm",
             Obj::new(h)
@@ -2612,9 +2614,9 @@ fn node_stats_json(
                     "mem",
                     Obj::new(h)
                         .u("heap_used_in_bytes", rss)
-                        .u("heap_used_percent", 0)
+                        .u("heap_used_percent", rss.saturating_mul(100) / memory.max(1))
                         .u("heap_committed_in_bytes", rss)
-                        .u("heap_max_in_bytes", rss)
+                        .u("heap_max_in_bytes", memory)
                         .u("non_heap_used_in_bytes", 0)
                         .u("non_heap_committed_in_bytes", 0)
                         .done(),
