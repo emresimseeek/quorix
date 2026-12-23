@@ -2482,6 +2482,8 @@ pub enum MoreLikeThisLike {
     Text(String),
     /// Reference to an existing document whose stored `_source` supplies the example text.
     Doc(MltDocRef),
+    /// Document given inline (`{"doc": {...}}`): its JSON supplies the example text.
+    Artificial(String),
 }
 
 /// Reference to an existing document for `more_like_this` (`{"_index": "...", "_id": "..."}`).

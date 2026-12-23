@@ -509,7 +509,7 @@ impl<'de> QueryParser<'de> {
             "script" => self.parse_script_query()?,
             "script_score" => self.parse_script_score_query(depth + 1)?,
             other => {
-                return Err(self.error(format!("unknown query [{other}]")));
+                return Err(self.error(format!("unknown query [{other}]{}", did_you_mean(other))));
             }
         };
 
@@ -2311,7 +2311,12 @@ impl<'de> QueryParser<'de> {
             Some(b'{') => {
                 let mut index = None;
                 let mut id = None;
+                let mut artificial: Option<String> = None;
                 self.for_each_object_field(|p, key| match key {
+                    "doc" => {
+                        artificial = Some(p.capture_raw_json_str(depth + 1)?.to_owned());
+                        Ok(())
+                    }
                     "_index" | "index" => {
                         index = Some(p.read_string()?);
                         Ok(())
@@ -2330,10 +2335,12 @@ impl<'de> QueryParser<'de> {
                         "failed to parse More Like This item. unknown field [{other}]"
                     ))),
                 })?;
+                if let Some(source) = artificial {
+                    return Ok(MoreLikeThisLike::Artificial(source));
+                }
                 let id = id.ok_or_else(|| {
                     self.error_at_prev("[more_like_this] document reference requires [_id]")
                 })?;
-                let _ = depth;
                 Ok(MoreLikeThisLike::Doc(MltDocRef { index, id }))
             }
             Some(_) => Err(self.error_at_prev(
@@ -2424,7 +2431,8 @@ impl<'de> QueryParser<'de> {
             ))),
         })?;
         if q.fields.is_empty() {
-            return Err(self.error_at_prev("[more_like_this] query requires [fields]"));
+            // Without `fields` the query reads every field, as OpenSearch does.
+            q.fields.push("*".to_owned());
         }
         if q.like.is_empty() {
             return Err(self.error_at_prev("[more_like_this] query requires [like]"));
@@ -4109,6 +4117,16 @@ impl<'de> QueryParser<'de> {
     }
 
     fn parse_bool_value(&mut self) -> QuorixResult<bool> {
+        // A boolean written as the text `"true"` or `"false"` is accepted, like OpenSearch does.
+        if self.peek_ws() == Some(b'"') {
+            return match self.read_string()?.as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(self.error_at_prev(format!(
+                    "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                ))),
+            };
+        }
         match self.skip_ws() {
             Some(b't') => {
                 self.parse_literal_after_first(b"true")?;
@@ -6597,6 +6615,148 @@ impl<'de> QueryParser<'de> {
                 ignore_unmapped,
             }))
         }
+    }
+}
+
+const QUERY_NAMES: &[&str] = &[
+    "match_all",
+    "match_none",
+    "term",
+    "terms",
+    "ids",
+    "exists",
+    "prefix",
+    "range",
+    "terms_set",
+    "wildcard",
+    "regexp",
+    "fuzzy",
+    "match",
+    "match_phrase",
+    "match_phrase_prefix",
+    "match_bool_prefix",
+    "multi_match",
+    "combined_fields",
+    "common",
+    "query_string",
+    "simple_query_string",
+    "intervals",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_polygon",
+    "geo_grid",
+    "geo_shape",
+    "shape",
+    "span_term",
+    "span_near",
+    "span_or",
+    "span_not",
+    "span_first",
+    "span_multi",
+    "span_containing",
+    "span_within",
+    "span_field_masking",
+    "bool",
+    "constant_score",
+    "boosting",
+    "dis_max",
+    "function_score",
+    "more_like_this",
+    "pinned",
+    "distance_feature",
+    "rank_feature",
+    "rank_features",
+    "neural",
+    "neural_sparse",
+    "nested",
+    "has_child",
+    "has_parent",
+    "parent_id",
+    "knn",
+    "hybrid",
+    "script",
+    "script_score",
+];
+
+/// `1 - edit distance / longest length` of two names.
+fn name_similarity(a: &str, b: &str) -> f32 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    1.0 - previous[b.len()] as f32 / a.len().max(b.len()).max(1) as f32
+}
+
+/// The ` did you mean ...?` suffix of an unknown query name, empty when nothing is close.
+fn did_you_mean(unknown: &str) -> String {
+    // Names far longer than any query name are not worth comparing.
+    if unknown.len() > 64 {
+        return String::new();
+    }
+    let mut close: Vec<(f32, &str)> = QUERY_NAMES
+        .iter()
+        .map(|name| (name_similarity(unknown, name), *name))
+        .filter(|(score, _)| *score > 0.5)
+        .collect();
+    close.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    match close.as_slice() {
+        [] => String::new(),
+        [(_, only)] => format!(" did you mean [{only}]?"),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, n)| *n).collect();
+            format!(" did you mean any of [{}]?", names.join(", "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod unknown_query_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_query_names_a_close_candidate() {
+        let err = parse_query_dsl(r#"{"boool":{}}"#).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown query [boool] did you mean [bool]?"),
+            "{err}"
+        );
+        let far = parse_query_dsl(r#"{"zzzzzzzz":{}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            far.contains("unknown query [zzzzzzzz]") && !far.contains("did you mean"),
+            "{far}"
+        );
+    }
+
+    #[test]
+    fn boolean_options_accept_their_text_form() {
+        let query = parse_query_dsl(r#"{"term":{"f":{"value":"A","case_insensitive":"true"}}}"#);
+        assert!(query.is_ok());
+        assert!(
+            parse_query_dsl(r#"{"term":{"f":{"value":"A","case_insensitive":"yes"}}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn more_like_this_reads_inline_documents_and_defaults_its_fields() {
+        let query = parse_query_dsl(
+            r#"{"more_like_this":{"like":[{"doc":{"foo":"bar"}},{"_id":"2"}],"unlike":{"_id":"3"}}}"#,
+        )
+        .expect("parses");
+        let Query::MoreLikeThis(mlt) = query else {
+            panic!("more_like_this expected");
+        };
+        assert_eq!(mlt.fields, ["*"]);
+        assert!(matches!(&mlt.like[0], MoreLikeThisLike::Artificial(src) if src.contains("bar")));
+        assert!(matches!(&mlt.like[1], MoreLikeThisLike::Doc(d) if d.id == "2"));
     }
 }
 

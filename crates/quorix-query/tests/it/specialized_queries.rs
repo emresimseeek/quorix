@@ -573,7 +573,6 @@ fn parses_all_specialized_query_families_and_rejects_invalid_parameters() {
         r#"{"rank_feature": {"field": "p", "linear": {}, "log": {"scaling_factor": 2}}}"#,
         r#"{"rank_feature": {"saturation": {"pivot": 2}}}"#,
         r#"{"more_like_this": {"fields": ["title"]}}"#,
-        r#"{"more_like_this": {"like": ["text"]}}"#,
         r#"{"pinned": {"ids": ["d1"]}}"#,
         r#"{"pinned": {"ids": ["d1"], "organic": {"match_all": {}}, "bogus": 1}}"#,
     ];
@@ -699,14 +698,15 @@ fn more_like_this_selects_tfidf_terms_excludes_unlike_and_handles_doc_refs() {
     let seg = build_segment(&mlt_docs(), &[], &[]);
     let sec = SecurityContext::unrestricted();
 
-    // Text `like`: selects rust/engine/search, unlike `cooking` excludes doc 5.
+    // Text `like`: selects rust/engine/search; unlike `rust` drops that term from the selection,
+    // so documents that only share `rust` no longer match (OpenSearch skips the unlike terms).
     let hits = exec_docs(
         &seg,
         r#"{
             "more_like_this": {
                 "fields": ["title"],
                 "like": ["rust engine search"],
-                "unlike": ["cooking"],
+                "unlike": ["rust"],
                 "min_term_freq": 1,
                 "max_query_terms": 5,
                 "min_doc_freq": 2,
@@ -720,10 +720,13 @@ fn more_like_this_selects_tfidf_terms_excludes_unlike_and_handles_doc_refs() {
         &sec,
     );
     let ids: Vec<u32> = hits.iter().map(|(d, _)| *d).collect();
-    assert!(ids.contains(&0) && ids.contains(&1) && ids.contains(&2) && ids.contains(&4));
-    assert!(ids.contains(&6), "doc 6 shares rust/engine/search");
+    assert!(ids.contains(&0) && ids.contains(&1) && ids.contains(&4));
+    assert!(ids.contains(&6), "doc 6 shares engine/search");
     assert!(!ids.contains(&3), "doc 3 has no matching terms");
-    assert!(!ids.contains(&5), "doc 5 excluded by unlike [cooking]");
+    assert!(
+        !ids.contains(&2) && !ids.contains(&5),
+        "docs 2 and 5 only share `rust`"
+    );
 
     // TF-IDF selection with max_query_terms=1 picks the rarest term (`search`, df=2).
     let hits_top1 = exec_docs(
@@ -750,7 +753,7 @@ fn more_like_this_selects_tfidf_terms_excludes_unlike_and_handles_doc_refs() {
             "more_like_this": {
                 "fields": ["title"],
                 "like": [{"_index": "idx", "_id": "d0"}],
-                "unlike": ["cooking"],
+                "unlike": ["rust"],
                 "min_doc_freq": 1,
                 "max_query_terms": 5
             }
@@ -762,9 +765,9 @@ fn more_like_this_selects_tfidf_terms_excludes_unlike_and_handles_doc_refs() {
         !ids_doc.contains(&0),
         "include=false excludes input document"
     );
-    assert!(ids_doc.contains(&1) && ids_doc.contains(&2) && ids_doc.contains(&4));
+    assert!(ids_doc.contains(&1) && ids_doc.contains(&4));
     assert!(ids_doc.contains(&6));
-    assert!(!ids_doc.contains(&5), "unlike excludes doc 5");
+    assert!(!ids_doc.contains(&5), "doc 5 only shares the skipped term");
 
     // include=true keeps the input document.
     let hits_inc = exec_docs(

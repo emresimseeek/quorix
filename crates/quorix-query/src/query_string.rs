@@ -427,7 +427,13 @@ pub fn parse_query_string(
         mapping_boosts: q.mapping_boosts.clone(),
     };
     let mut lowered = crate::mapping_boost::apply_mapping_boosts(
-        parse_query_string_expr(&q.query, &opts)?,
+        crate::text_normalize::normalize_multi_term_clauses(
+            parse_query_string_expr(&q.query, &opts)?,
+            q.analyzer.as_deref(),
+            segments,
+            sec,
+            analyzers,
+        ),
         &q.mapping_boosts,
     );
     if q.is_lenient() {
@@ -461,7 +467,13 @@ pub fn parse_simple_query_string(
         boost: q.boost,
     };
     let mut lowered = crate::mapping_boost::apply_mapping_boosts(
-        parse_simple_query_string_infallible(&q.query, &opts),
+        crate::text_normalize::normalize_multi_term_clauses(
+            parse_simple_query_string_infallible(&q.query, &opts),
+            q.analyzer.as_deref(),
+            segments,
+            sec,
+            analyzers,
+        ),
         &q.mapping_boosts,
     );
     if q.is_lenient() {
