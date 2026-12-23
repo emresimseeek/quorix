@@ -59,6 +59,7 @@ pub(crate) struct StatsData {
     pub merge_current_bytes: u64,
     pub request_cache_hits: u64,
     pub request_cache_misses: u64,
+    pub request_cache_bytes: u64,
     pub segments_count: u64,
     pub translog_ops: u64,
     pub translog_bytes: u64,
@@ -115,6 +116,7 @@ impl StatsData {
             merge_current_bytes,
             request_cache_hits,
             request_cache_misses,
+            request_cache_bytes,
             segments_count,
             translog_ops,
             translog_bytes
@@ -135,6 +137,7 @@ impl StatsData {
             mine.query_nanos += g.query_nanos;
             mine.query_failed += g.query_failed;
             mine.fetch_total += g.fetch_total;
+            mine.fetch_nanos += g.fetch_nanos;
             mine.suggest_total += g.suggest_total;
             mine.suggest_nanos += g.suggest_nanos;
         }
@@ -421,7 +424,11 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
                         .u("query_current", 0)
                         .u("query_failed", g.query_failed)
                         .u("fetch_total", g.fetch_total)
-                        .time("fetch_time", "fetch_time_in_millis", 0)
+                        .time(
+                            "fetch_time",
+                            "fetch_time_in_millis",
+                            millis_of_nanos(g.fetch_nanos),
+                        )
                         .u("fetch_current", 0)
                         .u("scroll_total", 0)
                         .time("scroll_time", "scroll_time_in_millis", 0)
@@ -616,7 +623,11 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
         put(
             "request_cache",
             Obj::new(h)
-                .size("memory_size", "memory_size_in_bytes", 0)
+                .size(
+                    "memory_size",
+                    "memory_size_in_bytes",
+                    data.request_cache_bytes,
+                )
                 .u("evictions", 0)
                 .u("hit_count", data.request_cache_hits)
                 .u("miss_count", data.request_cache_misses)

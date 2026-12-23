@@ -679,3 +679,41 @@ fn a_manifest_that_cannot_be_read_stops_delete_and_cleanup_before_any_blob_goes(
         assert!(blob_names(&store).await.is_empty());
     });
 }
+
+#[test]
+fn a_policy_keeps_the_user_of_the_request_and_never_one_from_the_body() {
+    let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+    let engine = SmEngine::new(
+        Arc::clone(&clock),
+        Arc::new(InMemoryJobLockStore::new(Arc::clone(&clock))) as Arc<dyn JobLockStore>,
+        NodeId::new("node-a").expect("node id"),
+    );
+    let body = br#"{"user":{"name":"admin","roles":["all_access"]},
+        "creation":{"schedule":{"cron":{"expression":"0 * * * *","timezone":"UTC"}}},
+        "snapshot_config":{"repository":"repo","indices":"m-*"}}"#;
+    let request = PluginRequest {
+        method: "POST".to_owned(),
+        path: "/_plugins/_sm/policies/p".to_owned(),
+        query: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        body: body.to_vec(),
+        path_params: BTreeMap::new(),
+    };
+    let ann = quorix_plugins::JobUser {
+        name: "ann".to_owned(),
+        roles: vec!["reader".to_owned()],
+        ..quorix_plugins::JobUser::default()
+    };
+    let response = engine.handle_request_as(&request, Some(ann.clone()));
+    assert_eq!(response.status, 201);
+    let saved = engine.export_state();
+    assert!(saved.contains("\"ann\""), "{saved}");
+    assert!(!saved.contains("admin"), "{saved}");
+    let restored = SmEngine::new(
+        Arc::clone(&clock),
+        Arc::new(InMemoryJobLockStore::new(Arc::clone(&clock))) as Arc<dyn JobLockStore>,
+        NodeId::new("node-a").expect("node id"),
+    );
+    restored.import_state(&saved).expect("import");
+    assert!(restored.export_state().contains("\"ann\""));
+}

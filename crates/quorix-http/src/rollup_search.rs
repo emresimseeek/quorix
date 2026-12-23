@@ -27,6 +27,44 @@ pub(crate) fn without_rewrite<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+const ROLLUP_SETTING: &str = "index.plugins.rollup_index";
+
+impl SingleNodeEngine {
+    /// Whether the index `name` carries the rollup setting.
+    pub(crate) fn is_flagged_rollup_index(&self, name: &str) -> bool {
+        self.metadata_store()
+            .current_state()
+            .index_by_name(name)
+            .is_some_and(|meta| {
+                meta.settings
+                    .extra
+                    .get(ROLLUP_SETTING)
+                    .is_some_and(|value| value == "true")
+            })
+    }
+
+    /// Whether any index carries the rollup setting. The indices are scanned once per version of
+    /// the cluster state, not once per search.
+    pub(crate) fn has_rollup_flag(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let state = self.metadata_store().current_state();
+        let version = state.state_version.saturating_add(1) << 1;
+        let seen = self.rollup_flag_seen.load(Ordering::Relaxed);
+        if seen & !1 == version {
+            return seen & 1 == 1;
+        }
+        let any = state.indices.iter().any(|(_, meta)| {
+            meta.settings
+                .extra
+                .get(ROLLUP_SETTING)
+                .is_some_and(|value| value == "true")
+        });
+        self.rollup_flag_seen
+            .store(version | u64::from(any), Ordering::Relaxed);
+        any
+    }
+}
+
 /// A search after the rollup rewrite.
 #[derive(Default)]
 pub(crate) struct Prepared {
@@ -87,7 +125,8 @@ pub(crate) fn prepare(
         return Ok(Prepared::default());
     };
     let jobs = rollups.list_jobs();
-    if jobs.is_empty() {
+    let flagged = engine.has_rollup_flag();
+    if jobs.is_empty() && !flagged {
         return Ok(Prepared::default());
     }
     let targets = engine.resolve_search_targets(expr, ignore, allow)?.indices;
@@ -104,9 +143,6 @@ pub(crate) fn prepare(
         }
         by_target.push(owners);
     }
-    if by_target.iter().all(Vec::is_empty) {
-        return Ok(Prepared::default());
-    }
     let refuse = |index: &str, reason: &str| {
         let failure = engine.shard_failure(
             index,
@@ -116,6 +152,20 @@ pub(crate) fn prepare(
         );
         crate::engine::failed_phase(1, vec![failure])
     };
+    // An index that carries the rollup setting without a job has no layout to search.
+    if let Some(position) = targets
+        .iter()
+        .zip(&by_target)
+        .position(|(target, owners)| owners.is_empty() && engine.is_flagged_rollup_index(target))
+    {
+        return Err(refuse(
+            &targets[position],
+            "No rollup job associated with target_index",
+        ));
+    }
+    if by_target.iter().all(Vec::is_empty) {
+        return Ok(Prepared::default());
+    }
     if let Some(position) = by_target.iter().position(Vec::is_empty) {
         return Err(refuse(
             &targets[position],

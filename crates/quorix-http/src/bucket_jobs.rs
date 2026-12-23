@@ -30,21 +30,20 @@ pub(crate) fn search(
     })
 }
 
-/// Makes sure the target index exists, creating it with `mapping` when it does not. The owner
-/// needs the right to write to it.
+/// Makes sure the target index exists, creating it from `body` (settings and mappings) when it
+/// does not. The owner needs the right to write to it.
 pub(crate) fn ensure_target(
     engine: &Arc<SingleNodeEngine>,
     owner: &SecurityContext,
     target: &str,
-    mapping: &serde_json::Value,
+    body: &serde_json::Value,
 ) -> Result<(), String> {
     owner
         .check_index("indices:data/write/index", &[target])
         .map_err(|err| err.to_string())?;
     if !engine.exists_index(target) {
-        let body = serde_json::json!({"mappings": mapping}).to_string();
         engine
-            .create_index(target, body.as_bytes())
+            .create_index(target, body.to_string().as_bytes())
             .map_err(|err| err.to_string())?;
     }
     Ok(())

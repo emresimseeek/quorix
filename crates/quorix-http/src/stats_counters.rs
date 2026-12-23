@@ -59,6 +59,7 @@ pub(crate) struct GroupCounters {
     pub query_nanos: u64,
     pub query_failed: u64,
     pub fetch_total: u64,
+    pub fetch_nanos: u64,
     pub suggest_total: u64,
     pub suggest_nanos: u64,
 }
@@ -220,6 +221,21 @@ impl ShardCounters {
         }
     }
 
+    /// The fetch phase of a search that returned hits took `took` on the shard.
+    pub(crate) fn on_fetch(&self, took: Duration, groups: &[String]) {
+        let n = nanos(took);
+        self.fetch_nanos.fetch_add(n, Ordering::Relaxed);
+        if groups.is_empty() {
+            return;
+        }
+        let mut map = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        for group in groups {
+            if let Some(entry) = map.get_mut(group) {
+                entry.fetch_nanos += n;
+            }
+        }
+    }
+
     /// A suggest section ran over the shard.
     pub(crate) fn on_suggest(&self, took: Duration, groups: &[String]) {
         let n = nanos(took);
@@ -336,6 +352,19 @@ mod tests {
             counters.on_search(Duration::ZERO, false, false, &[format!("g{i}")]);
         }
         assert!(counters.group_snapshot().len() <= MAX_GROUPS);
+    }
+
+    #[test]
+    fn fetch_time_is_added_to_the_shard_and_its_groups() {
+        let counters = ShardCounters::default();
+        let groups = vec!["a".to_owned()];
+        counters.on_search(Duration::ZERO, false, true, &groups);
+        counters.on_fetch(Duration::from_millis(3), &groups);
+        counters.on_fetch(Duration::from_millis(4), &["unknown".to_owned()]);
+        assert_eq!(counters.fetch_nanos.load(Ordering::Relaxed), 7_000_000);
+        let seen = counters.group_snapshot();
+        assert_eq!(seen["a"].fetch_nanos, 3_000_000);
+        assert!(!seen.contains_key("unknown"));
     }
 
     #[test]

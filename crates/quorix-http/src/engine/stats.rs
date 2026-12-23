@@ -100,6 +100,7 @@ impl SingleNodeEngine {
             merge_current_bytes: load(&c.merge_current_bytes),
             request_cache_hits: load(&c.request_cache_hits),
             request_cache_misses: load(&c.request_cache_misses),
+            request_cache_bytes: self.request_cache_bytes_of(shard.uuid),
             segments_count: state.segments.len() as u64,
             translog_ops: load(&c.translog_ops),
             translog_bytes: load(&c.translog_bytes),
