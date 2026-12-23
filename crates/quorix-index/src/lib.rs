@@ -234,7 +234,7 @@ pub use stored_fields::{
 };
 pub use templates::{
     ResolvedTarget, ResolvedTemplate, TargetOptions, deep_merge_json_objects,
-    merge_create_index_body, resolve_targets, resolve_template,
+    merge_create_index_body, resolve_delete_targets, resolve_targets, resolve_template,
 };
 pub use term_dict::{
     DEFAULT_MAX_BLOCK_TERMS, DEFAULT_MIN_BLOCK_TERMS, FieldTermDictReader, FieldTermStats,

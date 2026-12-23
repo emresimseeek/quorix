@@ -10,7 +10,10 @@ use quorix_common::{
     IndexSettings, IndexTemplate, IndexUuid, LegacyIndexTemplate, LocalWalMetadataStore,
     QuorixError, TemplateBody, patterns_overlap, wildcard_match,
 };
-use quorix_index::{TargetOptions, merge_create_index_body, resolve_targets, resolve_template};
+use quorix_index::{
+    TargetOptions, merge_create_index_body, resolve_delete_targets, resolve_targets,
+    resolve_template,
+};
 use serde_json::{Value, json};
 
 fn make_store() -> LocalWalMetadataStore {
@@ -348,6 +351,8 @@ fn target_resolution_handles_wildcards_exclusions_meta_and_aliases() {
     .unwrap();
     assert_eq!(ignored.indices, vec!["logs-a"]);
 
+    check_delete_targets(&state);
+
     let no_match_err = resolve_targets(
         &state,
         Some("nope-*"),
@@ -360,6 +365,28 @@ fn target_resolution_handles_wildcards_exclusions_meta_and_aliases() {
         no_match_err,
         Err(QuorixError::IndexNotFound { .. })
     ));
+}
+
+/// A request that deletes indices never reaches an index through an alias.
+fn check_delete_targets(state: &quorix_common::ClusterState) {
+    let options = |ignore_unavailable, allow_no_indices| TargetOptions {
+        ignore_unavailable,
+        allow_no_indices,
+    };
+    let deleted = |expr, opts| resolve_delete_targets(state, expr, opts);
+    let default = options(false, true);
+
+    for expr in ["prod-logs", "metrics-1,prod-logs"] {
+        let err = deleted(expr, default).expect_err("alias").to_string();
+        assert!(err.contains("[prod-logs] matches an alias"), "{err}");
+    }
+    let ignored = deleted("prod-logs,metrics-1", options(true, true)).expect("ignored");
+    assert_eq!(ignored, ["metrics-1"]);
+    assert!(deleted("prod-*", default).expect("pattern").is_empty());
+    assert!(deleted("prod-*,metrics-1", options(false, false)).is_err());
+    assert!(deleted("missing,metrics-1", default).is_err());
+    let rest = deleted("*,-logs-*", default).expect("exclusion");
+    assert_eq!(rest, ["metrics-1", "secret-1"]);
 }
 
 trait StoreStateExt {

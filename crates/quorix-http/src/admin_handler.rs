@@ -1191,10 +1191,21 @@ impl<F> AdminHttpHandler<F> {
         let engine = Arc::clone(&self.engine);
         blocking(move || {
             engine.fail_destructive(&expr)?;
-            let targets =
-                engine.resolve_indices(Some(&expr), ignore_unavailable, allow_no_indices)?;
-            for name in targets {
-                engine.delete_index(&name)?;
+            let state = engine.metadata_store().current_state();
+            let targets = quorix_index::resolve_delete_targets(
+                &state,
+                &expr,
+                quorix_index::TargetOptions {
+                    ignore_unavailable,
+                    allow_no_indices,
+                },
+            )?;
+            // All or nothing: a block on one index keeps the others too.
+            for meta in targets.iter().filter_map(|name| state.index_by_name(name)) {
+                crate::indices_ops::check_delete_index_allowed(meta)?;
+            }
+            for name in &targets {
+                engine.delete_index(name)?;
             }
             Ok(())
         })

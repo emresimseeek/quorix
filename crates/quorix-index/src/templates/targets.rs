@@ -3,7 +3,7 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use quorix_common::{ClusterState, QuorixError, QuorixResult, wildcard_match};
 
@@ -187,6 +187,77 @@ pub fn resolve_targets(
         indices,
         index_filters,
     })
+}
+
+/// Resolves the expression of a request that deletes indices. Only names of concrete indices
+/// count: a pattern passes over aliases, data streams and hidden indices, and the name of an
+/// alias is an error, so nothing is deleted behind another name.
+pub fn resolve_delete_targets(
+    state: &ClusterState,
+    expr: &str,
+    opts: TargetOptions,
+) -> QuorixResult<Vec<String>> {
+    let missing = |name: &str| QuorixError::IndexNotFound {
+        index: name.to_owned(),
+        index_uuid: Some("_na_".to_owned()),
+    };
+    let hidden = |name: &str| {
+        name.starts_with(".ds-")
+            || state.index_by_name(name).is_some_and(|meta| {
+                let hidden = meta.settings.extra.get("index.hidden");
+                hidden.is_some_and(|value| value == "true")
+            })
+    };
+    let raw = expr.trim();
+    let raw = if raw.is_empty() { "_all" } else { raw };
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut had_wildcard = false;
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if had_wildcard && let Some(exclude) = part.strip_prefix('-') {
+            selected.retain(|name| !wildcard_match(exclude, name));
+        } else if part == "_all" || part.contains('*') {
+            had_wildcard = true;
+            let pattern = if part == "_all" { "*" } else { part };
+            let matches: Vec<&String> = state
+                .indices_by_name
+                .keys()
+                .filter(|name| wildcard_match(pattern, name))
+                .filter(|name| pattern.starts_with('.') || !hidden(name))
+                .collect();
+            if matches.is_empty() && !opts.allow_no_indices {
+                return Err(missing(part));
+            }
+            selected.extend(matches.into_iter().cloned());
+        } else if state.indices_by_name.contains_key(part) {
+            selected.insert(part.to_owned());
+        } else if opts.ignore_unavailable {
+            continue;
+        } else if state.alias(part).is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "The provided expression [{part}] matches an alias, specify the corresponding concrete indices instead."
+                ),
+            });
+        } else {
+            return Err(missing(part));
+        }
+    }
+    if selected.is_empty() && !opts.allow_no_indices {
+        return Err(missing(raw));
+    }
+    for ds in state.data_streams.values() {
+        if let Some(index) = ds.current_write_index()
+            && selected.contains(index)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index [{index}] is the write index for data stream [{}] and cannot be deleted",
+                    ds.name
+                ),
+            });
+        }
+    }
+    Ok(selected.into_iter().collect())
 }
 
 fn mark_unfiltered(selected: &mut BTreeMap<String, FilterAccum>, index_name: &str) {
