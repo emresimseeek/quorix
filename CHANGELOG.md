@@ -43,7 +43,7 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
   `wasmtime`, remote and local ML inference.
 - `quorix` CLI: server (`--config`, `-E key=value`, `--check-config`), `keystore` and `migrate`
   (`preflight`, `clone-meta`, `reindex`, `snapshot-import`, `shadow-diff`, `verify`) subcommands.
-- Packaging: PGO + BOLT optimised builds for Linux `x86_64` (glibc and static musl) and `aarch64`,
+- Packaging: profile-guided optimised builds for Linux `x86_64` (glibc and static musl) and `aarch64`,
   container images, a Helm chart, SPDX SBOM and `SHA256SUMS`.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.0...HEAD

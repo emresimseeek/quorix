@@ -7,7 +7,7 @@ LLVM BOLT (binary layout optimization), with enforced platform portability contr
 
 | Target | Portability contract |
 | --- | --- |
-| `x86_64-unknown-linux-gnu` | glibc 2.28 (`manylinux_2_28`) baseline, `-C target-cpu=x86-64-v2`, only `libc`/`libm`/`libdl`/`libpthread`/`ld-linux`, max `GLIBC_2.28`, no unguarded `zmm` |
+| `x86_64-unknown-linux-gnu` | glibc 2.28 (`manylinux_2_28`) baseline, `-C target-cpu=x86-64-v2`, only `libc`/`libm`/`libdl`/`libpthread`/`libgcc_s`/`ld-linux`, max `GLIBC_2.28`, no unguarded `zmm` |
 | `aarch64-unknown-linux-gnu` | glibc 2.28 (`manylinux_2_28`) baseline, `JEMALLOC_SYS_WITH_LG_PAGE=16`, `neoverse-n1` default CPU (`QUORIX_AARCH64_TARGET_CPU` override) |
 | `x86_64-unknown-linux-musl` | 100% static binary, `ort` disabled by `cfg(target_env = "musl")`, `+crt-static` |
 
@@ -23,16 +23,17 @@ LLVM BOLT (binary layout optimization), with enforced platform portability contr
 3. **pgo-optimize** — `cargo pgo optimize build` merges `.profraw` and rebuilds with
    `-Cprofile-use`.
 4. **llvm-bolt** — `cargo pgo bolt build --with-pgo`, a BOLT training pass using the same
-   workload driver, then `cargo pgo bolt optimize --with-pgo`.
+   workload driver, then `cargo pgo bolt optimize --with-pgo`. `--skip-bolt` leaves this stage out; the
+   release does so, because the build container has no package with `llvm-bolt`.
 
-Each artifact is written as `dist/release/quorix-<TARGET>` with a sibling
-`quorix-<TARGET>.sha256`, followed by `scripts/release/verify-portability.sh`.
+Each binary is checked by `scripts/release/verify-portability.sh`, stripped and written as
+`dist/release/quorix-<TARGET>` with a sibling `quorix-<TARGET>.sha256`.
 
 ## Prerequisites
 
 - Rust `1.100.1` with the `llvm-tools-preview` component (`llvm-profdata`).
-- `cargo-pgo`: `cargo install cargo-pgo --locked`.
-- `llvm-bolt` and `merge-fdata` from a recent LLVM build.
+- `cargo-pgo`: `cargo install cargo-pgo --version 0.3.0 --locked`.
+- `llvm-bolt` and `merge-fdata` from a recent LLVM build, unless `--skip-bolt` is given.
 - `python3` and `curl` for the training workload.
 - Linux glibc targets must build inside a glibc 2.28 environment such as
   `quay.io/pypa/manylinux_2_28_x86_64` or `quay.io/pypa/manylinux_2_28_aarch64`.
@@ -90,9 +91,9 @@ cargo xtask verify-release-pipeline
 `verify-portability.sh` checks:
 
 - **Linux glibc** — `ldd` and `objdump -p`/`objdump -T` allow only `libc.so.6`, `libm.so.6`,
-  `libdl.so.2`, `libpthread.so.0`, `ld-linux*` (plus virtual `linux-vdso.so.1`), enforce max
+  `libdl.so.2`, `libpthread.so.0`, `libgcc_s.so.1`, `ld-linux*` (plus virtual `linux-vdso.so.1`), enforce max
   `GLIBC_2.28`, and scan `objdump -d` for unguarded `zmm` (AVX-512) instructions in the
-  `x86-64-v2` baseline. Runtime-dispatched AVX-512 kernels under `avx512`/`x86::v4` symbols are
+  `x86-64-v2` baseline (on a binary with symbols). Runtime-dispatched AVX-512 kernels under `avx512`/`x86::v4` symbols are
   allowed.
 - **Linux musl** — `file` must report static linking and `ldd` must show no dynamic
   dependencies.

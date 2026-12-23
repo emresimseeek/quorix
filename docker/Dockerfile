@@ -15,6 +15,9 @@
 ARG RUST_VERSION=1.100.1
 ARG RUSTUP_VERSION=1.29.3
 ARG QUORIX_VERSION=1.0.0
+# Where the binary comes from: `builder` compiles it here, `prebuilt` takes image-bin/<arch>/quorix from the
+# build context (the release does this, so that the images hold the optimised release binaries).
+ARG QUORIX_BINARY=builder
 
 # ---------------------------------------------------------------------------------------
 # Stage 1: portable glibc 2.28 build stage
@@ -77,6 +80,17 @@ RUN set -eux; \
 RUN mkdir -p /out/quorix-data
 
 # ---------------------------------------------------------------------------------------
+# Stage 1b: a binary that was built before, laid out like the result of stage 1
+# ---------------------------------------------------------------------------------------
+FROM scratch AS prebuilt
+
+ARG TARGETARCH
+COPY image-bin/${TARGETARCH}/quorix /src/target/release/quorix
+COPY image-bin/data /out/quorix-data
+
+FROM ${QUORIX_BINARY} AS binary
+
+# ---------------------------------------------------------------------------------------
 # Stage 2: minimal non-root runtime image (distroless cc-debian12)
 # ---------------------------------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
@@ -92,9 +106,9 @@ LABEL org.opencontainers.image.title="quorix" \
       io.quorix.runtime.libc="glibc-2.28" \
       io.quorix.runtime.seccomp="io_uring-fallback-safe"
 
-COPY --from=builder --chown=65532:65532 /src/target/release/quorix /usr/local/bin/quorix
+COPY --from=binary --chown=65532:65532 /src/target/release/quorix /usr/local/bin/quorix
 
-COPY --from=builder --chown=65532:65532 /out/quorix-data /var/lib/quorix/data
+COPY --from=binary --chown=65532:65532 /out/quorix-data /var/lib/quorix/data
 
 # Distroless nonroot UID/GID is 65532 (override via podSecurityContext in K8s as needed).
 USER 65532:65532

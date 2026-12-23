@@ -84,12 +84,12 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
             use_manylinux: "true"
-            container_image: quay.io/pypa/manylinux_2_28_x86_64
+            container_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
             target_cpu: x86-64-v2
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             use_manylinux: "true"
-            container_image: quay.io/pypa/manylinux_2_28_aarch64
+            container_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
             target_cpu: neoverse-n1
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
@@ -116,7 +116,7 @@ jobs:
         if: matrix.use_manylinux == 'false'
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-pgo
+          tool: cargo-pgo@0.3.0
 
       - name: Install Linux build & verification tools (native targets)
         if: matrix.use_manylinux == 'false'
@@ -124,10 +124,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             binutils file musl-tools llvm clang lld curl python3
-          LLVM_BIN="$(dirname "$(find /usr/lib/llvm-* -name llvm-bolt -type f 2>/dev/null | head -n 1)")"
-          if [ -n "${LLVM_BIN}" ] && [ "${LLVM_BIN}" != "." ]; then
-            echo "${LLVM_BIN}" >> "$GITHUB_PATH"
-          fi
 
       - name: Build & optimize (manylinux_2_28 container)
         if: matrix.use_manylinux == 'true'
@@ -143,6 +139,7 @@ jobs:
             -w /workspace \
             -e CARGO_TERM_COLOR=always \
             -e SOURCE_DATE_EPOCH \
+            -e RELEASE_OUT_DIR \
             -e QUORIX_TRAIN_DOCS \
             -e QUORIX_TRAIN_ITERATIONS \
             -e QUORIX_TRAIN_VECTOR_DOCS \
@@ -160,21 +157,14 @@ jobs:
                 rustup component add llvm-tools-preview
               fi
               if ! command -v cargo-pgo >/dev/null 2>&1; then
-                cargo install cargo-pgo --locked
+                cargo install cargo-pgo --version 0.3.0 --locked
               fi
-              if ! command -v llvm-bolt >/dev/null 2>&1; then
-                (dnf install -y llvm || yum install -y llvm)
-                BOLT_PATH="$(find /usr -name llvm-bolt -type f 2>/dev/null | head -n 1 || true)"
-                if [ -n "${BOLT_PATH}" ]; then
-                  export PATH="$(dirname "${BOLT_PATH}"):$PATH"
-                fi
-              fi
+              # The build ends with scripts/release/verify-portability.sh. No llvm-bolt: the
+              # distribution of the container has no package for it.
               scripts/release/build-pgo-bolt.sh \
                 --target "${{ matrix.target }}" \
+                --skip-bolt \
                 --out-dir "${RELEASE_OUT_DIR}"
-              scripts/release/verify-portability.sh \
-                --binary "${RELEASE_OUT_DIR}/quorix-${{ matrix.target }}" \
-                --target "${{ matrix.target }}"
             '
 
       - name: Build & optimize (native)
@@ -188,21 +178,17 @@ jobs:
         run: |
           scripts/release/build-pgo-bolt.sh \
             --target "${{ matrix.target }}" \
+            --skip-bolt \
             --out-dir "${RELEASE_OUT_DIR}"
-
-      - name: Verify portability contract (native)
-        if: matrix.use_manylinux == 'false'
-        run: |
-          scripts/release/verify-portability.sh \
-            --binary "${RELEASE_OUT_DIR}/quorix-${{ matrix.target }}" \
-            --target "${{ matrix.target }}"
 
       - name: Verify SHA-256 checksum
         run: |
           cd "${RELEASE_OUT_DIR}"
           sha256sum -c "quorix-${{ matrix.target }}.sha256"
 
+      # Also after a failed check, so that the binary can be examined; the release needs this job to pass.
       - name: Upload release binary and SHA-256
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quorix-pgo-bolt-${{ matrix.target }}

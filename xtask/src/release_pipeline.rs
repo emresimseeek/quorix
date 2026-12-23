@@ -252,7 +252,12 @@ pub fn validate_glibc_ldd_output(output: &str) -> Result<Vec<String>, String> {
         }
         let allowed = matches!(
             lib.as_str(),
-            "libc.so.6" | "libm.so.6" | "libdl.so.2" | "libpthread.so.0" | "linux-vdso.so.1"
+            "libc.so.6"
+                | "libm.so.6"
+                | "libdl.so.2"
+                | "libpthread.so.0"
+                | "libgcc_s.so.1"
+                | "linux-vdso.so.1"
         ) || lib.starts_with("ld-linux");
         if !allowed {
             return Err(format!("unexpected glibc shared library dependency: {lib}"));
@@ -745,6 +750,7 @@ mod tests {
         let output = "linux-vdso.so.1 (0x00007ffd1234)\n\
 \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f00)\n\
 \tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f01)\n\
+\tlibgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f03)\n\
 \t/lib64/ld-linux-x86-64.so.2 (0x00007f02)\n";
         let libs = validate_glibc_ldd_output(output).expect("allowed libs must pass");
         assert!(libs.contains(&"libc.so.6".to_owned()));
@@ -754,10 +760,10 @@ mod tests {
     #[test]
     fn ldd_rejects_unexpected_library_and_unresolved() {
         let extra = "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\n\
-\tlibgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x2)\n\
+\tlibssl.so.3 => /lib/x86_64-linux-gnu/libssl.so.3 (0x2)\n\
 \t/lib64/ld-linux-x86-64.so.2 (0x3)\n";
         let err = validate_glibc_ldd_output(extra).expect_err("extra lib must fail");
-        assert!(err.contains("libgcc_s.so.1"));
+        assert!(err.contains("libssl.so.3"));
 
         let unresolved = "\tlibc.so.6 => not found\n";
         let err = validate_glibc_ldd_output(unresolved).expect_err("not found must fail");

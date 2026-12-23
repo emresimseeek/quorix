@@ -141,13 +141,13 @@ LINK_FLAGS=()
 case "${TARGET}" in
   x86_64-unknown-linux-gnu)
     TARGET_CPU="x86-64-v2"
-    # Static libgcc keeps ldd limited to glibc/libm/libdl/libpthread; --build-id=sha1 is deterministic.
-    LINK_FLAGS=("-C link-arg=-Wl,--build-id=sha1" "-C link-arg=-static-libgcc")
+    # --build-id=sha1 is deterministic.
+    LINK_FLAGS=("-C link-arg=-Wl,--build-id=sha1")
     ;;
   aarch64-unknown-linux-gnu)
     export JEMALLOC_SYS_WITH_LG_PAGE="${JEMALLOC_SYS_WITH_LG_PAGE:-16}"
     TARGET_CPU="${QUORIX_AARCH64_TARGET_CPU:-neoverse-n1}"
-    LINK_FLAGS=("-C link-arg=-Wl,--build-id=sha1" "-C link-arg=-static-libgcc")
+    LINK_FLAGS=("-C link-arg=-Wl,--build-id=sha1")
     ;;
   x86_64-unknown-linux-musl)
     TARGET_CPU="x86-64-v2"
@@ -174,8 +174,6 @@ export TZ=UTC
 export LC_ALL=C
 export ZERO_AR_DATE=1
 export CARGO_INCREMENTAL=0
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-export CARGO_PROFILE_RELEASE_LTO=fat
 export CARGO_TARGET_DIR="${WORK_DIR}/cargo-target"
 
 BIN_DIR="${CARGO_TARGET_DIR}/${TARGET}/release"
@@ -285,7 +283,14 @@ stage_llvm_bolt() {
   run cp "${source_bin}" "${final}"
   run chmod 755 "${final}"
 
+  # The check needs the symbols: it tells runtime-dispatched AVX-512 kernels by their names.
+  if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
+    run "${VERIFY_SCRIPT}" --binary "${final}" --target "${TARGET}"
+  fi
+  run strip --strip-unneeded "${final}"
+
   if [[ "${DRY_RUN}" -eq 0 ]]; then
+    run "${final}" --version
     local dir base hash
     dir="$(dirname "${final}")"
     base="$(basename "${final}")"
@@ -298,10 +303,6 @@ stage_llvm_bolt() {
     fi
     printf '%s  %s\n' "${hash}" "${base}" > "${dir}/${base}.sha256"
     log "wrote ${final} (sha256 ${hash})"
-  fi
-
-  if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
-    run "${VERIFY_SCRIPT}" --binary "${final}" --target "${TARGET}"
   fi
 }
 

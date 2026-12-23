@@ -110,7 +110,8 @@ verify_linux_glibc() {
       libc.so.6)
         saw_libc=1
         ;;
-      libm.so.6 | libdl.so.2 | libpthread.so.0 | linux-vdso.so.1)
+      # libgcc_s holds the unwinder that the Rust standard library links on glibc targets.
+      libm.so.6 | libdl.so.2 | libpthread.so.0 | libgcc_s.so.1 | linux-vdso.so.1)
         ;;
       ld-linux*)
         ;;
@@ -128,7 +129,7 @@ verify_linux_glibc() {
   while IFS= read -r lib; do
     [[ -n "${lib}" ]] || continue
     case "${lib}" in
-      libc.so.6 | libm.so.6 | libdl.so.2 | libpthread.so.0) ;;
+      libc.so.6 | libm.so.6 | libdl.so.2 | libpthread.so.0 | libgcc_s.so.1) ;;
       *) fail "unexpected DT_NEEDED library: ${lib}" ;;
     esac
   done <<< "${needed}"
@@ -158,36 +159,21 @@ verify_linux_glibc() {
 
 verify_no_unguarded_avx512() {
   require_tool objdump
-  local disasm_file
-  disasm_file="$(mktemp "${TMPDIR:-/tmp}/quorix-objdump.XXXXXX")" || fail "mktemp failed"
-  if ! objdump -d --no-show-raw-insn "${BINARY}" > "${disasm_file}" 2>&1; then
-    rm -f "${disasm_file}"
-    fail "objdump -d failed"
+  # Demangled names; kernels under avx512 or x86::v4 run only after is_x86_feature_detected!.
+  local bad_symbols bad
+  bad_symbols="$(objdump -d -C --no-show-raw-insn "${BINARY}" | awk '
+    /^[0-9a-fA-F]+ <.*>:$/ { sym = $0; sub(/^[0-9a-fA-F]+ </, "", sym); sub(/>:$/, "", sym); next }
+    /zmm[0-9]/ {
+      low = tolower(sym)
+      if (low !~ /avx_?512|x86(_64)?::v4/) count[sym]++
+    }
+    END { for (s in count) printf "%d in <%s>\n", count[s], s }')" || fail "objdump -d failed"
+  bad=0
+  if [[ -n "${bad_symbols}" ]]; then
+    bad="$(printf '%s\n' "${bad_symbols}" | wc -l | tr -d ' ')"
+    printf '%s\n' "${bad_symbols}" | sort -rn | head -n 60 | cut -c1-300 >&2 || true
   fi
-
-  local current_sym="" line lower_sym bad=0
-  local sym_re='^[0-9a-fA-F]+ <(.+)>:$'
-  local zmm_re='zmm[0-9]+'
-  while IFS= read -r line; do
-    if [[ "${line}" =~ ${sym_re} ]]; then
-      current_sym="${BASH_REMATCH[1]}"
-      continue
-    fi
-    if [[ "${line}" =~ ${zmm_re} ]]; then
-      lower_sym="$(printf '%s' "${current_sym}" | tr '[:upper:]' '[:lower:]')"
-      case "${lower_sym}" in
-        *avx512* | *avx_512* | *x86::v4* | *x86_64::v4*)
-          # Runtime feature-gated AVX-512 kernel; guarded by is_x86_feature_detected!.
-          ;;
-        *)
-          bad=$((bad + 1))
-          echo "[verify-portability] unguarded AVX-512 instruction in <${current_sym}>: ${line}" >&2
-          ;;
-      esac
-    fi
-  done < "${disasm_file}"
-  rm -f "${disasm_file}"
-  [[ "${bad}" -eq 0 ]] || fail "detected ${bad} unguarded AVX-512 (zmm) instruction(s) in x86-64-v2 baseline build"
+  [[ "${bad}" -eq 0 ]] || fail "found unguarded AVX-512 (zmm) instructions in ${bad} function(s) of the x86-64-v2 baseline build"
 }
 
 verify_linux_musl() {
