@@ -138,6 +138,8 @@ fn drive(
         ledger: Mutex::new(Ledger::new(acks)),
         views: cluster.views(),
         stop: AtomicBool::new(false),
+        pause: AtomicBool::new(false),
+        in_flight: AtomicU64::new(0),
         ops: AtomicU64::new(1),
         hang_limit: Duration::from_secs(o.hang_limit),
         hung: Mutex::new(Vec::new()),
@@ -159,7 +161,7 @@ fn drive(
 
     let end = started + Duration::from_secs_f64(o.minutes * 60.0);
     let mut rng = Rng::derive(o.seed, 1);
-    plan::run(cluster, &mut rng, journal, end, &mut failures);
+    plan::run(cluster, &mut rng, journal, end, &mut failures, &load);
 
     journal.note("plan ended; writers stop, all nodes run");
     load.stop.store(true, Ordering::SeqCst);
@@ -186,6 +188,9 @@ fn drive(
         load.read_errors.load(Ordering::SeqCst),
         ledger.ids().len()
     );
+    for (what, count) in &ledger.errors {
+        println!("answer {count:6} x {what}");
+    }
     for w in &ledger.warnings {
         println!("warning: {w}");
     }

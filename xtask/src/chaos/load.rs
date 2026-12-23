@@ -15,10 +15,22 @@ use super::rng::Rng;
 
 pub const INDEX: &str = "chaos";
 
+struct Flight<'a>(&'a AtomicU64);
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Load {
     pub ledger: Mutex<Ledger>,
     pub views: Vec<Arc<NodeView>>,
     pub stop: AtomicBool,
+    /// Set while a check needs the writers to stand still.
+    pub pause: AtomicBool,
+    /// Writes that are on their way.
+    pub in_flight: AtomicU64,
     pub ops: AtomicU64,
     pub hang_limit: Duration,
     pub hung: Mutex<Vec<String>>,
@@ -64,6 +76,18 @@ impl Load {
         }
         reply
     }
+}
+
+fn error_label(status: u16, item: &Value) -> String {
+    let error = if item["error"].is_object() {
+        &item["error"]
+    } else {
+        item
+    };
+    let kind = error["type"].as_str().unwrap_or("?");
+    let reason = error["reason"].as_str().unwrap_or("");
+    let reason: String = reason.chars().take(80).collect();
+    format!("{status} {kind}: {reason}")
 }
 
 fn outcome_of_item(kind: Kind, status: u16, item: &Value) -> Outcome {
@@ -122,6 +146,12 @@ fn pick_kind(rng: &mut Rng) -> Kind {
 pub fn writer(load: &Load, seed: u64, w: u64) {
     let mut rng = Rng::derive(seed, 100 + w);
     while !load.stop.load(Ordering::SeqCst) {
+        if load.pause.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        load.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _flight = Flight(&load.in_flight);
         let view = load.pick(&mut rng);
         let term_at_start = load.ledger().max_term();
         if rng.chance(15) {
@@ -133,15 +163,23 @@ pub fn writer(load: &Load, seed: u64, w: u64) {
             let p = Pending { id, kind, op };
             let (method, path, body) = single_request(&p, w, &mut rng);
             let reply = load.send(view, method, &path, &body);
+            let reply_kind = reply.as_ref().map(|_| ()).map_err(|f| *f);
             let outcome = match reply {
                 Ok(r) => {
                     let item = r.json().unwrap_or(Value::Null);
-                    outcome_of_item(kind, r.status, &item)
+                    let outcome = outcome_of_item(kind, r.status, &item);
+                    if r.status >= 400 {
+                        load.ledger().count_error(error_label(r.status, &item));
+                    }
+                    outcome
                 }
                 Err(Failure::NotSent) => Outcome::NoEffect,
                 Err(Failure::TimedOut) => Outcome::Unknown { timed_out: true },
                 Err(Failure::Unknown) => Outcome::Unknown { timed_out: false },
             };
+            if let Err(f) = &reply_kind {
+                load.ledger().count_error(format!("client: {f:?}"));
+            }
             load.ledger()
                 .record(&p.id, p.kind, p.op, p.applied(), &outcome, term_at_start);
         }
@@ -232,6 +270,9 @@ fn bulk(load: &Load, view: &NodeView, w: u64, rng: &mut Rng, term_at_start: u64)
                 .as_u64()
                 .and_then(|s| u16::try_from(s).ok())
                 .unwrap_or(500);
+            if status >= 400 {
+                ledger.count_error(error_label(status, &item));
+            }
             outcome_of_item(p.kind, status, &item)
         } else {
             match &reply {
@@ -292,7 +333,8 @@ pub fn reader(load: &Load, seed: u64, r: u64, writers: u64) {
                     && (term, seq) < high
                 {
                     load.ledger().warn(format!(
-                        "stale read of [{id}] on {}: (term {term}, seq_no {seq}) below the acknowledged {high:?}",
+                        "at {:.1}s stale read of [{id}] on {}: (term {term}, seq_no {seq}) below the acknowledged {high:?}",
+                        view.now_ms() as f64 / 1000.0,
                         view.name
                     ));
                 }

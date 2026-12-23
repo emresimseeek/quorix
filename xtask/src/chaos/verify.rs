@@ -31,26 +31,16 @@ fn listing(cluster: &Cluster, i: usize) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-pub fn check(cluster: &Cluster, load: &Load) -> Vec<String> {
+/// Reads every written id on every node; the copies must be equal and each must be a state
+/// that the acknowledged writes allow. Returns the failures and the ids that exist.
+pub fn compare_copies(cluster: &Cluster, load: &Load, limit: Duration) -> (Vec<String>, BTreeSet<String>) {
     let mut failures = Vec::new();
     let n = cluster.len();
-    for i in 0..n {
-        let r = http::request(
-            cluster.addr(i),
-            "POST",
-            &format!("/{INDEX}/_refresh"),
-            "",
-            READ_LIMIT,
-        );
-        if !r.as_ref().is_ok_and(|r| r.status == 200) {
-            failures.push(format!("refresh on {} failed", cluster.name(i)));
-        }
-    }
     let ids = load.ledger().ids();
     let mut present = BTreeSet::new();
     for id in &ids {
         let seen: Vec<Result<Seen, String>> = (0..n)
-            .map(|i| read_doc(cluster.addr(i), id, READ_LIMIT))
+            .map(|i| read_doc(cluster.addr(i), id, limit))
             .collect();
         let mut good = Vec::new();
         for (i, s) in seen.iter().enumerate() {
@@ -87,6 +77,27 @@ pub fn check(cluster: &Cluster, load: &Load) -> Vec<String> {
             present.insert(id.clone());
         }
     }
+    (failures, present)
+}
+
+pub fn check(cluster: &Cluster, load: &Load) -> Vec<String> {
+    let mut failures = Vec::new();
+    let n = cluster.len();
+    for i in 0..n {
+        let r = http::request(
+            cluster.addr(i),
+            "POST",
+            &format!("/{INDEX}/_refresh"),
+            "",
+            READ_LIMIT,
+        );
+        if !r.as_ref().is_ok_and(|r| r.status == 200) {
+            failures.push(format!("refresh on {} failed", cluster.name(i)));
+        }
+    }
+    let ids = load.ledger().ids();
+    let (mismatches, present) = compare_copies(cluster, load, READ_LIMIT);
+    failures.extend(mismatches);
     let known: BTreeSet<String> = ids.into_iter().collect();
     for i in 0..n {
         match listing(cluster, i) {

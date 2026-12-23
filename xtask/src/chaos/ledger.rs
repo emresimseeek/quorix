@@ -1,6 +1,6 @@
 //! The log of what the writers did and what was acknowledged, and the rules checked on it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
 
@@ -57,6 +57,8 @@ pub struct Ledger {
     acks: File,
     pub acked: u64,
     pub unknown: u64,
+    /// How often each failure answer came: status and error type.
+    pub errors: BTreeMap<String, u64>,
 }
 
 const MAX_NOTES: usize = 40;
@@ -72,6 +74,7 @@ impl Ledger {
             acks,
             acked: 0,
             unknown: 0,
+            errors: BTreeMap::new(),
         }
     }
 
@@ -83,6 +86,10 @@ impl Ledger {
         if self.violations.len() < MAX_NOTES {
             self.violations.push(text);
         }
+    }
+
+    pub fn count_error(&mut self, what: String) {
+        *self.errors.entry(what).or_default() += 1;
     }
 
     pub fn warn(&mut self, text: String) {

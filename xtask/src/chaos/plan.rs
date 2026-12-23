@@ -1,9 +1,11 @@
 //! The seeded plan of faults and the journal of what it did.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::http;
-use super::load::INDEX;
+use super::load::{INDEX, Load};
+use super::verify;
 use super::nodes::{Cluster, FROZEN, RUNNING};
 use super::rng::Rng;
 
@@ -18,6 +20,10 @@ impl Journal {
             start,
             lines: Vec::new(),
         }
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.start.elapsed().as_secs()
     }
 
     pub fn note(&mut self, text: &str) {
@@ -182,6 +188,7 @@ pub fn run(
     journal: &mut Journal,
     end: Instant,
     failures: &mut Vec<String>,
+    load: &Load,
 ) {
     let mut round = 0;
     while Instant::now() < end {
@@ -234,8 +241,38 @@ pub fn run(
         if rng.chance(40) {
             let ok = wait_green(cluster, Duration::from_secs(60));
             journal.note(if ok { "green again" } else { "not green after 60s" });
+            if ok {
+                probe(cluster, journal, failures, load);
+            }
         } else {
             wait_with_watch(cluster, Duration::from_secs(rng.range(1, 12)));
         }
+    }
+}
+
+/// With the writers standing still, every copy must hold the same, allowed state of every id.
+fn probe(cluster: &Cluster, journal: &mut Journal, failures: &mut Vec<String>, load: &Load) {
+    load.pause.store(true, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(60);
+    while load.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut problems = verify::compare_copies(cluster, load, Duration::from_secs(20)).0;
+    if !problems.is_empty() {
+        // One more look after a moment, to tell a delay from a difference that stays.
+        std::thread::sleep(Duration::from_secs(5));
+        problems = verify::compare_copies(cluster, load, Duration::from_secs(20)).0;
+    }
+    load.pause.store(false, Ordering::SeqCst);
+    if problems.is_empty() {
+        journal.note("probe: all copies equal");
+    } else {
+        journal.note(&format!("probe: {} problem(s)", problems.len()));
+        failures.extend(
+            problems
+                .into_iter()
+                .take(10)
+                .map(|p| format!("probe at {}s: {p}", journal.elapsed_secs())),
+        );
     }
 }
