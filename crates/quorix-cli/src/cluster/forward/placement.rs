@@ -50,6 +50,16 @@ pub fn copies_of(state: &ClusterState, expr: Option<&str>) -> Vec<IndexCopies> {
         .collect()
 }
 
+/// `true` when `expr` reaches an index through a filtered alias.
+#[must_use]
+pub fn has_alias_filter(state: &ClusterState, expr: Option<&str>) -> bool {
+    let opts = TargetOptions {
+        ignore_unavailable: true,
+        allow_no_indices: true,
+    };
+    resolve_targets(state, expr, opts).is_ok_and(|r| r.has_any_filter())
+}
+
 /// `true` when `node` is in sync for every index.
 fn serves_all(node: &NodeId, indices: &[IndexCopies]) -> bool {
     indices

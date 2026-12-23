@@ -16,9 +16,12 @@ use tokio::time::Instant;
 
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::merge::{avg_as_stats, merge_count, merge_field_caps, merge_search};
-use super::placement::{IndexCopies, copies_of, read_node};
+use super::placement::{IndexCopies, copies_of, has_alias_filter, read_node};
 use super::{ForwardingHandler, READ_WAIT, call_node_http, error_of, is_present};
 use crate::cluster::core::ClusterCore;
+
+/// Most searches of one `_msearch` that run over several nodes at the same time.
+const MAX_CONCURRENT_SEARCHES: usize = 10;
 
 /// The requests that are cut by index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,7 +401,16 @@ impl ForwardingHandler {
             let state = self.core.state();
             match self.serving(&state, expr) {
                 Serving::One(_) => return None,
-                Serving::Nobody(copies) => copies,
+                Serving::Nobody(copies) => {
+                    // The parts go by index name, which would drop the filter of an alias.
+                    if kind != Kind::FieldCaps && has_alias_filter(&state, expr) {
+                        let (status, value) = refuse(
+                            "a filtered alias cannot be used over indices that live on different nodes",
+                        );
+                        return Some(json_response(status, &value));
+                    }
+                    copies
+                }
             }
         };
         let body: Value = if ctx.body.trim_ascii().is_empty() {
@@ -576,13 +588,32 @@ impl ForwardingHandler {
             request.body = body.into_bytes().into();
             requests.push((node.clone(), request));
         }
+        // Only the parameters that shape the answer go on to the searches over several nodes;
+        // at most `MAX_CONCURRENT_SEARCHES` of them run at the same time.
+        let answer_query = ctx
+            .uri
+            .query()
+            .unwrap_or("")
+            .split('&')
+            .filter(|pair| {
+                matches!(
+                    pair.split_once('=').map_or(*pair, |(k, _)| k),
+                    "rest_total_hits_as_int" | "typed_keys"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SEARCHES));
         let mut cross = JoinSet::new();
         for (position, route) in routes.iter().enumerate() {
             if let Route::Across(copies, body) = route {
                 let (core, base) = (Arc::clone(&self.core), base.clone());
                 let (copies, body) = (copies.clone(), body.clone());
+                let (permits, query) = (Arc::clone(&permits), answer_query.clone());
                 cross.spawn(async move {
-                    let merged = run_across(&core, Kind::Search, &base, "", &body, &copies).await;
+                    let _permit = permits.acquire_owned().await;
+                    let merged =
+                        run_across(&core, Kind::Search, &base, &query, &body, &copies).await;
                     (position, merged)
                 });
             }

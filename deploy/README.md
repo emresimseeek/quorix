@@ -247,6 +247,6 @@ a copy of one node's directory does not start as a node of another cluster.
 - The snapshot API does not hold index data yet (see Backup).
 - Merged searches over indices on different nodes support the common aggregations (`terms`, `histogram`,
   `date_histogram`, `range`, `filter`, `filters`, `missing`, `global`, `min`, `max`, `sum`, `avg`, `stats`,
-  `value_count`); others, and `collapse`, `rescore`, `suggest`, `profile`, `pit` and `scroll`, answer
-  `400` when the indices are not on one node. Searches over indices that share a node are not limited.
+  `value_count`); others, and `collapse`, `rescore`, `suggest`, `profile`, `pit` and `scroll`, and a
+  filtered alias, answer `400` when the indices are not on one node. Searches over indices that share a node are not limited.
 - Query data source credentials are kept in the cluster state in clear text.
