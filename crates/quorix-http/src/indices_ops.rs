@@ -342,6 +342,8 @@ pub struct TermVectorToken {
     pub position: u32,
     pub start_offset: u32,
     pub end_offset: u32,
+    /// Base64 payload when the field stores payloads.
+    pub payload: Option<String>,
 }
 
 /// Per-field term vector output.
@@ -374,6 +376,7 @@ pub struct TermVectorsRequest {
     pub fields: Option<Vec<String>>,
     pub positions: bool,
     pub offsets: bool,
+    pub payloads: bool,
     pub field_statistics: bool,
     pub term_statistics: bool,
     pub realtime: bool,
@@ -1666,6 +1669,13 @@ impl SingleNodeEngine {
                     }
                 });
 
+            let stores_payload = req.payloads
+                && meta
+                    .mapping
+                    .get_field_path(&field)
+                    .and_then(quorix_index::field_term_vector)
+                    .is_some_and(|mode| mode.contains("payloads"))
+                && index_analyzers.stores_type_payload(&analyzer_name);
             let mut by_term: BTreeMap<String, Vec<TermVectorToken>> = BTreeMap::new();
             let mut sum_ttf = 0u64;
             let mut base_pos = 0u32;
@@ -1687,6 +1697,9 @@ impl SingleNodeEngine {
                 {
                     let mut max_pos = base_pos;
                     for tok in tokens {
+                        let payload = stores_payload.then(|| {
+                            crate::xcontent::base64::encode_base64(tok.token_type.as_bytes())
+                        });
                         let pos = base_pos.saturating_add(tok.position);
                         if pos >= max_pos {
                             max_pos = pos.saturating_add(1);
@@ -1695,6 +1708,7 @@ impl SingleNodeEngine {
                             position: pos,
                             start_offset: base_offset.saturating_add(tok.start_offset),
                             end_offset: base_offset.saturating_add(tok.end_offset),
+                            payload,
                         };
                         by_term.entry(tok.token).or_default().push(token_entry);
                         sum_ttf += 1;

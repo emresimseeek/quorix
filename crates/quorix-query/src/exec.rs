@@ -1394,7 +1394,7 @@ fn collect_plan_stats(
             cache_term_stat(&q.field, term.as_bytes(), shard_stats, cache)?;
         }
         Query::Match(q) => {
-            let analyzer_name = resolve_analyzer_name(q, segments, sec);
+            let analyzer_name = resolve_analyzer_name(q, segments, sec, analyzers);
             let tokens = analyze_query_text(analyzers, &analyzer_name, &q.query)?;
             for tok in tokens {
                 cache_term_stat_of(
@@ -2336,12 +2336,18 @@ fn resolve_match_entry<'seg>(
     let analyzer_name = q
         .analyzer
         .as_deref()
-        .or_else(|| field_info.and_then(|fi| fi.analyzer.as_deref()))
-        .unwrap_or(if constant_score {
-            "keyword"
-        } else {
-            "standard"
-        });
+        .or_else(|| {
+            field_info
+                .and_then(|fi| fi.analyzer.as_deref())
+                .map(|name| analyzers.search_name_for(name))
+        })
+        .unwrap_or(
+            if constant_score && field_info.is_some_and(|fi| fi.field_type != "match_only_text") {
+                "keyword"
+            } else {
+                analyzers.default_search_name()
+            },
+        );
     let tokens_with_pos =
         analyze_and_dedup_cached(analyzers, analyzer_name, &q.query, analyzed_cache)?;
     if tokens_with_pos.is_empty() {
@@ -2382,7 +2388,14 @@ fn resolve_match_entry<'seg>(
         )?);
     }
 
-    let mut no_match = q.operator == MatchOperator::And && terms.iter().any(Option::is_none);
+    let mut no_match = q.operator == MatchOperator::And
+        && if synonym_groups.is_empty() {
+            terms.iter().any(Option::is_none)
+        } else {
+            synonym_groups
+                .iter()
+                .any(|group| group.iter().all(|&i| terms[i].is_none()))
+        };
     if required > clause_count.max(1) {
         no_match = true;
     }
@@ -3370,7 +3383,11 @@ fn plan_match_tokens(analyzed: Vec<AnalyzedTerm>, q: &MatchQuery) -> PlannedMatc
             }
         }
         let clause_count = synonym_groups.len();
-        let required = resolve_match_required(q, clause_count);
+        let required = if q.operator == MatchOperator::And {
+            clause_count
+        } else {
+            resolve_match_required(q, clause_count)
+        };
         return PlannedMatchTokens {
             tokens,
             mults,
@@ -4875,7 +4892,7 @@ fn clause_max_score(clause: &Query, ctx: &ExecCtx<'_, '_>) -> Option<f32> {
                     });
                 }
                 if entry.constant_score {
-                    return Some(m.boost.max(0.0));
+                    return Some(m.boost.max(0.0) * entry.terms.len().max(1) as f32);
                 }
                 let sum = if !entry.synonym_groups.is_empty() {
                     sum_score_caps(entry.synonym_scorers.iter().flatten())
@@ -4908,7 +4925,7 @@ fn clause_max_score(clause: &Query, ctx: &ExecCtx<'_, '_>) -> Option<f32> {
                 });
             }
             if state.constant_score {
-                return Some(m.boost.max(0.0));
+                return Some(m.boost.max(0.0) * state.tokens.len().max(1) as f32);
             }
             let sum = if !state.synonym_groups.is_empty() {
                 sum_score_caps(state.synonym_scorers.iter().flatten())
@@ -5594,6 +5611,7 @@ fn is_constant_score_field_type(field_type: &str) -> bool {
             | "token_count"
             | "wildcard"
             | "flat_object"
+            | "match_only_text"
     )
 }
 
@@ -7592,7 +7610,12 @@ fn eval_resolved_match_window<'seg>(
     let cursors = &mut ctx.match_cache.resolved_cursors[slot];
     let use_const_score = entry.constant_score;
 
-    match q.operator {
+    let grouped_op = if entry.synonym_groups.is_empty() {
+        q.operator
+    } else {
+        MatchOperator::Or
+    };
+    match grouped_op {
         MatchOperator::And => {
             let mut running_mask = *active_mask;
             let mut dirty_mask = SelectionMask::new_empty();
@@ -7682,7 +7705,8 @@ fn eval_resolved_match_window<'seg>(
             };
             if needs_score && !out_mask.is_empty() {
                 if use_const_score {
-                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                    out_scores
+                        .add_assign_const_masked(out_mask, q.boost * entry.terms.len() as f32);
                 } else if !summed_wide {
                     out_scores.add_assign_masked(out_mask, &local_scores);
                 }
@@ -7784,7 +7808,10 @@ fn eval_resolved_match_window<'seg>(
                 });
                 if needs_score && !out_mask.is_empty() {
                     if use_const_score {
-                        out_scores.add_assign_const_masked(out_mask, q.boost);
+                        out_mask.for_each_active(|rel| {
+                            out_scores.0[rel as usize] +=
+                                q.boost * f32::from(match_counts[rel as usize]);
+                        });
                     } else {
                         out_scores.add_assign_masked(out_mask, &local_scores);
                     }
@@ -7803,6 +7830,7 @@ fn eval_resolved_match_window<'seg>(
                 return Ok(());
             }
             if required == 1 {
+                let mut const_counts = [0_u16; MICRO_BATCH_DOCS];
                 let mut wide = (needs_score
                     && !use_const_score
                     && entry.terms.iter().filter(|t| t.is_some()).count() >= 3)
@@ -7853,13 +7881,21 @@ fn eval_resolved_match_window<'seg>(
                         w.fold(&term_mask);
                     }
                     out_mask.or_assign(&term_mask);
+                    if use_const_score {
+                        term_mask.for_each_active(|rel| {
+                            const_counts[rel as usize] += 1;
+                        });
+                    }
                 }
                 if let Some(mut w) = wide.take() {
                     w.finish(out_mask, out_mask, out_scores);
                     scratch.return_wide(w);
                 }
                 if needs_score && use_const_score && !out_mask.is_empty() {
-                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                    out_mask.for_each_active(|rel| {
+                        out_scores.0[rel as usize] +=
+                            q.boost * f32::from(const_counts[rel as usize]);
+                    });
                 }
                 return Ok(());
             }
@@ -7938,7 +7974,10 @@ fn eval_resolved_match_window<'seg>(
             };
             if needs_score && !out_mask.is_empty() {
                 if use_const_score {
-                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                    out_mask.for_each_active(|rel| {
+                        out_scores.0[rel as usize] +=
+                            q.boost * f32::from(match_counts[rel as usize]);
+                    });
                 } else if !summed_wide {
                     out_scores.add_assign_masked(out_mask, &local_scores);
                 }
@@ -8046,7 +8085,12 @@ fn eval_match_window(
     };
 
     let use_const_score = state.constant_score;
-    match q.operator {
+    let grouped_op = if state.synonym_groups.is_empty() {
+        q.operator
+    } else {
+        MatchOperator::Or
+    };
+    match grouped_op {
         MatchOperator::And => {
             let mut running_mask = *active_mask;
             let mut local_scores = ScoreBuffer::new();
@@ -8091,7 +8135,8 @@ fn eval_match_window(
             *out_mask = running_mask;
             if needs_score && !out_mask.is_empty() {
                 if use_const_score {
-                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                    out_scores
+                        .add_assign_const_masked(out_mask, q.boost * state.tokens.len() as f32);
                 } else {
                     out_scores.add_assign_masked(out_mask, &local_scores);
                 }
@@ -8191,7 +8236,10 @@ fn eval_match_window(
                     ctx.scratch.return_wide(w);
                 } else if needs_score && !out_mask.is_empty() {
                     if use_const_score {
-                        out_scores.add_assign_const_masked(out_mask, q.boost);
+                        out_mask.for_each_active(|rel| {
+                            out_scores.0[rel as usize] +=
+                                q.boost * f32::from(match_counts[rel as usize]);
+                        });
                     } else {
                         out_scores.add_assign_masked(out_mask, &local_scores);
                     }
@@ -8206,6 +8254,7 @@ fn eval_match_window(
                 && !use_const_score
                 && state.metas.iter().filter(|m| m.is_some()).count() >= 3;
             if required == 1 {
+                let mut const_counts = [0_u16; MICRO_BATCH_DOCS];
                 let mut wide = wide_terms.then(|| ctx.scratch.take_wide());
                 for idx in 0..state.tokens.len() {
                     let Some(meta) = state.metas[idx] else {
@@ -8241,6 +8290,11 @@ fn eval_match_window(
                         stats,
                     )?;
                     out_mask.or_assign(&term_mask);
+                    if use_const_score {
+                        term_mask.for_each_active(|rel| {
+                            const_counts[rel as usize] += 1;
+                        });
+                    }
                     if let Some(w) = wide.as_mut() {
                         w.fold(&term_mask);
                     }
@@ -8250,7 +8304,10 @@ fn eval_match_window(
                     ctx.scratch.return_wide(w);
                 }
                 if needs_score && use_const_score && !out_mask.is_empty() {
-                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                    out_mask.for_each_active(|rel| {
+                        out_scores.0[rel as usize] +=
+                            q.boost * f32::from(const_counts[rel as usize]);
+                    });
                 }
                 return Ok(());
             }
@@ -8310,7 +8367,10 @@ fn eval_match_window(
                 ctx.scratch.return_wide(w);
             } else if needs_score && !out_mask.is_empty() {
                 if use_const_score {
-                    out_scores.add_assign_const_masked(out_mask, q.boost);
+                    out_mask.for_each_active(|rel| {
+                        out_scores.0[rel as usize] +=
+                            q.boost * f32::from(match_counts[rel as usize]);
+                    });
                 } else {
                     out_scores.add_assign_masked(out_mask, &local_scores);
                 }
@@ -8348,12 +8408,18 @@ fn prepare_match_state<'seg>(
     let analyzer_name = q
         .analyzer
         .as_deref()
-        .or_else(|| field_info.and_then(|fi| fi.analyzer.as_deref()))
-        .unwrap_or(if constant_score {
-            "keyword"
-        } else {
-            "standard"
-        });
+        .or_else(|| {
+            field_info
+                .and_then(|fi| fi.analyzer.as_deref())
+                .map(|name| ctx.analyzers.search_name_for(name))
+        })
+        .unwrap_or(
+            if constant_score && field_info.is_some_and(|fi| fi.field_type != "match_only_text") {
+                "keyword"
+            } else {
+                ctx.analyzers.default_search_name()
+            },
+        );
     let tokens_with_pos = analyze_and_dedup_cached(
         ctx.analyzers,
         analyzer_name,
@@ -8389,7 +8455,14 @@ fn prepare_match_state<'seg>(
     for tok in &unique_tokens {
         metas.push(dict.seek_exact(tok.as_bytes())?);
     }
-    let mut no_match = q.operator == MatchOperator::And && metas.iter().any(Option::is_none);
+    let mut no_match = q.operator == MatchOperator::And
+        && if synonym_groups.is_empty() {
+            metas.iter().any(Option::is_none)
+        } else {
+            synonym_groups
+                .iter()
+                .any(|group| group.iter().all(|&i| metas[i].is_none()))
+        };
     if required > clause_count.max(1) {
         no_match = true;
     }
@@ -9044,6 +9117,7 @@ fn resolve_analyzer_name(
     q: &MatchQuery,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
 ) -> String {
     if let Some(name) = &q.analyzer {
         return name.clone();
@@ -9053,10 +9127,10 @@ fn resolve_analyzer_name(
             && let Some(info) = seg.field_info(fid, sec)
             && let Some(name) = &info.analyzer
         {
-            return name.clone();
+            return analyzers.search_name_for(name).to_owned();
         }
     }
-    "standard".to_owned()
+    analyzers.default_search_name().to_owned()
 }
 
 fn analyze_query_tokens_with_pos(
@@ -10528,7 +10602,7 @@ fn single_token(
     if q.minimum_should_match.is_some() {
         return Ok(None);
     }
-    let name = resolve_analyzer_name(q, segments, sec);
+    let name = resolve_analyzer_name(q, segments, sec, analyzers);
     let toks = analyze_query_text(analyzers, &name, &q.query)?;
     let Some(first) = toks.first() else {
         return Ok(None);
@@ -10572,7 +10646,7 @@ fn flatten_match_tokens(
     if q.fuzzy.is_some() {
         return None;
     }
-    let name = resolve_analyzer_name(q, segments, sec);
+    let name = resolve_analyzer_name(q, segments, sec, analyzers);
     let toks = analyze_query_tokens_with_pos(analyzers, &name, &q.query).ok()?;
     if toks.is_empty() || toks.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0) {
         return None;
@@ -10599,8 +10673,11 @@ fn flatten_match_tokens(
         let seg_name = q
             .analyzer
             .as_deref()
-            .or(info.analyzer.as_deref())
-            .unwrap_or("standard");
+            .or(info
+                .analyzer
+                .as_deref()
+                .map(|n| analyzers.search_name_for(n)))
+            .unwrap_or_else(|| analyzers.default_search_name());
         if seg_name != name
             || is_constant_score_field_type(&info.field_type)
             || seg.term_dict(fid, sec).is_none()
@@ -10633,7 +10710,7 @@ fn plan_disjunction(
             if q.operator != MatchOperator::Or {
                 return Ok(None);
             }
-            let name = resolve_analyzer_name(q, segments, sec);
+            let name = resolve_analyzer_name(q, segments, sec, analyzers);
             let toks_with_pos = analyze_query_tokens_with_pos(analyzers, &name, &q.query)?;
             // Synonym expansions (`pos_inc == 0`) must route through `eval_match_window`
             // so they are scored as a blended Lucene `SynonymQuery` rather than summed as
@@ -10677,8 +10754,9 @@ fn plan_disjunction(
                         .or_else(|| {
                             seg.field_info(fid, sec)
                                 .and_then(|fi| fi.analyzer.as_deref())
+                                .map(|n| analyzers.search_name_for(n))
                         })
-                        .unwrap_or("standard");
+                        .unwrap_or_else(|| analyzers.default_search_name());
                     if seg_name != name {
                         return Ok(None);
                     }

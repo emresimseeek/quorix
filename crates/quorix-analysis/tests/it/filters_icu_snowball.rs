@@ -362,7 +362,7 @@ fn snowball_english_german_french_turkish_and_errors_via_analyze_api() {
             .unwrap(),
         )
         .unwrap_err();
-    assert_illegal_argument_envelope(err, "klingon");
+    assert_illegal_argument_envelope(err, "Klingon");
 
     // Non-string language parameter returns 400 illegal_argument_exception envelope.
     let non_str_err = registry

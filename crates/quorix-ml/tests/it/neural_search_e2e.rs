@@ -310,6 +310,7 @@ async fn candle_local_bridge_dense_sparse_rerank_and_pipeline() {
             analyzer: None,
             zero_terms_query: ZeroTermsQuery::None,
             boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
         }),
     );
     let mut resp = make_search_response(vec![
@@ -467,6 +468,7 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
             analyzer: None,
             zero_terms_query: ZeroTermsQuery::None,
             boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
         }),
     );
     // Hit "pasta" starts higher than hit "rust"; remote reranker must invert them!

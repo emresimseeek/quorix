@@ -1195,7 +1195,7 @@ fn query_bytes_from_value(value: &ArenaValue<'_>) -> QuorixResult<Vec<u8>> {
     Ok(out)
 }
 
-fn query_from_q(params: &BTreeMap<String, String>) -> QuorixResult<Option<Vec<u8>>> {
+pub(crate) fn query_from_q(params: &BTreeMap<String, String>) -> QuorixResult<Option<Vec<u8>>> {
     let Some(q) = params.get("q") else {
         return Ok(None);
     };

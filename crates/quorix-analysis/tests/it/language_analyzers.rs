@@ -172,15 +172,12 @@ fn all_35_language_analyzers_are_registered_and_handle_native_text() {
     assert!(!el.contains(&"και".to_owned()), "greek stopword: {el:?}");
     assert!(!el.is_empty());
 
-    // Irish: elision + irish_lowercase (nAthair -> n-athair)
+    // Irish: the prefix `n` is lowered away with its hyphen-less form (as OpenSearch does)
     let ga = tokens(
         &registry,
         json!({ "analyzer": "irish", "text": "nAthair agus d'éire" }),
     );
-    assert!(
-        ga.iter().any(|t| t.contains("n-athair")),
-        "irish eclipsis: {ga:?}"
-    );
+    assert_eq!(ga, vec!["athair", "éire"], "irish eclipsis: {ga:?}");
     assert!(!ga.contains(&"agus".to_owned()), "irish stopword: {ga:?}");
 
     // Catalan & Italian elision
@@ -375,6 +372,6 @@ fn configurable_builtin_analyzer_overrides_in_json() {
         &registry,
         json!({ "analyzer": "fp_custom", "text": "the zeta alpha beta" }),
     );
-    assert_eq!(fp.len(), 1);
-    assert_eq!(fp[0], "alpha|beta");
+    // `zeta|alpha|beta` is longer than 10, and OpenSearch then emits no token at all
+    assert!(fp.is_empty(), "fingerprint over the size limit: {fp:?}");
 }

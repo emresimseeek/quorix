@@ -1034,6 +1034,8 @@ pub struct MatchQuery {
     pub lenient: bool,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// Turns the multi-term paths of a synonym graph into phrases (default `true`).
+    pub auto_generate_synonyms_phrase_query: bool,
 }
 
 /// Compound `bool` query.
@@ -1639,6 +1641,8 @@ pub struct CommonTermsQuery {
     pub analyzer: Option<String>,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// Set for a `match` query with `cutoff_frequency`: stacked tokens make it a plain match.
+    pub group_stacked: bool,
 }
 
 impl CommonTermsQuery {
@@ -1654,6 +1658,7 @@ impl CommonTermsQuery {
             minimum_should_match: None,
             analyzer: None,
             boost: 1.0,
+            group_stacked: false,
         }
     }
 }

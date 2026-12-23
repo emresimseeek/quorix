@@ -275,6 +275,7 @@ fn derived_mapping_parser_and_evaluator_emit_and_match_queries() {
             analyzer: None,
             zero_terms_query: quorix_query::ZeroTermsQuery::None,
             boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
         })
     ));
 

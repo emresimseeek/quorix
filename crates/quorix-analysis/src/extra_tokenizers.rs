@@ -27,13 +27,26 @@ pub const DEFAULT_MAX_GRAM: usize = 2;
 /// Rewrites Java default ASCII shorthand classes (`\w`, `\W`, `\d`, `\D`, `\s`, `\S`) outside
 /// bracket classes into explicit ASCII Unicode-safe character classes so `regex::Regex` matches
 /// Java's default ASCII behavior without rejecting `\W` as invalid UTF-8.
-fn rewrite_java_ascii_shorthands(pattern: &str) -> String {
+pub(crate) fn rewrite_java_ascii_shorthands(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     while let Some(c) = chars.next() {
         if c == '\\' {
             if let Some(&next) = chars.peek() {
+                if in_class {
+                    let repl = match next {
+                        'w' => Some("A-Za-z0-9_"),
+                        'd' => Some("0-9"),
+                        's' => Some(" \t\n\x0B\x0C\r"),
+                        _ => None,
+                    };
+                    if let Some(r) = repl {
+                        chars.next();
+                        out.push_str(r);
+                        continue;
+                    }
+                }
                 if !in_class {
                     let repl = match next {
                         'w' => Some("[A-Za-z0-9_]"),
@@ -133,13 +146,15 @@ fn is_trailing_url_punct(ch: char) -> bool {
 /// Tries to match a URL (`http://`, `https://`, `ftp://`, `file://`) starting at `tail[0]`.
 /// Returns byte length of the URL if matched.
 fn match_url_prefix(tail: &str) -> Option<usize> {
-    let lower_prefix_len = if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case("https://") {
+    let head = tail.as_bytes();
+    let lower_prefix_len = if head.len() >= 8 && head[..8].eq_ignore_ascii_case(b"https://") {
         8
-    } else if tail.len() >= 7
-        && (tail[..7].eq_ignore_ascii_case("http://") || tail[..7].eq_ignore_ascii_case("file://"))
+    } else if head.len() >= 7
+        && (head[..7].eq_ignore_ascii_case(b"http://")
+            || head[..7].eq_ignore_ascii_case(b"file://"))
     {
         7
-    } else if tail.len() >= 6 && tail[..6].eq_ignore_ascii_case("ftp://") {
+    } else if head.len() >= 6 && head[..6].eq_ignore_ascii_case(b"ftp://") {
         6
     } else {
         return None;
@@ -584,18 +599,30 @@ impl Tokenizer for ClassicTokenizer {
                     }
                     scan_end = pos + rel + c.len_utf8();
                 }
-                let mut token_end = scan_end;
-                let mut consumed_end = scan_end;
                 let mut kind = TokenKind::Alphanum;
-                if scan_end + 1 < len
-                    && bytes[scan_end] == b'\''
-                    && matches!(bytes[scan_end + 1], b's' | b'S')
-                    && (scan_end + 2 >= len || !bytes[scan_end + 2].is_ascii_alphanumeric())
-                {
-                    kind = TokenKind::Apostrophe;
-                    consumed_end = scan_end + 2;
-                    token_end = scan_end;
+                // letters, then one or more `'letters` groups form one apostrophe token
+                if input[pos..scan_end].chars().all(char::is_alphabetic) {
+                    loop {
+                        let rest = &input[scan_end..];
+                        let Some(after) = rest.strip_prefix('\'') else {
+                            break;
+                        };
+                        let letters: usize = after
+                            .chars()
+                            .take_while(|c| {
+                                c.is_alphabetic() && !is_classic_cjk(*c) && !is_emoji_like(*c)
+                            })
+                            .map(char::len_utf8)
+                            .sum();
+                        if letters == 0 {
+                            break;
+                        }
+                        scan_end += 1 + letters;
+                        kind = TokenKind::Apostrophe;
+                    }
                 }
+                let token_end = scan_end;
+                let consumed_end = scan_end;
                 let start_utf16 = cursor.advance_utf16(input, pos);
                 let end_utf16 = cursor.advance_utf16(input, consumed_end);
                 cursor.byte_pos = consumed_end;
@@ -647,11 +674,6 @@ fn emit_checked_token<'a>(
 // ============================================================================
 // 3. ThaiTokenizer & IcuTokenizer (ICU4X WordSegmenter)
 // ============================================================================
-
-#[inline]
-fn is_thai_char(ch: char) -> bool {
-    ('\u{0E00}'..='\u{0E7F}').contains(&ch)
-}
 
 #[inline]
 fn is_ideographic(ch: char) -> bool {
@@ -780,27 +802,22 @@ fn next_icu_segment_token<'a>(
         return None;
     }
 
+    // The previous token ended on a boundary, so segmentation can resume right there.
+    let base = cursor.byte_pos;
     let mut prev = 0usize;
-    for boundary in segmenter.segment_str(input) {
+    for boundary in segmenter.segment_str(&input[base..]) {
         if boundary <= prev {
             continue;
         }
-        let seg_start = prev;
-        let seg_end = boundary;
+        let seg_start = base + prev;
+        let seg_end = base + boundary;
         prev = boundary;
 
-        if seg_end <= cursor.byte_pos {
-            continue;
-        }
         let seg = &input[seg_start..seg_end];
         let Some(kind) = classify_segment(seg) else {
             continue;
         };
-        let final_kind = if thai_mode && seg.chars().any(is_thai_char) {
-            TokenKind::SoutheastAsian
-        } else {
-            kind
-        };
+        let final_kind = if thai_mode { TokenKind::Word } else { kind };
         let start_utf16 = cursor.advance_utf16(input, seg_start);
         let end_utf16 = cursor.advance_utf16(input, seg_end);
         cursor.byte_pos = seg_end;
@@ -907,6 +924,8 @@ pub enum TokenCharClass {
     Symbol,
     /// Custom characters listed in `custom_token_chars`.
     Custom,
+    /// One Unicode general category (`uppercase_letter`, `math_symbol`, ...).
+    Category(icu_properties::props::GeneralCategory),
 }
 
 impl TokenCharClass {
@@ -919,8 +938,10 @@ impl TokenCharClass {
             "punctuation" => Ok(Self::Punctuation),
             "symbol" => Ok(Self::Symbol),
             "custom" => Ok(Self::Custom),
-            other => Err(QuorixError::IllegalArgument {
-                reason: format!("unknown token_chars class [{other}]"),
+            other => general_category_by_name(other).map(Self::Category).ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!(
+                    "Unknown token type: '{other}', must be one of [symbol, private_use, paragraph_separator, start_punctuation, unassigned, enclosing_mark, connector_punctuation, letter_number, other_number, math_symbol, lowercase_letter, space_separator, surrogate, initial_quote_punctuation, decimal_digit_number, digit, other_punctuation, dash_punctuation, currency_symbol, non_spacing_mark, custom, format, modifier_letter, control, uppercase_letter, other_symbol, end_punctuation, modifier_symbol, other_letter, line_separator, titlecase_letter, letter, punctuation, combining_spacing_mark, final_quote_punctuation, whitespace]"
+                ),
             }),
         }
     }
@@ -948,11 +969,12 @@ impl TokenCharMatcher {
         for &class in &self.classes {
             let hit = match class {
                 TokenCharClass::Letter => is_lucene_letter(ch),
-                TokenCharClass::Digit => ch.is_numeric(),
+                TokenCharClass::Digit => is_java_digit(ch),
                 TokenCharClass::Whitespace => is_lucene_whitespace(ch),
                 TokenCharClass::Punctuation => is_punctuation_char(ch),
                 TokenCharClass::Symbol => is_symbol_char(ch),
                 TokenCharClass::Custom => self.custom_chars.contains(&ch),
+                TokenCharClass::Category(category) => general_category(ch) == category,
             };
             if hit {
                 return true;
@@ -962,54 +984,103 @@ impl TokenCharMatcher {
     }
 }
 
+/// Maps the general category names of `token_chars` to their category.
+fn general_category_by_name(name: &str) -> Option<icu_properties::props::GeneralCategory> {
+    use icu_properties::props::GeneralCategory as G;
+    Some(match name {
+        "unassigned" => G::Unassigned,
+        "uppercase_letter" => G::UppercaseLetter,
+        "lowercase_letter" => G::LowercaseLetter,
+        "titlecase_letter" => G::TitlecaseLetter,
+        "modifier_letter" => G::ModifierLetter,
+        "other_letter" => G::OtherLetter,
+        "non_spacing_mark" => G::NonspacingMark,
+        "enclosing_mark" => G::EnclosingMark,
+        "combining_spacing_mark" => G::SpacingMark,
+        "decimal_digit_number" => G::DecimalNumber,
+        "letter_number" => G::LetterNumber,
+        "other_number" => G::OtherNumber,
+        "space_separator" => G::SpaceSeparator,
+        "line_separator" => G::LineSeparator,
+        "paragraph_separator" => G::ParagraphSeparator,
+        "control" => G::Control,
+        "format" => G::Format,
+        "private_use" => G::PrivateUse,
+        "surrogate" => G::Surrogate,
+        "dash_punctuation" => G::DashPunctuation,
+        "start_punctuation" => G::OpenPunctuation,
+        "end_punctuation" => G::ClosePunctuation,
+        "connector_punctuation" => G::ConnectorPunctuation,
+        "other_punctuation" => G::OtherPunctuation,
+        "math_symbol" => G::MathSymbol,
+        "currency_symbol" => G::CurrencySymbol,
+        "modifier_symbol" => G::ModifierSymbol,
+        "other_symbol" => G::OtherSymbol,
+        "initial_quote_punctuation" => G::InitialPunctuation,
+        "final_quote_punctuation" => G::FinalPunctuation,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn general_category(ch: char) -> icu_properties::props::GeneralCategory {
+    icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new().get(ch)
+}
+
+/// Java `CharMatcher.Basic.PUNCTUATION`: the `P*` general categories.
 #[inline]
 fn is_punctuation_char(ch: char) -> bool {
-    if ch.is_ascii_punctuation() {
-        return !matches!(ch, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~');
+    use icu_properties::props::GeneralCategory as G;
+    if ch.is_ascii() {
+        return matches!(
+            ch,
+            '!'..='#' | '%'..='*' | ',' | '-' | '.' | '/' | ':' | ';' | '?' | '@' | '['..=']' | '_' | '{' | '}'
+        );
     }
     matches!(
-        ch,
-        '\u{00A1}'
-            | '\u{00AB}'
-            | '\u{00B7}'
-            | '\u{00BB}'
-            | '\u{00BF}'
-            | '\u{2010}'..='\u{2027}'
-            | '\u{2030}'..='\u{205E}'
-            | '\u{3001}'..='\u{3003}'
-            | '\u{3008}'..='\u{3011}'
-            | '\u{3014}'..='\u{301F}'
+        general_category(ch),
+        G::ConnectorPunctuation
+            | G::DashPunctuation
+            | G::ClosePunctuation
+            | G::FinalPunctuation
+            | G::InitialPunctuation
+            | G::OtherPunctuation
+            | G::OpenPunctuation
     )
 }
 
+/// Java `CharMatcher.Basic.SYMBOL`: the `S*` general categories.
 #[inline]
 fn is_symbol_char(ch: char) -> bool {
-    if matches!(ch, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~') {
-        return true;
+    use icu_properties::props::GeneralCategory as G;
+    if ch.is_ascii() {
+        return matches!(ch, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~');
     }
-    let cp = ch as u32;
-    (0x00A2..=0x00A9).contains(&cp)
-        || cp == 0x00AC
-        || (0x00AE..=0x00B1).contains(&cp)
-        || cp == 0x00D7
-        || cp == 0x00F7
-        || (0x20A0..=0x20CF).contains(&cp)
-        || (0x2190..=0x2BFF).contains(&cp)
-        || (0x1F000..=0x1FAFF).contains(&cp)
+    matches!(
+        general_category(ch),
+        G::CurrencySymbol | G::MathSymbol | G::ModifierSymbol | G::OtherSymbol
+    )
+}
+
+/// Java `Character.isDigit`: general category `Nd`.
+#[inline]
+fn is_java_digit(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_digit();
+    }
+    general_category(ch) == icu_properties::props::GeneralCategory::DecimalNumber
 }
 
 /// Validates `min_gram` and `max_gram`.
-fn validate_gram_bounds(min_gram: usize, max_gram: usize, context: &str) -> QuorixResult<()> {
+fn validate_gram_bounds(min_gram: usize, max_gram: usize, _context: &str) -> QuorixResult<()> {
     if min_gram == 0 {
         return Err(QuorixError::IllegalArgument {
-            reason: format!("{context}: min_gram must be greater than 0"),
+            reason: "minGram must be greater than zero".to_owned(),
         });
     }
     if max_gram < min_gram {
         return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "{context}: max_gram ({max_gram}) must be greater than or equal to min_gram ({min_gram})"
-            ),
+            reason: "minGram must not be greater than maxGram".to_owned(),
         });
     }
     Ok(())
@@ -1522,12 +1593,6 @@ impl PathHierarchyTokenizer {
         skip: usize,
         reverse: bool,
     ) -> QuorixResult<Self> {
-        if buffer_size == 0 {
-            return Err(QuorixError::IllegalArgument {
-                reason: "path_hierarchy tokenizer parameter [buffer_size] must be greater than 0"
-                    .to_owned(),
-            });
-        }
         Ok(Self {
             delimiter,
             replacement,
@@ -1756,30 +1821,49 @@ enum CharGroupRule {
     Digit,
     Punctuation,
     Symbol,
-    Cjk,
     Literal(char),
 }
 
 impl CharGroupRule {
     fn parse(spec: &str) -> QuorixResult<Self> {
+        let invalid = || QuorixError::IllegalArgument {
+            reason: format!("Invalid escaped char in [{spec}]"),
+        };
+        if spec.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[tokenize_on_chars] cannot contain empty characters".to_owned(),
+            });
+        }
+        let mut chars = spec.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && ch.len_utf16() == 1
+        {
+            return Ok(Self::Literal(ch));
+        }
+        if let Some(rest) = spec.strip_prefix('\\') {
+            let mut it = rest.chars();
+            let lit = match it.next() {
+                Some('\\') => '\\',
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some('b') => '\u{8}',
+                Some('f') => '\u{c}',
+                Some('u') if spec.len() <= 6 => u32::from_str_radix(&rest[1..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(invalid)?,
+                _ => return Err(invalid()),
+            };
+            return Ok(Self::Literal(lit));
+        }
         match spec {
             "whitespace" => Ok(Self::Whitespace),
             "letter" => Ok(Self::Letter),
             "digit" => Ok(Self::Digit),
             "punctuation" => Ok(Self::Punctuation),
             "symbol" => Ok(Self::Symbol),
-            "cjk" => Ok(Self::Cjk),
-            other => {
-                let mut chars = other.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) => Ok(Self::Literal(ch)),
-                    _ => Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "char_group tokenizer: invalid tokenize_on_chars entry [{other}]"
-                        ),
-                    }),
-                }
-            }
+            _ => Err(invalid()),
         }
     }
 
@@ -1788,10 +1872,9 @@ impl CharGroupRule {
         match self {
             Self::Whitespace => is_lucene_whitespace(ch),
             Self::Letter => is_lucene_letter(ch),
-            Self::Digit => ch.is_numeric(),
+            Self::Digit => is_java_digit(ch),
             Self::Punctuation => is_punctuation_char(ch),
             Self::Symbol => is_symbol_char(ch),
-            Self::Cjk => is_ideographic(ch) || is_hiragana(ch) || is_katakana(ch) || is_hangul(ch),
             Self::Literal(c) => *c == ch,
         }
     }
@@ -1808,7 +1891,7 @@ pub struct CharGroupTokenizer {
 impl Default for CharGroupTokenizer {
     fn default() -> Self {
         Self {
-            rules: vec![CharGroupRule::Whitespace],
+            rules: Vec::new(),
             max_token_length: DEFAULT_MAX_TOKEN_LENGTH,
         }
     }
@@ -1825,9 +1908,6 @@ impl CharGroupTokenizer {
         let mut rules = Vec::new();
         for item in tokenize_on_chars {
             rules.push(CharGroupRule::parse(item.as_ref())?);
-        }
-        if rules.is_empty() {
-            rules.push(CharGroupRule::Whitespace);
         }
         Ok(Self {
             rules,

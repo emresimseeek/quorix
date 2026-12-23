@@ -17,6 +17,7 @@ struct StagedToken {
     pos_len: u32,
     kind: TokenKind,
     is_keyword: bool,
+    term_freq: u32,
 }
 
 /// Reusable staging buffer holding token text in a contiguous arena alongside metadata records.
@@ -25,6 +26,7 @@ pub struct TokenBuffer {
     text_arena: String,
     tokens: Vec<StagedToken>,
     cursor: usize,
+    final_offset: u32,
 }
 
 impl TokenBuffer {
@@ -35,6 +37,7 @@ impl TokenBuffer {
             text_arena: String::new(),
             tokens: Vec::new(),
             cursor: 0,
+            final_offset: 0,
         }
     }
 
@@ -45,7 +48,18 @@ impl TokenBuffer {
             text_arena: String::with_capacity(text_bytes),
             tokens: Vec::with_capacity(token_cap),
             cursor: 0,
+            final_offset: 0,
         }
+    }
+
+    /// Offset just behind the analysed text, as reported by the tokenizer at the end of the stream.
+    #[must_use]
+    pub const fn final_offset(&self) -> u32 {
+        self.final_offset
+    }
+
+    pub(crate) const fn set_final_offset(&mut self, offset: u32) {
+        self.final_offset = offset;
     }
 
     /// Clears staged tokens and resets the read cursor while keeping allocated capacity.
@@ -185,7 +199,33 @@ impl TokenBuffer {
             pos_len,
             kind,
             is_keyword,
+            term_freq: 1,
         });
+    }
+
+    /// Sets the term frequency of the most recently staged token.
+    pub fn set_last_term_freq(&mut self, term_freq: u32) {
+        if let Some(last) = self.tokens.last_mut() {
+            last.term_freq = term_freq;
+        }
+    }
+
+    /// Iterates over staged tokens with their `is_keyword` flag and term frequency.
+    pub fn iter_tokens_full(&self) -> impl Iterator<Item = (TokenRef<'_>, bool, u32)> {
+        self.tokens.iter().map(|tok| {
+            (
+                TokenRef {
+                    text: &self.text_arena[tok.text_start..tok.text_end],
+                    start_utf16: tok.start_utf16,
+                    end_utf16: tok.end_utf16,
+                    pos_inc: tok.pos_inc,
+                    pos_len: tok.pos_len,
+                    kind: tok.kind,
+                },
+                tok.is_keyword,
+                tok.term_freq,
+            )
+        })
     }
 
     /// Non-consumingly iterates over all staged tokens.
@@ -377,6 +417,11 @@ impl<'a> TokenEmitter<'a> {
         self.emitted += 1;
     }
 
+    /// Sets the term frequency of the token emitted last.
+    pub fn set_last_term_freq(&mut self, term_freq: u32) {
+        self.buffer.set_last_term_freq(term_freq);
+    }
+
     /// Returns the number of tokens emitted through this sink during the current filter call.
     #[must_use]
     pub const fn emitted_count(&self) -> usize {
@@ -490,6 +535,11 @@ pub trait TokenFilter {
     /// Returns `true` if this filter requires buffering the full token stream before emitting
     /// (for example `synonym_graph`, `shingle`, `unique`, `remove_duplicates`, `flatten_graph`).
     fn is_stream_filter(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the filter can emit tokens that span several positions.
+    fn may_emit_graph(&self) -> bool {
         false
     }
 
@@ -694,6 +744,12 @@ impl Analyzer {
     #[must_use]
     pub fn token_filter_count(&self) -> usize {
         self.token_filters.len()
+    }
+
+    /// Returns `true` if a token filter of this analyzer can emit a token graph.
+    #[must_use]
+    pub fn may_emit_graph(&self) -> bool {
+        self.token_filters.iter().any(|f| f.may_emit_graph())
     }
 
     /// Returns `true` if any configured token filter requires full-stream buffering.
@@ -915,6 +971,29 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
     }
 
     fn buffer_full_stream(&mut self) {
+        let text_len = match self.scratch.active_text {
+            ActiveText::Original => self.input.len(),
+            ActiveText::BufA => self.scratch.char_buf_a.len(),
+            ActiveText::BufB => self.scratch.char_buf_b.len(),
+        };
+        let mut end = crate::utf16::utf8_to_utf16_len(match self.scratch.active_text {
+            ActiveText::Original => self.input,
+            ActiveText::BufA => &self.scratch.char_buf_a,
+            ActiveText::BufB => &self.scratch.char_buf_b,
+        });
+        if text_len > 0 {
+            for (filter, corrector) in self
+                .analyzer
+                .char_filters
+                .iter()
+                .zip(self.scratch.char_correctors.iter())
+                .rev()
+            {
+                end = filter.correct_offset(end, corrector);
+            }
+        }
+        self.scratch.stage_a.set_final_offset(end);
+        self.scratch.stage_b.set_final_offset(end);
         self.scratch.stage_a.clear();
         loop {
             let raw_opt = match self.scratch.active_text {
@@ -1081,6 +1160,7 @@ pub(crate) fn run_filter_stage(
     if filter.is_stream_filter() {
         dst.clear();
         let mut staged = TokenBuffer::new();
+        staged.set_final_offset(src.final_offset());
         if *pending_pos_inc > 0 {
             let mut first = true;
             for (mut tok, kw) in src.iter_tokens_with_keyword() {

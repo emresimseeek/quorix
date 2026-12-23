@@ -554,6 +554,7 @@ fn percolator_parity_against_brute_force_across_query_types() {
                 analyzer: None,
                 zero_terms_query: ZeroTermsQuery::None,
                 boost: 1.5,
+                auto_generate_synonyms_phrase_query: true,
             }),
         ),
         (
@@ -568,6 +569,7 @@ fn percolator_parity_against_brute_force_across_query_types() {
                 analyzer: None,
                 zero_terms_query: ZeroTermsQuery::None,
                 boost: 1.0,
+                auto_generate_synonyms_phrase_query: true,
             }),
         ),
         (
@@ -714,6 +716,7 @@ fn percolator_10k_stored_queries_parity() {
             analyzer: None,
             zero_terms_query: ZeroTermsQuery::None,
             boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
         });
         perc.register(PercolatedQuery::new(format!("rule_{i}"), q), &analyzers)
             .expect("register");

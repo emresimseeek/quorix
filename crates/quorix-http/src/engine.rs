@@ -3820,17 +3820,17 @@ impl SingleNodeEngine {
                     index: None,
                     caused_by: None,
                 })?;
-            registry.apply_index_settings_json(&value).map_err(|err| {
-                QuorixError::MapperParsing {
-                    reason: match err {
+            registry
+                .apply_index_settings_json(&value)
+                .map_err(|err| match err {
+                    QuorixError::IllegalArgument { reason }
+                    | QuorixError::Parsing { reason, .. } => {
                         QuorixError::IllegalArgument { reason }
-                        | QuorixError::Parsing { reason, .. } => reason,
-                        other => other.to_string(),
+                    }
+                    other => QuorixError::IllegalArgument {
+                        reason: other.to_string(),
                     },
-                    index: None,
-                    caused_by: None,
-                }
-            })?;
+                })?;
         }
         Ok(Arc::new(registry))
     }
@@ -5274,6 +5274,13 @@ impl SingleNodeEngine {
                 effective.field = None;
             }
             return registry.analyze(&effective);
+        }
+        if let Some(name) = request.analyzer.as_deref()
+            && !self.analyzers.contains_analyzer(name)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("failed to find global analyzer [{name}]"),
+            });
         }
         self.analyzers.analyze(request)
     }
@@ -11946,6 +11953,7 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
     let mut coerce: Option<bool> = None;
     let mut refresh_interval_ms: Option<u64> = None;
     let mut extra: BTreeMap<String, String> = BTreeMap::new();
+    let mut flat_analysis: Option<serde_json::Value> = None;
     if !body.iter().all(u8::is_ascii_whitespace) {
         let parsed: Body = serde_json::from_slice(body).map_err(|err| {
             let msg = err.to_string();
@@ -11970,6 +11978,9 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
             && let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object)
         {
             crate::index_settings::store_create_settings(settings, &mut extra)?;
+            if let Some(flat) = crate::analysis_flat::expand_flat_analysis(settings) {
+                flat_analysis = Some(flat);
+            }
         }
         if let Some(block) = parsed.settings {
             let mut blocks = vec![&block];
@@ -12108,6 +12119,16 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
                     }
                 }
             }
+        }
+    }
+    if let Some(flat) = flat_analysis {
+        let mut base = extra
+            .get("__quorix_analysis")
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        crate::analysis_flat::merge_json(&mut base, flat);
+        if let Ok(serialized) = serde_json::to_string(&base) {
+            extra.insert("__quorix_analysis".to_owned(), serialized);
         }
     }
     let mut settings = IndexSettings::new(shards, replicas);

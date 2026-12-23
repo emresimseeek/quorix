@@ -198,6 +198,10 @@ fn write_term_vectors_result(out: &mut Vec<u8>, res: &TermVectorsResult) {
                     write_u64(out, u64::from(tok.start_offset));
                     out.extend_from_slice(b",\"end_offset\":");
                     write_u64(out, u64::from(tok.end_offset));
+                    if let Some(payload) = &tok.payload {
+                        out.extend_from_slice(b",\"payload\":");
+                        write_json_str(out, payload);
+                    }
                     out.push(b'}');
                 }
                 out.push(b']');
@@ -233,34 +237,10 @@ fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
         }
         return Ok(query_json.unwrap_or_else(|| "{\"match_all\":{}}".to_owned()));
     }
-    let extra = &ctx.query.extra;
-    if let Some(q) = extra.get("q")
-        && !q.is_empty()
+    if let Some(dsl) = crate::search_dsl::query_from_q(&ctx.query.extra)?
+        && let Ok(text) = String::from_utf8(dsl)
     {
-        let mut qs = serde_json::Map::new();
-        qs.insert("query".to_owned(), serde_json::Value::String(q.clone()));
-        for (param, field) in [
-            ("df", "default_field"),
-            ("analyzer", "analyzer"),
-            ("default_operator", "default_operator"),
-        ] {
-            if let Some(v) = extra.get(param) {
-                qs.insert(field.to_owned(), serde_json::Value::String(v.clone()));
-            }
-        }
-        for (param, field) in [
-            ("analyze_wildcard", "analyze_wildcard"),
-            ("lenient", "lenient"),
-        ] {
-            if let Some(v) = extra.get(param) {
-                qs.insert(
-                    field.to_owned(),
-                    serde_json::Value::Bool(v.is_empty() || v == "true"),
-                );
-            }
-        }
-        let query = serde_json::json!({ "query_string": qs });
-        return Ok(query.to_string());
+        return Ok(text);
     }
     Ok("{\"match_all\":{}}".to_owned())
 }
@@ -327,6 +307,7 @@ fn parse_mtermvectors_requests(
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Vec::new());
     }
+    let default_payloads = true;
     let mut arena = DocArenaPool::new();
     let parsed = parse_document_dedup(body, &mut arena)?;
     let mut reqs = Vec::new();
@@ -397,6 +378,10 @@ fn parse_mtermvectors_requests(
                 .get("offsets")
                 .and_then(ArenaValue::as_bool)
                 .unwrap_or(default_offsets);
+            let payloads = obj
+                .get("payloads")
+                .and_then(ArenaValue::as_bool)
+                .unwrap_or(default_payloads);
             let realtime = obj
                 .get("realtime")
                 .and_then(ArenaValue::as_bool)
@@ -408,6 +393,7 @@ fn parse_mtermvectors_requests(
                 fields,
                 positions,
                 offsets,
+                payloads,
                 field_statistics,
                 term_statistics,
                 realtime,
@@ -454,6 +440,10 @@ fn parse_mtermvectors_requests(
             .and_then(|o| o.get("offsets"))
             .and_then(ArenaValue::as_bool)
             .unwrap_or(default_offsets);
+        let payloads = params_obj
+            .and_then(|o| o.get("payloads"))
+            .and_then(ArenaValue::as_bool)
+            .unwrap_or(default_payloads);
         let realtime = params_obj
             .and_then(|o| o.get("realtime"))
             .and_then(ArenaValue::as_bool)
@@ -467,6 +457,7 @@ fn parse_mtermvectors_requests(
                     fields: fields.clone(),
                     positions,
                     offsets,
+                    payloads,
                     field_statistics,
                     term_statistics,
                     realtime,
@@ -1714,6 +1705,7 @@ async fn op_termvectors(
     let id = ctx.matched.param("id").map(str::to_owned);
     let positions = param_bool(&ctx.query.extra, "positions", true)?;
     let offsets = param_bool(&ctx.query.extra, "offsets", true)?;
+    let payloads = param_bool(&ctx.query.extra, "payloads", true)?;
     let field_statistics = param_bool(&ctx.query.extra, "field_statistics", true)?;
     let term_statistics = param_bool(&ctx.query.extra, "term_statistics", false)?;
     let realtime = param_bool(&ctx.query.extra, "realtime", true)?;
@@ -1726,6 +1718,7 @@ async fn op_termvectors(
         fields: body_fields.or(query_fields),
         positions,
         offsets,
+        payloads,
         field_statistics,
         term_statistics,
         realtime,

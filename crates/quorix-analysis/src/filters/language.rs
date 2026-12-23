@@ -2,7 +2,6 @@
 //! elision presets, Dutch stemmer override defaults, `fingerprint` stream filter, and safe
 //! `stopwords_path` loading for OpenSearch 3.10.1 / Lucene 10 built-in language analyzers.
 
-use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
 use quorix_common::{QuorixError, QuorixResult};
@@ -213,250 +212,6 @@ impl TokenFilter for PersianNormalizationFilter {
 }
 
 // ---------------------------------------------------------------------------
-// 4. `indic_normalization` token filter
-// ---------------------------------------------------------------------------
-
-/// Normalizes Indic Unicode sequences matching Lucene 10 `IndicNormalizer` (zero-width joiners,
-/// nukta compositions, Devanagari candrabindu/visarga spacing).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct IndicNormalizationFilter;
-
-impl IndicNormalizationFilter {
-    /// Creates a new [`IndicNormalizationFilter`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl TokenFilter for IndicNormalizationFilter {
-    fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        if token.text.is_ascii() {
-            out.emit(token);
-            return;
-        }
-        let mut changed = false;
-        let mut buf = String::with_capacity(token.text.len());
-        for ch in token.text.chars() {
-            match ch {
-                '\u{200C}' | '\u{200D}' => changed = true,
-                '\u{0958}' => {
-                    buf.push('\u{0915}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{0959}' => {
-                    buf.push('\u{0916}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{095A}' => {
-                    buf.push('\u{0917}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{095B}' => {
-                    buf.push('\u{091C}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{095C}' => {
-                    buf.push('\u{0921}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{095D}' => {
-                    buf.push('\u{0922}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{095E}' => {
-                    buf.push('\u{092B}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                '\u{095F}' => {
-                    buf.push('\u{092F}');
-                    buf.push('\u{093C}');
-                    changed = true;
-                }
-                other => buf.push(other),
-            }
-        }
-        if changed {
-            out.emit_with_text(token, &buf);
-        } else {
-            out.emit(token);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 5. `hindi_normalization` token filter
-// ---------------------------------------------------------------------------
-
-/// Normalizes Hindi Devanagari orthography matching Lucene 10 `HindiNormalizer`:
-/// candrabindu -> anusvara, removes nukta, collapses short/long vowels (`ी`->`ि`, `ू`->`ु`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HindiNormalizationFilter;
-
-impl HindiNormalizationFilter {
-    /// Creates a new [`HindiNormalizationFilter`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl TokenFilter for HindiNormalizationFilter {
-    fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        if token.text.is_ascii() {
-            out.emit(token);
-            return;
-        }
-        let mut changed = false;
-        let mut buf = String::with_capacity(token.text.len());
-        for ch in token.text.chars() {
-            match ch {
-                '\u{0901}' => {
-                    buf.push('\u{0902}'); // candrabindu -> anusvara
-                    changed = true;
-                }
-                '\u{093C}' => changed = true, // nukta
-                '\u{0929}' => {
-                    buf.push('\u{0928}');
-                    changed = true;
-                }
-                '\u{0931}' => {
-                    buf.push('\u{0930}');
-                    changed = true;
-                }
-                '\u{0934}' => {
-                    buf.push('\u{0933}');
-                    changed = true;
-                }
-                '\u{0945}' | '\u{0946}' | '\u{0948}' => {
-                    buf.push('\u{0947}');
-                    changed = true;
-                }
-                '\u{0949}' | '\u{094A}' | '\u{094C}' => {
-                    buf.push('\u{094B}');
-                    changed = true;
-                }
-                '\u{090D}' | '\u{090E}' | '\u{0910}' => {
-                    buf.push('\u{090F}');
-                    changed = true;
-                }
-                '\u{0911}' | '\u{0912}' | '\u{0914}' => {
-                    buf.push('\u{0913}');
-                    changed = true;
-                }
-                '\u{0906}' => {
-                    buf.push('\u{0905}');
-                    changed = true;
-                }
-                '\u{0908}' => {
-                    buf.push('\u{0907}');
-                    changed = true;
-                }
-                '\u{090A}' => {
-                    buf.push('\u{0909}');
-                    changed = true;
-                }
-                '\u{0940}' => {
-                    buf.push('\u{093F}');
-                    changed = true;
-                }
-                '\u{0942}' => {
-                    buf.push('\u{0941}');
-                    changed = true;
-                }
-                other => buf.push(other),
-            }
-        }
-        if changed {
-            out.emit_with_text(token, &buf);
-        } else {
-            out.emit(token);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 6. `bengali_normalization` token filter
-// ---------------------------------------------------------------------------
-
-/// Normalizes Bengali orthography matching Lucene 10 `BengaliNormalizer`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct BengaliNormalizationFilter;
-
-impl BengaliNormalizationFilter {
-    /// Creates a new [`BengaliNormalizationFilter`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl TokenFilter for BengaliNormalizationFilter {
-    fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        if token.text.is_ascii() {
-            out.emit(token);
-            return;
-        }
-        let mut changed = false;
-        let mut buf = String::with_capacity(token.text.len());
-        for ch in token.text.chars() {
-            match ch {
-                '\u{0981}' => {
-                    buf.push('\u{0982}'); // candrabindu -> anusvara
-                    changed = true;
-                }
-                '\u{09BC}' => changed = true, // nukta
-                '\u{0986}' => {
-                    buf.push('\u{0985}');
-                    changed = true;
-                }
-                '\u{0988}' => {
-                    buf.push('\u{0987}');
-                    changed = true;
-                }
-                '\u{098A}' => {
-                    buf.push('\u{0989}');
-                    changed = true;
-                }
-                '\u{09C0}' => {
-                    buf.push('\u{09BF}');
-                    changed = true;
-                }
-                '\u{09C2}' => {
-                    buf.push('\u{09C1}');
-                    changed = true;
-                }
-                '\u{09DC}' => {
-                    buf.push('\u{09A1}');
-                    changed = true;
-                }
-                '\u{09DD}' => {
-                    buf.push('\u{09A2}');
-                    changed = true;
-                }
-                '\u{09DF}' => {
-                    buf.push('\u{09AF}');
-                    changed = true;
-                }
-                other => buf.push(other),
-            }
-        }
-        if changed {
-            out.emit_with_text(token, &buf);
-        } else {
-            out.emit(token);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 7. `sorani_normalization` token filter
 // ---------------------------------------------------------------------------
 
@@ -612,48 +367,34 @@ impl TokenFilter for FingerprintFilter {
 
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         dst.clear();
-        let mut unique = BTreeSet::new();
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut max_end_utf16 = 0u32;
+        let mut output_size = 0usize;
         for tok in src.iter_tokens() {
-            unique.insert(tok.text.to_owned());
             if tok.end_utf16 > max_end_utf16 {
                 max_end_utf16 = tok.end_utf16;
             }
-        }
-        if unique.is_empty() {
-            return;
-        }
-        let mut joined = String::new();
-        let mut joined_chars = 0usize;
-        let sep_chars = self.separator.chars().count();
-        for (idx, term) in unique.iter().enumerate() {
-            let term_chars = term.chars().count();
-            let needed = if idx == 0 {
-                term_chars
-            } else {
-                sep_chars + term_chars
-            };
-            if self.max_output_size > 0 && joined_chars + needed > self.max_output_size {
-                if idx == 0 {
-                    for ch in term.chars().take(self.max_output_size) {
-                        joined.push(ch);
-                    }
+            if output_size > self.max_output_size {
+                continue;
+            }
+            if seen.insert(tok.text) {
+                if !unique.is_empty() {
+                    output_size += 1;
                 }
-                break;
+                unique.push(tok.text);
+                output_size += tok.text.encode_utf16().count();
             }
-            if idx > 0 {
-                joined.push_str(&self.separator);
-            }
-            joined.push_str(term);
-            joined_chars += needed;
         }
-        if joined.is_empty() {
+        if unique.is_empty() || output_size > self.max_output_size {
             return;
         }
+        unique.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        let joined = unique.join(&self.separator);
         dst.push_token_with_keyword(
             &joined,
             0,
-            max_end_utf16,
+            src.final_offset().max(max_end_utf16),
             1,
             1,
             TokenKind::Fingerprint,

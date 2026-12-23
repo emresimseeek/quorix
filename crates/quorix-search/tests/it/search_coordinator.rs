@@ -658,6 +658,7 @@ fn source_filtering_fls_dls_masking_docvalue_fields_and_count() {
             analyzer: Some("standard".into()),
             zero_terms_query: quorix_query::ZeroTermsQuery::None,
             boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
         }),
     );
     let mres = coord

@@ -15,6 +15,7 @@ pub mod expression_lang;
 pub mod float_lit;
 pub mod function_score;
 pub mod geo;
+pub mod graph_match;
 pub mod highlight;
 pub mod hybrid;
 pub mod intervals;

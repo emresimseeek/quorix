@@ -585,6 +585,7 @@ async fn full_text_match_pushdown_populates_score_column() {
         zero_terms_query: quorix_query::ZeroTermsQuery::None,
         analyzer: None,
         boost: 1.0,
+        auto_generate_synonyms_phrase_query: true,
     });
 
     let exec = QuorixSqlExecutor::new();

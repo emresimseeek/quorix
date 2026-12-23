@@ -33,6 +33,8 @@ pub enum TokenKind {
     Shingle,
     /// CJK overlapping bigram (`<DOUBLE>`).
     Double,
+    /// CJK character that is output alone (`<SINGLE>`).
+    Single,
     /// Trailing possessive token (`<APOSTROPHE>`).
     Apostrophe,
     /// Classic tokenizer CJK character (`<CJ>`).
@@ -45,6 +47,12 @@ pub enum TokenKind {
     Acronym,
     /// Hostname token such as `example.com` (`<HOST>`).
     Host,
+    /// Common-grams bigram (`gram`).
+    Gram,
+    /// Min-hash filter output (`MIN_HASH`).
+    MinHash,
+    /// Compound word part (`subword`).
+    Subword,
     /// Unclassified or custom token (`unknown`).
     #[default]
     Unknown,
@@ -69,12 +77,16 @@ impl TokenKind {
             Self::Fingerprint => "fingerprint",
             Self::Shingle => "shingle",
             Self::Double => "<DOUBLE>",
+            Self::Single => "<SINGLE>",
             Self::Apostrophe => "<APOSTROPHE>",
             Self::Cj => "<CJ>",
             Self::Url => "<URL>",
             Self::Email => "<EMAIL>",
             Self::Acronym => "<ACRONYM>",
             Self::Host => "<HOST>",
+            Self::Gram => "gram",
+            Self::MinHash => "MIN_HASH",
+            Self::Subword => "subword",
             Self::Unknown => "unknown",
         }
     }

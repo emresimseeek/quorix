@@ -6,6 +6,7 @@
 use hashbrown::HashMap;
 use quorix_common::{QuorixError, QuorixResult};
 
+use crate::filters::lucene_stem;
 use crate::filters::snowball::{SnowballLanguage, SnowballStemmerFilter};
 use crate::pipeline::{TokenEmitter, TokenFilter};
 use crate::token::TokenRef;
@@ -120,7 +121,31 @@ where
 }
 
 fn porter1_stem(word: &str) -> String {
-    if word.len() <= 2 || word.chars().any(char::is_uppercase) {
+    if word.is_ascii() {
+        return porter1_stem_ascii(word);
+    }
+    // Every non-ASCII char is one consonant; the suffix rules only ever touch ASCII.
+    let originals: Vec<char> = word.chars().filter(|c| !c.is_ascii()).collect();
+    let masked: String = word
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '\u{7F}' })
+        .collect();
+    let stemmed = porter1_stem_ascii(&masked);
+    let mut next = originals.into_iter();
+    stemmed
+        .chars()
+        .map(|c| {
+            if c == '\u{7F}' {
+                next.next().unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn porter1_stem_ascii(word: &str) -> String {
+    if word.chars().count() <= 2 {
         return word.to_owned();
     }
     let mut w = word.as_bytes().to_vec();
@@ -418,44 +443,17 @@ fn kstem_word(word: &str) -> String {
 #[derive(Debug, Clone)]
 enum StemmerBackend {
     Snowball(SnowballStemmerFilter),
-    Porter1,
-    PossessiveEnglish,
     LightEnglish,
-    MinimalEnglish,
     LightSimple(LightStemmerKind),
+    Porter,
+    Buffer(fn(&mut [char], usize) -> usize),
+    Str(fn(&str) -> Option<String>),
 }
 
 #[derive(Debug, Clone, Copy)]
 enum LightStemmerKind {
     German,
     French,
-    Spanish,
-    Italian,
-    Portuguese,
-    Brazilian,
-    Russian,
-    Swedish,
-    Norwegian,
-    Finnish,
-    Hungarian,
-    Indonesian,
-    MinimalGerman,
-    MinimalFrench,
-    MinimalPortuguese,
-    Lovins,
-    Armenian,
-    Basque,
-    Bengali,
-    Bulgarian,
-    Catalan,
-    Czech,
-    Estonian,
-    Galician,
-    Hindi,
-    Irish,
-    Latvian,
-    Lithuanian,
-    Sorani,
 }
 
 /// OpenSearch `stemmer` token filter dispatching across 38+ named languages and stemmer variants.
@@ -465,103 +463,177 @@ pub struct StemmerFilter {
     backend: StemmerBackend,
 }
 
+fn norwegian_light_bokmaal(s: &mut [char], len: usize) -> usize {
+    lucene_stem::norwegian_light_stem(
+        s,
+        len,
+        lucene_stem::NorwegianVariant {
+            bokmaal: true,
+            nynorsk: false,
+        },
+    )
+}
+fn norwegian_light_nynorsk(s: &mut [char], len: usize) -> usize {
+    lucene_stem::norwegian_light_stem(
+        s,
+        len,
+        lucene_stem::NorwegianVariant {
+            bokmaal: false,
+            nynorsk: true,
+        },
+    )
+}
+fn norwegian_minimal_bokmaal(s: &mut [char], len: usize) -> usize {
+    lucene_stem::norwegian_minimal_stem(
+        s,
+        len,
+        lucene_stem::NorwegianVariant {
+            bokmaal: true,
+            nynorsk: false,
+        },
+    )
+}
+fn norwegian_minimal_nynorsk(s: &mut [char], len: usize) -> usize {
+    lucene_stem::norwegian_minimal_stem(
+        s,
+        len,
+        lucene_stem::NorwegianVariant {
+            bokmaal: false,
+            nynorsk: true,
+        },
+    )
+}
+
+fn capitalized(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 impl StemmerFilter {
     /// Parses an OpenSearch `stemmer` `language`/`name` string.
     pub fn from_language(name: &str) -> QuorixResult<Self> {
         let lower = name.to_ascii_lowercase();
         let backend = match lower.as_str() {
-            "english" | "porter2" => {
+            "english" | "porter" => StemmerBackend::Porter,
+            "porter2" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::English))
             }
-            "porter" | "porter1" => StemmerBackend::Porter1,
-            "possessive_english" => StemmerBackend::PossessiveEnglish,
-            "light_english" => StemmerBackend::LightEnglish,
-            "minimal_english" => StemmerBackend::MinimalEnglish,
-            "lovins" => StemmerBackend::LightSimple(LightStemmerKind::Lovins),
+            "possessive_english" | "possessiveenglish" => {
+                StemmerBackend::Buffer(lucene_stem::english_possessive_stem)
+            }
+            "light_english" | "lightenglish" | "kstem" => StemmerBackend::LightEnglish,
+            "minimal_english" | "minimalenglish" | "plural_english" => {
+                StemmerBackend::Buffer(lucene_stem::english_minimal_stem)
+            }
             "turkish" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Turkish))
             }
             "german" | "german2" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::German))
             }
-            "light_german" => StemmerBackend::LightSimple(LightStemmerKind::German),
-            "minimal_german" => StemmerBackend::LightSimple(LightStemmerKind::MinimalGerman),
+            "light_german" | "lightgerman" => StemmerBackend::LightSimple(LightStemmerKind::German),
+            "minimal_german" | "minimalgerman" => {
+                StemmerBackend::Buffer(lucene_stem::german_minimal_stem)
+            }
             "french" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::French))
             }
-            "light_french" => StemmerBackend::LightSimple(LightStemmerKind::French),
-            "minimal_french" => StemmerBackend::LightSimple(LightStemmerKind::MinimalFrench),
+            "light_french" | "lightfrench" => StemmerBackend::LightSimple(LightStemmerKind::French),
+            "minimal_french" | "minimalfrench" => {
+                StemmerBackend::Buffer(lucene_stem::french_minimal_stem)
+            }
             "spanish" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Spanish))
             }
-            "light_spanish" => StemmerBackend::LightSimple(LightStemmerKind::Spanish),
+            "light_spanish" | "lightspanish" => {
+                StemmerBackend::Buffer(lucene_stem::spanish_light_stem)
+            }
             "italian" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Italian))
             }
-            "light_italian" => StemmerBackend::LightSimple(LightStemmerKind::Italian),
+            "light_italian" | "lightitalian" => {
+                StemmerBackend::Buffer(lucene_stem::italian_light_stem)
+            }
             "portuguese" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Portuguese))
             }
-            "light_portuguese" => StemmerBackend::LightSimple(LightStemmerKind::Portuguese),
-            "minimal_portuguese" => {
-                StemmerBackend::LightSimple(LightStemmerKind::MinimalPortuguese)
+            "light_portuguese" | "lightportuguese" => {
+                StemmerBackend::Buffer(lucene_stem::portuguese_light_stem)
             }
-            "dutch" | "dutch_kp" => {
+            "minimal_portuguese" | "minimalportuguese" => {
+                StemmerBackend::Str(lucene_stem::portuguese_minimal_stem)
+            }
+            "portuguese_rslp" => StemmerBackend::Str(lucene_stem::portuguese_rslp_stem),
+            "dutch" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Dutch))
             }
             "russian" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Russian))
             }
-            "light_russian" => StemmerBackend::LightSimple(LightStemmerKind::Russian),
-            "arabic" => {
-                StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Arabic))
+            "light_russian" | "lightrussian" => {
+                StemmerBackend::Buffer(lucene_stem::russian_light_stem)
             }
+            "arabic" => StemmerBackend::Buffer(lucene_stem::arabic_stem),
             "swedish" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Swedish))
             }
-            "light_swedish" => StemmerBackend::LightSimple(LightStemmerKind::Swedish),
-            "norwegian" | "norwegian_minimal" => {
+            "light_swedish" | "lightswedish" => {
+                StemmerBackend::Buffer(lucene_stem::swedish_light_stem)
+            }
+            "norwegian" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Norwegian))
             }
-            "light_norwegian" => StemmerBackend::LightSimple(LightStemmerKind::Norwegian),
+            "light_norwegian" | "lightnorwegian" => StemmerBackend::Buffer(norwegian_light_bokmaal),
+            "minimal_norwegian" | "minimalnorwegian" => {
+                StemmerBackend::Buffer(norwegian_minimal_bokmaal)
+            }
+            "light_nynorsk" | "lightnynorsk" => StemmerBackend::Buffer(norwegian_light_nynorsk),
+            "minimal_nynorsk" | "minimalnynorsk" => {
+                StemmerBackend::Buffer(norwegian_minimal_nynorsk)
+            }
             "danish" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Danish))
             }
             "finnish" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Finnish))
             }
-            "light_finnish" => StemmerBackend::LightSimple(LightStemmerKind::Finnish),
+            "light_finnish" | "light_finish" | "lightfinish" => {
+                StemmerBackend::Buffer(lucene_stem::finnish_light_stem)
+            }
             "hungarian" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Hungarian))
             }
-            "light_hungarian" => StemmerBackend::LightSimple(LightStemmerKind::Hungarian),
+            "light_hungarian" | "lighthungarian" => {
+                StemmerBackend::Buffer(lucene_stem::hungarian_light_stem)
+            }
             "romanian" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Romanian))
             }
-            "greek" => {
-                StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Greek))
-            }
+            "greek" => StemmerBackend::Buffer(lucene_stem::greek_stem),
             "tamil" => {
                 StemmerBackend::Snowball(SnowballStemmerFilter::new(SnowballLanguage::Tamil))
             }
-            "indonesian" => StemmerBackend::LightSimple(LightStemmerKind::Indonesian),
-            "armenian" => StemmerBackend::LightSimple(LightStemmerKind::Armenian),
-            "basque" => StemmerBackend::LightSimple(LightStemmerKind::Basque),
-            "bengali" => StemmerBackend::LightSimple(LightStemmerKind::Bengali),
-            "brazilian" => StemmerBackend::LightSimple(LightStemmerKind::Brazilian),
-            "bulgarian" => StemmerBackend::LightSimple(LightStemmerKind::Bulgarian),
-            "catalan" | "light_catalan" => StemmerBackend::LightSimple(LightStemmerKind::Catalan),
-            "czech" => StemmerBackend::LightSimple(LightStemmerKind::Czech),
-            "estonian" => StemmerBackend::LightSimple(LightStemmerKind::Estonian),
-            "galician" => StemmerBackend::LightSimple(LightStemmerKind::Galician),
-            "hindi" => StemmerBackend::LightSimple(LightStemmerKind::Hindi),
-            "irish" => StemmerBackend::LightSimple(LightStemmerKind::Irish),
-            "latvian" => StemmerBackend::LightSimple(LightStemmerKind::Latvian),
-            "lithuanian" => StemmerBackend::LightSimple(LightStemmerKind::Lithuanian),
-            "sorani" => StemmerBackend::LightSimple(LightStemmerKind::Sorani),
-            other => {
+            "indonesian" => StemmerBackend::Buffer(lucene_stem::indonesian_stem),
+            "armenian" => StemmerBackend::Str(lucene_stem::armenian_stem),
+            "basque" => StemmerBackend::Str(lucene_stem::basque_stem),
+            "bengali" => StemmerBackend::Buffer(lucene_stem::bengali_stem),
+            "brazilian" => StemmerBackend::Str(lucene_stem::brazilian_stem),
+            "persian" => StemmerBackend::Buffer(lucene_stem::persian_stem),
+            "bulgarian" => StemmerBackend::Buffer(lucene_stem::bulgarian_stem),
+            "catalan" => StemmerBackend::Str(lucene_stem::catalan_stem),
+            "czech" => StemmerBackend::Buffer(lucene_stem::czech_stem),
+            "estonian" => StemmerBackend::Str(lucene_stem::estonian_stem),
+            "galician" => StemmerBackend::Str(lucene_stem::galician_stem),
+            "hindi" => StemmerBackend::Buffer(lucene_stem::hindi_stem),
+            "irish" => StemmerBackend::Str(lucene_stem::irish_stem),
+            "latvian" => StemmerBackend::Buffer(lucene_stem::latvian_stem),
+            "lithuanian" => StemmerBackend::Str(lucene_stem::lithuanian_stem),
+            "sorani" => StemmerBackend::Buffer(lucene_stem::sorani_stem),
+            _ => {
                 return Err(QuorixError::IllegalArgument {
-                    reason: format!("unknown stemmer language [{other}]"),
+                    reason: format!("Invalid stemmer class specified: {}", capitalized(name)),
                 });
             }
         };
@@ -571,21 +643,20 @@ impl StemmerFilter {
         })
     }
 
+    /// The `german_stem` filter, the classic German stemmer (not a `stemmer` language name).
+    #[must_use]
+    pub fn german_classic() -> Self {
+        Self {
+            name: "german_stem".to_owned(),
+            backend: StemmerBackend::Str(lucene_stem::german_classic_stem),
+        }
+    }
+
     /// Returns the configured stemmer language name.
     #[must_use]
     pub fn language(&self) -> &str {
         &self.name
     }
-}
-
-fn stem_possessive_english(s: &str) -> &str {
-    s.strip_suffix("'s")
-        .or_else(|| s.strip_suffix("'S"))
-        .or_else(|| s.strip_suffix("’s"))
-        .or_else(|| s.strip_suffix("’S"))
-        .or_else(|| s.strip_suffix('\''))
-        .or_else(|| s.strip_suffix('’'))
-        .unwrap_or(s)
 }
 
 fn stem_minimal_english(s: &str) -> String {
@@ -623,17 +694,6 @@ fn stem_light_english(s: &str) -> String {
         }
     }
     w
-}
-
-fn stem_suffix_light(s: &str, suffixes: &[&str], min_stem: usize) -> String {
-    for &suf in suffixes {
-        if let Some(stem) = s.strip_suffix(suf)
-            && stem.chars().count() >= min_stem
-        {
-            return stem.to_owned();
-        }
-    }
-    s.to_owned()
 }
 
 fn ends_with_chars(s: &[char], len: usize, suffix: &str) -> bool {
@@ -881,32 +941,28 @@ impl TokenFilter for StemmerFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         match &self.backend {
             StemmerBackend::Snowball(sb) => sb.apply(token, out),
-            StemmerBackend::Porter1 => {
-                let s = porter1_stem(token.text);
+            StemmerBackend::Porter => {
+                let s = PorterStemFilter::stem(token.text);
                 if s == token.text {
                     out.emit(token);
                 } else {
                     out.emit_with_text(token, &s);
                 }
             }
-            StemmerBackend::PossessiveEnglish => {
-                let s = stem_possessive_english(token.text);
+            StemmerBackend::Buffer(stem) => {
+                let s = lucene_stem::apply(token.text, |buf, len| stem(buf, len));
                 if s == token.text {
                     out.emit(token);
                 } else {
-                    out.emit_with_text(token, s);
+                    out.emit_with_text(token, &s);
                 }
             }
+            StemmerBackend::Str(stem) => match stem(token.text) {
+                Some(s) if s != token.text => out.emit_with_text(token, &s),
+                _ => out.emit(token),
+            },
             StemmerBackend::LightEnglish => {
                 let s = stem_light_english(token.text);
-                if s == token.text {
-                    out.emit(token);
-                } else {
-                    out.emit_with_text(token, &s);
-                }
-            }
-            StemmerBackend::MinimalEnglish => {
-                let s = stem_minimal_english(token.text);
                 if s == token.text {
                     out.emit(token);
                 } else {
@@ -916,132 +972,7 @@ impl TokenFilter for StemmerFilter {
             StemmerBackend::LightSimple(kind) => {
                 let s = match kind {
                     LightStemmerKind::German => german_light_stem(token.text),
-                    LightStemmerKind::MinimalGerman => {
-                        stem_suffix_light(token.text, &["en", "er", "es", "e", "n", "s"], 3)
-                    }
                     LightStemmerKind::French => french_light_stem(token.text),
-                    LightStemmerKind::MinimalFrench => {
-                        stem_suffix_light(token.text, &["s", "x"], 4)
-                    }
-                    LightStemmerKind::Spanish => {
-                        stem_suffix_light(token.text, &["es", "s", "o", "a"], 3)
-                    }
-                    LightStemmerKind::Italian => {
-                        stem_suffix_light(token.text, &["a", "e", "i", "o"], 3)
-                    }
-                    LightStemmerKind::Portuguese => {
-                        stem_suffix_light(token.text, &["ões", "ais", "es", "s", "a", "o"], 3)
-                    }
-                    LightStemmerKind::MinimalPortuguese => {
-                        stem_suffix_light(token.text, &["es", "s"], 3)
-                    }
-                    LightStemmerKind::Russian => stem_suffix_light(
-                        token.text,
-                        &[
-                            "ами", "ями", "ов", "ев", "ам", "ям", "а", "я", "ы", "и", "е", "о",
-                            "у", "ю",
-                        ],
-                        3,
-                    ),
-                    LightStemmerKind::Swedish => stem_suffix_light(
-                        token.text,
-                        &["arna", "erna", "orna", "ar", "er", "or", "en", "et", "s"],
-                        3,
-                    ),
-                    LightStemmerKind::Norwegian => stem_suffix_light(
-                        token.text,
-                        &["ene", "ane", "en", "et", "er", "ar", "a", "e", "s"],
-                        3,
-                    ),
-                    LightStemmerKind::Finnish => stem_suffix_light(
-                        token.text,
-                        &["ssa", "ssä", "sta", "stä", "lla", "llä", "t", "n"],
-                        3,
-                    ),
-                    LightStemmerKind::Hungarian => stem_suffix_light(
-                        token.text,
-                        &["ok", "ek", "ök", "ak", "ban", "ben", "k"],
-                        3,
-                    ),
-                    LightStemmerKind::Indonesian => {
-                        let t = token
-                            .text
-                            .strip_prefix("meng")
-                            .or_else(|| token.text.strip_prefix("ber"))
-                            .unwrap_or(token.text);
-                        stem_suffix_light(t, &["kan", "an", "lah", "kah", "pun", "nya"], 3)
-                    }
-                    LightStemmerKind::Armenian => stem_suffix_light(
-                        token.text,
-                        &["ների", "ներ", "ում", "ից", "ով", "ի", "ը", "ն"],
-                        3,
-                    ),
-                    LightStemmerKind::Basque => stem_suffix_light(
-                        token.text,
-                        &["etan", "eko", "era", "etik", "ak", "ek", "en", "a"],
-                        3,
-                    ),
-                    LightStemmerKind::Bengali => stem_suffix_light(
-                        token.text,
-                        &["গুলো", "দের", "ের", "কে", "তে", "র", "ে", "া"],
-                        3,
-                    ),
-                    LightStemmerKind::Brazilian => stem_suffix_light(
-                        token.text,
-                        &["amentos", "imentos", "ção", "ções", "es", "s", "a", "o"],
-                        3,
-                    ),
-                    LightStemmerKind::Bulgarian => stem_suffix_light(
-                        token.text,
-                        &["ите", "ове", "ете", "та", "то", "и", "а", "е"],
-                        3,
-                    ),
-                    LightStemmerKind::Catalan => {
-                        stem_suffix_light(token.text, &["es", "os", "s", "a", "e", "o"], 3)
-                    }
-                    LightStemmerKind::Czech => stem_suffix_light(
-                        token.text,
-                        &[
-                            "ami", "emi", "ové", "ech", "ich", "ou", "y", "a", "e", "i", "u",
-                        ],
-                        3,
-                    ),
-                    LightStemmerKind::Estonian => stem_suffix_light(
-                        token.text,
-                        &[
-                            "tele", "tes", "test", "dest", "sid", "de", "ga", "st", "d", "s",
-                        ],
-                        3,
-                    ),
-                    LightStemmerKind::Galician => {
-                        stem_suffix_light(token.text, &["ción", "óns", "es", "os", "as", "s"], 3)
-                    }
-                    LightStemmerKind::Hindi => stem_suffix_light(
-                        token.text,
-                        &["ियाँ", "ियों", "ियां", "ों", "ा", "े", "ी", "ि", "ो"],
-                        2,
-                    ),
-                    LightStemmerKind::Irish => {
-                        stem_suffix_light(token.text, &["anna", "acha", "í", "a", "e"], 3)
-                    }
-                    LightStemmerKind::Latvian => stem_suffix_light(
-                        token.text,
-                        &[
-                            "iem", "ām", "ēs", "is", "us", "as", "es", "s", "a", "e", "i",
-                        ],
-                        3,
-                    ),
-                    LightStemmerKind::Lithuanian => stem_suffix_light(
-                        token.text,
-                        &[
-                            "uose", "ams", "oms", "ius", "as", "is", "os", "us", "s", "a", "e",
-                        ],
-                        3,
-                    ),
-                    LightStemmerKind::Sorani => {
-                        stem_suffix_light(token.text, &["ەکان", "ان", "ەوە", "ی", "ە"], 3)
-                    }
-                    LightStemmerKind::Lovins => porter1_stem(token.text),
                 };
                 if s == token.text {
                     out.emit(token);
@@ -1101,7 +1032,9 @@ impl StemmerOverrideFilter {
                     reason: format!("invalid stemmer_override rule [{trimmed}]"),
                 });
             }
-            rules.insert(from.to_owned(), to.to_owned());
+            for input in from.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                rules.insert(input.to_owned(), to.to_owned());
+            }
         }
         Ok(Self { rules })
     }

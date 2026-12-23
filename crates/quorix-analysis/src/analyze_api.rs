@@ -74,6 +74,26 @@ impl From<String> for ComponentSpec {
     }
 }
 
+/// Reads a single value or a list as a list.
+fn one_or_many<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany<T> {
+        Many(Vec<T>),
+        One(T),
+    }
+    Ok(
+        Option::<OneOrMany<T>>::deserialize(deserializer)?.map(|v| match v {
+            OneOrMany::Many(items) => items,
+            OneOrMany::One(item) => vec![item],
+        }),
+    )
+}
+
 /// Request body for OpenSearch 3.10.1 `POST /_analyze` and `POST /{index}/_analyze`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzeRequest {
@@ -84,10 +104,18 @@ pub struct AnalyzeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<ComponentSpec>,
     /// Character filters run sequentially before tokenization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "one_or_many"
+    )]
     pub char_filter: Option<Vec<ComponentSpec>>,
     /// Token filters run sequentially after tokenization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "one_or_many"
+    )]
     pub filter: Option<Vec<ComponentSpec>>,
     /// Text or array of text values to analyze.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +124,11 @@ pub struct AnalyzeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explain: Option<bool>,
     /// Optional list of attribute names limiting which optional fields appear in `explain` output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "one_or_many"
+    )]
     pub attributes: Option<Vec<String>>,
     /// Target index field name (requires index mapping context).
     #[serde(default, skip_serializing_if = "Option::is_none")]

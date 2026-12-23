@@ -11,6 +11,7 @@ pub mod admin_handler;
 mod admin_task;
 mod alerting_jobs;
 mod alias_api;
+mod analysis_flat;
 mod async_search;
 mod by_query;
 mod cat_cluster;
