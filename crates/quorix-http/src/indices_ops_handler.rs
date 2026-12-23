@@ -996,7 +996,7 @@ async fn op_field_caps(
             if ti > 0 {
                 out.push(b',');
             }
-            write_field_cap_entry(&mut out, ftype, entry, indices.len());
+            write_field_cap_entry(&mut out, ftype, entry, indices.len(), types.len() > 1);
         }
         out.push(b'}');
     }
@@ -1009,6 +1009,7 @@ fn write_field_cap_entry(
     ftype: &str,
     entry: &FieldCapEntry,
     total_indices: usize,
+    multiple_types: bool,
 ) {
     write_key(out, ftype);
     out.extend_from_slice(b"{\"type\":");
@@ -1020,7 +1021,7 @@ fn write_field_cap_entry(
     if entry.metadata_field {
         out.extend_from_slice(b",\"metadata_field\":true");
     }
-    if entry.indices.len() < total_indices || total_indices > 1 {
+    if multiple_types || entry.indices.len() < total_indices {
         out.extend_from_slice(b",\"indices\":");
         write_string_array(out, &entry.indices);
     }
@@ -1031,6 +1032,24 @@ fn write_field_cap_entry(
     if !entry.non_aggregatable_indices.is_empty() && entry.aggregatable {
         out.extend_from_slice(b",\"non_aggregatable_indices\":");
         write_string_array(out, &entry.non_aggregatable_indices);
+    }
+    if !entry.meta.is_empty() {
+        out.extend_from_slice(b",\"meta\":{");
+        for (i, (key, values)) in entry.meta.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            write_key(out, key);
+            out.push(b'[');
+            for (j, value) in values.iter().enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, value);
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
     }
     out.push(b'}');
 }

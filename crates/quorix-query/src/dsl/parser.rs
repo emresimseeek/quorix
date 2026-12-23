@@ -3790,6 +3790,11 @@ impl<'de> QueryParser<'de> {
                     self.parser.read.eat(1);
                 }
                 Some(b'"') if first => {}
+                Some(b'n') => {
+                    return Err(self.error(format!(
+                        "[{query_name}] field name in [fields] cannot be null"
+                    )));
+                }
                 _ => {
                     return Err(self.error(format!(
                         "expected field string or `]` in [{query_name}].fields"
@@ -3797,6 +3802,11 @@ impl<'de> QueryParser<'de> {
                 }
             }
             first = false;
+            if self.peek_ws() == Some(b'n') {
+                return Err(self.error(format!(
+                    "[{query_name}] field name in [fields] cannot be null"
+                )));
+            }
             let spec = self.read_string()?;
             // Validate `field_pattern^boost` syntax eagerly at parse time.
             parse_field_boost_spec(&spec).map_err(|e| match e {
@@ -3820,6 +3830,7 @@ impl<'de> QueryParser<'de> {
         let mut analyzer: Option<String> = None;
         let mut zero_terms_query = ZeroTermsQuery::None;
         let mut boost = 1.0_f32;
+        let mut has_cutoff_frequency = false;
 
         self.for_each_object_field(|this, key| match key {
             "query" => {
@@ -3906,6 +3917,9 @@ impl<'de> QueryParser<'de> {
             && fuzzy.fuzziness.is_some()
         {
             return Err(self.error_at_prev(format!("Fuzziness not allowed for type [{name}]")));
+        }
+        if has_cutoff_frequency && query_type == MultiMatchType::BoolPrefix {
+            return Err(self.error_at_prev("[cutoff_frequency] not allowed for type [bool_prefix]"));
         }
         if slop != 0 && query_type == MultiMatchType::BoolPrefix {
             return Err(self.error_at_prev("[slop] not allowed for type [bool_prefix]"));

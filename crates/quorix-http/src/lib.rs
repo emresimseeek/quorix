@@ -7,6 +7,7 @@ pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
 mod access;
+mod keep_alive_limit;
 pub mod admin_handler;
 mod async_search;
 mod by_query;

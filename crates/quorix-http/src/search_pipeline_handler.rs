@@ -42,7 +42,19 @@ fn op_put_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
             reason: "missing search pipeline id path parameter".to_owned(),
         })?
         .to_owned();
-    let def = SearchPipelineDefinition::parse(&id, ctx.effective_body.as_ref())?;
+    let def = match SearchPipelineDefinition::parse(&id, ctx.effective_body.as_ref()) {
+        Ok(def) => def,
+        Err(err @ QuorixError::Parsing { .. }) => {
+            // A definition with unknown or malformed parts is a `parse_exception`.
+            let mut envelope = err.to_envelope();
+            envelope.error.error_type = "parse_exception".to_owned();
+            for rc in &mut envelope.error.root_cause {
+                rc.error_type = "parse_exception".to_owned();
+            }
+            return Ok(crate::server::error_envelope_response(&envelope));
+        }
+        Err(err) => return Err(err),
+    };
     engine.put_search_pipeline(def)?;
     Ok(json_response(
         StatusCode::OK,

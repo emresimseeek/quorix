@@ -276,6 +276,8 @@ pub struct FieldCapEntry {
     pub indices: Vec<String>,
     pub non_searchable_indices: Vec<String>,
     pub non_aggregatable_indices: Vec<String>,
+    /// User `meta` entries of the mappings, merged over the indices.
+    pub meta: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Return type of [`SingleNodeEngine::field_caps`].
@@ -928,6 +930,7 @@ impl SingleNodeEngine {
             aggregatable_indices: BTreeSet<String>,
             non_aggregatable_indices: BTreeSet<String>,
             metadata_field: bool,
+            meta: BTreeMap<String, BTreeSet<String>>,
         }
 
         let mut merged: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
@@ -1019,12 +1022,21 @@ impl SingleNodeEngine {
                 } else {
                     field_type_name(&fm.field_type)
                 };
-                let (searchable, aggregatable) = field_capabilities_for_type(&fm.field_type);
+                let (type_searchable, type_aggregatable) = field_capabilities_for_type(&fm.field_type);
+                let searchable = type_searchable && fm.indexed;
+                let aggregatable = type_aggregatable && fm.doc_values;
                 let acc = merged
                     .entry(path)
                     .or_default()
                     .entry(ftype.to_owned())
                     .or_default();
+                if let Some(user_meta) = &fm.meta {
+                    for (k, v) in user_meta {
+                        if !k.starts_with("__quorix_") {
+                            acc.meta.entry(k.clone()).or_default().insert(v.clone());
+                        }
+                    }
+                }
                 if searchable {
                     acc.searchable_indices.insert(name.clone());
                 } else {
@@ -1072,6 +1084,7 @@ impl SingleNodeEngine {
                             .non_aggregatable_indices
                             .into_iter()
                             .collect(),
+                        meta: acc.meta,
                     },
                 );
             }

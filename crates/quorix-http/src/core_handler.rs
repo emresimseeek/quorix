@@ -707,6 +707,11 @@ impl<F> CoreHttpHandler<F> {
                 ) {
                     Ok(()) => out.extend_from_slice(&item_out),
                     Err(err) if matches!(err, QuorixError::Parsing { .. }) => return Err(err),
+                    Err(QuorixError::IllegalArgument { reason })
+                        if reason.starts_with("[rest_total_hits_as_int] cannot be used") =>
+                    {
+                        return Err(QuorixError::IllegalArgument { reason });
+                    }
                     Err(err) => write_msearch_error(&mut out, &err),
                 }
             }
@@ -2242,6 +2247,9 @@ pub(crate) fn run_scroll(
     out: &mut Vec<u8>,
 ) -> QuorixResult<()> {
     let started = Instant::now();
+    if let Some(ka) = keep_alive {
+        crate::keep_alive_limit::check_scroll_keep_alive(engine, ka)?;
+    }
     let contexts = engine.search_contexts();
     let cursor = contexts
         .checkout_scroll_and_refresh(scroll_id, keep_alive, sec)?
@@ -2380,6 +2388,9 @@ pub(crate) fn run_search(
     };
     let typed_keys = typed_keys_requested(params);
     let scroll = params.get("scroll");
+    if let Some(ka) = scroll {
+        crate::keep_alive_limit::check_scroll_keep_alive(engine, ka)?;
+    }
     let mut request = hit_request(&parsed);
     if scroll.is_some() {
         request.track_total_hits = quorix_query::TrackTotalHits::Accurate;

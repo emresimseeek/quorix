@@ -162,6 +162,19 @@ fn parse_usize_param(name: &str, raw: &str) -> QuorixResult<usize> {
     })
 }
 
+fn parse_i64_param(name: &str, raw: &str) -> QuorixResult<i64> {
+    raw.parse::<i64>().map_err(|_| {
+        illegal(format!(
+            "Failed to parse int parameter [{name}] with value [{raw}]"
+        ))
+    })
+}
+
+fn parse_non_negative_param(name: &str, raw: &str) -> QuorixResult<usize> {
+    let n = parse_i64_param(name, raw)?;
+    usize::try_from(n).map_err(|_| illegal(format!("[{name}] parameter cannot be negative, found [{n}]")))
+}
+
 /// Reads an integer option the way the request parsers of OpenSearch do: numbers lose their
 /// fraction, and text holds any Java double.
 fn int_value(value: &ArenaValue<'_>, name: &str) -> QuorixResult<i32> {
@@ -1209,10 +1222,18 @@ fn parse_track_total_hits(value: &ArenaValue<'_>) -> QuorixResult<(TrackTotalHit
         ArenaValue::Bool(true) => Ok((TrackTotalHits::Accurate, false)),
         ArenaValue::Bool(false) => Ok((TrackTotalHits::Count(1), true)),
         ArenaValue::Number(n) => Ok((
-            TrackTotalHits::Count(
-                n.as_u64()
-                    .ok_or_else(|| illegal("[track_total_hits] must be a non-negative integer"))?,
-            ),
+            match n.as_i64() {
+                Some(-1) => TrackTotalHits::Accurate,
+                Some(v) if v >= 0 => TrackTotalHits::Count(v as u64),
+                Some(v) => {
+                    return Err(illegal(format!(
+                        "[track_total_hits] parameter must be positive or equals to -1, got {v}"
+                    )));
+                }
+                None => TrackTotalHits::Count(n.as_u64().ok_or_else(|| {
+                    illegal("[track_total_hits] must be a non-negative integer")
+                })?),
+            },
             false,
         )),
         _ => Err(parse_err("[track_total_hits] must be a boolean or integer")),
@@ -1223,14 +1244,16 @@ fn parse_track_total_hits_param(raw: &str) -> QuorixResult<(TrackTotalHits, bool
     match raw {
         "" | "true" => Ok((TrackTotalHits::Accurate, false)),
         "false" => Ok((TrackTotalHits::Count(1), true)),
-        n => Ok((
-            TrackTotalHits::Count(n.parse::<u64>().map_err(|_| {
-                illegal(format!(
-                    "[track_total_hits] must be a boolean or integer, got [{n}]"
-                ))
-            })?),
-            false,
-        )),
+        "-1" => Ok((TrackTotalHits::Accurate, false)),
+        n => match n.parse::<i64>() {
+            Ok(v) if v < 0 => Err(illegal(format!(
+                "[track_total_hits] parameter must be positive or equals to -1, got {v}"
+            ))),
+            Ok(v) => Ok((TrackTotalHits::Count(v as u64), false)),
+            Err(_) => Err(illegal(format!(
+                "[track_total_hits] must be a boolean or integer, got [{n}]"
+            ))),
+        },
     }
 }
 
@@ -1738,10 +1761,22 @@ fn apply_params(
     omit_total: &mut bool,
 ) -> QuorixResult<()> {
     if let Some(v) = params.get("from") {
-        request.from = parse_usize_param("from", v)?;
+        request.from = parse_non_negative_param("from", v)?;
     }
     if let Some(v) = params.get("size") {
-        request.size = parse_usize_param("size", v)?;
+        request.size = parse_non_negative_param("size", v)?;
+    }
+    if let Some(v) = params.get("batched_reduce_size") {
+        let n = parse_i64_param("batched_reduce_size", v)?;
+        if n < 2 {
+            return Err(illegal("batchedReduceSize must be >= 2"));
+        }
+    }
+    if let Some(v) = params.get("pre_filter_shard_size") {
+        let n = parse_i64_param("pre_filter_shard_size", v)?;
+        if n < 1 {
+            return Err(illegal("preFilterShardSize must be >= 1"));
+        }
     }
     if let Some(v) = params.get("sort") {
         request.sort = parse_url_sort(v)?;
