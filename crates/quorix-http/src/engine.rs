@@ -6952,38 +6952,49 @@ impl SingleNodeEngine {
                 };
                 let final_p = final_pipeline.as_deref().filter(|p| *p != "_none");
 
-                let (eff_index, eff_id, eff_bytes): (String, Option<String>, Vec<u8>) =
-                    if initial.is_some() || final_p.is_some() {
-                        let mut ingest_doc = crate::ingest::IngestDoc::from_json_source(
-                            name.clone(),
-                            id.map(str::to_owned),
-                            opts.routing.clone(),
-                            canonical,
-                        )?;
-                        let neural = self.effective_neural_provider();
-                        let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                            &state_snapshot,
-                            initial,
-                            final_p,
-                            &mut ingest_doc,
-                            Some(neural.as_ref()),
-                        )?;
-                        if dropped {
-                            return Ok(WriteOutcome {
-                                index: ingest_doc.index,
-                                id: ingest_doc.id.unwrap_or_default(),
-                                version: 0,
-                                result: WriteResult::Noop,
-                                seq_no: -1,
-                                primary_term: 0,
-                                forced_refresh: false,
-                            });
-                        }
-                        let new_bytes = ingest_doc.source_to_json_bytes();
-                        (ingest_doc.index, ingest_doc.id, new_bytes)
-                    } else {
-                        (name.clone(), id.map(str::to_owned), Vec::new())
-                    };
+                let (eff_index, eff_id, eff_bytes, patched_opts): (
+                    String,
+                    Option<String>,
+                    Vec<u8>,
+                    Option<WriteOptions>,
+                ) = if initial.is_some() || final_p.is_some() {
+                    let mut ingest_doc = crate::ingest::IngestDoc::from_json_source(
+                        name.clone(),
+                        id.map(str::to_owned),
+                        opts.routing.clone(),
+                        canonical,
+                    )?;
+                    let neural = self.effective_neural_provider();
+                    let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                        &state_snapshot,
+                        initial,
+                        final_p,
+                        &mut ingest_doc,
+                        Some(neural.as_ref()),
+                    )?;
+                    if dropped {
+                        return Ok(WriteOutcome {
+                            index: ingest_doc.index,
+                            id: ingest_doc.id.unwrap_or_default(),
+                            version: 0,
+                            result: WriteResult::Noop,
+                            seq_no: -1,
+                            primary_term: 0,
+                            forced_refresh: false,
+                        });
+                    }
+                    let new_bytes = ingest_doc.source_to_json_bytes();
+                    let patched = ingest_doc.write_options(opts);
+                    (ingest_doc.index, ingest_doc.id, new_bytes, patched)
+                } else {
+                    (name.clone(), id.map(str::to_owned), Vec::new(), None)
+                };
+                let opts = patched_opts.as_ref().unwrap_or(opts);
+                let concurrency = if patched_opts.is_some() {
+                    opts.concurrency()?
+                } else {
+                    concurrency
+                };
                 let target_shard = if eff_index != *name {
                     if let Some(user) = &opts.user {
                         crate::access::check_bulk_item(

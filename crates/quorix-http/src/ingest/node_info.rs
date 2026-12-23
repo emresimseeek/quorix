@@ -44,7 +44,9 @@ pub fn modules_json() -> Vec<u8> {
         write_json_str(&mut out, name);
         out.extend_from_slice(b",\"version\":\"3.10.1\",\"opensearch_version\":\"3.10.1\",\"java_version\":\"21\",\"description\":");
         write_json_str(&mut out, name);
-        out.extend_from_slice(b",\"classname\":\"\",\"extended_plugins\":[],\"has_native_controller\":false}");
+        out.extend_from_slice(
+            b",\"classname\":\"\",\"extended_plugins\":[],\"has_native_controller\":false}",
+        );
     }
     out.push(b']');
     out

@@ -550,7 +550,7 @@ impl CompiledSourceMutator {
             .map_err(map_script_err)?;
         self.arena.map_remove(ctx, &k_source);
 
-                let mut out = Vec::with_capacity(INGEST_META_KEYS.len());
+        let mut out = Vec::with_capacity(INGEST_META_KEYS.len());
         for key in &keys {
             out.push(self.arena.map_remove(ctx, key));
         }

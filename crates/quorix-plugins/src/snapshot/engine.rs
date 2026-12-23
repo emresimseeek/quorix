@@ -854,7 +854,11 @@ fn adjust_restored_settings(stored: &str, req: &RestoreRequest) -> String {
         }
     }
     let mut flat = Vec::new();
-    flatten("", &serde_json::Value::Object(std::mem::take(&mut settings)), &mut flat);
+    flatten(
+        "",
+        &serde_json::Value::Object(std::mem::take(&mut settings)),
+        &mut flat,
+    );
     let normalize = |k: &str| -> String {
         if k.starts_with("index.") {
             k.to_owned()
@@ -862,10 +866,8 @@ fn adjust_restored_settings(stored: &str, req: &RestoreRequest) -> String {
             format!("index.{k}")
         }
     };
-    let mut merged: std::collections::BTreeMap<String, serde_json::Value> = flat
-        .into_iter()
-        .map(|(k, v)| (normalize(&k), v))
-        .collect();
+    let mut merged: std::collections::BTreeMap<String, serde_json::Value> =
+        flat.into_iter().map(|(k, v)| (normalize(&k), v)).collect();
     if let Some(over) = &req.index_settings_json
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(over)
     {
@@ -1663,8 +1665,14 @@ impl SnapshotEngine {
                 total_blobs,
                 total_bytes,
             },
-            total_shards: indices.iter().map(|i| shard_count_of(&i.settings_json)).sum(),
-            successful_shards: indices.iter().map(|i| shard_count_of(&i.settings_json)).sum(),
+            total_shards: indices
+                .iter()
+                .map(|i| shard_count_of(&i.settings_json))
+                .sum(),
+            successful_shards: indices
+                .iter()
+                .map(|i| shard_count_of(&i.settings_json))
+                .sum(),
             failed_shards: 0,
             failures: Vec::new(),
             metadata_json: None,
@@ -1825,5 +1833,46 @@ impl SnapshotEngine {
             })
             .map(|(_, m)| m.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod restore_option_tests {
+    use super::*;
+
+    #[test]
+    fn rename_uses_regex_groups_like_java() {
+        let req = RestoreRequest {
+            rename_pattern: Some("index_(.+)".to_owned()),
+            rename_replacement: Some("restored_$1".to_owned()),
+            ..RestoreRequest::default()
+        };
+        assert_eq!(req.apply_rename("index_1"), "restored_1");
+        assert_eq!(req.apply_rename("other"), "other");
+    }
+
+    #[test]
+    fn settings_options_override_and_drop_settings() {
+        let req = RestoreRequest {
+            include_aliases: false,
+            index_settings_json: Some(r#"{"index.number_of_replicas":2}"#.to_owned()),
+            ignore_index_settings: vec!["index.refresh_interval".to_owned()],
+            ..RestoreRequest::default()
+        };
+        let stored = r#"{"settings":{"index":{"number_of_replicas":0,"refresh_interval":"1s"}},"aliases":{"a":{}}}"#;
+        let out: serde_json::Value =
+            serde_json::from_str(&adjust_restored_settings(stored, &req)).unwrap();
+        assert_eq!(out["settings"]["index.number_of_replicas"], 2);
+        assert!(out["settings"].get("index.refresh_interval").is_none());
+        assert!(out.get("aliases").is_none());
+    }
+
+    #[test]
+    fn shard_count_reads_nested_and_string_values() {
+        assert_eq!(
+            shard_count_of(r#"{"settings":{"index":{"number_of_shards":"3"}}}"#),
+            3
+        );
+        assert_eq!(shard_count_of("{}"), 1);
     }
 }

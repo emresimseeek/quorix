@@ -386,7 +386,9 @@ pub fn check_params(
             (OptInt, Some(v)) if !matches!(v, IngestValue::Int(_) | IngestValue::Null) => {
                 return Err(wrong("an integer", v));
             }
-            (ReqList | OptList, Some(v)) if !matches!(v, IngestValue::Array(_) | IngestValue::Null) => {
+            (ReqList | OptList, Some(v))
+                if !matches!(v, IngestValue::Array(_) | IngestValue::Null) =>
+            {
                 return Err(wrong("a list", v));
             }
             (OptMap, Some(v)) if !matches!(v, IngestValue::Object(_) | IngestValue::Null) => {

@@ -2423,22 +2423,23 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "json" if args.len() == 1 => {
                 let text = self.exact_string(arg_at(args, 0)?)?;
-                let parsed = crate::ingest_processors::json_to_def(&mut self.arena, &text)?;
+                let parsed = crate::ingest_processors::json_to_def(self.arena, &text)?;
                 Ok(from_def(parsed))
             }
             "json" => {
                 let map = map_handle(arg_at(args, 0)?)?;
                 let field = self.exact_string(arg_at(args, 1)?)?;
                 let key = self.arena.alloc_str(&field)?;
-                let raw = self
-                    .arena
-                    .map_get(map, &key)
-                    .ok_or_else(|| ScriptError::IllegalArgumentMessage(format!(
+                let raw = self.arena.map_get(map, &key).ok_or_else(|| {
+                    ScriptError::IllegalArgumentMessage(format!(
                         "field [{field}] not present as part of path [{field}]"
-                    )))?;
+                    ))
+                })?;
                 let text = self.stringify_def(raw)?;
-                let parsed = crate::ingest_processors::json_to_def(&mut self.arena, &text)?;
-                let Some(parsed_map) = parsed.as_chunk_ref().filter(|_| parsed.tag() == ValueTag::Map)
+                let parsed = crate::ingest_processors::json_to_def(self.arena, &text)?;
+                let Some(parsed_map) = parsed
+                    .as_chunk_ref()
+                    .filter(|_| parsed.tag() == ValueTag::Map)
                 else {
                     return Err(ScriptError::IllegalArgumentMessage(
                         "cannot add non-map fields to root of document".to_owned(),

@@ -113,8 +113,7 @@ pub async fn dispatch_snapshot(
 
     let resp = match op {
         "snapshot.get_repository" => {
-            let requested = param(ctx, "repository")
-                .filter(|n| !matches!(*n, "_all" | "*" | ""));
+            let requested = param(ctx, "repository").filter(|n| !matches!(*n, "_all" | "*" | ""));
             if let Some(patterns) = requested
                 && patterns.contains(['*', ','])
             {
@@ -385,9 +384,8 @@ pub async fn dispatch_snapshot(
             let repo_filter = param(ctx, "repository");
             let snap_filter = param(ctx, "snapshot");
             let snaps = snap_engine.list_status(repo_filter, snap_filter);
-            let exact = snap_filter.filter(|f| {
-                !f.is_empty() && *f != "_all" && !f.contains(['*', '?', ','])
-            });
+            let exact = snap_filter
+                .filter(|f| !f.is_empty() && *f != "_all" && !f.contains(['*', '?', ',']));
             if let (Some(name), Some(repo)) = (exact, repo_filter)
                 && snaps.is_empty()
                 && !flag(ctx, "ignore_unavailable", false)

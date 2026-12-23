@@ -152,26 +152,25 @@ pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     const RATE: usize = 136;
     let mut state = [0u64; 25];
     let absorb = |block: &[u8], state: &mut [u64; 25]| {
-        for (i, chunk) in block.chunks_exact(8).enumerate() {
-            let mut lane = [0u8; 8];
-            lane.copy_from_slice(chunk);
-            state[i] ^= u64::from_le_bytes(lane);
+        let (lanes, _) = block.as_chunks::<8>();
+        for (i, lane) in lanes.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*lane);
         }
         keccak_f(state);
     };
-    let mut chunks = data.chunks_exact(RATE);
-    for block in &mut chunks {
+    let (full, rest) = data.as_chunks::<RATE>();
+    for block in full {
         absorb(block, &mut state);
     }
-    let rest = chunks.remainder();
     let mut last = [0u8; RATE];
     last[..rest.len()].copy_from_slice(rest);
     last[rest.len()] ^= 0x06;
     last[RATE - 1] ^= 0x80;
     absorb(&last, &mut state);
     let mut out = [0u8; 32];
-    for (i, chunk) in out.chunks_exact_mut(8).enumerate() {
-        chunk.copy_from_slice(&state[i].to_le_bytes());
+    let (lanes, _) = out.as_chunks_mut::<8>();
+    for (chunk, lane) in lanes.iter_mut().zip(state) {
+        *chunk = lane.to_le_bytes();
     }
     out
 }
@@ -254,7 +253,8 @@ pub fn parse_ingest_date(value: &str, format: &str, zone: &Zone) -> QuorixResult
         "TAI64N" => {
             let v = value.strip_prefix('@').unwrap_or(value);
             let base = i64::from_str_radix(v.get(1..16).ok_or_else(bad)?, 16).map_err(|_| bad())?;
-            let rest = i64::from_str_radix(v.get(16..24).ok_or_else(bad)?, 16).map_err(|_| bad())?;
+            let rest =
+                i64::from_str_radix(v.get(16..24).ok_or_else(bad)?, 16).map_err(|_| bad())?;
             Ok(base * 1000 - 10000 + rest / 1_000_000)
         }
         "ISO8601" => {
@@ -264,12 +264,20 @@ pub fn parse_ingest_date(value: &str, format: &str, zone: &Zone) -> QuorixResult
             )
             .ok_or_else(bad)?;
             let ms = to_ms(lo)?;
-            Ok(if iso_has_offset(value) { ms } else { zone.local.local_to_utc_millis(ms) })
+            Ok(if iso_has_offset(value) {
+                ms
+            } else {
+                zone.local.local_to_utc_millis(ms)
+            })
         }
         pattern => {
             let (lo, _) = quorix_index::parse_date_format_bounds(value, pattern).ok_or_else(bad)?;
             let ms = to_ms(lo)?;
-            Ok(if has_zone_letter(pattern) { ms } else { zone.local.local_to_utc_millis(ms) })
+            Ok(if has_zone_letter(pattern) {
+                ms
+            } else {
+                zone.local.local_to_utc_millis(ms)
+            })
         }
     }
 }
@@ -413,7 +421,9 @@ pub fn proc_copy(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         return Err(illegal("target field path cannot be null nor empty"));
     }
     if source == target {
-        return Err(illegal("source field path and target field path cannot be same"));
+        return Err(illegal(
+            "source field path and target field path cannot be same",
+        ));
     }
     let existing = doc.get_field_owned(&target);
     if opt_bool(p, "override_target", false) || matches!(existing, None | Some(IngestValue::Null)) {
@@ -430,7 +440,8 @@ pub fn proc_copy(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
 
 /// The `remove_by_pattern` processor.
 pub fn proc_remove_by_pattern(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
-    let include = p.contains_key("field_pattern") && !matches!(p.get("field_pattern"), Some(IngestValue::Null));
+    let include = p.contains_key("field_pattern")
+        && !matches!(p.get("field_pattern"), Some(IngestValue::Null));
     let patterns = if include {
         str_list(p.get("field_pattern"))
     } else {
@@ -493,7 +504,9 @@ fn string_source(p: &Params, doc: &IngestDoc) -> QuorixResult<Option<(String, St
         None if ignore_missing => Ok(None),
         None => Err(missing_field(&field)),
         Some(IngestValue::Null) if ignore_missing => Ok(None),
-        Some(IngestValue::Null) => Err(illegal(format!("field [{field}] is null, cannot process it."))),
+        Some(IngestValue::Null) => Err(illegal(format!(
+            "field [{field}] is null, cannot process it."
+        ))),
         Some(IngestValue::Str(s)) => Ok(Some((field, target, s))),
         Some(other) => Err(illegal(format!(
             "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
@@ -510,7 +523,14 @@ pub fn parse_byte_size(text: &str) -> QuorixResult<i64> {
         ))
     };
     let lower = text.trim().to_ascii_lowercase();
-    let units: [(&str, u32); 6] = [("pb", 5), ("tb", 4), ("gb", 3), ("mb", 2), ("kb", 1), ("b", 0)];
+    let units: [(&str, u32); 6] = [
+        ("pb", 5),
+        ("tb", 4),
+        ("gb", 3),
+        ("mb", 2),
+        ("kb", 1),
+        ("b", 0),
+    ];
     for (unit, power) in units {
         if let Some(num) = lower.strip_suffix(unit) {
             let num = num.trim();
@@ -635,7 +655,11 @@ pub fn strip_html(html: &str) -> String {
 /// The `html_strip` processor.
 pub fn proc_html_strip(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
     if let Some((_, target, s)) = string_source(p, doc)? {
-        let out = if s.contains('<') && s.contains('>') { strip_html(&s) } else { s };
+        let out = if s.contains('<') && s.contains('>') {
+            strip_html(&s)
+        } else {
+            s
+        };
         doc.set_field(&target, IngestValue::Str(out))?;
     }
     Ok(())
@@ -654,7 +678,9 @@ pub fn proc_csv(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         Some(IngestValue::Null) | None if ignore_missing => return Ok(()),
         None => return Err(missing_field(field)),
         Some(IngestValue::Null) => {
-            return Err(illegal(format!("field [{field}] is null, cannot process it.")));
+            return Err(illegal(format!(
+                "field [{field}] is null, cannot process it."
+            )));
         }
         Some(other) => {
             return Err(illegal(format!(
@@ -663,10 +689,16 @@ pub fn proc_csv(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
             )));
         }
     };
-    let quote = opt_str(p, "quote").and_then(|q| q.chars().next()).unwrap_or('"');
-    let sep = opt_str(p, "separator").and_then(|q| q.chars().next()).unwrap_or(',');
+    let quote = opt_str(p, "quote")
+        .and_then(|q| q.chars().next())
+        .unwrap_or('"');
+    let sep = opt_str(p, "separator")
+        .and_then(|q| q.chars().next())
+        .unwrap_or(',');
     let trim = opt_bool(p, "trim", false);
-    let empty_value = p.get("empty_value").filter(|v| !matches!(v, IngestValue::Null));
+    let empty_value = p
+        .get("empty_value")
+        .filter(|v| !matches!(v, IngestValue::Null));
     let values = parse_csv_line(&line, quote, sep, trim)?;
     for (header, value) in headers.iter().zip(values) {
         if !value.is_empty() {
@@ -722,7 +754,9 @@ fn parse_csv_line(line: &str, quote: char, sep: char, trim: bool) -> QuorixResul
             let start = i;
             while i < chars.len() && chars[i] != sep {
                 if chars[i] == '\n' || chars[i] == '\r' || chars[i] == quote {
-                    return Err(illegal(format!("Illegal character inside unquoted field at {i}")));
+                    return Err(illegal(format!(
+                        "Illegal character inside unquoted field at {i}"
+                    )));
                 }
                 i += 1;
             }
@@ -751,7 +785,11 @@ fn parse_csv_line(line: &str, quote: char, sep: char, trim: bool) -> QuorixResul
 
 fn flatten(prefix: &str, map: &BTreeMap<String, IngestValue>, out: &mut BTreeMap<String, String>) {
     for (k, v) in map {
-        let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        let key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
         match v {
             IngestValue::Object(inner) => flatten(&key, inner, out),
             other => {
@@ -777,8 +815,12 @@ pub fn proc_fingerprint(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
     let fields = str_list(p.get("fields"));
     let exclude = str_list(p.get("exclude_fields"));
     let target = opt_str(p, "target_field").unwrap_or("fingerprint");
-    let method = hash_method_name(opt_str(p, "hash_method").unwrap_or("SHA-1@2.16.0"))
-        .ok_or_else(|| illegal("hash method must be MD5@2.16.0, SHA-1@2.16.0, SHA-256@2.16.0 or SHA3-256@2.16.0"))?;
+    let method =
+        hash_method_name(opt_str(p, "hash_method").unwrap_or("SHA-1@2.16.0")).ok_or_else(|| {
+            illegal(
+                "hash method must be MD5@2.16.0, SHA-1@2.16.0, SHA-256@2.16.0 or SHA3-256@2.16.0",
+            )
+        })?;
     let ignore_missing = opt_bool(p, "ignore_missing", false);
     let mut sorted: Vec<String> = if !fields.is_empty() {
         let mut f = fields;
@@ -956,7 +998,9 @@ pub fn proc_community_id(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         return Ok(());
     };
     if src.len() != dst.len() {
-        return Err(illegal("source ip and destination ip must have same format"));
+        return Err(illegal(
+            "source ip and destination ip must have same format",
+        ));
     }
     let transport = matches!(proto, 6 | 17 | 132);
     let resolve_port = |key: &str| -> QuorixResult<Option<i64>> {
@@ -999,7 +1043,9 @@ pub fn proc_community_id(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
                 return if ignore_missing {
                     Ok(None)
                 } else {
-                    Err(illegal(format!("icmp message {what} field path cannot be null nor empty")))
+                    Err(illegal(format!(
+                        "icmp message {what} field path cannot be null nor empty"
+                    )))
                 };
             };
             match int_field(doc, &path) {
@@ -1103,7 +1149,9 @@ impl Dissect {
             let raw = raw.strip_suffix("->").unwrap_or(raw);
             let (kind, name) = if let Some(n) = raw.strip_prefix('+') {
                 match n.split_once('/') {
-                    Some((name, order)) => (KeyKind::Append(order.parse().map_err(|_| bad())?), name),
+                    Some((name, order)) => {
+                        (KeyKind::Append(order.parse().map_err(|_| bad())?), name)
+                    }
                     None => (KeyKind::Append(0), n),
                 }
             } else if let Some(n) = raw.strip_prefix('?') {
@@ -1128,7 +1176,9 @@ impl Dissect {
             None => return Err(bad()),
         }
         for key in &keys {
-            if matches!(key.kind, KeyKind::Normal | KeyKind::Append(_)) && key.name.contains(['%', '{']) {
+            if matches!(key.kind, KeyKind::Normal | KeyKind::Append(_))
+                && key.name.contains(['%', '{'])
+            {
                 return Err(bad());
             }
         }
@@ -1172,14 +1222,21 @@ impl Dissect {
             match key.kind {
                 KeyKind::Normal => out.push((key.name.clone(), value)),
                 KeyKind::Skip => {}
-                KeyKind::Append(order) => appends.entry(key.name.clone()).or_default().push((order, value)),
+                KeyKind::Append(order) => appends
+                    .entry(key.name.clone())
+                    .or_default()
+                    .push((order, value)),
                 KeyKind::RefKey => refs.entry(key.name.clone()).or_default().0 = Some(value),
                 KeyKind::RefValue => refs.entry(key.name.clone()).or_default().1 = Some(value),
             }
         }
         for (name, mut parts) in appends {
             parts.sort_by_key(|(o, _)| *o);
-            let joined = parts.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join(append_separator);
+            let joined = parts
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>()
+                .join(append_separator);
             if let Some(slot) = out.iter_mut().find(|(n, _)| *n == name) {
                 slot.1 = format!("{}{append_separator}{joined}", slot.1);
             } else {
@@ -1211,7 +1268,9 @@ pub fn proc_dissect(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         None | Some(IngestValue::Null) if ignore_missing => return Ok(()),
         None => return Err(missing_field(&field)),
         Some(IngestValue::Null) => {
-            return Err(illegal(format!("field [{field}] is null, cannot process it.")));
+            return Err(illegal(format!(
+                "field [{field}] is null, cannot process it."
+            )));
         }
         Some(other) => {
             return Err(illegal(format!(
@@ -1250,18 +1309,25 @@ pub fn murmur3_x64_128(data: &[u8]) -> (u64, u64) {
         k ^ (k >> 33)
     };
     let (mut h1, mut h2) = (0u64, 0u64);
-    let mut blocks = data.chunks_exact(16);
-    for block in &mut blocks {
+    let (blocks, tail) = data.as_chunks::<16>();
+    for block in blocks {
         let mut k1 = u64::from_le_bytes(block[..8].try_into().unwrap_or([0; 8]));
         let mut k2 = u64::from_le_bytes(block[8..].try_into().unwrap_or([0; 8]));
         k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
         h1 ^= k1;
-        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
         k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
         h2 ^= k2;
-        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
     }
-    let tail = blocks.remainder();
     let (mut k1, mut k2) = (0u64, 0u64);
     for (i, b) in tail.iter().enumerate() {
         if i < 8 {
@@ -1387,9 +1453,15 @@ pub fn proc_temporal_routing(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()
         return Ok(());
     };
     let format = opt_str(p, "format").unwrap_or("strict_date_optional_time");
-    let format = if format == "strict_date_optional_time" { "ISO8601" } else { format };
+    let format = if format == "strict_date_optional_time" {
+        "ISO8601"
+    } else {
+        format
+    };
     let ms = parse_ingest_date(&raw, format, &Zone::utc())?;
-    let granularity = opt_str(p, "granularity").unwrap_or_default().to_ascii_lowercase();
+    let granularity = opt_str(p, "granularity")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let unit = match granularity.as_str() {
         "hour" => "h",
         "day" => "d",
@@ -1433,4 +1505,65 @@ pub fn proc_split_to_fields(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()>
         doc.set_field(target, IngestValue::Str(value.to_owned()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sha3_256_matches_the_reference_vectors() {
+        assert_eq!(
+            hex(&sha3_256(b"")),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            hex(&sha3_256(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+    }
+
+    #[test]
+    fn murmur3_of_empty_input_is_zero() {
+        assert_eq!(murmur3_x64_128(b""), (0, 0));
+    }
+
+    #[test]
+    fn byte_sizes_use_binary_units() {
+        assert_eq!(parse_byte_size("1kb").unwrap(), 1024);
+        assert_eq!(parse_byte_size("2MB").unwrap(), 2 * 1024 * 1024);
+        assert!(parse_byte_size("12").is_err());
+    }
+
+    #[test]
+    fn csv_lines_keep_quoted_separators() {
+        let fields = parse_csv_line("a,\"b,c\",d", '"', ',', false).unwrap();
+        assert_eq!(fields, ["a", "b,c", "d"]);
+    }
+
+    #[test]
+    fn array_elements_are_addressed_by_index() {
+        let mut doc = IngestDoc::from_json_source(
+            "i",
+            None,
+            None,
+            br#"{"foo":{"bar":[{"item":"A"},{"item":"B"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            doc.get_field_owned("foo.bar.1.item"),
+            Some(IngestValue::Str("B".to_owned()))
+        );
+        doc.set_field("foo.bar.0.item", IngestValue::Str("Z".to_owned()))
+            .unwrap();
+        assert_eq!(
+            doc.get_field_owned("foo.bar.0.item"),
+            Some(IngestValue::Str("Z".to_owned()))
+        );
+        assert!(doc.get_field_owned("foo.bar.5.item").is_none());
+    }
 }

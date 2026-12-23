@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use quorix_plugins::{
-    RestoredIndexData, SnapshotClusterBackend, SnapshotIndexInput,
-};
+use quorix_plugins::{RestoredIndexData, SnapshotClusterBackend, SnapshotIndexInput};
 use serde_json::{Map, Value};
 
 use crate::engine::SingleNodeEngine;
@@ -52,15 +50,21 @@ impl EngineSnapshotBackend {
 
     fn capture_one(&self, name: &str) -> Option<SnapshotIndexInput> {
         let meta = self.engine.get_index_metadata(name).ok()?;
-        let body = build_transformed_create_body(&meta, meta.settings.number_of_shards, b"").ok()?;
+        let body =
+            build_transformed_create_body(&meta, meta.settings.number_of_shards, b"").ok()?;
         let Value::Object(def) = serde_json::from_slice::<Value>(&body).ok()? else {
             return None;
         };
-        let mappings = def.get("mappings").cloned().unwrap_or(Value::Object(Map::new()));
+        let mappings = def
+            .get("mappings")
+            .cloned()
+            .unwrap_or(Value::Object(Map::new()));
         let mut stored = Map::new();
         stored.insert(
             "settings".to_owned(),
-            def.get("settings").cloned().unwrap_or(Value::Object(Map::new())),
+            def.get("settings")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new())),
         );
         let state = self.engine.store.current_state();
         let mut aliases = Map::new();
@@ -128,13 +132,16 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
             }
             self.engine.delete_index(name).map_err(|e| e.to_string())?;
         }
-        let stored: Value = serde_json::from_str(&data.settings_json)
-            .unwrap_or_else(|_| Value::Object(Map::new()));
+        let stored: Value =
+            serde_json::from_str(&data.settings_json).unwrap_or_else(|_| Value::Object(Map::new()));
         let mut create = Map::new();
         if let Some(s) = stored.get("settings") {
             create.insert("settings".to_owned(), s.clone());
         }
-        if let Some(a) = stored.get("aliases").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())) {
+        if let Some(a) = stored
+            .get("aliases")
+            .filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))
+        {
             create.insert("aliases".to_owned(), a.clone());
         }
         if let Ok(m) = serde_json::from_str::<Value>(&data.mappings_json) {

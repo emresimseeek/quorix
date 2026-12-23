@@ -62,7 +62,9 @@ pub(crate) fn url_decode(text: &str) -> Result<String, ScriptError> {
                     .get(i + 1..i + 3)
                     .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
-                    .ok_or_else(|| bad("URLDecoder: Illegal hex characters in escape (%) pattern"))?;
+                    .ok_or_else(|| {
+                        bad("URLDecoder: Illegal hex characters in escape (%) pattern")
+                    })?;
                 out.push(hex);
                 i += 3;
             }
@@ -97,7 +99,11 @@ struct Json<'a> {
 
 impl Json<'_> {
     fn skip_ws(&mut self) {
-        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_whitespace) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
             self.pos += 1;
         }
     }
@@ -266,5 +272,23 @@ impl Json<'_> {
                     .map_err(|_| bad("invalid JSON number"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_sizes_are_parsed_with_binary_units() {
+        assert_eq!(parse_bytes("1kb").unwrap(), 1024);
+        assert_eq!(parse_bytes("1.5KB").unwrap(), 1536);
+        assert!(parse_bytes("1").is_err());
+    }
+
+    #[test]
+    fn url_decoding_handles_escapes_and_rejects_bad_ones() {
+        assert_eq!(url_decode("a%20b+c").unwrap(), "a b c");
+        assert!(url_decode("%zz").is_err());
     }
 }

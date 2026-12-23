@@ -12,8 +12,8 @@ use quorix_search::NeuralInferenceProvider;
 use regex::Regex;
 
 use crate::ingest::config::{self, ConfigError};
-use crate::ingest::extra;
 use crate::ingest::doc::{IngestDoc, IngestValue, parse_ingest_value};
+use crate::ingest::extra;
 use crate::ingest::grok::{GrokFieldType, compile_grok};
 
 /// Maximum recursive `pipeline` processor nesting depth.
@@ -50,14 +50,21 @@ impl PipelineDef {
     /// Like [`PipelineDef::parse`], with the structured error of a bad configuration.
     pub fn parse_config(id: impl Into<String>, body: &[u8]) -> Result<Self, ConfigError> {
         let id = id.into();
-        let val = parse_ingest_value(body, false).map_err(|e| ConfigError::plain(error_message(&e)))?;
+        let val =
+            parse_ingest_value(body, false).map_err(|e| ConfigError::plain(error_message(&e)))?;
         let IngestValue::Object(map) = val else {
-            return Err(ConfigError::plain("ingest pipeline body must be a JSON object"));
+            return Err(ConfigError::plain(
+                "ingest pipeline body must be a JSON object",
+            ));
         };
         let description = match map.get("description") {
             Some(IngestValue::Str(s)) => Some(s.clone()),
             Some(IngestValue::Null) | None => None,
-            Some(_) => return Err(ConfigError::plain("pipeline [description] must be a string")),
+            Some(_) => {
+                return Err(ConfigError::plain(
+                    "pipeline [description] must be a string",
+                ));
+            }
         };
         let version = match map.get("version") {
             Some(IngestValue::Int(i)) if *i >= 0 => Some(*i as u64),
@@ -78,7 +85,12 @@ impl PipelineDef {
         let unknown: Vec<&str> = map
             .keys()
             .map(String::as_str)
-            .filter(|k| !matches!(*k, "description" | "version" | "processors" | "on_failure" | "_meta"))
+            .filter(|k| {
+                !matches!(
+                    *k,
+                    "description" | "version" | "processors" | "on_failure" | "_meta"
+                )
+            })
             .collect();
         if !unknown.is_empty() {
             return Err(ConfigError::plain(format!(
@@ -194,7 +206,10 @@ fn parse_processor_config(val: &IngestValue) -> Result<ProcessorConfig, ConfigEr
         .map(str::to_owned);
     let condition = match params.get("if") {
         Some(IngestValue::Str(s)) => Some(s.clone()),
-        Some(IngestValue::Object(o)) => o.get("source").and_then(IngestValue::as_str).map(str::to_owned),
+        Some(IngestValue::Object(o)) => o
+            .get("source")
+            .and_then(IngestValue::as_str)
+            .map(str::to_owned),
         _ => None,
     };
     let ignore_failure = match params.get("ignore_failure") {
@@ -302,7 +317,9 @@ fn validate_processor_params(
     let prop = |name: &str, reason: &str| ConfigError::property(kind, tag, name, reason);
     match kind {
         "remove" => {
-            let field = params.get("field").filter(|v| !matches!(v, IngestValue::Null));
+            let field = params
+                .get("field")
+                .filter(|v| !matches!(v, IngestValue::Null));
             let exclude = params
                 .get("exclude_field")
                 .filter(|v| !matches!(v, IngestValue::Null));
@@ -343,7 +360,10 @@ fn validate_processor_params(
                 compile_grok(pat, &custom).map_err(|e| {
                     prop(
                         "patterns",
-                        &format!("Invalid regex pattern found in: [{pat}]. {}", error_message(&e)),
+                        &format!(
+                            "Invalid regex pattern found in: [{pat}]. {}",
+                            error_message(&e)
+                        ),
                     )
                 })?;
             }
@@ -353,27 +373,26 @@ fn validate_processor_params(
                 return Err(prop("formats", "required property is missing"));
             }
         }
-        "foreach" => {
-            match params.get("processor") {
-                Some(IngestValue::Object(o)) if o.len() == 1 => {
-                    parse_processor_config(&IngestValue::Object(o.clone()))?;
-                }
-                _ => return Err(prop("processor", "Must specify exactly one processor type")),
+        "foreach" => match params.get("processor") {
+            Some(IngestValue::Object(o)) if o.len() == 1 => {
+                parse_processor_config(&IngestValue::Object(o.clone()))?;
             }
-        }
+            _ => return Err(prop("processor", "Must specify exactly one processor type")),
+        },
         "fingerprint" => {
             let fields = string_list_opt(params.get("fields"));
             let exclude = string_list_opt(params.get("exclude_fields"));
             if list_has_blank(params.get("fields")) {
                 return Err(prop("fields", "field name cannot be null nor empty"));
             }
-            if !fields.is_empty() {
-                if !exclude.is_empty() {
-                    return Err(prop("fields", "either fields or exclude_fields can be set"));
-                }
+            if !fields.is_empty() && !exclude.is_empty() {
+                return Err(prop("fields", "either fields or exclude_fields can be set"));
             }
             if list_has_blank(params.get("exclude_fields")) {
-                return Err(prop("exclude_fields", "field name cannot be null nor empty"));
+                return Err(prop(
+                    "exclude_fields",
+                    "field name cannot be null nor empty",
+                ));
             }
             let method = opt_str(params, "hash_method").unwrap_or("SHA-1@2.16.0");
             if crate::ingest::extra::hash_method_name(method).is_none() {
@@ -407,23 +426,33 @@ fn validate_processor_params(
             if order != "asc" && order != "desc" {
                 return Err(prop(
                     "order",
-                    &format!("Sort direction [{order}] not recognized. Valid values are: [asc, desc]"),
+                    &format!(
+                        "Sort direction [{order}] not recognized. Valid values are: [asc, desc]"
+                    ),
                 ));
             }
         }
         "csv" => {
             if opt_str(params, "quote").is_some_and(|q| q.chars().count() != 1) {
-                return Err(prop("quote", "quote has to be single character like \" or '"));
+                return Err(prop(
+                    "quote",
+                    "quote has to be single character like \" or '",
+                ));
             }
             if opt_str(params, "separator").is_some_and(|q| q.chars().count() != 1) {
-                return Err(prop("separator", "separator has to be single character like , or ;"));
+                return Err(prop(
+                    "separator",
+                    "separator has to be single character like , or ;",
+                ));
             }
             if string_list_opt(params.get("target_fields")).is_empty() {
                 return Err(prop("target_fields", "target fields list can't be empty"));
             }
         }
         "remove_by_pattern" => {
-            let fp = params.get("field_pattern").filter(|v| !matches!(v, IngestValue::Null));
+            let fp = params
+                .get("field_pattern")
+                .filter(|v| !matches!(v, IngestValue::Null));
             let ep = params
                 .get("exclude_field_pattern")
                 .filter(|v| !matches!(v, IngestValue::Null));
@@ -499,56 +528,85 @@ fn validate_processor_params(
         "text_chunking" => {
             let fm = parse_string_map(params.get("field_map"));
             if fm.is_empty() {
-                return Err(ConfigError::processor(kind, tag, "[text_chunking] requires non-empty [field_map]"));
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
+                    "[text_chunking] requires non-empty [field_map]",
+                ));
             }
             if let Some(IngestValue::Object(alg)) = params.get("algorithm") {
                 if let Some(IngestValue::Object(fixed)) = alg.get("fixed_token_length") {
                     if let Some(lim) = fixed.get("token_limit").and_then(|v| v.as_f64())
                         && lim < 1.0
                     {
-                        return Err(ConfigError::processor(kind, tag, "[text_chunking] token_limit must be >= 1"));
+                        return Err(ConfigError::processor(
+                            kind,
+                            tag,
+                            "[text_chunking] token_limit must be >= 1",
+                        ));
                     }
                     if let Some(ov) = fixed.get("overlap_rate").and_then(|v| v.as_f64())
                         && !(0.0..=0.5).contains(&ov)
                     {
-                        return Err(ConfigError::processor(kind, tag, 
+                        return Err(ConfigError::processor(
+                            kind,
+                            tag,
                             "[text_chunking] overlap_rate must be in [0.0, 0.5]",
                         ));
                     }
                 } else if !alg.contains_key("delimiter") && !alg.is_empty() {
                     let key = alg.keys().next().map(String::as_str).unwrap_or("");
-                    return Err(ConfigError::processor(kind, tag, format!(
-                        "unsupported [text_chunking] algorithm [{key}]"
-                    )));
+                    return Err(ConfigError::processor(
+                        kind,
+                        tag,
+                        format!("unsupported [text_chunking] algorithm [{key}]"),
+                    ));
                 }
             }
         }
         "text_embedding" | "sparse_encoding" => {
-            let model_id = require_str(params, "model_id", kind).map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
+            let model_id = require_str(params, "model_id", kind)
+                .map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
             if model_id.trim().is_empty() {
-                return Err(ConfigError::processor(kind, tag, format!("[{kind}] requires non-empty [model_id]")));
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
+                    format!("[{kind}] requires non-empty [model_id]"),
+                ));
             }
             let fm = parse_string_map(params.get("field_map"));
             if fm.is_empty() {
-                return Err(ConfigError::processor(kind, tag, format!("[{kind}] requires non-empty [field_map]")));
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
+                    format!("[{kind}] requires non-empty [field_map]"),
+                ));
             }
         }
         "text_image_embedding" => {
-            let model_id = require_str(params, "model_id", kind).map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
+            let model_id = require_str(params, "model_id", kind)
+                .map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
             if model_id.trim().is_empty() {
-                return Err(ConfigError::processor(kind, tag, 
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
                     "[text_image_embedding] requires non-empty [model_id]",
                 ));
             }
-            let embedding_field = require_str(params, "embedding", kind).map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
+            let embedding_field = require_str(params, "embedding", kind)
+                .map_err(|e| ConfigError::processor(kind, tag, error_message(&e)))?;
             if embedding_field.trim().is_empty() {
-                return Err(ConfigError::processor(kind, tag, 
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
                     "[text_image_embedding] requires non-empty [embedding] target field",
                 ));
             }
             let fm = parse_string_map(params.get("field_map"));
             if !fm.contains_key("text") && !fm.contains_key("image") {
-                return Err(ConfigError::processor(kind, tag, 
+                return Err(ConfigError::processor(
+                    kind,
+                    tag,
                     "[text_image_embedding] field_map must contain [text] and/or [image]",
                 ));
             }
@@ -678,26 +736,26 @@ impl Exec<'_> {
         pipeline: &PipelineDef,
         doc: &mut IngestDoc,
         depth: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), Box<ExecError>> {
         if doc.executed.contains(&pipeline.id) {
-            return Err(ExecError {
+            return Err(Box::new(ExecError {
                 err: QuorixError::IllegalState {
                     reason: format!("Cycle detected for pipeline: {}", pipeline.id),
                 },
                 processor_type: "pipeline".to_owned(),
                 tag: None,
                 pipeline: pipeline.id.clone(),
-            });
+            }));
         }
         if depth > MAX_PIPELINE_DEPTH {
-            return Err(ExecError {
+            return Err(Box::new(ExecError {
                 err: illegal(format!(
                     "pipeline recursion exceeded maximum depth ({MAX_PIPELINE_DEPTH})"
                 )),
                 processor_type: "pipeline".to_owned(),
                 tag: None,
                 pipeline: pipeline.id.clone(),
-            });
+            }));
         }
         doc.executed.push(pipeline.id.clone());
         let previous = doc
@@ -721,7 +779,7 @@ impl Exec<'_> {
         pipeline: &PipelineDef,
         doc: &mut IngestDoc,
         depth: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), Box<ExecError>> {
         for cfg in &pipeline.processors {
             if doc.dropped {
                 break;
@@ -743,7 +801,7 @@ impl Exec<'_> {
         pipeline: &PipelineDef,
         doc: &mut IngestDoc,
         depth: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), Box<ExecError>> {
         let condition = match &cfg.condition {
             Some(src) => {
                 let held = eval_if_condition(src, doc);
@@ -782,12 +840,12 @@ impl Exec<'_> {
                 if own {
                     self.trace(cfg, condition, "error", None, Some(&err));
                 }
-                let failure = ExecError {
+                let failure = Box::new(ExecError {
                     err,
                     processor_type: cfg.kind_name.clone(),
                     tag: cfg.tag.clone(),
                     pipeline: pipeline.id.clone(),
-                };
+                });
                 self.finish_failure(cfg, pipeline, failure, doc, depth)
             }
         }
@@ -798,10 +856,10 @@ impl Exec<'_> {
         &mut self,
         cfg: &ProcessorConfig,
         pipeline: &PipelineDef,
-        failure: ExecError,
+        failure: Box<ExecError>,
         doc: &mut IngestDoc,
         depth: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), Box<ExecError>> {
         if cfg.on_failure.is_empty() {
             return Err(failure);
         }
@@ -815,7 +873,7 @@ impl Exec<'_> {
         failure: &ExecError,
         doc: &mut IngestDoc,
         depth: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<(), Box<ExecError>> {
         let meta = &mut doc.ingest_meta;
         meta.insert(
             "on_failure_message".to_owned(),
@@ -827,7 +885,10 @@ impl Exec<'_> {
         );
         meta.insert(
             "on_failure_processor_tag".to_owned(),
-            failure.tag.clone().map_or(IngestValue::Null, IngestValue::Str),
+            failure
+                .tag
+                .clone()
+                .map_or(IngestValue::Null, IngestValue::Str),
         );
         meta.insert(
             "on_failure_pipeline".to_owned(),
@@ -1019,9 +1080,13 @@ pub fn execute_pipeline_batch_with_neural(
                     errors[idx] = Some(failure.err);
                 } else {
                     finished[idx] = true;
-                    if let Err(f2) =
-                        exec.run_failure_handlers(&pipeline.on_failure, pipeline, &failure, doc, depth)
-                    {
+                    if let Err(f2) = exec.run_failure_handlers(
+                        &pipeline.on_failure,
+                        pipeline,
+                        &failure,
+                        doc,
+                        depth,
+                    ) {
                         errors[idx] = Some(f2.err);
                     }
                 }
@@ -1925,7 +1990,9 @@ fn convert_value(val: IngestValue, ty: &str) -> QuorixResult<IngestValue> {
         },
         "ip" => match &val {
             IngestValue::Str(s) if s.parse::<std::net::IpAddr>().is_ok() => Ok(val),
-            _ => Err(illegal(format!("[{text}] is not a valid ipv4/ipv6 address"))),
+            _ => Err(illegal(format!(
+                "[{text}] is not a valid ipv4/ipv6 address"
+            ))),
         },
         "auto" => match val {
             IngestValue::Str(_) => {
@@ -2131,7 +2198,9 @@ fn proc_grok(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         Some(IngestValue::Null) | None if ignore_missing => return Ok(()),
         None => return Err(extra::missing_field(&field)),
         Some(IngestValue::Null) => {
-            return Err(illegal(format!("field [{field}] is null, cannot process it.")));
+            return Err(illegal(format!(
+                "field [{field}] is null, cannot process it."
+            )));
         }
         Some(other) => {
             return Err(illegal(format!(
@@ -2150,7 +2219,9 @@ fn proc_grok(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         let Some(caps) = caps else { continue };
         let mut found: Vec<(String, IngestValue)> = Vec::new();
         for cap in &compiled.captures {
-            let Some(m) = caps.name(&cap.group) else { continue };
+            let Some(m) = caps.name(&cap.group) else {
+                continue;
+            };
             let raw = m.as_str();
             let val = match cap.ty {
                 GrokFieldType::Int => raw
