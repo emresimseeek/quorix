@@ -509,6 +509,8 @@ pub struct TopHitsCollector {
     max_score: f32,
     heap: BinaryHeap<RankedCandidate>,
     reserved_bytes: u64,
+    /// Path of the nested documents the hits are, when the aggregation sits below `nested`.
+    nested_path: Option<String>,
 }
 
 /// Whether the hits of a `top_hits` are ordered by their score alone, which is also the meaning
@@ -552,6 +554,7 @@ impl TopHitsCollector {
             max_score: f32::NEG_INFINITY,
             heap: BinaryHeap::with_capacity(cap.min(1024)),
             reserved_bytes: base_reserve,
+            nested_path: None,
         })
     }
 
@@ -568,6 +571,9 @@ impl TopHitsCollector {
     where
         F: FnMut(usize, u32, &mut SelectionMask),
     {
+        if self.nested_path.is_none() {
+            self.nested_path = ctx.nested_path().map(str::to_owned);
+        }
         let live = segment.effective_live_docs(sec);
         let max_doc = live.max_doc();
         if max_doc == 0 {
@@ -611,7 +617,7 @@ impl TopHitsCollector {
                         if live.is_live(doc_id) {
                             self.total_hits = self.total_hits.saturating_add(1);
                             let score = if self.uses_scores {
-                                ctx.score(seg_idx, doc_id)
+                                scored_doc(&ctx, segment, seg_idx, doc_id, sec)
                             } else {
                                 0.0
                             };
@@ -698,6 +704,7 @@ impl TopHitsCollector {
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> QuorixResult<TopHitsResult> {
+        let nested_path = self.nested_path.clone();
         let (totals, spec, winners) = self.select_winners();
         let fetched_sources =
             if matches!(spec.source, TopHitsSourceSpec::None) || winners.is_empty() {
@@ -705,7 +712,15 @@ impl TopHitsCollector {
             } else {
                 fetch_winning_sources_sync(&winners, segments, sec)?
             };
-        build_top_hits_result(totals, &spec, winners, fetched_sources, segments, sec)
+        build_top_hits_result(
+            totals,
+            &spec,
+            winners,
+            fetched_sources,
+            segments,
+            sec,
+            nested_path.as_deref(),
+        )
     }
 
     /// Finalizes `top_hits` asynchronously, `.await`ing `SegmentReader::fetch_stored_sources`
@@ -715,6 +730,7 @@ impl TopHitsCollector {
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> QuorixResult<TopHitsResult> {
+        let nested_path = self.nested_path.clone();
         let (totals, spec, winners) = self.select_winners();
         let fetched_sources =
             if matches!(spec.source, TopHitsSourceSpec::None) || winners.is_empty() {
@@ -722,7 +738,15 @@ impl TopHitsCollector {
             } else {
                 fetch_winning_sources_async(&winners, segments, sec).await?
             };
-        build_top_hits_result(totals, &spec, winners, fetched_sources, segments, sec)
+        build_top_hits_result(
+            totals,
+            &spec,
+            winners,
+            fetched_sources,
+            segments,
+            sec,
+            nested_path.as_deref(),
+        )
     }
 }
 
@@ -830,6 +854,53 @@ struct HitTotals {
     max_score: f32,
 }
 
+/// `_id` of the root document of a nested document and its `_nested` place in it.
+/// The score of `doc`; a nested child takes the score of its root document.
+fn scored_doc(
+    ctx: &AggContext<'_>,
+    segment: &dyn SegmentReader,
+    seg_idx: usize,
+    doc: u32,
+    sec: &SecurityContext,
+) -> f32 {
+    let target = if ctx.nested_path().is_some() {
+        segment
+            .block_join(sec)
+            .and_then(|bj| bj.parent_bitset(0).and_then(|pb| pb.next_set_bit(doc)))
+            .unwrap_or(doc)
+    } else {
+        doc
+    };
+    ctx.score(seg_idx, target)
+}
+
+fn nested_identity(
+    segment: &dyn SegmentReader,
+    doc: u32,
+    path: &str,
+    sec: &SecurityContext,
+) -> (String, Option<serde_json::Value>) {
+    let fields: Vec<&str> = path.split('.').collect();
+    let root = segment
+        .block_join(sec)
+        .and_then(|bj| bj.parent_bitset(0).and_then(|pb| pb.next_set_bit(doc)))
+        .unwrap_or(doc);
+    let id = resolve_doc_id(segment, root, sec);
+    let offsets = quorix_query::nested_offsets(segment, sec, doc, fields.len() - 1);
+    let mut identity: Option<serde_json::Value> = None;
+    for (i, field) in fields.iter().enumerate().rev() {
+        let mut entry = serde_json::json!({
+            "field": field,
+            "offset": offsets.get(i).copied().unwrap_or(0),
+        });
+        if let Some(child) = identity.take() {
+            entry["_nested"] = child;
+        }
+        identity = Some(entry);
+    }
+    (id, identity)
+}
+
 fn build_top_hits_result(
     totals: HitTotals,
     spec: &TopHitsSpec,
@@ -837,6 +908,7 @@ fn build_top_hits_result(
     fetched_sources: Vec<Option<Vec<u8>>>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    nested_path: Option<&str>,
 ) -> QuorixResult<TopHitsResult> {
     let ranked_by_score = ranks_by_score(&spec.sort);
     let show_scores = ranked_by_score || spec.track_scores;
@@ -845,7 +917,10 @@ fn build_top_hits_result(
 
     for (cand, raw_src) in winners.into_iter().zip(fetched_sources) {
         let segment = &segments[cand.seg_idx];
-        let id = resolve_doc_id(segment.as_ref(), cand.doc_id, sec);
+        let (id, nested) = match nested_path {
+            Some(path) => nested_identity(segment.as_ref(), cand.doc_id, path, sec),
+            None => (resolve_doc_id(segment.as_ref(), cand.doc_id, sec), None),
+        };
         let source = raw_src.and_then(|bytes| project_source_bytes(&bytes, &spec.source));
 
         let mut fields = BTreeMap::new();
@@ -892,6 +967,7 @@ fn build_top_hits_result(
             source,
             fields,
             sort,
+            nested,
         });
     }
 
@@ -1000,7 +1076,7 @@ impl TopMetricsCollector {
                         let doc_id = base_doc + offset;
                         if live.is_live(doc_id) {
                             let score = if by_score {
-                                ctx.score(seg_idx, doc_id)
+                                scored_doc(&ctx, segment, seg_idx, doc_id, sec)
                             } else {
                                 0.0
                             };

@@ -305,6 +305,8 @@ where
         let dv_opt = segment
             .field_id_by_name(&spec.field, sec)
             .and_then(|id| segment.agg_doc_values(id, sec));
+        let range_docs =
+            crate::range_values::docs_with_range_values(segment.as_ref(), &spec.field, sec)?;
         let max_doc = segment.effective_live_docs(sec).max_doc();
         let mut base_doc = 0_u32;
 
@@ -325,6 +327,18 @@ where
             }
 
             let mut present_words = [0_u64; 16];
+            if let Some(ref docs) = range_docs {
+                for (w_idx, word) in present_words.iter_mut().enumerate() {
+                    let mut bits = eff[w_idx];
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if docs.contains(&(base_doc + (w_idx * 64 + bit) as u32)) {
+                            *word |= 1_u64 << bit;
+                        }
+                    }
+                }
+            }
             if let Some(ref dv) = dv_opt {
                 match dv.column_kind() {
                     ColumnKind::NumericI64 | ColumnKind::DateMillis => {

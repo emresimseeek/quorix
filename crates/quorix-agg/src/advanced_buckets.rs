@@ -1370,14 +1370,38 @@ where
         }
     }
 
-    scored.sort_by(|a, b| match b.3.total_cmp(&a.3) {
-        Ordering::Equal => match b.1.cmp(&a.1) {
-            Ordering::Equal => compare_bucket_keys(&a.0.to_bucket_key(), &b.0.to_bucket_key()),
+    if scored
+        .iter()
+        .all(|s| matches!(s.0, HashBucketKey::String(_)))
+    {
+        // Equal scores come out in the order of the reference's heaps and hash table.
+        scored.sort_by(|a, b| compare_bucket_keys(&a.0.to_bucket_key(), &b.0.to_bucket_key()));
+        let shard_size = spec
+            .shard_size
+            .unwrap_or_else(|| 2 * (spec.size.saturating_mul(3) / 2 + 10));
+        scored = crate::sig_order::reference_order(
+            scored,
+            |s| s.3,
+            |s| match &s.0 {
+                HashBucketKey::String(text) => text.clone(),
+                _ => String::new(),
+            },
+            shard_size,
+            spec.size,
+        );
+    } else {
+        scored.sort_by(|a, b| match b.3.total_cmp(&a.3) {
+            Ordering::Equal => match b.1.cmp(&a.1) {
+                Ordering::Equal => compare_bucket_keys(&a.0.to_bucket_key(), &b.0.to_bucket_key()),
+                other => other,
+            },
             other => other,
-        },
-        other => other,
-    });
-    scored.truncate(spec.size);
+        });
+        scored.truncate(
+            spec.shard_size
+                .map_or(spec.size, |shard| shard.min(spec.size)),
+        );
+    }
 
     let mut buckets: Vec<SignificantTermsBucket> = scored
         .iter()
@@ -1852,7 +1876,10 @@ fn finalize_significant_text(
         },
         other => other,
     });
-    scored.truncate(spec.size);
+    scored.truncate(
+        spec.shard_size
+            .map_or(spec.size, |shard| shard.min(spec.size)),
+    );
 
     let mut buckets: Vec<SignificantTermsBucket> = scored
         .iter()

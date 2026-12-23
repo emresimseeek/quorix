@@ -2096,7 +2096,7 @@ impl SearchRun<'_> {
                 &serde_json::json!({"ids": {"values": part}}).to_string(),
             )?;
             // Highlights and explanations are computed for the query of the search.
-            let (must, filter) = if self.parsed.has_query {
+            let (must, filter) = if self.parsed.has_query || spec.explain {
                 (vec![request.query.clone()], vec![in_ids])
             } else {
                 (Vec::new(), vec![request.query.clone(), in_ids])
@@ -2140,9 +2140,16 @@ impl SearchRun<'_> {
                     "_version",
                     "_seq_no",
                     "_primary_term",
+                    "_shard",
+                    "_node",
                 ] {
                     if let Some(value) = item.get(key) {
-                        extra.insert(key.to_owned(), value.clone());
+                        let value = if key == "_explanation" {
+                            crate::top_hits_support::explained_query(value)
+                        } else {
+                            value.clone()
+                        };
+                        extra.insert(key.to_owned(), value);
                     }
                 }
                 found.insert(id.to_owned(), extra);

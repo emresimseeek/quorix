@@ -154,6 +154,7 @@ pub mod templates_handler;
 mod terms_lookup_body;
 mod terms_lookup_fetch;
 pub mod tls_handler;
+mod top_hits_support;
 mod total_hits;
 #[cfg(all(
     any(feature = "all-plugins", feature = "plugin-ism"),

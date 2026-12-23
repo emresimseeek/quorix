@@ -479,7 +479,10 @@ impl TermsAggSpec {
     /// Returns the effective `shard_size` used for candidate pruning.
     #[must_use]
     pub fn effective_shard_size(&self) -> usize {
-        self.shard_size.unwrap_or(self.size).max(self.size)
+        // Without `shard_size` a shard keeps `size * 1.5 + 10` terms.
+        self.shard_size
+            .unwrap_or_else(|| self.size.saturating_mul(3) / 2 + 10)
+            .max(self.size)
     }
 
     /// Returns the effective `shard_min_doc_count`.
@@ -2331,6 +2334,9 @@ pub struct TopHitEntry {
     /// Sort values for this hit (omitted when no sort criteria are emitted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort: Vec<TopValue>,
+    /// Place of a nested document inside its root document (`_nested`).
+    #[serde(rename = "_nested", default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<serde_json::Value>,
 }
 
 /// Inner `hits` envelope inside `top_hits`.
@@ -3451,7 +3457,7 @@ pub struct MovingFnSpec {
     /// Window shift relative to the current bucket (`0` = strictly prior buckets, `1` = include
     /// current bucket). Default `0`.
     #[serde(default)]
-    pub shift: usize,
+    pub shift: i64,
     /// Built-in moving window function.
     pub builtin: MovingFnBuiltin,
     /// Optional number of buckets to predict ahead (reserved for forecast-capable models).
@@ -3460,6 +3466,9 @@ pub struct MovingFnSpec {
     /// Optional custom Painless window script (overrides `builtin` when present).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_script: Option<quorix_query::ScriptSpec>,
+    /// Set for the legacy `moving_avg` form: buckets with an empty window get no value.
+    #[serde(default)]
+    pub legacy_moving_avg: bool,
 }
 
 /// All 12 non-script pipeline aggregation specifications.

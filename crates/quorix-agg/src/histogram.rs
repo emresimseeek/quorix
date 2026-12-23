@@ -1254,6 +1254,35 @@ impl Step {
     }
 }
 
+/// The key of the bucket after the one at `key`.
+pub(crate) fn next_date_histogram_key(spec: &DateHistogramSpec, key: i64) -> QuorixResult<i64> {
+    let tz = resolve_time_zone(spec.time_zone.as_deref())?;
+    let offset_ms = parse_offset_ms(spec.offset.as_deref())?;
+    let step = spec
+        .fixed_interval
+        .map(|f| Step::Fixed(f.millis))
+        .or(spec.calendar_interval.map(Step::Calendar))
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "Invalid interval specified, must be non-null and non-empty".to_owned(),
+        })?;
+    Ok(step
+        .next(key.wrapping_sub(offset_ms), &tz)?
+        .saturating_add(offset_ms))
+}
+
+/// `key_as_string` of a bucket key of `spec`.
+pub(crate) fn date_histogram_key_string(
+    spec: &DateHistogramSpec,
+    key: i64,
+) -> QuorixResult<String> {
+    let tz = resolve_time_zone(spec.time_zone.as_deref())?;
+    Ok(format_epoch_millis_with_format(
+        key,
+        &tz,
+        first_date_format(spec.format.as_deref()),
+    ))
+}
+
 /// Fails when zero-filling a range of `span` buckets would pass `search.max_buckets`.
 fn check_empty_bucket_span(
     min_doc_count: u64,
@@ -1308,19 +1337,23 @@ pub fn execute_histogram_agg(
     let interval = spec.interval;
     let offset = spec.offset;
     let has_sub_aggs = !sub_aggs.is_empty();
+    let date_keys = crate::range_values::is_date_field(segments, &spec.field, sec);
 
     let mut min_idx: Option<i64> = None;
     let mut max_idx: Option<i64> = None;
 
     // Pass 1: discover bucket bounds so we can choose dense Vec<u64> vs sparse HashMap.
     for (seg_idx, segment) in segments.iter().enumerate() {
-        for_each_segment_f64(
+        crate::range_values::for_each_histogram_value(
             seg_idx,
             segment.as_ref(),
             &spec.field,
             sec,
             spec.missing,
             fill_mask,
+            interval,
+            offset,
+            spec.hard_bounds.as_ref().map(|hb| (hb.min, hb.max)),
             |_doc_id, v| {
                 if !v.is_finite() {
                     return;
@@ -1384,13 +1417,16 @@ pub fn execute_histogram_agg(
         let mut counts = vec![0_u64; span];
 
         for (seg_idx, segment) in segments.iter().enumerate() {
-            for_each_segment_f64(
+            crate::range_values::for_each_histogram_value(
                 seg_idx,
                 segment.as_ref(),
                 &spec.field,
                 sec,
                 spec.missing,
                 fill_mask,
+                interval,
+                offset,
+                spec.hard_bounds.as_ref().map(|hb| (hb.min, hb.max)),
                 |doc_id, v| {
                     if !v.is_finite() {
                         return;
@@ -1424,13 +1460,16 @@ pub fn execute_histogram_agg(
         let entry_bytes = (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
 
         for (seg_idx, segment) in segments.iter().enumerate() {
-            for_each_segment_f64(
+            crate::range_values::for_each_histogram_value(
                 seg_idx,
                 segment.as_ref(),
                 &spec.field,
                 sec,
                 spec.missing,
                 fill_mask,
+                interval,
+                offset,
+                spec.hard_bounds.as_ref().map(|hb| (hb.min, hb.max)),
                 |doc_id, v| {
                     if !v.is_finite() {
                         return;
@@ -1482,7 +1521,7 @@ pub fn execute_histogram_agg(
         };
         out_buckets.push(HistogramBucket {
             key,
-            key_as_string: None,
+            key_as_string: date_keys.then(|| format_epoch_millis(key as i64, &TimeZone::UTC)),
             doc_count,
             sub_aggs: sub_res,
         });
@@ -1491,7 +1530,11 @@ pub fn execute_histogram_agg(
     if spec.keyed {
         let mut keyed_map = BTreeMap::new();
         for bucket in out_buckets {
-            keyed_map.insert(format_percentile_key(bucket.key), bucket);
+            let map_key = bucket
+                .key_as_string
+                .clone()
+                .unwrap_or_else(|| format_percentile_key(bucket.key));
+            keyed_map.insert(map_key, bucket);
         }
         Ok(HistogramResult::Keyed { buckets: keyed_map })
     } else {
@@ -1643,9 +1686,12 @@ pub(crate) fn execute_date_histogram_agg_matched(
     let mut bucket_docs: HashMap<i64, Vec<Vec<u32>>> = HashMap::new();
 
     // A fixed interval in a zone other than UTC is cut on the local clock of the zone.
+    let is_range = segments
+        .iter()
+        .any(|s| crate::range_values::range_kind(s.as_ref(), &spec.field, sec).is_some());
     let local_step = spec
         .fixed_interval
-        .filter(|_| tz != TimeZone::UTC)
+        .filter(|_| tz != TimeZone::UTC || is_range)
         .map(|fixed| Step::Fixed(fixed.millis));
     if let Some(fixed) = spec.fixed_interval.filter(|_| local_step.is_none()) {
         let interval_ms = fixed.millis;
@@ -1964,6 +2010,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
     } else if let Some(step) = local_step.or(spec.calendar_interval.map(Step::Calendar)) {
         if tz == TimeZone::UTC
             && !has_sub_aggs
+            && !is_range
             && let Step::Calendar(cal) = step
             && matches!(
                 cal,
@@ -1993,41 +2040,121 @@ pub(crate) fn execute_date_histogram_agg_matched(
             let mut max_key: Option<i64> = None;
             let mut err_slot: Option<QuorixError> = None;
 
+            // Range fields hold the bounds on the bucket key, which includes the last bucket.
+            let range_slack = i64::from(is_range);
             for (seg_idx, segment) in segments.iter().enumerate() {
-                for_each_segment_i64(
-                    seg_idx,
-                    segment.as_ref(),
-                    &spec.field,
-                    sec,
-                    missing_ms,
-                    fill_mask,
-                    |doc_id, ts| {
-                        if err_slot.is_some() {
-                            return;
+                let mut on_ts = |doc_id: u32, ts: i64| {
+                    if err_slot.is_some() {
+                        return;
+                    }
+                    if let Some((hmin, hmax)) = hard_bounds_ms
+                        && (ts < hmin || ts > hmax.saturating_add(range_slack))
+                    {
+                        return;
+                    }
+                    let shifted = ts.wrapping_sub(offset_ms);
+                    match step.floor(shifted, &tz) {
+                        Ok(floored) => {
+                            let key_ms = floored.saturating_add(offset_ms);
+                            *map.entry(key_ms).or_insert(0) += 1;
+                            min_key = Some(min_key.map_or(key_ms, |m| m.min(key_ms)));
+                            max_key = Some(max_key.map_or(key_ms, |m| m.max(key_ms)));
+                            if has_sub_aggs {
+                                let entry = bucket_docs
+                                    .entry(key_ms)
+                                    .or_insert_with(|| vec![Vec::new(); segments.len()]);
+                                entry[seg_idx].push(doc_id);
+                            }
                         }
-                        if let Some((hmin, hmax)) = hard_bounds_ms
-                            && (ts < hmin || ts > hmax)
-                        {
-                            return;
-                        }
-                        let shifted = ts.wrapping_sub(offset_ms);
-                        match step.floor(shifted, &tz) {
-                            Ok(floored) => {
-                                let key_ms = floored.saturating_add(offset_ms);
-                                *map.entry(key_ms).or_insert(0) += 1;
-                                min_key = Some(min_key.map_or(key_ms, |m| m.min(key_ms)));
-                                max_key = Some(max_key.map_or(key_ms, |m| m.max(key_ms)));
-                                if has_sub_aggs {
-                                    let entry = bucket_docs
-                                        .entry(key_ms)
-                                        .or_insert_with(|| vec![Vec::new(); segments.len()]);
-                                    entry[seg_idx].push(doc_id);
+                        Err(e) => err_slot = Some(e),
+                    }
+                };
+                if let Some(kind) =
+                    crate::range_values::range_kind(segment.as_ref(), &spec.field, sec)
+                {
+                    if kind != crate::range_values::RangeKind::Date {
+                        return Err(QuorixError::IllegalArgument {
+                            reason:
+                                "Expected numeric range type but found non-numeric range [ip_range]"
+                                    .to_owned(),
+                        });
+                    }
+                    if missing_ms.is_some() {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "Can't apply missing values on a class org.opensearch.search.aggregations.support.ValuesSource$Range".to_owned(),
+                        });
+                    }
+                    // A document counts once in every bucket one of its ranges overlaps.
+                    let limit = ctx.max_buckets();
+                    let mut total_steps = 0_u64;
+                    crate::range_values::for_each_range_doc(
+                        seg_idx,
+                        segment.as_ref(),
+                        &spec.field,
+                        kind,
+                        sec,
+                        fill_mask,
+                        |doc_id, ranges| {
+                            let mut last_key = i64::MIN;
+                            for &(from, to) in ranges.iter() {
+                                // Open ends and everything outside `hard_bounds` never count.
+                                let (mut from, mut to) = (from, to);
+                                if let Some((hmin, hmax)) = hard_bounds_ms {
+                                    from = from.max(hmin as f64);
+                                    to = to.min(hmax.saturating_add(1) as f64);
+                                    if from > to {
+                                        continue;
+                                    }
+                                }
+                                if !from.is_finite() || !to.is_finite() {
+                                    return Err(crate::traits::too_many_buckets_error(
+                                        limit,
+                                        limit.saturating_add(1),
+                                    ));
+                                }
+                                let first = step
+                                    .floor((from as i64).wrapping_sub(offset_ms), &tz)?
+                                    .saturating_add(offset_ms);
+                                let last = step
+                                    .floor((to as i64).wrapping_sub(offset_ms), &tz)?
+                                    .saturating_add(offset_ms);
+                                let mut key = first;
+                                let mut visited = 0_u64;
+                                while key <= last {
+                                    visited += 1;
+                                    total_steps += 1;
+                                    if visited > limit || total_steps > 50_000_000 {
+                                        return Err(crate::traits::too_many_buckets_error(
+                                            limit, visited,
+                                        ));
+                                    }
+                                    if key > last_key {
+                                        on_ts(doc_id, key);
+                                        last_key = key;
+                                    }
+                                    let next = step
+                                        .next(key.wrapping_sub(offset_ms), &tz)?
+                                        .saturating_add(offset_ms);
+                                    if next <= key {
+                                        break;
+                                    }
+                                    key = next;
                                 }
                             }
-                            Err(e) => err_slot = Some(e),
-                        }
-                    },
-                )?;
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    for_each_segment_i64(
+                        seg_idx,
+                        segment.as_ref(),
+                        &spec.field,
+                        sec,
+                        missing_ms,
+                        fill_mask,
+                        &mut on_ts,
+                    )?;
+                }
                 if let Some(e) = err_slot {
                     return Err(e);
                 }
@@ -2714,6 +2841,7 @@ pub fn execute_auto_date_histogram_agg(
         .map(|b| parse_date_bound_ms(b, &tz, now_ms))
         .transpose()?;
     check_field_fls(segments, &spec.field, sec)?;
+    crate::range_values::reject_range_field(segments, &spec.field, sec, "auto_date_histogram")?;
 
     let mut min_ms: Option<i64> = None;
     let mut max_ms: Option<i64> = None;

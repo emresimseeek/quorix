@@ -38,6 +38,7 @@ pub struct AggContext<'a> {
     scores: Option<ScoreSource<'a>>,
     owners: Option<&'a [usize]>,
     index_names: Option<&'a [String]>,
+    nested_path: Option<&'a str>,
 }
 
 impl<'a> AggContext<'a> {
@@ -49,7 +50,29 @@ impl<'a> AggContext<'a> {
             scores: None,
             owners: None,
             index_names: None,
+            nested_path: None,
         }
+    }
+
+    /// The documents of the run are the nested documents of `path` (`None`: root documents).
+    #[must_use]
+    pub const fn with_nested_path<'b>(self, path: Option<&'b str>) -> AggContext<'b>
+    where
+        'a: 'b,
+    {
+        AggContext {
+            breaker: self.breaker,
+            scores: self.scores,
+            owners: self.owners,
+            index_names: self.index_names,
+            nested_path: path,
+        }
+    }
+
+    /// Nested path of the documents of the run, when they are nested documents.
+    #[must_use]
+    pub const fn nested_path(&self) -> Option<&'a str> {
+        self.nested_path
     }
 
     /// Tells which index every segment belongs to: `owners[segment]` is the position of its

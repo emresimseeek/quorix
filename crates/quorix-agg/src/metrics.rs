@@ -345,8 +345,11 @@ impl WelfordState {
     /// Returns sample variance (divided by `count - 1`), or `None` when `count < 2`.
     #[must_use]
     pub fn variance_sampling(&self) -> Option<f64> {
-        if self.count < 2 {
+        if self.count == 0 {
             None
+        } else if self.count == 1 {
+            // A single value has no sample variance; the reference reports NaN.
+            Some(f64::NAN)
         } else {
             Some(clamp_variance(
                 self.moment_variance((self.count - 1) as f64),
@@ -373,6 +376,7 @@ fn clamp_variance(v: f64) -> f64 {
 pub struct AvgAccumulator {
     spec: FieldMetricSpec,
     sum: f64,
+    sum_delta: f64,
     count: u64,
     is_date: Render,
 }
@@ -384,6 +388,7 @@ impl AvgAccumulator {
         Self {
             spec,
             sum: 0.0,
+            sum_delta: 0.0,
             count: 0,
             is_date: Render::Plain,
         }
@@ -395,7 +400,7 @@ impl MetricAccumulator for AvgAccumulator {
 
     fn merge(&mut self, other: &Self) {
         self.is_date.absorb(&other.is_date);
-        self.sum += other.sum;
+        kahan_add(&mut self.sum, &mut self.sum_delta, other.sum);
         self.count += other.count;
     }
 
@@ -423,6 +428,7 @@ impl MetricAccumulator for AvgAccumulator {
 pub struct SumAccumulator {
     spec: FieldMetricSpec,
     sum: f64,
+    sum_delta: f64,
     is_date: Render,
 }
 
@@ -433,6 +439,7 @@ impl SumAccumulator {
         Self {
             spec,
             sum: 0.0,
+            sum_delta: 0.0,
             is_date: Render::Plain,
         }
     }
@@ -443,7 +450,7 @@ impl MetricAccumulator for SumAccumulator {
 
     fn merge(&mut self, other: &Self) {
         self.is_date.absorb(&other.is_date);
-        self.sum += other.sum;
+        kahan_add(&mut self.sum, &mut self.sum_delta, other.sum);
     }
 
     fn finalize(&self) -> Self::Output {
@@ -673,6 +680,7 @@ pub struct StatsAccumulator {
     spec: FieldMetricSpec,
     count: u64,
     sum: f64,
+    sum_delta: f64,
     min: f64,
     max: f64,
     is_date: Render,
@@ -686,6 +694,7 @@ impl StatsAccumulator {
             spec,
             count: 0,
             sum: 0.0,
+            sum_delta: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             is_date: Render::Plain,
@@ -711,7 +720,7 @@ impl MetricAccumulator for StatsAccumulator {
                 }
             }
             self.count += other.count;
-            self.sum += other.sum;
+            kahan_add(&mut self.sum, &mut self.sum_delta, other.sum);
         }
     }
 
@@ -884,7 +893,9 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
 pub struct WeightedAvgAccumulator {
     spec: WeightedAvgSpec,
     weighted_sum: f64,
+    weighted_delta: f64,
     weight_sum: f64,
+    weight_delta: f64,
 }
 
 impl WeightedAvgAccumulator {
@@ -894,7 +905,9 @@ impl WeightedAvgAccumulator {
         Self {
             spec,
             weighted_sum: 0.0,
+            weighted_delta: 0.0,
             weight_sum: 0.0,
+            weight_delta: 0.0,
         }
     }
 }
@@ -903,8 +916,16 @@ impl MetricAccumulator for WeightedAvgAccumulator {
     type Output = MetricResult;
 
     fn merge(&mut self, other: &Self) {
-        self.weighted_sum += other.weighted_sum;
-        self.weight_sum += other.weight_sum;
+        kahan_add(
+            &mut self.weighted_sum,
+            &mut self.weighted_delta,
+            other.weighted_sum,
+        );
+        kahan_add(
+            &mut self.weight_sum,
+            &mut self.weight_delta,
+            other.weight_sum,
+        );
     }
 
     fn finalize(&self) -> Self::Output {
@@ -1065,11 +1086,15 @@ impl AnyMetricAccumulator {
         }
         match self {
             Self::Avg(a) => {
-                a.sum += simd_sum_f64(values);
+                for &v in values {
+                    kahan_add(&mut a.sum, &mut a.sum_delta, v);
+                }
                 a.count += values.len() as u64;
             }
             Self::Sum(a) => {
-                a.sum += simd_sum_f64(values);
+                for &v in values {
+                    kahan_add(&mut a.sum, &mut a.sum_delta, v);
+                }
             }
             Self::Min(a) => {
                 if let Some((min_v, _)) = simd_min_max_f64(values) {
@@ -1091,7 +1116,7 @@ impl AnyMetricAccumulator {
                 a.count += values.len() as u64;
             }
             Self::Stats(a) => {
-                if let Some((sum_v, min_v, max_v)) = simd_sum_min_max_f64(values) {
+                if let Some((min_v, max_v)) = simd_min_max_f64(values) {
                     if a.count == 0 {
                         a.min = min_v;
                         a.max = max_v;
@@ -1103,7 +1128,9 @@ impl AnyMetricAccumulator {
                             a.max = max_v;
                         }
                     }
-                    a.sum += sum_v;
+                    for &v in values {
+                        kahan_add(&mut a.sum, &mut a.sum_delta, v);
+                    }
                     a.count += values.len() as u64;
                 }
             }
@@ -1121,14 +1148,17 @@ impl AnyMetricAccumulator {
         if missing_count == 0 {
             return;
         }
-        let mc = missing_count as f64;
         match self {
             Self::Avg(a) => {
-                a.sum += missing_val * mc;
+                for _ in 0..missing_count {
+                    kahan_add(&mut a.sum, &mut a.sum_delta, missing_val);
+                }
                 a.count += missing_count;
             }
             Self::Sum(a) => {
-                a.sum += missing_val * mc;
+                for _ in 0..missing_count {
+                    kahan_add(&mut a.sum, &mut a.sum_delta, missing_val);
+                }
             }
             Self::Min(a) => {
                 if a.count == 0 || missing_val < a.min {
@@ -1157,7 +1187,9 @@ impl AnyMetricAccumulator {
                         a.max = missing_val;
                     }
                 }
-                a.sum += missing_val * mc;
+                for _ in 0..missing_count {
+                    kahan_add(&mut a.sum, &mut a.sum_delta, missing_val);
+                }
                 a.count += missing_count;
             }
             Self::ExtendedStats(a) => {
@@ -1718,9 +1750,10 @@ fn accumulate_weighted_avg_batch(
     }
 
     if !packed_v.is_empty() {
-        let (ws, wt_s) = simd_weighted_sum_f64(&packed_v, &packed_w);
-        acc.weighted_sum += ws;
-        acc.weight_sum += wt_s;
+        for (v, w) in packed_v.iter().zip(&packed_w) {
+            kahan_add(&mut acc.weighted_sum, &mut acc.weighted_delta, v * w);
+            kahan_add(&mut acc.weight_sum, &mut acc.weight_delta, *w);
+        }
     }
     Ok(())
 }
@@ -1774,6 +1807,15 @@ mod overflow_variance_tests {
         other.merge(&rest);
         assert_eq!(other.sum, 304.0);
         assert_eq!(other.sum_of_squares, 35604.0);
+    }
+
+    #[test]
+    fn one_value_has_no_sample_variance() {
+        let mut st = WelfordState::new();
+        assert!(st.variance_sampling().is_none());
+        st.push(4.0);
+        assert!(st.variance_sampling().unwrap().is_nan());
+        assert_eq!(st.variance_population(), Some(0.0));
     }
 
     #[test]
