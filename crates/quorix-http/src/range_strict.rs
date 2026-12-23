@@ -14,6 +14,8 @@ pub struct RangeCheck {
     /// Bounds written as JSON numbers with a fraction or an exponent, which no date format reads.
     float_bounds: Vec<String>,
     time_zone: Option<String>,
+    /// A `term` clause: only fields of a `date_range` type read its value as a date.
+    from_term: bool,
 }
 
 const DEFAULT_FORMAT: &str = "strict_date_optional_time||epoch_millis";
@@ -32,7 +34,9 @@ pub fn collect(query_bytes: &[u8]) -> Vec<RangeCheck> {
 }
 
 fn contains_range(bytes: &[u8]) -> bool {
-    bytes.windows(7).any(|w| w == b"\"range\"")
+    bytes
+        .windows(7)
+        .any(|w| w == b"\"range\"" || w.starts_with(b"\"term\""))
 }
 
 /// Collects the `date_range` aggregations of canonical aggregation bytes.
@@ -102,6 +106,31 @@ fn walk_object(obj: &DedupObject<'_>, found: &mut Vec<RangeCheck>) {
             }
             continue;
         }
+        if field.key == "term"
+            && let ArenaValue::Object(fields) = &field.value
+        {
+            for entry in fields.iter() {
+                let text = match &entry.value {
+                    ArenaValue::Str(s) => Some((*s).to_owned()),
+                    ArenaValue::Object(spec) => match spec.get("value") {
+                        Some(ArenaValue::Str(s)) => Some((*s).to_owned()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    found.push(RangeCheck {
+                        field: entry.key.to_owned(),
+                        format: None,
+                        bounds: vec![text],
+                        float_bounds: Vec::new(),
+                        time_zone: None,
+                        from_term: true,
+                    });
+                }
+            }
+            continue;
+        }
         walk_value(&field.value, found);
     }
 }
@@ -145,6 +174,7 @@ fn read_spec(field: &str, spec: &DedupObject<'_>) -> RangeCheck {
         bounds,
         float_bounds,
         time_zone,
+        from_term: false,
     }
 }
 
@@ -157,7 +187,8 @@ pub fn check(meta: &IndexMetadata, checks: &[RangeCheck]) -> QuorixResult<()> {
         if !matches!(
             mapping.field_type,
             FieldType::Date | FieldType::DateNanos | FieldType::DateRange
-        ) {
+        ) || (check.from_term && mapping.field_type != FieldType::DateRange)
+        {
             continue;
         }
         let format = check
@@ -264,4 +295,18 @@ fn math_fits(math: &str) -> bool {
 
 fn is_unit(c: char) -> bool {
     matches!(c, 'y' | 'M' | 'w' | 'd' | 'h' | 'H' | 'm' | 's')
+}
+
+#[cfg(test)]
+mod term_tests {
+    use super::*;
+
+    #[test]
+    fn term_clauses_are_collected_with_their_text() {
+        let found = collect(br#"{"bool":{"must":[{"term":{"r":"foo"}},{"term":{"s":{"value":"bar"}}}]}}"#);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|c| c.from_term));
+        assert_eq!(found[0].bounds, vec!["foo".to_owned()]);
+        assert_eq!(found[1].bounds, vec!["bar".to_owned()]);
+    }
 }

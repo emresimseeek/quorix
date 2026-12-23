@@ -1513,6 +1513,7 @@ impl<'de> QueryParser<'de> {
                     analyzer,
                     fuzzy: fuzzy.options(),
                     boost,
+                    mapping_boost: 1.0,
                 }))
             } else {
                 let query = this.parse_string_or_scalar_as_string()?;
@@ -1525,6 +1526,7 @@ impl<'de> QueryParser<'de> {
                     analyzer: None,
                     fuzzy: None,
                     boost: 1.0,
+                    mapping_boost: 1.0,
                 }))
             }
         })

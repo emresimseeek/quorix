@@ -1370,6 +1370,7 @@ impl<'a> QsParser<'a> {
                     analyzer: self.opts.analyzer.clone(),
                     fuzzy: None,
                     boost: fb,
+                    mapping_boost: 1.0,
                 }),
                 MultiMatchType::Phrase => Query::MatchPhrase(MatchPhraseQuery {
                     field: f.to_owned(),

@@ -11818,19 +11818,34 @@ pub(crate) fn annotate_scaled_float_sorts(
 /// Turns the `missing` value of a sort over a `date` field into epoch milliseconds, the way the
 /// field reads its own values.
 pub(crate) fn convert_sort_missing(sort: &mut [quorix_search::SortSpec], mapping: &IndexMapping) {
+    use quorix_search::SortValue;
     for spec in sort {
         let quorix_search::SortField::Field(name) = &spec.field else {
             continue;
         };
-        let quorix_search::SortMissing::Custom(quorix_search::SortValue::Keyword(text)) =
-            &spec.missing
-        else {
+        let quorix_search::SortMissing::Custom(value) = &spec.missing else {
             continue;
         };
-        if lookup_mapping_field(mapping, name).is_some_and(|f| f.field_type == FieldType::Date)
-            && let Some(ms) = quorix_index::mapping::date::parse_explicit_date_str(text)
-        {
-            spec.missing = quorix_search::SortMissing::Custom(quorix_search::SortValue::I64(ms));
+        let Some(field) = lookup_mapping_field(mapping, name) else {
+            continue;
+        };
+        let converted = match (field.field_type, value) {
+            (FieldType::Date, SortValue::Keyword(text)) => {
+                quorix_index::mapping::date::parse_explicit_date_str(text).map(SortValue::I64)
+            }
+            // A boolean column sorts `false` before `true`; numbers and text read as booleans.
+            (FieldType::Boolean, SortValue::I64(n)) => Some(SortValue::Bool(*n != 0)),
+            (FieldType::Boolean, SortValue::U64(n)) => Some(SortValue::Bool(*n != 0)),
+            (FieldType::Boolean, SortValue::F64(n)) => Some(SortValue::Bool(*n != 0.0)),
+            (FieldType::Boolean, SortValue::Keyword(text)) => match text.as_str() {
+                "true" => Some(SortValue::Bool(true)),
+                "false" | "" => Some(SortValue::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(converted) = converted {
+            spec.missing = quorix_search::SortMissing::Custom(converted);
         }
     }
 }
@@ -12173,15 +12188,18 @@ fn rewrite_scaled_and_root_nested_inner(
             {
                 return Ok(term);
             }
-            if q.analyzer.is_none()
-                && let Some(field) = lookup_mapping_field(mapping, &q.field)
-                && let Some(sa) = quorix_index::field_search_analyzer(field)
-            {
-                let mut out = q.clone();
-                out.analyzer = Some(sa.to_owned());
-                return Ok(Query::MatchBoolPrefix(out));
+            let mut out = q.clone();
+            if let Some(field) = lookup_mapping_field(mapping, &q.field) {
+                if q.analyzer.is_none()
+                    && let Some(sa) = quorix_index::field_search_analyzer(field)
+                {
+                    out.analyzer = Some(sa.to_owned());
+                }
+                if let Some(boost) = crate::mapping_boost::field_boost(mapping, &q.field) {
+                    out.mapping_boost *= boost;
+                }
             }
-            Ok(query.clone())
+            Ok(Query::MatchBoolPrefix(out))
         }
         Query::Prefix(q) => {
             if !in_nested && is_under_nested_path(mapping, &q.field) {

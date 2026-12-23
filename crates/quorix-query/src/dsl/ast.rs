@@ -1475,6 +1475,8 @@ pub struct MatchBoolPrefixQuery {
     pub lenient: bool,
     /// Query boost multiplier (default `1.0`).
     pub boost: f32,
+    /// The `boost` of the field mapping, which the term clauses carry (default `1.0`).
+    pub mapping_boost: f32,
 }
 
 impl MatchBoolPrefixQuery {
@@ -1490,6 +1492,7 @@ impl MatchBoolPrefixQuery {
             fuzzy: None,
             lenient: false,
             boost: 1.0,
+            mapping_boost: 1.0,
         }
     }
 }

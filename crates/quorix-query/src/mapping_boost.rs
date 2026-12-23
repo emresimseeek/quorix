@@ -34,6 +34,11 @@ fn apply(query: &mut Query, boosts: &[(String, f32)]) {
                 q.boost *= b;
             }
         }
+        Query::MatchBoolPrefix(q) if q.fuzzy.is_none() => {
+            if let Some(b) = boost_of(boosts, &q.field) {
+                q.mapping_boost *= b;
+            }
+        }
         Query::Bool(q) => {
             for c in q
                 .must
@@ -59,4 +64,27 @@ fn apply(query: &mut Query, boosts: &[(String, f32)]) {
 #[must_use]
 pub fn boost_of_field(boosts: &[(String, f32)], field: &str) -> f32 {
     boost_of(boosts, field).unwrap_or(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::MatchBoolPrefixQuery;
+
+    #[test]
+    fn bool_prefix_clauses_carry_the_mapping_boost() {
+        let query = Query::Bool(crate::dsl::BoolQuery {
+            should: vec![Query::MatchBoolPrefix(MatchBoolPrefixQuery::new("f", "a b"))],
+            ..crate::dsl::BoolQuery::default()
+        });
+        let boosted = apply_mapping_boosts(query, &[("f".to_owned(), 3.0)]);
+        let Query::Bool(bool_query) = boosted else {
+            panic!("bool expected");
+        };
+        let Query::MatchBoolPrefix(inner) = &bool_query.should[0] else {
+            panic!("match_bool_prefix expected");
+        };
+        assert!((inner.mapping_boost - 3.0).abs() < f32::EPSILON);
+        assert!((inner.boost - 1.0).abs() < f32::EPSILON);
+    }
 }

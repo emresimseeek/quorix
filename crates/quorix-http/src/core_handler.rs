@@ -1096,6 +1096,31 @@ fn validate_query_against_meta(
 ) -> QuorixResult<()> {
     match query {
         Query::CombinedFields(q) => {
+            let mut shared: Option<String> = None;
+            for spec in &q.fields {
+                let name = spec.split('^').next().unwrap_or(spec);
+                if let Some(mapping) = lookup_field_mapping(meta, name)
+                    && !name.contains('*')
+                    && matches!(
+                        mapping.field_type,
+                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+                    )
+                {
+                    let analyzer = quorix_index::field_search_analyzer(mapping)
+                        .or(mapping.analyzer.as_deref())
+                        .unwrap_or("default")
+                        .to_owned();
+                    match &shared {
+                        Some(first) if *first != analyzer => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: "All fields in [combined_fields] query must have the same search analyzer"
+                                    .to_owned(),
+                            });
+                        }
+                        _ => shared = Some(analyzer),
+                    }
+                }
+            }
             for spec in &q.fields {
                 let name = spec.split('^').next().unwrap_or(spec);
                 if name.contains('*') {
