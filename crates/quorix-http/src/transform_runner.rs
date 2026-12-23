@@ -51,7 +51,9 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         if !job.continuous && checkpoint.cycles_completed > 0 {
             continue;
         }
+        let unfinished = checkpoint.after_key.is_some() || checkpoint.seq_limits.is_some();
         let due = checkpoint.last_run_ms == 0
+            || unfinished
             || now_ms
                 >= jobs::next_run_ms(
                     &job.schedule,
@@ -242,10 +244,17 @@ fn continuous(
     pass: &mut Pass,
     started: Instant,
 ) -> Result<(), String> {
+    if sources.len() > MAX_SOURCE_INDICES {
+        return Err(format!(
+            "A continuous transform can follow at most {MAX_SOURCE_INDICES} source indices, [{}] has {}",
+            job.source_index,
+            sources.len()
+        ));
+    }
     let marks = pass.checkpoint.seq_marks.as_ref().map(|m| numbers(Some(m)));
     if pass.checkpoint.seq_limits.is_none() {
         let mut limits = BTreeMap::new();
-        for index in sources.iter().take(MAX_SOURCE_INDICES) {
+        for index in sources {
             if let Some(upper) = highest_seq_no(engine, job, index)? {
                 let changed = marks
                     .as_ref()
@@ -262,14 +271,16 @@ fn continuous(
         pass.checkpoint.after_key = None;
     }
     let limits = numbers(pass.checkpoint.seq_limits.as_ref());
-    let done = match &marks {
-        None => full_pass(engine, job, &selection(job), pass, started)?,
-        Some(known) => modified_buckets(engine, job, known, &limits, pass, started)?,
+    let done = if marks.is_none() {
+        let done = full_pass(engine, job, &selection(job), pass, started)?;
+        if done {
+            pass.checkpoint.seq_marks = Some(to_object(&limits));
+        }
+        done
+    } else {
+        modified_buckets(engine, job, pass, started)?
     };
     if done {
-        let mut next = marks.unwrap_or_default();
-        next.extend(limits);
-        pass.checkpoint.seq_marks = Some(to_object(&next));
         pass.checkpoint.seq_limits = None;
         pass.checkpoint.cycles_completed = pass.checkpoint.cycles_completed.saturating_add(1);
     }
@@ -312,13 +323,21 @@ fn bucket_condition(group: &TransformGroup, key: &Value) -> Value {
     }
 }
 
-/// Reads the buckets that hold documents above the processed sequence numbers and computes them
-/// anew. Returns whether the pass is complete.
+/// Records that `index` is processed up to `limit`.
+fn finish_index(pass: &mut Pass, index: &str, limit: u64) {
+    let mut marks = numbers(pass.checkpoint.seq_marks.as_ref());
+    marks.insert(index.to_owned(), limit);
+    pass.checkpoint.seq_marks = Some(to_object(&marks));
+    let mut limits = numbers(pass.checkpoint.seq_limits.as_ref());
+    limits.remove(index);
+    pass.checkpoint.seq_limits = Some(to_object(&limits));
+}
+
+/// Reads, index by index, the buckets that hold documents above the processed sequence numbers
+/// and computes them anew. Returns whether the pass is complete.
 fn modified_buckets(
     engine: &Arc<SingleNodeEngine>,
     job: &TransformJob,
-    marks: &BTreeMap<String, u64>,
-    limits: &BTreeMap<String, u64>,
     pass: &mut Pass,
     started: Instant,
 ) -> Result<bool, String> {
@@ -327,97 +346,107 @@ fn modified_buckets(
         .min(MAX_CLAUSES / (job.groups.len() + 1))
         .max(1);
     let select = selection(job);
-    let ranges: Vec<Value> = limits
-        .iter()
-        .map(|(index, limit)| {
-            let range = match marks.get(index) {
-                Some(mark) => json!({"gt": mark, "lte": limit}),
-                None => json!({"lte": limit}),
-            };
-            json!({"bool": {"filter": [{"term": {"_index": index}}, {"range": {"_seq_no": range}}]}})
-        })
-        .collect();
-    let discover = json!({"bool": {
-        "must": [select.clone()],
-        "filter": [{"bool": {"should": ranges, "minimum_should_match": 1}}],
-    }});
     loop {
-        if out_of_budget(pass, started) {
-            return Ok(false);
-        }
-        let after = pass.checkpoint.after_key.as_ref().map(to_serde);
-        let body = layout::transform_search_body(job, after.as_ref(), page, &discover, false);
-        let answer = jobs::search(engine, &job.source_index, &body, &job.creator)?;
-        let composite = answer
-            .get("aggregations")
-            .and_then(|aggs| aggs.get(&job.id))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let found = composite
-            .get("buckets")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if !found.is_empty() {
-            let keys: Vec<Value> = found
-                .iter()
-                .filter_map(|bucket| bucket.get("key").cloned())
-                .collect();
-            let clauses: Vec<Value> = keys
-                .iter()
-                .map(|key| {
-                    let conditions: Vec<Value> = job
-                        .groups
-                        .iter()
-                        .map(|group| {
-                            bucket_condition(
-                                group,
-                                key.get(group.target_field()).unwrap_or(&Value::Null),
-                            )
-                        })
-                        .collect();
-                    json!({"bool": {"filter": conditions}})
-                })
-                .collect();
-            let recompute = json!({"bool": {
-                "must": [select.clone()],
-                "should": clauses,
-                "minimum_should_match": 1,
-            }});
-            let body = layout::transform_search_body(
-                job,
-                None,
-                keys.len().saturating_mul(4).saturating_add(16),
-                &recompute,
-                true,
-            );
-            let answer = jobs::search(engine, &job.source_index, &body, &job.creator)?;
-            let buckets: Vec<Value> = answer
-                .pointer(&format!(
-                    "/aggregations/{}/buckets",
-                    escape_pointer(&job.id)
-                ))
+        let limits = numbers(pass.checkpoint.seq_limits.as_ref());
+        let Some((index, limit)) = limits.iter().next().map(|(name, at)| (name.clone(), *at))
+        else {
+            return Ok(true);
+        };
+        let range = match numbers(pass.checkpoint.seq_marks.as_ref()).get(&index) {
+            Some(mark) => json!({"gt": mark, "lte": limit}),
+            None => json!({"lte": limit}),
+        };
+        let discover = json!({"bool": {
+            "must": [select.clone()],
+            "filter": [{"range": {"_seq_no": range}}],
+        }});
+        loop {
+            if out_of_budget(pass, started) {
+                return Ok(false);
+            }
+            let after = pass.checkpoint.after_key.as_ref().map(to_serde);
+            let body = layout::transform_search_body(job, after.as_ref(), page, &discover, false);
+            let answer = jobs::search(engine, &index, &body, &job.creator)?;
+            let composite = answer
+                .get("aggregations")
+                .and_then(|aggs| aggs.get(&job.id))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let found = composite
+                .get("buckets")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|bucket| bucket.get("key").is_some_and(|key| keys.contains(key)))
-                .collect();
-            let mut docs = Vec::with_capacity(buckets.len());
-            for bucket in &buckets {
-                docs.push(layout::transform_bucket_to_doc(job, bucket)?);
+                .unwrap_or_default();
+            if !found.is_empty() {
+                recompute(engine, job, &select, &found, pass)?;
             }
-            jobs::write_docs(engine, &job.creator, &job.target_index, &docs)?;
-            note_page(pass, &buckets);
-        }
-        let more =
-            found.len() >= page && composite.get("after_key").is_some_and(|key| !key.is_null());
-        if !more {
+            if found.len() >= page && composite.get("after_key").is_some_and(|key| !key.is_null()) {
+                pass.checkpoint.after_key = composite.get("after_key").and_then(to_plugin);
+                continue;
+            }
             pass.checkpoint.after_key = None;
-            return Ok(true);
+            break;
         }
-        pass.checkpoint.after_key = composite.get("after_key").and_then(to_plugin);
+        finish_index(pass, &index, limit);
     }
+}
+
+/// Computes the buckets `found` over all documents of the source and writes them.
+fn recompute(
+    engine: &Arc<SingleNodeEngine>,
+    job: &TransformJob,
+    select: &Value,
+    found: &[Value],
+    pass: &mut Pass,
+) -> Result<(), String> {
+    let keys: Vec<Value> = found
+        .iter()
+        .filter_map(|bucket| bucket.get("key").cloned())
+        .collect();
+    let clauses: Vec<Value> = keys
+        .iter()
+        .map(|key| {
+            let conditions: Vec<Value> = job
+                .groups
+                .iter()
+                .map(|group| {
+                    bucket_condition(group, key.get(group.target_field()).unwrap_or(&Value::Null))
+                })
+                .collect();
+            json!({"bool": {"filter": conditions}})
+        })
+        .collect();
+    let query = json!({"bool": {
+        "must": [select.clone()],
+        "should": clauses,
+        "minimum_should_match": 1,
+    }});
+    let body = layout::transform_search_body(
+        job,
+        None,
+        keys.len().saturating_mul(4).saturating_add(16),
+        &query,
+        true,
+    );
+    let answer = jobs::search(engine, &job.source_index, &body, &job.creator)?;
+    let buckets: Vec<Value> = answer
+        .pointer(&format!(
+            "/aggregations/{}/buckets",
+            escape_pointer(&job.id)
+        ))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|bucket| bucket.get("key").is_some_and(|key| keys.contains(key)))
+        .collect();
+    let mut docs = Vec::with_capacity(buckets.len());
+    for bucket in &buckets {
+        docs.push(layout::transform_bucket_to_doc(job, bucket)?);
+    }
+    jobs::write_docs(engine, &job.creator, &job.target_index, &docs)?;
+    note_page(pass, &buckets);
+    Ok(())
 }
 
 fn escape_pointer(name: &str) -> String {

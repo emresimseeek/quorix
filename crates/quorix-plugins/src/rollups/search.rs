@@ -4,7 +4,7 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -13,6 +13,10 @@ use super::rollup::{RollupDimension, RollupJob, RollupMetricKind};
 const UNKNOWN: &str = "unknown";
 /// Suffix of the hidden aggregation that carries the count of an average.
 const COUNT_SUFFIX: &str = "__rollup_count";
+/// Suffix of the hidden aggregation that sums the `_doc_count` of the rollup documents of a bucket.
+const DOCS_SUFFIX: &str = "__rollup_docs";
+/// Name of the hidden aggregation that sums the original documents of a level with terms in it.
+const LEVEL_TOTAL: &str = "__rollup_level_total";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FieldUse {
@@ -40,6 +44,9 @@ pub struct SearchPlan {
     pub body: Value,
     /// Names of aggregations whose value is a count and shows as an integer.
     pub integer_aggs: BTreeSet<String>,
+    /// Histograms that the search wants ordered by document count; `true` is ascending. The
+    /// engine cannot order them by a sub-aggregation, so the answer is sorted afterwards.
+    pub count_order: BTreeMap<String, bool>,
 }
 
 fn job_uses(job: &RollupJob) -> Vec<FieldUse> {
@@ -386,6 +393,66 @@ fn rewrite_query(query: &Value, job: &RollupJob) -> Value {
     json!({ name.clone(): rewritten })
 }
 
+/// Orders by the document count of the original documents: a rollup document stands for many.
+fn rewrite_order(
+    params: &mut Map<String, Value>,
+    kind: &str,
+    name: &str,
+    hidden: &str,
+    plan: &mut SearchPlan,
+) {
+    if kind != "terms" {
+        let first = match params.get("order") {
+            Some(Value::Array(items)) => items.first().cloned(),
+            Some(entry @ Value::Object(_)) => Some(entry.clone()),
+            _ => None,
+        };
+        if let Some(ascending) = first
+            .as_ref()
+            .and_then(|entry| entry.get("_count"))
+            .and_then(Value::as_str)
+            .map(|dir| dir.eq_ignore_ascii_case("asc"))
+        {
+            params.remove("order");
+            plan.count_order.insert(name.to_owned(), ascending);
+        }
+        return;
+    }
+    let swap = |entry: &Value| -> Value {
+        let Some(map) = entry.as_object() else {
+            return entry.clone();
+        };
+        let mut out = Map::new();
+        for (key, dir) in map {
+            let name = if key == "_count" {
+                hidden
+            } else {
+                key.as_str()
+            };
+            out.insert(name.to_owned(), dir.clone());
+        }
+        Value::Object(out)
+    };
+    match params.get("order") {
+        Some(Value::Array(items)) => {
+            let mapped: Vec<Value> = items.iter().map(swap).collect();
+            params.insert("order".to_owned(), Value::Array(mapped));
+        }
+        Some(entry @ Value::Object(_)) => {
+            let mapped = swap(entry);
+            params.insert("order".to_owned(), mapped);
+        }
+        Some(_) => {}
+        None if kind == "terms" => {
+            params.insert(
+                "order".to_owned(),
+                json!([{ hidden: "desc" }, { "_key": "asc" }]),
+            );
+        }
+        None => {}
+    }
+}
+
 fn rewrite_aggs(
     aggs: &Map<String, Value>,
     job: &RollupJob,
@@ -413,6 +480,7 @@ fn rewrite_aggs(
             let target = metric_target(job, &field, kind).unwrap_or_else(|| field.clone());
             json!({"sum": {"field": format!("{target}.{suffix}")}})
         };
+        let hidden_docs = format!("{name}{DOCS_SUFFIX}");
         match kind {
             "terms" | "histogram" => {
                 let mut params = params.as_object().cloned().unwrap_or_default();
@@ -420,6 +488,7 @@ fn rewrite_aggs(
                     "field".to_owned(),
                     json!(dimension_target(job, &field, kind)),
                 );
+                rewrite_order(&mut params, kind, name, &hidden_docs, plan);
                 rewritten.insert(kind.to_owned(), Value::Object(params));
             }
             "date_histogram" => {
@@ -438,6 +507,7 @@ fn rewrite_aggs(
                     .unwrap_or_else(|| "UTC".to_owned());
                 params.remove("timezone");
                 params.insert("time_zone".to_owned(), json!(zone));
+                rewrite_order(&mut params, kind, name, &hidden_docs, plan);
                 rewritten.insert(kind.to_owned(), Value::Object(params));
             }
             "sum" => {
@@ -470,11 +540,28 @@ fn rewrite_aggs(
                 rewritten.insert(kind.to_owned(), params);
             }
         }
-        if let Some(inner) = sub_aggs(spec) {
-            let mapped = rewrite_aggs(inner, job, plan);
+        let bucket = matches!(kind, "terms" | "histogram" | "date_histogram");
+        if bucket || sub_aggs(spec).is_some() {
+            let mut mapped =
+                sub_aggs(spec).map_or_else(Map::new, |inner| rewrite_aggs(inner, job, plan));
+            if bucket {
+                mapped.insert(
+                    format!("{name}{DOCS_SUFFIX}"),
+                    json!({"sum": {"field": "_doc_count"}}),
+                );
+            }
             rewritten.insert("aggs".to_owned(), Value::Object(mapped));
         }
         out.insert(name.clone(), Value::Object(rewritten));
+    }
+    let has_terms = aggs
+        .values()
+        .any(|spec| agg_type(spec).is_some_and(|kind| kind == "terms"));
+    if has_terms {
+        out.insert(
+            LEVEL_TOTAL.to_owned(),
+            json!({"sum": {"field": "_doc_count"}}),
+        );
     }
     out
 }
@@ -506,6 +593,7 @@ pub fn plan_search(jobs: &[RollupJob], body: &Value) -> Result<SearchPlan, Strin
     let mut plan = SearchPlan {
         body: body.clone(),
         integer_aggs: BTreeSet::new(),
+        count_order: BTreeMap::new(),
     };
     if uses.is_empty() {
         return Ok(plan);
@@ -545,6 +633,29 @@ fn integral(value: &Value) -> Option<Value> {
         .then(|| json!(number as i64))
 }
 
+/// Sets `sum_other_doc_count` of a terms result to the original documents that its buckets
+/// leave out.
+fn fix_sum_other(name: &str, entry: &mut Value, total: f64) {
+    let hidden = format!("{name}{DOCS_SUFFIX}");
+    let Some(object) = entry.as_object_mut() else {
+        return;
+    };
+    if !object.contains_key("sum_other_doc_count") {
+        return;
+    }
+    let shown: f64 = object
+        .get("buckets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| bucket.get(&hidden)?.get("value")?.as_f64())
+        .sum();
+    object.insert(
+        "sum_other_doc_count".to_owned(),
+        json!((total - shown).max(0.0) as i64),
+    );
+}
+
 fn repair(node: &mut Value, plan: &SearchPlan) {
     match node {
         Value::Object(map) => {
@@ -568,6 +679,28 @@ fn repair(node: &mut Value, plan: &SearchPlan) {
                 };
                 map.insert(base, json!({ "value": average }));
             }
+            if let Some(total) = map
+                .remove(LEVEL_TOTAL)
+                .and_then(|entry| entry.get("value").and_then(Value::as_f64))
+            {
+                for (name, entry) in map.iter_mut() {
+                    fix_sum_other(name, entry, total);
+                }
+            }
+            let docs: Vec<String> = map
+                .keys()
+                .filter(|key| key.ends_with(DOCS_SUFFIX))
+                .cloned()
+                .collect();
+            for key in docs {
+                let total = map
+                    .remove(&key)
+                    .and_then(|entry| entry.get("value").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                if map.contains_key("doc_count") {
+                    map.insert("doc_count".to_owned(), json!(total.max(0.0) as i64));
+                }
+            }
             for name in &plan.integer_aggs {
                 if let Some(entry) = map.get_mut(name)
                     && let Some(value) = entry.get("value").and_then(integral)
@@ -577,6 +710,18 @@ fn repair(node: &mut Value, plan: &SearchPlan) {
             }
             for value in map.values_mut() {
                 repair(value, plan);
+            }
+            for (name, ascending) in &plan.count_order {
+                let Some(Value::Array(buckets)) =
+                    map.get_mut(name).and_then(|entry| entry.get_mut("buckets"))
+                else {
+                    continue;
+                };
+                let count = |bucket: &Value| bucket.get("doc_count").and_then(Value::as_i64);
+                buckets.sort_by(|a, b| {
+                    let order = count(a).cmp(&count(b));
+                    if *ascending { order } else { order.reverse() }
+                });
             }
         }
         Value::Array(items) => {
@@ -638,6 +783,34 @@ mod tests {
         assert_eq!(bucket["a"]["value"], 1.5);
         assert_eq!(bucket["c"]["value"], 4);
         assert!(bucket.get("a__rollup_count").is_none());
+    }
+
+    #[test]
+    fn buckets_count_the_original_documents() {
+        let body = json!({"size": 0, "aggs": {
+            "k": {"terms": {"field": "k"}},
+            "h": {"date_histogram": {"field": "ts", "fixed_interval": "1h",
+                                      "order": {"_count": "asc"}}}}});
+        let plan = plan_search(&[job()], &body).unwrap();
+        let k = &plan.body["aggs"]["k"];
+        assert_eq!(k["aggs"]["k__rollup_docs"]["sum"]["field"], "_doc_count");
+        assert_eq!(k["terms"]["order"][0]["k__rollup_docs"], "desc");
+        assert_eq!(
+            plan.body["aggs"]["__rollup_level_total"]["sum"]["field"],
+            "_doc_count"
+        );
+        let h = &plan.body["aggs"]["h"];
+        assert!(h["date_histogram"].get("order").is_none());
+        assert_eq!(plan.count_order.get("h"), Some(&true));
+        let mut answer = json!({"k": {"buckets": [
+            {"key": "a", "doc_count": 1, "k__rollup_docs": {"value": 7.0}}]}});
+        answer["k"]["sum_other_doc_count"] = json!(0);
+        answer["__rollup_level_total"] = json!({"value": 10.0});
+        repair_aggregations(&mut answer, &plan);
+        assert_eq!(answer["k"]["sum_other_doc_count"], 3);
+        assert!(answer.get("__rollup_level_total").is_none());
+        assert_eq!(answer["k"]["buckets"][0]["doc_count"], 7);
+        assert!(answer["k"]["buckets"][0].get("k__rollup_docs").is_none());
     }
 
     #[test]

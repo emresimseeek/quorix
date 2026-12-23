@@ -45,6 +45,7 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
             continue;
         }
         let due = checkpoint.executions == 0
+            || checkpoint.after_key.is_some()
             || now_ms
                 >= jobs::next_run_ms(
                     &job.schedule,

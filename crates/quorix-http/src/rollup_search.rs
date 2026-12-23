@@ -47,6 +47,7 @@ pub(crate) fn prepare(
     _engine: &SingleNodeEngine,
     _expr: Option<&str>,
     _body: &[u8],
+    _params: &std::collections::BTreeMap<String, String>,
     _ignore: bool,
     _allow: bool,
 ) -> QuorixResult<Prepared> {
@@ -69,6 +70,7 @@ pub(crate) fn prepare(
     engine: &SingleNodeEngine,
     expr: Option<&str>,
     body: &[u8],
+    params: &std::collections::BTreeMap<String, String>,
     ignore: bool,
     allow: bool,
 ) -> QuorixResult<Prepared> {
@@ -126,7 +128,7 @@ pub(crate) fn prepare(
             owners.push((*job).clone());
         }
     }
-    let parsed: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
+    let mut parsed: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
         serde_json::json!({})
     } else if let Ok(parsed) = serde_json::from_slice(body) {
         parsed
@@ -134,6 +136,13 @@ pub(crate) fn prepare(
         // The search parser reports the broken body.
         return Ok(Prepared::default());
     };
+    // The `size` of the URL wins over the one of the body.
+    if let (Some(size), Some(map)) = (
+        params.get("size").and_then(|text| text.parse::<i64>().ok()),
+        parsed.as_object_mut(),
+    ) {
+        map.insert("size".to_owned(), serde_json::json!(size));
+    }
     match quorix_plugins::rollups::search::plan_search(&owners, &parsed) {
         Ok(plan) => Ok(Prepared {
             body: Some(plan.body.to_string().into_bytes()),

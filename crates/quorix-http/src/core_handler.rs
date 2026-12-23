@@ -2536,6 +2536,7 @@ pub(crate) fn run_search(
         engine,
         expr,
         rewritten_body.as_deref().unwrap_or(body),
+        params,
         ignore,
         allow,
     )?;
