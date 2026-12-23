@@ -281,6 +281,7 @@ mod tests {
             field: field.to_owned(),
             id,
             max: 2,
+            shards: None,
         };
         let first = slice("_id", 0);
         let mut buf = Vec::new();

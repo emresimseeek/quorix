@@ -32,6 +32,23 @@ pub(crate) fn partition_size(meta: &IndexMetadata) -> u32 {
         .max(1)
 }
 
+/// A partitioned index must require routing in its mapping.
+pub(crate) fn check_partitioned_mapping(
+    name: &str,
+    settings: &quorix_common::IndexSettings,
+    mapping: &quorix_common::IndexMapping,
+) -> QuorixResult<()> {
+    let size = limit(&settings.extra, "routing_partition_size", 1);
+    if size > 1 && !mapping.routing_required {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "mapping type [_doc] must have routing required for partitioned index [{name}]"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// The shard that holds the document `id` written with `routing`.
 pub(crate) fn doc_shard(meta: &IndexMetadata, id: &str, routing: Option<&str>) -> u32 {
     math_of(meta).doc_shard(id, routing)

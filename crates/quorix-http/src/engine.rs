@@ -3992,6 +3992,7 @@ impl SingleNodeEngine {
         };
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
+        crate::routing_ops::check_partitioned_mapping(name, &settings, &mapping)?;
         if let Some(routing) = routing_num_shards {
             settings.routing_num_shards = routing;
             settings.routing_factor = routing / settings.number_of_shards.max(1);
@@ -9662,7 +9663,7 @@ impl SingleNodeEngine {
                     rag_answer: None,
                 },
                 hit_indices: Vec::new(),
-                shards_total: self.shard_total_of(&resolved),
+                shards_total: self.shard_total_of(resolved),
                 aggregations_json: Some(json),
                 pipeline_telemetry: None,
                 hit_extras: Vec::new(),

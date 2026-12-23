@@ -301,6 +301,7 @@ const MTV_ITEM_KEYS: &[&str] = &[
     "realtime",
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn parse_mtermvectors_requests(
     default_index: Option<&str>,
     body: &[u8],

@@ -63,6 +63,8 @@ variables such as `-e node.name=a` do not. A node without security refuses to li
 Answers are compared with a real OpenSearch 3.10.1 node; most requests match, some still differ. Known gaps:
 
 - an index is not split over nodes: each copy is complete, so one node must hold the whole index
+- the same `_id` written with two routings is one document, where OpenSearch keeps two when the routings lead to different shards
+- `slice` splits the whole index, not each shard, and `_cat/shards` shows the index document count on every shard
 - index files are Quorix segments, and JVM plugins do not load
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).

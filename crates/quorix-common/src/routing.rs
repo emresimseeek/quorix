@@ -410,4 +410,26 @@ mod tests {
         assert!(calculate_partitioned_shard_id("id", "k", 0, 6, 1).is_err());
         assert!(calculate_partitioned_shard_id("id", "k", 4, 6, 2).is_err()); // 4 > 6/2=3
     }
+
+    #[test]
+    fn shard_math_places_every_document_in_a_searched_shard() {
+        let math = ShardMath {
+            routing_num_shards: 1024,
+            routing_factor: 341,
+            partition_size: 2,
+        };
+        for id in ["a", "b", "doc-7", "x y"] {
+            let shard = math.doc_shard(id, Some("route"));
+            assert!(math.search_shards("route").contains(&shard));
+        }
+        let plain = ShardMath {
+            partition_size: 1,
+            ..math
+        };
+        assert_eq!(plain.search_shards("route").len(), 1);
+        assert_eq!(
+            plain.doc_shard("a", Some("route")),
+            plain.doc_shard("b", Some("route"))
+        );
+    }
 }

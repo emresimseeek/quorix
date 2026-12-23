@@ -981,6 +981,7 @@ fn live_doc_freq(
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_mlt_tokens(
     items: &[MoreLikeThisLike],
     fields: &[String],
