@@ -1,4 +1,9 @@
-<h1 align="center">Quorix</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img alt="Quorix" src="assets/logo.svg" width="340">
+  </picture>
+</h1>
 
 <p align="center"><strong>A search, vector and analytics server written in Rust, compatible with the OpenSearch 3.10.1 REST API.</strong></p>
 
