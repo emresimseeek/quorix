@@ -10627,6 +10627,11 @@ impl SingleNodeEngine {
         targets: &[String],
         aggs: &quorix_agg::AggTree,
     ) -> QuorixResult<()> {
+        for idx in targets {
+            if let Ok(shard) = self.shard(idx) {
+                crate::flat_object_aggs::check(&Self::lock(&shard).metadata.mapping, aggs)?;
+            }
+        }
         let mut fields = Vec::new();
         collect_agg_field_names(aggs, &mut fields);
         let mut restricted = Vec::new();

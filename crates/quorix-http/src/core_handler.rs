@@ -360,6 +360,9 @@ pub(crate) fn write_missing_doc(out: &mut Vec<u8>, index: &str, id: &str) {
 // Individual operation groups
 // ---------------------------------------------------------------------------------------------
 
+/// End of the message for a value that a `flat_object` field cannot hold.
+const FLAT_OBJECT_TOKEN_ERROR: &str = "in flat_object field value";
+
 impl<F> CoreHttpHandler<F> {
     async fn op_index(&self, ctx: &HttpRequestContext, force_create: bool) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
@@ -390,7 +393,10 @@ impl<F> CoreHttpHandler<F> {
         let outcome = blocking(move || engine.index_doc(&index, id.as_deref(), &body, &opts))
             .await
             .map_err(|err| match err {
-                QuorixError::Parsing { reason, .. } => {
+                // A wrong value of a `flat_object` is a parsing exception of its own.
+                QuorixError::Parsing { reason, .. }
+                    if !reason.ends_with(FLAT_OBJECT_TOKEN_ERROR) =>
+                {
                     let stripped = reason
                         .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
                         .unwrap_or(&reason);
@@ -1124,6 +1130,7 @@ fn is_text_like_field(ft: FieldType) -> bool {
             | FieldType::ConstantKeyword
             | FieldType::MatchOnlyText
             | FieldType::SearchAsYouType
+            | FieldType::FlatObject
     )
 }
 
@@ -1169,7 +1176,7 @@ fn reject_rank_feature_field(meta: &quorix_common::IndexMetadata, field: &str) -
     Ok(())
 }
 
-fn validate_query_against_meta(
+pub(crate) fn validate_query_against_meta(
     meta: &quorix_common::IndexMetadata,
     query: &Query,
 ) -> QuorixResult<()> {
@@ -1204,7 +1211,7 @@ fn validate_query_against_meta(
                     reason: format!(
                         "Can only use wildcard queries on keyword and text fields - not on [{}] which is of type [{}]",
                         q.field,
-                        format!("{:?}", mapping.field_type).to_ascii_lowercase()
+                        mapping.field_type.as_str()
                     ),
                     cause: None,
                 });
@@ -1219,7 +1226,7 @@ fn validate_query_against_meta(
                     reason: format!(
                         "Can only use prefix queries on keyword and text fields - not on [{}] which is of type [{}]",
                         q.field,
-                        format!("{:?}", mapping.field_type).to_ascii_lowercase()
+                        mapping.field_type.as_str()
                     ),
                     cause: None,
                 });

@@ -859,16 +859,14 @@ fn check_sort_field(mapping: &IndexMapping, name: &str) -> QuorixResult<()> {
         | FieldType::Short
         | FieldType::Integer
         | FieldType::Long
-        | FieldType::UnsignedLong
-        | FieldType::HalfFloat
         | FieldType::Float
         | FieldType::Double
-        | FieldType::ScaledFloat
         | FieldType::Date
         | FieldType::DateNanos
         | FieldType::Boolean
         | FieldType::Keyword
-        | FieldType::ConstantKeyword
+        | FieldType::Version
+        | FieldType::FlatObject
         | FieldType::Ip => {
             if field.doc_values {
                 Ok(())
@@ -876,6 +874,10 @@ fn check_sort_field(mapping: &IndexMapping, name: &str) -> QuorixResult<()> {
                 Err(no_doc_values())
             }
         }
+        FieldType::GeoPoint => Err(QuorixError::IllegalArgument {
+            reason: "can't sort on geo_point field without using specific sorting feature, like geo_distance"
+                .to_owned(),
+        }),
         _ => Err(QuorixError::IllegalArgument {
             reason: format!("invalid index sort field:[{name}]"),
         }),

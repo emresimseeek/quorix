@@ -1338,22 +1338,27 @@ async fn op_validate_query(
     let expr = ctx.matched.param("index").map(str::to_owned);
     let explain = param_bool(&ctx.query.extra, "explain", false)?;
     let rewrite = param_bool(&ctx.query.extra, "rewrite", false)?;
-    let query_dsl = extract_query_json_slice(ctx);
+    let all_shards = param_bool(&ctx.query.extra, "all_shards", false)?;
+    let query_dsl = crate::validate_query::read_query(ctx);
     let eng = Arc::clone(engine);
     let res = blocking(move || {
         let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite))
+        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite, all_shards))
     })
     .await?;
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
-    if res.valid {
+    if res.valid || !res.explanations.is_empty() {
         write_shards_header(&mut out, res.shards_total, res.shards_successful);
         out.extend_from_slice(b",\"valid\":");
     } else {
         out.extend_from_slice(b"\"valid\":");
     }
     write_bool(&mut out, res.valid);
+    if let Some(error) = &res.error {
+        out.extend_from_slice(b",\"error\":");
+        write_json_str(&mut out, error);
+    }
     if let Some(rewritten) = &res.rewritten {
         out.extend_from_slice(b",\"rewritten\":");
         write_json_str(&mut out, rewritten);
@@ -1366,6 +1371,10 @@ async fn op_validate_query(
             }
             out.extend_from_slice(b"{\"index\":");
             write_json_str(&mut out, &exp.index);
+            if let Some(shard) = exp.shard {
+                out.extend_from_slice(b",\"shard\":");
+                write_u64(&mut out, u64::from(shard));
+            }
             out.extend_from_slice(b",\"valid\":");
             write_bool(&mut out, exp.valid);
             if !exp.explanation.is_empty() {

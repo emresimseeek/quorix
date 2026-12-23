@@ -532,10 +532,28 @@ fn expand_filter(
     let dot_pattern = expr
         .split(',')
         .any(|part| part.trim().starts_with('.') && part.contains('*'));
+    // A hidden alias matched by a dot-prefixed pattern brings its indices, hidden ones too.
+    let by_hidden_alias: std::collections::BTreeSet<String> = expr
+        .split(',')
+        .map(str::trim)
+        .filter(|part| part.starts_with('.') && part.contains('*'))
+        .flat_map(|part| {
+            state
+                .aliases
+                .keys()
+                .filter(move |alias| quorix_common::wildcard_match(part, alias))
+                .filter_map(|alias| state.alias(alias))
+                .flat_map(|bindings| bindings.keys().cloned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     names
         .into_iter()
         .filter(|name| {
-            if literal.contains(&name.as_str()) || by_name.contains(name) {
+            if literal.contains(&name.as_str())
+                || by_name.contains(name)
+                || by_hidden_alias.contains(name)
+            {
                 return true;
             }
             let Some(meta) = state.index_by_name(name) else {

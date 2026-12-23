@@ -17,7 +17,11 @@ impl LuceneRender<'_> {
     /// Returns the Lucene string of `query`, or `None` when its kind has no rendering here.
     pub(crate) fn render(&self, query: &Query) -> Option<String> {
         Some(match query {
-            Query::MatchAll(q) => with_boost("*:*".to_owned(), q.boost),
+            Query::MatchAll(q) => with_boost(
+                "ApproximateScoreQuery(originalQuery=*:*, approximationQuery=Approximate(*:*))"
+                    .to_owned(),
+                q.boost,
+            ),
             Query::Term(q) => {
                 let text = match &q.value {
                     TermValue::String(s) => s.clone(),

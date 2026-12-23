@@ -40,6 +40,7 @@ mod fetch_fields;
 mod field_defaults;
 mod field_query_checks;
 pub mod filter_path;
+mod flat_object_aggs;
 pub mod handshake;
 mod host_stats;
 mod index_expr;
@@ -102,6 +103,7 @@ pub mod templates_handler;
 pub mod tls_handler;
 mod total_hits;
 mod user_scope;
+mod validate_query;
 pub mod xcontent;
 
 pub use admin_handler::{

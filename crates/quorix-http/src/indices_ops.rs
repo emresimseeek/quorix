@@ -300,6 +300,8 @@ pub struct IndexDiskUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidateQueryExplanation {
     pub index: String,
+    /// Shard number, set when every shard was asked (`all_shards`).
+    pub shard: Option<u32>,
     pub valid: bool,
     pub explanation: String,
     pub error: Option<String>,
@@ -313,6 +315,8 @@ pub struct ValidateQueryResult {
     pub shards_successful: u64,
     pub explanations: Vec<ValidateQueryExplanation>,
     pub rewritten: Option<String>,
+    /// Why the request could not be read, shown with `explain`.
+    pub error: Option<String>,
 }
 
 /// Result of `GET/POST /{index}/_explain/{id}`.
@@ -1361,100 +1365,120 @@ impl SingleNodeEngine {
         Ok((all_indices, result))
     }
 
-    /// Validates a query DSL JSON string across `targets` (`GET/POST /_validate/query`).
+    /// Validates a query across `targets` (`GET/POST /_validate/query`). `query_dsl` is the query
+    /// JSON, or the message of the failure to read the request.
     pub fn validate_query(
         &self,
         targets: &[String],
-        query_dsl: &str,
+        query_dsl: &Result<String, String>,
         explain: bool,
         rewrite: bool,
+        all_shards: bool,
     ) -> ValidateQueryResult {
-        let parsed: QuorixResult<Query> = parse_query_dsl(query_dsl);
-        let total = targets.len() as u64;
-        match parsed {
-            Ok(mut query) => {
-                let rewritten_str = format!("{query:?}");
-                let expensive_errors: Vec<Option<String>> = if self.allow_expensive_queries() {
-                    vec![None; targets.len()]
-                } else {
-                    crate::search_limits::forbid_expensive_query_strings(&mut query);
-                    targets
-                        .iter()
-                        .map(|idx| {
-                            let index = std::slice::from_ref(idx);
-                            let string_field = |f: &str| self.field_is_string(index, f);
-                            crate::search_limits::check_expensive(&query, &string_field)
-                                .err()
-                                .map(|e| match QuorixError::query_creation_failed(e) {
-                                    QuorixError::QueryShard { reason, .. } => reason,
-                                    other => other.to_string(),
-                                })
-                        })
-                        .collect()
-                };
-                let all_valid = expensive_errors.iter().all(Option::is_none);
-                let explanations = if explain || rewrite {
-                    targets
-                        .iter()
-                        .zip(&expensive_errors)
-                        .map(|(idx, failure)| {
-                            let meta = self
-                                .shard(idx)
-                                .ok()
-                                .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
-                            let registry = self.analyzers_for_index(idx);
-                            let renderer = crate::lucene_string::LuceneRender {
-                                registry: &registry,
-                                meta: meta.as_deref(),
-                            };
-                            ValidateQueryExplanation {
-                                index: idx.clone(),
-                                valid: failure.is_none(),
-                                explanation: if failure.is_some() {
-                                    String::new()
-                                } else {
-                                    renderer
-                                        .render(&query)
-                                        .unwrap_or_else(|| rewritten_str.clone())
-                                },
-                                error: failure.clone(),
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                ValidateQueryResult {
-                    valid: all_valid,
-                    shards_total: total,
-                    shards_successful: total,
-                    explanations,
-                    rewritten: rewrite.then_some(rewritten_str),
+        let parsed: Result<Query, String> = match query_dsl {
+            Ok(dsl) => parse_query_dsl(dsl).map_err(|e| crate::validate_query::exception_text(&e)),
+            Err(message) => Err(message.clone()),
+        };
+        // Every shard answers with `all_shards`, else one shard of each index.
+        let shard_counts: Vec<u32> = targets
+            .iter()
+            .map(|idx| {
+                if !all_shards {
+                    return 1;
                 }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                let explanations = if explain {
-                    targets
-                        .iter()
-                        .map(|idx| ValidateQueryExplanation {
-                            index: idx.clone(),
-                            valid: false,
-                            explanation: String::new(),
-                            error: Some(msg.clone()),
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                ValidateQueryResult {
+                self.shard(idx).ok().map_or(1, |shard| {
+                    Self::lock(&shard).metadata.settings.number_of_shards.max(1)
+                })
+            })
+            .collect();
+        let total: u64 = shard_counts.iter().map(|&n| u64::from(n)).sum();
+        let mut query = match parsed {
+            Ok(query) => query,
+            Err(message) => {
+                return ValidateQueryResult {
                     valid: false,
                     shards_total: total,
                     shards_successful: total,
-                    explanations,
+                    explanations: Vec::new(),
                     rewritten: None,
+                    error: explain.then_some(message),
+                };
+            }
+        };
+        let rewritten_str = format!("{query:?}");
+        let expensive_errors: Vec<Option<String>> = targets
+            .iter()
+            .map(|idx| {
+                let meta = self
+                    .shard(idx)
+                    .ok()
+                    .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
+                if let Some(meta) = meta.as_deref()
+                    && let Err(err) = crate::validate_query::check_against_mapping(meta, &query)
+                {
+                    return Some(crate::validate_query::exception_text(&err));
+                }
+                if self.allow_expensive_queries() {
+                    return None;
+                }
+                let index = std::slice::from_ref(idx);
+                let string_field = |f: &str| self.field_is_string(index, f);
+                let mut probe = query.clone();
+                crate::search_limits::forbid_expensive_query_strings(&mut probe);
+                crate::search_limits::check_expensive(&probe, &string_field)
+                    .err()
+                    .map(|e| match QuorixError::query_creation_failed(e) {
+                        QuorixError::QueryShard { reason, .. } => reason,
+                        other => other.to_string(),
+                    })
+            })
+            .collect();
+        if !self.allow_expensive_queries() {
+            crate::search_limits::forbid_expensive_query_strings(&mut query);
+        }
+        let all_valid = expensive_errors.iter().all(Option::is_none);
+        let explanations = if explain || rewrite || all_shards {
+            let mut out = Vec::new();
+            for ((idx, failure), &shards) in
+                targets.iter().zip(&expensive_errors).zip(&shard_counts)
+            {
+                let meta = self
+                    .shard(idx)
+                    .ok()
+                    .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
+                let registry = self.analyzers_for_index(idx);
+                let renderer = crate::lucene_string::LuceneRender {
+                    registry: &registry,
+                    meta: meta.as_deref(),
+                };
+                let explanation = if failure.is_some() {
+                    String::new()
+                } else {
+                    renderer
+                        .render(&query)
+                        .unwrap_or_else(|| rewritten_str.clone())
+                };
+                for shard in 0..shards {
+                    out.push(ValidateQueryExplanation {
+                        index: idx.clone(),
+                        shard: all_shards.then_some(shard),
+                        valid: failure.is_none(),
+                        explanation: explanation.clone(),
+                        error: failure.clone(),
+                    });
                 }
             }
+            out
+        } else {
+            Vec::new()
+        };
+        ValidateQueryResult {
+            valid: all_valid,
+            shards_total: total,
+            shards_successful: total,
+            explanations,
+            rewritten: rewrite.then_some(rewritten_str),
+            error: None,
         }
     }
 
