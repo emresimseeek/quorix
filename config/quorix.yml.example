@@ -67,3 +67,16 @@ path.logs: /var/log/quorix
 cluster.routing.allocation.disk.watermark.low: "85%"
 cluster.routing.allocation.disk.watermark.high: "90%"
 cluster.routing.allocation.disk.watermark.flood_stage: "95%"
+
+# Requests of the node to other servers. Certificates are checked against the authorities of the
+# operating system; the files named here are trusted besides (notifications, model connectors).
+# quorix.outbound.ssl.certificate_authorities: /etc/quorix/tls/company-ca.pem
+# Notifications do not reach private addresses unless the host is named here.
+# quorix.notifications.allowed_private_hosts: ["mail.example.net"]
+# Hosts, addresses or networks that notifications may never reach.
+# opensearch.notifications.core.http.host_deny_list: ["10.9.0.0/16"]
+# Clusters that _reindex may read from, as host:port. The authorities given for reindex replace
+# those of the operating system. verification_mode is full, certificate or none.
+# reindex.remote.allowlist: ["old-cluster.example.net:9200"]
+# reindex.ssl.certificate_authorities: /etc/quorix/tls/old-cluster-ca.pem
+# reindex.ssl.verification_mode: full
