@@ -237,3 +237,79 @@ pub fn galician_stem(word: &str) -> Option<String> {
     let out: String = s.into_iter().collect();
     (out != word).then_some(out)
 }
+
+const PORTUGUESE_RULES: &str = include_str!("portuguese.rslp");
+
+struct PortugueseSteps {
+    plural: Step,
+    adverb: Step,
+    feminine: Step,
+    augmentative: Step,
+    noun: Step,
+    verb: Step,
+    vowel: Step,
+}
+
+static PORTUGUESE_STEPS: LazyLock<PortugueseSteps> = LazyLock::new(|| {
+    let mut all = parse(PORTUGUESE_RULES);
+    let mut take = |name: &str| {
+        let at = all.iter().position(|s| s.name == name);
+        at.map(|i| all.swap_remove(i)).unwrap_or_else(|| Step {
+            name: name.to_owned(),
+            rules: Vec::new(),
+            min: usize::MAX,
+            suffixes: Vec::new(),
+        })
+    };
+    PortugueseSteps {
+        plural: take("Plural"),
+        adverb: take("Adverb"),
+        feminine: take("Feminine"),
+        augmentative: take("Augmentative"),
+        noun: take("Noun"),
+        verb: take("Verb"),
+        vowel: take("Vowel"),
+    }
+});
+
+/// `portuguese_rslp`: the RSLP stemmer of Lucene's `PortugueseStemmer`; `None` when unchanged.
+pub fn portuguese_rslp_stem(word: &str) -> Option<String> {
+    let steps = &*PORTUGUESE_STEPS;
+    let mut s: Vec<char> = word.chars().collect();
+    steps.plural.apply(&mut s);
+    steps.adverb.apply(&mut s);
+    steps.feminine.apply(&mut s);
+    steps.augmentative.apply(&mut s);
+    let before = s.len();
+    steps.noun.apply(&mut s);
+    if s.len() == before {
+        let before = s.len();
+        steps.verb.apply(&mut s);
+        if s.len() == before {
+            steps.vowel.apply(&mut s);
+        }
+    }
+    for c in &mut s {
+        *c = match *c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+    }
+    let out: String = s.into_iter().collect();
+    (out != word).then_some(out)
+}
+
+/// `minimal_portuguese`: only the plural step of the RSLP rules.
+pub fn portuguese_minimal_stem(word: &str) -> Option<String> {
+    let mut s: Vec<char> = word.chars().collect();
+    PORTUGUESE_STEPS.plural.apply(&mut s);
+    let out: String = s.into_iter().collect();
+    (out != word).then_some(out)
+}
