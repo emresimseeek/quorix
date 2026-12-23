@@ -12,7 +12,7 @@ use crate::cat_list::{
     COLS_CAT_ALLOCATION, COLS_CAT_CLUSTER_MANAGER, COLS_CAT_HEALTH, COLS_CAT_INDICES,
     COLS_CAT_NODEATTRS, COLS_CAT_NODES, COLS_CAT_PENDING_TASKS, COLS_CAT_PLUGINS,
     COLS_CAT_RECOVERY, COLS_CAT_THREAD_POOL, RenderedTable, TabularOptions, format_bytes,
-    format_time_ms, is_index_allowed, matches_any_pattern, render_table,
+    format_time_ms, is_index_allowed, matches_any_pattern, render_table, row_of,
 };
 use crate::cluster_health::Status;
 use crate::cluster_report::{
@@ -111,7 +111,8 @@ pub(crate) fn cat_nodes(
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
     let view = ClusterView::of(engine);
-    let rows = node_rows(&view, view.nodes());
+    let full_id = opts.full_id;
+    let rows = node_rows(&view, view.nodes(), full_id);
     render_table(COLS_CAT_NODES, rows, opts, sec, None)
 }
 
@@ -147,23 +148,21 @@ pub(crate) fn cat_nodeattrs(
     let mut rows = Vec::new();
     for node in view.nodes() {
         let host = host_of(&node.data_addr).to_owned();
-        if node.attributes.is_empty() {
-            rows.push(vec![
-                node.name.clone(),
-                host.clone(),
-                host.clone(),
-                "xpack.installed".to_owned(),
-                "false".to_owned(),
-            ]);
-        }
+        let port = node.data_addr.rsplit(':').next().unwrap_or("").to_owned();
         for (key, value) in &node.attributes {
-            rows.push(vec![
-                node.name.clone(),
-                host.clone(),
-                host.clone(),
-                key.clone(),
-                value.clone(),
-            ]);
+            rows.push(row_of(
+                COLS_CAT_NODEATTRS,
+                vec![
+                    ("node", node.name.clone()),
+                    ("id", node.id.as_str().chars().take(4).collect()),
+                    ("pid", std::process::id().to_string()),
+                    ("host", host.clone()),
+                    ("ip", host.clone()),
+                    ("port", port.clone()),
+                    ("attr", key.clone()),
+                    ("value", value.clone()),
+                ],
+            ));
         }
     }
     render_table(COLS_CAT_NODEATTRS, rows, opts, sec, None)
@@ -180,12 +179,16 @@ pub(crate) fn cat_plugins(
     let mut rows = Vec::new();
     for node in view.nodes() {
         for plugin in &plugins {
-            rows.push(vec![
-                node.name.clone(),
-                plugin.component.clone(),
-                plugin.version.clone(),
-                plugin.description.clone(),
-            ]);
+            rows.push(row_of(
+                COLS_CAT_PLUGINS,
+                vec![
+                    ("id", node.id.as_str().to_owned()),
+                    ("name", node.name.clone()),
+                    ("component", plugin.component.clone()),
+                    ("version", plugin.version.clone()),
+                    ("description", plugin.description.clone()),
+                ],
+            ));
         }
     }
     render_table(COLS_CAT_PLUGINS, rows, opts, sec, None)
@@ -214,16 +217,21 @@ pub(crate) async fn cat_thread_pool(
         .into_iter()
         .filter(|p| matches_any_pattern(&p.name, filter.as_deref()))
         .map(|p| {
-            vec![
-                node_name.clone(),
-                p.name,
-                p.active.to_string(),
-                p.queue.to_string(),
-                p.rejected.to_string(),
-                p.completed.to_string(),
-                p.threads.to_string(),
-                "fixed".to_owned(),
-            ]
+            row_of(
+                COLS_CAT_THREAD_POOL,
+                vec![
+                    ("node_name", node_name.clone()),
+                    ("name", p.name),
+                    ("type", "fixed".to_owned()),
+                    ("active", p.active.to_string()),
+                    ("pool_size", p.threads.to_string()),
+                    ("queue", p.queue.to_string()),
+                    ("rejected", p.rejected.to_string()),
+                    ("largest", p.threads.to_string()),
+                    ("completed", p.completed.to_string()),
+                    ("total_wait_time", "0".to_owned()),
+                ],
+            )
         })
         .collect();
     render_table(COLS_CAT_THREAD_POOL, rows, opts, sec, None)

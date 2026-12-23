@@ -17,7 +17,7 @@ use crate::cat_list::{
     COLS_CAT_INDICES, COLS_CAT_PIT_SEGMENTS, COLS_CAT_REPOSITORIES, COLS_CAT_SEGMENT_REPLICATION,
     COLS_CAT_SEGMENTS, COLS_CAT_SHARDS, COLS_CAT_SNAPSHOTS, COLS_CAT_TASKS, COLS_CAT_TEMPLATES,
     LIST_HELP_PATHS, RenderedTable, TabularOptions, format_bytes, format_time_ms,
-    matches_any_pattern, paginate_cursor_rows, render_list_page, render_table,
+    matches_any_pattern, paginate_cursor_rows, render_list_page, render_table, row_of,
 };
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
@@ -313,17 +313,19 @@ async fn op_cat_segment_replication(
     let rows = targets
         .into_iter()
         .map(|name| {
-            vec![
-                "0".to_owned(),
-                name,
-                node_name.clone(),
-                node_host.clone(),
-                "0".to_owned(),
-                format_bytes(0, byte_unit),
-                format_time_ms(0, time_unit),
-                format_time_ms(0, time_unit),
-                "0".to_owned(),
-            ]
+            row_of(
+                COLS_CAT_SEGMENT_REPLICATION,
+                vec![
+                    ("shardId", format!("[{name}][0]")),
+                    ("target_node", node_name.clone()),
+                    ("target_host", node_host.clone()),
+                    ("checkpoints_behind", "0".to_owned()),
+                    ("bytes_behind", format_bytes(0, byte_unit)),
+                    ("current_lag", format_time_ms(0, time_unit)),
+                    ("last_completed_lag", format_time_ms(0, time_unit)),
+                    ("rejected_requests", "0".to_owned()),
+                ],
+            )
         })
         .collect();
     render_table(COLS_CAT_SEGMENT_REPLICATION, rows, opts, sec, Some("index"))
@@ -339,6 +341,7 @@ async fn op_cat_segments(
     let byte_unit = opts.bytes;
     let view = crate::cluster_view::ClusterView::of(engine);
     let local_ip = crate::cluster_view::host_of(&view.local.data_addr).to_owned();
+    let local_id = view.local.id.as_str().to_owned();
     let engine = Arc::clone(engine);
     let items = blocking(move || {
         let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
@@ -363,22 +366,26 @@ async fn op_cat_segments(
             } else {
                 "r"
             };
-            vec![
-                name,
-                "0".to_owned(),
-                prirep.to_owned(),
-                local_ip.clone(),
-                format!("_{}", seg.generation),
-                "0".to_owned(),
-                seg.docs_count.to_string(),
-                seg.docs_deleted.to_string(),
-                format_bytes(seg.size_bytes, byte_unit),
-                format_bytes(0, byte_unit),
-                seg.compound.to_string(),
-                seg.search.to_string(),
-                "10.6.0".to_owned(),
-                "true".to_owned(),
-            ]
+            row_of(
+                COLS_CAT_SEGMENTS,
+                vec![
+                    ("index", name),
+                    ("shard", "0".to_owned()),
+                    ("prirep", prirep.to_owned()),
+                    ("ip", local_ip.clone()),
+                    ("id", local_id.clone()),
+                    ("segment", format!("_{}", seg.generation)),
+                    ("generation", seg.generation.to_string()),
+                    ("docs.count", seg.docs_count.to_string()),
+                    ("docs.deleted", seg.docs_deleted.to_string()),
+                    ("size", format_bytes(seg.size_bytes, byte_unit)),
+                    ("size.memory", format_bytes(0, byte_unit)),
+                    ("committed", seg.compound.to_string()),
+                    ("searchable", seg.search.to_string()),
+                    ("version", "10.6.0".to_owned()),
+                    ("compound", "true".to_owned()),
+                ],
+            )
         })
         .collect();
     render_table(COLS_CAT_SEGMENTS, rows, opts, sec, Some("index"))

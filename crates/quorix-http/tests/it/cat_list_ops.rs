@@ -518,6 +518,7 @@ fn list_indices_1000_entries_paginates_cleanly_zero_duplicates_zero_skips() {
         format: TabularFormat::XContent(XContentType::Json),
         max_results: 250,
         next_token: None,
+        ..TabularOptions::default()
     };
     let sec = SecurityContext::unrestricted();
 
@@ -594,6 +595,7 @@ fn security_context_enforces_index_and_fls_filtering() {
         format: TabularFormat::XContent(XContentType::Json),
         max_results: 1000,
         next_token: None,
+        ..TabularOptions::default()
     };
 
     let sec = SecurityContext::new(
