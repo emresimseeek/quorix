@@ -2563,6 +2563,7 @@ pub(crate) fn run_search(
     );
     if let Some(key) = request_cache_key
         && result.failures.is_empty()
+        && !result.response.timed_out
     {
         engine.put_request_cache(
             key,

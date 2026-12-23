@@ -258,6 +258,16 @@ impl AdEngine {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous_jobs: Vec<(String, u64)> = inner
+            .detectors
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    s.detector.detection_interval_minutes.max(1) * 60_000,
+                )
+            })
+            .collect();
         inner.detectors = detectors
             .into_values()
             .map(|detector| {
@@ -274,6 +284,22 @@ impl AdEngine {
             .collect();
         inner.tasks = tasks;
         if let Some(scheduler) = &self.scheduler {
+            // Jobs registered for detectors that are no longer running (a rolled back start or
+            // delete) must not keep firing.
+            for (id, minutes) in previous_jobs {
+                let keeps_running = inner.detectors.get(&id).is_some_and(|s| {
+                    s.detector.running && s.detector.detection_date_range.is_none()
+                });
+                if !keeps_running {
+                    let mut disabled = JobSpec::new(
+                        detector_job_id(&id),
+                        "opensearch-anomaly-detection",
+                        minutes,
+                    );
+                    disabled.enabled = false;
+                    let _ = scheduler.register_job(disabled);
+                }
+            }
             for state in inner.detectors.values() {
                 let detector = &state.detector;
                 if detector.running && detector.detection_date_range.is_none() {
