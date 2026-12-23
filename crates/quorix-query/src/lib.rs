@@ -11,6 +11,7 @@ mod count_mask;
 pub mod derived;
 pub mod dsl;
 pub mod exec;
+pub mod expression_lang;
 pub mod float_lit;
 pub mod function_score;
 pub mod geo;

@@ -151,7 +151,7 @@ pub fn coerce_emitted_value(
         return Ok(ScriptValue::Null);
     }
     match field_type {
-        DerivedFieldType::Keyword | DerivedFieldType::Ip => match value {
+        DerivedFieldType::Keyword | DerivedFieldType::Text | DerivedFieldType::Ip => match value {
             ScriptValue::String(s) => Ok(ScriptValue::String(s)),
             ScriptValue::Int(i) => Ok(ScriptValue::String(i.to_string())),
             ScriptValue::Float(f) => Ok(ScriptValue::String(f.to_string())),
@@ -181,7 +181,7 @@ pub fn coerce_emitted_value(
                 ),
             }),
         },
-        DerivedFieldType::Double => match value {
+        DerivedFieldType::Double | DerivedFieldType::Float => match value {
             ScriptValue::Float(f) if f.is_finite() => Ok(ScriptValue::Float(f)),
             ScriptValue::Int(i) => Ok(ScriptValue::Float(i as f64)),
             ScriptValue::String(s) => s

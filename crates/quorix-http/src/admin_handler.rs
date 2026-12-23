@@ -2028,6 +2028,9 @@ impl<F> AdminHttpHandler<F> {
                 }
                 out.push(b']');
             }
+            if want_metric(metrics.as_ref(), "plugins") {
+                crate::node_modules::write_modules(&mut out);
+            }
             out.push(b'}');
         }
         out.extend_from_slice(b"}}");

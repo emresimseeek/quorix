@@ -571,6 +571,9 @@ impl TypeChecker {
                 body,
                 span,
             } => {
+                if is_true_literal(condition) && !can_leave_loop(body) {
+                    return Err(self.error(*span, "no paths escape from while loop", "while"));
+                }
                 let condition = self.check_expr(condition)?;
                 self.require_truthy(&condition.meta.ty, condition.expr.span, "while")?;
                 self.loop_depth += 1;
@@ -1643,24 +1646,39 @@ impl TypeChecker {
                         "emit",
                     ));
                 }
-                if arguments.len() != 1 {
+                if arguments.is_empty() || arguments.len() > 2 {
                     return Err(self.error(
                         span,
                         format!(
-                            "emit(...) expects exactly 1 argument, got {}",
+                            "emit(...) expects 1 argument, or 2 for a geo_point, got {}",
                             arguments.len()
                         ),
                         "emit",
                     ));
                 }
-                let argument = self.check_expr(&arguments[0])?;
-                if matches!(argument.meta.ty, PainlessType::Void) {
-                    return Err(self.error(
-                        argument.expr.span,
-                        "emit(...) cannot emit a void value",
-                        "void",
-                    ));
+                let mut checked = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    let argument = self.check_expr(arg)?;
+                    if matches!(argument.meta.ty, PainlessType::Void) {
+                        return Err(self.error(
+                            argument.expr.span,
+                            "emit(...) cannot emit a void value",
+                            "void",
+                        ));
+                    }
+                    checked.push(argument);
                 }
+                // `emit(lat, lon)` emits the pair as a list.
+                let argument = if checked.len() == 2 {
+                    let elements = checked.into_iter().map(|a| a.expr).collect();
+                    ExprResult::new(
+                        TypedExprKind::ListLiteral { elements },
+                        ValueMeta::simple(PainlessType::Object("List".to_owned())),
+                        span,
+                    )
+                } else {
+                    checked.remove(0)
+                };
                 let callee_typed = TypedExpr::new(
                     TypedExprKind::Ident {
                         name: "emit".to_owned(),
@@ -2088,6 +2106,16 @@ impl TypeChecker {
                 property,
             ));
         }
+        // `doc.field` and `map.key` are shorthand for `doc['field']` and `map['key']`.
+        if let PainlessType::Object(name) = &object_checked.meta.ty
+            && matches!(name.as_str(), "Doc" | "Map" | "HashMap")
+        {
+            let key = Expr::Literal {
+                value: Literal::String(property.to_owned()),
+                span,
+            };
+            return self.check_index(object, &key, null_safe, span);
+        }
         let field = resolve_field(&object_checked.meta.ty, property)
             .map_err(|err| self.map_allowlist_error(span, property, err))?;
         Ok(ExprResult::new(
@@ -2138,6 +2166,16 @@ impl TypeChecker {
                     ));
                 }
                 ValueMeta::simple(PainlessType::Object("DocValues".to_owned()))
+            }
+            PainlessType::Object(name) if name == "DocValues" => {
+                if !matches!(index_ty, PainlessType::Def) && !index_ty.is_integral() {
+                    return Err(self.error(
+                        span,
+                        format!("doc values index must be integral, found '{index_ty}'"),
+                        index_ty.name(),
+                    ));
+                }
+                ValueMeta::simple(PainlessType::Def)
             }
             PainlessType::Object(name) if matches!(name.as_str(), "List" | "ArrayList") => {
                 if !matches!(index_ty, PainlessType::Def) && !index_ty.is_integral() {
@@ -2641,5 +2679,47 @@ mod tests {
             allowlist::compatibility_score(allowlist::TypeDesc::String, &PainlessType::Int)
                 .is_none()
         );
+    }
+}
+
+fn is_true_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            value: Literal::Bool(true),
+            ..
+        }
+    )
+}
+
+/// Whether a loop body has a `break`, `return` or `throw` that can end the loop.
+fn can_leave_loop(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Break { .. } | Stmt::Return { .. } | Stmt::Throw { .. } => true,
+        Stmt::Block(block) => block.statements.iter().any(can_leave_loop),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => can_leave_loop(then_branch) || else_branch.as_deref().is_some_and(can_leave_loop),
+        Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. } => can_leave_loop(body),
+        Stmt::Try {
+            body,
+            catches,
+            finally,
+            ..
+        } => {
+            body.statements.iter().any(can_leave_loop)
+                || catches
+                    .iter()
+                    .any(|c| c.body.statements.iter().any(can_leave_loop))
+                || finally
+                    .as_ref()
+                    .is_some_and(|f| f.statements.iter().any(can_leave_loop))
+        }
+        _ => false,
     }
 }

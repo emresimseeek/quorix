@@ -1732,6 +1732,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let field = self.exact_string(&index)?;
                 Ok(RegValue::DocField(field))
             }
+            RegValue::DocField(field) => self.invoke_doc_method(&field, "get", &[index]),
             RegValue::Def(def) => match def.tag() {
                 ValueTag::List => {
                     let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
@@ -3749,6 +3750,15 @@ impl<'a, 'i> Executor<'a, 'i> {
             "trim" => {
                 let trimmed = text.trim_matches(|c: char| c <= ' ');
                 self.alloc_str_value(trimmed)
+            }
+            "sha1" => {
+                let out = quorix_common::hash::to_hex(&quorix_common::hash::sha1(text.as_bytes()));
+                self.alloc_str_value(&out)
+            }
+            "sha256" => {
+                let out =
+                    quorix_common::hash::to_hex(&quorix_common::hash::sha256(text.as_bytes()));
+                self.alloc_str_value(&out)
             }
             "strip" => {
                 let trimmed = text.trim();

@@ -69,7 +69,8 @@ impl SingleNodeEngine {
         {
             return Err(sec.missing_permission(SEARCH));
         }
-        self.limit_scope(scope, sec)
+        let (scope, sec) = self.limit_scope(scope, sec)?;
+        Ok((self.with_derived_overlays(scope, &BTreeMap::new()), sec))
     }
 
     /// Binds the segments of `scope` to the rules that the roles of the user set for their index.

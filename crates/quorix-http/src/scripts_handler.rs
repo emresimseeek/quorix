@@ -206,11 +206,11 @@ fn parse_script_request(body: &[u8]) -> QuorixResult<ScriptSource> {
 }
 
 fn validate_lang(lang: &str) -> QuorixResult<()> {
-    if lang.eq_ignore_ascii_case("painless") {
+    if lang.eq_ignore_ascii_case("painless") || lang.eq_ignore_ascii_case("expression") {
         Ok(())
     } else {
         Err(QuorixError::IllegalArgument {
-            reason: format!("unsupported script language [{lang}]; only [painless] is supported"),
+            reason: format!("unable to put stored script with unsupported lang [{lang}]"),
         })
     }
 }
@@ -244,9 +244,23 @@ fn op_put_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         });
     }
 
+    if let (Some(script_context), false) = (explicit_context, is_template)
+        && lang.eq_ignore_ascii_case("painless")
+        && let Err(err) = quorix_search::quorix_painless::compile_tier0(source.as_str(), script_context)
+    {
+        return Err(err.to_script_failure(&source, "painless"));
+    }
+
     engine.put_stored_script(StoredScriptRecord {
         id,
-        lang: if is_template { "mustache" } else { "painless" }.to_owned(),
+        lang: if is_template {
+            "mustache"
+        } else if lang.eq_ignore_ascii_case("expression") {
+            "expression"
+        } else {
+            "painless"
+        }
+        .to_owned(),
         source,
         context: explicit_context,
         options,

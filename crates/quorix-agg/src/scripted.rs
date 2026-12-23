@@ -584,7 +584,7 @@ where
                             *counts.entry(key).or_insert(0) += 1;
                         }
                     }
-                    Err(e) => err = Some(e),
+                    Err(e) => err = Some(script_value_source_error(e)),
                 }
             });
             if let Some(e) = err {
@@ -721,4 +721,18 @@ where
         .collect();
 
     Ok(HistogramResult::Unkeyed { buckets })
+}
+
+/// Names the value source in the error of a script that returned a value that holds itself.
+fn script_value_source_error(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::IllegalArgument { reason }
+            if reason == quorix_painless::SELF_REFERENCE_MESSAGE =>
+        {
+            QuorixError::IllegalArgument {
+                reason: format!("{reason} (ScriptBytesValues value)"),
+            }
+        }
+        other => other,
+    }
 }

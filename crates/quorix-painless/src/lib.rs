@@ -49,7 +49,7 @@ pub use doc_values_bridge::{
     EARTH_MEAN_RADIUS_METERS, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues,
     fielddata_disabled_message, haversin_meters, plane_distance_meters,
 };
-pub use error::{CompileError, CompileResult};
+pub use error::{CompileError, CompileResult, script_failure};
 pub use ir::*;
 pub use jit::{
     ClifFunction, CodeSlab, CodeSlabConfig, CodeSlabError, CodeSlabManager, CodeSlabResult,

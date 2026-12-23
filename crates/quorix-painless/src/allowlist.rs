@@ -304,6 +304,8 @@ const STRING_METHODS: &[MethodSig] = &[
     im("toLowerCase", 0, TypeDesc::String, &[]),
     im("toUpperCase", 0, TypeDesc::String, &[]),
     im("trim", 0, TypeDesc::String, &[]),
+    im("sha1", 0, TypeDesc::String, &[]),
+    im("sha256", 0, TypeDesc::String, &[]),
     im("strip", 0, TypeDesc::String, &[]),
     im("repeat", 1, TypeDesc::String, &[TypeDesc::Int]),
     im(

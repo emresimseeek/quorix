@@ -187,7 +187,9 @@ impl ScriptSpec {
         if self.lang.eq_ignore_ascii_case("knn") && self.source.trim() == "knn_score" {
             return Ok(());
         }
-        if !self.lang.eq_ignore_ascii_case(DEFAULT_SCRIPT_LANG) {
+        if !self.lang.eq_ignore_ascii_case(DEFAULT_SCRIPT_LANG)
+            && !self.lang.eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG)
+        {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
                     "script_lang not supported [{}]; only [painless] is supported",
@@ -978,6 +980,9 @@ pub fn l2_norm_diff(a: &[f64], b: &[f64]) -> f64 {
 /// promotion over `> 1_000` live docs, and reusable per-doc [`ScriptArena`] memory.
 pub struct CompiledSearchScript {
     context: ScriptContext,
+    /// Source and language as the request wrote them, for error reports.
+    original_source: String,
+    lang: String,
     rewritten_source: String,
     params: BTreeMap<String, ScriptParam>,
     referenced_fields: Vec<String>,
@@ -1003,10 +1008,15 @@ impl CompiledSearchScript {
     /// Compiles `spec` to Tier-0 bytecode immediately.
     pub fn compile(spec: &ScriptSpec, context: ScriptContext) -> QuorixResult<Self> {
         spec.validate()?;
-        let (rewritten_source, vector_helpers) = if context == ScriptContext::Score {
-            rewrite_vector_helpers(&spec.source)
+        let source = if spec.lang.eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG) {
+            crate::expression_lang::to_painless(&spec.source)?
         } else {
-            (spec.source.clone(), Vec::new())
+            spec.source.clone()
+        };
+        let (rewritten_source, vector_helpers) = if context == ScriptContext::Score {
+            rewrite_vector_helpers(&source)
+        } else {
+            (source, Vec::new())
         };
 
         let mut referenced_fields = extract_doc_field_refs(&rewritten_source);
@@ -1021,15 +1031,26 @@ impl CompiledSearchScript {
 
         let references_source = script_references_source(&rewritten_source);
 
+        let is_expression = spec.lang.eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG);
         let tier0 = compile_tier0(rewritten_source.as_str(), context).map_err(|err| {
-            QuorixError::IllegalArgument {
-                reason: format!("painless compile error: {err}"),
+            if is_expression {
+                quorix_painless::script_failure(
+                    "compile error",
+                    &spec.source,
+                    &spec.lang,
+                    None,
+                    Some(quorix_common::CausedBy::new("parse_exception", &err.reason)),
+                )
+            } else {
+                err.to_script_failure(&spec.source, &spec.lang)
             }
         })?;
         let arena = ScriptArena::new(SCRIPT_ARENA_MAX_CHUNKS).map_err(map_script_err)?;
 
         Ok(Self {
             context,
+            original_source: spec.source.clone(),
+            lang: spec.lang.to_ascii_lowercase(),
             rewritten_source,
             params: spec.params.clone(),
             referenced_fields,
@@ -1272,11 +1293,11 @@ impl CompiledSearchScript {
             self.used_tier1 = true;
             self.jit
                 .execute(t1, &mut self.arena, &inputs)
-                .map_err(map_script_err)?
+                .map_err(|err| runtime_failure(&err, &self.original_source, &self.lang))?
         } else {
             self.vm
                 .execute(&self.tier0, &mut self.arena, &inputs)
-                .map_err(map_script_err)?
+                .map_err(|err| runtime_failure(&err, &self.original_source, &self.lang))?
         };
 
         Ok(output)
@@ -1332,7 +1353,7 @@ impl CompiledSearchScript {
         if !allow_negative && score < 0.0 {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "script score function must not produce negative scores, got {score}"
+                    "script score function must not produce negative scores, but got: [{score:?}]"
                 ),
             });
         }
@@ -1475,6 +1496,17 @@ pub(crate) fn ensure_walkable(value: DefValue, arena: &ScriptArena) -> QuorixRes
         .map_err(|err| QuorixError::IllegalArgument {
             reason: err.to_string(),
         })
+}
+
+/// The `script_exception` of a script that failed while it ran.
+fn runtime_failure(err: &quorix_painless::ScriptError, source: &str, lang: &str) -> QuorixError {
+    quorix_painless::script_failure(
+        "runtime error",
+        source,
+        lang,
+        None,
+        Some(quorix_common::CausedBy::new(err.cause_type(), err.to_string())),
+    )
 }
 
 fn map_script_err(err: impl std::fmt::Display) -> QuorixError {

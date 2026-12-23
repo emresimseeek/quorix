@@ -1593,6 +1593,14 @@ fn apply_body(
                     if let Some(ArenaValue::Bool(ign)) = spec_obj.get("ignore_malformed") {
                         def.ignore_malformed = *ign;
                     }
+                    if let Some(ArenaValue::Object(props)) = spec_obj.get("properties") {
+                        for prop in props.iter() {
+                            let ty = prop.value.as_str().ok_or_else(|| {
+                                parse_err("[properties] values can only be strings")
+                            })?;
+                            def.properties.insert(prop.key.to_owned(), ty.to_owned());
+                        }
+                    }
                     def.validate(entry.key)?;
                     request.derived.insert(entry.key.to_owned(), def);
                 }

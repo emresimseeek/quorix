@@ -6,6 +6,7 @@ pub use hyper::header::{HeaderValue, LOCATION};
 pub use hyper::{Method, Response, StatusCode};
 
 mod access;
+mod derived_overlay;
 pub mod admin_handler;
 mod async_search;
 mod by_query;
@@ -42,6 +43,7 @@ mod mapping_limits;
 pub mod metrics_handler;
 pub mod ml_handler;
 pub mod mustache;
+mod node_modules;
 mod nested_split;
 pub mod neural_handler;
 pub mod otlp_tracer;

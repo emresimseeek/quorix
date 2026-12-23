@@ -1,0 +1,594 @@
+//! Derived fields as real fields of a segment.
+//!
+//! A derived field has no data of its own: its script computes the values from `_source`. The
+//! first time a search touches one of them in a segment, the scripts run over the live documents
+//! and the emitted values are indexed into a small in-memory segment with the same document
+//! numbers. Queries, aggregations, sorts and scripts then read the derived fields like any other
+//! field.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
+use hyper::body::Bytes;
+use quorix_common::{
+    BoxFuture, EffectiveLiveDocs, FieldId, FieldType, IndexMapping, InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardId,
+};
+use quorix_common::{FieldMapping, DynamicMappingMode};
+use quorix_index::block_join::ScopedBlockJoin;
+use quorix_index::index_sort::{EarlyTermScanResult, IndexSortField, IndexSortSpec};
+use quorix_index::qseg::{FieldBm25Stats, FieldInfoEntry};
+use quorix_index::{
+    DerivedFieldSpec, DerivedFieldType, DocOpType, DocumentId, DwptDocument, DwptFlushSink,
+    DwptPool, DwptPoolConfig, FieldIdRegistry, MappingEngine, QsegSegmentReader, ScopedBkdNdReader,
+    ScopedBkdReader, ScopedDocValues, ScopedIdIndex, ScopedPositions, ScopedPostings,
+    ScopedStarTree, ScopedTermDict, ScopedVectorReader, SegmentReader,
+};
+use quorix_query::{AnalyzerRegistry, DerivedFieldEvaluator, ScriptValue};
+
+use crate::engine::block_on_ready;
+use crate::segment_sink::SearchSegmentSink;
+
+/// Field ids of the derived segment are shifted by this offset so that they never collide with
+/// the ids of the real segment.
+const FIELD_ID_OFFSET: u32 = 1 << 30;
+
+/// Documents of one segment above which derived fields are refused instead of materialized.
+const MAX_DERIVED_DOCS: u32 = 10_000_000;
+
+/// The real field type of a derived field type.
+fn indexed_type(ty: DerivedFieldType) -> FieldType {
+    match ty {
+        DerivedFieldType::Keyword => FieldType::Keyword,
+        DerivedFieldType::Text => FieldType::Text,
+        DerivedFieldType::Long => FieldType::Long,
+        DerivedFieldType::Float => FieldType::Float,
+        DerivedFieldType::Double => FieldType::Double,
+        DerivedFieldType::Boolean => FieldType::Boolean,
+        DerivedFieldType::Date => FieldType::Date,
+        DerivedFieldType::Ip => FieldType::Ip,
+        DerivedFieldType::GeoPoint => FieldType::GeoPoint,
+        DerivedFieldType::Object => FieldType::Object,
+    }
+}
+
+fn typed_field(name: &str, spec: &DerivedFieldSpec) -> FieldMapping {
+    let mut field = FieldMapping::new(name, indexed_type(spec.field_type));
+    if spec.field_type == DerivedFieldType::Object {
+        for (sub, ty) in &spec.properties {
+            if let Ok(ty) = DerivedFieldType::parse(ty) {
+                field
+                    .sub_fields
+                    .insert(sub.clone(), FieldMapping::new(sub, indexed_type(ty)));
+            }
+        }
+    }
+    field
+}
+
+/// The mapping of the derived fields as the real fields their values are indexed as.
+pub(crate) fn typed_mapping(derived: &BTreeMap<String, DerivedFieldSpec>) -> IndexMapping {
+    let mut mapping = IndexMapping::new();
+    mapping.dynamic = DynamicMappingMode::False;
+    for (name, spec) in derived {
+        mapping
+            .fields
+            .insert(name.clone(), typed_field(name, spec));
+    }
+    mapping
+}
+
+/// `mapping` with its derived fields replaced by the real fields they are indexed as, so that
+/// queries are prepared for the type of the values.
+pub(crate) fn mapping_with_derived_types(
+    mapping: &IndexMapping,
+    derived: &BTreeMap<String, DerivedFieldSpec>,
+) -> IndexMapping {
+    let mut out = mapping.clone();
+    for (name, spec) in derived {
+        out.fields.insert(name.clone(), typed_field(name, spec));
+    }
+    out
+}
+
+fn collect_names(prefix: &str, field: &FieldMapping, out: &mut BTreeSet<String>) {
+    out.insert(prefix.to_owned());
+    for (sub, child) in &field.sub_fields {
+        collect_names(&format!("{prefix}.{sub}"), child, out);
+    }
+}
+
+fn json_of(value: &ScriptValue) -> serde_json::Value {
+    match value {
+        ScriptValue::Null => serde_json::Value::Null,
+        ScriptValue::Bool(b) => serde_json::Value::Bool(*b),
+        ScriptValue::Int(i) => serde_json::Value::from(*i),
+        ScriptValue::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        ScriptValue::String(s) => serde_json::Value::String(s.clone()),
+        ScriptValue::Array(items) => serde_json::Value::Array(items.iter().map(json_of).collect()),
+        ScriptValue::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), json_of(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// The value one emit puts into the document of the derived segment.
+fn emitted_json(ty: DerivedFieldType, value: &ScriptValue) -> Option<serde_json::Value> {
+    match (ty, value) {
+        (_, ScriptValue::Null) => None,
+        (DerivedFieldType::GeoPoint, ScriptValue::Array(pair)) if pair.len() == 2 => {
+            Some(serde_json::json!({
+                "lat": json_of(&pair[0]),
+                "lon": json_of(&pair[1]),
+            }))
+        }
+        (DerivedFieldType::Object, ScriptValue::String(raw)) => {
+            // A trailing remainder after the first value is ignored.
+            serde_json::Deserializer::from_str(raw)
+                .into_iter::<serde_json::Value>()
+                .next()
+                .and_then(Result::ok)
+                .filter(serde_json::Value::is_object)
+        }
+        (DerivedFieldType::Object, ScriptValue::Object(_)) => Some(json_of(value)),
+        (DerivedFieldType::Object, _) => None,
+        _ => Some(json_of(value)),
+    }
+}
+
+/// Room for the field ids of one derived field and its sub-fields.
+const SLOT_WIDTH: u32 = 1 << 16;
+
+/// One derived field with the segment its values are indexed in.
+struct Slot {
+    name: String,
+    spec: DerivedFieldSpec,
+    overlay: OnceLock<Option<Arc<QsegSegmentReader>>>,
+}
+
+/// A segment whose derived fields are real fields.
+pub(crate) struct DerivedOverlaySegment {
+    inner: Arc<dyn SegmentReader>,
+    slots: Vec<Slot>,
+    /// Field name (also of sub-fields) to the slot that holds it.
+    by_name: BTreeMap<String, usize>,
+    analyzers: Arc<AnalyzerRegistry>,
+    index_name: String,
+}
+
+impl DerivedOverlaySegment {
+    /// Wraps `inner`; returns it unchanged when there are no derived fields.
+    pub(crate) fn wrap(
+        inner: Arc<dyn SegmentReader>,
+        specs: &BTreeMap<String, DerivedFieldSpec>,
+        analyzers: Arc<AnalyzerRegistry>,
+        index_name: &str,
+    ) -> Arc<dyn SegmentReader> {
+        if specs.is_empty() {
+            return inner;
+        }
+        let mut slots = Vec::with_capacity(specs.len());
+        let mut by_name = BTreeMap::new();
+        for (name, spec) in specs {
+            let mut names = BTreeSet::new();
+            collect_names(name, &typed_field(name, spec), &mut names);
+            for field in names {
+                by_name.insert(field, slots.len());
+            }
+            slots.push(Slot {
+                name: name.clone(),
+                spec: spec.clone(),
+                overlay: OnceLock::new(),
+            });
+        }
+        Arc::new(Self {
+            inner,
+            slots,
+            by_name,
+            analyzers,
+            index_name: index_name.to_owned(),
+        })
+    }
+
+    fn overlay(&self, slot: usize, sec: &SecurityContext) -> Option<&Arc<QsegSegmentReader>> {
+        let entry = self.slots.get(slot)?;
+        entry
+            .overlay
+            .get_or_init(|| self.build(entry, sec).ok())
+            .as_ref()
+    }
+
+    fn build(&self, slot: &Slot, sec: &SecurityContext) -> Result<Arc<QsegSegmentReader>, QuorixError> {
+        let token = InternalSystemPrivilege::acquire_audited_internal("derived_field_overlay");
+        let max_doc = self.inner.doc_count_internal(&token);
+        if max_doc > MAX_DERIVED_DOCS {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "derived fields cannot be computed over a segment of [{max_doc}] documents"
+                ),
+            });
+        }
+        let live: EffectiveLiveDocs<'_> = self.inner.effective_live_docs(sec);
+        let mut eval = DerivedFieldEvaluator::compile(slot.name.as_str(), slot.spec.clone())?;
+        let needs_source = eval.references_source();
+        let ty = slot.spec.field_type;
+        let name = slot.name.as_str();
+
+        let mut specs = BTreeMap::new();
+        specs.insert(slot.name.clone(), slot.spec.clone());
+        let mapping = typed_mapping(&specs);
+        let sink = Arc::new(SearchSegmentSink::with_capture(false));
+        sink.sync_mapping(&mapping);
+        let config = DwptPoolConfig::new(&self.index_name, ShardId::new(0), usize::MAX / 4)
+            .with_max_active_dwpts(1);
+        let mut pool = DwptPool::new(config, Arc::clone(&sink) as Arc<dyn DwptFlushSink>)?;
+        let mut registry = FieldIdRegistry::from_mapping(&mapping);
+        for (path, field) in flatten(&mapping) {
+            let Some(id) = registry.get(&path) else {
+                continue;
+            };
+            if matches!(field.field_type, FieldType::Text)
+                && let Ok(analyzer) = self.analyzers.resolve("default")
+            {
+                pool.register_field_analyzer(id, "default", analyzer);
+            }
+        }
+        let engine = MappingEngine;
+        let mut chunk_start = 0u32;
+        while chunk_start < max_doc {
+            let chunk_end = (chunk_start + 512).min(max_doc);
+            let doc_ids: Vec<u32> = (chunk_start..chunk_end)
+                .filter(|d| live.is_live(*d))
+                .collect();
+            let sources: Vec<Option<Bytes>> = if needs_source && !doc_ids.is_empty() {
+                block_on_ready(self.inner.fetch_stored_sources(&doc_ids, sec))?
+            } else {
+                vec![None; doc_ids.len()]
+            };
+            let mut by_doc: BTreeMap<u32, Option<Vec<u8>>> = BTreeMap::new();
+            for (doc, source) in doc_ids.iter().zip(sources) {
+                let projected = source
+                    .map(|b| quorix_search::derived::project_source_for_script(&b, sec))
+                    .transpose()?;
+                by_doc.insert(*doc, projected);
+            }
+            for doc in chunk_start..chunk_end {
+                let mut fields = serde_json::Map::new();
+                if let Some(source) = by_doc.get(&doc) {
+                    let emitted = quorix_search::derived::eval_derived_for_doc(
+                        self.inner.as_ref(),
+                        doc,
+                        &mut eval,
+                        sec,
+                        source.as_deref(),
+                    )?;
+                    let values: Vec<serde_json::Value> =
+                        emitted.iter().filter_map(|v| emitted_json(ty, v)).collect();
+                    if !values.is_empty() {
+                        fields.insert(name.to_owned(), serde_json::Value::Array(values));
+                    }
+                }
+                let raw = serde_json::to_vec(&serde_json::Value::Object(fields)).map_err(
+                    |err| QuorixError::Internal {
+                        reason: format!("derived document: {err}"),
+                        caused_by: None,
+                    },
+                )?;
+                let prepared = engine.prepare_document(&self.index_name, &mapping, 0, &raw)?;
+                let tuples = prepared.to_dwpt_fields(&mut registry);
+                pool.index_document(&DwptDocument {
+                    id: DocumentId::user_provided(doc.to_string()).map_err(|e| {
+                        QuorixError::Internal {
+                            reason: e.to_string(),
+                            caused_by: None,
+                        }
+                    })?,
+                    op_type: DocOpType::Index,
+                    concurrency: quorix_index::ConcurrencyCheck::None,
+                    primary_term: quorix_common::PrimaryTerm::INITIAL,
+                    fields: &tuples,
+                    raw_source: &raw,
+                })?;
+            }
+            chunk_start = chunk_end;
+        }
+        let flushed = pool.refresh()?;
+        let [segment] = flushed.as_slice() else {
+            return Err(QuorixError::Internal {
+                reason: format!("derived segment has [{}] parts", flushed.len()),
+                caused_by: None,
+            });
+        };
+        let qseg = sink
+            .reader(segment.segment_ulid)
+            .ok_or_else(|| QuorixError::Internal {
+                reason: "derived segment is missing".to_owned(),
+                caused_by: None,
+            })?;
+        Ok(Arc::new(QsegSegmentReader::from_qseg(qseg, None, None)?))
+    }
+
+    /// The segment and local field id of a derived field id.
+    fn route(&self, field_id: FieldId) -> Option<(&Arc<QsegSegmentReader>, FieldId)> {
+        let raw = field_id.as_u32();
+        if raw < FIELD_ID_OFFSET {
+            return None;
+        }
+        let relative = raw - FIELD_ID_OFFSET;
+        let slot = (relative / SLOT_WIDTH) as usize;
+        let overlay = self.slots.get(slot)?.overlay.get()?.as_ref()?;
+        Some((overlay, FieldId::new(relative % SLOT_WIDTH)))
+    }
+}
+
+fn flatten(mapping: &IndexMapping) -> Vec<(String, &FieldMapping)> {
+    fn walk<'a>(
+        prefix: &str,
+        fields: &'a BTreeMap<String, FieldMapping>,
+        out: &mut Vec<(String, &'a FieldMapping)>,
+    ) {
+        for (name, field) in fields {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            out.push((path.clone(), field));
+            walk(&path, &field.sub_fields, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk("", &mapping.fields, &mut out);
+    out
+}
+
+impl SegmentReader for DerivedOverlaySegment {
+    fn segment_ulid(&self) -> SegmentUlid {
+        self.inner.segment_ulid()
+    }
+
+    fn effective_live_docs(&self, sec: &SecurityContext) -> EffectiveLiveDocs<'_> {
+        self.inner.effective_live_docs(sec)
+    }
+
+    fn doc_count_internal(&self, token: &InternalSystemPrivilege) -> u32 {
+        self.inner.doc_count_internal(token)
+    }
+
+    fn id_primary_index(&self, sec: &SecurityContext) -> ScopedIdIndex<'_> {
+        self.inner.id_primary_index(sec)
+    }
+
+    fn primary_id_for_doc(&self, doc_id: u32, sec: &SecurityContext) -> Option<&str> {
+        self.inner.primary_id_for_doc(doc_id, sec)
+    }
+
+    fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.term_dict(id, sec),
+            None => self.inner.term_dict(field_id, sec),
+        }
+    }
+
+    fn postings(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedPostings<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.postings(id, sec),
+            None => self.inner.postings(field_id, sec),
+        }
+    }
+
+    fn positions_offsets(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<ScopedPositions<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.positions_offsets(id, sec),
+            None => self.inner.positions_offsets(field_id, sec),
+        }
+    }
+
+    fn doc_values(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedDocValues<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.doc_values(id, sec),
+            None => self.inner.doc_values(field_id, sec),
+        }
+    }
+
+    fn date_format(&self, field_id: FieldId, sec: &SecurityContext) -> Option<String> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.date_format(id, sec),
+            None => self.inner.date_format(field_id, sec),
+        }
+    }
+
+    fn keyword_normalizer(&self, field_id: FieldId, sec: &SecurityContext) -> Option<String> {
+        match self.route(field_id) {
+            Some(_) => None,
+            None => self.inner.keyword_normalizer(field_id, sec),
+        }
+    }
+
+    fn constant_keywords(&self, sec: &SecurityContext) -> Vec<(String, String)> {
+        self.inner.constant_keywords(sec)
+    }
+
+    fn random_score_salt(&self) -> i32 {
+        self.inner.random_score_salt()
+    }
+
+    fn index_token(&self) -> u64 {
+        self.inner.index_token()
+    }
+
+    fn agg_doc_values(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<ScopedDocValues<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.agg_doc_values(id, sec),
+            None => self.inner.agg_doc_values(field_id, sec),
+        }
+    }
+
+    fn bkd_tree(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedBkdReader<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.bkd_tree(id, sec),
+            None => self.inner.bkd_tree(field_id, sec),
+        }
+    }
+
+    fn bkd_nd(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedBkdNdReader<'_>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.bkd_nd(id, sec),
+            None => self.inner.bkd_nd(field_id, sec),
+        }
+    }
+
+    fn vector_index(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<ScopedVectorReader<'_>> {
+        match self.route(field_id) {
+            Some(_) => None,
+            None => self.inner.vector_index(field_id, sec),
+        }
+    }
+
+    fn star_tree(&self, name: &str, sec: &SecurityContext) -> Option<ScopedStarTree<'_>> {
+        self.inner.star_tree(name, sec)
+    }
+
+    fn star_tree_default(&self, sec: &SecurityContext) -> Option<ScopedStarTree<'_>> {
+        self.inner.star_tree_default(sec)
+    }
+
+    fn norms(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&[u8]> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.norms(id, sec),
+            None => self.inner.norms(field_id, sec),
+        }
+    }
+
+    fn fetch_stored_sources<'a>(
+        &'a self,
+        doc_ids: &'a [u32],
+        sec: &'a SecurityContext,
+    ) -> BoxFuture<'a, QuorixResult<Vec<Option<Bytes>>>> {
+        self.inner.fetch_stored_sources(doc_ids, sec)
+    }
+
+    fn field_info(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&FieldInfoEntry> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.field_info(id, sec),
+            None => self.inner.field_info(field_id, sec),
+        }
+    }
+
+    fn field_id_by_name(&self, field_name: &str, sec: &SecurityContext) -> Option<FieldId> {
+        if let Some(&slot) = self.by_name.get(field_name) {
+            let overlay = self.overlay(slot, sec)?;
+            let id = overlay.field_id_by_name(field_name, sec)?;
+            let slot = u32::try_from(slot).ok()?;
+            return Some(FieldId::new(FIELD_ID_OFFSET + slot * SLOT_WIDTH + id.as_u32()));
+        }
+        self.inner.field_id_by_name(field_name, sec)
+    }
+
+    fn scaling_factor(&self, field_id: FieldId, sec: &SecurityContext) -> Option<f64> {
+        match self.route(field_id) {
+            Some(_) => None,
+            None => self.inner.scaling_factor(field_id, sec),
+        }
+    }
+
+    fn field_bm25_stats(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> Option<&FieldBm25Stats> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.field_bm25_stats(id, sec),
+            None => self.inner.field_bm25_stats(field_id, sec),
+        }
+    }
+
+    fn block_join(&self, sec: &SecurityContext) -> Option<ScopedBlockJoin<'_>> {
+        self.inner.block_join(sec)
+    }
+
+    fn scoped_field_names(&self, sec: &SecurityContext) -> Vec<String> {
+        let mut names = self.inner.scoped_field_names(sec);
+        names.extend(self.by_name.keys().cloned());
+        names
+    }
+
+    fn index_sort_spec(&self, sec: &SecurityContext) -> Option<IndexSortSpec> {
+        self.inner.index_sort_spec(sec)
+    }
+
+    fn scan_sorted_top_k(
+        &self,
+        query_sort: &[IndexSortField],
+        from: usize,
+        size: usize,
+        sec: &SecurityContext,
+    ) -> Option<EarlyTermScanResult> {
+        self.inner.scan_sorted_top_k(query_sort, from, size, sec)
+    }
+}
+
+impl crate::engine::SingleNodeEngine {
+    /// `scope` with the derived fields of its indices readable: the segments of an index with
+    /// derived fields (mapped, or defined by the request in `request_derived`) are wrapped.
+    pub(crate) fn with_derived_overlays(
+        &self,
+        scope: Arc<crate::engine::SearchScope>,
+        request_derived: &BTreeMap<String, DerivedFieldSpec>,
+    ) -> Arc<crate::engine::SearchScope> {
+        let raw = scope.snapshot.as_ref();
+        let mut per_target: Vec<Option<Arc<BTreeMap<String, DerivedFieldSpec>>>> =
+            Vec::with_capacity(raw.shards.len());
+        for shard in &raw.shards {
+            let mut specs = crate::engine::extract_mapped_derived_fields(&shard.mapping_snapshot.load());
+            for (name, spec) in request_derived {
+                specs.insert(name.clone(), spec.clone());
+            }
+            per_target.push((!specs.is_empty()).then(|| Arc::new(specs)));
+        }
+        if per_target.iter().all(Option::is_none) {
+            return scope;
+        }
+        let analyzers: Vec<Arc<AnalyzerRegistry>> = scope
+            .indices
+            .iter()
+            .map(|index| self.analyzers_for_targets(std::slice::from_ref(index)))
+            .collect();
+        let segments = raw
+            .segments
+            .iter()
+            .zip(&raw.owners)
+            .map(|(segment, &owner)| match per_target.get(owner) {
+                Some(Some(specs)) => DerivedOverlaySegment::wrap(
+                    Arc::clone(segment),
+                    specs,
+                    Arc::clone(&analyzers[owner]),
+                    &scope.indices[owner],
+                ),
+                _ => Arc::clone(segment),
+            })
+            .collect();
+        let snapshot = crate::engine::TargetSnapshot {
+            segments,
+            ..raw.clone()
+        };
+        Arc::new(crate::engine::SearchScope {
+            resolved: scope.resolved.clone(),
+            snapshot: Arc::new(snapshot),
+        })
+    }
+}
