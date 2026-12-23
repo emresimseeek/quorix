@@ -1037,6 +1037,9 @@ pub struct DwptBuffer {
     primary_ids: Vec<(String, IdEntry)>,
     /// Lowest sequence number of the buffered documents (`i64::MAX` while empty).
     min_seq_no: i64,
+    /// Where the first buffered document came from in the order its requests arrived: the tick of
+    /// its bulk request and the chunk of that request.
+    order_key: Option<(u64, u64)>,
     nested_parent_flags: Option<Vec<bool>>,
     /// Nesting depth (root is 0) of the documents deeper than the first nested level.
     deep_nested_docs: Vec<(u32, u8)>,
@@ -1099,6 +1102,7 @@ impl DwptBuffer {
             stored_sources: StoredSourceArena::new(),
             primary_ids: Vec::new(),
             min_seq_no: i64::MAX,
+            order_key: None,
             nested_parent_flags: None,
             deep_nested_docs: Vec::new(),
             fixed_bytes: 0,
@@ -1239,6 +1243,13 @@ impl DwptBuffer {
         &self.stored_sources
     }
 
+    /// Sort key that keeps the segments of one bulk request in the order of its documents.
+    #[must_use]
+    pub fn flush_order_key(&self) -> (u64, u64) {
+        self.order_key
+            .unwrap_or((0, u64::try_from(self.min_seq_no).unwrap_or(0)))
+    }
+
     /// Returns the highest sequence number that is below every buffered document, `i64::MAX`
     /// while the buffer is empty. Every operation at or below it is not in this buffer.
     #[inline]
@@ -1374,6 +1385,9 @@ impl DwptBuffer {
         let id_len = id_string.len();
         self.fixed_bytes = self.fixed_bytes.saturating_add(id_string.capacity());
         self.min_seq_no = self.min_seq_no.min(seq_no.as_i64());
+        if self.order_key.is_none() {
+            self.order_key = FLUSH_ORDER.with(std::cell::Cell::get);
+        }
         self.primary_ids.push((id_string, id_entry));
         bytes_delta += size_of::<(String, IdEntry)>() + id_len;
         if let Some(flags) = &mut self.nested_parent_flags {
@@ -1564,6 +1578,9 @@ impl DwptBuffer {
         let id_len = id_string.len();
         self.fixed_bytes = self.fixed_bytes.saturating_add(id_string.capacity());
         self.min_seq_no = self.min_seq_no.min(seq_no.as_i64());
+        if self.order_key.is_none() {
+            self.order_key = FLUSH_ORDER.with(std::cell::Cell::get);
+        }
         self.primary_ids.push((id_string, id_entry));
         bytes_delta += size_of::<(String, IdEntry)>() + id_len;
         if let Some(flags) = self.nested_parent_flags.as_mut() {
@@ -2228,4 +2245,24 @@ mod tests {
         assert_eq!(b.term_dict().positions_for_term_doc("z", 0)[0].0, 8);
         assert!(b.to_field_info().norms);
     }
+}
+
+thread_local! {
+    static FLUSH_ORDER: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+static FLUSH_ORDER_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A tick for a bulk request that runs in several chunks; later requests get higher ticks.
+#[must_use]
+pub fn next_flush_order_tick() -> u64 {
+    FLUSH_ORDER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` so that the buffers it fills sort as chunk `chunk` of the bulk request `tick`.
+pub fn with_flush_order<R>(tick: u64, chunk: u64, f: impl FnOnce() -> R) -> R {
+    let previous = FLUSH_ORDER.with(|c| c.replace(Some((tick, chunk))));
+    let out = f();
+    FLUSH_ORDER.with(|c| c.set(previous));
+    out
 }

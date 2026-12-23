@@ -931,6 +931,13 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     self.emit_geo_point_node(full_path, existing, node_idx)?;
                     continue;
                 }
+                if matches!(
+                    existing.field_type,
+                    FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+                ) {
+                    self.emit_shape_node(full_path, existing, node_idx)?;
+                    continue;
+                }
                 if existing.field_type == FieldType::KnnVector
                     && matches!(node, SaxNode::Array { .. })
                 {
@@ -1035,21 +1042,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             FieldType::RankFeatures | FieldType::SparseVector => {
                                 self.validate_and_emit_sparse_object(full_path, existing, head)?;
                             }
-                            FieldType::GeoShape => {
-                                // The shape is kept as GeoJSON text for the shape index.
-                                if existing.indexed || existing.doc_values {
-                                    let mut json = String::new();
-                                    self.node_json(SaxNode::Object { head }, &mut json, 0);
-                                    self.record_emitted(
-                                        full_path,
-                                        MappedValue::Keyword(Cow::Owned(json)),
-                                    );
-                                }
+                            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint => {
+                                let mut json = String::new();
+                                self.node_json(SaxNode::Object { head }, &mut json, 0);
+                                self.emit_shape_text(full_path, existing, &json)?;
                             }
-                            FieldType::XyPoint
-                            | FieldType::XyShape
-                            | FieldType::Percolator
-                            | FieldType::Join => {
+                            FieldType::Percolator | FieldType::Join => {
                                 if existing.indexed || existing.doc_values {
                                     self.record_emitted(
                                         full_path,
@@ -2012,10 +2010,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 Ok(Some(MappedValue::Keyword(s)))
             }
-            FieldType::XyPoint
-            | FieldType::GeoShape
-            | FieldType::XyShape
-            | FieldType::KnnVector
+            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint => {
+                let s = self.scalar_as_cow(node);
+                let SaxNode::Str(_) = node else {
+                    return fail_or_skip(format!(
+                        "failed to parse field [{full_path}] of type [{}]",
+                        field.field_type
+                    ));
+                };
+                self.shape_value(full_path, field, s.as_ref(), ignored)
+            }
+            FieldType::KnnVector
             | FieldType::SparseVector
             | FieldType::RankFeatures
             | FieldType::Derived
@@ -2362,6 +2367,124 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             ));
         }
         Ok(())
+    }
+
+    /// Reads one node of a shape field; arrays hold several values.
+    fn emit_shape_node(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        node_idx: u32,
+    ) -> QuorixResult<()> {
+        let node = self.scratch.nodes[node_idx as usize];
+        match node {
+            SaxNode::Null => Ok(()),
+            SaxNode::Array { head, .. } => {
+                if field.field_type == FieldType::XyPoint {
+                    let mut items = Vec::new();
+                    let mut cursor = head;
+                    while cursor != NONE_IDX {
+                        let item = self.scratch.arr_items[cursor as usize];
+                        items.push(item.value);
+                        cursor = item.next;
+                    }
+                    let numbers: Vec<Option<f64>> =
+                        items.iter().map(|&i| self.node_as_f64(i)).collect();
+                    if (2..=3).contains(&numbers.len()) && numbers.iter().all(Option::is_some) {
+                        let text = format!("{},{}", numbers[0].unwrap_or(0.0), numbers[1].unwrap_or(0.0));
+                        return self.emit_shape_text(full_path, field, &text);
+                    }
+                    for item in items {
+                        self.emit_shape_node(full_path, field, item)?;
+                    }
+                    return Ok(());
+                }
+                let mut cursor = head;
+                let mut count = 0usize;
+                while cursor != NONE_IDX {
+                    let item = self.scratch.arr_items[cursor as usize];
+                    cursor = item.next;
+                    count += 1;
+                    if count == 2 && field.field_type != FieldType::XyPoint {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "DocValuesField \"{full_path}\" appears more than once in this document (only one value is allowed per field)"
+                            ),
+                        });
+                    }
+                    self.emit_shape_node(full_path, field, item.value)?;
+                }
+                Ok(())
+            }
+            SaxNode::Object { head } => {
+                let mut json = String::new();
+                self.node_json(SaxNode::Object { head }, &mut json, 0);
+                self.emit_shape_text(full_path, field, &json)
+            }
+            SaxNode::Str(span) => {
+                let text = self.scratch.resolve_str(span, self.raw_str).to_owned();
+                self.emit_shape_text(full_path, field, &text)
+            }
+            _ => self.emit_shape_text(full_path, field, "\u{0}"),
+        }
+    }
+
+    fn emit_shape_text(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        text: &str,
+    ) -> QuorixResult<()> {
+        let mut ignored = false;
+        if let Some(value) = self.shape_value(full_path, field, text, &mut ignored)? {
+            self.record_emitted(full_path, value);
+        } else if ignored {
+            self.record_ignored(full_path);
+        }
+        Ok(())
+    }
+
+    fn shape_value(
+        &self,
+        full_path: &str,
+        field: &FieldMapping,
+        text: &str,
+        ignored: &mut bool,
+    ) -> QuorixResult<Option<MappedValue<'r>>> {
+        let cartesian = field.field_type != FieldType::GeoShape;
+        let result = if field.field_type == FieldType::XyPoint {
+            crate::mapping::shape_field::xy_point_text(
+                text,
+                crate::mapping::schema::field_ignore_z(field),
+            )
+            .map(Some)
+            .ok_or_else(|| "expected a point as x,y or POINT (x y)".to_owned())
+        } else {
+            crate::mapping::shape_field::canonical_shape(text, field, cartesian)
+        };
+        match result {
+            Ok(value) => Ok(value.map(|v| MappedValue::Keyword(Cow::Owned(v)))),
+            Err(cause) => {
+                if field
+                    .ignore_malformed
+                    .unwrap_or(self.settings.ignore_malformed)
+                {
+                    *ignored = true;
+                    return Ok(None);
+                }
+                Err(QuorixError::MapperParsing {
+                    reason: format!(
+                        "failed to parse field [{full_path}] of type [{}]",
+                        field.field_type
+                    ),
+                    index: Some(self.index_name.to_owned()),
+                    caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                        "parse_exception",
+                        cause,
+                    ))),
+                })
+            }
+        }
     }
 
     fn emit_geo_point_node(

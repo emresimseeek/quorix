@@ -69,6 +69,35 @@ pub const TERM_VECTOR_VALUES: [&str; 7] = [
     "with_positions_payloads",
     "with_positions_offsets_payloads",
 ];
+/// Reserved meta key for the `orientation` of a shape field (`LEFT` or `RIGHT`).
+pub const FIELD_META_ORIENTATION: &str = "__quorix_orientation";
+/// Reserved meta key for `ignore_z_value` of a shape or point field.
+pub const FIELD_META_DOC_VALUES_OFF: &str = "__quorix_doc_values_off";
+/// Reserved meta key for `ignore_z_value` of a shape or point field.
+pub const FIELD_META_IGNORE_Z: &str = "__quorix_ignore_z_value";
+/// Reserved meta key for the legacy `strategy` of a `geo_shape`.
+pub const FIELD_META_SHAPE_STRATEGY: &str = "__quorix_shape_strategy";
+/// Reserved meta key for the legacy `precision` of a `geo_shape`.
+pub const FIELD_META_SHAPE_PRECISION: &str = "__quorix_shape_precision";
+/// Reserved meta key for the legacy `points_only` of a `geo_shape`.
+pub const FIELD_META_SHAPE_POINTS_ONLY: &str = "__quorix_shape_points_only";
+
+fn meta_str<'a>(field: &'a FieldMapping, key: &str) -> Option<&'a str> {
+    field.meta.as_ref().and_then(|m| m.get(key)).map(String::as_str)
+}
+
+/// Whether the shapes of `field` are right-handed (the default) rather than left-handed.
+#[must_use]
+pub fn field_right_handed(field: &FieldMapping) -> bool {
+    meta_str(field, FIELD_META_ORIENTATION) != Some("LEFT")
+}
+
+/// Whether `field` ignores a third coordinate (the default) rather than refusing it.
+#[must_use]
+pub fn field_ignore_z(field: &FieldMapping) -> bool {
+    meta_str(field, FIELD_META_IGNORE_Z) != Some("false")
+}
+
 /// Reserved meta key for `search_analyzer`.
 pub const FIELD_META_SEARCH_ANALYZER: &str = "__quorix_search_analyzer";
 /// Reserved meta key for `search_quote_analyzer`.
@@ -522,10 +551,18 @@ enum RenderedNullValue<'a> {
     UInt(u64),
     Float(f64),
     Bool(bool),
+    Point { x: f64, y: f64 },
 }
 
 fn render_null_value(field: &FieldMapping) -> Option<RenderedNullValue<'_>> {
     let text = field.null_value.as_deref()?;
+    if field.field_type == FieldType::XyPoint
+        && let Some(pair) = super::shape_field::xy_point_text(text, true)
+        && let Some((x, y)) = pair.split_once(',')
+        && let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>())
+    {
+        return Some(RenderedNullValue::Point { x, y });
+    }
     let sent_as = field
         .meta
         .as_ref()
@@ -703,6 +740,18 @@ struct RawFieldDef {
     coerce: Option<bool>,
     #[serde(default)]
     ignore_malformed: Option<bool>,
+    #[serde(default)]
+    orientation: Option<String>,
+    #[serde(default)]
+    ignore_z_value: Option<bool>,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    tree: Option<String>,
+    #[serde(default)]
+    precision: Option<String>,
+    #[serde(default)]
+    points_only: Option<bool>,
     #[serde(default)]
     scaling_factor: Option<f64>,
     #[serde(default)]
@@ -917,6 +966,16 @@ struct RenderedFieldDef<'a> {
     coerce: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ignore_malformed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orientation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignore_z_value: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precision: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strategy: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    points_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scaling_factor: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1387,6 +1446,11 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             search_quote_analyzer: None,
             coerce: None,
             ignore_malformed: None,
+            orientation: None,
+            ignore_z_value: None,
+            strategy: None,
+            precision: None,
+            points_only: None,
             scaling_factor: None,
             positive_score_impact: None,
             value: None,
@@ -1490,8 +1554,17 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         include_in_root: false,
         dynamic: None,
         enabled: None,
-        index: (default_indexed && !field.indexed).then_some(false),
+        index: (default_indexed
+            && !field.indexed
+            && !matches!(
+                field.field_type,
+                FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+            ))
+        .then_some(false),
         doc_values: match field.field_type {
+            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint => {
+                meta_str(field, FIELD_META_DOC_VALUES_OFF).map(|_| false)
+            }
             FieldType::SearchAsYouType => Some(false),
             FieldType::Wildcard => Some(field.doc_values),
             _ => (default_dv && !field.doc_values).then_some(false),
@@ -1512,6 +1585,11 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         search_quote_analyzer: field_search_quote_analyzer(field),
         coerce: field.coerce,
         ignore_malformed: field.ignore_malformed,
+        orientation: meta_str(field, FIELD_META_ORIENTATION),
+        ignore_z_value: meta_str(field, FIELD_META_IGNORE_Z).map(|v| v == "true"),
+        strategy: meta_str(field, FIELD_META_SHAPE_STRATEGY),
+        precision: meta_str(field, FIELD_META_SHAPE_PRECISION),
+        points_only: meta_str(field, FIELD_META_SHAPE_POINTS_ONLY).map(|v| v == "true"),
         scaling_factor: field.scaling_factor,
         positive_score_impact: (field.field_type == FieldType::RankFeature
             && !field_positive_score_impact(field))
@@ -1897,6 +1975,12 @@ fn build_field_mapping(
             ));
         }
         field.doc_values = doc_values;
+        if matches!(
+            field.field_type,
+            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+        ) {
+            set_meta_value(&mut field, FIELD_META_DOC_VALUES_OFF, (!doc_values).then_some("true"));
+        }
     }
 
     if let Some(stored) = raw.store {
@@ -2071,6 +2155,32 @@ fn build_field_mapping(
     if let Some(ignore_malformed) = raw.ignore_malformed {
         field.ignore_malformed = Some(ignore_malformed);
     }
+    if matches!(
+        field_type,
+        FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint | FieldType::GeoPoint
+    ) {
+        let orientation = raw.orientation.as_deref().map(|o| {
+            if matches!(o.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise") { "LEFT" } else { "RIGHT" }
+        });
+        set_meta_value(&mut field, FIELD_META_ORIENTATION, orientation);
+        set_meta_value(
+            &mut field,
+            FIELD_META_IGNORE_Z,
+            raw.ignore_z_value.map(|b| if b { "true" } else { "false" }),
+        );
+        let legacy = raw.strategy.is_some()
+            || raw.tree.is_some()
+            || raw.precision.is_some()
+            || raw.points_only.is_some();
+        set_meta_value(&mut field, FIELD_META_SHAPE_STRATEGY, legacy.then_some("recursive"));
+        let precision = raw.precision.as_deref().map(legacy_precision);
+        set_meta_value(&mut field, FIELD_META_SHAPE_PRECISION, precision.as_deref());
+        set_meta_value(
+            &mut field,
+            FIELD_META_SHAPE_POINTS_ONLY,
+            raw.points_only.map(|b| if b { "true" } else { "false" }),
+        );
+    }
     if let Some(scaling_factor) = raw.scaling_factor {
         if let Some(ex) = existing
             && let Some(ex_sf) = ex.scaling_factor
@@ -2234,7 +2344,12 @@ fn unknown_parameter_error(
     let key = text.strip_prefix("unknown field `")?.split('`').next()?;
     let root: serde_json::Value = serde_json::from_slice(json).ok()?;
     let (name, kind, value) = find(&root, key, "")?;
-    let reason = if kind == "flat_object" {
+    let reason = if matches!(kind.as_str(), "geo_shape" | "xy_shape" | "xy_point") {
+        let shown = value.trim_matches('"');
+        format!(
+            "Failed to parse mapping [_doc]: Mapping definition for [{name}] has unsupported parameters:  [{key} : {shown}]"
+        )
+    } else if kind == "flat_object" {
         let shown = value.trim_matches('"');
         format!("Mapping definition for [{name}] has unsupported parameters:  [{key} : {shown}]")
     } else {
@@ -2851,6 +2966,75 @@ fn validate_field_parameters(
         }
     }
 
+    let shape_family = matches!(
+        field_type,
+        FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+    );
+    for (given, name, allowed) in [
+        (
+            raw.null_value.is_some(),
+            "null_value",
+            !matches!(field_type, FieldType::GeoShape | FieldType::XyShape),
+        ),
+        (
+            raw.coerce.is_some(),
+            "coerce",
+            field_type != FieldType::XyPoint,
+        ),
+        (
+            raw.orientation.is_some(),
+            "orientation",
+            matches!(field_type, FieldType::GeoShape | FieldType::XyShape),
+        ),
+        (
+            raw.strategy.is_some() || raw.tree.is_some() || raw.precision.is_some() || raw.points_only.is_some(),
+            "strategy",
+            field_type == FieldType::GeoShape,
+        ),
+        (
+            raw.ignore_z_value.is_some(),
+            "ignore_z_value",
+            matches!(
+                field_type,
+                FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint | FieldType::GeoPoint
+            ),
+        ),
+    ] {
+        if given && !allowed {
+            let leaf = full_path.rsplit('.').next().unwrap_or(full_path);
+            if shape_family {
+                let shown = match name {
+                    "orientation" => raw.orientation.clone().unwrap_or_default(),
+                    "null_value" => raw.null_value.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
+                    "coerce" => raw.coerce.map(|b| b.to_string()).unwrap_or_default(),
+                    "ignore_z_value" => raw.ignore_z_value.map(|b| b.to_string()).unwrap_or_default(),
+                    _ => raw.strategy.clone().unwrap_or_default(),
+                };
+                return Err(mapper_err(
+                    index_name,
+                    format!(
+                        "Failed to parse mapping [_doc]: Mapping definition for [{leaf}] has unsupported parameters:  [{name} : {shown}]"
+                    ),
+                ));
+            }
+            return Err(mapper_err(
+                index_name,
+                format!("unknown parameter [{name}] on mapper [{leaf}] of type [{field_type}]"),
+            ));
+        }
+    }
+    if let Some(o) = raw.orientation.as_deref()
+        && !matches!(
+            o.to_ascii_lowercase().as_str(),
+            "right" | "counterclockwise" | "ccw" | "left" | "clockwise" | "cw"
+        )
+    {
+        return Err(mapper_err(
+            index_name,
+            format!("Failed to parse mapping [_doc]: Unknown orientation [{o}]"),
+        ));
+    }
+
     if raw.coerce.is_some()
         && !matches!(
             field_type,
@@ -2864,6 +3048,8 @@ fn validate_field_parameters(
                 | FieldType::Double
                 | FieldType::ScaledFloat
                 | FieldType::Boolean
+                | FieldType::GeoShape
+                | FieldType::XyShape
         )
     {
         return Err(mapper_err(
@@ -2905,6 +3091,8 @@ fn validate_field_parameters(
                 | FieldType::Binary
                 | FieldType::GeoPoint
                 | FieldType::XyPoint
+                | FieldType::GeoShape
+                | FieldType::XyShape
         )
     {
         return Err(mapper_err(
@@ -2916,6 +3104,16 @@ fn validate_field_parameters(
     }
 
     Ok(())
+}
+
+/// A legacy `precision` like `1m`, shown with a decimal part like OpenSearch (`1.0m`).
+fn legacy_precision(raw: &str) -> String {
+    let split = raw.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(raw.len());
+    let (num, unit) = raw.split_at(split);
+    match num.trim().parse::<f64>() {
+        Ok(v) => format!("{v:?}{unit}"),
+        Err(_) => raw.to_owned(),
+    }
 }
 
 fn parse_knn_vector_config(

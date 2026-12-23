@@ -481,9 +481,8 @@ impl<'de> QueryParser<'de> {
             "geo_bounding_box" => self.parse_geo_bounding_box(depth + 1)?,
             "geo_distance" => self.parse_geo_distance(depth + 1)?,
             "geo_polygon" => self.parse_geo_polygon(depth + 1)?,
-            "geo_grid" => self.parse_geo_grid(depth + 1)?,
             "geo_shape" => self.parse_geo_shape(depth + 1, false)?,
-            "shape" => self.parse_geo_shape(depth + 1, true)?,
+            "xy_shape" => self.parse_geo_shape(depth + 1, true)?,
             "span_term" => self.parse_span_root("span_term", depth + 1)?,
             "span_near" => self.parse_span_root("span_near", depth + 1)?,
             "span_or" => self.parse_span_root("span_or", depth + 1)?,
@@ -6591,99 +6590,11 @@ impl<'de> QueryParser<'de> {
         }))
     }
 
-    fn parse_geo_grid(&mut self, depth: usize) -> QuorixResult<Query> {
-        self.check_depth(depth)?;
-        self.expect_byte(b'{', "`{` starting geo_grid body")?;
-        let mut field: Option<String> = None;
-        let mut grid: Option<crate::geo::GeoGridKind> = None;
-        let mut boost = 1.0_f32;
-        let mut ignore_unmapped = false;
-        let mut first = true;
-
-        loop {
-            match self.peek_ws() {
-                Some(b'}') => {
-                    self.parser.read.eat(1);
-                    break;
-                }
-                Some(b',') if !first => {
-                    self.parser.read.eat(1);
-                }
-                Some(b'"') if first => {}
-                _ => return Err(self.error("expected geo_grid key or `}`")),
-            }
-            first = false;
-            let key = self.read_string()?;
-            self.expect_colon()?;
-            match key.as_str() {
-                "boost" => boost = self.parse_boost_value()?,
-                "ignore_unmapped" => {
-                    ignore_unmapped = self.parse_bool_literal("ignore_unmapped")?;
-                }
-                "_name" => {
-                    self.skip_json_value(depth + 1)?;
-                }
-                other => {
-                    if field.is_some() {
-                        return Err(self.error(format!(
-                            "geo_grid supports only a single field, got [{other}]"
-                        )));
-                    }
-                    field = Some(other.to_owned());
-                    self.expect_byte(b'{', "`{` starting geo_grid field object")?;
-                    let mut inner_first = true;
-                    loop {
-                        match self.peek_ws() {
-                            Some(b'}') => {
-                                self.parser.read.eat(1);
-                                break;
-                            }
-                            Some(b',') if !inner_first => {
-                                self.parser.read.eat(1);
-                            }
-                            Some(b'"') if inner_first => {}
-                            _ => return Err(self.error("expected geohash/geotile/geohex or `}`")),
-                        }
-                        inner_first = false;
-                        let gk = self.read_string()?;
-                        self.expect_colon()?;
-                        match gk.as_str() {
-                            "geohash" => {
-                                let s = self.read_string()?;
-                                grid = Some(crate::geo::GeoGridKind::Geohash(s));
-                            }
-                            "geotile" => {
-                                let s = self.read_string()?;
-                                grid = Some(crate::geo::GeoGridKind::parse_geotile(&s)?);
-                            }
-                            "geohex" => {
-                                let s = self.read_string()?;
-                                grid = Some(crate::geo::GeoGridKind::Geohex(s));
-                            }
-                            _ => self.skip_json_value(depth + 2)?,
-                        }
-                    }
-                }
-            }
-        }
-
-        let field = field.ok_or_else(|| self.error("geo_grid requires a field"))?;
-        let grid = grid.ok_or_else(|| {
-            self.error("geo_grid requires one of [geohash], [geotile], or [geohex]")
-        })?;
-        Ok(Query::GeoGrid(crate::geo::GeoGridQuery {
-            field,
-            grid,
-            boost,
-            ignore_unmapped,
-        }))
-    }
-
     fn parse_geo_shape(&mut self, depth: usize, is_xy: bool) -> QuorixResult<Query> {
         self.check_depth(depth)?;
         self.expect_byte(b'{', "`{` starting shape query body")?;
         let mut field: Option<String> = None;
-        let mut shape: Option<quorix_index::Geometry> = None;
+        let mut shape: Option<quorix_index::lucene_shape::ShapeSpec> = None;
         let mut relation = crate::geo::SpatialRelation::Intersects;
         let mut boost = 1.0_f32;
         let mut ignore_unmapped = false;
@@ -6739,31 +6650,61 @@ impl<'de> QueryParser<'de> {
                         match sk.as_str() {
                             "relation" => {
                                 let s = self.read_string()?;
-                                relation = crate::geo::SpatialRelation::parse(&s)?;
+                                relation = crate::geo::SpatialRelation::parse(&s).map_err(|_| {
+                                    QuorixError::Parsing {
+                                        reason: format!("Unknown shape operation [{s} ]"),
+                                        line: None,
+                                        col: None,
+                                        caused_by: None,
+                                    }
+                                })?;
                             }
-                            "shape" => match self.peek_ws() {
-                                Some(b'"') => {
-                                    let wkt = self.read_string()?;
-                                    shape = Some(quorix_index::parse_wkt(&wkt).map_err(|e| {
-                                        self.error_at_prev(format!("invalid WKT shape: {e}"))
-                                    })?);
+                            "shape" => {
+                                let text = match self.peek_ws() {
+                                    Some(b'"') => self.read_string()?,
+                                    Some(b'{') => self.capture_raw_json_str(depth + 2)?.to_owned(),
+                                    _ => {
+                                        return Err(self.error(
+                                            "expected GeoJSON object or WKT string for [shape]",
+                                        ));
+                                    }
+                                };
+                                let parts =
+                                    match quorix_index::lucene_shape::parse_query_shape(&text, is_xy) {
+                                        Ok(parts) => parts,
+                                        Err(e) if e.starts_with("invalid latitude")
+                                            || e.starts_with("invalid longitude") =>
+                                        {
+                                            shape = Some(quorix_index::lucene_shape::ShapeSpec::invalid(e));
+                                            continue;
+                                        }
+                                        Err(e) => return Err(shape_query_error(e)),
+                                    };
+                                if parts.is_empty() {
+                                    return Err(QuorixError::IllegalArgument {
+                                        reason: "either shape or indexedShapeId is required"
+                                            .to_owned(),
+                                    });
                                 }
-                                Some(b'{') => {
-                                    let raw = self.capture_raw_json_str(depth + 2)?;
+                                shape = Some(quorix_index::lucene_shape::ShapeSpec::of(parts));
+                            }
+                            "indexed_shape" => {
+                                let raw = self.capture_raw_json_str(depth + 2)?;
+                                let lookup = quorix_index::lucene_shape::parse_lookup(raw)
+                                    .map_err(|e| self.error_at_prev(e))?;
+                                if shape.is_none() {
                                     shape =
-                                        Some(quorix_index::parse_geojson(raw).map_err(|e| {
-                                            self.error_at_prev(format!(
-                                                "invalid GeoJSON shape: {e}"
-                                            ))
-                                        })?);
+                                        Some(quorix_index::lucene_shape::ShapeSpec::lookup(lookup));
                                 }
-                                _ => {
-                                    return Err(self.error(
-                                        "expected GeoJSON object or WKT string for [shape]",
-                                    ));
-                                }
-                            },
-                            _ => self.skip_json_value(depth + 2)?,
+                            }
+                            other => {
+                                return Err(QuorixError::Parsing {
+                                    reason: format!("query does not support [{other}]"),
+                                    line: None,
+                                    col: None,
+                                    caused_by: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -6771,7 +6712,11 @@ impl<'de> QueryParser<'de> {
         }
 
         let field = field.ok_or_else(|| self.error("shape query requires a field"))?;
-        let shape = shape.ok_or_else(|| self.error("shape query requires [shape]"))?;
+        let shape = shape.ok_or_else(|| {
+            QuorixError::IllegalArgument {
+                reason: "either shape or indexedShapeId is required".to_owned(),
+            }
+        })?;
         if is_xy {
             Ok(Query::XyShape(crate::geo::XyShapeQuery {
                 field,
@@ -6792,6 +6737,29 @@ impl<'de> QueryParser<'de> {
     }
 }
 
+/// Maps a failed query shape to the error OpenSearch gives for it.
+fn shape_query_error(reason: String) -> QuorixError {
+    if reason.starts_with("invalid latitude") || reason.starts_with("invalid longitude") {
+        QuorixError::query_creation_failed(QuorixError::IllegalArgument { reason })
+    } else if reason.starts_with("For input string") {
+        QuorixError::Typed {
+            status: 400,
+            error_type: "number_format_exception".to_owned(),
+            reason,
+            caused_by: None,
+        }
+    } else if reason.starts_with("unknown geo_shape") || reason.contains("either shape") {
+        QuorixError::IllegalArgument { reason }
+    } else {
+        QuorixError::Typed {
+            status: 400,
+            error_type: "parse_exception".to_owned(),
+            reason,
+            caused_by: None,
+        }
+    }
+}
+
 /// Names of the queries the parser reads, for the hint on an unknown one.
 const QUERY_NAMES: &[&str] = &[
     "bool",
@@ -6806,7 +6774,6 @@ const QUERY_NAMES: &[&str] = &[
     "fuzzy",
     "geo_bounding_box",
     "geo_distance",
-    "geo_grid",
     "geo_polygon",
     "geo_shape",
     "has_child",
@@ -6836,7 +6803,7 @@ const QUERY_NAMES: &[&str] = &[
     "regexp",
     "script",
     "script_score",
-    "shape",
+    "xy_shape",
     "simple_query_string",
     "span_containing",
     "span_field_masking",

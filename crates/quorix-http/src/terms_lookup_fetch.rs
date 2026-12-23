@@ -70,9 +70,14 @@ impl SingleNodeEngine {
         if !quorix_query::terms_lookup::contains_terms_lookup(query) {
             return Ok(query.clone());
         }
-        quorix_query::terms_lookup::resolve_terms_lookups(query, &mut |lookup| {
-            self.fetch_lookup_values(lookup, sec)
-        })
+        let mut shapes = |lookup: &quorix_index::lucene_shape::ShapeLookup, cartesian: bool| {
+            self.fetch_indexed_shape(lookup, cartesian, sec)
+        };
+        quorix_query::terms_lookup::resolve_lookups(
+            query,
+            &mut |lookup| self.fetch_lookup_values(lookup, sec),
+            &mut shapes,
+        )
     }
 
     pub(crate) fn fetch_lookup_values(
@@ -130,5 +135,55 @@ impl SingleNodeEngine {
             )));
         }
         Ok(values)
+    }
+}
+
+impl SingleNodeEngine {
+    /// The parts of the shape a query refers to in a document of another index.
+    pub(crate) fn fetch_indexed_shape(
+        &self,
+        lookup: &quorix_index::lucene_shape::ShapeLookup,
+        cartesian: bool,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<quorix_index::lucene_shape::Part>> {
+        let Some(doc) = self.get_doc_with_security(&lookup.index, &lookup.id, true, false, sec)?
+        else {
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!("Shape with ID [{}] not found", lookup.id),
+                caused_by: None,
+            });
+        };
+        let path = lookup.path.as_deref().unwrap_or("shape");
+        let missing = || QuorixError::Typed {
+            status: 500,
+            error_type: "illegal_state_exception".to_owned(),
+            caused_by: None,
+            reason: format!(
+                "Shape with name [{}] found but missing {path} field",
+                lookup.id
+            ),
+        };
+        let source: Value = serde_json::from_slice(&doc.source).map_err(|_| missing())?;
+        let mut node = &source;
+        for step in path.split('.') {
+            node = node.get(step).ok_or_else(missing)?;
+        }
+        let items: Vec<&Value> = match node {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let mut parts = Vec::new();
+        for item in items {
+            let text = match item {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            parts.extend(
+                quorix_index::lucene_shape::parse_query_shape(&text, cartesian).map_err(illegal)?,
+            );
+        }
+        Ok(parts)
     }
 }

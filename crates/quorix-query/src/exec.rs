@@ -4229,13 +4229,16 @@ fn eval_query_window(
         Query::GeoShape(q) => {
             crate::geo::eval_geo_shape_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
             out_mask.and_assign(active_mask);
-            // OpenSearch 3.10.1 / Lucene 10 `geo_shape` (`ShapeQuery`) scores 0.0.
+            // The shape queries score 0.0 until a boost is given.
+            if needs_score && q.boost != 0.0 && q.boost != 1.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
             Ok(())
         }
         Query::XyShape(q) => {
             crate::geo::eval_xy_shape_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
             out_mask.and_assign(active_mask);
-            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+            if needs_score && q.boost != 0.0 && q.boost != 1.0 && !out_mask.is_empty() {
                 out_scores.add_assign_const_masked(out_mask, q.boost);
             }
             Ok(())
