@@ -3,7 +3,7 @@
 use quorix_cli::{QuorixNode, http_request};
 
 use super::cluster_support::{
-    Ports, TempDir, addr, config, formed, free_port, ports_of, seed_of, start_cluster, stop,
+    Ports, TempDir, addr, config, formed, ports_of, reserved_port, seed_of, start_cluster, stop,
     wait_for,
 };
 
@@ -70,8 +70,8 @@ async fn nodes_may_start_in_any_order() {
     let dir = TempDir::new("order");
     // c and b start first with a seed that does not answer yet; a comes last.
     let a_ports = Ports {
-        control: free_port(),
-        data: free_port(),
+        control: reserved_port(),
+        data: reserved_port(),
     };
     let seed = format!("127.0.0.1:{}", a_ports.control);
     let c = QuorixNode::start(config("c", &dir, vec![seed.clone()], Ports::default()))

@@ -43,7 +43,8 @@ impl Drop for TempDir {
     }
 }
 
-/// Fixed ports of a node, so that a restarted node comes back on its addresses.
+/// Fixed ports of a node, so that a restarted node comes back on its addresses. A port of 0 is
+/// replaced by a [`reserved_port`].
 #[derive(Clone, Copy, Default)]
 pub struct Ports {
     pub control: u16,
@@ -74,12 +75,13 @@ pub fn config_with(
     roles: &[&str],
     secure: bool,
 ) -> NodeConfig {
+    let fixed = |port: u16| if port == 0 { reserved_port() } else { port };
     let mut config = NodeConfig {
         cluster_name: "test-cluster".to_owned(),
         node_name: name.to_owned(),
         http_port: 0,
-        transport_port: ports.data,
-        transport_control_port: ports.control,
+        transport_port: fixed(ports.data),
+        transport_control_port: fixed(ports.control),
         path_data: vec![dir.0.join(name)],
         // One directory for the snapshots of all nodes, as a shared file system.
         path_repo: Some(dir.0.join("repos")),
@@ -207,12 +209,31 @@ pub fn addr(node: &QuorixNode) -> SocketAddr {
     node.local_addr()
 }
 
-pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
+/// A port that stays with this process until it ends, also while no node listens on it. It lies
+/// below the range from which systems take the ports of outgoing connections, and a locked file
+/// keeps the other test processes away, so a node can stop and come back on it.
+pub fn reserved_port() -> u16 {
+    static HELD: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+    let dir = std::env::temp_dir().join("quorix-test-ports");
+    std::fs::create_dir_all(&dir).expect("create the directory of the port locks");
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    for port in 20_000..27_000 {
+        let lock = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join(port.to_string()))
+            .expect("open the lock of a port");
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
+        if free {
+            held.push(lock);
+            return port;
+        }
+    }
+    panic!("no free port between 20000 and 27000");
 }
 
 // ---- the layer between the nodes -------------------------------------------------------------
