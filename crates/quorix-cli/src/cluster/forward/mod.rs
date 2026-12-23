@@ -409,6 +409,7 @@ impl ForwardingHandler {
         let deadline = Instant::now() + READ_WAIT;
         let request = node_request(&ctx, Self::call_timeout(deadline));
         let me = self.me().clone();
+        let core = Arc::clone(&self.core);
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
         let outcome = self
             .dispatch(&request, deadline, true, move |state, tried| {
@@ -416,13 +417,19 @@ impl ForwardingHandler {
                 if copies.is_empty() {
                     return Choice::Node(me.clone());
                 }
+                // A node that has not caught up with the cluster yet may hold an old copy that
+                // its old state still calls in sync; others go first.
+                let mut skip = tried.to_vec();
+                if !core.is_caught_up() {
+                    skip.push(me.clone());
+                }
                 let node = read_node(
                     &me,
                     &copies,
                     &state.data_order,
                     rotate,
                     |n| is_present(state, n),
-                    tried,
+                    &skip,
                 );
                 // No node holds every named index: this node's engine decides what to do.
                 Choice::Node(node.unwrap_or_else(|| me.clone()))

@@ -348,6 +348,17 @@ impl ClusterCore {
         self.raft.raft().metrics().borrow_watched().clone()
     }
 
+    /// `true` when this node has heard from a leader and applied everything it knows to be
+    /// committed. A node that just restarted is not caught up: its state, and so its idea of
+    /// which copies are in sync, may be old.
+    #[must_use]
+    pub fn is_caught_up(&self) -> bool {
+        let metrics = self.metrics();
+        metrics.current_leader.is_some()
+            && metrics.last_applied.as_ref().map(|id| id.index)
+                >= metrics.committed.as_ref().map(|id| id.index)
+    }
+
     /// Raft id of the leader, when known.
     #[must_use]
     pub fn leader_raft_id(&self) -> Option<u64> {
