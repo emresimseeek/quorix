@@ -51,7 +51,18 @@ pub struct Ports {
 }
 
 pub fn config(name: &str, dir: &TempDir, seeds: Vec<String>, ports: Ports) -> NodeConfig {
-    NodeConfig {
+    config_with_roles(name, dir, seeds, ports, &[])
+}
+
+/// Like [`config`]; a non-empty `roles` replaces the default node roles.
+pub fn config_with_roles(
+    name: &str,
+    dir: &TempDir,
+    seeds: Vec<String>,
+    ports: Ports,
+    roles: &[&str],
+) -> NodeConfig {
+    let mut config = NodeConfig {
         cluster_name: "test-cluster".to_owned(),
         node_name: name.to_owned(),
         http_port: 0,
@@ -69,7 +80,11 @@ pub fn config(name: &str, dir: &TempDir, seeds: Vec<String>, ports: Ports) -> No
         },
         node_left_delay: Duration::from_secs(600),
         ..NodeConfig::default()
+    };
+    if !roles.is_empty() {
+        config.node_roles = roles.iter().map(|role| (*role).to_owned()).collect();
     }
+    config
 }
 
 /// Waits until `check` holds; gives up after [`WAIT`] (a hang guard, never part of a result).
@@ -108,9 +123,23 @@ pub fn formed(node: &QuorixNode, count: usize) -> bool {
 }
 
 pub async fn start_cluster(dir: &TempDir) -> (QuorixNode, QuorixNode, QuorixNode) {
-    let a = QuorixNode::start(config("a", dir, Vec::new(), Ports::default()))
-        .await
-        .expect("start a");
+    start_cluster_with_roles(dir, &[]).await
+}
+
+/// Starts three nodes; node `a` gets `a_roles` when it is not empty.
+pub async fn start_cluster_with_roles(
+    dir: &TempDir,
+    a_roles: &[&str],
+) -> (QuorixNode, QuorixNode, QuorixNode) {
+    let a = QuorixNode::start(config_with_roles(
+        "a",
+        dir,
+        Vec::new(),
+        Ports::default(),
+        a_roles,
+    ))
+    .await
+    .expect("start a");
     let seed = seed_of(&a);
     let b = QuorixNode::start(config("b", dir, vec![seed.clone()], Ports::default()))
         .await
@@ -322,6 +351,7 @@ impl CallGate for NodeGate {
 pub const NAMES: [&str; 3] = ["a", "b", "c"];
 
 struct Slot {
+    roles: Vec<&'static str>,
     ports: Ports,
     id: NodeId,
     node: Option<QuorixNode>,
@@ -337,9 +367,14 @@ pub struct Cluster {
 impl Cluster {
     /// Starts the three nodes and waits until each one sees all of them and a leader.
     pub async fn start(label: &str) -> Self {
+        Self::start_with_roles(label, &[]).await
+    }
+
+    /// Like [`Self::start`], with node `a` limited to `a_roles` when that is not empty.
+    pub async fn start_with_roles(label: &str, a_roles: &'static [&'static str]) -> Self {
         let dir = TempDir::new(label);
         let net = Net::new();
-        let (a, b, c) = start_cluster(&dir).await;
+        let (a, b, c) = start_cluster_with_roles(&dir, a_roles).await;
         let mut slots = BTreeMap::new();
         for (name, node) in [("a", a), ("b", b), ("c", c)] {
             let core = node.cluster_core().expect("clustered node");
@@ -352,6 +387,11 @@ impl Cluster {
             slots.insert(
                 name,
                 Slot {
+                    roles: if name == "a" {
+                        a_roles.to_vec()
+                    } else {
+                        Vec::new()
+                    },
                     ports: ports_of(&node),
                     id,
                     node: Some(node),
@@ -412,7 +452,8 @@ impl Cluster {
             .map(|other| vec![seed_of(self.node(other))])
             .unwrap_or_default();
         let ports = self.slots[name].ports;
-        let node = QuorixNode::start(config(name, &self.dir, seeds, ports))
+        let roles = self.slots[name].roles.clone();
+        let node = QuorixNode::start(config_with_roles(name, &self.dir, seeds, ports, &roles))
             .await
             .expect("restart node");
         let core = node.cluster_core().expect("clustered node");

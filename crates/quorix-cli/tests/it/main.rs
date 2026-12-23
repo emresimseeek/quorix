@@ -1,6 +1,7 @@
 //! Integration tests of `quorix-cli`: one program, one module per topic.
 
 mod cli_lifecycle;
+mod cluster_jobs;
 mod cluster_nodes;
 mod cluster_replication;
 mod cluster_safety;
