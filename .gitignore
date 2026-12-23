@@ -13,3 +13,6 @@
 .idea/
 .vscode/
 *.swp
+
+# Certificates made for docker/compose.cluster.security.yml
+/docker/certs/

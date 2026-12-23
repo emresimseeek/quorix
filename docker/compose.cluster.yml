@@ -1,0 +1,73 @@
+# Three Quorix nodes that form one cluster, reachable from this machine only.
+#
+#   docker build -f docker/Dockerfile -t quorix:1.0.0 .
+#   docker compose -f docker/compose.cluster.yml up -d --wait
+#   curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120s&pretty'
+#
+# The nodes find each other by name on the compose network and need no further steps. Their REST
+# ports are published on 127.0.0.1 as 9200, 9201 and 9202; the transport ports 9300 and 9301 stay
+# inside the network. Security is off, so do not change the published address. For a cluster with
+# login and TLS add docker/compose.cluster.security.yml (see deploy/README.md).
+#
+# A new index gets one replica, so every index has a full copy on two of the three nodes. Each
+# node is limited to 2 GiB of memory, which is also the budget it plans with.
+
+x-quorix-node: &quorix-node
+  image: ${QUORIX_IMAGE:-quorix:1.0.0}
+  restart: unless-stopped
+  mem_limit: 2g
+  stop_grace_period: 60s
+  healthcheck:
+    # Healthy once the node has found its cluster manager (see "quorix health --joined").
+    test: ["CMD", "/usr/local/bin/quorix", "health", "--joined"]
+    interval: 15s
+    timeout: 5s
+    start_period: 30s
+    retries: 3
+
+x-quorix-cluster: &quorix-cluster
+  cluster.name: quorix-cluster
+  discovery.seed_hosts: quorix-1,quorix-2,quorix-3
+  cluster.initial_cluster_manager_nodes: quorix-1,quorix-2,quorix-3
+
+services:
+  quorix-1:
+    <<: *quorix-node
+    hostname: quorix-1
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-1
+      transport.publish_host: quorix-1
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - quorix-1-data:/var/lib/quorix/data
+
+  quorix-2:
+    <<: *quorix-node
+    hostname: quorix-2
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-2
+      transport.publish_host: quorix-2
+    ports:
+      - "127.0.0.1:9201:9200"
+    volumes:
+      - quorix-2-data:/var/lib/quorix/data
+
+  quorix-3:
+    <<: *quorix-node
+    hostname: quorix-3
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-3
+      transport.publish_host: quorix-3
+    ports:
+      - "127.0.0.1:9202:9200"
+    volumes:
+      - quorix-3-data:/var/lib/quorix/data
+
+volumes:
+  quorix-1-data:
+  quorix-2-data:
+  quorix-3-data:
