@@ -13,10 +13,24 @@ data:
     http.port: {{ .Values.network.httpPort }}
     path.data:
       - /var/lib/quorix/data
+    {{- if ge (int .Values.replicaCount) 3 }}
+    transport.port: {{ .Values.cluster.transportPort }}
+    transport.control_port: {{ .Values.cluster.controlPort }}
+    discovery.seed_hosts:
+      {{- include "quorix.seedHosts" . | trim | nindent 6 }}
+    cluster.initial_cluster_manager_nodes:
+      {{- include "quorix.firstPods" . | trim | nindent 6 }}
+    {{- end }}
     {{- if .Values.security.enabled }}
     plugins.security.disabled: false
     http.tls.cert: /etc/quorix/tls/tls.crt
     http.tls.key: /etc/quorix/tls/tls.key
+    {{- if ge (int .Values.replicaCount) 3 }}
+    transport.tls.cert: /etc/quorix/transport-tls/tls.crt
+    transport.tls.key: /etc/quorix/transport-tls/tls.key
+    transport.tls.ca: /etc/quorix/transport-tls/ca.crt
+    transport.tls.server_name: {{ .Values.security.transportServerName | quote }}
+    {{- end }}
     {{- else }}
     plugins.security.disabled: true
     quorix.insecure.allow_remote: true

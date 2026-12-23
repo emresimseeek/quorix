@@ -1,0 +1,13 @@
+{{- if and (ge (int .Values.replicaCount) 3) .Values.cluster.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "quorix.fullname" . }}
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "quorix.selectorLabels" . | nindent 6 }}
+{{- end }}

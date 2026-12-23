@@ -1,10 +1,17 @@
 {{- $full := include "quorix.fullname" . -}}
 {{- $healthArgs := ternary (printf "https://127.0.0.1:%v" .Values.network.httpPort) (printf "http://127.0.0.1:%v" .Values.network.httpPort) .Values.security.enabled -}}
-{{- if and .Values.security.enabled (not .Values.security.tlsSecretName) -}}
-{{- fail "security.enabled=true requires security.tlsSecretName" -}}
+{{- include "quorix.validate" . -}}
+{{- $cluster := ge (int .Values.replicaCount) 3 -}}
+{{- $healthCmd := list "/usr/local/bin/quorix" "health" "--url" $healthArgs -}}
+{{- if .Values.security.enabled -}}
+{{- $healthCmd = append $healthCmd "--insecure" -}}
 {{- end -}}
-{{- if and .Values.security.enabled (not .Values.security.adminPasswordSecret.name) -}}
-{{- fail "security.enabled=true requires security.adminPasswordSecret.name" -}}
+{{- $readyCmd := $healthCmd -}}
+{{- if $cluster -}}
+{{- $readyCmd = append $readyCmd "--joined" -}}
+{{- if .Values.security.enabled -}}
+{{- $readyCmd = concat $readyCmd (list "--user" "admin" "--password-env" "QUORIX_INITIAL_ADMIN_PASSWORD") -}}
+{{- end -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -14,9 +21,16 @@ metadata:
     {{- include "quorix.labels" . | nindent 4 }}
 spec:
   serviceName: {{ $full }}-headless
-  replicas: 1
+  replicas: {{ int .Values.replicaCount }}
+  # All pods start together: the node that founds a cluster waits for the others, so a pod that is
+  # not ready yet must not hold back the next one.
+  podManagementPolicy: Parallel
   updateStrategy:
     type: RollingUpdate
+    {{- if $cluster }}
+    rollingUpdate:
+      partition: {{ int .Values.cluster.updatePartition }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "quorix.selectorLabels" . | nindent 6 }}
@@ -37,6 +51,25 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if and $cluster (ne .Values.cluster.podAntiAffinity "none") }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.cluster.podAntiAffinity "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: {{ .Values.cluster.topologyKey | quote }}
+              labelSelector:
+                matchLabels:
+                  {{- include "quorix.selectorLabels" . | nindent 18 }}
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: {{ .Values.cluster.topologyKey | quote }}
+                labelSelector:
+                  matchLabels:
+                    {{- include "quorix.selectorLabels" . | nindent 20 }}
+          {{- end }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -50,11 +83,21 @@ spec:
             - /etc/quorix/config/quorix.yml
             - -E
             - "node.name=$(POD_NAME)"
+            {{- if $cluster }}
+            - -E
+            - "transport.publish_host=$(POD_NAME).{{ $full }}-headless.$(POD_NAMESPACE).svc"
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- if $cluster }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- end }}
             {{- if .Values.security.enabled }}
             - name: QUORIX_INITIAL_ADMIN_PASSWORD
               valueFrom:
@@ -66,16 +109,24 @@ spec:
             - name: http
               containerPort: {{ .Values.network.httpPort }}
               protocol: TCP
+            {{- if $cluster }}
+            - name: transport
+              containerPort: {{ .Values.cluster.transportPort }}
+              protocol: TCP
+            - name: control
+              containerPort: {{ .Values.cluster.controlPort }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             exec:
-              command: ["/usr/local/bin/quorix", "health", "--url", {{ $healthArgs | quote }}{{ if .Values.security.enabled }}, "--insecure"{{ end }}]
+              command: {{ $healthCmd | toJson }}
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
             exec:
-              command: ["/usr/local/bin/quorix", "health", "--url", {{ $healthArgs | quote }}{{ if .Values.security.enabled }}, "--insecure"{{ end }}]
+              command: {{ $readyCmd | toJson }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
@@ -93,6 +144,11 @@ spec:
               mountPath: /etc/quorix/tls
               readOnly: true
             {{- end }}
+            {{- if and $cluster .Values.security.enabled }}
+            - name: transport-tls
+              mountPath: /etc/quorix/transport-tls
+              readOnly: true
+            {{- end }}
             - name: data
               mountPath: /var/lib/quorix/data
       volumes:
@@ -103,6 +159,12 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.security.tlsSecretName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if and $cluster .Values.security.enabled }}
+        - name: transport-tls
+          secret:
+            secretName: {{ .Values.security.transportTlsSecretName }}
             defaultMode: 0444
         {{- end }}
         {{- if not .Values.persistence.enabled }}
