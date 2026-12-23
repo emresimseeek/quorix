@@ -764,7 +764,7 @@ impl SignificantTextSpec {
         Self {
             field: field.into(),
             source_fields: Vec::new(),
-            filter_duplicate_text: true,
+            filter_duplicate_text: false,
             size: DEFAULT_TERMS_SIZE,
             shard_size: None,
             min_doc_count: DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT,
@@ -2383,19 +2383,10 @@ fn serialize_stat_f64<S: serde::Serializer>(
     }
 }
 
-/// Formats an optional `f64` when an aggregation `format` metadata string is configured.
-///
-/// uses canonical minimal decimal formatting (leaving full JVM `DecimalFormat` and
-/// date-format pattern compilation to later parity tickets).
+/// Formats an optional `f64` with the configured decimal `format` pattern.
 #[must_use]
 pub fn format_optional_value(value: Option<f64>, format: Option<&str>) -> Option<String> {
-    let _pattern = format?;
-    let v = value?;
-    if v.is_finite() {
-        Some(format!("{v}"))
-    } else {
-        None
-    }
+    crate::decimal_format::format_decimal(value?, format?)
 }
 
 // ================================================================================================

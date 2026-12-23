@@ -4269,6 +4269,7 @@ impl<'a> AggParser<'a> {
         self.expect_byte(b'{', "top_hits body")?;
         let mut spec = TopHitsSpec::default();
         let mut first = true;
+        let mut source_explicit = false;
         loop {
             match self.peek_ws() {
                 Some(b'}') => {
@@ -4288,7 +4289,10 @@ impl<'a> AggParser<'a> {
                 "from" => spec.from = self.read_u64_value("top_hits.from")? as usize,
                 "size" => spec.size = self.read_u64_value("top_hits.size")? as usize,
                 "sort" => spec.sort = self.parse_top_sort_array(depth + 1)?,
-                "_source" => spec.source = self.parse_top_hits_source(depth + 1)?,
+                "_source" => {
+                    source_explicit = true;
+                    spec.source = self.parse_top_hits_source(depth + 1)?;
+                }
                 "stored_fields" => {
                     spec.stored_fields = Some(self.read_string_or_string_array()?);
                 }
@@ -4326,6 +4330,10 @@ impl<'a> AggParser<'a> {
                     )));
                 }
             }
+        }
+        // `_source` is off when script fields are asked for and no filter is given.
+        if spec.script_fields.is_some() && !source_explicit {
+            spec.source = TopHitsSourceSpec::None;
         }
         Ok(spec)
     }

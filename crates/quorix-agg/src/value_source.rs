@@ -6,6 +6,7 @@
 //! reads script results and replacements exactly like a stored field, with its own sub
 //! aggregations, ordering and formatting.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jiff::tz::TimeZone;
@@ -19,7 +20,10 @@ use quorix_query::{
     SegmentDocValuesBridge, SelectionMask,
 };
 
-use crate::ast::{AggKind, AggSpec, AggTree, CompositeSourceSpec, MetricAggSpec, ValueSourceExt};
+use crate::ast::{
+    AggKind, AggResult, AggSpec, AggTree, BucketKey, CompositeSourceSpec, MetricAggSpec, TermsBucket,
+    ValueSourceExt,
+};
 use crate::field_names as names;
 use crate::traits::AggMemoryTracker;
 
@@ -847,4 +851,45 @@ fn store(
         }
     };
     built.map_err(|err| script_error(format!("value source column: {err}")))
+}
+
+/// Fills `key_as_string` of numeric term buckets from the `format` of their aggregation.
+pub(crate) fn apply_formats(tree: &AggTree, results: &mut BTreeMap<String, AggResult>) {
+    for (name, spec) in tree.iter() {
+        let Some(result) = results.get_mut(name) else {
+            continue;
+        };
+        let pattern = spec
+            .value_sources
+            .iter()
+            .find(|ext| ext.slot == 0)
+            .and_then(|ext| ext.format.as_deref());
+        match result {
+            AggResult::Terms(terms) => format_term_buckets(&mut terms.buckets, pattern, &spec.sub_aggs),
+            AggResult::RareTerms(rare) => format_term_buckets(&mut rare.buckets, pattern, &spec.sub_aggs),
+            AggResult::SignificantTerms(sig) | AggResult::SignificantText(sig) => {
+                for bucket in &mut sig.buckets {
+                    apply_formats(&spec.sub_aggs, &mut bucket.sub_aggs);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_term_buckets(buckets: &mut [TermsBucket], pattern: Option<&str>, subs: &AggTree) {
+    for bucket in buckets {
+        if let Some(pattern) = pattern {
+            let value = match bucket.key {
+                BucketKey::Integer(v) => Some(v as f64),
+                BucketKey::Unsigned(v) => Some(v as f64),
+                BucketKey::Float(v) => Some(v),
+                _ => None,
+            };
+            if let Some(text) = value.and_then(|v| crate::decimal_format::format_decimal(v, pattern)) {
+                bucket.key_as_string = Some(text);
+            }
+        }
+        apply_formats(subs, &mut bucket.sub_aggs);
+    }
 }

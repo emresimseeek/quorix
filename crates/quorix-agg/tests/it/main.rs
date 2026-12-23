@@ -13,4 +13,5 @@ mod sketches_integration;
 mod star_tree_routing;
 mod terms_10m_memory_proof;
 mod terms_kway_merge;
+mod value_sources;
 mod wide_parity_rules;

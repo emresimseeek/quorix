@@ -1455,6 +1455,7 @@ where
     // Post-reduce phase: execute parent and sibling pipeline aggregations in topological order.
     resolve_and_execute_pipelines(tree, &mut out)?;
 
+    crate::value_source::apply_formats(tree, &mut out);
     Ok(out)
 }
 

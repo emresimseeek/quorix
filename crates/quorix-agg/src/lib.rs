@@ -25,6 +25,7 @@ pub mod star_tree;
 pub mod terms;
 pub mod top_hits;
 pub mod traits;
+pub(crate) mod decimal_format;
 pub(crate) mod value_source;
 pub mod wrapper_buckets;
 
