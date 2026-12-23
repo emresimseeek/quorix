@@ -945,9 +945,51 @@ fn resolve_bucket_metric_value(
             };
             extract_metric_value(res, sub_path, path_raw)
         }
+        // `agg['key']>metric`: the bucket of `agg` with that key, then the metric inside it.
+        [BucketsPathSegment::Agg { name, sub_path }, rest @ ..]
+            if sub_path.len() == 1 && !rest.is_empty() =>
+        {
+            let Some(res) = bucket.sub_aggs.get(name) else {
+                return Ok(None);
+            };
+            let Some(views) = const_bucket_views(res) else {
+                return Err(agg_exec_err(format!(
+                    "buckets_path [{path_raw}] requires [{name}] to be a bucket aggregation"
+                )));
+            };
+            let wanted = unquote_bucket_key(&sub_path[0]);
+            match views.iter().find(|b| bucket_key_matches(&b.key, wanted)) {
+                Some(selected) => resolve_bucket_metric_value(selected, rest, path_raw),
+                None => Ok(None),
+            }
+        }
         _ => Err(agg_exec_err(format!(
             "buckets_path [{path_raw}] exceeds parent bucket depth"
         ))),
+    }
+}
+
+fn unquote_bucket_key(key: &str) -> &str {
+    let key = key.trim();
+    for quote in ['\'', '"'] {
+        if let Some(inner) = key
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    key
+}
+
+fn bucket_key_matches(key: &BucketKey, wanted: &str) -> bool {
+    if key.as_filter_string() == wanted {
+        return true;
+    }
+    match (key, wanted.parse::<f64>()) {
+        (BucketKey::Integer(v), Ok(w)) => *v as f64 == w,
+        (BucketKey::Float(v), Ok(w)) => *v == w,
+        _ => false,
     }
 }
 
@@ -994,7 +1036,7 @@ fn validate_path_against_tree(
                 }
                 Ok(())
             } else {
-                if !sub_path.is_empty() {
+                if sub_path.len() > 1 {
                     return Err(agg_exec_err(format!(
                         "Invalid buckets_path [{path_raw}]: sub-metric selector before `>` on [{name}]"
                     )));
@@ -2351,5 +2393,21 @@ mod percentile_pick_tests {
         assert_eq!(pick(75.0), 44.5);
         assert_eq!(pick(95.0), 54.5);
         assert_eq!(pick(100.0), 54.5);
+    }
+}
+
+#[cfg(test)]
+mod bucket_key_path_tests {
+    use super::{bucket_key_matches, unquote_bucket_key};
+    use crate::ast::BucketKey;
+
+    #[test]
+    fn keys_are_unquoted_and_matched_by_text_or_number() {
+        assert_eq!(unquote_bucket_key("'bcd'"), "bcd");
+        assert_eq!(unquote_bucket_key("\"bcd\""), "bcd");
+        assert_eq!(unquote_bucket_key("bcd"), "bcd");
+        assert!(bucket_key_matches(&BucketKey::String("bcd".into()), "bcd"));
+        assert!(bucket_key_matches(&BucketKey::Integer(5), "5.0"));
+        assert!(!bucket_key_matches(&BucketKey::String("abc".into()), "bcd"));
     }
 }

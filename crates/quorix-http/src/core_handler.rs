@@ -1947,7 +1947,12 @@ fn active_search_pipeline(
 /// Request that reads the hits of `parsed`, with what highlighting and collapsing need.
 pub(crate) fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
     let mut request = parsed.request.clone();
-    request.keep_full_source = parsed.highlight.is_some() || !parsed.fetch_fields.is_empty();
+    request.keep_full_source = parsed.highlight.is_some()
+        || !parsed.fetch_fields.is_empty()
+        || request
+            .stored_fields
+            .as_ref()
+            .is_some_and(|f| !f.is_empty());
     if let Some(collapse) = &parsed.collapse {
         request.collapse = Some(collapse.field.clone());
         if !request
@@ -2041,6 +2046,10 @@ impl SearchRun<'_> {
         }
         if let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0) {
             run.terminate_after(request, limit, &mut result)?;
+        }
+        if let Some(names) = request.stored_fields.as_deref() {
+            crate::stored_hit_fields::populate(scope, names, &mut result, sec)
+                .map_err(|err| run.fetch_failed(err))?;
         }
         after_query(&mut result)?;
 

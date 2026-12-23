@@ -1354,7 +1354,7 @@ pub fn extract_docvalue_fields(
         } else {
             match dv.column_kind() {
                 ColumnKind::NumericI64 => {
-                    for v in dv.iter_doc_values_i64(doc_id)? {
+                    for v in sorted_values(dv.iter_doc_values_i64(doc_id)?, i64::cmp) {
                         if is_date_nanos {
                             vals.push(format_nanos_field_value(v, effective_format));
                         } else {
@@ -1363,22 +1363,22 @@ pub fn extract_docvalue_fields(
                     }
                 }
                 ColumnKind::DateMillis => {
-                    for v in dv.iter_doc_values_i64(doc_id)? {
+                    for v in sorted_values(dv.iter_doc_values_i64(doc_id)?, i64::cmp) {
                         vals.push(format_date_field_value(v, effective_format));
                     }
                 }
                 ColumnKind::NumericU64 => {
-                    for v in dv.iter_doc_values_u64(doc_id)? {
+                    for v in sorted_values(dv.iter_doc_values_u64(doc_id)?, u64::cmp) {
                         vals.push(FieldValue::U64(v));
                     }
                 }
                 ColumnKind::NumericF64 => {
-                    for v in dv.iter_doc_values_f64(doc_id)? {
+                    for v in sorted_values(dv.iter_doc_values_f64(doc_id)?, f64::total_cmp) {
                         vals.push(FieldValue::F64(v));
                     }
                 }
                 ColumnKind::Boolean => {
-                    for v in dv.iter_doc_values_bool(doc_id)? {
+                    for v in sorted_values(dv.iter_doc_values_bool(doc_id)?, bool::cmp) {
                         vals.push(FieldValue::Bool(v));
                     }
                 }
@@ -1408,6 +1408,17 @@ pub fn extract_docvalue_fields(
         }
     }
     Ok(())
+}
+
+/// The values of a multi-valued numeric doc value in ascending order, as a sorted numeric doc
+/// values column stores them.
+fn sorted_values<T>(
+    values: impl IntoIterator<Item = T>,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<T> {
+    let mut all: Vec<T> = values.into_iter().collect();
+    all.sort_by(cmp);
+    all
 }
 
 pub(crate) fn wildcard_field_match(pattern: &str, text: &str) -> bool {

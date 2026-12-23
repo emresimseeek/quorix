@@ -129,6 +129,7 @@ pub mod sql_ppl_handler;
 mod state_follow;
 mod stats_counters;
 mod stats_model;
+mod stored_hit_fields;
 mod suggest_parse;
 mod tasks_api;
 pub mod templates_handler;
