@@ -29,7 +29,7 @@ use rkyv::{
 use crate::wire::MAX_FRAME_PAYLOAD_LEN;
 
 /// Version pin for all rkyv-serialized transport data-plane blocks.
-pub const RKYV_SCHEMA_VERSION: u16 = 1;
+pub const RKYV_SCHEMA_VERSION: u16 = 2;
 
 /// Fixed envelope header size preceding the rkyv archive; 16 bytes preserves alignment
 /// of the archived root on 16-byte-aligned allocations.
@@ -57,6 +57,8 @@ pub struct BulkWalOp {
     pub kind: BulkWalOpKind,
     /// Document identifier.
     pub doc_id: String,
+    /// Custom routing value the document was written with.
+    pub routing: Option<String>,
     /// Encoded document source bytes.
     pub source: Vec<u8>,
     /// Assigned sequence number.

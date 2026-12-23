@@ -933,6 +933,41 @@ fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
     }
 }
 
+/// The mask of `algorithm` for keyword doc values: it gives the same text that the masked
+/// `_source` shows for the value. `None` when the rule cannot be applied.
+pub(crate) fn doc_value_mask(algorithm: &MaskingAlgorithm) -> Option<quorix_index::ValueMask> {
+    let hex = |digest: &[u8]| {
+        let mut out = Vec::with_capacity(digest.len() * 2);
+        write_hex(digest, &mut out);
+        out
+    };
+    Some(match algorithm {
+        MaskingAlgorithm::Redact => {
+            std::sync::Arc::new(|_: &[u8]| REDACTED_JSON[1..REDACTED_JSON.len() - 1].to_vec())
+        }
+        MaskingAlgorithm::Sha256Hash => {
+            std::sync::Arc::new(move |value: &[u8]| hex(&sha256(value)))
+        }
+        MaskingAlgorithm::Blake2bHash => {
+            std::sync::Arc::new(move |value: &[u8]| hex(&blake2b_256(value, masking_salt())))
+        }
+        MaskingAlgorithm::RegexReplace {
+            pattern,
+            replacement,
+        } => {
+            let regex = Regex::new(pattern).ok()?;
+            let replacement = replacement.clone();
+            std::sync::Arc::new(move |value: &[u8]| {
+                let text = std::str::from_utf8(value).unwrap_or("");
+                regex
+                    .replace_all(text, replacement.as_str())
+                    .into_owned()
+                    .into_bytes()
+            })
+        }
+    })
+}
+
 /// Salt of masked values unless [`set_masking_salt`] sets another one, the same as in OpenSearch.
 pub const DEFAULT_MASKING_SALT: &str = "e1ukloTsQlOgPquJ";
 

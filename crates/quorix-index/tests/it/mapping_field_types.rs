@@ -423,6 +423,38 @@ fn completion_inputs_weights_and_contexts_are_indexed_as_terms() {
 }
 
 #[test]
+fn completion_plain_string_replaces_an_earlier_object_of_the_same_input() {
+    let mapping = parse_mapping_body(
+        "c_idx",
+        br#"{"properties":{"cw":{"type":"completion","max_input_length":4}}}"#,
+    )
+    .expect("mapping");
+    let engine = MappingEngine::new();
+    let weight_of = |doc: &[u8]| {
+        let prepared = engine
+            .prepare_document("c_idx", &mapping, 0, doc)
+            .expect("prepare");
+        let terms = completion_terms(&prepared, "cw");
+        assert_eq!(terms.len(), 1);
+        let decoded = quorix_index::decode_completion_term(&terms[0]);
+        (decoded.input.to_owned(), decoded.weight)
+    };
+    assert_eq!(
+        weight_of(br#"{"cw":[{"input":"fox","weight":5},"fox"]}"#),
+        ("fox".to_owned(), 1)
+    );
+    assert_eq!(
+        weight_of(br#"{"cw":["fox",{"input":"fox","weight":5}]}"#),
+        ("fox".to_owned(), 5)
+    );
+    // Inputs are told apart before they are cut to the maximum length (in UTF-16 units).
+    assert_eq!(
+        weight_of(br#"{"cw":[{"input":"a\ud83d\ude00\ud83d\ude00","weight":2}]}"#),
+        ("a\u{1F600}\u{1F600}".to_owned(), 2)
+    );
+}
+
+#[test]
 fn completion_mapping_renders_default_parameters_and_contexts() {
     let mapping = parse_mapping_body(
         "c_idx",

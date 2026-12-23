@@ -737,7 +737,7 @@ impl DwptPool {
     pub fn index_document_with_nested_children(
         &self,
         doc: &DwptDocument<'_>,
-        nested_children: &[(&[u8], &[(FieldId, &str, crate::dwpt::DwptFieldValue<'_>)])],
+        nested_children: &[crate::dwpt::NestedChild<'_>],
     ) -> QuorixResult<IndexOpResult> {
         self.index_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
             doc,
@@ -752,7 +752,7 @@ impl DwptPool {
     pub fn index_document_with_nested_children_and_pre_wal<F>(
         &self,
         doc: &DwptDocument<'_>,
-        nested_children: &[(&[u8], &[(FieldId, &str, crate::dwpt::DwptFieldValue<'_>)])],
+        nested_children: &[crate::dwpt::NestedChild<'_>],
         pre_wal: F,
     ) -> QuorixResult<IndexOpResult>
     where
@@ -793,7 +793,7 @@ impl DwptPool {
     pub fn replay_document_with_nested_children(
         &self,
         doc: &DwptDocument<'_>,
-        nested_children: &[(&[u8], &[(FieldId, &str, crate::dwpt::DwptFieldValue<'_>)])],
+        nested_children: &[crate::dwpt::NestedChild<'_>],
         seq_no: SeqNo,
     ) -> QuorixResult<IndexOpResult> {
         self.index_document_internal::<fn(SeqNo, PrimaryTerm) -> QuorixResult<()>>(
@@ -808,7 +808,7 @@ impl DwptPool {
     fn index_document_internal<F>(
         &self,
         doc: &DwptDocument<'_>,
-        nested_children: &[(&[u8], &[(FieldId, &str, crate::dwpt::DwptFieldValue<'_>)])],
+        nested_children: &[crate::dwpt::NestedChild<'_>],
         forced_seq_no: Option<SeqNo>,
         pre_wal: Option<F>,
     ) -> QuorixResult<IndexOpResult>

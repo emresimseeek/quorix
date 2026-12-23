@@ -831,6 +831,7 @@ impl<S: StorageIo> PrimaryWriteCoordinator<S> {
             wire_ops.push(BulkWalOp {
                 kind: op.kind,
                 doc_id: op.doc_id,
+                routing: None,
                 source: op.source,
                 seq_no: seq_u64,
                 primary_term: term,

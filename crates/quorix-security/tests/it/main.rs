@@ -8,3 +8,4 @@ mod fgac_7_channels_adversarial;
 mod fls_projector_and_isolation;
 mod rbac_and_dls_cache;
 mod security_freshness_barrier;
+mod static_config_and_tokens;

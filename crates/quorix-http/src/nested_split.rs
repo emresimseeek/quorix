@@ -1,0 +1,115 @@
+//! Splits a document into its root and the nested documents below it.
+
+use std::collections::BTreeMap;
+
+use quorix_common::{FieldMapping, FieldType, IndexMapping};
+use serde_json::{Map, Value};
+
+/// A nested document taken out of its parent.
+pub(crate) struct NestedPart {
+    /// Dotted path of the nested field, for example `comments.replies`.
+    pub path: String,
+    /// Depth below the root: 1 for a top-level nested field.
+    pub depth: u8,
+    /// The object as the client sent it, nested documents included.
+    pub source: Vec<u8>,
+    /// The object without the values of its own nested fields; indexed as this document.
+    pub own: Option<Vec<u8>>,
+}
+
+/// Depth limit of nested documents, as OpenSearch limits nested objects by `max_depth`.
+const MAX_DEPTH: u8 = 16;
+
+fn is_container(value: &Value) -> bool {
+    matches!(value, Value::Array(_) | Value::Object(_) | Value::Null)
+}
+
+fn take_nested(
+    fields: &BTreeMap<String, FieldMapping>,
+    object: &mut Map<String, Value>,
+    prefix: &str,
+    depth: u8,
+    out: &mut Vec<NestedPart>,
+) -> bool {
+    let mut modified = false;
+    for (name, field) in fields {
+        if field.field_type != FieldType::Nested || depth >= MAX_DEPTH {
+            continue;
+        }
+        // A scalar stays in place so that the mapping rejects the document.
+        if !object.get(name).is_some_and(is_container) {
+            continue;
+        }
+        let Some(value) = object.remove(name) else {
+            continue;
+        };
+        modified = true;
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let items = match value {
+            Value::Array(items) => items,
+            Value::Object(_) => vec![value],
+            _ => Vec::new(),
+        };
+        for mut item in items {
+            let Value::Object(inner) = &mut item else {
+                continue;
+            };
+            let Ok(source) = serde_json::to_vec(inner) else {
+                continue;
+            };
+            let nested = take_nested(&field.sub_fields, inner, &path, depth + 1, out);
+            let own = if nested {
+                serde_json::to_vec(inner).ok()
+            } else {
+                None
+            };
+            // Deeper documents come first, the document itself after them.
+            out.push(NestedPart {
+                path: path.clone(),
+                depth,
+                source,
+                own,
+            });
+        }
+    }
+    modified
+}
+
+/// Returns the root without its nested fields (`None` when it has none) and the nested documents
+/// in block order: every document follows the documents nested below it.
+pub(crate) fn split_nested_document(
+    canonical: &[u8],
+    mapping: &IndexMapping,
+) -> (Option<Vec<u8>>, Vec<NestedPart>) {
+    let Ok(Value::Object(mut root)) = serde_json::from_slice(canonical) else {
+        return (None, Vec::new());
+    };
+    let mut parts = Vec::new();
+    let modified = take_nested(&mapping.fields, &mut root, "", 1, &mut parts);
+    let parent = if modified {
+        serde_json::to_vec(&Value::Object(root)).ok()
+    } else {
+        None
+    };
+    (parent, parts)
+}
+
+/// Wraps the object of a nested document in the objects of its path, the shape the mapping
+/// reads its fields from.
+pub(crate) fn wrap_in_path(path: &str, object: &[u8]) -> Vec<u8> {
+    let mut wrapped = Vec::with_capacity(path.len() * 2 + object.len() + 8);
+    let mut count = 0;
+    for part in path.split('.') {
+        wrapped.extend_from_slice(b"{\"");
+        wrapped.extend_from_slice(part.as_bytes());
+        wrapped.extend_from_slice(b"\":");
+        count += 1;
+    }
+    wrapped.extend_from_slice(object);
+    wrapped.resize(wrapped.len() + count, b'}');
+    wrapped
+}

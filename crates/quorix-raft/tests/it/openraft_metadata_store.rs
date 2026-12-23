@@ -5,151 +5,21 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use openraft::Config;
-use openraft::type_config::async_runtime::WatchReceiver;
 use quorix_common::{
-    AliasAction, AliasDefinition, ClusterState, ClusterStateDelta, ComponentTemplate,
-    DataStreamMetadata, DocMappingGroup, FieldMapping, FieldType, IndexMapping, IndexSettings,
-    IndexSettingsUpdate, IndexTemplate, IndexUuid, IngestPipelineMetadata, LegacyIndexTemplate,
-    MetadataStore, PutMappingDelta, QuorixError, TemplateBody,
+    AliasAction, AliasDefinition, ClusterStateDelta, ComponentTemplate, DataStreamMetadata,
+    DocMappingGroup, FieldMapping, FieldType, IndexMapping, IndexSettings, IndexSettingsUpdate,
+    IndexTemplate, IngestPipelineMetadata, LegacyIndexTemplate, MetadataStore, PutMappingDelta,
+    QuorixError, TemplateBody,
 };
-use quorix_raft::{LocalClusterRouter, OpenRaftMetadataStore, QuorixRaftNode};
+use quorix_raft::{OpenRaftMetadataStore, QuorixRaftNode};
 use quorix_storage::SimStorageIo;
 
-fn test_raft_config(cluster_name: &str) -> Arc<Config> {
-    Arc::new(
-        Config {
-            cluster_name: cluster_name.to_owned(),
-            heartbeat_interval: 50,
-            // No test here waits for an election, so a busy machine must not start one: the node that
-            // initializes the cluster is elected at once and stays the leader.
-            election_timeout_min: 30_000,
-            election_timeout_max: 60_000,
-            ..Default::default()
-        }
-        .validate()
-        .expect("valid raft config"),
-    )
-}
-
-fn uuid_from_u64(v: u64) -> IndexUuid {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&v.to_le_bytes());
-    IndexUuid::from_bytes(bytes)
-}
-
-type ClusterNode = (
-    Arc<OpenRaftMetadataStore<SimStorageIo>>,
-    Arc<SimStorageIo>,
-    PathBuf,
-);
-
-async fn boot_three_node_cluster(
-    cluster_uuid: IndexUuid,
-    cluster_name: &str,
-) -> (LocalClusterRouter<SimStorageIo>, Vec<ClusterNode>, usize) {
-    let router = LocalClusterRouter::new();
-    let config = test_raft_config(cluster_name);
-    let mut nodes = Vec::new();
-    let mut membership = BTreeMap::new();
-
-    for id in 1u64..=3 {
-        let storage = Arc::new(SimStorageIo::new());
-        let dir = PathBuf::from(format!("/raft-node-{id}"));
-        storage.create_dir_all(&dir).expect("create_dir_all");
-
-        let store = Arc::new(
-            OpenRaftMetadataStore::open(
-                Arc::clone(&storage),
-                dir.clone(),
-                id,
-                cluster_uuid,
-                cluster_name,
-                Arc::clone(&config),
-                router.factory(),
-            )
-            .await
-            .expect("open OpenRaftMetadataStore"),
-        );
-        router
-            .register(id, store.raft().clone(), store.leader_contact_handle())
-            .await;
-        membership.insert(
-            id,
-            QuorixRaftNode::new(
-                id,
-                format!("127.0.0.1:{}", 9300 + id),
-                format!("127.0.0.1:{}", 9400 + id),
-            ),
-        );
-        nodes.push((store, storage, dir));
-    }
-
-    nodes[0]
-        .0
-        .raft()
-        .initialize(membership)
-        .await
-        .expect("initialize 3-node cluster");
-
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(30)).await;
-    (router, nodes, leader_idx)
-}
-
-async fn wait_for_leader(nodes: &[ClusterNode], timeout: Duration) -> usize {
-    let deadline = Instant::now() + timeout;
-    loop {
-        for (idx, (store, _, _)) in nodes.iter().enumerate() {
-            let m = store.raft().metrics().borrow_watched().clone();
-            if m.state == openraft::ServerState::Leader
-                && m.current_leader == Some(store.node_id())
-                && m.last_applied.is_some()
-            {
-                return idx;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for leader election"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn wait_for_state_version(nodes: &[ClusterNode], expected_version: u64, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let all_caught_up = nodes
-            .iter()
-            .all(|(store, _, _)| store.current_state().state_version >= expected_version);
-        if all_caught_up {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for all nodes to reach state_version >= {expected_version}"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-}
-
-fn assert_cluster_states_equal(a: &ClusterState, b: &ClusterState) {
-    assert_eq!(a.cluster_uuid, b.cluster_uuid);
-    assert_eq!(a.cluster_name, b.cluster_name);
-    assert_eq!(a.state_version, b.state_version);
-    assert_eq!(a.cluster_version, b.cluster_version);
-    assert_eq!(a.security_epoch, b.security_epoch);
-    assert_eq!(a.indices, b.indices);
-    assert_eq!(a.indices_by_name, b.indices_by_name);
-    assert_eq!(a.component_templates, b.component_templates);
-    assert_eq!(a.index_templates, b.index_templates);
-    assert_eq!(a.legacy_templates, b.legacy_templates);
-    assert_eq!(a.aliases, b.aliases);
-    assert_eq!(a.data_streams, b.data_streams);
-    assert_eq!(a.ingest_pipelines, b.ingest_pipelines);
-}
+use crate::support::{
+    HANG_LIMIT, Router, assert_cluster_states_equal, boot_three_node_cluster, elect,
+    test_raft_config, uuid_from_u64, wait_state_version,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_node_cluster_replicates_all_deltas_and_converges() {
@@ -366,7 +236,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
         .expect("DeleteLegacyTemplate");
 
     let target_version = leader_dyn.current_state().state_version;
-    wait_for_state_version(&nodes, target_version, Duration::from_secs(30)).await;
+    wait_state_version(&nodes, target_version).await;
 
     let leader_state = leader_dyn.current_state();
     assert_eq!(leader_state.cluster_version, 3);
@@ -394,7 +264,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
         .await
         .expect("DeleteIndex");
     let final_version = leader_dyn.current_state().state_version;
-    wait_for_state_version(&nodes, final_version, Duration::from_secs(30)).await;
+    wait_state_version(&nodes, final_version).await;
     for (store, _, _) in &nodes {
         assert_eq!(store.current_state().index_count(), 0);
         assert!(store.current_state().alias("logs-active").is_none());
@@ -405,7 +275,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn follower_wait_for_security_epoch_wakes_on_replication() {
     let (_router, nodes, leader_idx) =
         boot_three_node_cluster(uuid_from_u64(99), "quorix-epoch-test").await;
@@ -423,11 +293,14 @@ async fn follower_wait_for_security_epoch_wakes_on_replication() {
         let follower_dyn = Arc::clone(&follower_dyn);
         tokio::spawn(async move {
             follower_dyn
-                .wait_for_security_epoch(target_epoch, Duration::from_secs(30))
+                .wait_for_security_epoch(target_epoch, HANG_LIMIT)
                 .await
                 .expect("wait_for_security_epoch should wake on replication");
         })
     };
+    // The runtime has one thread: the waiter runs and parks before the write starts.
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished(), "the epoch is not there yet");
 
     leader_dyn
         .apply_delta(ClusterStateDelta::AdvanceSecurityEpoch {
@@ -439,6 +312,7 @@ async fn follower_wait_for_security_epoch_wakes_on_replication() {
     waiter.await.expect("waiter task join");
     assert!(follower_dyn.current_state().security_epoch >= target_epoch);
 
+    // The clock is paused: this waits the whole time at once.
     let timeout_err = follower_dyn
         .wait_for_security_epoch(target_epoch + 100, Duration::from_millis(50))
         .await
@@ -457,7 +331,7 @@ async fn snapshot_and_reopen_preserves_cluster_state() {
     let dir = PathBuf::from("/raft-snap-restart");
     storage.create_dir_all(&dir).expect("create_dir_all");
     let config = test_raft_config("quorix-snap-test");
-    let router = LocalClusterRouter::new();
+    let router = Router::new();
 
     let store = OpenRaftMetadataStore::open(
         Arc::clone(&storage),
@@ -466,7 +340,7 @@ async fn snapshot_and_reopen_preserves_cluster_state() {
         cluster_uuid,
         "quorix-snap-test",
         Arc::clone(&config),
-        router.factory(),
+        router.factory_for(1),
     )
     .await
     .expect("open single-node store");
@@ -485,12 +359,7 @@ async fn snapshot_and_reopen_preserves_cluster_state() {
         .await
         .expect("initialize single-node cluster");
 
-    // Wait for self-election.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while store.raft().metrics().borrow_watched().current_leader != Some(1) {
-        assert!(Instant::now() < deadline, "single node did not elect self");
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    elect(&store).await;
 
     let idx_uuid = uuid_from_u64(888);
     store
@@ -525,7 +394,7 @@ async fn snapshot_and_reopen_preserves_cluster_state() {
         cluster_uuid,
         "quorix-snap-test",
         config,
-        router.factory(),
+        router.factory_for(1),
     )
     .await
     .expect("reopen OpenRaftMetadataStore");

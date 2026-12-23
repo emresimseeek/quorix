@@ -96,6 +96,19 @@ pub fn select_passages(
         }];
     }
 
+    if highlight_type == HighlightType::Unified
+        && matches!(scanner, BoundaryScanner::Sentence | BoundaryScanner::Word)
+    {
+        return super::unified::select_bounded(
+            text,
+            spans,
+            scanner,
+            fragment_size,
+            number_of_fragments,
+            order,
+        );
+    }
+
     let boundaries = compute_boundaries(text, scanner);
     let target_len = fragment_size.max(1);
     let candidates = match highlight_type {

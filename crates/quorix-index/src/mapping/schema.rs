@@ -24,9 +24,9 @@ use super::text_params::{
 use quorix_common::metadata::DynamicTemplate;
 use quorix_common::{
     CausedBy, DocMappingGroup, DynamicMappingMode, FieldMapping, FieldType, IndexMapping,
-    IndexUuid, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName, KnnMethodParameters,
-    KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode, PutMappingDelta, QuorixError,
-    QuorixResult,
+    IndexUuid, JoinConfig, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
+    KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
+    PutMappingDelta, QuorixError, QuorixResult,
 };
 use quorix_vector::ScoreTransform;
 use regex::Regex;
@@ -233,8 +233,8 @@ fn render_completion_contexts(field: &FieldMapping) -> Vec<RenderedContextDef> {
         .map(|def| RenderedContextDef {
             name: def.name,
             kind: match def.kind {
-                CompletionContextKind::Category => "category",
-                CompletionContextKind::Geo => "geo",
+                CompletionContextKind::Category => "CATEGORY",
+                CompletionContextKind::Geo => "GEO",
             },
             precision: (def.kind == CompletionContextKind::Geo).then_some(def.precision),
             path: def.path,
@@ -251,26 +251,30 @@ fn build_completion_contexts(
     if raw.is_empty() {
         return Err(mapper_err(
             index_name,
-            "expected at least one context mapping",
+            "Failed to parse mapping [_doc]: expected at least one context mapping",
         ));
     }
     let mut out: Vec<CompletionContextDef> = Vec::with_capacity(raw.len());
     for def in raw {
-        let name = def
-            .name
-            .clone()
-            .ok_or_else(|| mapper_err(index_name, "missing [name] in context mapping"))?;
-        let kind_text = def
-            .kind
-            .as_deref()
-            .ok_or_else(|| mapper_err(index_name, "missing [type] in context mapping"))?;
+        let name = def.name.clone().ok_or_else(|| {
+            mapper_err(
+                index_name,
+                "Failed to parse mapping [_doc]: missing [name] in context mapping",
+            )
+        })?;
+        let kind_text = def.kind.as_deref().ok_or_else(|| {
+            mapper_err(
+                index_name,
+                "Failed to parse mapping [_doc]: missing [type] in context mapping",
+            )
+        })?;
         let kind = match kind_text.to_ascii_lowercase().as_str() {
             "category" => CompletionContextKind::Category,
             "geo" => CompletionContextKind::Geo,
             _ => {
                 return Err(mapper_err(
                     index_name,
-                    format!("unknown context type[{kind_text}]"),
+                    format!("Failed to parse mapping [_doc]: No context type for [{kind_text}]"),
                 ));
             }
         };
@@ -713,6 +717,8 @@ struct RawFieldDef {
     index_prefixes: Option<RawParam>,
     #[serde(default, deserialize_with = "deserialize_some_param")]
     split_queries_on_whitespace: Option<RawParam>,
+    #[serde(default)]
+    relations: Option<super::join::RawRelations>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -886,10 +892,32 @@ struct RenderedFieldDef<'a> {
     method: Option<RenderedKnnMethodDef>,
     #[serde(flatten)]
     params: Option<RenderedParams>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eager_global_ordinals: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relations: Option<RenderedRelations<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     properties: BTreeMap<&'a str, RenderedFieldDef<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     fields: BTreeMap<&'a str, RenderedFieldDef<'a>>,
+}
+
+/// `relations` of a join field in request order; a single child is shown as a string.
+#[derive(Debug)]
+struct RenderedRelations<'a>(&'a [(String, Vec<String>)]);
+
+impl Serialize for RenderedRelations<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (parent, children) in self.0 {
+            match children.as_slice() {
+                [only] => map.serialize_entry(parent, only)?,
+                many => map.serialize_entry(parent, many)?,
+            }
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -934,6 +962,7 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
         insert_derived_fields(index_name, &mut mapping.fields, derived)?;
     }
     validate_aliases(index_name, &mapping.fields, &mapping.fields)?;
+    super::join::validate_join_fields(index_name, &mapping.fields, &BTreeMap::new())?;
 
     Ok(mapping)
 }
@@ -986,6 +1015,7 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
         insert_derived_fields(index_name, &mut mapping.fields, derived)?;
     }
     validate_aliases(index_name, &mapping.fields, &mapping.fields)?;
+    super::join::validate_join_fields(index_name, &mapping.fields, &BTreeMap::new())?;
 
     Ok(mapping)
 }
@@ -1081,6 +1111,7 @@ pub fn parse_put_mapping_delta(
         insert_derived_fields(index_name, &mut staged, derived)?;
     }
     validate_aliases(index_name, &staged, &existing.fields)?;
+    super::join::validate_join_fields(index_name, &staged, &existing.fields)?;
 
     let group = DocMappingGroup::new(0, staged.into_values().collect());
     Ok(PutMappingDelta::new(index_uuid, vec![group]))
@@ -1279,6 +1310,8 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             compression_level: None,
             method: None,
             params: None,
+            eager_global_ordinals: None,
+            relations: None,
             properties,
             fields,
         };
@@ -1312,10 +1345,21 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             | FieldType::IpRange
             | FieldType::GeoShape
             | FieldType::XyShape
-            | FieldType::Join
             | FieldType::RankFeature
             | FieldType::RankFeatures
     );
+    let join_config = (field.field_type == FieldType::Join).then(|| {
+        field
+            .join
+            .as_ref()
+            .map_or_else(JoinConfig::default, Clone::clone)
+    });
+    let join_eager = join_config.as_ref().map(|c| c.eager_global_ordinals);
+    let join_relations = field
+        .join
+        .as_ref()
+        .map(|c| RenderedRelations(&c.relations))
+        .or_else(|| (field.field_type == FieldType::Join).then_some(RenderedRelations(&[])));
     let (dimension, data_type, space_type, mode, compression_level, method) = match field.knn {
         Some(knn) => {
             let rendered_method = knn.method.map(|m| RenderedKnnMethodDef {
@@ -1396,6 +1440,8 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         compression_level,
         method,
         params: render_params(field),
+        eager_global_ordinals: join_eager,
+        relations: join_relations,
         properties,
         fields,
     }
@@ -1605,7 +1651,7 @@ fn build_field_mapping(
     index_name: &str,
     leaf_name: &str,
     full_path: &str,
-    raw: RawFieldDef,
+    mut raw: RawFieldDef,
     existing: Option<&FieldMapping>,
     is_multi_field: bool,
 ) -> QuorixResult<FieldMapping> {
@@ -1622,6 +1668,10 @@ fn build_field_mapping(
         });
     }
 
+    let mut text_params = present_text_params(&raw);
+    if field_type == FieldType::Join {
+        text_params.retain(|(name, _)| *name != "eager_global_ordinals");
+    }
     let incoming_params = parse_incoming(
         &FieldSite {
             index_name,
@@ -1629,7 +1679,7 @@ fn build_field_mapping(
             field_type,
             indexed: raw.index.unwrap_or(true),
         },
-        &present_text_params(&raw),
+        &text_params,
     )?;
 
     validate_field_parameters(index_name, full_path, field_type, &raw, is_multi_field)?;
@@ -1644,6 +1694,16 @@ fn build_field_mapping(
         Some(ex) => ex.clone(),
         None => FieldMapping::new(leaf_name, field_type),
     };
+
+    if field_type == FieldType::Join {
+        field.join = Some(super::join::build_join_config(
+            index_name,
+            full_path,
+            raw.relations.take(),
+            raw.eager_global_ordinals.as_ref(),
+            existing.and_then(|e| e.join.as_ref()),
+        )?);
+    }
 
     if matches!(field_type, FieldType::Object | FieldType::Nested) {
         if let Some(enabled) = raw.enabled {
@@ -1784,15 +1844,19 @@ fn build_field_mapping(
         ] {
             if let Some(value) = value {
                 if key == FIELD_META_COMPLETION_CONTEXTS
-                    && let Some(old) = field.meta.as_ref().and_then(|m| m.get(key))
-                    && *old != value
+                    && existing.is_some()
+                    && field.meta.as_ref().and_then(|m| m.get(key)) != Some(&value)
                 {
-                    return Err(mapper_err(
-                        index_name,
-                        format!(
-                            "Cannot update parameter [contexts] from [{old}] to [{value}] on field [{full_path}]"
+                    let old = field
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get(key))
+                        .map_or("null", String::as_str);
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Mapper for [{full_path}] conflicts with existing mapper:\n\tCannot update parameter [contexts] from [{old}] to [{value}]"
                         ),
-                    ));
+                    });
                 }
                 set_meta_value(&mut field, key, Some(&value));
             }
@@ -2242,11 +2306,13 @@ fn validate_field_parameters(
         }
     }
 
-    if raw.positive_score_impact.is_some() && field_type != FieldType::RankFeature {
+    if raw.positive_score_impact.is_some()
+        && !matches!(field_type, FieldType::RankFeature | FieldType::RankFeatures)
+    {
         return Err(mapper_err(
             index_name,
             format!(
-                "mapping parameter [positive_score_impact] is only allowed on rank_feature fields, not [{field_type}] field [{full_path}]"
+                "mapping parameter [positive_score_impact] is only allowed on rank_feature and rank_features fields, not [{field_type}] field [{full_path}]"
             ),
         ));
     }

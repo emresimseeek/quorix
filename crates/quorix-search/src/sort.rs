@@ -788,18 +788,24 @@ pub fn apply_missing_sort_sentinels(
         if key.is_missing() && matches!(spec.missing, SortMissing::Custom(_)) {
             continue;
         }
-        let Some(fid) = segment.field_id_by_name(name, sec) else {
-            continue;
-        };
-        let Some(fi) = segment.field_info(fid, sec) else {
+        let field_type = segment
+            .field_id_by_name(name, sec)
+            .and_then(|fid| segment.field_info(fid, sec))
+            .map(|fi| fi.field_type.clone());
+        let Some(field_type) = field_type.or_else(|| {
+            // An unmapped field sorts as the type that the clause names.
+            key.is_missing()
+                .then(|| spec.unmapped_type.clone())
+                .flatten()
+        }) else {
             continue;
         };
         if !key.is_missing() {
-            render_present_sort_value(fi.field_type.as_str(), spec, key);
+            render_present_sort_value(field_type.as_str(), spec, key);
             continue;
         }
         let use_max = (spec.order == SortOrder::Asc) ^ matches!(spec.missing, SortMissing::First);
-        match fi.field_type.as_str() {
+        match field_type.as_str() {
             "float" | "double" | "half_float" | "scaled_float" => {
                 *key =
                     SortValue::Keyword(if use_max { "Infinity" } else { "-Infinity" }.to_owned());

@@ -19,11 +19,12 @@ use quorix_query::{
     ZeroTermsQuery,
 };
 use quorix_search::{
-    CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFuzzy, CompletionIndex,
-    CompletionRegistry, CompletionSuggestSpec, GeoContextFilter, GeoPoint, PercolatedQuery,
-    PercolatorDocument, PercolatorFieldType, PercolatorIndex, PhraseSuggestSpec, SuggestHighlight,
-    SuggestMode, SuggestRequest, SuggestSort, TermSuggestSpec, execute_phrase_suggest,
-    execute_search_suggest, execute_suggest, execute_term_suggest,
+    CategoryContextFilter, CollateOptions, CompletionEntry, CompletionFieldInfo,
+    CompletionFieldLookup, CompletionFuzzy, CompletionIndex, CompletionRegistry,
+    CompletionSuggestSpec, GeoContextFilter, GeoPoint, PercolatedQuery, PercolatorDocument,
+    PercolatorFieldType, PercolatorIndex, PhraseSuggestSpec, SuggestHighlight, SuggestMode,
+    SuggestRequest, SuggestSort, TermSuggestSpec, execute_phrase_suggest, execute_search_suggest,
+    execute_suggest, execute_term_suggest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -476,23 +477,47 @@ fn phrase_suggester_bigram_collation_and_highlight() {
         .with_size(3)
         .with_gram_size(2)
         .with_max_errors(2.0)
-        .with_confidence(1.0)
         .with_highlight(SuggestHighlight::new("<em>", "</em>"))
-        .with_collate(CollateOptions {
-            field: None,
-            require_phrase: true,
-            prune: true,
-        });
+        .with_collate(CollateOptions::matching("body", true, true));
 
     let res = execute_phrase_suggest("ruzt serach engine", &spec, &segments, &analyzers, &sec)
         .expect("phrase suggest");
     assert_eq!(res.len(), 1);
-    let top = res[0].options.first().expect("expected phrase suggestion");
-    assert_eq!(top.text, "rust search engine");
-    assert_eq!(top.collate_match, Some(true));
+    let found: Vec<(&str, Option<&str>, f32, Option<bool>)> = res[0]
+        .options
+        .iter()
+        .map(|o| {
+            (
+                o.text.as_str(),
+                o.highlighted.as_deref(),
+                o.score,
+                o.collate_match,
+            )
+        })
+        .collect();
+    // Expected values come from OpenSearch 3.10.1 over the same four documents.
     assert_eq!(
-        top.highlighted.as_deref(),
-        Some("<em>rust</em> <em>search</em> engine")
+        found,
+        vec![
+            (
+                "rust search engine",
+                Some("<em>rust search</em> engine"),
+                0.0601729,
+                Some(true)
+            ),
+            (
+                "ruzt search engine",
+                Some("ruzt <em>search</em> engine"),
+                0.0365187,
+                Some(false)
+            ),
+            (
+                "rust serach engine",
+                Some("<em>rust</em> serach engine"),
+                0.031663258,
+                Some(false)
+            ),
+        ]
     );
 }
 
@@ -709,6 +734,20 @@ fn percolator_10k_stored_queries_parity() {
     assert_eq!(fast, brute);
 }
 
+fn plain_completion_field_info() -> CompletionFieldInfo {
+    CompletionFieldInfo {
+        contexts: Vec::new(),
+        analyzer: "simple".to_owned(),
+        search_analyzer: "simple".to_owned(),
+        preserve_separators: true,
+        preserve_position_increments: true,
+    }
+}
+
+fn plain_completion_field() -> CompletionFieldLookup {
+    CompletionFieldLookup::Completion(plain_completion_field_info())
+}
+
 fn search_suggest_request(json: &str) -> SuggestRequest {
     SuggestRequest {
         text: None,
@@ -731,7 +770,7 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
     let labels = vec!["idx".to_owned()];
     let analyzers = AnalyzerRegistry::with_builtins();
     let mapped = |field: &str| field == "body";
-    let no_contexts = |_: &str| Vec::new();
+    let no_contexts = |_: &str, _: &str| plain_completion_field();
     let request = search_suggest_request(
         r#"{
             "by_prefix": {"prefix": "pu", "completion": {"field": "body"}},
@@ -750,6 +789,7 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         &sec,
         &mapped,
         &no_contexts,
+        &|_| None,
     )
     .expect("suggest");
     let prefix = &out.suggest["by_prefix"][0].options;
@@ -781,6 +821,7 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         &dls_sec,
         &mapped,
         &no_contexts,
+        &|_| None,
     )
     .expect("dls suggest");
     assert!(
@@ -801,6 +842,7 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         &fls_sec,
         &mapped,
         &no_contexts,
+        &|_| None,
     )
     .expect("fls term");
     assert!(out.suggest["typo"][0].options.is_empty());
@@ -814,12 +856,21 @@ fn search_suggest_builds_completion_from_segments_with_regex_dls_and_fls() {
         &fls_sec,
         &mapped,
         &no_contexts,
+        &|_| None,
     )
     .expect_err("fls completion");
-    assert!(matches!(
-        err,
-        quorix_common::QuorixError::IllegalArgument { .. }
-    ));
+    assert_eq!(
+        shard_cause(&err),
+        "illegal_argument_exception (400): no mapping found for field [body]"
+    );
+}
+
+/// Type and reason of the shard failure in `err`.
+fn shard_cause(err: &quorix_common::QuorixError) -> String {
+    let quorix_common::QuorixError::ShardFailed { failure, .. } = err else {
+        panic!("no shard failure: {err:?}");
+    };
+    failure.cause.to_string()
 }
 
 #[test]
@@ -848,13 +899,15 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
     let labels = vec!["idx".to_owned()];
     let analyzers = AnalyzerRegistry::with_builtins();
     let mapped = |field: &str| field == "body";
-    let defs = |_: &str| {
-        vec![CompletionContextDef {
+    let defs = |_: &str, _: &str| {
+        let mut field = plain_completion_field_info();
+        field.contexts = vec![CompletionContextDef {
             name: "p".to_owned(),
             kind: CompletionContextKind::Category,
             path: None,
             precision: 0,
-        }]
+        }];
+        CompletionFieldLookup::Completion(field)
     };
     let sec = SecurityContext::unrestricted();
 
@@ -867,6 +920,7 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
             &sec,
             &mapped,
             &defs,
+            &|_| None,
         )
     };
 
@@ -877,8 +931,8 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
     assert_eq!(texts, vec!["fox 2", "fox 0"]);
     assert_eq!(options[0].score, 2.0);
     assert_eq!(
-        options[0].contexts.as_ref().expect("contexts")["p"],
-        vec!["a"]
+        options[0].contexts,
+        Some(vec![("p".to_owned(), vec!["a".to_owned()])])
     );
 
     // Boosts multiply the weight.
@@ -897,7 +951,7 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
             ("fox 3".to_owned(), 9.0),
             ("fox 1".to_owned(), 3.0),
             ("fox 2".to_owned(), 2.0),
-            ("fox 0".to_owned(), 0.0)
+            ("fox 0".to_owned(), 1.0)
         ]
     );
 
@@ -910,8 +964,8 @@ fn completion_orders_by_weight_and_applies_category_and_geo_contexts() {
 
     let err = run(r#"{"s":{"prefix":"fo","completion":{"field":"body"}}}"#)
         .expect_err("contexts are mandatory");
-    assert!(
-        err.to_string()
-            .contains("Missing mandatory contexts in context query")
+    assert_eq!(
+        shard_cause(&err),
+        "illegal_argument_exception (400): Missing mandatory contexts in context query"
     );
 }

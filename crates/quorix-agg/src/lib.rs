@@ -83,7 +83,7 @@ pub use composite::execute_composite_agg;
 pub use executor::{
     execute_aggs, execute_aggs_async, execute_aggs_per_index, execute_aggs_with_masks,
     execute_aggs_with_masks_and_scores, execute_aggs_with_masks_async, execute_aggs_with_matches,
-    execute_aggs_with_matches_and_scores, format_aggregations_json,
+    execute_aggs_with_matches_and_scores, format_aggregations_json, needs_index_names,
 };
 pub use geo_buckets::{
     encode_geohash, encode_geohex, encode_geotile, execute_geo_distance_agg,

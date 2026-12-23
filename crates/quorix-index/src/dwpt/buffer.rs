@@ -70,6 +70,10 @@ impl DwptFieldKind {
     }
 }
 
+/// A nested document of a block: its stored source, its depth below the root (1 for the first
+/// nested level) and its fields. A block lists the deepest documents first, as Lucene does.
+pub type NestedChild<'a> = (&'a [u8], u8, &'a [(FieldId, &'a str, DwptFieldValue<'a>)]);
+
 /// Typed field value passed to [`DwptBuffer::index_document`] or `DwptPool::index_document`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DwptFieldValue<'a> {
@@ -1034,6 +1038,8 @@ pub struct DwptBuffer {
     /// Lowest sequence number of the buffered documents (`i64::MAX` while empty).
     min_seq_no: i64,
     nested_parent_flags: Option<Vec<bool>>,
+    /// Nesting depth (root is 0) of the documents deeper than the first nested level.
+    deep_nested_docs: Vec<(u32, u8)>,
     /// Bytes of the document ids held in `primary_ids` and of the fixed per-field state.
     fixed_bytes: usize,
     /// Running sum of the incremental per-document byte estimates.
@@ -1094,6 +1100,7 @@ impl DwptBuffer {
             primary_ids: Vec::new(),
             min_seq_no: i64::MAX,
             nested_parent_flags: None,
+            deep_nested_docs: Vec::new(),
             fixed_bytes: 0,
             logical_bytes: 0,
             accounted_bytes: 0,
@@ -1206,6 +1213,7 @@ impl DwptBuffer {
             .capacity_bytes()
             .saturating_add(self.primary_ids.capacity() * size_of::<(String, IdEntry)>())
             .saturating_add(self.nested_parent_flags.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.deep_nested_docs.capacity() * size_of::<(u32, u8)>())
             .saturating_add(self.fixed_bytes)
             .saturating_add(self.field_capacity_total);
     }
@@ -1399,13 +1407,38 @@ impl DwptBuffer {
         Some(bs)
     }
 
+    /// The parent bitsets of the nesting levels below the root, for buffers that hold nested
+    /// documents more than one level deep. Level `k` marks every document of depth `k` or less.
+    #[must_use]
+    pub fn block_join_nested_level_bitsets(&self) -> Vec<quorix_common::FixedBitset> {
+        let max_depth = self
+            .deep_nested_docs
+            .iter()
+            .map(|&(_, d)| d)
+            .max()
+            .unwrap_or(0);
+        (1..max_depth)
+            .map(|level| {
+                let mut bs = quorix_common::FixedBitset::new_empty(self.doc_count);
+                for doc_id in 0..self.doc_count {
+                    bs.set(doc_id);
+                }
+                for &(doc_id, depth) in &self.deep_nested_docs {
+                    if depth > level {
+                        bs.clear(doc_id);
+                    }
+                }
+                bs
+            })
+            .collect()
+    }
+
     /// Indexes contiguous nested child documents immediately followed by their root parent `doc`
     /// inside the same segment buffer so `parent_bitset` Block-Join invariants hold atomically.
-    #[allow(clippy::type_complexity)]
     pub fn index_document_with_nested_children(
         &mut self,
         doc: &DwptDocument<'_>,
-        nested_children: &[(&[u8], &[(FieldId, &str, DwptFieldValue<'_>)])],
+        nested_children: &[NestedChild<'_>],
         seq_no: SeqNo,
         version: u64,
     ) -> QuorixResult<u32> {
@@ -1427,8 +1460,11 @@ impl DwptBuffer {
             .get_or_insert_with(|| vec![true; self.doc_count as usize]);
         let mut bytes_delta = 0usize;
 
-        for &(child_source, child_fields) in nested_children {
+        for &(child_source, child_depth, child_fields) in nested_children {
             let child_doc_id = self.doc_count;
+            if child_depth > 1 {
+                self.deep_nested_docs.push((child_doc_id, child_depth));
+            }
             for &(field_id, name, value) in child_fields {
                 let kind = value.kind();
                 let (slot, created_bytes) = self.get_or_create_field_slot(field_id, name, kind)?;
@@ -1918,6 +1954,7 @@ mod tests {
     use super::*;
     use crate::dwpt::norms::byte4_to_int;
     use quorix_analysis::{TokenEmitter, TokenFilter, TokenRef, WhitespaceTokenizer};
+    use quorix_common::BitsetView;
 
     struct SynonymFilter;
 
@@ -1928,6 +1965,33 @@ mod tests {
                 out.emit_synonym(token, "quick", 1);
             }
         }
+    }
+
+    #[test]
+    fn nested_levels_mark_every_document_of_that_depth_or_less() {
+        let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([0xCD; 16]));
+        let f = [(FieldId::new(0), "k", DwptFieldValue::Keyword("v"))];
+        // Block: reply(2), comment(1), reply(2), reply(2), comment(1), comment(1), root.
+        let children: Vec<NestedChild<'_>> = [2u8, 1, 2, 2, 1, 1]
+            .iter()
+            .map(|&depth| (&b"{}"[..], depth, &f[..]))
+            .collect();
+        let doc = DwptDocument {
+            id: DocumentId::user_provided("a").expect("id"),
+            op_type: DocOpType::Index,
+            concurrency: ConcurrencyCheck::None,
+            primary_term: PrimaryTerm::INITIAL,
+            fields: &f,
+            raw_source: b"{}",
+        };
+        dwpt.index_document_with_nested_children(&doc, &children, SeqNo::new(0).expect("seq"), 1)
+            .expect("index");
+        let roots = dwpt.block_join_parent_bitset().expect("roots");
+        assert!(roots.contains(6) && !roots.contains(1));
+        let levels = dwpt.block_join_nested_level_bitsets();
+        assert_eq!(levels.len(), 1);
+        let ones: Vec<u32> = (0..7).filter(|&d| levels[0].contains(d)).collect();
+        assert_eq!(ones, vec![1, 4, 5, 6]);
     }
 
     #[test]

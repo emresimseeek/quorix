@@ -35,11 +35,15 @@ pub mod source_hydrate;
 pub mod source_mutate;
 pub mod span;
 pub mod specialized;
+pub mod suggest_tokens;
 pub mod top_k;
 mod typed_lower;
 pub use typed_lower::{constant_keyword_answer, constant_keyword_leaf_field};
 
 pub use quorix_analysis::AnalyzerRegistry;
+pub use suggest_tokens::{
+    ShingleShape, SuggestToken, analyze_suggest_tokens, analyzer_shingle_shape,
+};
 
 pub use automaton::{
     DEFAULT_FUZZY_AUTO_HIGH, DEFAULT_FUZZY_AUTO_LOW, DEFAULT_FUZZY_MAX_EXPANSIONS,
@@ -83,13 +87,13 @@ pub use dsl::{
     MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams,
     NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query,
     QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue,
-    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ScoreFunction,
-    ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery, SimpleQueryStringFlags,
-    SimpleQueryStringQuery, SliceQuery, SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery,
-    SpanMultiQuery, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery,
-    SpanWithinQuery, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
-    ZeroTermsQuery, contains_hybrid, parse_minimum_should_match, parse_query_dsl,
-    parse_query_dsl_bytes,
+    RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin,
+    ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery,
+    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceQuery, SpanContainingQuery,
+    SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue, TermsQuery,
+    TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid, parse_minimum_should_match,
+    parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
     DisjunctionStrategy, PreparedShardPlan, QueryExecOptions, QueryExecutionResult,
@@ -116,9 +120,10 @@ pub use highlight::{
     PASSAGE_BM25_B, PASSAGE_BM25_K1, PASSAGE_BM25_PIVOT, ResolvedHighlightConfig, STYLED_POST_TAGS,
     STYLED_PRE_TAGS, ScoredPassage, byte_to_utf16_offset, compute_boundaries, extract_query_terms,
     extract_spans_by_reanalysis, extract_spans_from_positions_offsets, highlight_document,
-    highlight_field, parse_highlight_request, parse_highlight_request_bytes, render_passage,
-    score_passage, select_passages, snap_byte_ceil, snap_byte_floor, truncate_utf16_safe,
-    utf16_len, utf16_offset_to_byte_ceil, utf16_offset_to_byte_floor, utf16_span_to_byte_range,
+    highlight_document_values, highlight_field, parse_highlight_request,
+    parse_highlight_request_bytes, render_passage, score_passage, select_passages, snap_byte_ceil,
+    snap_byte_floor, truncate_utf16_safe, utf16_len, utf16_offset_to_byte_ceil,
+    utf16_offset_to_byte_floor, utf16_span_to_byte_range,
 };
 pub use hybrid::{
     CombinationTechnique, DEFAULT_RRF_RANK_CONSTANT, HYBRID_MIN_POSITIVE_SCORE, HybridDocHit,
@@ -132,9 +137,10 @@ pub use intervals::{
     accumulate_interval_freq, score_interval_freq,
 };
 pub use joining::{
-    InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinRelationMap,
-    PreparedInnerHit, extract_inner_hit_defs, nested_offsets, parse_join_field_value,
-    query_has_inner_hits, validate_join_document, validate_routing_co_location,
+    InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinInnerHits,
+    JoinRelationMap, NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets,
+    nested_path_bitset, parse_join_field_value, query_has_inner_hits, validate_join_document,
+    validate_routing_co_location,
 };
 pub use max_score::{
     DisMaxField, MaxScoreBulkScorer, MaxScoreClause, MaxScoreDisMaxScorer, MaxScoreStats,

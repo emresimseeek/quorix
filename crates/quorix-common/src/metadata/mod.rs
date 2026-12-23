@@ -49,7 +49,7 @@ pub use state::{
     DEFAULT_MAPPING_DEPTH_LIMIT, DEFAULT_NUMBER_OF_REPLICAS, DEFAULT_NUMBER_OF_SHARDS,
     DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_TOTAL_FIELDS_LIMIT, DocMappingGroup, DynamicMappingMode,
     DynamicTemplate, FieldMapping, FieldType, IndexMapping, IndexMetadata, IndexSettings,
-    IndexSettingsUpdate, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
+    IndexSettingsUpdate, JoinConfig, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
     KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
     MappingGroupRejection, MappingRejectionReason, PutMappingDelta, ShardRouting, ShardState,
     StateTransition, stage_mapping_group,

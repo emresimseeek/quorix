@@ -13,6 +13,7 @@ pub mod date_format_check;
 mod date_pattern;
 pub mod derived;
 pub mod engine;
+mod join;
 pub mod schema;
 pub mod text_params;
 
@@ -26,8 +27,9 @@ pub use codecs::{
 
 pub use completion::{
     CompletionContextDef, CompletionContextKind, CompletionTerm, DEFAULT_GEO_CONTEXT_PRECISION,
-    completion_contexts, completion_max_input_length, completion_term_input,
-    decode_completion_term, encode_completion_term, geohash_bounds, geohash_center, geohash_encode,
+    completion_contexts, completion_max_input_length, completion_preserve_position_increments,
+    completion_preserve_separators, completion_term_input, decode_completion_term,
+    encode_completion_term, geohash_bounds, geohash_center, geohash_encode,
     geohash_levels_for_meters, geohash_neighbors, parse_distance_meters, parse_lat_lon,
 };
 
