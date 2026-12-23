@@ -403,7 +403,7 @@ async fn search_max_buckets_is_enforced_and_dynamically_updatable() {
         json!("search_phase_execution_exception")
     );
     assert_eq!(
-        huge_json["error"]["root_cause"][0]["type"],
+        huge_json["error"]["caused_by"]["type"],
         json!("too_many_buckets_exception")
     );
     assert_eq!(huge_json["status"], json!(503));
@@ -436,7 +436,7 @@ async fn search_max_buckets_is_enforced_and_dynamically_updatable() {
         json!("search_phase_execution_exception")
     );
     assert_eq!(
-        rejected_json["error"]["root_cause"][0]["type"],
+        rejected_json["error"]["caused_by"]["type"],
         json!("too_many_buckets_exception")
     );
 

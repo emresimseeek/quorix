@@ -570,6 +570,25 @@ impl PairMoments {
     }
 }
 
+/// Positions of `names` in the order a Java `HashMap<String, _>` iterates them after the names
+/// were put in the given order: OpenSearch lists the fields of `matrix_stats` that way.
+fn java_hash_map_order(names: &[String]) -> Vec<usize> {
+    let mut capacity = 16_usize;
+    while names.len() > capacity / 4 * 3 {
+        capacity *= 2;
+    }
+    let bucket = |name: &str| -> usize {
+        let mut hash = 0_u32;
+        for unit in name.encode_utf16() {
+            hash = hash.wrapping_mul(31).wrapping_add(u32::from(unit));
+        }
+        ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
+    };
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_key(|&i| (bucket(&names[i]), i));
+    order
+}
+
 /// Multi-segment accumulator for OpenSearch 3.10.1 `matrix_stats`.
 #[derive(Debug, Clone)]
 pub struct MatrixStatsAccumulator {
@@ -599,25 +618,23 @@ impl MatrixStatsAccumulator {
         if values.len() != k {
             return;
         }
-        let mut any = false;
+        // A document counts only when every field has a value.
+        if values
+            .iter()
+            .any(|v| !matches!(v, Some(x) if x.is_finite()))
+        {
+            return;
+        }
         for (i, v) in values.iter().enumerate() {
-            if let Some(x) = *v
-                && x.is_finite()
-            {
-                any = true;
-                self.field_moments[i].push(x);
-                for (j, vj) in values.iter().enumerate() {
-                    if let Some(y) = *vj
-                        && y.is_finite()
-                    {
-                        self.pair_moments[i * k + j].push(x, y);
-                    }
+            let Some(x) = *v else { continue };
+            self.field_moments[i].push(x);
+            for (j, vj) in values.iter().enumerate() {
+                if let Some(y) = *vj {
+                    self.pair_moments[i * k + j].push(x, y);
                 }
             }
         }
-        if any {
-            self.doc_count = self.doc_count.saturating_add(1);
-        }
+        self.doc_count = self.doc_count.saturating_add(1);
     }
 }
 
@@ -637,7 +654,8 @@ impl MetricAccumulator for MatrixStatsAccumulator {
     fn finalize(&self) -> Self::Output {
         let k = self.spec.fields.len();
         let mut fields_out = Vec::with_capacity(k);
-        for (i, name) in self.spec.fields.iter().enumerate() {
+        for i in java_hash_map_order(&self.spec.fields) {
+            let name = &self.spec.fields[i];
             let fm = &self.field_moments[i];
             let mean = (fm.n > 0).then_some(fm.mean);
             let variance = (fm.n >= 2).then(|| fm.m2 / (fm.n - 1) as f64);

@@ -2290,20 +2290,60 @@ pub(crate) fn run_scroll(
     Ok(())
 }
 
+/// The answer for a search that fails while the results of the shards are put together: a
+/// failed fetch phase that names the exception as its cause.
+fn reduce_failure_envelope(
+    cause: quorix_common::CausedBy,
+    status: StatusCode,
+) -> OpenSearchErrorEnvelope {
+    let mut error = OpenSearchErrorBody::from_root_cause(
+        RootCause::new("search_phase_execution_exception", ""),
+        Some(Box::new(cause)),
+    );
+    error.root_cause.clear();
+    error.phase = Some("fetch".to_owned());
+    error.grouped = Some(true);
+    error.failed_shards = Some(Vec::new());
+    OpenSearchErrorEnvelope {
+        error,
+        status: status.as_u16(),
+    }
+}
+
+/// The answer for a search that tried to create more buckets than `search.max_buckets` allows,
+/// or whose pipeline aggregations cannot add up.
+pub(crate) fn too_many_buckets_envelope(err: &QuorixError) -> Option<OpenSearchErrorEnvelope> {
+    match err {
+        QuorixError::CircuitBreaking {
+            reason,
+            bytes_limit,
+            ..
+        } => {
+            let detail = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)?;
+            let mut cause = quorix_common::CausedBy::new("too_many_buckets_exception", detail);
+            cause.max_buckets = Some(*bytes_limit);
+            Some(reduce_failure_envelope(
+                cause,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ))
+        }
+        QuorixError::AggregationExecution { reason }
+            if reason.starts_with("buckets_path must reference") =>
+        {
+            let cause = quorix_common::CausedBy::new("aggregation_execution_exception", reason);
+            Some(reduce_failure_envelope(
+                cause,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// The error answer of a search failure whose type or status OpenSearch changes, if any.
 pub(crate) fn search_failure_envelope(err: &QuorixError) -> Option<OpenSearchErrorEnvelope> {
-    if let QuorixError::CircuitBreaking { reason, .. } = err
-        && let Some(detail) = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
-    {
-        let mut error = OpenSearchErrorBody::from_root_cause(
-            RootCause::new("too_many_buckets_exception", detail),
-            None,
-        );
-        error.error_type = "search_phase_execution_exception".to_owned();
-        return Some(OpenSearchErrorEnvelope {
-            error,
-            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-        });
+    if let Some(envelope) = too_many_buckets_envelope(err) {
+        return Some(envelope);
     }
     if let QuorixError::Parsing { reason, .. } = err
         && reason.contains("JSON document root must be an object")
@@ -2605,7 +2645,9 @@ pub(crate) fn run_search(
             run.top_hits_extras(&request, spec, ids)
         })?;
         if typed_keys {
-            *json = apply_typed_keys_to_aggregations(json, tree)?;
+            *json = apply_typed_keys_to_aggregations(json, tree, &|field| {
+                engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
+            })?;
         }
         // OpenSearch stops collecting hits when only aggregations are asked for.
         if request.size == 0 {

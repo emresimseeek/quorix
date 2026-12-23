@@ -2701,6 +2701,8 @@ impl CalendarInterval {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DateBound {
+    /// The side of a one-sided bounds object that is left out.
+    Unbounded,
     /// Epoch milliseconds.
     EpochMillis(i64),
     /// ISO-8601 timestamp or OpenSearch date-math expression (e.g. `"now-7d/d"`,

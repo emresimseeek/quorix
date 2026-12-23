@@ -94,7 +94,7 @@ pub const MAX_BUCKETS_SETTING: &str = "search.max_buckets";
 pub const ALLOW_PARTIAL_RESULTS_SETTING: &str = "search.default_allow_partial_results";
 
 /// Marker prefix in [`QuorixError::CircuitBreaking`] reasons mapped to `too_many_buckets_exception`.
-pub(crate) const TOO_MANY_BUCKETS_MARKER: &str = "too_many_buckets_exception:";
+pub(crate) const TOO_MANY_BUCKETS_MARKER: &str = quorix_agg::TOO_MANY_BUCKETS_MARKER;
 
 /// single-node primary shard identifier.
 const SHARD_ZERO: ShardId = ShardId::new(0);
@@ -1523,6 +1523,12 @@ fn run_bulk_worker(
 /// Whether `err` is a failure of the shard that ran a request, which other shards can survive.
 /// Security, admission and cancellation errors fail the whole request.
 pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
+    // Pipeline aggregations run when the answers of the shards are put together.
+    if let QuorixError::AggregationExecution { reason } = err
+        && reason.starts_with("buckets_path must reference")
+    {
+        return false;
+    }
     !matches!(
         err,
         QuorixError::Unauthorized { .. }
@@ -1913,14 +1919,7 @@ fn agg_tree_needs_scores(tree: &quorix_agg::AggTree) -> bool {
 }
 
 fn too_many_buckets_error(limit: u64, actual: u64) -> QuorixError {
-    QuorixError::CircuitBreaking {
-        reason: format!(
-            "{TOO_MANY_BUCKETS_MARKER}Trying to create too many buckets. Must be less than or equal to: [{limit}] but was [{actual}]."
-        ),
-        bytes_wanted: actual,
-        bytes_limit: limit,
-        durability: None,
-    }
+    quorix_agg::too_many_buckets_error(limit, actual)
 }
 
 fn declared_bucket_count(tree: &quorix_agg::AggTree) -> u64 {
@@ -1939,7 +1938,11 @@ fn declared_bucket_count(tree: &quorix_agg::AggTree) -> u64 {
                     n.saturating_add(n.saturating_mul(n.saturating_sub(1)) / 2)
                 }
                 AggKind::Histogram(spec) => spec.extended_bounds.as_ref().map_or(0, |bounds| {
-                    if spec.interval > 0.0 && spec.interval.is_finite() {
+                    if spec.interval > 0.0
+                        && spec.interval.is_finite()
+                        && bounds.min.is_finite()
+                        && bounds.max.is_finite()
+                    {
                         let span = (bounds.max - bounds.min).max(0.0);
                         (span / spec.interval).ceil() as u64 + 1
                     } else {
@@ -3100,10 +3103,13 @@ impl SingleNodeEngine {
     }
 
     fn breaker_registry(&self) -> CircuitBreakerRegistry {
-        self.breakers
+        let registry = self
+            .breakers
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        registry.set_bucket_limit(self.max_buckets());
+        registry
     }
 
     /// Returns the shared ML Commons state store backing `/_plugins/_ml/*`.

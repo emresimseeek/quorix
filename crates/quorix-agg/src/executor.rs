@@ -1099,8 +1099,16 @@ where
                 out.insert(name.clone(), AggResult::Terms(result));
             }
             AggKind::Terms(ref terms_spec) => {
+                crate::term_filters::reject_pattern_on_non_string(
+                    name,
+                    &terms_spec.field,
+                    terms_spec.include.as_ref(),
+                    terms_spec.exclude.as_ref(),
+                    segments,
+                    sec,
+                )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
-                let result = execute_terms_agg_matched(
+                let mut result = execute_terms_agg_matched(
                     terms_spec,
                     &sub,
                     segments,
@@ -1110,6 +1118,13 @@ where
                     &mut fill_mask,
                     matches,
                 )?;
+                crate::term_filters::apply_value_type(
+                    &mut result,
+                    spec.value_sources
+                        .iter()
+                        .find(|source| source.slot == 0)
+                        .and_then(|source| source.value_type.as_deref()),
+                );
                 out.insert(name.clone(), AggResult::Terms(result));
             }
             AggKind::MultiTerms(ref mt_spec) => {
@@ -1126,6 +1141,14 @@ where
                 out.insert(name.clone(), AggResult::MultiTerms(result));
             }
             AggKind::RareTerms(ref rt_spec) => {
+                crate::term_filters::reject_pattern_on_non_string(
+                    name,
+                    &rt_spec.field,
+                    rt_spec.include.as_ref(),
+                    rt_spec.exclude.as_ref(),
+                    segments,
+                    sec,
+                )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
                 let result = execute_rare_terms_agg(
                     rt_spec,
@@ -1139,6 +1162,14 @@ where
                 out.insert(name.clone(), AggResult::RareTerms(result));
             }
             AggKind::SignificantTerms(ref st_spec) => {
+                crate::term_filters::reject_pattern_on_non_string(
+                    name,
+                    &st_spec.field,
+                    st_spec.include.as_ref(),
+                    st_spec.exclude.as_ref(),
+                    segments,
+                    sec,
+                )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
                 let result = execute_significant_terms_agg(
                     st_spec,

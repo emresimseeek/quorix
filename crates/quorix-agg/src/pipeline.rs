@@ -433,6 +433,13 @@ struct ConstBucketView<'a> {
     sub_aggs: &'a BTreeMap<String, AggResult>,
 }
 
+/// Sub-aggregations of every bucket of a bucket aggregation, `None` for other results.
+pub(crate) fn const_bucket_views_of(
+    result: &AggResult,
+) -> Option<Vec<&BTreeMap<String, AggResult>>> {
+    const_bucket_views(result).map(|views| views.into_iter().map(|b| b.sub_aggs).collect())
+}
+
 fn const_bucket_views(result: &AggResult) -> Option<Vec<ConstBucketView<'_>>> {
     match result {
         AggResult::Terms(TermsResult { buckets, .. }) => Some(
@@ -1414,14 +1421,33 @@ fn execute_sibling_pipeline(
     };
 
     let parsed = parse_buckets_path(raw_path)?;
-    if parsed.segments.len() < 2 {
+    // `agg.metric` names the bucket aggregation and the metric below it, like `agg>metric`.
+    let mut segments = parsed.segments.clone();
+    if let [BucketsPathSegment::Agg { name, sub_path }] = segments.as_slice()
+        && let Some((metric, rest)) = sub_path.split_first()
+    {
+        segments = vec![
+            BucketsPathSegment::Agg {
+                name: name.clone(),
+                sub_path: Vec::new(),
+            },
+            BucketsPathSegment::Agg {
+                name: metric.clone(),
+                sub_path: rest.to_vec(),
+            },
+        ];
+    }
+    if segments.len() < 2 {
         return Err(agg_exec_err(format!(
             "Sibling pipeline [{name}] requires a bucket path containing `>` (got [{raw_path}])"
         )));
     }
-    validate_path_against_tree(tree, &parsed.segments, &parsed.raw, false)?;
+    if let Some(err) = crate::path_errors::explain_sibling_path(results, &segments) {
+        return Err(err);
+    }
+    validate_path_against_tree(tree, &segments, &parsed.raw, false)?;
 
-    let raw_series = collect_sibling_series(results, &parsed.segments, &parsed.raw)?;
+    let raw_series = collect_sibling_series(results, &segments, &parsed.raw)?;
     let values = apply_gap_policy_sibling(&raw_series, gap_policy);
 
     match pipe {

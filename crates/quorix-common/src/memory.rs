@@ -734,12 +734,17 @@ impl Drop for TlsCache {
     }
 }
 
+/// Default of `search.max_buckets`.
+const DEFAULT_BUCKET_LIMIT: u64 = 65_535;
+
 #[derive(Debug)]
 struct RegistryInner {
     id: u64,
     batch_size_bytes: u64,
     breakers: [BreakerCounter; BREAKER_COUNT],
     slots: Mutex<Vec<Weak<ThreadCreditSlot>>>,
+    /// `search.max_buckets` as the aggregations of the running searches see it.
+    bucket_limit: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1176,6 +1181,7 @@ impl CircuitBreakerRegistry {
                 batch_size_bytes,
                 breakers,
                 slots: Mutex::new(Vec::new()),
+                bucket_limit: AtomicU64::new(DEFAULT_BUCKET_LIMIT),
             }),
         }
     }
@@ -1191,6 +1197,17 @@ impl CircuitBreakerRegistry {
             kind,
             bytes,
         })
+    }
+
+    /// Sets the number of buckets one aggregation may create (`search.max_buckets`).
+    pub fn set_bucket_limit(&self, limit: u64) {
+        self.inner.bucket_limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Number of buckets one aggregation may create (`search.max_buckets`).
+    #[must_use]
+    pub fn bucket_limit(&self) -> u64 {
+        self.inner.bucket_limit.load(Ordering::Relaxed)
     }
 
     /// Flushes all unused credits cached in the calling thread's local bank back to global counters.

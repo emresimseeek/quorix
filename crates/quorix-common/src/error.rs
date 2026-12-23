@@ -46,6 +46,9 @@ pub struct CausedBy {
     /// Index name, for causes that belong to an index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// Bucket limit that was exceeded (`too_many_buckets_exception`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_buckets: Option<u64>,
     /// Optional deeper underlying cause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<Box<CausedBy>>,
@@ -60,6 +63,7 @@ impl CausedBy {
             reason: reason.into(),
             index_uuid: None,
             index: None,
+            max_buckets: None,
             caused_by: None,
         }
     }
@@ -641,8 +645,15 @@ impl QuorixError {
             | Self::ResourceAlreadyExists { .. }
             | Self::InvalidIndexName { .. }
             | Self::TaskCancelled { .. }
-            | Self::AggregationExecution { .. }
             | Self::TooComplexToDeterminize { .. } => 400,
+            // The aggregations of a request that cannot add up are a failure of the node.
+            Self::AggregationExecution { reason }
+                if reason.starts_with("buckets_path must reference")
+                    || reason.starts_with("Aggregation [") =>
+            {
+                500
+            }
+            Self::AggregationExecution { .. } => 400,
             Self::Unauthorized { .. } => 401,
             Self::Forbidden { .. } | Self::ClusterBlock { .. } => 403,
             Self::IndexNotFound { .. }
@@ -1033,6 +1044,7 @@ impl QuorixError {
                         reason: inner.reason,
                         index_uuid: None,
                         index: None,
+                        max_buckets: None,
                         caused_by: inner.caused_by,
                     })
                 });

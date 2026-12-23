@@ -1863,6 +1863,7 @@ impl<F> AdminHttpHandler<F> {
                 out.push(b'}');
             }
             out.push(b']');
+            crate::node_modules::write_modules(&mut out);
         }
         out.push(b'}');
         out

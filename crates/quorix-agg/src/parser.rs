@@ -33,15 +33,15 @@ use crate::ast::{
     GeohashGridSpec, GeohexGridSpec, GeotileGridSpec, GlobalSpec, HistogramSpec, IpRangeEntry,
     IpRangeSpec, MAX_ADJACENCY_MATRIX_FILTERS, MAX_CARDINALITY_PRECISION_THRESHOLD,
     MAX_HDR_SIGNIFICANT_DIGITS, MAX_RARE_TERMS_MAX_DOC_COUNT, MIN_CARDINALITY_PRECISION_THRESHOLD,
-    MIN_HDR_SIGNIFICANT_DIGITS, MatrixStatsMode, MatrixStatsSpec, MedianAbsoluteDeviationSpec,
-    MetricAggSpec, MissingSpec, MovingFnBuiltin, MovingFnSpec, MultiTermField, MultiTermsSpec,
-    NestedAggSpec, NumericRangeEntry, ParentAggSpec, PercentileMethod, PercentileRanksSpec,
-    PercentilesBucketSpec, PercentilesSpec, PipelineAggSpec, RangeSpec, RareTermsSpec,
-    ReverseNestedSpec, SamplerSpec, SerialDiffSpec, SiblingPipelineSpec, SignificanceHeuristic,
-    SignificantTermsSpec, SignificantTextSpec, TermsAggSpec, TermsCollectMode, TermsFilter,
-    TermsMissing, TermsOrderCriterion, TermsOrderDir, TermsOrderKey, TopHitsSourceSpec,
-    TopHitsSpec, TopMetricsField, TopMetricsSpec, TopSortMissing, TopSortOrder, TopSortSpec,
-    ValueSourceExt, VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
+    MatrixStatsMode, MatrixStatsSpec, MedianAbsoluteDeviationSpec, MetricAggSpec, MissingSpec,
+    MovingFnBuiltin, MovingFnSpec, MultiTermField, MultiTermsSpec, NestedAggSpec,
+    NumericRangeEntry, ParentAggSpec, PercentileMethod, PercentileRanksSpec, PercentilesBucketSpec,
+    PercentilesSpec, PipelineAggSpec, RangeSpec, RareTermsSpec, ReverseNestedSpec, SamplerSpec,
+    SerialDiffSpec, SiblingPipelineSpec, SignificanceHeuristic, SignificantTermsSpec,
+    SignificantTextSpec, TermsAggSpec, TermsCollectMode, TermsFilter, TermsMissing,
+    TermsOrderCriterion, TermsOrderDir, TermsOrderKey, TopHitsSourceSpec, TopHitsSpec,
+    TopMetricsField, TopMetricsSpec, TopSortMissing, TopSortOrder, TopSortSpec, ValueSourceExt,
+    VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
 };
 use crate::field_names::{self as names, FORMAT, SCRIPT, TIME_ZONE, VALUES_SOURCE};
 
@@ -60,7 +60,49 @@ pub fn parse_aggs_bytes(input: &[u8]) -> QuorixResult<AggTree> {
     if reader.skip_ws().is_some() {
         return Err(reader.error_at_prev("trailing characters after aggregations JSON"));
     }
+    validate_placement(&tree, None, true)?;
     Ok(tree)
+}
+
+/// Checks where aggregations may sit: `composite` only below `nested`, `filter` and
+/// `reverse_nested` parents, parent pipelines never at the top level.
+fn validate_placement(
+    tree: &AggTree,
+    unsafe_parent: Option<&'static str>,
+    top: bool,
+) -> QuorixResult<()> {
+    for (name, spec) in &tree.aggs {
+        if top
+            && matches!(
+                &spec.kind,
+                AggKind::Pipeline(PipelineAggSpec::BucketSort(_))
+            )
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "bucket_sort aggregation [{name}] must be declared inside of another aggregation"
+                ),
+            });
+        }
+        if let (AggKind::Composite(_), Some(parent)) = (&spec.kind, unsafe_parent) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "[composite] aggregation cannot be used with a parent aggregation of type: [{parent}]"
+                ),
+            });
+        }
+        let next = match &spec.kind {
+            AggKind::Nested(_) | AggKind::Filter(_) | AggKind::ReverseNested(_) => unsafe_parent,
+            AggKind::Pipeline(_) => unsafe_parent,
+            AggKind::Terms(_) => Some("TermsAggregatorFactory"),
+            AggKind::Histogram(_) => Some("HistogramAggregatorFactory"),
+            AggKind::DateHistogram(_) => Some("DateHistogramAggregatorFactory"),
+            AggKind::Composite(_) => Some("CompositeAggregatorFactory"),
+            _ => Some("AggregatorFactory"),
+        };
+        validate_placement(&spec.sub_aggs, next, false)?;
+    }
+    Ok(())
 }
 
 fn line_col(input: &[u8], byte_offset: usize) -> (u32, u32) {
@@ -443,12 +485,35 @@ impl<'a> AggParser<'a> {
         Ok(raw)
     }
 
+    /// A number, or `null` for a bound that is not set.
+    fn read_nullable_f64(&mut self, field_name: &str) -> QuorixResult<Option<f64>> {
+        if self.peek_ws() == Some(b'n') {
+            self.parser.read.eat(1);
+            self.parse_literal_after_first(b"null")?;
+            return Ok(None);
+        }
+        self.read_f64_value(field_name).map(Some)
+    }
+
+    /// A string, or `null` for a bound that is not set.
+    fn read_nullable_string(&mut self) -> QuorixResult<Option<String>> {
+        if self.peek_ws() == Some(b'n') {
+            self.parser.read.eat(1);
+            self.parse_literal_after_first(b"null")?;
+            return Ok(None);
+        }
+        self.read_string().map(Some)
+    }
+
     fn read_f64_value(&mut self, field_name: &str) -> QuorixResult<f64> {
         let val = match self.skip_ws() {
             Some(b'"') => {
                 let s = self.read_string_after_quote()?;
                 s.parse::<f64>().map_err(|_| {
-                    self.error_at_prev(format!("invalid numeric value [{s}] for [{field_name}]"))
+                    self.error_at_prev(format!(
+                        "[{}] failed to parse field [{field_name}]",
+                        self.agg_type
+                    ))
                 })?
             }
             Some(b) if b == b'-' || b.is_ascii_digit() => {
@@ -1313,9 +1378,10 @@ impl<'a> AggParser<'a> {
                 "compression" => {
                     let c = self.read_f64_value("compression")?;
                     if !c.is_finite() || c <= 0.0 {
-                        return Err(self.error_at_prev(
-                            "[median_absolute_deviation] [compression] must be positive",
-                        ));
+                        return Err(self.error_at_prev(format!(
+                            "[compression] must be greater than 0. Found [{c:?}] in [{}]",
+                            self.agg_name
+                        )));
                     }
                     compression = c;
                 }
@@ -1445,7 +1511,10 @@ impl<'a> AggParser<'a> {
                 "sigma" => {
                     let s = self.read_f64_value("sigma")?;
                     if s < 0.0 {
-                        return Err(self.error_at_prev("[sigma] must be >= 0"));
+                        return Err(self.error_at_prev(format!(
+                            "[sigma] must be greater than or equal to 0. Found [{s:?}] in [{}]",
+                            self.agg_name
+                        )));
                     }
                     sigma = s;
                 }
@@ -1666,7 +1735,14 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "precision_threshold" => {
-                    let v = self.read_u64_value("precision_threshold")?;
+                    let raw = self.read_i64_value("precision_threshold")?;
+                    if raw < 0 {
+                        return Err(self.error_at_prev(format!(
+                            "[precisionThreshold] must be greater than or equal to 0. Found [{raw}] in [{}]",
+                            self.agg_name
+                        )));
+                    }
+                    let v = raw as u64;
                     let clamped = v.clamp(
                         MIN_CARDINALITY_PRECISION_THRESHOLD as u64,
                         MAX_CARDINALITY_PRECISION_THRESHOLD as u64,
@@ -1725,8 +1801,10 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "compression" => {
                     let c = self.read_f64_value("tdigest.compression")?;
-                    if c <= 0.0 {
-                        return Err(self.error_at_prev("[tdigest.compression] must be > 0"));
+                    if c < 0.0 {
+                        return Err(self.error_at_prev(format!(
+                            "[compression] must be greater than or equal to 0. Found [{c:?}]"
+                        )));
                     }
                     compression = c;
                 }
@@ -1766,14 +1844,11 @@ impl<'a> AggParser<'a> {
             self.expect_colon()?;
             match key.as_str() {
                 "number_of_significant_value_digits" => {
-                    let v = self.read_u64_value("hdr.number_of_significant_value_digits")?;
-                    if !(u64::from(MIN_HDR_SIGNIFICANT_DIGITS)
-                        ..=u64::from(MAX_HDR_SIGNIFICANT_DIGITS))
-                        .contains(&v)
-                    {
-                        return Err(self.error_at_prev(format!(
-                            "[hdr.number_of_significant_value_digits] must be within {MIN_HDR_SIGNIFICANT_DIGITS}..={MAX_HDR_SIGNIFICANT_DIGITS}"
-                        )));
+                    let v = self.read_i64_value("hdr.number_of_significant_value_digits")?;
+                    if !(0..=i64::from(MAX_HDR_SIGNIFICANT_DIGITS)).contains(&v) {
+                        return Err(self.error_at_prev(
+                            "[numberOfSignificantValueDigits] must be between 0 and 5",
+                        ));
                     }
                     digits = v as u8;
                 }
@@ -2156,7 +2231,7 @@ impl<'a> AggParser<'a> {
             };
             let key = match key_str.as_str() {
                 "_count" => TermsOrderKey::Count,
-                "_key" => TermsOrderKey::Key,
+                "_key" | "_term" | "_time" => TermsOrderKey::Key,
                 other => TermsOrderKey::SubAgg(other.to_owned()),
             };
             out.push(TermsOrderCriterion::new(key, dir));
@@ -2385,11 +2460,10 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let min =
-            min.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [min]")))?;
-        let max =
-            max.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [max]")))?;
-        Ok(Bounds::new(min, max))
+        Ok(Bounds::new(
+            min.unwrap_or(f64::NEG_INFINITY),
+            max.unwrap_or(f64::INFINITY),
+        ))
     }
 
     fn parse_date_bounds(
@@ -2435,11 +2509,10 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let min =
-            min.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [min]")))?;
-        let max =
-            max.ok_or_else(|| self.error_at_prev(format!("[{field_name}] requires [max]")))?;
-        Ok(Bounds::new(min, max))
+        Ok(Bounds::new(
+            min.unwrap_or(DateBound::Unbounded),
+            max.unwrap_or(DateBound::Unbounded),
+        ))
     }
 
     fn parse_histogram_body(&mut self, depth: usize) -> QuorixResult<HistogramSpec> {
@@ -2826,8 +2899,8 @@ impl<'a> AggParser<'a> {
                             self.expect_colon()?;
                             match k.as_str() {
                                 "key" => entry_key = Some(self.read_string()?),
-                                "from" => from = Some(self.read_f64_value("from")?),
-                                "to" => to = Some(self.read_f64_value("to")?),
+                                "from" => from = self.read_nullable_f64("from")?,
+                                "to" => to = self.read_nullable_f64("to")?,
                                 other => {
                                     return Err(names::nested_unknown_field(
                                         "range",
@@ -3076,8 +3149,8 @@ impl<'a> AggParser<'a> {
                             match k.as_str() {
                                 "key" => entry_key = Some(self.read_string()?),
                                 "mask" => mask = Some(self.read_string()?),
-                                "from" => from = Some(self.read_string()?),
-                                "to" => to = Some(self.read_string()?),
+                                "from" => from = self.read_nullable_string()?,
+                                "to" => to = self.read_nullable_string()?,
                                 other => {
                                     return Err(names::parsing(format!(
                                         "Unexpected ip range parameter: [{other}]"
@@ -3223,7 +3296,10 @@ impl<'a> AggParser<'a> {
                 "sigma" => {
                     let s = self.read_f64_value("sigma")?;
                     if s < 0.0 {
-                        return Err(self.error_at_prev("[sigma] must be >= 0"));
+                        return Err(self.error_at_prev(format!(
+                            "[sigma] must be greater than or equal to 0. Found [{s:?}] in [{}]",
+                            self.agg_name
+                        )));
                     }
                     sigma = s;
                 }
@@ -3311,6 +3387,15 @@ impl<'a> AggParser<'a> {
 
     fn parse_bucket_sort_entry(&mut self, depth: usize) -> QuorixResult<TermsOrderCriterion> {
         self.check_depth(depth)?;
+        if self.peek_ws() == Some(b'"') {
+            let name = self.read_string()?;
+            let key = match name.as_str() {
+                "_count" => TermsOrderKey::Count,
+                "_key" => TermsOrderKey::Key,
+                _ => TermsOrderKey::SubAgg(name),
+            };
+            return Ok(TermsOrderCriterion::new(key, TermsOrderDir::Asc));
+        }
         self.expect_byte(b'{', "`{` starting bucket_sort sort entry")?;
         let key_name = self.read_string()?;
         self.expect_colon()?;
@@ -3427,7 +3512,7 @@ impl<'a> AggParser<'a> {
                                 Some(b',') if !arr_first => {
                                     self.parser.read.eat(1);
                                 }
-                                Some(b'{') if arr_first => {}
+                                Some(b'{' | b'"') if arr_first => {}
                                 _ => {
                                     return Err(self.error(
                                         "expected sort object or `]` in [bucket_sort.sort]",
@@ -3438,7 +3523,7 @@ impl<'a> AggParser<'a> {
                             sort.push(self.parse_bucket_sort_entry(depth + 1)?);
                         }
                     }
-                    Some(b'{') => {
+                    Some(b'{' | b'"') => {
                         sort.push(self.parse_bucket_sort_entry(depth + 1)?);
                     }
                     _ => {
@@ -3747,11 +3832,13 @@ impl<'a> AggParser<'a> {
                 "gap_policy" => gap_policy = self.parse_gap_policy("moving_fn")?,
                 "format" => format = Some(self.read_string()?),
                 "window" => {
-                    let w = self.read_u64_value("window")? as usize;
-                    if w == 0 {
-                        return Err(self.error_at_prev("[moving_fn.window] must be >= 1"));
+                    let w = self.read_i64_value("window")?;
+                    if w <= 0 {
+                        return Err(
+                            self.error_at_prev("[window] must be a positive, non-zero integer.")
+                        );
                     }
-                    window = Some(w);
+                    window = Some(w as usize);
                 }
                 "shift" => shift = self.read_u64_value("shift")? as usize,
                 "script" => builtin = Some(self.parse_moving_fn_script(depth + 1)?),
@@ -5660,6 +5747,19 @@ impl<'a> AggParser<'a> {
                                     ))
                                 })?);
                             }
+                            "interval" => {
+                                // Deprecated alias for `calendar_interval` / `fixed_interval`.
+                                let s = self.read_string()?;
+                                if let Some(cal) = CalendarInterval::parse(&s) {
+                                    calendar_interval = Some(cal);
+                                } else if let Some(fixed) = FixedInterval::parse(&s) {
+                                    fixed_interval = Some(fixed);
+                                } else {
+                                    return Err(self.error_at_prev(format!(
+                                        "invalid [interval] value [{s}] in composite.date_histogram"
+                                    )));
+                                }
+                            }
                             "time_zone" => time_zone = Some(self.read_string()?),
                             "offset" => offset = Some(self.read_string()?),
                             "format" => dh_format = Some(self.read_date_format()?),
@@ -5797,6 +5897,7 @@ impl<'a> AggParser<'a> {
         self.expect_byte(b'{', "composite")?;
         let mut size = DEFAULT_COMPOSITE_SIZE;
         let mut sources: Vec<CompositeSource> = Vec::new();
+        let mut sources_given = false;
         let mut after_key: Option<std::collections::BTreeMap<String, CompositeKeyValue>> = None;
         let mut first = true;
         loop {
@@ -5823,6 +5924,7 @@ impl<'a> AggParser<'a> {
                     size = s as usize;
                 }
                 "sources" => {
+                    sources_given = true;
                     self.expect_byte(b'[', "composite.sources")?;
                     let mut sf = true;
                     loop {
@@ -5898,9 +6000,27 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
+        if !sources_given {
+            return Err(names::parsing("Required [sources]".to_owned()));
+        }
         if sources.is_empty() {
             return Err(QuorixError::IllegalArgument {
-                reason: "composite aggregation requires at least one entry in [sources]".to_owned(),
+                reason: "Composite [sources] cannot be null or empty".to_owned(),
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut duplicates: Vec<&str> = Vec::new();
+        for src in &sources {
+            if !seen.insert(src.name.as_str()) && !duplicates.contains(&src.name.as_str()) {
+                duplicates.push(&src.name);
+            }
+        }
+        if !duplicates.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Composite source names must be unique, found duplicates: [{}]",
+                    duplicates.join(", ")
+                ),
             });
         }
         Ok(CompositeSpec {
@@ -6244,8 +6364,8 @@ impl<'a> AggParser<'a> {
                             self.expect_byte(b':', "geo_distance.ranges[]")?;
                             match rk.as_str() {
                                 "key" => rkey = Some(self.read_string()?),
-                                "from" => from = Some(self.read_f64_value("from")?),
-                                "to" => to = Some(self.read_f64_value("to")?),
+                                "from" => from = self.read_nullable_f64("from")?,
+                                "to" => to = self.read_nullable_f64("to")?,
                                 other => {
                                     return Err(names::parsing(format!(
                                         "Failed to parse object: unknown field [{other}] found"

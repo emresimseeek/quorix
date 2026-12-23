@@ -2,12 +2,30 @@
 //!.
 
 use quorix_common::{
-    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixResult, SecurityContext,
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
+    SecurityContext,
 };
 use quorix_index::SegmentReader;
 use quorix_query::SelectionMask;
 
 use crate::ast::MetricResult;
+
+/// Marker prefix in the reason of a [`QuorixError::CircuitBreaking`] that stands for
+/// `too_many_buckets_exception`.
+pub const TOO_MANY_BUCKETS_MARKER: &str = "too_many_buckets_exception:";
+
+/// The error of an aggregation that wants more than `limit` buckets (`search.max_buckets`).
+#[must_use]
+pub fn too_many_buckets_error(limit: u64, actual: u64) -> QuorixError {
+    QuorixError::CircuitBreaking {
+        reason: format!(
+            "{TOO_MANY_BUCKETS_MARKER}Trying to create too many buckets. Must be less than or equal to: [{limit}] but was [{actual}]. This limit can be set by changing the [search.max_buckets] cluster level setting."
+        ),
+        bytes_wanted: actual,
+        bytes_limit: limit,
+        durability: None,
+    }
+}
 
 /// Score of a matching document, by segment and document number.
 pub type ScoreSource<'a> = &'a (dyn Fn(usize, u32) -> f32 + Sync);
@@ -82,6 +100,13 @@ impl<'a> AggContext<'a> {
             scores: Some(scores),
             ..self
         }
+    }
+
+    /// Number of buckets one aggregation may create (`search.max_buckets`).
+    #[must_use]
+    pub fn max_buckets(&self) -> u64 {
+        self.breaker
+            .map_or(65_535, CircuitBreakerRegistry::bucket_limit)
     }
 
     /// Circuit breaker that memory is reserved against.

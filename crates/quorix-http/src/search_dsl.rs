@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use quorix_agg::{
-    AggKind, AggTree, MetricAggSpec, PercentileMethod, TopHitsSpec, parse_aggs_bytes,
+    AggKind, AggTree, MetricAggSpec, PercentileMethod, PipelineAggSpec, TopHitsSpec,
+    parse_aggs_bytes,
 };
-use quorix_common::{CausedBy, OpenSearchErrorEnvelope, QuorixError, QuorixResult};
+use quorix_common::{CausedBy, FieldType, OpenSearchErrorEnvelope, QuorixError, QuorixResult};
 use quorix_query::{
     GeoDistanceType, GeoDistanceUnit, GeoPoint, Query, SliceQuery, TotalHitsRelation,
     TrackTotalHits, parse_query_dsl_bytes,
@@ -2238,7 +2239,16 @@ fn agg_typed_keys_prefix(kind: &AggKind) -> &'static str {
         AggKind::GeohashGrid(_) => "geohash_grid",
         AggKind::GeotileGrid(_) => "geotile_grid",
         AggKind::GeohexGrid(_) => "geohex_grid",
-        AggKind::Pipeline(pipe) => pipe.type_name(),
+        AggKind::Pipeline(pipe) => match pipe {
+            PipelineAggSpec::MinBucket(_) | PipelineAggSpec::MaxBucket(_) => "bucket_metric_value",
+            PipelineAggSpec::AvgBucket(_)
+            | PipelineAggSpec::SumBucket(_)
+            | PipelineAggSpec::CumulativeSum(_)
+            | PipelineAggSpec::SerialDiff(_)
+            | PipelineAggSpec::MovingFn(_)
+            | PipelineAggSpec::BucketScript(_) => "simple_value",
+            other => other.type_name(),
+        },
         AggKind::Nested(_) => "nested",
         AggKind::ReverseNested(_) => "reverse_nested",
         AggKind::Children(_) => "children",
@@ -2247,12 +2257,103 @@ fn agg_typed_keys_prefix(kind: &AggKind) -> &'static str {
     }
 }
 
-fn rename_agg_object(obj: &mut serde_json::Map<String, serde_json::Value>, tree: &AggTree) {
+/// Kind of the keys a terms-like aggregation produces, which picks its typed-keys prefix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermsKeys {
+    Unmapped,
+    String,
+    Long,
+    Double,
+    UnsignedLong,
+}
+
+fn terms_keys_of(field_type: Option<FieldType>, result: &serde_json::Value) -> TermsKeys {
+    match field_type {
+        Some(FieldType::UnsignedLong) => TermsKeys::UnsignedLong,
+        Some(
+            FieldType::Float | FieldType::Double | FieldType::HalfFloat | FieldType::ScaledFloat,
+        ) => TermsKeys::Double,
+        Some(
+            FieldType::Byte
+            | FieldType::Short
+            | FieldType::Integer
+            | FieldType::Long
+            | FieldType::Date
+            | FieldType::DateNanos
+            | FieldType::Boolean
+            | FieldType::TokenCount,
+        ) => TermsKeys::Long,
+        Some(_) => TermsKeys::String,
+        None => match result
+            .get("buckets")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|buckets| buckets.first())
+            .and_then(|bucket| bucket.get("key"))
+        {
+            Some(serde_json::Value::String(_)) => TermsKeys::String,
+            Some(serde_json::Value::Number(n)) if n.is_f64() => TermsKeys::Double,
+            Some(serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => TermsKeys::Long,
+            _ => TermsKeys::Unmapped,
+        },
+    }
+}
+
+fn typed_prefix(
+    kind: &AggKind,
+    result: &serde_json::Value,
+    field_type: &dyn Fn(&str) -> Option<FieldType>,
+) -> &'static str {
+    let (field, names): (&str, [&'static str; 5]) = match kind {
+        AggKind::Terms(spec) => (
+            &spec.field,
+            ["umterms", "sterms", "lterms", "dterms", "ulterms"],
+        ),
+        AggKind::RareTerms(spec) => (
+            &spec.field,
+            [
+                "umrareterms",
+                "srareterms",
+                "lrareterms",
+                "lrareterms",
+                "lrareterms",
+            ],
+        ),
+        AggKind::SignificantTerms(spec) => (
+            &spec.field,
+            [
+                "umsigterms",
+                "sigsterms",
+                "siglterms",
+                "siglterms",
+                "siglterms",
+            ],
+        ),
+        _ => return agg_typed_keys_prefix(kind),
+    };
+    let ft = if field.is_empty() {
+        None
+    } else {
+        field_type(field)
+    };
+    match terms_keys_of(ft, result) {
+        TermsKeys::Unmapped => names[0],
+        TermsKeys::String => names[1],
+        TermsKeys::Long => names[2],
+        TermsKeys::Double => names[3],
+        TermsKeys::UnsignedLong => names[4],
+    }
+}
+
+fn rename_agg_object(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    tree: &AggTree,
+    field_type: &dyn Fn(&str) -> Option<FieldType>,
+) {
     let old = std::mem::take(obj);
     for (name, mut value) in old {
         let (new_name, sub_tree) = match tree.get(&name) {
             Some(spec) => (
-                format!("{}#{}", agg_typed_keys_prefix(&spec.kind), name),
+                format!("{}#{}", typed_prefix(&spec.kind, &value, field_type), name),
                 Some(&spec.sub_aggs),
             ),
             None => (name, None),
@@ -2267,14 +2368,14 @@ fn rename_agg_object(obj: &mut serde_json::Map<String, serde_json::Value>, tree:
                         serde_json::Value::Array(items) => {
                             for item in items {
                                 if let serde_json::Value::Object(bucket) = item {
-                                    rename_agg_object(bucket, sub_tree);
+                                    rename_agg_object(bucket, sub_tree, field_type);
                                 }
                             }
                         }
                         serde_json::Value::Object(map) => {
                             for bucket in map.values_mut() {
                                 if let serde_json::Value::Object(bucket) = bucket {
-                                    rename_agg_object(bucket, sub_tree);
+                                    rename_agg_object(bucket, sub_tree, field_type);
                                 }
                             }
                         }
@@ -2282,7 +2383,7 @@ fn rename_agg_object(obj: &mut serde_json::Map<String, serde_json::Value>, tree:
                     }
                 }
             } else {
-                rename_agg_object(inner, sub_tree);
+                rename_agg_object(inner, sub_tree, field_type);
             }
         }
         obj.insert(new_name, value);
@@ -2521,14 +2622,18 @@ pub fn inject_top_hits_index_in_aggregations(
 }
 
 /// Rewrites an `aggregations` JSON object with OpenSearch `?typed_keys` `<type>#<name>` keys.
-pub fn apply_typed_keys_to_aggregations(json: &str, tree: &AggTree) -> QuorixResult<String> {
+pub fn apply_typed_keys_to_aggregations(
+    json: &str,
+    tree: &AggTree,
+    field_type: &dyn Fn(&str) -> Option<FieldType>,
+) -> QuorixResult<String> {
     let mut value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| QuorixError::Internal {
             reason: format!("failed to parse aggregations JSON for typed_keys: {err}"),
             caused_by: None,
         })?;
     if let serde_json::Value::Object(obj) = &mut value {
-        rename_agg_object(obj, tree);
+        rename_agg_object(obj, tree, field_type);
     }
     serde_json::to_string(&value).map_err(|err| QuorixError::Internal {
         reason: format!("failed to serialize typed_keys aggregations JSON: {err}"),

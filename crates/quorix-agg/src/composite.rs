@@ -487,6 +487,11 @@ where
                         .format
                         .as_deref()
                         .and_then(|f| quorix_index::parse_date_with_format(text, f))
+                        .or_else(|| {
+                            let tz = resolve_time_zone(dh.time_zone.as_deref()).ok()?;
+                            crate::histogram::parse_date_math_ms_with_format(text, &tz, 0, None)
+                                .ok()
+                        })
                         .map_or_else(
                             || CanonicalKeyVal::String(text.clone()),
                             CanonicalKeyVal::Integer,
@@ -631,13 +636,12 @@ where
                 (CompositeSourceSpec::DateHistogram(dh), CanonicalKeyVal::Integer(ms))
                     if dh.format.is_some() =>
                 {
-                    CompositeKeyValue::String(
-                        quorix_index::format_epoch_millis_with_format(
-                            *ms,
-                            dh.format.as_deref().unwrap_or_default(),
-                        )
-                        .unwrap_or_else(|| ms.to_string()),
-                    )
+                    CompositeKeyValue::String(crate::histogram::format_epoch_millis_with_format(
+                        *ms,
+                        &resolve_time_zone(dh.time_zone.as_deref())
+                            .unwrap_or(jiff::tz::TimeZone::UTC),
+                        dh.format.as_deref(),
+                    ))
                 }
                 _ => val.to_kv(),
             };
