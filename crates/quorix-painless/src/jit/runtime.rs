@@ -3249,12 +3249,18 @@ fn invoke_map_method(
             }
         }
         "remove" => {
+            if arena.is_frozen_map(handle) {
+                return Err(ScriptError::UnsupportedOperation);
+            }
             let key = arg_at(args, 0)?;
             Ok(arena
                 .map_remove(handle, &key)
                 .unwrap_or_else(DefValue::null))
         }
         "clear" => {
+            if arena.is_frozen_map(handle) {
+                return Err(ScriptError::UnsupportedOperation);
+            }
             let mut keys = Vec::new();
             let entries = arena.map_entries(handle).ok_or(ScriptError::IllegalState)?;
             for (key, _) in entries {

@@ -731,3 +731,34 @@ fn params_cannot_be_modified_by_a_script() {
         .map_insert(handle, key, DefValue::from_i32(1))
         .expect("host can write after the run");
 }
+
+#[test]
+fn params_cannot_be_emptied_by_a_script() {
+    for source in ["params.remove('a'); return 1;", "params.clear(); return 1;"] {
+        let compiled = compile_tier0(source, ScriptContext::Update).expect("compiles");
+        let mut arena = ScriptArena::with_default_limits();
+        let params = arena.alloc_map().expect("map");
+        let inputs = Tier0Inputs::default().with_params(params);
+        let err = Tier0Vm::new()
+            .execute(&compiled, &mut arena, &inputs)
+            .expect_err("params is unmodifiable");
+        assert_eq!(err, ScriptError::UnsupportedOperation, "{source}");
+    }
+}
+
+#[test]
+fn params_stay_writable_in_score_and_aggregation_contexts() {
+    for context in [
+        ScriptContext::Score,
+        ScriptContext::Aggs,
+        ScriptContext::Field,
+    ] {
+        let compiled = compile_tier0("params.that = 3; return 1;", context).expect("compiles");
+        let mut arena = ScriptArena::with_default_limits();
+        let params = arena.alloc_map().expect("map");
+        let inputs = Tier0Inputs::default().with_params(params);
+        Tier0Vm::new()
+            .execute(&compiled, &mut arena, &inputs)
+            .unwrap_or_else(|err| panic!("{context:?} copies params: {err:?}"));
+    }
+}

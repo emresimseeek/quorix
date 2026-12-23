@@ -240,7 +240,32 @@ fn plan_column(
     sec: &SecurityContext,
 ) -> QuorixResult<Option<ColumnDef>> {
     let field = slot_field(kind, ext.slot).filter(|f| !f.is_empty());
-    let hint = ext.value_type.as_deref().and_then(target_of_hint);
+    let mut hint = ext.value_type.as_deref().and_then(target_of_hint);
+    if hint.is_none()
+        && ext.script.is_some()
+        && let Some(name) = &field
+    {
+        // A script over a numeric field yields numbers, which terms report as doubles.
+        let numeric = segments.iter().find_map(|s| {
+            let fid = s.field_id_by_name(name, sec)?;
+            s.field_info(fid, sec).map(|info| {
+                matches!(
+                    info.field_type.as_str(),
+                    "long"
+                        | "integer"
+                        | "short"
+                        | "byte"
+                        | "double"
+                        | "float"
+                        | "half_float"
+                        | "scaled_float"
+                )
+            })
+        });
+        if numeric == Some(true) {
+            hint = Some(Target::Double);
+        }
+    }
     let wants_missing = ext
         .missing
         .as_ref()
@@ -604,9 +629,11 @@ fn build_column(
                             push_script_value(&out, &mut values)?;
                         }
                     } else {
-                        let out = bridge.with_provider(|provider| {
-                            script.eval_on_provider(Some(provider), Some(sec), 0.0, &[], None)
-                        })?;
+                        let out = bridge
+                            .with_provider(|provider| {
+                                script.eval_on_provider(Some(provider), Some(sec), 0.0, &[], None)
+                            })
+                            .map_err(|err| name_bytes_source(err, def.hint))?;
                         push_script_value(&out, &mut values)?;
                     }
                 }
@@ -645,6 +672,21 @@ fn build_column(
             None
         },
     })
+}
+
+/// A string-valued script that returns a self-referencing collection names its value source.
+fn name_bytes_source(err: QuorixError, hint: Option<Target>) -> QuorixError {
+    match err {
+        QuorixError::IllegalArgument { reason }
+            if reason == quorix_painless::SELF_REFERENCE_MESSAGE
+                && matches!(hint, None | Some(Target::Keyword)) =>
+        {
+            QuorixError::IllegalArgument {
+                reason: format!("{reason} (ScriptBytesValues value)"),
+            }
+        }
+        other => other,
+    }
 }
 
 fn raw_param(value: &Raw) -> ScriptParam {

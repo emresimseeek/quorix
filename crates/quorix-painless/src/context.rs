@@ -36,6 +36,16 @@ impl ScriptContext {
         Self::PainlessTest,
     ];
 
+    /// Whether `params` is an unmodifiable map in this context, as in OpenSearch: the filter,
+    /// update, ingest and test contexts get the script's own map, the others a private copy.
+    #[must_use]
+    pub const fn params_unmodifiable(self) -> bool {
+        matches!(
+            self,
+            Self::Filter | Self::Update | Self::Ingest | Self::PainlessTest
+        )
+    }
+
     /// Canonical lowercase context name used by OpenSearch APIs and diagnostics.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

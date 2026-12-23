@@ -309,6 +309,7 @@ impl CompiledSlabScript {
                 self.id
             ))
         })?;
+        arena.set_freeze_enabled(self.context.params_unmodifiable());
         super::engine::execute_compiled(
             &self.constants,
             &self.call_sites,

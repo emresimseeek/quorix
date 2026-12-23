@@ -297,6 +297,7 @@ impl CompiledTier1 {
         // Keep module alive through the call by borrowing it.
         let _ = &self.module;
         let main_ptr = self.main_ptr;
+        arena.set_freeze_enabled(self._context.params_unmodifiable());
         execute_compiled(
             &self.constants,
             &self.call_sites,

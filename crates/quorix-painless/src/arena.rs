@@ -117,6 +117,7 @@ pub struct ScriptArena {
     used_bytes: usize,
     max_chunks: usize,
     frozen_maps: Vec<ChunkHandle>,
+    freeze_enabled: bool,
 }
 
 impl fmt::Debug for ScriptArena {
@@ -140,6 +141,7 @@ impl Default for ScriptArena {
             used_bytes: 0,
             max_chunks: SCRIPT_ARENA_MAX_CHUNKS,
             frozen_maps: Vec::new(),
+            freeze_enabled: false,
         }
     }
 }
@@ -160,6 +162,7 @@ impl ScriptArena {
             used_bytes: 0,
             max_chunks,
             frozen_maps: Vec::new(),
+            freeze_enabled: false,
         })
     }
 
@@ -760,9 +763,14 @@ impl ScriptArena {
 
     /// Makes `map` unmodifiable: later writes fail with `UnsupportedOperation`.
     pub fn freeze_map(&mut self, map: ChunkHandle) {
-        if !self.frozen_maps.contains(&map) {
+        if self.freeze_enabled && !self.frozen_maps.contains(&map) {
             self.frozen_maps.push(map);
         }
+    }
+
+    /// Chooses whether [`Self::freeze_map`] has an effect for the next run.
+    pub fn set_freeze_enabled(&mut self, enabled: bool) {
+        self.freeze_enabled = enabled;
     }
 
     /// Makes every frozen map writable again.

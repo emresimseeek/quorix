@@ -197,6 +197,7 @@ impl Tier0Vm {
         arena: &mut ScriptArena,
         inputs: &Tier0Inputs<'a>,
     ) -> Result<ExecutionOutput, ScriptError> {
+        arena.set_freeze_enabled(program.context.params_unmodifiable());
         let result = self.execute_frozen_params(program, arena, inputs);
         arena.thaw_maps();
         result
@@ -4540,6 +4541,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                 Ok(RegValue::Null)
             }
             "remove" => {
+                if self.arena.is_frozen_map(handle) {
+                    return Err(ScriptError::UnsupportedOperation);
+                }
                 if args.len() == 2 {
                     let key = box_value(arg_at(args, 0)?.clone())?;
                     let expected = box_value(arg_at(args, 1)?.clone())?;
@@ -4556,6 +4560,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                 Ok(removed.map_or(RegValue::Null, from_def))
             }
             "clear" => {
+                if self.arena.is_frozen_map(handle) {
+                    return Err(ScriptError::UnsupportedOperation);
+                }
                 let entries = self
                     .arena
                     .map_entries(handle)

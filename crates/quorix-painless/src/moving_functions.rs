@@ -9,19 +9,60 @@ pub const MAX_FORECASTS: usize = 10_000;
 /// `MovingFunctions.max`.
 #[must_use]
 pub fn max(values: &[f64]) -> f64 {
-    values.iter().copied().reduce(f64::max).unwrap_or(f64::NAN)
+    values.iter().copied().reduce(java_max).unwrap_or(f64::NAN)
+}
+
+/// `Math.max`: a gap poisons the result and `0.0` is above `-0.0`.
+fn java_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() { b } else { a }
+    } else if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+/// `Math.min`.
+fn java_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() { a } else { b }
+    } else if a <= b {
+        a
+    } else {
+        b
+    }
 }
 
 /// `MovingFunctions.min`.
 #[must_use]
 pub fn min(values: &[f64]) -> f64 {
-    values.iter().copied().reduce(f64::min).unwrap_or(f64::NAN)
+    values.iter().copied().reduce(java_min).unwrap_or(f64::NAN)
 }
 
 /// `MovingFunctions.sum`; gaps count as zero.
 #[must_use]
 pub fn sum(values: &[f64]) -> f64 {
-    values.iter().filter(|v| !v.is_nan()).sum()
+    // Compensated summation as in `DoubleStream.sum`.
+    let (mut sum, mut comp, mut simple) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &v in values {
+        let v = if v.is_nan() { 0.0 } else { v };
+        simple += v;
+        let tmp = v - comp;
+        let next = sum + tmp;
+        comp = (next - sum) - tmp;
+        sum = next;
+    }
+    let total = sum - comp;
+    if total.is_nan() && simple.is_infinite() {
+        simple
+    } else {
+        total
+    }
 }
 
 /// `MovingFunctions.unweightedAvg`.
@@ -136,11 +177,11 @@ pub fn holt_winters_forecast(
     multiplicative: bool,
     num_forecasts: usize,
 ) -> Result<Vec<f64>, NotEnoughData> {
-    if period == 0 || values.len() < period * 2 {
+    if period == 0 || period.checked_mul(2).is_none_or(|n| values.len() < n) {
         return Err(NotEnoughData(format!(
             "Holt-Winters aggregation requires at least (2 * period == 2 * {period} == {}) \
              data-points to function.  Only [{}] were provided.",
-            2 * period,
+            period.saturating_mul(2),
             values.len()
         )));
     }
@@ -244,6 +285,20 @@ mod tests {
         assert_eq!(sum(&[1.0, f64::NAN, 2.0]), 3.0);
         assert_eq!(ewma(&[f64::NAN, 2.0, 4.0], 0.5), 3.0);
         assert!(unweighted_avg(&[f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn min_and_max_follow_math_min_and_max() {
+        assert!(max(&[1.0, f64::NAN, 3.0]).is_nan());
+        assert!(min(&[1.0, f64::NAN]).is_nan());
+        assert!(max(&[-0.0, 0.0]).is_sign_positive());
+        assert!(min(&[0.0, -0.0]).is_sign_negative());
+        assert_eq!(max(&[1.0, 5.0, 3.0]), 5.0);
+    }
+
+    #[test]
+    fn sum_is_compensated() {
+        assert_eq!(sum(&[0.1; 10]), 1.0);
     }
 
     #[test]
