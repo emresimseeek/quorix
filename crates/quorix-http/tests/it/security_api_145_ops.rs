@@ -88,7 +88,11 @@ impl Reply {
         }
         assert!(
             self.status != StatusCode::NOT_FOUND
-                || self.json["error"]["type"] == "resource_not_found_exception",
+                || self.json["error"]["type"] == "resource_not_found_exception"
+                || (self.json["status"] == "NOT_FOUND"
+                    && self.json["message"]
+                        .as_str()
+                        .is_some_and(|text| text.ends_with("' not found."))),
             "{context}: unexpected 404 shape: {}",
             self.json
         );
@@ -1157,8 +1161,24 @@ async fn misc_security_endpoints_and_mutations() {
             "{}",
         )
         .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.json);
+    assert_eq!(reply.json["message"], "user 'alice' not found.");
+
+    // A user that is no service account gets no token.
+    let reply = node
+        .put(
+            "/_plugins/_security/api/internalusers/alice",
+            json!({"password": "Str0ng!Passw0rd"}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.json);
+    let reply = node
+        .post(
+            "/_plugins/_security/api/internalusers/alice/authtoken",
+            "{}",
+        )
+        .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json);
-    assert!(reply.json.get("token").is_none());
 
     let epoch = store.current_security_epoch();
     let events = store.audit_events().len();

@@ -155,8 +155,12 @@ fn assert_route_resolved(status: u16, body: &Value, context: &str) {
             !reason.contains("no handler found for uri"),
             "{context}: route-not-found 404: {body}"
         );
-        assert_eq!(
-            body["error"]["type"], "resource_not_found_exception",
+        let missing_entity = body["status"] == "NOT_FOUND"
+            && body["message"]
+                .as_str()
+                .is_some_and(|text| text.ends_with("' not found."));
+        assert!(
+            missing_entity || body["error"]["type"] == "resource_not_found_exception",
             "{context}: unexpected 404 shape: {body}"
         );
     }

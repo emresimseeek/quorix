@@ -24,7 +24,9 @@ use crate::policy::UserAccess;
 use crate::rbac::{
     ActionGroupRegistry, IndexPermission, RbacEvaluator, RoleDefinition, RoleMapping, UserIdentity,
 };
-use crate::static_config::{first_immutable_change, immutable_reason, overlay_static};
+use crate::static_config::{
+    first_immutable_change, immutable_reason, overlay_static, remove_static,
+};
 
 /// Cluster name until the server sets the configured one.
 const DEFAULT_CLUSTER_NAME: &str = "opensearch";
@@ -1017,7 +1019,10 @@ impl SecurityConfigStore {
         principal: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut collection = state.get(kind);
+        let stored = state.get(kind);
+        // The patch addresses what a read returns, static entries included.
+        let mut collection = stored.clone();
+        overlay_static(kind, &mut collection);
         let mut working = collection.clone();
         let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
         apply_json_patch(&mut working, &normalized_patch)?;
@@ -1025,6 +1030,7 @@ impl SecurityConfigStore {
         if let Some(reason) = first_immutable_change(kind, &collection, &working) {
             return Err(SecurityConfigError::Immutable { reason });
         }
+        remove_static(kind, &stored, &mut working);
         let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
         let event = SecurityAuditEvent {
             timestamp_ms: now_epoch_millis(),

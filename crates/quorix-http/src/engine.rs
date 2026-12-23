@@ -36,11 +36,12 @@ use quorix_cluster::{
 use quorix_common::{
     AliasAction, AliasDefinition, ApplyOutcome, BoxFuture, CancellationToken,
     CircuitBreakerRegistry, ClusterState, ClusterStateDelta, ComponentTemplate, DataStreamMetadata,
-    FieldId, FieldMapping, FieldType, IndexMapping, IndexMetadata, IndexSettings,
+    DocMappingGroup, FieldId, FieldMapping, FieldType, IndexMapping, IndexMetadata, IndexSettings,
     IndexSettingsUpdate, IndexTemplate, IndexUuid, LegacyIndexTemplate, LocalWalMetadataStore,
     MappingRejectionReason, MemoryBudget, MemoryProfile, MetadataStore, PoolKind, PoolStats,
     PrimaryTerm, PutMappingDelta, QuorixClock, QuorixError, QuorixResult, SecurityContext,
-    SegmentUlid, SeqNo, ShardId, ShardSearchFailure, ThreadPoolRegistry, wildcard_match,
+    SegmentUlid, SeqNo, ShardId, ShardSearchFailure, ThreadPoolRegistry, stage_mapping_group,
+    wildcard_match,
 };
 use quorix_index::{
     CompactionOptions, CompactionResult, ConcurrencyCheck, DeleteResultKind, DocOpType, DocumentId,
@@ -2003,6 +2004,50 @@ pub(crate) fn block_on_ready<T>(mut fut: BoxFuture<'_, T>) -> T {
 ///
 /// `total_fields.limit` violations surface as `400 illegal_argument_exception` mentioning the
 /// canonical `index.mapping.total_fields.limit` setting name.
+/// Fields that the root and the nested objects of one document add to the mapping.
+#[derive(Default)]
+struct DiscoveredFields {
+    /// The index mapping with the added fields; `None` while there are none.
+    mapping: Option<IndexMapping>,
+    /// The added fields as one group, so that they are accepted or refused together.
+    group: Option<DocMappingGroup>,
+}
+
+impl DiscoveredFields {
+    fn add(
+        &mut self,
+        index: &str,
+        metadata: &IndexMetadata,
+        group: &DocMappingGroup,
+    ) -> QuorixResult<()> {
+        let refused = |reason| mapping_rejection_error(index, &reason);
+        let mapping = self.mapping.get_or_insert_with(|| metadata.mapping.clone());
+        let (fields, _, _) = stage_mapping_group(
+            group,
+            &mapping.fields,
+            mapping.total_field_count(),
+            metadata.settings.total_fields_limit,
+        )
+        .map_err(refused)?;
+        mapping.fields.extend(fields);
+
+        let mut merged: BTreeMap<String, FieldMapping> = self
+            .group
+            .take()
+            .into_iter()
+            .flat_map(|group| group.fields)
+            .map(|field| (field.name.clone(), field))
+            .collect();
+        let (fields, _, _) = stage_mapping_group(group, &merged, 0, usize::MAX).map_err(refused)?;
+        merged.extend(fields);
+        self.group = Some(DocMappingGroup::new(
+            group.doc_group_id,
+            merged.into_values().collect(),
+        ));
+        Ok(())
+    }
+}
+
 pub(crate) fn mapping_rejection_error(index: &str, reason: &MappingRejectionReason) -> QuorixError {
     match reason {
         MappingRejectionReason::TotalFieldsLimitExceeded {
@@ -7198,6 +7243,13 @@ impl SingleNodeEngine {
             .map_err(normalize_mapping_limit_error)?;
         let mut prepared_nested: Vec<(Vec<u8>, u8, String, PreparedDocument<'static>)> =
             Vec::with_capacity(extracted_nested_children.len());
+        // Each nested object is read with the fields that the parts before it added.
+        let mut discovered = DiscoveredFields::default();
+        if !extracted_nested_children.is_empty()
+            && let Some(group) = &prepared.discovered_delta
+        {
+            discovered.add(&shard.name, &state.metadata, group)?;
+        }
         for part in extracted_nested_children {
             let wrapped = crate::nested_split::wrap_in_path(
                 &part.path,
@@ -7206,16 +7258,25 @@ impl SingleNodeEngine {
             let child_prep = MappingEngine::new()
                 .prepare_document_with_scratch_and_settings(
                     &shard.name,
-                    &state.metadata.mapping,
+                    discovered
+                        .mapping
+                        .as_ref()
+                        .unwrap_or(&state.metadata.mapping),
                     &state.metadata.settings,
                     0,
                     &wrapped,
                     &mut state.scratch,
                 )
                 .map_err(normalize_mapping_limit_error)?;
+            if let Some(group) = &child_prep.discovered_delta {
+                discovered.add(&shard.name, &state.metadata, group)?;
+            }
             prepared_nested.push((part.source, part.depth, part.path, child_prep.into_owned()));
         }
-        if let Some(group) = prepared.discovered_delta.clone() {
+        if let Some(group) = discovered
+            .group
+            .or_else(|| prepared.discovered_delta.clone())
+        {
             let delta = PutMappingDelta::new(shard.uuid, vec![group]);
             let outcome = self
                 .store
