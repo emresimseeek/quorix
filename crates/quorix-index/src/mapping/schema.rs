@@ -744,6 +744,10 @@ struct RawFieldDef {
     split_queries_on_whitespace: Option<RawParam>,
     #[serde(default)]
     relations: Option<super::join::RawRelations>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    include_in_parent: Option<RawParam>,
+    #[serde(default, deserialize_with = "deserialize_some_param")]
+    include_in_root: Option<RawParam>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -862,6 +866,10 @@ struct RenderedMappingBody<'a> {
 struct RenderedFieldDef<'a> {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     field_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    include_in_parent: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    include_in_root: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamic: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1337,6 +1345,8 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             || field.sub_fields.is_empty();
         return RenderedFieldDef {
             field_type: emit_type.then_some(field.field_type.as_str()),
+            include_in_parent: field.include_in_parent == Some(true),
+            include_in_root: field.include_in_root == Some(true),
             dynamic: field.dynamic.map(|d| d.as_str()),
             enabled: field.enabled,
             index: None,
@@ -1451,6 +1461,8 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
     let is_completion = field.field_type == FieldType::Completion;
     RenderedFieldDef {
         field_type: Some(field.field_type.as_str()),
+        include_in_parent: false,
+        include_in_root: false,
         dynamic: None,
         enabled: None,
         index: (default_indexed && !field.indexed).then_some(false),
@@ -1736,6 +1748,10 @@ fn build_field_mapping(
         });
     }
 
+    if field_type == FieldType::FlatObject {
+        reject_flat_object_parameters(index_name, leaf_name, &raw)?;
+    }
+
     let mut text_params = present_text_params(&raw);
     if field_type == FieldType::Join {
         text_params.retain(|(name, _)| *name != "eager_global_ordinals");
@@ -1793,6 +1809,27 @@ fn build_field_mapping(
         }
         if let Some(meta) = raw.meta {
             field.meta = Some(meta);
+        }
+        // An `object` reads both flags and ignores them, like OpenSearch.
+        let include_in_parent = nested_include_flag(
+            index_name,
+            full_path,
+            "include_in_parent",
+            raw.include_in_parent.as_ref(),
+        )?;
+        let include_in_root = nested_include_flag(
+            index_name,
+            full_path,
+            "include_in_root",
+            raw.include_in_root.as_ref(),
+        )?;
+        if field_type == FieldType::Nested {
+            if include_in_parent.is_some() {
+                field.include_in_parent = include_in_parent;
+            }
+            if include_in_root.is_some() {
+                field.include_in_root = include_in_root;
+            }
         }
         if let Some(properties) = raw.properties {
             insert_raw_properties(
@@ -2125,6 +2162,137 @@ fn present_text_params(raw: &RawFieldDef) -> Vec<(&'static str, &RawParam)> {
     .collect()
 }
 
+/// A boolean `include_in_parent` or `include_in_root`: `true` and `false`, also as strings.
+fn nested_include_flag(
+    index_name: &str,
+    full_path: &str,
+    name: &str,
+    value: Option<&RawParam>,
+) -> QuorixResult<Option<bool>> {
+    match value {
+        None => Ok(None),
+        Some(RawParam::Bool(b)) => Ok(Some(*b)),
+        Some(RawParam::Str(s)) if s == "true" => Ok(Some(true)),
+        Some(RawParam::Str(s)) if s == "false" => Ok(Some(false)),
+        Some(_) => Err(mapper_err(
+            index_name,
+            format!(
+                "Failed to parse mapping [_doc]: Could not convert [{full_path}.{name}] to boolean"
+            ),
+        )),
+    }
+}
+
+/// A `flat_object` reads the `index` parameter only; anything else is named like OpenSearch does.
+fn reject_flat_object_parameters(
+    index_name: &str,
+    leaf_name: &str,
+    raw: &RawFieldDef,
+) -> QuorixResult<()> {
+    fn text<T: std::fmt::Display>(v: &Option<T>) -> Option<String> {
+        v.as_ref().map(ToString::to_string)
+    }
+    fn param(v: &Option<RawParam>) -> Option<String> {
+        v.as_ref().map(RawParam::java_string)
+    }
+    let found: Vec<(&str, Option<String>)> = vec![
+        ("analyzer", text(&raw.analyzer)),
+        ("normalizer", text(&raw.normalizer)),
+        ("search_analyzer", text(&raw.search_analyzer)),
+        ("search_quote_analyzer", text(&raw.search_quote_analyzer)),
+        ("doc_values", text(&raw.doc_values)),
+        ("store", text(&raw.store)),
+        ("ignore_above", text(&raw.ignore_above)),
+        ("term_vector", text(&raw.term_vector)),
+        ("format", text(&raw.format)),
+        ("coerce", text(&raw.coerce)),
+        ("ignore_malformed", text(&raw.ignore_malformed)),
+        ("max_shingle_size", text(&raw.max_shingle_size)),
+        ("scaling_factor", text(&raw.scaling_factor)),
+        ("positive_score_impact", text(&raw.positive_score_impact)),
+        ("value", text(&raw.value)),
+        ("path", text(&raw.path)),
+        ("dimension", text(&raw.dimension)),
+        ("data_type", text(&raw.data_type)),
+        ("space_type", text(&raw.space_type)),
+        ("mode", text(&raw.mode)),
+        ("compression_level", text(&raw.compression_level)),
+        ("preserve_separators", text(&raw.preserve_separators)),
+        (
+            "preserve_position_increments",
+            text(&raw.preserve_position_increments),
+        ),
+        ("max_input_length", text(&raw.max_input_length)),
+        ("dynamic", raw.dynamic.as_ref().map(|d| format!("{d:?}"))),
+        ("enabled", text(&raw.enabled)),
+        ("norms", param(&raw.norms)),
+        ("similarity", param(&raw.similarity)),
+        ("index_options", param(&raw.index_options)),
+        ("boost", param(&raw.boost)),
+        ("eager_global_ordinals", param(&raw.eager_global_ordinals)),
+        ("fielddata", param(&raw.fielddata)),
+        (
+            "fielddata_frequency_filter",
+            param(&raw.fielddata_frequency_filter),
+        ),
+        ("position_increment_gap", param(&raw.position_increment_gap)),
+        ("index_phrases", param(&raw.index_phrases)),
+        ("index_prefixes", param(&raw.index_prefixes)),
+        (
+            "split_queries_on_whitespace",
+            param(&raw.split_queries_on_whitespace),
+        ),
+        (
+            "null_value",
+            raw.null_value.as_ref().map(|n| n.text.clone()),
+        ),
+        (
+            "meta",
+            raw.meta.as_ref().map(|m| {
+                let pairs: Vec<String> = m.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("{{{}}}", pairs.join(", "))
+            }),
+        ),
+        (
+            "copy_to",
+            raw.copy_to.as_ref().map(|c| match c.as_slice() {
+                [only] => only.clone(),
+                many => format!("[{}]", many.join(", ")),
+            }),
+        ),
+        (
+            "fields",
+            raw.fields.as_ref().map(|f| {
+                let pairs: Vec<String> = f
+                    .iter()
+                    .map(|(name, def)| {
+                        format!(
+                            "{name}={{type={}}}",
+                            def.field_type.as_deref().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", pairs.join(", "))
+            }),
+        ),
+        (
+            "properties",
+            raw.properties.as_ref().map(|_| "{}".to_owned()),
+        ),
+    ];
+    let rest: String = found
+        .iter()
+        .filter_map(|(name, v)| v.as_ref().map(|v| format!(" [{name} : {v}]")))
+        .collect();
+    if rest.is_empty() {
+        return Ok(());
+    }
+    Err(mapper_err(
+        index_name,
+        format!("Mapping definition for [{leaf_name}] has unsupported parameters: {rest}"),
+    ))
+}
+
 fn resolve_field_type(
     index_name: &str,
     full_path: &str,
@@ -2215,6 +2383,24 @@ fn validate_field_parameters(
             index_name,
             format!("multi-field [{full_path}] cannot define nested [fields]"),
         ));
+    }
+
+    if !matches!(field_type, FieldType::Object | FieldType::Nested) {
+        for (param, value) in [
+            ("include_in_parent", raw.include_in_parent.as_ref()),
+            ("include_in_root", raw.include_in_root.as_ref()),
+        ] {
+            if let Some(value) = value {
+                return Err(mapper_err(
+                    index_name,
+                    format!(
+                        "Mapping definition for [{}] has unsupported parameters:  [{param} : {}]",
+                        full_path.rsplit('.').next().unwrap_or(full_path),
+                        value.java_string()
+                    ),
+                ));
+            }
+        }
     }
 
     if matches!(field_type, FieldType::Object | FieldType::Nested) {

@@ -117,7 +117,8 @@ pub fn resolve_targets(
                 }
                 if let Some(bindings) = state.alias(alias_name) {
                     for (idx_name, def) in bindings.iter() {
-                        if def.is_hidden == Some(true)
+                        // A hidden alias answers a wildcard only when it starts with a dot.
+                        if (def.is_hidden == Some(true) && !part.starts_with('.'))
                             || !state.indices_by_name.contains_key(idx_name)
                         {
                             continue;

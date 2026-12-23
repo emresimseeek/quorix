@@ -1270,6 +1270,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 )),
             };
         }
+        if field.field_type == FieldType::FlatObject {
+            return Err(QuorixError::Parsing {
+                reason: format!(
+                    "[{full_path}] unexpected token [{}] in flat_object field value",
+                    sax_token_name(node)
+                ),
+                line: None,
+                col: None,
+                caused_by: None,
+            });
+        }
         let mut ignored = false;
         let coerced = self.coerce_scalar(full_path, field, node, &mut ignored)?;
         if ignored {
@@ -3262,6 +3273,8 @@ fn field_shell_from_existing(existing: &FieldMapping) -> FieldMapping {
         copy_to: Vec::new(),
         knn: existing.knn,
         join: None,
+        include_in_parent: None,
+        include_in_root: None,
         sub_fields: BTreeMap::new(),
     }
 }
@@ -4187,24 +4200,18 @@ fn parse_i64_from_str(s: &str) -> Option<i64> {
     parse_i64_from_number(s, true)
 }
 
+/// The unsigned 64 bit value of a decimal literal, read exactly like Java's `BigDecimal`. A
+/// fraction is cut off with `coerce` and refused without it; values beyond the range of an
+/// unsigned long give `None`.
 fn parse_u64_from_number(raw: &str, coerce: bool) -> Option<u64> {
-    if !is_float_lexical(raw) {
-        return raw.parse::<u64>().ok();
-    }
-    if !coerce {
+    let (value, fraction) = quorix_common::decimal::truncated_decimal(raw)?;
+    if fraction && !coerce {
         return None;
     }
-    let f = raw.parse::<f64>().ok()?.trunc();
-    if !f.is_finite() || f < 0.0 || f >= 18_446_744_073_709_551_616.0 {
-        return None;
-    }
-    Some(f as u64)
+    u64::try_from(value).ok()
 }
 
 fn parse_u64_from_str(s: &str) -> Option<u64> {
-    if !is_strict_numeric_literal(s) {
-        return None;
-    }
     parse_u64_from_number(s, true)
 }
 

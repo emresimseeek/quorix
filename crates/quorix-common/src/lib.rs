@@ -7,6 +7,7 @@ pub mod arena;
 pub mod bitset;
 pub mod cancel;
 pub mod clock_rng;
+pub mod decimal;
 pub mod error;
 pub mod hash;
 pub mod ids;
@@ -16,6 +17,7 @@ pub mod metadata;
 pub mod routing;
 pub mod security;
 pub mod simd;
+pub mod suggest;
 pub mod thread_pool;
 
 pub use arena::{Aligned64, BoundedQueryArena, CACHE_LINE_ALIGN};
