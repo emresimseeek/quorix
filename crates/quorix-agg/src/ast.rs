@@ -723,8 +723,8 @@ pub struct SignificantTextSpec {
     /// Explicit `_source` fields to re-analyze (defaults to `[field]` when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_fields: Vec<String>,
-    /// Whether to deduplicate near-identical foreground texts by content hash (default `true`).
-    #[serde(default = "default_true")]
+    /// Whether runs of tokens seen in earlier foreground texts are left out (default `false`).
+    #[serde(default)]
     pub filter_duplicate_text: bool,
     /// Maximum number of buckets returned (default `10`).
     pub size: usize,
@@ -751,10 +751,6 @@ pub struct SignificantTextSpec {
     /// Analyzer name resolved via `quorix_query::AnalyzerRegistry` (default `"standard"`).
     #[serde(default = "default_standard_analyzer")]
     pub analyzer: String,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 fn default_standard_analyzer() -> String {
