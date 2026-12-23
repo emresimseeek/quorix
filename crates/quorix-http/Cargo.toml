@@ -55,6 +55,7 @@ zstd = "0.14.5"
 [dev-dependencies]
 criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
+quorix-common = { workspace = true, features = ["test-support"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [[bench]]

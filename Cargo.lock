@@ -4492,10 +4492,14 @@ dependencies = [
  "crossbeam-queue",
  "hashbrown 0.17.2",
  "pulp",
+ "rcgen",
  "regex",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "xxhash-rust",
 ]
 

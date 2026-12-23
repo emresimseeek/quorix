@@ -11,6 +11,7 @@ use hyper::body::{Body, Bytes, Frame};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
+use quorix_common::outbound_tls::OutboundTls;
 use quorix_common::{QuorixError, QuorixResult};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -44,6 +45,9 @@ pub struct RemoteClientConfig {
     pub ssrf_policy: SsrfPolicy,
     /// Maximum accepted HTTP response body size in bytes.
     pub max_response_bytes: usize,
+    /// TLS client for `https://` endpoints; `None` uses the node-wide client (system roots plus
+    /// the configured certificate authorities).
+    pub tls: Option<OutboundTls>,
 }
 
 impl Default for RemoteClientConfig {
@@ -58,6 +62,7 @@ impl Default for RemoteClientConfig {
             circuit_breaker_reset_timeout: Duration::from_secs(30),
             ssrf_policy: SsrfPolicy::default(),
             max_response_bytes: 16 * 1024 * 1024,
+            tls: None,
         }
     }
 }
@@ -232,12 +237,14 @@ impl RemoteConnectorClient {
         let rendered_url = render_template(&action.url, &merged_params, &credentials)?;
         let parsed_url = self.config.ssrf_policy.validate_url(&rendered_url)?;
 
-        if parsed_url.scheme == "https" {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: "outbound TLS transport is not configured in this hyper http1 client"
-                    .to_owned(),
-            });
-        }
+        let tls = if parsed_url.scheme == "https" {
+            Some(match &self.config.tls {
+                Some(tls) => tls.clone(),
+                None => OutboundTls::shared()?,
+            })
+        } else {
+            None
+        };
 
         let mut headers = BTreeMap::new();
         for (name, raw_val) in &action.headers {
@@ -302,6 +309,7 @@ impl RemoteConnectorClient {
                     Bytes::from(body_bytes.clone()),
                     &self.config.ssrf_policy,
                     self.config.max_response_bytes,
+                    tls.as_ref(),
                 ),
             )
             .await
@@ -419,6 +427,7 @@ async fn send_http1_request(
     body: Bytes,
     ssrf_policy: &SsrfPolicy,
     max_response_bytes: usize,
+    tls: Option<&OutboundTls>,
 ) -> QuorixResult<(u16, Vec<u8>)> {
     // Resolve host and validate every resolved IP against SSRF policy before connecting.
     let addrs: Vec<_> = tokio::net::lookup_host((host, port))
@@ -446,6 +455,54 @@ async fn send_http1_request(
             caused_by: None,
         })?;
 
+    match tls {
+        Some(tls) => {
+            let secure = tls
+                .connect(stream, host)
+                .await
+                .map_err(|err| QuorixError::Io {
+                    reason: format!("TLS handshake with [{host}] failed: {err}"),
+                    caused_by: None,
+                })?;
+            exchange(
+                secure,
+                method,
+                host_header,
+                request_target,
+                headers,
+                body,
+                max_response_bytes,
+            )
+            .await
+        }
+        None => {
+            exchange(
+                stream,
+                method,
+                host_header,
+                request_target,
+                headers,
+                body,
+                max_response_bytes,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exchange<IO>(
+    stream: IO,
+    method: HttpMethod,
+    host_header: &str,
+    request_target: &str,
+    headers: &BTreeMap<String, String>,
+    body: Bytes,
+    max_response_bytes: usize,
+) -> QuorixResult<(u16, Vec<u8>)>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await

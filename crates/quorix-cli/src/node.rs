@@ -62,6 +62,7 @@ impl QuorixNode {
     /// indices + `.qseg` segments + trailing WAL records, and binds the HTTP server.
     pub async fn start(config: NodeConfig) -> QuorixResult<Self> {
         let logger = NodeLogger::new(&config.node_name);
+        quorix_common::outbound_tls::install_settings(config.outbound.clone());
 
         // Role-aware validation: every node must declare at least one valid role and
         // `cluster_manager`-only tiebreakers must not declare data/ingest/ml roles.

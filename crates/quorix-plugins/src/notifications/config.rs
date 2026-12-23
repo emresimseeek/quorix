@@ -8,11 +8,12 @@ use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
+use quorix_common::outbound_tls::OutboundTls;
 use quorix_common::{QuorixClock, QuorixError, QuorixResult, SystemClock};
 use quorix_ml::{
     AeadAlgorithm, AwsCredentials, EncryptedSecretEnvelope, KeyEncryptionProvider,
     ML_CONNECTOR_ALLOWED_ROLES, MockKmsProvider, NodeRoleSet, ParsedUrl, SsrfPolicy,
-    ZeroizingSecret, is_blocked_ip,
+    ZeroizingSecret, is_blocked_ip, parse_http_url,
 };
 
 use super::json::NotifyJson;
@@ -514,12 +515,52 @@ impl NotificationConfig {
     }
 }
 
+/// A CIDR block of the host deny list (`10.0.0.0/8`, `fd00::/8`, or a single address).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CidrBlock {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl CidrBlock {
+    fn parse(text: &str) -> Option<Self> {
+        let (addr, prefix) = match text.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix.parse::<u8>().ok()?)),
+            None => (text, None),
+        };
+        let network = addr.parse::<IpAddr>().ok()?;
+        let max = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        (prefix <= max).then_some(Self { network, prefix })
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        // An IPv4 address in IPv6 form must not slip past an IPv4 block.
+        let ip = ip.to_canonical();
+        let (net, ip) = match (self.network, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => (u128::from(u32::from(n)), u128::from(u32::from(i))),
+            (IpAddr::V6(n), IpAddr::V6(i)) => (u128::from(n), u128::from(i)),
+            _ => return false,
+        };
+        let bits: u32 = if self.network.is_ipv4() { 32 } else { 128 };
+        let host_bits = bits - u32::from(self.prefix);
+        host_bits >= 128 || (net >> host_bits) == (ip >> host_bits)
+    }
+}
+
 /// Outbound SSRF policy for Notifications channels, reusing `quorix_ml::SsrfPolicy` and
 /// `quorix_ml::is_blocked_ip`.
+///
+/// Private and loopback addresses are blocked unless the host is named in
+/// `quorix.notifications.allowed_private_hosts`. `opensearch.notifications.core.http.host_deny_list`
+/// (empty by default in OpenSearch) denies further hosts and address blocks.
 #[derive(Debug, Clone)]
 pub struct NotificationsSsrfPolicy {
     inner: SsrfPolicy,
     denied_hosts: Vec<String>,
+    allowed_private_hosts: Vec<String>,
+    deny_list_hosts: Vec<String>,
+    deny_list_blocks: Vec<CidrBlock>,
 }
 
 impl Default for NotificationsSsrfPolicy {
@@ -528,19 +569,46 @@ impl Default for NotificationsSsrfPolicy {
     }
 }
 
+const DENY_LIST_REASON: &str =
+    "Host of url is denied, based on plugin setting [notification.core.http.host_deny_list]";
+
 impl NotificationsSsrfPolicy {
     /// Strict production default: blocks loopback, RFC 1918 private, link-local/metadata,
-    /// unspecified, IPv6 ULA/link-local/loopback, and `localhost`.
+    /// unspecified, IPv6 ULA/link-local/loopback, and `localhost`. The node settings for allowed
+    /// private hosts and the host deny list are applied.
     #[must_use]
     pub fn strict() -> Self {
+        let settings = quorix_common::outbound_tls::installed_settings();
+        Self::with_lists(
+            &settings.notifications_allowed_private_hosts,
+            &settings.notifications_host_deny_list,
+        )
+    }
+
+    /// Strict policy with explicit lists (`allowed_private_hosts`, `host_deny_list`).
+    #[must_use]
+    pub fn with_lists(allowed_private_hosts: &[String], host_deny_list: &[String]) -> Self {
         let inner = SsrfPolicy::from_patterns(std::iter::empty::<&str>()).unwrap_or_default();
-        Self {
+        let mut policy = Self {
             inner,
             denied_hosts: vec![
                 "localhost".to_owned(),
                 "metadata.google.internal".to_owned(),
             ],
+            allowed_private_hosts: allowed_private_hosts
+                .iter()
+                .map(|h| normalize_host(h))
+                .collect(),
+            deny_list_hosts: Vec::new(),
+            deny_list_blocks: Vec::new(),
+        };
+        for entry in host_deny_list {
+            match CidrBlock::parse(entry.trim()) {
+                Some(block) => policy.deny_list_blocks.push(block),
+                None => policy.deny_list_hosts.push(normalize_host(entry)),
+            }
         }
+        policy
     }
 
     /// Explicit test-only policy allowing private/loopback mock servers.
@@ -555,6 +623,9 @@ impl NotificationsSsrfPolicy {
         Self {
             inner,
             denied_hosts: Vec::new(),
+            allowed_private_hosts: Vec::new(),
+            deny_list_hosts: Vec::new(),
+            deny_list_blocks: Vec::new(),
         }
     }
 
@@ -571,8 +642,31 @@ impl NotificationsSsrfPolicy {
         self
     }
 
+    fn is_allowed_private(&self, host: &str) -> bool {
+        let host = normalize_host(host);
+        self.allowed_private_hosts.contains(&host)
+    }
+
+    fn check_deny_list(&self, host: &str) -> QuorixResult<()> {
+        let host = normalize_host(host);
+        let ip_denied = host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| self.deny_list_blocks.iter().any(|b| b.contains(ip)));
+        if ip_denied || self.deny_list_hosts.contains(&host) {
+            return Err(QuorixError::IllegalArgument {
+                reason: DENY_LIST_REASON.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Validates an outbound HTTP(S) URL for Webhook/Slack/Teams/Chime/SNS.
     pub fn validate_url(&self, raw_url: &str) -> QuorixResult<ParsedUrl> {
+        let parsed = parse_http_url(raw_url)?;
+        if self.is_allowed_private(&parsed.host) {
+            self.check_deny_list(&parsed.host)?;
+            return Ok(parsed);
+        }
         let parsed = self.inner.validate_url(raw_url)?;
         self.validate_host(&parsed.host)?;
         Ok(parsed)
@@ -586,7 +680,8 @@ impl NotificationsSsrfPolicy {
                 reason: "outbound notification host must not be empty".to_owned(),
             });
         }
-        if self.inner.allow_private_ip_for_tests {
+        self.check_deny_list(trimmed)?;
+        if self.inner.allow_private_ip_for_tests || self.is_allowed_private(trimmed) {
             return Ok(());
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -608,10 +703,45 @@ impl NotificationsSsrfPolicy {
         Ok(())
     }
 
+    /// Validates an address that `host` resolved to; this is the address that is connected to.
+    pub fn validate_resolved(&self, host: &str, ip: IpAddr) -> QuorixResult<()> {
+        if self.deny_list_blocks.iter().any(|b| b.contains(ip)) {
+            return Err(QuorixError::IllegalArgument {
+                reason: DENY_LIST_REASON.to_owned(),
+            });
+        }
+        if self.is_allowed_private(host) {
+            // Named hosts may be private or loopback, never link-local (cloud metadata),
+            // unspecified or multicast.
+            return match ip.to_canonical() {
+                ip if ip.is_unspecified() || ip.is_multicast() => Err(QuorixError::Forbidden {
+                    reason: format!("resolved address [{ip}] is not allowed"),
+                }),
+                IpAddr::V4(v4) if v4.is_link_local() => Err(QuorixError::Forbidden {
+                    reason: format!("resolved address [{v4}] is not allowed"),
+                }),
+                IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
+                    Err(QuorixError::Forbidden {
+                        reason: format!("resolved address [{v6}] is not allowed"),
+                    })
+                }
+                _ => Ok(()),
+            };
+        }
+        self.inner.validate_ip(ip)
+    }
+
     /// Validates a resolved IP address against the SSRF IP deny-list.
     pub fn validate_ip(&self, ip: IpAddr) -> QuorixResult<()> {
         self.inner.validate_ip(ip)
     }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
 }
 
 /// Thread-safe store for notification configurations backed by envelope encryption and SSRF checks.
@@ -619,6 +749,7 @@ pub struct NotificationConfigStore {
     configs: RwLock<BTreeMap<String, NotificationConfig>>,
     kms: Arc<dyn KeyEncryptionProvider>,
     ssrf: NotificationsSsrfPolicy,
+    tls: Option<OutboundTls>,
     clock: Arc<dyn QuorixClock>,
     next_id: std::sync::atomic::AtomicU64,
 }
@@ -659,8 +790,28 @@ impl NotificationConfigStore {
             configs: RwLock::new(BTreeMap::new()),
             kms,
             ssrf,
+            tls: None,
             clock,
             next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Uses `tls` for https and secure SMTP instead of the node-wide client.
+    #[must_use]
+    pub fn with_tls(mut self, tls: OutboundTls) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub(super) fn tls_override(&self) -> Option<&OutboundTls> {
+        self.tls.as_ref()
+    }
+
+    /// The TLS client of outgoing deliveries.
+    pub fn outbound_tls(&self) -> QuorixResult<OutboundTls> {
+        match &self.tls {
+            Some(tls) => Ok(tls.clone()),
+            None => OutboundTls::shared(),
         }
     }
 

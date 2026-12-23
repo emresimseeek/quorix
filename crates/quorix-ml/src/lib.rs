@@ -54,7 +54,9 @@ pub use sigv4::{
     AwsCredentials, SigV4SignedHeaders, derive_signing_key, format_amz_date, format_amz_date_now,
     sha256_hex, sign_request,
 };
-pub use ssrf::{ParsedUrl, SsrfPolicy, default_trusted_endpoint_regexes, is_blocked_ip};
+pub use ssrf::{
+    ParsedUrl, SsrfPolicy, default_trusted_endpoint_regexes, is_blocked_ip, parse_http_url,
+};
 pub use tokenizer::{EncodedSequence, TokenizerConfig, WordPieceTokenizer};
 
 /// Canonical crate identifier for diagnostics and workspace checks.

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use quorix_common::outbound_tls::{OutboundSettings, OutboundTls};
 use quorix_common::{
     IndexBufferSetting, MemoryProfile, PoolConfig, QuorixError, QuorixResult,
     ThreadPoolRegistryConfig, parse_memory_limit_override,
@@ -461,6 +462,10 @@ pub struct NodeConfig {
     pub repo_allowed_urls: Vec<String>,
     /// Patterns of `reindex.remote.allowlist` (`host:port`, `*` matches any run of characters).
     pub reindex_remote_allowlist: Vec<String>,
+    /// Settings of the outgoing clients: `quorix.outbound.ssl.certificate_authorities`,
+    /// `reindex.ssl.*`, `quorix.notifications.allowed_private_hosts` and
+    /// `opensearch.notifications.core.http.host_deny_list`.
+    pub outbound: OutboundSettings,
     /// Workload memory budget profile (`node.memory.profile`).
     pub memory_profile: MemoryProfile,
     /// Optional explicit memory ceiling override (`quorix.memory.limit`).
@@ -536,6 +541,7 @@ impl Default for NodeConfig {
             path_repo: None,
             repo_allowed_urls: Vec::new(),
             reindex_remote_allowlist: Vec::new(),
+            outbound: OutboundSettings::default(),
             memory_profile: MemoryProfile::Balanced,
             memory_limit_bytes: None,
             index_buffer_size: None,
@@ -696,6 +702,12 @@ impl NodeConfig {
         }
         if cfg.path_data.is_empty() {
             cfg.path_data.push(PathBuf::from("./data"));
+        }
+        // A missing or broken authority file stops the start, not the first delivery.
+        for tls in [&cfg.outbound.tls, &cfg.outbound.reindex_tls] {
+            if !tls.certificate_authorities.is_empty() {
+                OutboundTls::new(tls)?;
+            }
         }
         if cfg.otlp_endpoint.is_none()
             && let Ok(env_url) = std::env::var("QUORIX_OTLP_ENDPOINT")
@@ -1474,6 +1486,26 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         "path.repo" => {
             cfg.path_repo = value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
         }
+        "quorix.outbound.ssl.certificate_authorities" => {
+            cfg.outbound.tls.certificate_authorities =
+                value.into_list().into_iter().map(PathBuf::from).collect();
+        }
+        "reindex.ssl.certificate_authorities" => {
+            cfg.outbound.reindex_tls.certificate_authorities =
+                value.into_list().into_iter().map(PathBuf::from).collect();
+            // Like OpenSearch: listed authorities replace the default trust.
+            cfg.outbound.reindex_tls.replace_system_roots = true;
+        }
+        "reindex.ssl.verification_mode" => {
+            cfg.outbound.reindex_tls.verification_mode =
+                value.as_str().unwrap_or_default().parse()?;
+        }
+        "quorix.notifications.allowed_private_hosts" => {
+            cfg.outbound.notifications_allowed_private_hosts = value.into_list();
+        }
+        "opensearch.notifications.core.http.host_deny_list" => {
+            cfg.outbound.notifications_host_deny_list = value.into_list();
+        }
         "repositories.url.allowed_urls" => {
             cfg.repo_allowed_urls = value
                 .into_list()
@@ -1924,6 +1956,36 @@ logger.level: INFO
         assert_eq!(cfg.warnings.len(), 3);
         assert_eq!(cfg.discovery_type.as_deref(), Some("single-node"));
         assert!(!cfg.is_clustered());
+    }
+
+    #[test]
+    fn parses_outgoing_client_settings_and_refuses_bad_ones() {
+        let yaml = "reindex.ssl.verification_mode: certificate\n\
+                    quorix.notifications.allowed_private_hosts: [hooks.corp.internal, 10.1.2.3]\n\
+                    opensearch.notifications.core.http.host_deny_list: [10.9.0.0/16]";
+        let cfg = NodeConfig::from_yaml_str(yaml, &[]).expect("parse");
+        assert_eq!(
+            cfg.outbound.reindex_tls.verification_mode,
+            quorix_common::outbound_tls::VerificationMode::Certificate
+        );
+        assert_eq!(cfg.outbound.notifications_allowed_private_hosts.len(), 2);
+        assert_eq!(cfg.outbound.notifications_host_deny_list, ["10.9.0.0/16"]);
+
+        let err = NodeConfig::from_yaml_str("reindex.ssl.verification_mode: strict", &[])
+            .expect_err("unknown mode");
+        assert!(
+            err.to_string()
+                .contains("recognised values are [none,certificate,full]")
+        );
+        let err = NodeConfig::from_yaml_str(
+            "quorix.outbound.ssl.certificate_authorities: /nonexistent/ca.pem",
+            &[],
+        )
+        .expect_err("missing authority file");
+        assert!(
+            err.to_string()
+                .contains("cannot read certificate authority file")
+        );
     }
 
     #[test]

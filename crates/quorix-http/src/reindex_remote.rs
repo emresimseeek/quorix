@@ -1,13 +1,14 @@
 //! `_reindex` from a remote cluster: the allowlist, the `remote` object of a request and the
-//! scroll reads over plain HTTP.
+//! scroll reads over HTTP or HTTPS (`reindex.ssl.*`).
 
 use std::fmt;
 use std::sync::RwLock;
 use std::time::Duration;
 
+use quorix_common::outbound_tls::OutboundTls;
 use quorix_common::{CausedBy, QuorixError, QuorixResult};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 
@@ -322,14 +323,17 @@ impl RemoteSpec {
         path: &str,
         body: Option<&[u8]>,
     ) -> QuorixResult<(u16, Vec<u8>)> {
-        if self.scheme != "http" {
-            return Err(illegal(format!(
-                "reindex from a remote cluster over [{}] is not supported, use [http]",
-                self.scheme
-            )));
-        }
+        let tls = match self.scheme.as_str() {
+            "http" => None,
+            "https" => Some(OutboundTls::for_reindex()?),
+            other => {
+                return Err(illegal(format!(
+                    "reindex from a remote cluster over [{other}] is not supported, use [http] or [https]"
+                )));
+            }
+        };
         let authority = self.authority();
-        let mut stream = match tokio::time::timeout(
+        let stream = match tokio::time::timeout(
             self.connect_timeout,
             TcpStream::connect(&authority),
         )
@@ -385,18 +389,37 @@ impl RemoteSpec {
             request.push_str(&format!("{key}: {value}\r\n"));
         }
         request.push_str("\r\n");
-        let exchange = async {
-            stream.write_all(request.as_bytes()).await?;
-            if let Some(body) = body {
-                stream.write_all(body).await?;
+        let answer = match tls {
+            None => {
+                tokio::time::timeout(self.socket_timeout, exchange(stream, &request, body)).await
             }
-            stream.flush().await?;
-            let mut raw = Vec::new();
-            let mut limited = (&mut stream).take(MAX_RESPONSE_BYTES as u64 + 1);
-            limited.read_to_end(&mut raw).await?;
-            Ok::<_, std::io::Error>(raw)
+            Some(tls) => {
+                let handshake = tls.connect(stream, &self.host);
+                match tokio::time::timeout(self.connect_timeout, handshake).await {
+                    Err(_) => {
+                        return Err(typed(
+                            500,
+                            "connect_timeout_exception",
+                            format!("TLS handshake with [{authority}] timed out"),
+                            None,
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        return Err(typed(
+                            500,
+                            "s_s_l_handshake_exception",
+                            err.to_string(),
+                            None,
+                        ));
+                    }
+                    Ok(Ok(stream)) => {
+                        tokio::time::timeout(self.socket_timeout, exchange(stream, &request, body))
+                            .await
+                    }
+                }
+            }
         };
-        let raw = match tokio::time::timeout(self.socket_timeout, exchange).await {
+        let raw = match answer {
             Err(_) => {
                 return Err(typed(
                     500,
@@ -476,6 +499,29 @@ impl RemoteSpec {
             )
         })
     }
+}
+
+/// Sends one request and reads the answer until the remote closes the connection.
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request: &str,
+    body: Option<&[u8]>,
+) -> std::io::Result<Vec<u8>> {
+    stream.write_all(request.as_bytes()).await?;
+    if let Some(body) = body {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    let mut raw = Vec::new();
+    let mut limited = (&mut stream).take(MAX_RESPONSE_BYTES as u64 + 1);
+    match limited.read_to_end(&mut raw).await {
+        // Many servers close a TLS connection without the closing message; a body that was cut
+        // off does not parse.
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    Ok(raw)
 }
 
 /// One scroll over the documents of a remote cluster.
@@ -639,6 +685,52 @@ impl RemoteReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_https_remote_is_read_when_its_authority_is_trusted() {
+        use quorix_common::outbound_tls::test_support::{TestPki, TestTlsServer};
+        use quorix_common::outbound_tls::{OutboundSettings, OutboundTlsConfig, install_settings};
+
+        const ANSWER: &[u8] =
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"version\":{\"number\":\"3.10.1\"}}";
+        let (trusted, unknown) = (TestPki::new(), TestPki::new());
+        let ca = std::env::temp_dir().join(format!("quorix-reindex-ca-{}.pem", std::process::id()));
+        std::fs::write(&ca, &trusted.ca_pem).expect("ca file");
+        // Settings are per process, and every test runs in its own.
+        install_settings(OutboundSettings {
+            reindex_tls: OutboundTlsConfig {
+                certificate_authorities: vec![ca.clone()],
+                replace_system_roots: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for (pki, accepted) in [(&trusted, true), (&unknown, false)] {
+            let seen = std::sync::Arc::default();
+            let server = TestTlsServer::spawn_http(&pki.issue(&["127.0.0.1"], false), ANSWER, seen);
+            let spec = RemoteSpec {
+                scheme: "https".to_owned(),
+                host: server.addr.ip().to_string(),
+                port: server.addr.port(),
+                path_prefix: String::new(),
+                username: None,
+                password: None,
+                headers: Vec::new(),
+                socket_timeout: DEFAULT_TIMEOUT,
+                connect_timeout: DEFAULT_TIMEOUT,
+                query: Value::Null,
+            };
+            let answer = spec.json("GET", "/", None).await;
+            if accepted {
+                let main = answer.expect("trusted authority");
+                assert_eq!(main["version"]["number"], "3.10.1");
+            } else {
+                let err = answer.expect_err("unknown authority").to_string();
+                assert!(err.contains("UnknownIssuer"), "{err}");
+            }
+        }
+        let _ = std::fs::remove_file(ca);
+    }
 
     #[test]
     fn the_allowlist_knows_only_the_star() {
