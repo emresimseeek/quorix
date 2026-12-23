@@ -65,7 +65,7 @@ pub(crate) async fn cat_snapshots(
     });
     let rows = found
         .iter()
-        .map(|m| m.cat_row()[..11].to_vec())
+        .map(|m| m.cat_row().to_vec())
         .collect::<Vec<_>>();
     render_table(COLS_CAT_SNAPSHOTS, rows, opts, sec, None)
 }

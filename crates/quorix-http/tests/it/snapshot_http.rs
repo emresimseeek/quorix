@@ -177,7 +177,7 @@ async fn all_16_snapshot_routes_work_over_http() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let restored: Value = serde_json::from_slice(&b).expect("json");
-    assert_eq!(restored["snapshot"]["indices"], serde_json::json!([]));
+    assert_eq!(restored["accepted"], true);
 
     // 11-13. _status (global, repo, snapshot)
     for uri in [

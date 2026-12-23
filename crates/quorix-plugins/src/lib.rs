@@ -168,12 +168,13 @@ pub use scheduler::{
 pub use snapshot::{
     CHUNK_BYTES, ChunkRef, CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster,
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryType,
-    RepositoryVerifyResult, RestoreRequest, RestoreResult, RestoreSink, RestoredIndexData,
-    SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, ShardFile, SmDeletionPolicy, SmEngine, SmError,
-    SmExplainEntry, SmPolicy, SmTickReport, SnapshotClusterBackend, SnapshotEngine, SnapshotError,
-    SnapshotFailure, SnapshotFileRef, SnapshotIndexMeta, SnapshotIndexRecord, SnapshotManifest,
-    SnapshotRepository, SnapshotShardSource, SnapshotState, SnapshotStats, UploadedIndex,
-    VerifiedNode, restore_files, sm_job_id, upload_shard, xxh3_128_digest, xxh3_128_hex,
+    RepositoryVerifyResult, RestoreNote, RestoreRequest, RestoreResult, RestoreSink,
+    RestoredIndexData, SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, ShardFile, SmDeletionPolicy,
+    SmEngine, SmError, SmExplainEntry, SmPolicy, SmTickReport, SnapshotClusterBackend,
+    SnapshotEngine, SnapshotError, SnapshotFailure, SnapshotFileRef, SnapshotIndexMeta,
+    SnapshotIndexRecord, SnapshotManifest, SnapshotRepository, SnapshotShardSource, SnapshotState,
+    SnapshotStats, UploadedIndex, VerifiedNode, restore_files, sm_job_id, upload_shard,
+    xxh3_128_digest, xxh3_128_hex,
 };
 #[cfg(feature = "plugin-wasm")]
 pub use wasm::{

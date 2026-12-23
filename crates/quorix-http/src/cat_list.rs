@@ -1326,6 +1326,7 @@ pub const COLS_CAT_SNAPSHOTS: &[ColumnDef] = &[
     ),
     col("failed_shards", &["fs"], "failed shards", true, true),
     col("total_shards", &["ts"], "total shards", true, true),
+    col("reason", &["r"], "reason for failures", false, false),
 ];
 
 pub const COLS_CAT_TASKS: &[ColumnDef] = &[

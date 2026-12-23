@@ -555,6 +555,10 @@ pub struct SnapshotIndexMeta {
 /// Everything a backend needs to restore one index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredIndexData {
+    /// Repository of the snapshot.
+    pub repository: String,
+    /// Snapshot name.
+    pub snapshot: String,
     /// Target index name (after optional rename).
     pub target_name: String,
     /// Original index name inside the snapshot manifest.
@@ -1022,7 +1026,27 @@ pub struct SnapshotEngine {
     repos: RepositoryRegistry,
     manifests: RwLock<BTreeMap<(String, String), SnapshotManifest>>,
     busy: Mutex<BTreeMap<String, Busy>>,
+    restored: RwLock<BTreeMap<String, RestoreNote>>,
     seq: std::sync::atomic::AtomicU64,
+}
+
+/// Where the files of a restored index came from, as `_recovery` reports them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreNote {
+    /// Repository of the snapshot.
+    pub repository: String,
+    /// Snapshot name.
+    pub snapshot: String,
+    /// Index name inside the snapshot.
+    pub source_index: String,
+    /// Files restored (the commit counts as one).
+    pub files: usize,
+    /// Bytes restored.
+    pub bytes: u64,
+    /// Start of the restore, Unix epoch milliseconds.
+    pub start_time_in_millis: u64,
+    /// End of the restore, Unix epoch milliseconds.
+    pub stop_time_in_millis: u64,
 }
 
 impl fmt::Debug for SnapshotEngine {
@@ -1055,6 +1079,7 @@ impl SnapshotEngine {
             repos,
             manifests: RwLock::new(BTreeMap::new()),
             busy: Mutex::new(BTreeMap::new()),
+            restored: RwLock::new(BTreeMap::new()),
             seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -1195,6 +1220,24 @@ impl SnapshotEngine {
             .await?)
     }
 
+    /// What is known of the snapshot that the index with this uuid was restored from.
+    #[must_use]
+    pub fn restore_note(&self, index_uuid: &str) -> Option<RestoreNote> {
+        self.restored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(index_uuid)
+            .cloned()
+    }
+
+    /// Records that the index with this uuid was restored from a snapshot.
+    pub fn note_restored(&self, index_uuid: &str, note: RestoreNote) {
+        self.restored
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(index_uuid.to_owned(), note);
+    }
+
     fn next_uuid(&self, now_ms: u64) -> String {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         format!("snap-{now_ms:x}-{seq:04x}")
@@ -1307,6 +1350,7 @@ impl SnapshotEngine {
                 settings_json: meta.settings_json.clone(),
                 shard_count: meta.shard_count,
                 commit: Vec::new(),
+                commit_new: true,
                 files: Vec::new(),
                 failure: None,
                 start_time_in_millis: began,
@@ -1585,6 +1629,7 @@ impl SnapshotEngine {
                 .collect()
         };
         for idx in &mut indices {
+            idx.commit_new = false;
             for file in &mut idx.files {
                 file.new_bytes = 0;
             }
@@ -1724,6 +1769,8 @@ impl SnapshotEngine {
         for idx in selected {
             let target_name = req.apply_rename(&idx.name);
             let data = RestoredIndexData {
+                repository: repo_name.to_owned(),
+                snapshot: snap_name.to_owned(),
                 target_name: target_name.clone(),
                 source_name: idx.name.clone(),
                 mappings_json: idx.mappings_json.clone(),

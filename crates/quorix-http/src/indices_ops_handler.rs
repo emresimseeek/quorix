@@ -804,10 +804,20 @@ async fn op_recovery(
             }
             first = false;
             let peer = !routing.primary && primary_node.is_some();
+            let restored = if routing.primary {
+                engine
+                    .get_index_metadata(&info.index)
+                    .ok()
+                    .and_then(|m| engine.snapshot_engine().restore_note(&m.uuid.to_string()))
+            } else {
+                None
+            };
             body.extend_from_slice(b"{\"id\":");
             write_u64(&mut body, u64::from(routing.shard_id.as_u32()));
             body.extend_from_slice(if peer {
                 b",\"type\":\"PEER\""
+            } else if restored.is_some() {
+                b",\"type\":\"SNAPSHOT\""
             } else {
                 b",\"type\":\"EXISTING_STORE\""
             });
@@ -818,27 +828,56 @@ async fn op_recovery(
             });
             body.extend_from_slice(b",\"primary\":");
             write_bool(&mut body, routing.primary);
-            body.extend_from_slice(b",\"start_time_in_millis\":0,\"stop_time_in_millis\":0,\"total_time_in_millis\":0,\"source\":");
-            match primary_node.filter(|_| peer) {
-                Some(source) => write_recovery_node(&mut body, source),
-                None => body.extend_from_slice(b"{}"),
+            let (start, stop) = restored
+                .as_ref()
+                .map_or((0, 0), |n| (n.start_time_in_millis, n.stop_time_in_millis));
+            body.extend_from_slice(b",\"start_time_in_millis\":");
+            write_u64(&mut body, start);
+            body.extend_from_slice(b",\"stop_time_in_millis\":");
+            write_u64(&mut body, stop);
+            body.extend_from_slice(b",\"total_time_in_millis\":");
+            write_u64(&mut body, stop.saturating_sub(start));
+            body.extend_from_slice(b",\"source\":");
+            match (&restored, primary_node.filter(|_| peer)) {
+                (Some(note), _) => body.extend_from_slice(
+                    serde_json::json!({
+                        "repository": note.repository,
+                        "snapshot": note.snapshot,
+                        "version": "3.10.1",
+                        "index": note.source_index,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                ),
+                (None, Some(source)) => write_recovery_node(&mut body, source),
+                (None, None) => body.extend_from_slice(b"{}"),
             }
             body.extend_from_slice(b",\"target\":");
             write_recovery_node(&mut body, target);
-            let (total, recovered, percent) = if done {
-                (info.size_in_bytes, 0, "100.0%")
-            } else {
-                (info.size_in_bytes, 0, "0.0%")
+            let (total, recovered, percent) = match &restored {
+                Some(note) => (note.bytes, note.bytes, "100.0%"),
+                None if done => (info.size_in_bytes, 0, "100.0%"),
+                None => (info.size_in_bytes, 0, "0.0%"),
             };
+            let files = restored.as_ref().map_or(0, |n| n.files);
             body.extend_from_slice(b",\"index\":{\"size\":{\"total_in_bytes\":");
             write_u64(&mut body, total);
             body.extend_from_slice(b",\"reused_in_bytes\":");
-            write_u64(&mut body, if peer { 0 } else { total });
+            write_u64(
+                &mut body,
+                if peer || restored.is_some() { 0 } else { total },
+            );
             body.extend_from_slice(b",\"recovered_in_bytes\":");
             write_u64(&mut body, recovered);
-            body.extend_from_slice(b",\"recovered_from_snapshot_in_bytes\":0,\"percent\":");
+            body.extend_from_slice(b",\"recovered_from_snapshot_in_bytes\":");
+            write_u64(&mut body, recovered);
+            body.extend_from_slice(b",\"percent\":");
             write_json_str(&mut body, percent);
-            body.extend_from_slice(b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}");
+            body.extend_from_slice(b"},\"files\":{\"total\":");
+            write_u64(&mut body, files as u64);
+            body.extend_from_slice(b",\"reused\":0,\"recovered\":");
+            write_u64(&mut body, files as u64);
+            body.extend_from_slice(b",\"percent\":\"100.0%\"},\"total_time_in_millis\":0,\"source_throttle_time_in_millis\":0,\"target_throttle_time_in_millis\":0},\"translog\":{\"recovered\":0,\"total\":0,\"percent\":\"100.0%\",\"total_on_start\":0,\"total_time_in_millis\":0},\"verify_index\":{\"check_index_time_in_millis\":0,\"total_time_in_millis\":0}}");
         }
         if body.is_empty() && active_only {
             continue;

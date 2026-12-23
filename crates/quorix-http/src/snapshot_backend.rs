@@ -12,7 +12,7 @@ use std::time::Duration;
 use hyper::body::Bytes;
 use quorix_common::{BoxFuture, IndexSettingsUpdate, NodeId, QuorixError};
 use quorix_plugins::{
-    RestoreSink, RestoredIndexData, ShardFile, SnapshotClusterBackend, SnapshotError,
+    RestoreNote, RestoreSink, RestoredIndexData, ShardFile, SnapshotClusterBackend, SnapshotError,
     SnapshotFileRef, SnapshotIndexMeta, SnapshotRepository, SnapshotShardSource, UploadedIndex,
     restore_files, upload_shard,
 };
@@ -72,6 +72,21 @@ impl SnapshotShardSource for LocalSource {
             .read(name, offset, len)
             .map(|b| b.to_vec())
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Deletes the index that a restore created, unless the restore finished.
+struct DiscardOnDrop<'a> {
+    engine: &'a Arc<SingleNodeEngine>,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for DiscardOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.engine.exists_index(&self.name) {
+            let _ = self.engine.delete_index(&self.name);
+        }
     }
 }
 
@@ -347,9 +362,9 @@ impl EngineSnapshotBackend {
         &self,
         repo: &SnapshotRepository,
         data: &RestoredIndexData,
-        created: &mut bool,
     ) -> Result<(), SnapshotError> {
         let name = &data.target_name;
+        let began = now_millis();
         if self.engine.exists_index(name) {
             let closed = self
                 .engine
@@ -400,7 +415,12 @@ impl EngineSnapshotBackend {
             .engine
             .create_index(name, body.as_bytes())
             .map_err(|e| store_error(&e))?;
-        *created = true;
+        // The index goes again unless the restore ends (also when the request is dropped).
+        let mut discard = DiscardOnDrop {
+            engine: &self.engine,
+            name: name.clone(),
+            armed: true,
+        };
 
         let primary = if clustered {
             self.primary_of(name).await?
@@ -461,8 +481,28 @@ impl EngineSnapshotBackend {
         if stored.get("closed").and_then(Value::as_bool) == Some(true) {
             self.engine.close_index(name).map_err(|e| store_error(&e))?;
         }
+        discard.armed = false;
+        let bytes = data.files.iter().map(|f| f.len).sum::<u64>() + data.commit.len() as u64;
+        self.engine.snapshot_engine().note_restored(
+            &meta.uuid.to_string(),
+            RestoreNote {
+                repository: data.repository.clone(),
+                snapshot: data.snapshot.clone(),
+                source_index: data.source_name.clone(),
+                files: data.files.len() + 1,
+                bytes,
+                start_time_in_millis: began,
+                stop_time_in_millis: now_millis(),
+            },
+        );
         Ok(())
     }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The reason in an error answer of another node.
@@ -514,14 +554,7 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
         repo: &'a SnapshotRepository,
         data: RestoredIndexData,
     ) -> BoxFuture<'a, Result<(), SnapshotError>> {
-        Box::pin(async move {
-            let mut created = false;
-            let outcome = self.restore_inner(repo, &data, &mut created).await;
-            if outcome.is_err() && created {
-                self.discard_restored(&data.target_name);
-            }
-            outcome
-        })
+        Box::pin(async move { self.restore_inner(repo, &data).await })
     }
 
     fn discard_restored(&self, target: &str) {

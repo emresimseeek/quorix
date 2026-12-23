@@ -206,7 +206,8 @@ async fn a_restored_index_equals_the_snapshot_and_the_second_snapshot_copies_onl
     let total = second["total"]["size_in_bytes"].as_u64().expect("size");
     assert!(incr > 0 && incr < total, "{second}");
 
-    // Nothing changed since: no data is copied.
+    // Nothing changed since: no data is copied, only the commit is written.
+    let blobs_s2 = blob_files(&tmp.path.join("repos"));
     let (st, body) = call(
         addr,
         "PUT",
@@ -216,8 +217,14 @@ async fn a_restored_index_equals_the_snapshot_and_the_second_snapshot_copies_onl
     .await;
     assert_eq!(st, 200, "{body}");
     let third = status_of(addr, "s3").await;
-    assert_eq!(third["incremental"]["file_count"], 0, "{third}");
-    assert_eq!(third["incremental"]["size_in_bytes"], 0, "{third}");
+    assert_eq!(third["incremental"]["file_count"], 1, "{third}");
+    assert!(
+        third["incremental"]["size_in_bytes"]
+            .as_u64()
+            .expect("size")
+            < 1024
+    );
+    assert_eq!(blob_files(&tmp.path.join("repos")), blobs_s2);
 
     // The first snapshot goes; the second is restored in full.
     let blobs_before = blob_files(&tmp.path.join("repos")).len();

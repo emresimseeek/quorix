@@ -15,9 +15,9 @@ pub use data::{
     UploadedIndex, restore_files, upload_shard,
 };
 pub use engine::{
-    CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster, RestoreRequest, RestoreResult,
-    RestoredIndexData, SnapshotClusterBackend, SnapshotEngine, SnapshotError, SnapshotIndexMeta,
-    SnapshotState, xxh3_128_digest, xxh3_128_hex,
+    CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster, RestoreNote, RestoreRequest,
+    RestoreResult, RestoredIndexData, SnapshotClusterBackend, SnapshotEngine, SnapshotError,
+    SnapshotIndexMeta, SnapshotState, xxh3_128_digest, xxh3_128_hex,
 };
 pub use manifest::{SnapshotFailure, SnapshotIndexRecord, SnapshotManifest, SnapshotStats};
 pub use repo::{

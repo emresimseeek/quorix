@@ -110,7 +110,8 @@ fn a_second_snapshot_copies_only_new_files_and_delete_keeps_shared_blobs() {
             .expect("snap-1");
         assert_eq!(snap1.state.as_str(), "SUCCESS");
         let s1 = snap1.stats();
-        assert_eq!((s1.total_file_count, s1.incremental_file_count), (10, 10));
+        // The files and the commit.
+        assert_eq!((s1.total_file_count, s1.incremental_file_count), (11, 11));
 
         // Nothing changed: no data is copied.
         let snap_same = engine
@@ -120,9 +121,10 @@ fn a_second_snapshot_copies_only_new_files_and_delete_keeps_shared_blobs() {
         let same = snap_same.stats();
         assert_eq!(
             (same.total_file_count, same.incremental_file_count),
-            (10, 0)
+            (11, 1)
         );
-        assert_eq!(same.incremental_size, 0);
+        assert_eq!(same.incremental_size, b"commit-of-logs-2026".len() as u64);
+        assert_eq!(blob_names(&store).await.len(), 10);
 
         // One new file: only it is copied.
         let mut more = files.clone();
@@ -136,8 +138,11 @@ fn a_second_snapshot_copies_only_new_files_and_delete_keeps_shared_blobs() {
             .await
             .expect("snap-2");
         let s2 = snap2.stats();
-        assert_eq!((s2.total_file_count, s2.incremental_file_count), (11, 1));
-        assert_eq!(s2.incremental_size, 35);
+        assert_eq!((s2.total_file_count, s2.incremental_file_count), (12, 2));
+        assert_eq!(
+            s2.incremental_size,
+            35 + b"commit-of-logs-2026".len() as u64
+        );
         assert_eq!(blob_names(&store).await.len(), 11);
 
         // Deleting the first snapshots removes no blob that snap-2 uses.
@@ -231,7 +236,7 @@ fn a_damaged_blob_is_refused_and_restores_nothing() {
             .create_snapshot("sim-repo", "snap-again", &request(), &cluster)
             .await
             .expect("again");
-        assert!(again.stats().incremental_file_count <= 3);
+        assert!(again.stats().incremental_file_count <= 4);
     });
 }
 

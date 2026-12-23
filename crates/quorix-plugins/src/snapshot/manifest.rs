@@ -117,8 +117,10 @@ pub struct SnapshotIndexRecord {
     pub settings_json: String,
     /// Number of primary shards.
     pub shard_count: usize,
-    /// Content of the commit file.
+    /// Content of the commit file; it is kept in the manifest and counts as a file.
     pub commit: Vec<u8>,
+    /// Whether this snapshot wrote the commit (a clone refers to the one of its source).
+    pub commit_new: bool,
     /// The files of the commit.
     pub files: Vec<SnapshotFileRef>,
     /// Why the index could not be taken; it has no files then.
@@ -133,7 +135,17 @@ impl SnapshotIndexRecord {
     /// Counts of the files of this index.
     #[must_use]
     pub fn stats(&self) -> SnapshotStats {
-        SnapshotStats::of(&self.files)
+        let mut stats = SnapshotStats::of(&self.files);
+        if !self.commit.is_empty() {
+            let len = self.commit.len() as u64;
+            stats.total_file_count += 1;
+            stats.total_size += len;
+            if self.commit_new {
+                stats.incremental_file_count += 1;
+                stats.incremental_size += len;
+            }
+        }
+        stats
     }
 
     pub(crate) fn uploaded(&self) -> UploadedIndex {
@@ -152,6 +164,7 @@ impl SnapshotIndexRecord {
             "settings": self.settings_json,
             "shard_count": self.shard_count,
             "commit": up["commit"],
+            "commit_new": self.commit_new,
             "files": up["files"],
             "failure": self.failure,
             "start_time_in_millis": self.start_time_in_millis,
@@ -182,6 +195,7 @@ impl SnapshotIndexRecord {
                 .unwrap_or(1)
                 .max(1),
             commit: up.commit,
+            commit_new: v.get("commit_new").and_then(Value::as_bool).unwrap_or(true),
             files: up.files,
             failure: v.get("failure").and_then(Value::as_str).map(str::to_owned),
             start_time_in_millis: v
