@@ -9563,7 +9563,7 @@ impl SingleNodeEngine {
                     ) {
                         continue;
                     }
-                    if unmapped_ok.contains(name) {
+                    if unmapped_ok.contains(name) && spec.unmapped_type.is_none() {
                         continue;
                     }
                     let mut mapped: Option<FieldType> = None;
@@ -9586,6 +9586,22 @@ impl SingleNodeEngine {
                             break;
                         }
                     }
+                    if let quorix_search::SortMissing::Custom(missing) = &spec.missing {
+                        let type_name = match (&mapped, &spec.unmapped_type) {
+                            (Some(kind), _) => Some(kind.as_str().to_owned()),
+                            (None, Some(t)) => Some(t.clone()),
+                            _ => None,
+                        };
+                        if let Some(type_name) = type_name {
+                            crate::sort_unmapped::check_numeric_missing(&type_name, missing)?;
+                        }
+                    }
+                    if mapped.is_none() {
+                        if let Some(type_name) = &spec.unmapped_type {
+                            crate::sort_unmapped::check_unmapped_type(type_name)?;
+                            continue;
+                        }
+                    }
                     match mapped {
                         None => {
                             return Err(QuorixError::QueryShard {
@@ -9601,6 +9617,14 @@ impl SingleNodeEngine {
                             return Err(QuorixError::IllegalArgument {
                                 reason: format!(
                                     "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+                                ),
+                            });
+                        }
+                        Some(kind @ (FieldType::GeoPoint | FieldType::GeoShape)) => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: format!(
+                                    "can't sort on {} field without using specific sorting feature, like geo_distance",
+                                    kind.as_str()
                                 ),
                             });
                         }

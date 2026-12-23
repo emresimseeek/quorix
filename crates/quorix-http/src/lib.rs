@@ -38,6 +38,8 @@ pub mod json_out;
 pub mod knn_handler;
 mod lucene_string;
 mod docvalue_wildcards;
+mod range_strict;
+mod sort_unmapped;
 mod mapping_boost;
 mod mapping_limits;
 pub mod metrics_handler;

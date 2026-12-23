@@ -72,6 +72,8 @@ pub struct ParsedSearch {
     /// `true` for a suggest-only request (a `suggest` section without `query` and `aggs`): no
     /// search runs and the response carries no hits, like OpenSearch.
     pub suggest_only: bool,
+    /// The `range` clauses of the query, for the strict check of date bounds.
+    pub(crate) range_checks: Vec<crate::range_strict::RangeCheck>,
 }
 
 /// Top-level `collapse` clause.
@@ -304,11 +306,11 @@ fn scalar_to_sort_value(
 }
 
 fn parse_order(raw: &str) -> QuorixResult<SortOrder> {
-    match raw {
+    match raw.to_ascii_lowercase().as_str() {
         "asc" => Ok(SortOrder::Asc),
         "desc" => Ok(SortOrder::Desc),
-        other => Err(illegal(format!(
-            "sort order must be [asc] or [desc], got [{other}]"
+        _ => Err(illegal(format!(
+            "sort order must be [asc] or [desc], got [{raw}]"
         ))),
     }
 }
@@ -471,13 +473,23 @@ fn parse_sort_value(
                     ArenaValue::Str(order) => spec = spec.with_order(parse_order(order)?),
                     ArenaValue::Object(opts) => {
                         check_sort_options(field.key, opts)?;
-                        if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
-                            spec = spec.with_order(parse_order(order)?);
+                        match opts.get("order") {
+                            None => {}
+                            Some(ArenaValue::Str(order)) => {
+                                spec = spec.with_order(parse_order(order)?);
+                            }
+                            Some(_) => {
+                                return Err(field_error(
+                                    "field_sort",
+                                    "order",
+                                    "order doesn't support values of this type",
+                                ));
+                            }
                         }
                         if let Some(missing) = opts.get("missing") {
                             spec = spec.with_missing(match missing {
                                 ArenaValue::Str("_first") => SortMissing::First,
-                                ArenaValue::Str("_last") => SortMissing::Last,
+                                ArenaValue::Str("_last") | ArenaValue::Null => SortMissing::Last,
                                 other => SortMissing::Custom(scalar_to_sort_value(other, None)?),
                             });
                         }
@@ -1333,8 +1345,10 @@ pub fn parse_search_request_with_limit(
     }
     let suggest_only = suggest.is_some() && query_bytes.is_none() && aggs_bytes.is_none();
     let has_query = query_bytes.is_some();
+    let mut range_checks = Vec::new();
     if let Some(bytes) = query_bytes {
         validate_bool_clause_limit_bytes(&bytes, max_clause_count)?;
+        range_checks = crate::range_strict::collect(&bytes);
         request.query = parse_query_bytes_compat(&bytes)?;
     }
     let aggs = match aggs_bytes {
@@ -1426,6 +1440,7 @@ pub fn parse_search_request_with_limit(
         terminate_after,
         suggest,
         suggest_only,
+        range_checks,
     })
 }
 

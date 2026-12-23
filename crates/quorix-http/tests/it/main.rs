@@ -40,6 +40,7 @@ mod relevance_insights_http;
 mod remote_store_http;
 mod scaled_float_values;
 mod scripted_update_and_ingest;
+mod search_fixes_http;
 mod scripts_api;
 mod search_pipeline_http;
 mod security_api_145_ops;

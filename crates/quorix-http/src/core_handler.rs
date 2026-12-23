@@ -1627,6 +1627,13 @@ pub(crate) fn validate_search_fields(
         engine.validate_agg_fielddata(indices, aggs)?;
     }
     validate_query_field_types(engine, indices, &request.query)?;
+    if !parsed.range_checks.is_empty() {
+        for index in indices {
+            if let Ok(meta) = engine.get_index_metadata(index) {
+                crate::range_strict::check(&meta, &parsed.range_checks)?;
+            }
+        }
+    }
     engine.validate_sort_specs(indices, &request.sort, &parsed.unmapped_sort_fields)?;
     if let Some(collapse) = &parsed.collapse {
         engine.validate_collapse_field(indices, &collapse.field)?;
