@@ -62,13 +62,37 @@ pub struct ScandinavianFoldingFilter;
 
 impl TokenFilter for ScandinavianFoldingFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        replace_chars(token, out, |c| match c {
-            'å' | 'ä' | 'æ' => 'a',
-            'Å' | 'Ä' | 'Æ' => 'A',
-            'ø' | 'ö' => 'o',
-            'Ø' | 'Ö' => 'O',
-            other => other,
-        });
+        let mut buf: Vec<char> = token.text.chars().collect();
+        let mut len = buf.len();
+        let mut i = 0;
+        while i < len {
+            match buf[i] {
+                'å' | 'ä' | 'æ' => buf[i] = 'a',
+                'Å' | 'Ä' | 'Æ' => buf[i] = 'A',
+                'ø' | 'ö' => buf[i] = 'o',
+                'Ø' | 'Ö' => buf[i] = 'O',
+                c if len - 1 > i => {
+                    let next = buf[i + 1];
+                    let fold = match c {
+                        'a' | 'A' => matches!(next, 'a' | 'A' | 'e' | 'E' | 'o' | 'O'),
+                        'o' | 'O' => matches!(next, 'e' | 'E' | 'o' | 'O'),
+                        _ => false,
+                    };
+                    if fold {
+                        buf.remove(i + 1);
+                        len -= 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let text: String = buf[..len].iter().collect();
+        if text == token.text {
+            out.emit(token);
+        } else {
+            out.emit_with_text(token, &text);
+        }
     }
 }
 
@@ -208,6 +232,7 @@ impl TokenFilter for BufferStemFilter {
 pub struct CommonGramsFilter {
     common: HashSet<String>,
     ignore_case: bool,
+    query_mode: bool,
 }
 
 impl CommonGramsFilter {
@@ -224,7 +249,15 @@ impl CommonGramsFilter {
         Self {
             common: words.iter().map(|w| key(w)).collect(),
             ignore_case,
+            query_mode: false,
         }
+    }
+
+    /// Switches to `query_mode`, which keeps the grams and only the unigrams outside of them.
+    #[must_use]
+    pub const fn with_query_mode(mut self, query_mode: bool) -> Self {
+        self.query_mode = query_mode;
+        self
     }
 
     fn is_common(&self, text: &str) -> bool {
@@ -247,6 +280,18 @@ impl TokenFilter for CommonGramsFilter {
 
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         dst.clear();
+        if self.query_mode {
+            let mut all = TokenBuffer::with_capacity(0, 0);
+            self.emit_grams(src, &mut all);
+            query_pass(&all, dst);
+        } else {
+            self.emit_grams(src, dst);
+        }
+    }
+}
+
+impl CommonGramsFilter {
+    fn emit_grams(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         let mut previous: Option<(String, u32, bool)> = None;
         for (tok, keyword) in src.iter_tokens_with_keyword() {
             let common = self.is_common(tok.text);
@@ -260,6 +305,40 @@ impl TokenFilter for CommonGramsFilter {
             dst.push_token_ref_with_keyword(tok, keyword);
             previous = Some((tok.text.to_owned(), tok.start_utf16, common));
         }
+    }
+}
+
+/// `CommonGramsQueryFilter`: a token followed by a gram is dropped and a gram moves to its own
+/// position.
+fn query_pass(all: &TokenBuffer, dst: &mut TokenBuffer) {
+    let mut previous: Option<(TokenRef<'_>, bool)> = None;
+    let push = |dst: &mut TokenBuffer, tok: TokenRef<'_>, keyword: bool| {
+        if tok.kind == TokenKind::Gram {
+            dst.push_token_with_keyword(
+                tok.text,
+                tok.start_utf16,
+                tok.end_utf16,
+                1,
+                1,
+                tok.kind,
+                keyword,
+            );
+        } else {
+            dst.push_token_ref_with_keyword(tok, keyword);
+        }
+    };
+    for (tok, keyword) in all.iter_tokens_with_keyword() {
+        if let Some((prev, prev_kw)) = previous
+            && tok.kind != TokenKind::Gram
+        {
+            push(dst, prev, prev_kw);
+        }
+        previous = Some((tok, keyword));
+    }
+    if let Some((tok, keyword)) = previous
+        && tok.kind != TokenKind::Gram
+    {
+        push(dst, tok, keyword);
     }
 }
 
@@ -588,7 +667,7 @@ impl DelimitedPayloadFilter {
 
 impl TokenFilter for DelimitedPayloadFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        match token.text.rfind(self.delimiter) {
+        match token.text.find(self.delimiter) {
             Some(idx) => out.emit_with_text(token, &token.text[..idx]),
             None => out.emit(token),
         }
@@ -795,7 +874,8 @@ impl TokenFilter for StrStemFilter {
     }
 }
 
-/// `type_as_payload`: payloads are not stored, the tokens pass unchanged.
+/// `type_as_payload`: the tokens pass unchanged; term vectors read the type as payload from the
+/// analyzer chain.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TypeAsPayloadFilter;
 

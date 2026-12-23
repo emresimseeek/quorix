@@ -2,7 +2,6 @@
 //! elision presets, Dutch stemmer override defaults, `fingerprint` stream filter, and safe
 //! `stopwords_path` loading for OpenSearch 3.10.1 / Lucene 10 built-in language analyzers.
 
-use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
 use quorix_common::{QuorixError, QuorixResult};
@@ -368,48 +367,34 @@ impl TokenFilter for FingerprintFilter {
 
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         dst.clear();
-        let mut unique = BTreeSet::new();
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut max_end_utf16 = 0u32;
+        let mut output_size = 0usize;
         for tok in src.iter_tokens() {
-            unique.insert(tok.text.to_owned());
             if tok.end_utf16 > max_end_utf16 {
                 max_end_utf16 = tok.end_utf16;
             }
-        }
-        if unique.is_empty() {
-            return;
-        }
-        let mut joined = String::new();
-        let mut joined_chars = 0usize;
-        let sep_chars = self.separator.chars().count();
-        for (idx, term) in unique.iter().enumerate() {
-            let term_chars = term.chars().count();
-            let needed = if idx == 0 {
-                term_chars
-            } else {
-                sep_chars + term_chars
-            };
-            if self.max_output_size > 0 && joined_chars + needed > self.max_output_size {
-                if idx == 0 {
-                    for ch in term.chars().take(self.max_output_size) {
-                        joined.push(ch);
-                    }
+            if output_size > self.max_output_size {
+                continue;
+            }
+            if seen.insert(tok.text) {
+                if !unique.is_empty() {
+                    output_size += 1;
                 }
-                break;
+                unique.push(tok.text);
+                output_size += tok.text.encode_utf16().count();
             }
-            if idx > 0 {
-                joined.push_str(&self.separator);
-            }
-            joined.push_str(term);
-            joined_chars += needed;
         }
-        if joined.is_empty() {
+        if unique.is_empty() || output_size > self.max_output_size {
             return;
         }
+        unique.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        let joined = unique.join(&self.separator);
         dst.push_token_with_keyword(
             &joined,
             0,
-            max_end_utf16,
+            src.final_offset().max(max_end_utf16),
             1,
             1,
             TokenKind::Fingerprint,

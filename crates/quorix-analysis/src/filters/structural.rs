@@ -65,7 +65,7 @@ impl TokenFilter for NGramTokenFilter {
                     token.start_utf16,
                     token.end_utf16,
                     pos_inc,
-                    1,
+                    token.pos_len,
                     token.kind,
                     false,
                 );
@@ -79,7 +79,7 @@ impl TokenFilter for NGramTokenFilter {
                 token.start_utf16,
                 token.end_utf16,
                 pos_inc,
-                1,
+                token.pos_len,
                 token.kind,
                 false,
             );
@@ -120,9 +120,11 @@ impl EdgeNGramTokenFilter {
     ) -> QuorixResult<Self> {
         if min_gram == 0 || min_gram > max_gram {
             return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "invalid edge_ngram bounds: min_gram={min_gram}, max_gram={max_gram}"
-                ),
+                reason: if min_gram == 0 {
+                    "minGram must be greater than zero".to_owned()
+                } else {
+                    "minGram must not be greater than maxGram".to_owned()
+                },
             });
         }
         Ok(Self {
@@ -164,7 +166,7 @@ impl TokenFilter for EdgeNGramTokenFilter {
                 token.start_utf16,
                 token.end_utf16,
                 pos_inc,
-                1,
+                token.pos_len,
                 token.kind,
                 false,
             );
@@ -177,7 +179,7 @@ impl TokenFilter for EdgeNGramTokenFilter {
                 token.start_utf16,
                 token.end_utf16,
                 pos_inc,
-                1,
+                token.pos_len,
                 token.kind,
                 false,
             );
@@ -228,12 +230,19 @@ pub struct ShingleFilter {
 impl ShingleFilter {
     /// Creates a validated [`ShingleFilter`].
     pub fn new(config: ShingleConfig) -> QuorixResult<Self> {
-        if config.min_shingle_size < 2 || config.min_shingle_size > config.max_shingle_size {
+        if config.max_shingle_size < 2 {
             return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "invalid shingle bounds: min={}, max={}",
-                    config.min_shingle_size, config.max_shingle_size
-                ),
+                reason: "Max shingle size must be >= 2".to_owned(),
+            });
+        }
+        if config.min_shingle_size < 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Min shingle size must be >= 1".to_owned(),
+            });
+        }
+        if config.min_shingle_size > config.max_shingle_size {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Min shingle size must be <= max shingle size".to_owned(),
             });
         }
         Ok(Self { config })
@@ -251,103 +260,225 @@ impl TokenFilter for ShingleFilter {
 
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         dst.clear();
-        struct Slot {
-            text: String,
-            start_utf16: u32,
-            end_utf16: u32,
-            kind: TokenKind,
-            is_filler: bool,
+        ShingleRun::new(&self.config, src).run(dst);
+    }
+}
+
+/// One element of the shingle input window.
+struct WindowToken {
+    text: String,
+    start: u32,
+    end: u32,
+    kind: TokenKind,
+    keyword: bool,
+    filler: bool,
+}
+
+/// One run of Lucene's `ShingleFilter` over a token buffer: every input token, stacked ones
+/// included, is its own window element; gaps of more than one position become filler tokens.
+struct ShingleRun<'a> {
+    cfg: &'a ShingleConfig,
+    input: Vec<(WindowToken, u32)>,
+    next: usize,
+    window: std::collections::VecDeque<WindowToken>,
+    pending: Option<usize>,
+    fillers_left: usize,
+    next_is_pending: bool,
+    exhausted: bool,
+    gram_value: usize,
+    gram_previous: usize,
+    gram_min: usize,
+    output_here: bool,
+    no_shingle_output: bool,
+    builder: String,
+}
+
+impl<'a> ShingleRun<'a> {
+    fn new(cfg: &'a ShingleConfig, src: &TokenBuffer) -> Self {
+        let input = src
+            .iter_tokens_with_keyword()
+            .map(|(t, keyword)| {
+                (
+                    WindowToken {
+                        text: t.text.to_owned(),
+                        start: t.start_utf16,
+                        end: t.end_utf16,
+                        kind: t.kind,
+                        keyword,
+                        filler: false,
+                    },
+                    t.pos_inc,
+                )
+            })
+            .collect();
+        let gram_min = if cfg.output_unigrams {
+            1
+        } else {
+            cfg.min_shingle_size
+        };
+        Self {
+            cfg,
+            input,
+            next: 0,
+            window: std::collections::VecDeque::new(),
+            pending: None,
+            fillers_left: 0,
+            next_is_pending: false,
+            exhausted: false,
+            gram_value: gram_min,
+            gram_previous: gram_min,
+            gram_min,
+            output_here: false,
+            no_shingle_output: true,
+            builder: String::new(),
         }
+    }
 
-        // Expand position gaps into filler slots so shingles respect removed stop words.
-        let mut slots = Vec::new();
-        for (tok, _kw) in src.iter_tokens_with_keyword() {
-            if tok.pos_inc > 1 {
-                for _ in 1..tok.pos_inc {
-                    slots.push(Slot {
-                        text: self.config.filler_token.clone(),
-                        start_utf16: tok.start_utf16,
-                        end_utf16: tok.start_utf16,
-                        kind: TokenKind::Word,
-                        is_filler: true,
-                    });
-                }
+    fn clone_of(&self, idx: usize, filler: bool) -> WindowToken {
+        let t = &self.input[idx].0;
+        if filler {
+            WindowToken {
+                text: self.cfg.filler_token.clone(),
+                start: t.start,
+                end: t.start,
+                kind: t.kind,
+                keyword: t.keyword,
+                filler: true,
             }
-            if tok.pos_inc > 0 || slots.is_empty() {
-                slots.push(Slot {
-                    text: tok.text.to_owned(),
-                    start_utf16: tok.start_utf16,
-                    end_utf16: tok.end_utf16,
-                    kind: tok.kind,
-                    is_filler: false,
-                });
+        } else {
+            WindowToken {
+                text: t.text.clone(),
+                start: t.start,
+                end: t.end,
+                kind: t.kind,
+                keyword: t.keyword,
+                filler: false,
             }
         }
+    }
 
-        if slots.is_empty() {
-            return;
+    fn next_token(&mut self) -> Option<WindowToken> {
+        if self.fillers_left > 0 {
+            let idx = self.pending?;
+            self.fillers_left -= 1;
+            return Some(self.clone_of(idx, true));
         }
+        if self.next_is_pending {
+            self.next_is_pending = false;
+            let idx = self.pending?;
+            return Some(self.clone_of(idx, false));
+        }
+        if self.exhausted || self.next >= self.input.len() {
+            self.exhausted = true;
+            return None;
+        }
+        let idx = self.next;
+        self.next += 1;
+        let pos_inc = self.input[idx].1;
+        if pos_inc > 1 {
+            let gaps = (pos_inc as usize - 1).min(self.cfg.max_shingle_size - 1);
+            self.pending = Some(idx);
+            self.next_is_pending = true;
+            self.fillers_left = gaps - 1;
+            return Some(self.clone_of(idx, true));
+        }
+        Some(self.clone_of(idx, false))
+    }
 
-        let mut emitted_any_shingle = false;
-        let mut out_emitted = false;
-        let n = slots.len();
-
-        for i in 0..n {
-            let mut stacked = false;
-            if self.config.output_unigrams && !slots[i].is_filler {
-                dst.push_token_with_keyword(
-                    &slots[i].text,
-                    slots[i].start_utf16,
-                    slots[i].end_utf16,
-                    1,
-                    1,
-                    slots[i].kind,
-                    false,
-                );
-                stacked = true;
-                out_emitted = true;
+    fn shift_window(&mut self) {
+        self.window.pop_front();
+        while self.window.len() < self.cfg.max_shingle_size {
+            match self.next_token() {
+                Some(t) => self.window.push_back(t),
+                None => break,
             }
-            for size in self.config.min_shingle_size..=self.config.max_shingle_size {
-                if i + size > n {
-                    break;
-                }
-                let mut text = String::new();
-                for j in 0..size {
-                    if j > 0 {
-                        text.push_str(&self.config.token_separator);
+        }
+        if self.cfg.output_unigrams_if_no_shingles
+            && self.no_shingle_output
+            && self.gram_min > 1
+            && self.window.len() < self.cfg.min_shingle_size
+        {
+            self.gram_min = 1;
+        }
+        self.gram_value = self.gram_min;
+        self.gram_previous = self.gram_min;
+        self.output_here = false;
+    }
+
+    fn advance_gram(&mut self) {
+        self.gram_previous = self.gram_value;
+        if self.gram_value == 1 {
+            self.gram_value = self.cfg.min_shingle_size;
+        } else if self.gram_value == self.cfg.max_shingle_size {
+            self.gram_value = self.gram_min;
+            self.gram_previous = self.gram_min;
+        } else {
+            self.gram_value += 1;
+        }
+    }
+
+    fn run(mut self, dst: &mut TokenBuffer) {
+        loop {
+            let mut built = 0;
+            if self.gram_value == self.gram_min || self.window.len() < self.gram_value {
+                self.shift_window();
+                self.builder.clear();
+            } else {
+                built = self.gram_previous;
+            }
+            if self.window.len() < self.gram_value {
+                return;
+            }
+            let mut all_filler = true;
+            let mut last_end = 0;
+            let mut gram_num = 1;
+            let mut i = 0;
+            while i < self.window.len() && built < self.gram_value {
+                let (filler, end) = (self.window[i].filler, self.window[i].end);
+                last_end = end;
+                if built < gram_num {
+                    if built > 0 {
+                        self.builder.push_str(&self.cfg.token_separator);
                     }
-                    text.push_str(&slots[i + j].text);
+                    self.builder.push_str(&self.window[i].text);
+                    built += 1;
                 }
-                let pos_inc = if stacked { 0 } else { 1 };
-                dst.push_token_with_keyword(
-                    &text,
-                    slots[i].start_utf16,
-                    slots[i + size - 1].end_utf16,
-                    pos_inc,
-                    size as u32,
-                    TokenKind::Shingle,
-                    false,
-                );
-                stacked = true;
-                emitted_any_shingle = true;
-                out_emitted = true;
-            }
-        }
-
-        if !emitted_any_shingle && self.config.output_unigrams_if_no_shingles && !out_emitted {
-            for slot in &slots {
-                if !slot.is_filler {
-                    dst.push_token_with_keyword(
-                        &slot.text,
-                        slot.start_utf16,
-                        slot.end_utf16,
-                        1,
-                        1,
-                        slot.kind,
-                        false,
-                    );
+                if all_filler && filler {
+                    if gram_num == self.gram_value {
+                        self.advance_gram();
+                    }
+                } else {
+                    all_filler = false;
                 }
+                gram_num += 1;
+                i += 1;
             }
+            if all_filler || built != self.gram_value {
+                return;
+            }
+            let first = &self.window[0];
+            let (kind, keyword) = if self.gram_value > 1 {
+                self.no_shingle_output = false;
+                (TokenKind::Shingle, first.keyword)
+            } else {
+                (first.kind, first.keyword)
+            };
+            let pos_len = if self.cfg.output_unigrams {
+                built
+            } else {
+                (built + 1).saturating_sub(self.cfg.min_shingle_size).max(1)
+            };
+            dst.push_token_with_keyword(
+                &self.builder,
+                first.start,
+                last_end,
+                u32::from(!self.output_here),
+                pos_len as u32,
+                kind,
+                keyword,
+            );
+            self.output_here = true;
+            self.advance_gram();
         }
     }
 }
@@ -402,7 +533,7 @@ impl LengthFilter {
     pub fn new(min: usize, max: usize) -> QuorixResult<Self> {
         if min > max {
             return Err(QuorixError::IllegalArgument {
-                reason: format!("invalid length filter bounds: min={min}, max={max}"),
+                reason: "maximum length must not be greater than minimum length".to_owned(),
             });
         }
         Ok(Self { min, max })
@@ -801,22 +932,28 @@ impl CjkBigramFilter {
         }
         let base_pos_inc = run_pos_inc.take().unwrap_or(1);
         if run.len() == 1 {
-            let (ch, start, end, kind) = run[0];
+            let (ch, start, end, _) = run[0];
             let mut buf = [0u8; 4];
             let text = ch.encode_utf8(&mut buf);
-            dst.push_token_with_keyword(text, start, end, base_pos_inc, 1, kind, false);
+            dst.push_token_with_keyword(
+                text,
+                start,
+                end,
+                base_pos_inc,
+                1,
+                TokenKind::Single,
+                false,
+            );
         } else if self.output_unigrams {
-            for (idx, &(ch, start, end, kind)) in run.iter().enumerate() {
+            for (idx, &(ch, start, end, _)) in run.iter().enumerate() {
                 let mut buf = [0u8; 4];
                 let text = ch.encode_utf8(&mut buf);
                 let pos_inc = if idx == 0 { base_pos_inc } else { 1 };
-                dst.push_token_with_keyword(text, start, end, pos_inc, 1, kind, false);
-            }
-            for i in 0..run.len() - 1 {
-                let (a, start, _, _) = run[i];
-                let (b, _, end, _) = run[i + 1];
-                let text = format!("{a}{b}");
-                dst.push_token_with_keyword(&text, start, end, 0, 2, TokenKind::Double, false);
+                dst.push_token_with_keyword(text, start, end, pos_inc, 1, TokenKind::Single, false);
+                if let Some(&(b, _, bend, _)) = run.get(idx + 1) {
+                    let text = format!("{ch}{b}");
+                    dst.push_token_with_keyword(&text, start, bend, 0, 2, TokenKind::Double, false);
+                }
             }
         } else {
             for i in 0..run.len() - 1 {
@@ -1083,7 +1220,10 @@ impl KeywordMarkerFilter {
                     pat.to_owned()
                 };
                 Some(
-                    Regex::new(&re_pat).map_err(|e| QuorixError::IllegalArgument {
+                    Regex::new(&crate::extra_tokenizers::rewrite_java_ascii_shorthands(
+                        &re_pat,
+                    ))
+                    .map_err(|e| QuorixError::IllegalArgument {
                         reason: format!("invalid keywords_pattern [{pat}]: {e}"),
                     })?,
                 )
@@ -1165,9 +1305,13 @@ impl PatternCaptureGroupFilter {
     pub fn new(raw_patterns: &[String], preserve_original: bool) -> QuorixResult<Self> {
         let mut patterns = Vec::with_capacity(raw_patterns.len());
         for p in raw_patterns {
-            patterns.push(Regex::new(p).map_err(|e| QuorixError::IllegalArgument {
-                reason: format!("invalid pattern_capture regex [{p}]: {e}"),
-            })?);
+            patterns.push(
+                Regex::new(&crate::extra_tokenizers::rewrite_java_ascii_shorthands(p)).map_err(
+                    |e| QuorixError::IllegalArgument {
+                        reason: format!("invalid pattern_capture regex [{p}]: {e}"),
+                    },
+                )?,
+            );
         }
         Ok(Self {
             patterns,
@@ -1176,36 +1320,100 @@ impl PatternCaptureGroupFilter {
     }
 }
 
-impl TokenFilter for PatternCaptureGroupFilter {
-    fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        let mut emitted = false;
-        let mut seen: FastHashSet<String> = FastHashSet::new();
-        if self.preserve_original {
-            out.emit(token);
-            seen.insert(token.text.to_owned());
-            emitted = true;
-        }
-        for re in &self.patterns {
-            for caps in re.captures_iter(token.text) {
-                for group in caps.iter().skip(1).flatten() {
-                    let s = group.as_str();
-                    if !s.is_empty() && seen.insert(s.to_owned()) {
-                        let pos_inc = if emitted { 0 } else { token.pos_inc };
-                        out.emit_custom(
-                            s,
-                            token.start_utf16,
-                            token.end_utf16,
-                            pos_inc,
-                            1,
-                            token.kind,
-                            false,
-                        );
-                        emitted = true;
-                    }
+/// Group spans of the matches of one pattern: `(start, end)` byte ranges, `None` for a group
+/// that did not take part in the match.
+type CaptureSpans = Vec<Vec<Option<(usize, usize)>>>;
+
+impl PatternCaptureGroupFilter {
+    fn spans(&self, text: &str) -> Vec<CaptureSpans> {
+        self.patterns
+            .iter()
+            .map(|re| {
+                re.captures_iter(text)
+                    .map(|caps| {
+                        (1..caps.len())
+                            .map(|g| caps.get(g).map(|m| (m.start(), m.end())))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Picks the next capture the way Lucene does: the pattern whose current group starts first.
+    fn next_capture(
+        &self,
+        text_len: usize,
+        spans: &[CaptureSpans],
+        next_match: &mut [usize],
+        group: &mut [i64],
+    ) -> Option<(usize, usize, usize)> {
+        let mut min_offset = usize::MAX;
+        let mut current = None;
+        let mut i = 0usize;
+        while i < spans.len() {
+            if group[i] == -1 {
+                if next_match[i] < spans[i].len() {
+                    next_match[i] += 1;
+                    group[i] = 1;
+                } else {
+                    group[i] = 0;
                 }
             }
+            if group[i] != 0 {
+                let groups = &spans[i][next_match[i] - 1];
+                while (group[i] as usize) < groups.len() + 1 {
+                    let (start, end) =
+                        groups[group[i] as usize - 1].unwrap_or((usize::MAX, usize::MAX));
+                    if start == end || (self.preserve_original && start == 0 && text_len == end) {
+                        group[i] += 1;
+                        continue;
+                    }
+                    if start < min_offset {
+                        min_offset = start;
+                        current = Some((i, start, end));
+                    }
+                    break;
+                }
+                if group[i] as usize == groups.len() + 1 {
+                    group[i] = -1;
+                    continue;
+                }
+            }
+            i += 1;
         }
-        if !emitted && !self.preserve_original {
+        current
+    }
+}
+
+impl TokenFilter for PatternCaptureGroupFilter {
+    fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
+        let text = token.text;
+        let spans = self.spans(text);
+        let mut next_match = vec![0usize; spans.len()];
+        let mut group = vec![-1i64; spans.len()];
+        let mut emitted = false;
+        if self.preserve_original {
+            out.emit(token);
+            emitted = true;
+        }
+        while let Some((i, start, end)) =
+            self.next_capture(text.len(), &spans, &mut next_match, &mut group)
+        {
+            group[i] += 1;
+            let pos_inc = if emitted { 0 } else { token.pos_inc };
+            out.emit_custom(
+                &text[start..end],
+                token.start_utf16,
+                token.end_utf16,
+                pos_inc,
+                token.pos_len,
+                token.kind,
+                false,
+            );
+            emitted = true;
+        }
+        if !emitted {
             out.emit(token);
         }
     }
@@ -1226,7 +1434,10 @@ pub struct PatternReplaceTokenFilter {
 impl PatternReplaceTokenFilter {
     /// Creates a new [`PatternReplaceTokenFilter`].
     pub fn new(pattern: &str, replacement: String, all: bool) -> QuorixResult<Self> {
-        let re = Regex::new(pattern).map_err(|e| QuorixError::IllegalArgument {
+        let re = Regex::new(&crate::extra_tokenizers::rewrite_java_ascii_shorthands(
+            pattern,
+        ))
+        .map_err(|e| QuorixError::IllegalArgument {
             reason: format!("invalid pattern_replace regex [{pattern}]: {e}"),
         })?;
         Ok(Self {

@@ -33,6 +33,8 @@ pub enum TokenKind {
     Shingle,
     /// CJK overlapping bigram (`<DOUBLE>`).
     Double,
+    /// CJK character that is output alone (`<SINGLE>`).
+    Single,
     /// Trailing possessive token (`<APOSTROPHE>`).
     Apostrophe,
     /// Classic tokenizer CJK character (`<CJ>`).
@@ -75,6 +77,7 @@ impl TokenKind {
             Self::Fingerprint => "fingerprint",
             Self::Shingle => "shingle",
             Self::Double => "<DOUBLE>",
+            Self::Single => "<SINGLE>",
             Self::Apostrophe => "<APOSTROPHE>",
             Self::Cj => "<CJ>",
             Self::Url => "<URL>",

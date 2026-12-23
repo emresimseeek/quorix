@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
+
 use crate::pipeline::{TokenBuffer, TokenEmitter, TokenFilter};
 use crate::token::{TokenKind, TokenRef};
 
@@ -45,6 +48,8 @@ pub struct WordDelimiterConfig {
     pub type_table: BTreeMap<char, u8>,
     /// Give parts their own offsets (graph filter only); otherwise they span the whole token.
     pub adjust_offsets: bool,
+    /// Pass tokens marked as keywords through unchanged.
+    pub ignore_keywords: bool,
 }
 
 impl Default for WordDelimiterConfig {
@@ -62,278 +67,725 @@ impl Default for WordDelimiterConfig {
             protected_words: HashSet::new(),
             type_table: BTreeMap::new(),
             adjust_offsets: true,
+            ignore_keywords: false,
         }
     }
 }
 
-fn char_type(ch: char, table: &BTreeMap<char, u8>) -> u8 {
-    if let Some(&override_ty) = table.get(&ch) {
-        return override_ty;
-    }
-    if ch.is_ascii_lowercase() {
-        LOWER
-    } else if ch.is_ascii_uppercase() {
-        UPPER
-    } else if ch.is_ascii_digit() {
-        DIGIT
-    } else if ch.is_lowercase() {
-        LOWER
-    } else if ch.is_uppercase() {
-        UPPER
-    } else if ch.is_numeric() {
-        DIGIT
-    } else {
-        SUBWORD_DELIM
-    }
-}
+const DONE: isize = -1;
 
-/// A single extracted subword part with byte range and UTF-16 offset range relative to the token.
-#[derive(Debug, Clone)]
-struct Subword {
-    text: String,
-    start_utf16_rel: u32,
-    end_utf16_rel: u32,
-    is_number: bool,
-}
-
-fn split_subwords(input: &str, cfg: &WordDelimiterConfig) -> Vec<Subword> {
-    let chars: Vec<(usize, char, u8, u32)> = {
-        let mut out = Vec::with_capacity(input.len());
-        let mut u16_off = 0u32;
-        for (byte_idx, ch) in input.char_indices() {
-            let ty = char_type(ch, &cfg.type_table);
-            out.push((byte_idx, ch, ty, u16_off));
-            u16_off += ch.len_utf16() as u32;
-        }
-        out
+/// Lucene's `WordDelimiterIterator.getType` for one UTF-16 code unit.
+fn java_char_type(unit: u16) -> u8 {
+    if (0xD800..=0xDFFF).contains(&unit) {
+        // surrogates are never split
+        return ALPHANUM;
+    }
+    let Some(ch) = char::from_u32(u32::from(unit)) else {
+        return SUBWORD_DELIM;
     };
-    let total_u16 = chars
-        .last()
-        .map_or(0, |(_, ch, _, off)| *off + ch.len_utf16() as u32);
+    match CodePointMapData::<GeneralCategory>::new().get(ch) {
+        GeneralCategory::UppercaseLetter => UPPER,
+        GeneralCategory::LowercaseLetter => LOWER,
+        GeneralCategory::TitlecaseLetter
+        | GeneralCategory::ModifierLetter
+        | GeneralCategory::OtherLetter
+        | GeneralCategory::NonspacingMark
+        | GeneralCategory::EnclosingMark
+        | GeneralCategory::SpacingMark => ALPHA,
+        GeneralCategory::DecimalNumber
+        | GeneralCategory::LetterNumber
+        | GeneralCategory::OtherNumber => DIGIT,
+        _ => SUBWORD_DELIM,
+    }
+}
 
-    let mut parts = Vec::new();
-    let n = chars.len();
-    let mut i = 0usize;
-
-    while i < n {
-        // Skip delimiters.
-        while i < n && (chars[i].2 & SUBWORD_DELIM) != 0 {
-            i += 1;
+/// The 256 entry table Lucene uses when no `type_table` is configured, or the table built from a
+/// configured `type_table`.
+fn build_type_table(overrides: &BTreeMap<char, u8>) -> Vec<u8> {
+    if overrides.is_empty() {
+        return (0u32..256)
+            .map(|i| {
+                let ch = char::from_u32(i).unwrap_or('\0');
+                if ch.is_lowercase() {
+                    LOWER
+                } else if ch.is_uppercase() {
+                    UPPER
+                } else if ch.is_ascii_digit() {
+                    DIGIT
+                } else {
+                    SUBWORD_DELIM
+                }
+            })
+            .collect();
+    }
+    let last = overrides
+        .keys()
+        .map(|&c| u32::from(c).min(0xFFFF))
+        .max()
+        .unwrap_or(0) as usize;
+    let mut table: Vec<u8> = (0..(last + 1).max(256))
+        .map(|i| java_char_type(i as u16))
+        .collect();
+    for (&ch, &ty) in overrides {
+        if let Some(slot) = table.get_mut(u32::from(ch) as usize) {
+            *slot = ty;
         }
-        if i >= n {
-            break;
-        }
-        let start_i = i;
-        let start_ty = chars[i].2;
-        let mut prev_ty = start_ty;
-        i += 1;
+    }
+    table
+}
 
-        while i < n {
-            let cur_ty = chars[i].2;
-            if (cur_ty & SUBWORD_DELIM) != 0 {
+const fn is_delim(ty: u8) -> bool {
+    ty & SUBWORD_DELIM != 0
+}
+const fn is_alpha(ty: u8) -> bool {
+    ty & ALPHA != 0
+}
+const fn is_digit(ty: u8) -> bool {
+    ty & DIGIT != 0
+}
+const fn is_upper(ty: u8) -> bool {
+    ty & UPPER != 0
+}
+
+/// Port of Lucene's `WordDelimiterIterator`.
+struct WdIterator<'a> {
+    text: &'a [u16],
+    table: &'a [u8],
+    split_on_case_change: bool,
+    split_on_numerics: bool,
+    stem_english_possessive: bool,
+    start_bounds: isize,
+    end_bounds: isize,
+    current: isize,
+    end: isize,
+    has_final_possessive: bool,
+    skip_possessive: bool,
+}
+
+impl<'a> WdIterator<'a> {
+    fn new(text: &'a [u16], table: &'a [u8], cfg: &WordDelimiterConfig) -> Self {
+        let mut it = Self {
+            text,
+            table,
+            split_on_case_change: cfg.split_on_case_change,
+            split_on_numerics: cfg.split_on_numerics,
+            stem_english_possessive: cfg.stem_english_possessive,
+            start_bounds: 0,
+            end_bounds: text.len() as isize,
+            current: 0,
+            end: 0,
+            has_final_possessive: false,
+            skip_possessive: false,
+        };
+        it.set_bounds();
+        it
+    }
+
+    fn char_type(&self, pos: isize) -> u8 {
+        let unit = self.text[pos as usize];
+        self.table
+            .get(usize::from(unit))
+            .copied()
+            .unwrap_or_else(|| java_char_type(unit))
+    }
+
+    fn set_bounds(&mut self) {
+        let length = self.text.len() as isize;
+        while self.start_bounds < length && is_delim(self.char_type(self.start_bounds)) {
+            self.start_bounds += 1;
+        }
+        while self.end_bounds > self.start_bounds && is_delim(self.char_type(self.end_bounds - 1)) {
+            self.end_bounds -= 1;
+        }
+        if self.ends_with_possessive(self.end_bounds) {
+            self.has_final_possessive = true;
+        }
+        self.current = self.start_bounds;
+    }
+
+    fn ends_with_possessive(&self, pos: isize) -> bool {
+        self.stem_english_possessive
+            && pos > 2
+            && self.text[(pos - 2) as usize] == u16::from(b'\'')
+            && matches!(self.text[(pos - 1) as usize], 0x73 | 0x53)
+            && is_alpha(self.char_type(pos - 3))
+            && (pos == self.end_bounds || is_delim(self.char_type(pos)))
+    }
+
+    fn is_break(&self, last_type: u8, ty: u8) -> bool {
+        if ty & last_type != 0 {
+            return false;
+        }
+        if !self.split_on_case_change && is_alpha(last_type) && is_alpha(ty) {
+            return false;
+        }
+        if is_upper(last_type) && is_alpha(ty) {
+            return false;
+        }
+        if !self.split_on_numerics
+            && ((is_alpha(last_type) && is_digit(ty)) || (is_digit(last_type) && is_alpha(ty)))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn next(&mut self) -> isize {
+        self.current = self.end;
+        if self.current == DONE {
+            return DONE;
+        }
+        if self.skip_possessive {
+            self.current += 2;
+            self.skip_possessive = false;
+        }
+        let mut last_type = 0u8;
+        while self.current < self.end_bounds {
+            last_type = self.char_type(self.current);
+            if !is_delim(last_type) {
                 break;
             }
-            // Check possessive `'s` or `'S` handled at delimiter level (apostrophe is SUBWORD_DELIM).
-            // Split on case change: LOWER -> UPPER, or UPPER run followed by LOWER (e.g. `OAuth` -> `O`, `Auth`).
-            if cfg.split_on_case_change {
-                if (prev_ty & LOWER) != 0 && (cur_ty & UPPER) != 0 {
-                    break;
-                }
-                if (prev_ty & UPPER) != 0 && (cur_ty & LOWER) != 0 && i - start_i >= 2 {
-                    i -= 1;
-                    break;
-                }
-            }
-            // Split on numerics: ALPHA <-> DIGIT.
-            if cfg.split_on_numerics {
-                let prev_alpha = (prev_ty & ALPHA) != 0;
-                let cur_alpha = (cur_ty & ALPHA) != 0;
-                let prev_digit = (prev_ty & DIGIT) != 0;
-                let cur_digit = (cur_ty & DIGIT) != 0;
-                if (prev_alpha && cur_digit) || (prev_digit && cur_alpha) {
-                    break;
-                }
-            }
-            prev_ty = cur_ty;
-            i += 1;
+            self.current += 1;
         }
+        if self.current >= self.end_bounds {
+            self.end = DONE;
+            return DONE;
+        }
+        self.end = self.current + 1;
+        while self.end < self.end_bounds {
+            let ty = self.char_type(self.end);
+            if self.is_break(last_type, ty) {
+                break;
+            }
+            last_type = ty;
+            self.end += 1;
+        }
+        if self.end < self.end_bounds - 1 && self.ends_with_possessive(self.end + 2) {
+            self.skip_possessive = true;
+        }
+        self.end
+    }
 
-        let end_i = i;
-        let start_byte = chars[start_i].0;
-        let end_byte = if end_i < n {
-            chars[end_i].0
-        } else {
-            input.len()
-        };
-        let start_u16 = chars[start_i].3;
-        let end_u16 = if end_i < n { chars[end_i].3 } else { total_u16 };
-        let slice = &input[start_byte..end_byte];
-        let is_number = (start_ty & DIGIT) != 0 && (prev_ty & ALPHA) == 0;
-
-        // Possessive stripping: if immediately preceded by `'` or `’` and the slice is `s`/`S`
-        // at a word boundary, skip it when `stem_english_possessive` is enabled.
-        let is_possessive = cfg.stem_english_possessive
-            && slice.eq_ignore_ascii_case("s")
-            && start_i >= 2
-            && matches!(chars[start_i - 1].1, '\'' | '’')
-            && (chars[start_i - 2].2 & ALPHA) != 0
-            && (end_i == n || (chars[end_i].2 & SUBWORD_DELIM) != 0);
-
-        if !is_possessive && !slice.is_empty() {
-            parts.push(Subword {
-                text: slice.to_owned(),
-                start_utf16_rel: start_u16,
-                end_utf16_rel: end_u16,
-                is_number,
-            });
+    fn word_type(&self) -> u8 {
+        if self.end == DONE {
+            return 0;
+        }
+        match self.char_type(self.current) {
+            LOWER | UPPER => ALPHA,
+            other => other,
         }
     }
 
-    parts
+    fn is_single_word(&self) -> bool {
+        if self.has_final_possessive {
+            self.current == self.start_bounds && self.end == self.end_bounds - 2
+        } else {
+            self.current == self.start_bounds && self.end == self.end_bounds
+        }
+    }
 }
 
-/// Non-graph `word_delimiter` token filter.
-#[derive(Debug, Clone, Default)]
+fn has_protected(cfg: &WordDelimiterConfig, text: &str) -> bool {
+    !cfg.protected_words.is_empty() && cfg.protected_words.contains(text)
+}
+
+/// A catenation run of the graph filter.
+#[derive(Default)]
+struct GraphConcat {
+    buf: Vec<u16>,
+    start_part: isize,
+    end_part: isize,
+    start_pos: isize,
+    ty: u8,
+    count: i64,
+}
+
+impl GraphConcat {
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.start_part = 0;
+        self.end_part = 0;
+        self.ty = 0;
+        self.count = 0;
+    }
+}
+
+struct GraphPart {
+    term: Option<Vec<u16>>,
+    start_pos: isize,
+    end_pos: isize,
+    start_part: isize,
+    end_part: isize,
+}
+
+struct GraphBuffer<'a> {
+    cfg: &'a WordDelimiterConfig,
+    units: &'a [u16],
+    parts: Vec<GraphPart>,
+    word_pos: isize,
+    last_concat_count: i64,
+}
+
+impl GraphBuffer<'_> {
+    fn should_concatenate(&self, ty: u8) -> bool {
+        (self.cfg.catenate_words && is_alpha(ty)) || (self.cfg.catenate_numbers && is_digit(ty))
+    }
+
+    fn should_generate(&self, ty: u8) -> bool {
+        (self.cfg.generate_word_parts && is_alpha(ty))
+            || (self.cfg.generate_number_parts && is_digit(ty))
+    }
+
+    fn write(&mut self, concat: &GraphConcat) {
+        self.parts.push(GraphPart {
+            term: Some(concat.buf.clone()),
+            start_pos: concat.start_pos,
+            end_pos: self.word_pos,
+            start_part: concat.start_part,
+            end_part: concat.end_part,
+        });
+    }
+
+    fn flush(&mut self, concat: &mut GraphConcat) {
+        if self.word_pos == concat.start_pos {
+            self.word_pos += 1;
+        }
+        self.last_concat_count = concat.count;
+        if concat.count != 1 || !self.should_generate(concat.ty) {
+            self.write(concat);
+        }
+        concat.clear();
+    }
+
+    fn concatenate(&self, concat: &mut GraphConcat, it: &WdIterator<'_>) {
+        if concat.is_empty() {
+            concat.ty = it.word_type();
+            concat.start_part = it.current;
+            concat.start_pos = self.word_pos;
+        }
+        concat
+            .buf
+            .extend_from_slice(&self.units[it.current as usize..it.end as usize]);
+        concat.count += 1;
+        concat.end_part = it.end;
+    }
+
+    fn buffer_word_parts(&mut self, it: &mut WdIterator<'_>) {
+        let term_len = self.units.len() as isize;
+        self.parts.clear();
+        self.last_concat_count = 0;
+        self.word_pos = 0;
+        let mut concat = GraphConcat::default();
+        let mut concat_all = GraphConcat::default();
+        if self.cfg.preserve_original {
+            self.parts.push(GraphPart {
+                term: None,
+                start_pos: 0,
+                end_pos: 1,
+                start_part: 0,
+                end_part: term_len,
+            });
+        }
+        if it.is_single_word() {
+            self.parts.push(GraphPart {
+                term: None,
+                start_pos: self.word_pos,
+                end_pos: self.word_pos + 1,
+                start_part: it.current,
+                end_part: it.end,
+            });
+            self.word_pos += 1;
+            it.next();
+        } else {
+            while it.end != DONE {
+                let word_type = it.word_type();
+                if !concat.is_empty() && concat.ty & word_type == 0 {
+                    self.flush(&mut concat);
+                }
+                if self.should_concatenate(word_type) {
+                    self.concatenate(&mut concat, it);
+                }
+                if self.cfg.catenate_all {
+                    self.concatenate(&mut concat_all, it);
+                }
+                if self.should_generate(word_type) {
+                    self.parts.push(GraphPart {
+                        term: None,
+                        start_pos: self.word_pos,
+                        end_pos: self.word_pos + 1,
+                        start_part: it.current,
+                        end_part: it.end,
+                    });
+                    self.word_pos += 1;
+                }
+                it.next();
+            }
+            if !concat.is_empty() {
+                self.flush(&mut concat);
+            }
+            if !concat_all.is_empty() {
+                if concat_all.count > self.last_concat_count {
+                    if self.word_pos == concat_all.start_pos {
+                        self.word_pos += 1;
+                    }
+                    self.write(&concat_all);
+                }
+                concat_all.clear();
+            }
+        }
+        if self.cfg.preserve_original {
+            if self.word_pos == 0 {
+                self.word_pos += 1;
+            }
+            self.parts[0].end_pos = self.word_pos;
+        }
+        let from = usize::from(self.cfg.preserve_original);
+        self.parts[from..].sort_by(|a, b| {
+            a.start_part
+                .cmp(&b.start_part)
+                .then(b.end_part.cmp(&a.end_part))
+        });
+        self.word_pos = 0;
+    }
+}
+
+/// Non-graph `word_delimiter` token filter (Lucene `WordDelimiterFilter`).
+#[derive(Debug, Clone)]
 pub struct WordDelimiterFilter {
     config: WordDelimiterConfig,
+    table: Vec<u8>,
+}
+
+impl Default for WordDelimiterFilter {
+    fn default() -> Self {
+        Self::new(WordDelimiterConfig::default())
+    }
 }
 
 impl WordDelimiterFilter {
     /// Creates a new [`WordDelimiterFilter`] with `config`.
     #[must_use]
-    pub const fn new(config: WordDelimiterConfig) -> Self {
-        Self { config }
+    pub fn new(config: WordDelimiterConfig) -> Self {
+        let table = build_type_table(&config.type_table);
+        Self { config, table }
     }
+}
+
+/// A run of the non-graph filter that is flushed as one token.
+#[derive(Default)]
+struct FlatConcat {
+    buf: Vec<u16>,
+    start_offset: i64,
+    end_offset: i64,
+    ty: u8,
+    count: i64,
+}
+
+impl FlatConcat {
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.start_offset = 0;
+        self.end_offset = 0;
+        self.ty = 0;
+        self.count = 0;
+    }
+}
+
+struct WdOut {
+    text: String,
+    start: u32,
+    end: u32,
+    pos_inc: i64,
 }
 
 impl TokenFilter for WordDelimiterFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        if self.config.protected_words.contains(token.text) {
-            out.emit(token);
-            return;
-        }
-        let parts = split_subwords(token.text, &self.config);
-        if parts.is_empty() {
-            if self.config.preserve_original {
-                out.emit(token);
-            }
-            return;
-        }
-        // Single unchanged part (and no possessive stripped): emit as-is.
-        if parts.len() == 1 && parts[0].text == token.text {
-            out.emit(token);
-            return;
-        }
+        out.emit(token);
+    }
 
-        let mut emitted = false;
-        let mut first_pos_used = false;
-        let mut next_pos_inc = token.pos_inc;
+    fn is_stream_filter(&self) -> bool {
+        true
+    }
 
-        if self.config.preserve_original {
-            out.emit(token);
-            emitted = true;
-            first_pos_used = true;
-            next_pos_inc = 0;
-        }
-
-        let mut last_part_start = token.start_utf16;
-        let mut cat_words = String::new();
-        let mut cat_words_count = 0usize;
-        let mut cat_nums = String::new();
-        let mut cat_nums_count = 0usize;
-        let mut cat_all = String::new();
-
-        for part in &parts {
-            cat_all.push_str(&part.text);
-            if part.is_number {
-                cat_nums.push_str(&part.text);
-                cat_nums_count += 1;
-            } else {
-                cat_words.push_str(&part.text);
-                cat_words_count += 1;
-            }
-
-            let should_emit = if part.is_number {
-                self.config.generate_number_parts
-            } else {
-                self.config.generate_word_parts
-            };
-            if should_emit {
-                let start_u16 = token.start_utf16 + part.start_utf16_rel;
-                let end_u16 = token.start_utf16 + part.end_utf16_rel;
-                let pos_inc = if first_pos_used {
-                    if emitted && self.config.preserve_original && next_pos_inc == 0 {
-                        0
-                    } else {
-                        1
-                    }
-                } else {
-                    first_pos_used = true;
-                    token.pos_inc
-                };
-                next_pos_inc = 1;
-                last_part_start = start_u16;
-                out.emit_custom(
-                    &part.text, start_u16, end_u16, pos_inc, 1, token.kind, false,
+    #[allow(clippy::too_many_lines)]
+    fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
+        dst.clear();
+        let cfg = &self.config;
+        let mut accum_pos_inc: i64 = 0;
+        let mut first = true;
+        for (tok, is_keyword) in src.iter_tokens_with_keyword() {
+            if cfg.ignore_keywords && is_keyword {
+                dst.push_token_with_keyword(
+                    tok.text,
+                    tok.start_utf16,
+                    tok.end_utf16,
+                    tok.pos_inc,
+                    tok.pos_len,
+                    tok.kind,
+                    true,
                 );
-                emitted = true;
+                continue;
             }
-        }
+            let units: Vec<u16> = tok.text.encode_utf16().collect();
+            accum_pos_inc += i64::from(tok.pos_inc);
+            let mut it = WdIterator::new(&units, &self.table, cfg);
+            it.next();
+            let term_len = units.len() as isize;
+            if (it.current == 0 && it.end == term_len) || has_protected(cfg, tok.text) {
+                dst.push_token_with_keyword(
+                    tok.text,
+                    tok.start_utf16,
+                    tok.end_utf16,
+                    accum_pos_inc.max(0) as u32,
+                    tok.pos_len,
+                    tok.kind,
+                    is_keyword,
+                );
+                accum_pos_inc = 0;
+                first = false;
+                continue;
+            }
+            if it.end == DONE && !cfg.preserve_original {
+                if tok.pos_inc == 1 && !first {
+                    accum_pos_inc -= 1;
+                }
+                continue;
+            }
+            let saved_start = i64::from(tok.start_utf16);
+            let saved_end = i64::from(tok.end_utf16);
+            let illegal_offsets = saved_end - saved_start != units.len() as i64;
+            let mut has_output_token = false;
+            let mut has_output_following_original = !cfg.preserve_original;
+            let mut last_concat_count: i64 = 0;
+            if cfg.preserve_original {
+                dst.push_token_with_keyword(
+                    tok.text,
+                    tok.start_utf16,
+                    tok.end_utf16,
+                    accum_pos_inc.max(0) as u32,
+                    tok.pos_len,
+                    tok.kind,
+                    is_keyword,
+                );
+                accum_pos_inc = 0;
+                first = false;
+            }
 
-        let _ = last_part_start;
-        if self.config.catenate_words && cat_words_count >= 2 {
-            let pos_inc = if emitted { 0 } else { token.pos_inc };
-            out.emit_custom(
-                &cat_words,
-                token.start_utf16,
-                token.end_utf16,
-                pos_inc,
-                1,
-                token.kind,
-                false,
-            );
-            emitted = true;
-        }
-        if self.config.catenate_numbers && cat_nums_count >= 2 {
-            let pos_inc = if emitted { 0 } else { token.pos_inc };
-            out.emit_custom(
-                &cat_nums,
-                token.start_utf16,
-                token.end_utf16,
-                pos_inc,
-                1,
-                token.kind,
-                false,
-            );
-            emitted = true;
-        }
-        if self.config.catenate_all && parts.len() >= 2 {
-            let pos_inc = if emitted { 0 } else { token.pos_inc };
-            out.emit_custom(
-                &cat_all,
-                token.start_utf16,
-                token.end_utf16,
-                pos_inc,
-                1,
-                token.kind,
-                false,
-            );
+            let mut buffered: Vec<WdOut> = Vec::new();
+            let mut concat = FlatConcat::default();
+            let mut concat_all = FlatConcat::default();
+
+            // position(): the position increment of the next output token
+            let position = |inject: bool,
+                            accum: &mut i64,
+                            has_out: &mut bool,
+                            has_following: &mut bool|
+             -> i64 {
+                let pos_inc = *accum;
+                if *has_out {
+                    *accum = 0;
+                    return if inject { 0 } else { pos_inc.max(1) };
+                }
+                *has_out = true;
+                if !*has_following {
+                    *has_following = true;
+                    return 0;
+                }
+                *accum = 0;
+                pos_inc.max(1)
+            };
+            let should_generate = |ty: u8| {
+                (cfg.generate_word_parts && is_alpha(ty))
+                    || (cfg.generate_number_parts && is_digit(ty))
+            };
+            let should_concatenate = |ty: u8| {
+                (cfg.catenate_words && is_alpha(ty)) || (cfg.catenate_numbers && is_digit(ty))
+            };
+
+            // write a concatenation as a token
+            macro_rules! write_concat {
+                ($c:expr) => {{
+                    let pos_inc = position(
+                        true,
+                        &mut accum_pos_inc,
+                        &mut has_output_token,
+                        &mut has_output_following_original,
+                    );
+                    let (s, e) = if illegal_offsets {
+                        (saved_start, saved_end)
+                    } else {
+                        ($c.start_offset, $c.end_offset)
+                    };
+                    buffered.push(WdOut {
+                        text: String::from_utf16_lossy(&$c.buf),
+                        start: s.max(0) as u32,
+                        end: e.max(0) as u32,
+                        pos_inc,
+                    });
+                    accum_pos_inc = 0;
+                }};
+            }
+            macro_rules! flush_concat {
+                ($c:expr) => {{
+                    last_concat_count = $c.count;
+                    if $c.count != 1 || !should_generate($c.ty) {
+                        write_concat!($c);
+                        $c.clear();
+                        true
+                    } else {
+                        $c.clear();
+                        false
+                    }
+                }};
+            }
+
+            loop {
+                if it.end == DONE {
+                    if !concat.is_empty() && flush_concat!(concat) {
+                        continue;
+                    }
+                    if !concat_all.is_empty() {
+                        if concat_all.count > last_concat_count {
+                            write_concat!(concat_all);
+                            concat_all.clear();
+                            continue;
+                        }
+                        concat_all.clear();
+                    }
+                    buffered.sort_by(|a, b| a.start.cmp(&b.start).then(b.pos_inc.cmp(&a.pos_inc)));
+                    for item in &buffered {
+                        let mut pos_inc = item.pos_inc;
+                        if first && pos_inc == 0 {
+                            pos_inc = 1;
+                        }
+                        first = false;
+                        dst.push_token_with_keyword(
+                            &item.text,
+                            item.start,
+                            item.end,
+                            pos_inc.max(0) as u32,
+                            1,
+                            tok.kind,
+                            false,
+                        );
+                    }
+                    break;
+                }
+
+                if it.is_single_word() {
+                    let (s, e) = if illegal_offsets {
+                        if saved_start + it.current as i64 <= saved_end {
+                            (saved_start + it.current as i64, saved_end)
+                        } else {
+                            (saved_start, saved_end)
+                        }
+                    } else {
+                        (saved_start + it.current as i64, saved_start + it.end as i64)
+                    };
+                    let pos_inc = position(
+                        false,
+                        &mut accum_pos_inc,
+                        &mut has_output_token,
+                        &mut has_output_following_original,
+                    );
+                    dst.push_token_with_keyword(
+                        &String::from_utf16_lossy(&units[it.current as usize..it.end as usize]),
+                        s.max(0) as u32,
+                        e.max(0) as u32,
+                        pos_inc.max(0) as u32,
+                        1,
+                        tok.kind,
+                        false,
+                    );
+                    it.next();
+                    first = false;
+                    // the token is done; trailing parts of this word are none
+                    break;
+                }
+
+                let word_type = it.word_type();
+                if !concat.is_empty() && concat.ty & word_type == 0 {
+                    if flush_concat!(concat) {
+                        has_output_token = false;
+                        continue;
+                    }
+                    has_output_token = false;
+                }
+                if should_concatenate(word_type) {
+                    if concat.is_empty() {
+                        concat.ty = word_type;
+                    }
+                    if concat.is_empty() {
+                        concat.start_offset = saved_start + it.current as i64;
+                    }
+                    concat
+                        .buf
+                        .extend_from_slice(&units[it.current as usize..it.end as usize]);
+                    concat.count += 1;
+                    concat.end_offset = saved_start + it.end as i64;
+                }
+                if cfg.catenate_all {
+                    if concat_all.is_empty() {
+                        concat_all.start_offset = saved_start + it.current as i64;
+                    }
+                    concat_all
+                        .buf
+                        .extend_from_slice(&units[it.current as usize..it.end as usize]);
+                    concat_all.count += 1;
+                    concat_all.end_offset = saved_start + it.end as i64;
+                }
+                if should_generate(word_type) {
+                    let (s, e) = if illegal_offsets {
+                        (saved_start, saved_end)
+                    } else {
+                        (saved_start + it.current as i64, saved_start + it.end as i64)
+                    };
+                    let pos_inc = position(
+                        false,
+                        &mut accum_pos_inc,
+                        &mut has_output_token,
+                        &mut has_output_following_original,
+                    );
+                    buffered.push(WdOut {
+                        text: String::from_utf16_lossy(
+                            &units[it.current as usize..it.end as usize],
+                        ),
+                        start: s.max(0) as u32,
+                        end: e.max(0) as u32,
+                        pos_inc,
+                    });
+                }
+                it.next();
+            }
         }
     }
 }
 
-/// Graph-aware `word_delimiter_graph` token filter emitting accurate `pos_inc` and `pos_len`
-/// edges so multi-part tokens, `preserve_original`, and catenations form a valid token graph.
-#[derive(Debug, Clone, Default)]
+/// Graph-aware `word_delimiter_graph` token filter (Lucene `WordDelimiterGraphFilter`).
+#[derive(Debug, Clone)]
 pub struct WordDelimiterGraphFilter {
     config: WordDelimiterConfig,
+    table: Vec<u8>,
+}
+
+impl Default for WordDelimiterGraphFilter {
+    fn default() -> Self {
+        Self::new(WordDelimiterConfig::default())
+    }
 }
 
 impl WordDelimiterGraphFilter {
     /// Creates a new [`WordDelimiterGraphFilter`] with `config`.
     #[must_use]
-    pub const fn new(config: WordDelimiterConfig) -> Self {
-        Self { config }
+    pub fn new(config: WordDelimiterConfig) -> Self {
+        let table = build_type_table(&config.type_table);
+        Self { config, table }
     }
 }
 
@@ -343,126 +795,107 @@ impl TokenFilter for WordDelimiterGraphFilter {
     }
 
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        if self.config.protected_words.contains(token.text) {
-            out.emit(token);
-            return;
-        }
-        let parts = split_subwords(token.text, &self.config);
-        if parts.is_empty() {
-            if self.config.preserve_original {
-                out.emit(token);
+        out.emit(token);
+    }
+
+    fn is_stream_filter(&self) -> bool {
+        true
+    }
+
+    fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
+        dst.clear();
+        let cfg = &self.config;
+        let mut accum_pos_inc: i64 = 0;
+        let mut last_start_offset: i64 = 0;
+        for (tok, is_keyword) in src.iter_tokens_with_keyword() {
+            if cfg.ignore_keywords && is_keyword {
+                dst.push_token_with_keyword(
+                    tok.text,
+                    tok.start_utf16,
+                    tok.end_utf16,
+                    tok.pos_inc,
+                    tok.pos_len,
+                    tok.kind,
+                    true,
+                );
+                continue;
             }
-            return;
-        }
-        if parts.len() == 1 && parts[0].text == token.text {
-            out.emit(token);
-            return;
-        }
-
-        // Count generated linear parts to determine total graph span.
-        let gen_parts: Vec<&Subword> = parts
-            .iter()
-            .filter(|p| {
-                if p.is_number {
-                    self.config.generate_number_parts
-                } else {
-                    self.config.generate_word_parts
+            let units: Vec<u16> = tok.text.encode_utf16().collect();
+            accum_pos_inc += i64::from(tok.pos_inc);
+            let mut it = WdIterator::new(&units, &self.table, cfg);
+            it.next();
+            let term_len = units.len() as isize;
+            if (it.current == 0 && it.end == term_len) || has_protected(cfg, tok.text) {
+                dst.push_token_with_keyword(
+                    tok.text,
+                    tok.start_utf16,
+                    tok.end_utf16,
+                    accum_pos_inc.max(0) as u32,
+                    tok.pos_len,
+                    tok.kind,
+                    is_keyword,
+                );
+                accum_pos_inc = 0;
+                continue;
+            }
+            if it.end == DONE {
+                if cfg.preserve_original {
+                    accum_pos_inc = 0;
+                    dst.push_token_with_keyword(
+                        tok.text,
+                        tok.start_utf16,
+                        tok.end_utf16,
+                        tok.pos_inc,
+                        tok.pos_len,
+                        tok.kind,
+                        is_keyword,
+                    );
                 }
-            })
-            .collect();
-        let span_len = (gen_parts.len().max(1)) as u32;
-
-        let mut emitted = false;
-        let mut first_pos_inc = token.pos_inc;
-
-        // Emit spanning edges at the start node (pos_len = span_len) before linear subwords.
-        if self.config.preserve_original {
-            out.emit_custom(
-                token.text,
-                token.start_utf16,
-                token.end_utf16,
-                first_pos_inc,
-                span_len,
-                token.kind,
-                false,
-            );
-            emitted = true;
-            first_pos_inc = 0;
-        }
-
-        let cat_words: String = parts
-            .iter()
-            .filter(|p| !p.is_number)
-            .map(|p| p.text.as_str())
-            .collect();
-        let cat_words_count = parts.iter().filter(|p| !p.is_number).count();
-
-        let cat_nums: String = parts
-            .iter()
-            .filter(|p| p.is_number)
-            .map(|p| p.text.as_str())
-            .collect();
-        let cat_nums_count = parts.iter().filter(|p| p.is_number).count();
-
-        let cat_all: String = parts.iter().map(|p| p.text.as_str()).collect();
-
-        if self.config.catenate_all && parts.len() >= 2 {
-            out.emit_custom(
-                &cat_all,
-                token.start_utf16,
-                token.end_utf16,
-                if emitted { 0 } else { first_pos_inc },
-                span_len,
-                token.kind,
-                false,
-            );
-            emitted = true;
-            first_pos_inc = 0;
-        }
-        if self.config.catenate_words && cat_words_count >= 2 {
-            out.emit_custom(
-                &cat_words,
-                token.start_utf16,
-                token.end_utf16,
-                if emitted { 0 } else { first_pos_inc },
-                span_len,
-                token.kind,
-                false,
-            );
-            emitted = true;
-            first_pos_inc = 0;
-        }
-        if self.config.catenate_numbers && cat_nums_count >= 2 {
-            out.emit_custom(
-                &cat_nums,
-                token.start_utf16,
-                token.end_utf16,
-                if emitted { 0 } else { first_pos_inc },
-                span_len,
-                token.kind,
-                false,
-            );
-            emitted = true;
-            first_pos_inc = 0;
-        }
-
-        for (idx, part) in gen_parts.iter().enumerate() {
-            let (start_u16, end_u16) = if self.config.adjust_offsets {
-                (
-                    token.start_utf16 + part.start_utf16_rel,
-                    token.start_utf16 + part.end_utf16_rel,
-                )
-            } else {
-                (token.start_utf16, token.end_utf16)
+                continue;
+            }
+            let saved_start = i64::from(tok.start_utf16);
+            let saved_end = i64::from(tok.end_utf16);
+            let adjusting = cfg.adjust_offsets && saved_end - saved_start == units.len() as i64;
+            let mut buf = GraphBuffer {
+                cfg,
+                units: &units,
+                parts: Vec::new(),
+                word_pos: 0,
+                last_concat_count: 0,
             };
-            let pos_inc = if idx == 0 {
-                if emitted { 0 } else { first_pos_inc }
-            } else {
-                1
-            };
-            out.emit_custom(
-                &part.text, start_u16, end_u16, pos_inc, 1, token.kind, false,
-            );
+            buf.buffer_word_parts(&mut it);
+            let mut word_pos: isize = 0;
+            for part in &buf.parts {
+                let (mut start_offset, mut end_offset) = if adjusting {
+                    (
+                        saved_start + part.start_part as i64,
+                        saved_start + part.end_part as i64,
+                    )
+                } else {
+                    (saved_start, saved_end)
+                };
+                start_offset = start_offset.max(last_start_offset);
+                end_offset = end_offset.max(last_start_offset);
+                last_start_offset = start_offset;
+                let text = match &part.term {
+                    Some(term) => String::from_utf16_lossy(term),
+                    None => String::from_utf16_lossy(
+                        &units[part.start_part as usize..part.end_part as usize],
+                    ),
+                };
+                let pos_inc = accum_pos_inc + (part.start_pos - word_pos) as i64;
+                accum_pos_inc = 0;
+                dst.push_token_with_keyword(
+                    &text,
+                    start_offset as u32,
+                    end_offset as u32,
+                    pos_inc.max(0) as u32,
+                    (part.end_pos - part.start_pos).max(1) as u32,
+                    tok.kind,
+                    false,
+                );
+                word_pos = part.start_pos;
+            }
         }
     }
 }

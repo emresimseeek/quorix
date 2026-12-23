@@ -322,10 +322,9 @@ fn parse_solr_rule(
         }
         if expand {
             for (i, input) in group.iter().enumerate() {
-                let entry = out.entry(join_key(input)).or_default();
                 for (j, o) in group.iter().enumerate() {
                     if i != j {
-                        entry.add(o, true);
+                        out.entry(join_key(input)).or_default().add(o, true);
                     }
                 }
             }

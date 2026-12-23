@@ -26,6 +26,7 @@ pub struct TokenBuffer {
     text_arena: String,
     tokens: Vec<StagedToken>,
     cursor: usize,
+    final_offset: u32,
 }
 
 impl TokenBuffer {
@@ -36,6 +37,7 @@ impl TokenBuffer {
             text_arena: String::new(),
             tokens: Vec::new(),
             cursor: 0,
+            final_offset: 0,
         }
     }
 
@@ -46,7 +48,18 @@ impl TokenBuffer {
             text_arena: String::with_capacity(text_bytes),
             tokens: Vec::with_capacity(token_cap),
             cursor: 0,
+            final_offset: 0,
         }
+    }
+
+    /// Offset just behind the analysed text, as reported by the tokenizer at the end of the stream.
+    #[must_use]
+    pub const fn final_offset(&self) -> u32 {
+        self.final_offset
+    }
+
+    pub(crate) const fn set_final_offset(&mut self, offset: u32) {
+        self.final_offset = offset;
     }
 
     /// Clears staged tokens and resets the read cursor while keeping allocated capacity.
@@ -958,6 +971,29 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
     }
 
     fn buffer_full_stream(&mut self) {
+        let text_len = match self.scratch.active_text {
+            ActiveText::Original => self.input.len(),
+            ActiveText::BufA => self.scratch.char_buf_a.len(),
+            ActiveText::BufB => self.scratch.char_buf_b.len(),
+        };
+        let mut end = crate::utf16::utf8_to_utf16_len(match self.scratch.active_text {
+            ActiveText::Original => self.input,
+            ActiveText::BufA => &self.scratch.char_buf_a,
+            ActiveText::BufB => &self.scratch.char_buf_b,
+        });
+        if text_len > 0 {
+            for (filter, corrector) in self
+                .analyzer
+                .char_filters
+                .iter()
+                .zip(self.scratch.char_correctors.iter())
+                .rev()
+            {
+                end = filter.correct_offset(end, corrector);
+            }
+        }
+        self.scratch.stage_a.set_final_offset(end);
+        self.scratch.stage_b.set_final_offset(end);
         self.scratch.stage_a.clear();
         loop {
             let raw_opt = match self.scratch.active_text {
@@ -1124,6 +1160,7 @@ pub(crate) fn run_filter_stage(
     if filter.is_stream_filter() {
         dst.clear();
         let mut staged = TokenBuffer::new();
+        staged.set_final_offset(src.final_offset());
         if *pending_pos_inc > 0 {
             let mut first = true;
             for (mut tok, kw) in src.iter_tokens_with_keyword() {
