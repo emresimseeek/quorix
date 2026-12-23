@@ -59,6 +59,7 @@ mod field_query_checks;
 pub mod filter_path;
 mod flat_object_aggs;
 pub mod handshake;
+mod highlight_hits;
 mod host_stats;
 mod index_date_math;
 mod index_expr;

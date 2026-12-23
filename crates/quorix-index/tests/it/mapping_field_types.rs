@@ -383,6 +383,45 @@ fn completion_terms(prepared: &quorix_index::PreparedDocument<'_>, field: &str) 
 }
 
 #[test]
+fn completion_multi_fields_take_the_inputs_of_their_parent() {
+    let mapping = parse_mapping_body(
+        "cm_idx",
+        br#"{"properties":{
+            "s":{"type":"completion","fields":{
+                "raw":{"type":"keyword"},
+                "sub":{"type":"completion"}}},
+            "geo":{"type":"geo_point","fields":{"hash":{"type":"completion"}}}}}"#,
+    )
+    .expect("mapping");
+    let engine = MappingEngine::new();
+
+    let doc = br#"{"s":{"input":"bar","weight":2}}"#;
+    let prepared = engine
+        .prepare_document("cm_idx", &mapping, 0, doc)
+        .expect("prepare");
+    let sub = completion_terms(&prepared, "s.sub");
+    assert_eq!(sub.len(), 1);
+    let decoded = quorix_index::decode_completion_term(&sub[0]);
+    assert_eq!((decoded.input, decoded.weight), ("bar", 2));
+    // A keyword multi-field takes plain strings only.
+    assert!(completion_terms(&prepared, "s.raw").is_empty());
+
+    let prepared = engine
+        .prepare_document("cm_idx", &mapping, 0, br#"{"s":"baz"}"#)
+        .expect("prepare");
+    assert_eq!(completion_terms(&prepared, "s.raw"), ["baz"]);
+
+    let prepared = engine
+        .prepare_document("cm_idx", &mapping, 0, br#"{"geo":"hgm4psywmkn7"}"#)
+        .expect("prepare");
+    let hash = completion_terms(&prepared, "geo.hash");
+    assert_eq!(
+        quorix_index::decode_completion_term(&hash[0]).input,
+        "hgm4psywmkn7"
+    );
+}
+
+#[test]
 fn completion_inputs_weights_and_contexts_are_indexed_as_terms() {
     let mapping = parse_mapping_body(
         "c_idx",

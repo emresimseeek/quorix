@@ -267,6 +267,8 @@ pub struct ResolvedHighlightConfig<'a> {
     pub analyzer: Option<&'a str>,
     /// Optional `matched_fields` list.
     pub matched_fields: Option<&'a [String]>,
+    /// Limit of characters analyzed (`max_analyzer_offset`).
+    pub max_analyzer_offset: Option<usize>,
 }
 
 impl HighlightRequest {
@@ -311,6 +313,9 @@ impl HighlightRequest {
             fragmenter: ov.and_then(|o| o.fragmenter).unwrap_or(self.fragmenter),
             analyzer: ov.and_then(|o| o.analyzer.as_deref()),
             matched_fields: ov.and_then(|o| o.matched_fields.as_deref()),
+            max_analyzer_offset: ov
+                .and_then(|o| o.max_analyzer_offset)
+                .or(self.max_analyzer_offset),
         }
     }
 }
