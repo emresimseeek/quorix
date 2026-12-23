@@ -109,9 +109,9 @@ fn a_failing_action_retries_with_its_backoff_and_then_fails_the_job() {
     round(&engine, 1);
     let consumed = |engine: &IsmEngine| {
         entry(engine)
-            .get("retry_info")
-            .and_then(|r| r.get_u64("consumed_retries"))
-            .expect("retry info")
+            .get("action")
+            .and_then(|a| a.get_u64("consumed_retries"))
+            .expect("action")
     };
     assert_eq!(round(&engine, 2), 1);
     assert_eq!(consumed(&engine), 1);
