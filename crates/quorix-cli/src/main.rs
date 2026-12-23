@@ -154,29 +154,37 @@ fn main() -> ExitCode {
 
 async fn run_node(config: NodeConfig) -> quorix_common::QuorixResult<()> {
     let drain_timeout = config.shutdown_drain_timeout;
+    // Before the start: a signal that comes while the node starts, or right after it began to
+    // listen, stops it in the orderly way too.
+    let stop = shutdown_signal();
     let node = QuorixNode::start(config).await?;
-    wait_for_shutdown_signal().await;
+    stop.await;
     node.shutdown_gracefully(drain_timeout).await
 }
 
+/// Takes over the stop signals now; the future ends when one arrived.
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() {
+fn shutdown_signal() -> impl Future<Output = ()> {
     use tokio::signal::unix::{SignalKind, signal};
 
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-            return;
+    let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
+    async move {
+        let [terminate, interrupt] = signals;
+        let arrived = async |signal: std::io::Result<tokio::signal::unix::Signal>| match signal {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            // Without a handler the signal ends the process itself.
+            Err(_) => std::future::pending().await,
+        };
+        tokio::select! {
+            () = arrived(terminate) => {}
+            () = arrived(interrupt) => {}
         }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = sigterm.recv() => {}
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown_signal() {
+async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }

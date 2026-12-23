@@ -167,7 +167,9 @@ indices.memory.index_buffer_size: 15%
     assert_eq!(parsed.node_name, "os-node-7");
     assert_eq!(parsed.http_port, 9210);
     assert_eq!(parsed.path_data.len(), 2);
-    assert_eq!(parsed.warnings.len(), 3);
+    assert_eq!(parsed.discovery_type.as_deref(), Some("single-node"));
+    // The JVM options and the memory lock.
+    assert_eq!(parsed.warnings.len(), 2);
 }
 
 #[cfg(unix)]
