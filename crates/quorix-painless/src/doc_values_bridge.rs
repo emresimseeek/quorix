@@ -152,6 +152,16 @@ pub trait DocValuesProvider {
         "index"
     }
 
+    /// Id of the document being scored, for `randomScore`.
+    fn current_doc_id(&self) -> i64 {
+        0
+    }
+
+    /// Shard number that the scored document lives in, for `randomScore`.
+    fn shard_id(&self) -> i32 {
+        0
+    }
+
     /// Returns the mapping kind of `field`, or `None` when the field is absent.
     fn field_kind(&self, field: &str) -> Option<DocValuesFieldKind>;
 

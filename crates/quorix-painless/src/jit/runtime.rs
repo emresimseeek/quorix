@@ -1664,6 +1664,7 @@ fn invoke_static(
     let name = site.method.as_str();
     let result: DefValue = match owner.as_str() {
         "Math" => eval_math_static(arena, name, &site.return_type, args)?,
+        "System" => DefValue::from_i64(crate::system_clock::read(name)?),
         "Integer" => eval_integer_static(arena, name, args)?,
         "Long" => eval_long_static(arena, name, args)?,
         "Float" => eval_float_static(arena, name, args)?,

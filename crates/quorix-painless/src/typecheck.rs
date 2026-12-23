@@ -571,6 +571,9 @@ impl TypeChecker {
                 body,
                 span,
             } => {
+                if is_true_literal(condition) && is_empty_body(body) {
+                    return Err(self.error(*span, "no paths escape from while loop", "while"));
+                }
                 let condition = self.check_expr(condition)?;
                 self.require_truthy(&condition.meta.ty, condition.expr.span, "while")?;
                 self.loop_depth += 1;
@@ -1643,24 +1646,39 @@ impl TypeChecker {
                         "emit",
                     ));
                 }
-                if arguments.len() != 1 {
+                if arguments.is_empty() || arguments.len() > 2 {
                     return Err(self.error(
                         span,
                         format!(
-                            "emit(...) expects exactly 1 argument, got {}",
+                            "emit(...) expects 1 argument, or 2 for a geo_point, got {}",
                             arguments.len()
                         ),
                         "emit",
                     ));
                 }
-                let argument = self.check_expr(&arguments[0])?;
-                if matches!(argument.meta.ty, PainlessType::Void) {
-                    return Err(self.error(
-                        argument.expr.span,
-                        "emit(...) cannot emit a void value",
-                        "void",
-                    ));
+                let mut checked = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    let argument = self.check_expr(arg)?;
+                    if matches!(argument.meta.ty, PainlessType::Void) {
+                        return Err(self.error(
+                            argument.expr.span,
+                            "emit(...) cannot emit a void value",
+                            "void",
+                        ));
+                    }
+                    checked.push(argument);
                 }
+                // `emit(lat, lon)` emits the pair as a list.
+                let argument = if checked.len() == 2 {
+                    let elements = checked.into_iter().map(|a| a.expr).collect();
+                    ExprResult::new(
+                        TypedExprKind::ListLiteral { elements },
+                        ValueMeta::simple(PainlessType::Object("List".to_owned())),
+                        span,
+                    )
+                } else {
+                    checked.remove(0)
+                };
                 let callee_typed = TypedExpr::new(
                     TypedExprKind::Ident {
                         name: "emit".to_owned(),
@@ -1683,6 +1701,15 @@ impl TypeChecker {
                 "decayNumericLinear" | "decayNumericExp" | "decayNumericGauss" => Some(5usize),
                 "sigmoid" => Some(3usize),
                 "saturation" => Some(2usize),
+                "decayGeoLinear" | "decayGeoExp" | "decayGeoGauss" | "decayDateLinear"
+                | "decayDateExp" | "decayDateGauss"
+                    if self.context == ScriptContext::Score =>
+                {
+                    Some(5usize)
+                }
+                "randomScore" if self.context == ScriptContext::Score => {
+                    Some(arguments.len().clamp(1, 2))
+                }
                 _ => None,
             } {
                 if arguments.len() != expected_arity {
@@ -1698,7 +1725,11 @@ impl TypeChecker {
                 let mut typed_args = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     let checked = self.check_expr(argument)?;
-                    if !matches!(checked.meta.ty, PainlessType::Def)
+                    let object_helper = name.starts_with("decayGeo")
+                        || name.starts_with("decayDate")
+                        || name == "randomScore";
+                    if !object_helper
+                        && !matches!(checked.meta.ty, PainlessType::Def)
                         && !checked.meta.ty.is_numeric()
                     {
                         return Err(self.error(
@@ -2088,8 +2119,39 @@ impl TypeChecker {
                 property,
             ));
         }
-        let field = resolve_field(&object_checked.meta.ty, property)
-            .map_err(|err| self.map_allowlist_error(span, property, err))?;
+        // `doc.field` and `map.key` are shorthand for `doc['field']` and `map['key']`.
+        if let PainlessType::Object(name) = &object_checked.meta.ty
+            && matches!(name.as_str(), "Doc" | "Map" | "HashMap")
+        {
+            let key = Expr::Literal {
+                value: Literal::String(property.to_owned()),
+                span,
+            };
+            return self.check_index(object, &key, null_safe, span);
+        }
+        let field = match resolve_field(&object_checked.meta.ty, property) {
+            Ok(field) => field,
+            Err(err) => {
+                // `x.name` reads `x.getName()` or `x.isName()` when the class has no such field.
+                if let Some(first) = property.chars().next() {
+                    let rest = &property[first.len_utf8()..];
+                    let cap = format!("{}{rest}", first.to_uppercase());
+                    for prefix in ["get", "is"] {
+                        let getter = format!("{prefix}{cap}");
+                        if resolve_method(&object_checked.meta.ty, &getter, 0, &[]).is_ok() {
+                            let callee = Expr::Member {
+                                object: Box::new(object.clone()),
+                                property: getter,
+                                null_safe,
+                                span,
+                            };
+                            return self.check_call(&callee, &[], null_safe, span);
+                        }
+                    }
+                }
+                return Err(self.map_allowlist_error(span, property, err));
+            }
+        };
         Ok(ExprResult::new(
             TypedExprKind::Member {
                 object: Box::new(object_checked.expr),
@@ -2138,6 +2200,16 @@ impl TypeChecker {
                     ));
                 }
                 ValueMeta::simple(PainlessType::Object("DocValues".to_owned()))
+            }
+            PainlessType::Object(name) if name == "DocValues" => {
+                if !matches!(index_ty, PainlessType::Def) && !index_ty.is_integral() {
+                    return Err(self.error(
+                        span,
+                        format!("doc values index must be integral, found '{index_ty}'"),
+                        index_ty.name(),
+                    ));
+                }
+                ValueMeta::simple(PainlessType::Def)
             }
             PainlessType::Object(name) if matches!(name.as_str(), "List" | "ArrayList") => {
                 if !matches!(index_ty, PainlessType::Def) && !index_ty.is_integral() {
@@ -2594,9 +2666,51 @@ fn compound_assignable(target: &PainlessType, computed: &PainlessType) -> bool {
     is_assignable(target, computed)
 }
 
+fn is_true_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            value: Literal::Bool(true),
+            ..
+        }
+    )
+}
+
+/// Whether a loop body has no statement at all.
+fn is_empty_body(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Block(block) => block.statements.is_empty(),
+        Stmt::Empty { .. } => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_member_is_shorthand_for_index() {
+        compile_to_ir("return doc.price.value;", ScriptContext::Field).expect("compile");
+        compile_to_ir("return doc.tags[0];", ScriptContext::Field).expect("compile");
+    }
+
+    #[test]
+    fn getter_shorthand_reads_bean_property() {
+        compile_to_ir(
+            "return Instant.ofEpochMilli(0L).atZone(ZoneId.of('UTC')).dayOfWeekEnum.value;",
+            ScriptContext::Field,
+        )
+        .expect("compile");
+    }
+
+    #[test]
+    fn endless_loop_without_exit_is_refused() {
+        let err =
+            compile_to_ir("while (true) {}", ScriptContext::Field).expect_err("must not compile");
+        assert!(err.to_string().contains("no paths escape from while loop"));
+        compile_to_ir("while (true) { int x = 1; }", ScriptContext::Field).expect("compile");
+    }
 
     #[test]
     fn integer_division_stays_integral() {

@@ -17,11 +17,13 @@ pub mod parser;
 pub mod promotion;
 pub mod regex_engine;
 pub mod runtime_error;
+pub mod score_helpers;
 pub mod script_cache;
 pub mod stdlib_collections;
 pub mod stdlib_math;
 pub mod stdlib_time;
 pub mod string_utf16;
+mod system_clock;
 pub mod token;
 pub mod typecheck;
 pub mod value;
@@ -50,7 +52,7 @@ pub use doc_values_bridge::{
     EARTH_MEAN_RADIUS_METERS, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues,
     fielddata_disabled_message, haversin_meters, plane_distance_meters,
 };
-pub use error::{CompileError, CompileResult};
+pub use error::{CompileError, CompileResult, script_failure};
 pub use ir::*;
 pub use jit::{
     ClifFunction, CodeSlab, CodeSlabConfig, CodeSlabError, CodeSlabManager, CodeSlabResult,

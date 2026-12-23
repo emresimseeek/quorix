@@ -421,7 +421,7 @@ impl<'a> Run<'a> {
         }
         if let Some(highlight) = &parsed.highlight {
             let highlights =
-                compute_highlights(self.engine, highlight, &def.query, &hits, self.sec)?;
+                compute_highlights(self.engine, highlight, &def.query, &hits, &[], self.sec)?;
             for (slot, extra) in extras.iter_mut().zip(highlights) {
                 if let Some(extra) = extra {
                     slot.get_or_insert_with(Map::new).extend(extra);

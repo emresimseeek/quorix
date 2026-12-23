@@ -1089,9 +1089,12 @@ where
                 let script = terms_spec.script.as_ref().expect("checked is_some");
                 let result = crate::scripted::execute_script_terms_agg_ordered(
                     script,
-                    terms_spec.size,
-                    terms_spec.min_doc_count,
-                    &terms_spec.order,
+                    crate::scripted::ScriptTermsParams {
+                        size: terms_spec.size,
+                        min_doc_count: terms_spec.min_doc_count,
+                        order: &terms_spec.order,
+                        numeric_as_double: !terms_spec.field.is_empty(),
+                    },
                     segments,
                     sec,
                     &mut fill_mask,

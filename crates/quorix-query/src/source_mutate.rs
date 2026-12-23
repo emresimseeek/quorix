@@ -99,11 +99,8 @@ impl CompiledSourceMutator {
     /// Compiles `spec` for `context` (`Update` or `Ingest`).
     pub fn compile(spec: &ScriptSpec, context: ScriptContext) -> QuorixResult<Self> {
         spec.validate()?;
-        let bytecode = compile_tier0(spec.source.as_str(), context).map_err(|err| {
-            QuorixError::IllegalArgument {
-                reason: format!("painless compile error: {err}"),
-            }
-        })?;
+        let bytecode = compile_tier0(spec.source.as_str(), context)
+            .map_err(|err| err.to_script_failure(&spec.source, &spec.lang))?;
         let arena = ScriptArena::new(SCRIPT_ARENA_MAX_CHUNKS).map_err(map_script_err)?;
         Ok(Self {
             context,
@@ -177,6 +174,15 @@ impl CompiledSourceMutator {
         let k_now = self.arena.alloc_str("now").map_err(map_script_err)?;
         self.arena
             .map_insert(ctx_handle, k_now, DefValue::from_i64(input.now_millis))
+            .map_err(map_script_err)?;
+
+        let k_underscore_now = self.arena.alloc_str("_now").map_err(map_script_err)?;
+        self.arena
+            .map_insert(
+                ctx_handle,
+                k_underscore_now,
+                DefValue::from_i64(input.now_millis),
+            )
             .map_err(map_script_err)?;
 
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);

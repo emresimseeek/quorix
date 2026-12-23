@@ -17,6 +17,8 @@ pub enum DerivedFieldType {
     Keyword,
     Long,
     Double,
+    Float,
+    Text,
     Boolean,
     Date,
     Ip,
@@ -39,14 +41,15 @@ impl DerivedFieldType {
             "keyword" => Ok(Self::Keyword),
             "long" => Ok(Self::Long),
             "double" => Ok(Self::Double),
+            "float" => Ok(Self::Float),
+            "text" => Ok(Self::Text),
             "boolean" => Ok(Self::Boolean),
             "date" => Ok(Self::Date),
             "ip" => Ok(Self::Ip),
             "geo_point" => Ok(Self::GeoPoint),
             "object" => Ok(Self::Object),
             other => Err(mapper_err(format!(
-                "unsupported derived field type [{other}]; expected one of \
-                 [keyword, long, double, boolean, date, ip, geo_point, object]"
+                "Type [{other}] isn't supported in Derived field context."
             ))),
         }
     }
@@ -58,6 +61,8 @@ impl DerivedFieldType {
             Self::Keyword => "keyword",
             Self::Long => "long",
             Self::Double => "double",
+            Self::Float => "float",
+            Self::Text => "text",
             Self::Boolean => "boolean",
             Self::Date => "date",
             Self::Ip => "ip",
@@ -66,10 +71,10 @@ impl DerivedFieldType {
         }
     }
 
-    /// Returns `true` for numeric types (`long`, `double`, `date`).
+    /// Returns `true` for numeric types (`long`, `double`, `float`, `date`).
     #[must_use]
     pub const fn is_numeric(self) -> bool {
-        matches!(self, Self::Long | Self::Double | Self::Date)
+        matches!(self, Self::Long | Self::Double | Self::Float | Self::Date)
     }
 }
 
@@ -180,6 +185,9 @@ pub struct DerivedFieldSpec {
     /// When `true`, ignore malformed emitted values instead of failing the request.
     #[serde(default)]
     pub ignore_malformed: bool,
+    /// Types of the sub-fields of an `object` derived field (`name -> type`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
 }
 
 impl DerivedFieldSpec {
@@ -192,6 +200,7 @@ impl DerivedFieldSpec {
             prefilter_field: None,
             format: None,
             ignore_malformed: false,
+            properties: BTreeMap::new(),
         }
     }
 
@@ -222,6 +231,14 @@ impl DerivedFieldSpec {
             return Err(mapper_err("derived field name must not be empty"));
         }
         self.script.validate(field_name)?;
+        for (sub, ty) in &self.properties {
+            if sub.trim().is_empty() {
+                return Err(mapper_err(format!(
+                    "derived field [{field_name}] has a property without a name"
+                )));
+            }
+            DerivedFieldType::parse(ty)?;
+        }
         if let Some(ref pf) = self.prefilter_field
             && pf.trim().is_empty()
         {

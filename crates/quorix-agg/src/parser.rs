@@ -3036,7 +3036,11 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "ranges" => {
-                    self.expect_byte(b'[', "`[` starting ip_range ranges array")?;
+                    // A single object stands for a list of one.
+                    let single = self.peek_ws() == Some(b'{');
+                    if !single {
+                        self.expect_byte(b'[', "`[` starting ip_range ranges array")?;
+                    }
                     let mut list = Vec::new();
                     let mut arr_first = true;
                     loop {
@@ -3101,6 +3105,9 @@ impl<'a> AggParser<'a> {
                             from,
                             to,
                         });
+                        if single {
+                            break;
+                        }
                     }
                     ranges = Some(list);
                 }

@@ -1244,7 +1244,18 @@ fn script_value_to_field_values(val: quorix_query::ScriptValue) -> Vec<FieldValu
             .into_iter()
             .flat_map(script_value_to_field_values)
             .collect(),
-        quorix_query::ScriptValue::Object(_) => Vec::new(),
+        quorix_query::ScriptValue::Object(map) => vec![FieldValue::Object(
+            map.into_iter()
+                .filter_map(|(key, value)| {
+                    let mut values = script_value_to_field_values(value);
+                    match values.len() {
+                        0 => None,
+                        1 => values.pop().map(|one| (key, one)),
+                        _ => Some((key, FieldValue::Array(values))),
+                    }
+                })
+                .collect(),
+        )],
     }
 }
 

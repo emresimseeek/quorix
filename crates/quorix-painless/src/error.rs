@@ -4,7 +4,8 @@ use std::error::Error;
 use std::fmt;
 
 use quorix_common::{
-    CausedBy, OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, RootCause,
+    CausedBy, OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, RootCause, ScriptDetails,
+    ScriptFailure, ScriptPosition,
 };
 
 use crate::token::Span;
@@ -106,12 +107,100 @@ impl fmt::Display for CompileError {
 
 impl Error for CompileError {}
 
+/// Builds the `script_exception` of a script that failed. `offset` is the character offset of the
+/// failing element; the excerpt shows 25 characters on each side of it.
+#[must_use]
+pub fn script_failure(
+    reason: &str,
+    source: &str,
+    lang: &str,
+    offset: Option<usize>,
+    cause: Option<CausedBy>,
+) -> QuorixError {
+    let chars: Vec<char> = source.chars().collect();
+    let mut script_stack = Vec::new();
+    let mut position = None;
+    if let Some(offset) = offset {
+        let offset = offset.min(chars.len());
+        let start = offset.saturating_sub(25);
+        let end = (offset + 25).min(chars.len());
+        let mut snippet = String::new();
+        if start > 0 {
+            snippet.push_str("... ");
+        }
+        snippet.extend(&chars[start..end]);
+        if end < chars.len() {
+            snippet.push_str(" ...");
+        }
+        script_stack.push(snippet);
+        let mut pointer = String::new();
+        if start > 0 {
+            pointer.push_str("    ");
+        }
+        pointer.extend(std::iter::repeat_n(' ', offset - start));
+        pointer.push_str("^---- HERE");
+        script_stack.push(pointer);
+        let to_u32 = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        position = Some(ScriptPosition {
+            offset: to_u32(offset),
+            start: to_u32(start),
+            end: to_u32(end),
+        });
+    }
+    QuorixError::Script(Box::new(ScriptFailure {
+        reason: reason.to_owned(),
+        details: ScriptDetails {
+            script_stack,
+            script: source.to_owned(),
+            lang: lang.to_owned(),
+            position,
+        },
+        cause,
+    }))
+}
+
+impl CompileError {
+    /// The `script_exception` of this error for the script `source` written in `lang`.
+    #[must_use]
+    pub fn to_script_failure(&self, source: &str, lang: &str) -> QuorixError {
+        let offset = source
+            .get(..self.position.min(source.len()))
+            .map_or(0, |head| head.chars().count());
+        script_failure(
+            "compile error",
+            source,
+            lang,
+            Some(offset),
+            Some(CausedBy::new("illegal_argument_exception", &self.reason)),
+        )
+    }
+}
+
 /// Convenience result alias for Painless compilation stages.
 pub type CompileResult<T> = Result<T, CompileError>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_failure_shows_a_window_around_the_offset() {
+        let source = "_score * foo bar + doc['myParent.weight'].value";
+        let err = script_failure("compile error", source, "painless", Some(13), None);
+        assert_eq!(err.error_type(), "script_exception");
+        assert_eq!(err.status_code(), 400);
+        let QuorixError::Script(failure) = err else {
+            panic!("expected a script failure");
+        };
+        let position = failure.details.position.expect("position");
+        assert_eq!((position.offset, position.start, position.end), (13, 0, 38));
+        assert_eq!(failure.details.script_stack.len(), 2);
+        assert!(failure.details.script_stack[0].ends_with(" ..."));
+        assert_eq!(
+            failure.details.script_stack[1],
+            format!("{}^---- HERE", " ".repeat(13))
+        );
+    }
 
     #[test]
     fn compile_error_maps_to_script_exception_details() {

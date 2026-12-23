@@ -26,6 +26,7 @@ use crate::doc_values_bridge::{
 };
 use crate::regex_engine::{CompiledPattern, RegexConfig};
 use crate::runtime_error::ScriptError;
+use crate::score_helpers;
 use crate::stdlib_math::{
     Boolean, Double, Float, Integer, Long, Math, compare_f64, java_double_to_string,
     java_float_to_string, max_f32, max_f64, min_f32, min_f64,
@@ -1341,6 +1342,17 @@ impl<'a, 'i> Executor<'a, 'i> {
     /// Boxes the script result. Temporal and unsigned values have no `DefValue` form, so they
     /// leave the VM as strings, the way OpenSearch serialises them in a response.
     fn box_return_value(&mut self, value: RegValue) -> Result<DefValue, ScriptError> {
+        if let RegValue::GeoPoint(point) = &value {
+            // A geo point leaves as `{lat, lon}`.
+            let map = self.arena.alloc_map()?;
+            let handle = map.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+            for (name, degrees) in [("lat", point.lat), ("lon", point.lon)] {
+                let key = self.arena.alloc_str(name)?;
+                self.arena
+                    .map_insert(handle, key, DefValue::from_f64(degrees))?;
+            }
+            return Ok(map);
+        }
         let text = match &value {
             RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) => {
                 crate::stdlib_time::zoned_to_xcontent_text(zoned)
@@ -1732,6 +1744,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let field = self.exact_string(&index)?;
                 Ok(RegValue::DocField(field))
             }
+            RegValue::DocField(field) => self.invoke_doc_method(&field, "get", &[index]),
             RegValue::Def(def) => match def.tag() {
                 ValueTag::List => {
                     let handle = def.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
@@ -2370,6 +2383,7 @@ impl<'a, 'i> Executor<'a, 'i> {
         let owner = canonical_name(&site.owner).to_owned();
         match owner.as_str() {
             "Math" => self.invoke_math_static(&site.method, &site.return_type, args),
+            "System" => Ok(RegValue::I64(crate::system_clock::read(&site.method)?)),
             "String" => self.invoke_string_static(&site.method, args),
             "Integer" => self.invoke_integer_static(&site.method, args),
             "Long" => self.invoke_long_static(&site.method, args),
@@ -2520,6 +2534,82 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let val = self.to_f64(arg_at(args, 0)?)?;
                 let k = self.to_f64(arg_at(args, 1)?)?;
                 val / (k + val)
+            }
+            "decayGeoLinear" | "decayGeoExp" | "decayGeoGauss" => {
+                let origin = score_helpers::parse_geo_point(&self.exact_string(arg_at(args, 0)?)?)?;
+                let scale =
+                    score_helpers::parse_distance_meters(&self.exact_string(arg_at(args, 1)?)?)?;
+                let offset =
+                    score_helpers::parse_distance_meters(&self.exact_string(arg_at(args, 2)?)?)?;
+                let decay = self.to_f64(arg_at(args, 3)?)?;
+                let RegValue::GeoPoint(point) = arg_at(args, 4)? else {
+                    return Err(ScriptError::IllegalArgumentMessage(
+                        "the last argument of a geo decay function must be a geo point".to_owned(),
+                    ));
+                };
+                let distance = crate::doc_values_bridge::haversin_meters(
+                    origin.0, origin.1, point.lat, point.lon,
+                );
+                let shape = match method {
+                    "decayGeoLinear" => score_helpers::DecayShape::Linear,
+                    "decayGeoExp" => score_helpers::DecayShape::Exp,
+                    _ => score_helpers::DecayShape::Gauss,
+                };
+                score_helpers::decay_value(shape, scale, decay, (distance - offset).max(0.0))
+            }
+            "decayDateLinear" | "decayDateExp" | "decayDateGauss" => {
+                let origin =
+                    score_helpers::parse_date_millis(&self.exact_string(arg_at(args, 0)?)?)?;
+                let scale =
+                    score_helpers::parse_time_millis(&self.exact_string(arg_at(args, 1)?)?)?;
+                let offset =
+                    score_helpers::parse_time_millis(&self.exact_string(arg_at(args, 2)?)?)?;
+                let decay = self.to_f64(arg_at(args, 3)?)?;
+                let RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) =
+                    arg_at(args, 4)?
+                else {
+                    return Err(ScriptError::IllegalArgumentMessage(
+                        "the last argument of a date decay function must be a date".to_owned(),
+                    ));
+                };
+                let diff = (zoned.to_epoch_milli() - origin).abs() as f64;
+                let shape = match method {
+                    "decayDateLinear" => score_helpers::DecayShape::Linear,
+                    "decayDateExp" => score_helpers::DecayShape::Exp,
+                    _ => score_helpers::DecayShape::Gauss,
+                };
+                score_helpers::decay_value(shape, scale, decay, (diff - offset).max(0.0))
+            }
+            "randomScore" => {
+                let seed = self.to_i32(arg_at(args, 0)?)?;
+                let provider = self.inputs.doc_values.ok_or_else(|| {
+                    ScriptError::IllegalStateMessage("randomScore needs a document".to_owned())
+                })?;
+                let seed_value = if args.len() > 1 {
+                    let field = self.exact_string(arg_at(args, 1)?)?;
+                    let security = self.inputs.security.unwrap_or(&self.security_default);
+                    let view = ScriptDocValues::new(provider, &field, security)?;
+                    match to_owned_doc_value(view.get(0)?) {
+                        OwnedDocValue::Int(v) => v.to_string(),
+                        OwnedDocValue::Long(v)
+                        | OwnedDocValue::DateMillis(v)
+                        | OwnedDocValue::DateNanos(v) => v.to_string(),
+                        OwnedDocValue::Float(v) => java_float_to_string(v),
+                        OwnedDocValue::Double(v) => java_double_to_string(v),
+                        OwnedDocValue::UnsignedLong(v) => v.to_string(),
+                        OwnedDocValue::Boolean(v) => v.to_string(),
+                        OwnedDocValue::Keyword(text) => text,
+                        OwnedDocValue::GeoPoint(point) => format!("{}, {}", point.lat, point.lon),
+                    }
+                } else {
+                    provider.current_doc_id().to_string()
+                };
+                score_helpers::random_score(
+                    provider.index_name(),
+                    provider.shard_id(),
+                    seed,
+                    &seed_value,
+                )
             }
             _ => {
                 return Err(ScriptError::IllegalArgumentMessage(format!(
@@ -3812,6 +3902,15 @@ impl<'a, 'i> Executor<'a, 'i> {
             "trim" => {
                 let trimmed = text.trim_matches(|c: char| c <= ' ');
                 self.alloc_str_value(trimmed)
+            }
+            "sha1" => {
+                let out = quorix_common::hash::to_hex(&quorix_common::hash::sha1(text.as_bytes()));
+                self.alloc_str_value(&out)
+            }
+            "sha256" => {
+                let out =
+                    quorix_common::hash::to_hex(&quorix_common::hash::sha256(text.as_bytes()));
+                self.alloc_str_value(&out)
             }
             "strip" => {
                 let trimmed = text.trim();

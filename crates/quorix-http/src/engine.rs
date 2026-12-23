@@ -1649,6 +1649,8 @@ fn named_tables(query: &str) -> Vec<&str> {
 pub struct SearchScope {
     pub(crate) resolved: ResolvedTarget,
     pub(crate) snapshot: Arc<TargetSnapshot>,
+    /// Derived fields of the request; their overlays are already in the snapshot.
+    pub(crate) request_derived: Arc<BTreeMap<String, quorix_index::DerivedFieldSpec>>,
 }
 
 impl std::ops::Deref for SearchScope {
@@ -1708,6 +1710,7 @@ impl SearchScope {
                 index_filters,
             },
             snapshot: Arc::new(snapshot),
+            request_derived: Arc::clone(&self.request_derived),
         }
     }
 
@@ -8821,6 +8824,7 @@ impl SingleNodeEngine {
         Ok(SearchScope {
             resolved,
             snapshot: Arc::new(snapshot),
+            request_derived: Arc::default(),
         })
     }
 
@@ -9100,7 +9104,7 @@ impl SingleNodeEngine {
         scope: &SearchScope,
         position: usize,
         request: &SearchRequest,
-        analyzers: &AnalyzerRegistry,
+        _analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
     ) -> QuorixResult<SearchRequest> {
         let mut req = request.clone();
@@ -9115,33 +9119,23 @@ impl SingleNodeEngine {
         if !filters.is_empty() {
             req.query = wrap_query_with_alias_filters(&request.query, filters)?;
         }
-        let mapping = shard.mapping_snapshot.load();
-        // Mapped `derived` fields; fields of the request win.
-        for (k, v) in extract_mapped_derived_fields(&mapping) {
-            req.derived.entry(k).or_insert(v);
-        }
-        // A `derived` query is answered before `rewrite_query_for_index`, which wraps queries in a
-        // `bool` root filter for indices with nested mappings.
-        if !req.derived.is_empty()
-            && let Some(field_name) =
-                quorix_search::derived::derived_query_field(&req.query, &req.derived)
-                    .map(str::to_owned)
-            && let Some(spec) = req.derived.get(&field_name).cloned()
-        {
-            let matching_ids = evaluate_derived_query_ids(
-                &scope.snapshot.segments[scope.segment_range(position)],
-                Some(&mapping),
-                &field_name,
-                &spec,
-                &req.query,
-                sec,
-                analyzers,
-            )?;
-            req.query = Query::Ids(quorix_query::IdsQuery {
-                values: matching_ids,
-                boost: 1.0,
-            });
-        }
+        let loaded = shard.mapping_snapshot.load();
+        // Derived fields are indexed as the type of their values.
+        let mut derived = extract_mapped_derived_fields(&loaded);
+        derived.extend(
+            scope
+                .request_derived
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        derived.extend(request.derived.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mapping: Arc<IndexMapping> = if derived.is_empty() {
+            Arc::clone(&loaded)
+        } else {
+            Arc::new(crate::derived_overlay::mapping_with_derived_types(
+                &loaded, &derived,
+            ))
+        };
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;
@@ -9187,6 +9181,12 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
         force_shard_doc: bool,
     ) -> QuorixResult<EngineSearchResult> {
+        if !request.derived.is_empty() {
+            let wrapped = self.with_derived_overlays(Arc::new(scope.clone()), &request.derived);
+            let mut inner = request.clone();
+            inner.derived.clear();
+            return self.search_scope(&wrapped, &inner, sec, force_shard_doc);
+        }
         for shard in &scope.snapshot.shards {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -9245,6 +9245,19 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
         force_shard_doc: bool,
     ) -> QuorixResult<EngineSearchResult> {
+        if !request.derived.is_empty() {
+            let wrapped = self.with_derived_overlays(Arc::new(scope.clone()), &request.derived);
+            let mut inner = request.clone();
+            inner.derived.clear();
+            return self.search_scope_with_aggs(
+                &wrapped,
+                &inner,
+                aggs,
+                post_filter,
+                sec,
+                force_shard_doc,
+            );
+        }
         let resolved = &scope.resolved;
         let TargetSnapshot {
             segments,
@@ -9450,13 +9463,7 @@ impl SingleNodeEngine {
             let needs_scores = agg_tree_needs_scores(tree);
 
             // Merge request-level and mapped `derived` fields for aggregation evaluation.
-            let mut merged_derived = request.derived.clone();
-            if shards.len() == 1 {
-                let mapping = shards[0].mapping_snapshot.load();
-                for (k, v) in extract_mapped_derived_fields(&mapping) {
-                    merged_derived.entry(k).or_insert(v);
-                }
-            }
+            let merged_derived = request.derived.clone();
             let has_derived_agg = !merged_derived.is_empty()
                 && tree.aggs.values().any(|spec| {
                     matches!(
@@ -10516,15 +10523,30 @@ impl SingleNodeEngine {
                 continue;
             }
             let reason = match self.field_or_flat_leaf_type_for_targets(targets, &field) {
-                None => format!("painless runtime error: No field found for [{field}] in mapping"),
+                None => format!("No field found for [{field}] in mapping"),
                 Some(FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType)
                     if !self.fielddata_enabled_for_targets(targets, &field) =>
                 {
-                    format!("painless runtime error: Fielddata is disabled on [{field}]")
+                    format!("Fielddata is disabled on [{field}]")
                 }
                 Some(_) => continue,
             };
-            return Err(QuorixError::IllegalArgument { reason });
+            let spec = script_fields
+                .values()
+                .find(|spec| spec.source.contains(field.as_str()))
+                .or_else(|| script_fields.values().next());
+            let (source, lang) =
+                spec.map_or(("", "painless"), |s| (s.source.as_str(), s.lang.as_str()));
+            return Err(quorix_search::quorix_painless::script_failure(
+                "runtime error",
+                source,
+                lang,
+                None,
+                Some(quorix_common::CausedBy::new(
+                    "illegal_argument_exception",
+                    reason,
+                )),
+            ));
         }
         Ok(())
     }
@@ -10537,6 +10559,35 @@ impl SingleNodeEngine {
     ) -> QuorixResult<()> {
         let mut fields = Vec::new();
         collect_agg_field_names(aggs, &mut fields);
+        let mut restricted = Vec::new();
+        collect_derived_restricted_aggs(aggs, &mut restricted);
+        for (field, agg) in restricted {
+            let root = field.split('.').next().unwrap_or(&field);
+            for idx in targets {
+                let Ok(shard) = self.shard(idx) else {
+                    continue;
+                };
+                let state = Self::lock(&shard);
+                let derived = [field.as_str(), root].iter().any(|name| {
+                    state
+                        .metadata
+                        .mapping
+                        .get_field_path(name)
+                        .is_some_and(|fm| fm.field_type == FieldType::Derived)
+                });
+                if !derived {
+                    continue;
+                }
+                let reason = format!(
+                    "Field [{field}] of type [derived] is not supported for aggregation [{agg}]"
+                );
+                return Err(if agg == "geo_distance" {
+                    QuorixError::AggregationExecution { reason }
+                } else {
+                    QuorixError::IllegalArgument { reason }
+                });
+            }
+        }
         for field in fields {
             for idx in targets {
                 let Ok(shard) = self.shard(idx) else {
@@ -11367,6 +11418,23 @@ fn parse_refresh_interval_setting(raw: &str) -> QuorixResult<u64> {
     parse_num(s, 1)
 }
 
+/// Fields of the aggregations that cannot read a derived field, with the aggregation name.
+fn collect_derived_restricted_aggs(
+    tree: &quorix_agg::AggTree,
+    out: &mut Vec<(String, &'static str)>,
+) {
+    use quorix_agg::AggKind;
+    for (_, spec) in tree.iter() {
+        match &spec.kind {
+            AggKind::SignificantTerms(s) => out.push((s.field.clone(), "significant_terms")),
+            AggKind::SignificantText(s) => out.push((s.field.clone(), "significant_text")),
+            AggKind::GeoDistance(s) => out.push((s.field.clone(), "geo_distance")),
+            _ => {}
+        }
+        collect_derived_restricted_aggs(&spec.sub_aggs, out);
+    }
+}
+
 fn collect_agg_field_names(tree: &quorix_agg::AggTree, out: &mut Vec<String>) {
     use quorix_agg::{AggKind, CompositeSourceSpec, MetricAggSpec};
     for (_, spec) in tree.iter() {
@@ -11580,6 +11648,45 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
         analysis: Option<serde_json::Value>,
         #[serde(default)]
         index: Option<Box<SettingsBlock>>,
+        /// Settings given as flat dotted keys, such as `index.analysis.analyzer.default.type`.
+        #[serde(flatten)]
+        flat: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+    /// The analysis settings of a block: the nested object plus flat `analysis.*` keys.
+    fn analysis_of(b: &SettingsBlock) -> Option<serde_json::Value> {
+        let mut root = match b.analysis.as_ref() {
+            Some(serde_json::Value::Object(map)) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let mut any = !root.is_empty();
+        for (key, value) in &b.flat {
+            let Some(path) = key
+                .strip_prefix("index.analysis.")
+                .or_else(|| key.strip_prefix("analysis."))
+            else {
+                continue;
+            };
+            let mut cur = &mut root;
+            let mut parts = path.split('.').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    cur.insert(part.to_owned(), value.clone());
+                    any = true;
+                } else {
+                    let entry = cur
+                        .entry(part.to_owned())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if !entry.is_object() {
+                        *entry = serde_json::Value::Object(serde_json::Map::new());
+                    }
+                    let Some(next) = entry.as_object_mut() else {
+                        break;
+                    };
+                    cur = next;
+                }
+            }
+        }
+        any.then_some(serde_json::Value::Object(root))
     }
     #[derive(serde::Deserialize, Default)]
     struct Body {
@@ -11719,7 +11826,7 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
                         }
                     }
                 }
-                if let Some(serde_json::Value::Object(analysis)) = b.analysis.as_ref() {
+                if let Some(serde_json::Value::Object(analysis)) = analysis_of(b).as_ref() {
                     if let Ok(serialized) =
                         serde_json::to_string(&serde_json::Value::Object(analysis.clone()))
                     {
@@ -12666,13 +12773,13 @@ fn check_geo_field(
     })
 }
 
-fn extract_mapped_derived_fields(
+pub(crate) fn extract_mapped_derived_fields(
     mapping: &IndexMapping,
 ) -> BTreeMap<String, quorix_index::DerivedFieldSpec> {
     use quorix_index::mapping::schema::{
         FIELD_META_DERIVED_FORMAT, FIELD_META_DERIVED_IGNORE_MALFORMED,
-        FIELD_META_DERIVED_PREFILTER_FIELD, FIELD_META_DERIVED_SCRIPT_LANG,
-        FIELD_META_DERIVED_SCRIPT_SOURCE, FIELD_META_DERIVED_TYPE,
+        FIELD_META_DERIVED_PREFILTER_FIELD, FIELD_META_DERIVED_PROPERTIES,
+        FIELD_META_DERIVED_SCRIPT_LANG, FIELD_META_DERIVED_SCRIPT_SOURCE, FIELD_META_DERIVED_TYPE,
     };
     let mut out = BTreeMap::new();
     for (name, fm) in &mapping.fields {
@@ -12699,6 +12806,9 @@ fn extract_mapped_derived_fields(
         spec.format = meta.get(FIELD_META_DERIVED_FORMAT).cloned();
         if let Some(ign) = meta.get(FIELD_META_DERIVED_IGNORE_MALFORMED) {
             spec.ignore_malformed = ign.eq_ignore_ascii_case("true");
+        }
+        if let Some(raw) = meta.get(FIELD_META_DERIVED_PROPERTIES) {
+            spec.properties = serde_json::from_str(raw).unwrap_or_default();
         }
         out.insert(name.clone(), spec);
     }

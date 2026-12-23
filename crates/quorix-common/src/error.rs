@@ -32,6 +32,42 @@ impl OpenSearchErrorEnvelope {
     }
 }
 
+/// Where in a script an error happened (`position` of a `script_exception`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptPosition {
+    /// Character offset of the failing element.
+    pub offset: u32,
+    /// Start of the shown excerpt.
+    pub start: u32,
+    /// End of the shown excerpt.
+    pub end: u32,
+}
+
+/// The script fields of a `script_exception`, written next to `type` and `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDetails {
+    /// Excerpt of the script and a line that points at the failing element.
+    pub script_stack: Vec<String>,
+    /// Source of the script.
+    pub script: String,
+    /// Language of the script.
+    pub lang: String,
+    /// Position of the failing element, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<ScriptPosition>,
+}
+
+/// A script that failed to compile or run (`400`, `script_exception`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptFailure {
+    /// `compile error` or `runtime error`.
+    pub reason: String,
+    /// Where it happened.
+    pub details: ScriptDetails,
+    /// The exception that made the script fail.
+    pub cause: Option<CausedBy>,
+}
+
 /// Nested causal chain entry serialized under OpenSearch `caused_by`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CausedBy {
@@ -46,6 +82,9 @@ pub struct CausedBy {
     /// Index name, for causes that belong to an index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// Script fields, for a `script_exception`.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptDetails>,
     /// Optional deeper underlying cause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<Box<CausedBy>>,
@@ -60,6 +99,7 @@ impl CausedBy {
             reason: reason.into(),
             index_uuid: None,
             index: None,
+            script: None,
             caused_by: None,
         }
     }
@@ -110,6 +150,9 @@ pub struct RootCause {
     /// 1-based column number for parsing errors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub col: Option<u32>,
+    /// Script fields, for a `script_exception`.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptDetails>,
 }
 
 impl RootCause {
@@ -129,6 +172,7 @@ impl RootCause {
             durability: None,
             line: None,
             col: None,
+            script: None,
         }
     }
 }
@@ -173,6 +217,9 @@ pub struct OpenSearchErrorBody {
     /// 1-based column number for parsing errors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub col: Option<u32>,
+    /// Script fields, for a `script_exception`.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptDetails>,
     /// Search phase that failed (`search_phase_execution_exception`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -224,6 +271,7 @@ impl ShardSearchFailure {
         let mut body = CausedBy::new(inner.error_type, inner.reason);
         body.index = inner.index;
         body.index_uuid = inner.index_uuid;
+        body.script = inner.script;
         body.caused_by = inner.caused_by;
         if matches!(*self.cause, QuorixError::QueryShard { .. }) {
             body.index_uuid = Some(self.index_uuid.clone().unwrap_or_else(|| "_na_".to_owned()));
@@ -253,6 +301,7 @@ impl ShardSearchFailure {
         let mut root = RootCause::new(body.error_type, body.reason);
         root.index = body.index;
         root.index_uuid = body.index_uuid;
+        root.script = body.script;
         root
     }
 
@@ -305,6 +354,7 @@ impl OpenSearchErrorBody {
             durability: root_cause.durability.clone(),
             line: root_cause.line,
             col: root_cause.col,
+            script: root_cause.script.clone(),
             phase: None,
             grouped: None,
             failed_shards: None,
@@ -613,6 +663,8 @@ pub enum QuorixError {
         /// Explanation.
         reason: String,
     },
+    /// A script failed to compile or run (`400`, `script_exception`).
+    Script(Box<ScriptFailure>),
     /// Write targeted a rolled-over data stream backing index using a stale `ClusterState`
     /// generation (`409`, `stale_write_index_exception`, retryable).
     StaleWriteIndex {
@@ -648,7 +700,8 @@ impl QuorixError {
             | Self::InvalidIndexName { .. }
             | Self::TaskCancelled { .. }
             | Self::AggregationExecution { .. }
-            | Self::TooComplexToDeterminize { .. } => 400,
+            | Self::TooComplexToDeterminize { .. }
+            | Self::Script(_) => 400,
             Self::Unauthorized { .. } => 401,
             Self::Forbidden { .. } | Self::ClusterBlock { .. } => 403,
             Self::IndexNotFound { .. }
@@ -730,6 +783,7 @@ impl QuorixError {
                 "search_phase_execution_exception"
             }
             Self::QueryShard { .. } => "query_shard_exception",
+            Self::Script(_) => "script_exception",
         }
     }
 
@@ -770,6 +824,7 @@ impl QuorixError {
             | Self::AggregationExecution { reason }
             | Self::TooComplexToDeterminize { reason } => Cow::Borrowed(reason.as_str()),
             Self::ShardFailed { .. } => Cow::Borrowed(ALL_SHARDS_FAILED),
+            Self::Script(failure) => Cow::Borrowed(failure.reason.as_str()),
             Self::SearchPhase { reason, .. } | Self::QueryShard { reason, .. } => {
                 Cow::Borrowed(reason.as_str())
             }
@@ -1036,6 +1091,10 @@ impl QuorixError {
                 outer_cause = caused_by.clone();
             }
             Self::ShardFailed { .. } | Self::SearchPhase { .. } => {}
+            Self::Script(failure) => {
+                root_cause.script = Some(failure.details.clone());
+                outer_cause = failure.cause.clone().map(Box::new);
+            }
             Self::QueryShard { cause, .. } => {
                 outer_cause = cause.as_ref().map(|cause| {
                     let inner = cause.to_envelope().error;
@@ -1044,6 +1103,7 @@ impl QuorixError {
                         reason: inner.reason,
                         index_uuid: None,
                         index: None,
+                        script: inner.script,
                         caused_by: inner.caused_by,
                     })
                 });

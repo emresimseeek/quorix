@@ -135,6 +135,19 @@ impl Tier1JitEngine {
             result_type,
         } = clif;
 
+        // These helpers need objects or document state that only the Tier-0 VM has.
+        if let Some(site) = call_sites.iter().find(|site| {
+            site.owner == "ScoreHelpers"
+                && (site.method.starts_with("decayGeo")
+                    || site.method.starts_with("decayDate")
+                    || site.method == "randomScore")
+        }) {
+            return Err(jit_compile_error(format!(
+                "{} is not supported by the Tier-1 JIT",
+                site.method
+            )));
+        }
+
         let mut func_ids = Vec::with_capacity(functions.len());
         for (index, function) in functions.iter().enumerate() {
             verify_zero_traps(&function.function).map_err(|violation| {

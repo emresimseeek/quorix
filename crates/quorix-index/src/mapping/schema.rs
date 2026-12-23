@@ -66,6 +66,8 @@ pub const FIELD_META_DERIVED_PREFILTER_FIELD: &str = "__quorix_derived_prefilter
 pub const FIELD_META_DERIVED_FORMAT: &str = "__quorix_derived_format";
 /// Reserved meta key for `derived` `ignore_malformed` flag.
 pub const FIELD_META_DERIVED_IGNORE_MALFORMED: &str = "__quorix_derived_ignore_malformed";
+/// Reserved meta key for the `properties` of an `object` derived field (JSON `{name: type}`).
+pub const FIELD_META_DERIVED_PROPERTIES: &str = "__quorix_derived_properties";
 
 /// Reserved meta key recording the JSON type (`number`, `float` or `boolean`) a `null_value` was sent as;
 /// absent when it was sent as a string, so the mapping is returned with the type that was sent.
@@ -813,6 +815,8 @@ struct RenderedDerivedFieldDef<'a> {
     format: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ignore_malformed: Option<bool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1217,6 +1221,14 @@ fn insert_derived_fields(
                 Some("true"),
             );
         }
+        if !spec.properties.is_empty() {
+            let raw = serde_json::to_string(&spec.properties).unwrap_or_default();
+            set_meta_value(
+                &mut field,
+                FIELD_META_DERIVED_PROPERTIES,
+                Some(raw.as_str()),
+            );
+        }
         target.insert(name, field);
     }
     Ok(())
@@ -1250,6 +1262,10 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
                         .get(FIELD_META_DERIVED_IGNORE_MALFORMED)
                         .is_some_and(|v| v == "true")
                         .then_some(true),
+                    properties: meta
+                        .get(FIELD_META_DERIVED_PROPERTIES)
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default(),
                 },
             );
             continue;

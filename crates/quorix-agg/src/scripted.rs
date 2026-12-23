@@ -536,16 +536,38 @@ pub fn execute_script_terms_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    execute_script_terms_agg_ordered(script, size, min_doc_count, &[], segments, sec, fill_mask)
+    execute_script_terms_agg_ordered(
+        script,
+        ScriptTermsParams {
+            size,
+            min_doc_count,
+            order: &[],
+            numeric_as_double: false,
+        },
+        segments,
+        sec,
+        fill_mask,
+    )
+}
+
+/// Size, ordering and key typing of a `terms` aggregation over a script.
+#[derive(Clone, Copy)]
+pub struct ScriptTermsParams<'a> {
+    /// Number of buckets returned.
+    pub size: usize,
+    /// Minimum document count of a bucket.
+    pub min_doc_count: u64,
+    /// Bucket order.
+    pub order: &'a [crate::ast::TermsOrderCriterion],
+    /// Whether numeric keys are doubles (a script next to a field).
+    pub numeric_as_double: bool,
 }
 
 /// Executes a `terms` aggregation with a Painless `script` value source,
 /// honoring `order` criteria before truncating to `size`.
 pub fn execute_script_terms_agg_ordered<F>(
     script: &ScriptSpec,
-    size: usize,
-    min_doc_count: u64,
-    order: &[crate::ast::TermsOrderCriterion],
+    params: ScriptTermsParams<'_>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     mut fill_mask: F,
@@ -553,7 +575,15 @@ pub fn execute_script_terms_agg_ordered<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
+    let ScriptTermsParams {
+        size,
+        min_doc_count,
+        order,
+        numeric_as_double,
+    } = params;
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    // Keys that came from numbers: whole numbers or fractions.
+    let mut kinds: BTreeMap<String, bool> = BTreeMap::new();
     for (seg_idx, segment) in segments.iter().enumerate() {
         let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
         let mut bridge =
@@ -581,10 +611,19 @@ where
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         if let Some(key) = val.to_sort_string() {
+                            match &val {
+                                ScriptValue::Int(_) => {
+                                    kinds.entry(key.clone()).or_insert(false);
+                                }
+                                ScriptValue::Float(_) => {
+                                    kinds.insert(key.clone(), true);
+                                }
+                                _ => {}
+                            }
                             *counts.entry(key).or_insert(0) += 1;
                         }
                     }
-                    Err(e) => err = Some(e),
+                    Err(e) => err = Some(script_value_source_error(e)),
                 }
             });
             if let Some(e) = err {
@@ -628,7 +667,15 @@ where
     let buckets = entries
         .into_iter()
         .map(|(k, doc_count)| TermsBucket {
-            key: BucketKey::String(k),
+            key: match kinds.get(&k) {
+                Some(&fraction) if fraction || numeric_as_double => k
+                    .parse::<f64>()
+                    .map_or(BucketKey::String(k.clone()), BucketKey::Float),
+                Some(_) => k
+                    .parse::<i64>()
+                    .map_or(BucketKey::String(k.clone()), BucketKey::Integer),
+                None => BucketKey::String(k),
+            },
             key_as_string: None,
             doc_count,
             doc_count_error_upper_bound: None,
@@ -722,4 +769,18 @@ where
         .collect();
 
     Ok(HistogramResult::Unkeyed { buckets })
+}
+
+/// Names the value source in the error of a script that returned a value that holds itself.
+fn script_value_source_error(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::IllegalArgument { reason }
+            if reason == quorix_painless::SELF_REFERENCE_MESSAGE =>
+        {
+            QuorixError::IllegalArgument {
+                reason: format!("{reason} (ScriptBytesValues value)"),
+            }
+        }
+        other => other,
+    }
 }

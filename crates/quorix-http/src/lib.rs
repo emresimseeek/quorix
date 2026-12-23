@@ -26,6 +26,7 @@ pub mod compression;
 pub mod core_extra_handler;
 pub mod core_handler;
 pub mod data_stream_handler;
+mod derived_overlay;
 mod doc_checks;
 mod doc_reads;
 mod docvalue_wildcards;

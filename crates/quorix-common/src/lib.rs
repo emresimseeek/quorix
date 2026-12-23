@@ -8,6 +8,7 @@ pub mod bitset;
 pub mod cancel;
 pub mod clock_rng;
 pub mod error;
+pub mod hash;
 pub mod ids;
 pub mod memory;
 pub mod memory_trim;
@@ -27,7 +28,8 @@ pub use clock_rng::{OsRng, QuorixClock, QuorixRng, SimClock, SimRng, SystemClock
 pub use error::{
     ALL_SHARDS_FAILED, CausedBy, FailedShard, NO_LEADER_ERROR_TYPE, NOT_PRIMARY_ERROR_TYPE,
     OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, QuorixResult, ReplicationFault,
-    RootCause, ShardSearchFailure, group_shard_failures,
+    RootCause, ScriptDetails, ScriptFailure, ScriptPosition, ShardSearchFailure,
+    group_shard_failures,
 };
 pub use ids::{FieldId, IndexUuid, NodeId, PrimaryTerm, SegmentUlid, SeqNo, ShardId};
 pub use memory::{

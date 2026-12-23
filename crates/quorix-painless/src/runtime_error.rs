@@ -191,6 +191,21 @@ impl ScriptError {
         }
     }
 
+    /// The exception type and message a JVM-hosted script would report for this error.
+    #[must_use]
+    pub fn java_cause(&self) -> (&'static str, String) {
+        match self {
+            Self::FuelExhausted => (
+                "painless_error",
+                "The maximum number of statements that can be executed in a loop has been reached."
+                    .to_owned(),
+            ),
+            Self::CallDepthExceeded => ("stack_overflow_error", String::new()),
+            Self::DivisionByZero => ("arithmetic_exception", "/ by zero".to_owned()),
+            other => (other.cause_type(), other.to_string()),
+        }
+    }
+
     /// Builds an OpenSearch-compatible `script_exception` envelope (HTTP 400).
     #[must_use]
     pub fn to_envelope(&self) -> OpenSearchErrorEnvelope {
@@ -314,5 +329,18 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), variants.len());
+    }
+
+    #[test]
+    fn java_causes_name_the_jvm_exception() {
+        assert_eq!(
+            ScriptError::DivisionByZero.java_cause(),
+            ("arithmetic_exception", "/ by zero".to_owned())
+        );
+        assert_eq!(
+            ScriptError::CallDepthExceeded.java_cause().0,
+            "stack_overflow_error"
+        );
+        assert_eq!(ScriptError::FuelExhausted.java_cause().0, "painless_error");
     }
 }
