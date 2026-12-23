@@ -35,13 +35,11 @@ pub(crate) fn median_absolute_deviation(values: &[f64], compression: f64) -> Opt
     if shard.is_empty() {
         return None;
     }
-    // The shard result already computes its own value, which compresses the digest once.
-    let _ = shard.quantile(50.0);
-    shard.compress();
-    let mut merged = shard.reduced();
-    let median = merged.quantile(50.0)?;
+    // The value is computed once, from the shard digest itself; a single shard is not merged
+    // again.
+    let median = shard.quantile(50.0)?;
     let mut deviations = TDigest::new(compression);
-    for c in merged.centroids() {
+    for c in shard.centroids() {
         let deviation = (median - c.mean).abs();
         // Whole counts only: a centroid weight is an integral observation count.
         for _ in 0..(c.weight as u64) {
@@ -553,6 +551,34 @@ impl PercentileSketch {
         }
     }
 
+    /// `true` when nothing was recorded yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::TDigest(td) => td.is_empty(),
+            Self::Hdr(_) => false,
+        }
+    }
+
+    /// The sketch a final reduce of the shard sketches `done` and the running one `current`
+    /// gives.
+    #[must_use]
+    pub(crate) fn reduced_shards(done: &[Self], current: &Self) -> Self {
+        let mut parts: Vec<&TDigest> = Vec::new();
+        let mut requested = None;
+        for sketch in done.iter().chain(std::iter::once(current)) {
+            if let Self::TDigest(td) = sketch {
+                requested.get_or_insert(td.compression());
+                if !td.is_empty() {
+                    parts.push(td);
+                }
+            }
+        }
+        match requested {
+            Some(c) => Self::TDigest(TDigest::reduced_many(&parts, c)),
+            None => current.reduced(),
+        }
+    }
+
     /// The sketch a final reduce of this one gives, which results are read from.
     #[must_use]
     pub(crate) fn reduced(&self) -> Self {
@@ -595,6 +621,8 @@ impl PercentileSketch {
 pub struct PercentilesAccumulator {
     spec: PercentilesSpec,
     sketch: PercentileSketch,
+    /// Sketches of earlier indices (one shard each); the running one is `sketch`.
+    shards: Vec<PercentileSketch>,
     last_reserved_bytes: u64,
 }
 
@@ -606,6 +634,7 @@ impl PercentilesAccumulator {
         Self {
             spec,
             sketch,
+            shards: Vec::new(),
             last_reserved_bytes: 0,
         }
     }
@@ -618,6 +647,15 @@ impl PercentilesAccumulator {
     #[inline]
     pub(crate) fn sketch_mut(&mut self) -> &mut PercentileSketch {
         &mut self.sketch
+    }
+
+    /// Starts the sketch of the next index; what was recorded so far is one shard of the reduce.
+    pub(crate) fn next_shard(&mut self) {
+        if !self.sketch.is_empty() {
+            let fresh = PercentileSketch::from_method(self.spec.method);
+            self.shards.push(std::mem::replace(&mut self.sketch, fresh));
+            self.last_reserved_bytes = 0;
+        }
     }
 
     /// Charges any memory growth since the last reservation to `tracker`.
@@ -658,11 +696,20 @@ impl MetricAccumulator for PercentilesAccumulator {
     type Output = MetricResult;
 
     fn merge(&mut self, other: &Self) {
-        self.sketch.merge(&other.sketch);
+        if self.shards.is_empty() && other.shards.is_empty() {
+            self.sketch.merge(&other.sketch);
+        } else {
+            self.shards.extend(other.shards.iter().cloned());
+            self.shards.push(other.sketch.clone());
+        }
     }
 
     fn finalize(&self) -> Self::Output {
-        let mut sketch = self.sketch.reduced();
+        let mut sketch = if self.shards.is_empty() {
+            self.sketch.reduced()
+        } else {
+            PercentileSketch::reduced_shards(&self.shards, &self.sketch)
+        };
         let result = if self.spec.keyed {
             let mut map = BTreeMap::new();
             for &p in &self.spec.percents {
@@ -695,6 +742,8 @@ impl MetricAccumulator for PercentilesAccumulator {
 pub struct PercentileRanksAccumulator {
     spec: PercentileRanksSpec,
     sketch: PercentileSketch,
+    /// Sketches of earlier indices (one shard each); the running one is `sketch`.
+    shards: Vec<PercentileSketch>,
     last_reserved_bytes: u64,
 }
 
@@ -706,6 +755,7 @@ impl PercentileRanksAccumulator {
         Self {
             spec,
             sketch,
+            shards: Vec::new(),
             last_reserved_bytes: 0,
         }
     }
@@ -718,6 +768,15 @@ impl PercentileRanksAccumulator {
     #[inline]
     pub(crate) fn sketch_mut(&mut self) -> &mut PercentileSketch {
         &mut self.sketch
+    }
+
+    /// Starts the sketch of the next index; what was recorded so far is one shard of the reduce.
+    pub(crate) fn next_shard(&mut self) {
+        if !self.sketch.is_empty() {
+            let fresh = PercentileSketch::from_method(self.spec.method);
+            self.shards.push(std::mem::replace(&mut self.sketch, fresh));
+            self.last_reserved_bytes = 0;
+        }
     }
 
     /// Charges any memory growth since the last reservation to `tracker`.
@@ -758,11 +817,20 @@ impl MetricAccumulator for PercentileRanksAccumulator {
     type Output = MetricResult;
 
     fn merge(&mut self, other: &Self) {
-        self.sketch.merge(&other.sketch);
+        if self.shards.is_empty() && other.shards.is_empty() {
+            self.sketch.merge(&other.sketch);
+        } else {
+            self.shards.extend(other.shards.iter().cloned());
+            self.shards.push(other.sketch.clone());
+        }
     }
 
     fn finalize(&self) -> Self::Output {
-        let mut sketch = self.sketch.reduced();
+        let mut sketch = if self.shards.is_empty() {
+            self.sketch.reduced()
+        } else {
+            PercentileSketch::reduced_shards(&self.shards, &self.sketch)
+        };
         let result = if self.spec.keyed {
             let mut map = BTreeMap::new();
             for &v in &self.spec.values {

@@ -53,6 +53,10 @@ use crate::wrapper_buckets::{
     execute_missing_agg, execute_sampler_agg,
 };
 
+/// Below this many documents, sum-like metrics run in document order so their last digits
+/// match the reference.
+const ORDERED_SUM_PARALLEL_MIN_DOCS: u64 = 2_000_000;
+
 enum FusedSketchAcc {
     Percentiles(PercentilesAccumulator),
     Ranks(PercentileRanksAccumulator),
@@ -94,6 +98,13 @@ impl FusedSketchAcc {
                 MetricAccumulator::merge(a, b);
             }
             _ => {}
+        }
+    }
+
+    fn next_shard(&mut self) {
+        match self {
+            Self::Percentiles(a) => a.next_shard(),
+            Self::Ranks(a) => a.next_shard(),
         }
     }
 
@@ -429,6 +440,7 @@ where
 
     for (name, spec) in tree.iter() {
         crate::term_filters::require_number_or_date_field(&spec.kind, segments, sec)?;
+        crate::term_filters::reject_range_field_for(&spec.kind, segments, sec)?;
         crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
         if let AggKind::AutoDateHistogram(auto) = &spec.kind {
             // The largest inner interval below years is 30.
@@ -582,7 +594,27 @@ where
             sketches: Vec<FusedSketchAcc>,
         }
 
-        if should_parallelize(segments, sec) || should_parallelize_intra_segment(segments, sec) {
+        // Percentile sketches and compensated sums must see the values in document order, as
+        // the reference does; only very large inputs trade that for parallel workers.
+        let order_sensitive = !fused_sketches.is_empty()
+            || (metric_specs.iter().any(|m| {
+                matches!(
+                    m,
+                    MetricAggSpec::Sum(_)
+                        | MetricAggSpec::Avg(_)
+                        | MetricAggSpec::Stats(_)
+                        | MetricAggSpec::ExtendedStats(_)
+                        | MetricAggSpec::WeightedAvg(_)
+                )
+            }) && segments
+                .iter()
+                .map(|s| u64::from(s.effective_live_docs(sec).max_doc()))
+                .sum::<u64>()
+                < ORDERED_SUM_PARALLEL_MIN_DOCS);
+        if !order_sensitive
+            && (should_parallelize(segments, sec)
+                || should_parallelize_intra_segment(segments, sec))
+        {
             let owned_source;
             let source: &MatchSource = match matches {
                 Some(m) => m,
@@ -751,6 +783,7 @@ where
             }
         } else {
             let mut mask = SelectionMask::new_empty();
+            let mut last_owner: Option<usize> = None;
             for (seg_idx, segment) in segments.iter().enumerate() {
                 let max_doc = segment.effective_live_docs(sec).max_doc();
                 if max_doc == 0 {
@@ -758,18 +791,29 @@ where
                 }
 
                 // Build per-segment accumulators and account memory under BreakerKind::Request.
-                let mut seg_accs: Vec<AnyMetricAccumulator> = Vec::with_capacity(global_accs.len());
-                for metric_spec in &metric_specs {
-                    let acc = AnyMetricAccumulator::from_spec(metric_spec);
-                    tracker.reserve(acc.estimated_bytes())?;
-                    seg_accs.push(acc);
-                }
+                // Values go straight into the global accumulators so a compensated sum runs
+                // over all documents in order, as in the reference.
+                let mut seg_accs: Vec<AnyMetricAccumulator> = global_accs
+                    .iter_mut()
+                    .zip(&metric_specs)
+                    .map(|((_, g), spec)| {
+                        std::mem::replace(g, AnyMetricAccumulator::from_spec(spec))
+                    })
+                    .collect();
+                // The global sketches take the values of every segment in order; the digest
+                // is not merged per segment.
                 let mut seg_sketches: Vec<FusedSketchAcc> =
                     Vec::with_capacity(fused_sketches.len());
                 let mut runners: Vec<NumericSketchRunner<'_>> =
                     Vec::with_capacity(fused_sketches.len());
                 let mut last_reserved = vec![0_u64; fused_sketches.len()];
-                for (_, spec) in &fused_sketches {
+                let owner = ctx.owner(seg_idx);
+                let new_index = last_owner.is_some_and(|o| o != owner);
+                last_owner = Some(owner);
+                for ((_, spec), global) in fused_sketches.iter().zip(fused_globals.iter_mut()) {
+                    if new_index {
+                        global.1.next_shard();
+                    }
                     let (field, missing) = sketch_field_and_missing(spec);
                     runners.push(NumericSketchRunner::new(
                         field,
@@ -777,9 +821,10 @@ where
                         segment.as_ref(),
                         sec,
                     )?);
-                    let acc = FusedSketchAcc::new(spec);
-                    tracker.reserve(acc.estimated_bytes())?;
-                    seg_sketches.push(acc);
+                    seg_sketches.push(std::mem::replace(&mut global.1, FusedSketchAcc::new(spec)));
+                }
+                for (reserved, sk) in last_reserved.iter_mut().zip(&seg_sketches) {
+                    *reserved = sk.estimated_bytes();
                 }
                 let (shared_groups, unshared_accs, unshared_sketches) =
                     build_shared_numeric_groups(&seg_accs, &fused_sketches, &runners);
@@ -880,12 +925,12 @@ where
                 }
 
                 // Shard-reduce phase: merge per-segment accumulators into global accumulators.
-                for ((_, global_acc), seg_acc) in global_accs.iter_mut().zip(seg_accs.iter()) {
-                    global_acc.merge_same(seg_acc);
+                for ((_, global_acc), seg_acc) in global_accs.iter_mut().zip(seg_accs) {
+                    *global_acc = seg_acc;
                 }
-                for (global, seg_sk) in fused_globals.iter_mut().zip(seg_sketches.iter()) {
-                    global.1.merge(seg_sk);
-                    global.1.account_growth(&mut tracker)?;
+                for (global, mut seg_sk) in fused_globals.iter_mut().zip(seg_sketches) {
+                    seg_sk.account_growth(&mut tracker)?;
+                    global.1 = seg_sk;
                 }
             }
         }

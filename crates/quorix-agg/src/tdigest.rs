@@ -338,6 +338,28 @@ impl TDigest {
         merged
     }
 
+    /// The digest a final reduce of `parts` (one per shard, in order) produces: every part is
+    /// compressed and all their centroids are merged in one pass.
+    #[must_use]
+    pub fn reduced_many(parts: &[&Self], requested: f64) -> Self {
+        let mut merged = Self::new(requested);
+        let mut in_mean: Vec<f64> = Vec::new();
+        let mut in_weight: Vec<f64> = Vec::new();
+        for part in parts {
+            let mut copy = (*part).clone();
+            copy.compress();
+            in_mean.extend_from_slice(&copy.mean);
+            in_weight.extend_from_slice(&copy.weight);
+        }
+        if in_mean.is_empty() {
+            return merged;
+        }
+        let total: f64 = in_weight.iter().sum();
+        let internal = merged.internal_compression;
+        merged.merge_centroids(&mut in_mean, &mut in_weight, total, false, internal);
+        merged
+    }
+
     /// Centroids after a compress, in ascending order.
     #[must_use]
     pub fn centroids(&mut self) -> Vec<Centroid> {
@@ -521,5 +543,64 @@ impl TDigest {
             + self.out_mean.capacity()
             + self.out_weight.capacity();
         (core::mem::size_of::<Self>() + cap * f + self.order.capacity() * 4) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TDigest;
+
+    /// Values of a request run against the reference implementation (one shard, 300 values,
+    /// enough for the digest to merge centroids).
+    fn series() -> Vec<f64> {
+        (0..300)
+            .map(|i| f64::from((i * 37) % 1000) / 10.0)
+            .collect()
+    }
+
+    fn digest(compression: f64) -> TDigest {
+        let mut td = TDigest::new(compression);
+        for v in series() {
+            td.push(v);
+        }
+        td.reduced()
+    }
+
+    #[test]
+    fn percentiles_follow_the_reference_after_a_reduce() {
+        let mut td = digest(100.0);
+        for (p, expected) in [
+            (1.0, 2.8),
+            (10.0, 10.488_095_238_095_239),
+            (25.0, 25.697_619_047_619_05),
+            (50.0, 50.798_048_780_487_8),
+            (75.0, 75.971_428_571_428_56),
+            (90.0, 91.064_285_714_285_7),
+            (99.0, 99.7),
+        ] {
+            assert_eq!(td.quantile(p), Some(expected), "p{p}");
+        }
+    }
+
+    #[test]
+    fn small_compression_merges_like_the_reference() {
+        let mut td = digest(20.0);
+        assert_eq!(td.quantile(10.0), Some(10.575_440_313_111_542));
+        assert_eq!(td.quantile(50.0), Some(50.779_505_410_654_84));
+        assert_eq!(td.quantile(90.0), Some(91.286_216_216_216_19));
+    }
+
+    #[test]
+    fn ranks_follow_the_reference() {
+        let mut td = digest(100.0);
+        assert_eq!(td.cdf_percent(20.0), Some(19.481_981_981_981_98));
+        assert_eq!(td.cdf_percent(50.0), Some(49.205_053_449_951_42));
+        assert_eq!(td.cdf_percent(80.0), Some(79.0));
+    }
+
+    #[test]
+    fn median_absolute_deviation_follows_the_reference() {
+        let mad = crate::percentiles::median_absolute_deviation(&series(), 1000.0);
+        assert_eq!(mad, Some(25.700_000_000_000_003));
     }
 }

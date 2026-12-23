@@ -345,8 +345,11 @@ impl WelfordState {
     /// Returns sample variance (divided by `count - 1`), or `None` when `count < 2`.
     #[must_use]
     pub fn variance_sampling(&self) -> Option<f64> {
-        if self.count < 2 {
+        if self.count == 0 {
             None
+        } else if self.count == 1 {
+            // A single value has no sample variance; the reference reports NaN.
+            Some(f64::NAN)
         } else {
             Some(clamp_variance(
                 self.moment_variance((self.count - 1) as f64),
@@ -1804,6 +1807,15 @@ mod overflow_variance_tests {
         other.merge(&rest);
         assert_eq!(other.sum, 304.0);
         assert_eq!(other.sum_of_squares, 35604.0);
+    }
+
+    #[test]
+    fn one_value_has_no_sample_variance() {
+        let mut st = WelfordState::new();
+        assert!(st.variance_sampling().is_none());
+        st.push(4.0);
+        assert!(st.variance_sampling().unwrap().is_nan());
+        assert_eq!(st.variance_population(), Some(0.0));
     }
 
     #[test]
