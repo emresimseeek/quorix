@@ -2337,7 +2337,10 @@ fn validate_field_parameters(
     }
 
     if let Some(format) = raw.format.as_deref() {
-        if !matches!(field_type, FieldType::Date | FieldType::DateNanos) {
+        if !matches!(
+            field_type,
+            FieldType::Date | FieldType::DateNanos | FieldType::DateRange
+        ) {
             return Err(mapper_err(
                 index_name,
                 format!(

@@ -1475,6 +1475,8 @@ pub(crate) fn apply_index_limits(
             ));
         }
     }
+    request.docvalue_fields =
+        crate::docvalue_wildcards::expand(engine, indices, &request.docvalue_fields);
     let max_docvalue = engine.index_limit(
         indices,
         "max_docvalue_fields_search",

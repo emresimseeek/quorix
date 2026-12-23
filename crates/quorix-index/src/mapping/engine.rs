@@ -1907,7 +1907,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                         upper: Some(s.into_owned()),
                         upper_inclusive: true,
                     };
-                    let encoded = spec.validate_and_encode(other)?;
+                    let encoded = spec.validate_and_encode(other, field_date_format(field))?;
                     Ok(Some(MappedValue::Keyword(Cow::Owned(encoded))))
                 }
             }
@@ -2092,7 +2092,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
             }
         }
-        let encoded = spec.validate_and_encode(field.field_type)?;
+        let encoded = spec.validate_and_encode(field.field_type, field_date_format(field))?;
         if field.indexed || field.doc_values {
             self.record_emitted(full_path, MappedValue::Keyword(Cow::Owned(encoded)));
         }

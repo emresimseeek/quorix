@@ -17,6 +17,9 @@ pub(crate) struct NestedPart {
     pub own: Option<Vec<u8>>,
 }
 
+/// Default of `index.mapping.nested_objects.limit`.
+const DEFAULT_NESTED_OBJECTS: usize = 10_000;
+
 /// Depth limit of nested documents, as OpenSearch limits nested objects by `max_depth`.
 const MAX_DEPTH: u8 = 16;
 
@@ -77,6 +80,30 @@ fn take_nested(
         }
     }
     modified
+}
+
+/// Fails a document whose nested documents outnumber `index.mapping.nested_objects.limit`.
+pub(crate) fn check_nested_limit(
+    count: usize,
+    settings: &quorix_common::IndexSettings,
+) -> quorix_common::QuorixResult<()> {
+    let limit = crate::index_settings::limit(
+        &settings.extra,
+        "mapping.nested_objects.limit",
+        DEFAULT_NESTED_OBJECTS,
+    );
+    if count > limit {
+        return Err(quorix_common::QuorixError::MapperParsing {
+            reason: format!(
+                "The number of nested documents has exceeded the allowed limit of [{limit}]. \
+                 This limit can be set by changing the [index.mapping.nested_objects.limit] \
+                 index level setting."
+            ),
+            index: None,
+            caused_by: None,
+        });
+    }
+    Ok(())
 }
 
 /// Returns the root without its nested fields (`None` when it has none) and the nested documents

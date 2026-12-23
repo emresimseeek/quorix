@@ -782,11 +782,16 @@ fn parse_stored_range(kind: RangeFieldKind, term: &str) -> Option<(i128, i128)> 
 }
 
 /// Key of a query literal; `round_up` picks the latest instant of a partial date.
-fn query_bound_key(kind: RangeFieldKind, value: &RangeValue, round_up: bool) -> Option<i128> {
+fn query_bound_key(
+    kind: RangeFieldKind,
+    value: &RangeValue,
+    round_up: bool,
+    format: Option<&str>,
+) -> Option<i128> {
     let text_key = |text: &str| -> Option<i128> {
         match kind {
             RangeFieldKind::Date => {
-                let (lo, hi) = date_literal_bounds(text, false, None)?;
+                let (lo, hi) = date_literal_bounds(text, false, format)?;
                 Some(if round_up { hi } else { lo })
             }
             _ => stored_bound_key(kind, text, round_up),
@@ -911,15 +916,21 @@ fn lower_range_field_leaf(
     else {
         return Ok(None);
     };
+    let format = (kind == RangeFieldKind::Date)
+        .then(|| date_format_of(field, segments, sec))
+        .flatten();
+    let format = format.as_deref();
     let bounds = match query {
         Query::Term(q) => {
             let point = point_literal(&q.value);
-            query_bound_key(kind, &point, false).zip(query_bound_key(kind, &point, true))
+            query_bound_key(kind, &point, false, format)
+                .zip(query_bound_key(kind, &point, true, format))
         }
         Query::Match(MatchQuery { query: text, .. })
         | Query::MatchPhrase(MatchPhraseQuery { query: text, .. }) => {
             let point = RangeValue::Keyword(text.trim().to_owned());
-            query_bound_key(kind, &point, false).zip(query_bound_key(kind, &point, true))
+            query_bound_key(kind, &point, false, format)
+                .zip(query_bound_key(kind, &point, true, format))
         }
         Query::Range(q) => {
             let side = |bound: &RangeBound, is_upper: bool| -> Option<i128> {
@@ -930,7 +941,7 @@ fn lower_range_field_leaf(
                     RangeBound::Included(v) => (v, true),
                     RangeBound::Excluded(v) => (v, false),
                 };
-                let key = query_bound_key(kind, value, is_upper == inclusive)?;
+                let key = query_bound_key(kind, value, is_upper == inclusive, format)?;
                 Some(match (inclusive, is_upper) {
                     (true, _) => key,
                     (false, false) => key.saturating_add(1),

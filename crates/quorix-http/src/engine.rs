@@ -2009,11 +2009,12 @@ pub(crate) fn mapping_rejection_error(index: &str, reason: &MappingRejectionReas
             limit,
             current,
             attempted,
-        } => QuorixError::IllegalArgument {
-            reason: format!(
-                "[index.mapping.total_fields.limit] limit of total fields [{limit}] has been exceeded for index [{index}] (current: {current}, attempted: {attempted})"
-            ),
-        },
+        } => {
+            let _ = (index, current, attempted);
+            QuorixError::IllegalArgument {
+                reason: format!("Limit of total fields [{limit}] has been exceeded"),
+            }
+        }
         other => QuorixError::MapperParsing {
             reason: other.to_string(),
             index: Some(index.to_owned()),
@@ -2030,11 +2031,9 @@ fn normalize_mapping_limit_error(err: QuorixError) -> QuorixError {
     } = err
         && reason.contains("limit of total fields")
     {
-        let idx = index.as_deref().unwrap_or("<unknown>");
+        let _ = index;
         return QuorixError::IllegalArgument {
-            reason: format!(
-                "[index.mapping.total_fields.limit] limit of total fields has been exceeded for index [{idx}]: {reason}"
-            ),
+            reason: reason.replacen("limit of", "Limit of", 1),
         };
     }
     err
@@ -4554,6 +4553,11 @@ impl SingleNodeEngine {
         let mut delta = parse_put_mapping_delta(name, shard.uuid, &state.metadata.mapping, body)?;
         for group in &delta.groups {
             crate::mapping_limits::check_update(&group.fields, &state.metadata.settings)?;
+            crate::mapping_limits::check_update_nested(
+                &state.metadata.mapping,
+                &group.fields,
+                &state.metadata.settings,
+            )?;
         }
         for group in &mut delta.groups {
             quorix_index::resolve_field_similarities(
@@ -7185,6 +7189,10 @@ impl SingleNodeEngine {
         } else {
             (None, Vec::new())
         };
+        crate::nested_split::check_nested_limit(
+            extracted_nested_children.len(),
+            &state.metadata.settings,
+        )?;
         let parent_input = parent_canonical_owned.as_deref().unwrap_or(canonical);
         let prepared = MappingEngine::new()
             .prepare_document_with_scratch_and_settings(
@@ -11154,8 +11162,10 @@ fn date_field_formats(mapping: &IndexMapping) -> BTreeMap<String, String> {
             } else {
                 format!("{prefix}.{name}")
             };
-            if matches!(field.field_type, FieldType::Date | FieldType::DateNanos)
-                && let Some(fmt) = quorix_index::field_date_format(field)
+            if matches!(
+                field.field_type,
+                FieldType::Date | FieldType::DateNanos | FieldType::DateRange
+            ) && let Some(fmt) = quorix_index::field_date_format(field)
             {
                 out.insert(path.clone(), fmt.to_owned());
             }
@@ -11418,6 +11428,9 @@ fn rewrite_scaled_and_root_nested_inner(
     let match_none = || Query::MatchNone(MatchNoneQuery);
     if let Some(answer) = constant_keyword_leaf(query, mapping) {
         return Ok(answer);
+    }
+    if let Some(with_boosts) = crate::mapping_boost::attach(query, mapping) {
+        return Ok(with_boosts);
     }
     match query {
         Query::Term(q) => {

@@ -3795,6 +3795,7 @@ impl<'de> QueryParser<'de> {
             slop,
             analyzer,
             zero_terms_query,
+            mapping_boosts: Vec::new(),
             boost,
         }))
     }
@@ -4294,6 +4295,7 @@ impl<'de> QueryParser<'de> {
     fn parse_query_string(&mut self, _depth: usize) -> QuorixResult<Query> {
         self.expect_byte(b'{', "query_string object `{`")?;
         let mut q = QueryStringQuery::new("");
+        let mut lenient_given = false;
         let mut escape = false;
         let mut has_query = false;
         let mut first = true;
@@ -4384,6 +4386,7 @@ impl<'de> QueryParser<'de> {
                 }
                 "lenient" => {
                     q.lenient = self.parse_bool_literal("query_string lenient")?;
+                    lenient_given = true;
                 }
                 "max_determinized_states" => {
                     q.max_determinized_states =
@@ -4427,12 +4430,20 @@ impl<'de> QueryParser<'de> {
         if escape {
             q.query = escape_query_string(&q.query);
         }
+        // Searching all fields is lenient unless the request says otherwise.
+        if !lenient_given
+            && (q.default_field.as_deref().map_or(q.fields.is_empty(), is_all_fields_spec)
+                || q.fields.iter().any(|f| is_all_fields_spec(f)))
+        {
+            q.lenient = true;
+        }
         Ok(Query::QueryString(q))
     }
 
     fn parse_simple_query_string(&mut self, _depth: usize) -> QuorixResult<Query> {
         self.expect_byte(b'{', "simple_query_string object `{`")?;
         let mut q = SimpleQueryStringQuery::new("");
+        let mut lenient_given = false;
         let mut has_query = false;
         let mut first = true;
         loop {
@@ -4496,6 +4507,7 @@ impl<'de> QueryParser<'de> {
                 }
                 "lenient" => {
                     q.lenient = self.parse_bool_literal("simple_query_string lenient")?;
+                    lenient_given = true;
                 }
                 "minimum_should_match" => {
                     q.minimum_should_match = Some(self.parse_msm_value()?);
@@ -4518,8 +4530,17 @@ impl<'de> QueryParser<'de> {
         if !has_query {
             return Err(self.error_at_prev("simple_query_string requires a [query] field"));
         }
+        if !lenient_given && (q.fields.is_empty() || q.fields.iter().any(|f| is_all_fields_spec(f)))
+        {
+            q.lenient = true;
+        }
         Ok(Query::SimpleQueryString(q))
     }
+}
+
+/// Whether a field spec (`*`, `*^2`) names every field.
+fn is_all_fields_spec(spec: &str) -> bool {
+    spec.split('^').next() == Some("*")
 }
 
 fn parse_duration_or_f64(s: &str) -> Option<f64> {

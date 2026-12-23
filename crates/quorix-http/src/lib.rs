@@ -37,6 +37,8 @@ mod join_field;
 pub mod json_out;
 pub mod knn_handler;
 mod lucene_string;
+mod docvalue_wildcards;
+mod mapping_boost;
 mod mapping_limits;
 pub mod metrics_handler;
 pub mod ml_handler;
