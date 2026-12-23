@@ -358,6 +358,8 @@ const STORED: &[&str] = &[
     "index.analyze.max_token_count",
     "index.mapping.field_name_length.limit",
     "index.mapping.nested_objects.limit",
+    "index.append_only.enabled",
+    "index.bulk.adaptive_shard_selection.enabled",
     "index.mapping.nested_fields.limit",
     "index.query.max_nested_depth",
     "index.max_slices_per_scroll",
@@ -806,6 +808,16 @@ pub(crate) fn validate_new_index(
     mapping: &IndexMapping,
     settings: &quorix_common::IndexSettings,
 ) -> QuorixResult<()> {
+    if setting(&settings.extra, "bulk.adaptive_shard_selection.enabled")
+        .is_some_and(|value| value.trim() == "true")
+        && !crate::doc_checks::is_append_only(settings)
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "index [{name}] is not append-only index, bulk adaptive shard selection is enabled, which is not supported. Please disable bulk adaptive shard selection or set index to append-only index."
+            ),
+        });
+    }
     let partition = limit(&settings.extra, "routing_partition_size", 1);
     if partition != 1 && partition >= settings.routing_num_shards as usize {
         return Err(QuorixError::IllegalArgument {

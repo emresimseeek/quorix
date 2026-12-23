@@ -637,6 +637,13 @@ fn parse_action_with_parser<'de>(
                             10 => require_alias = Some(raw == "true"),
                             11 => op_type_create = raw == "create",
                             12 => {
+                                if raw.starts_with('[') {
+                                    return Err(quorix_common::QuorixError::IllegalArgument {
+                                        reason: format!(
+                                            "Malformed action/metadata line [{action_line}], expected a simple value for field [_source] but found [START_ARRAY]"
+                                        ),
+                                    });
+                                }
                                 source = std::str::from_utf8(&payload[before..after])
                                     .ok()
                                     .map(|text| Cow::Borrowed(text.trim()));

@@ -23,6 +23,8 @@ impl ReadParams {
     pub(crate) fn from_params(params: &BTreeMap<String, String>) -> QuorixResult<Self> {
         let version = match params.get("version") {
             None => None,
+            // -3 is the "any version" marker of OpenSearch.
+            Some(raw) if raw.trim() == "-3" => None,
             Some(raw) => Some(
                 raw.parse::<u64>()
                     .map_err(|_| QuorixError::IllegalArgument {
@@ -74,7 +76,7 @@ impl ReadParams {
 
 fn check_version_type(raw: Option<&str>) -> QuorixResult<()> {
     match raw {
-        None | Some("internal" | "external" | "external_gte") => Ok(()),
+        None | Some("internal" | "external" | "external_gt" | "external_gte") => Ok(()),
         Some(other) => Err(QuorixError::IllegalArgument {
             reason: format!("No version type match [{other}]"),
         }),
@@ -98,11 +100,26 @@ pub(crate) fn stored_field_names(params: &BTreeMap<String, String>) -> Option<Ve
     })
 }
 
-/// Whether the answer of a read that asked for `names` holds no `_source`.
-pub(crate) fn hides_source(names: &Option<Vec<String>>) -> bool {
-    names
-        .as_ref()
-        .is_some_and(|list| !list.iter().any(|name| name == "_source"))
+/// Whether the answer of a read that asked for `names` holds no `_source`: stored fields replace
+/// the source unless the request asks for the source itself.
+pub(crate) fn hides_source(names: &Option<Vec<String>>, source_asked: bool) -> bool {
+    !source_asked
+        && names
+            .as_ref()
+            .is_some_and(|list| !list.iter().any(|name| name == "_source"))
+}
+
+/// Whether the URL parameters ask for the `_source` in some way.
+pub(crate) fn source_param_given(params: &BTreeMap<String, String>) -> bool {
+    [
+        "_source",
+        "_source_includes",
+        "_source_excludes",
+        "_source_include",
+        "_source_exclude",
+    ]
+    .iter()
+    .any(|key| params.contains_key(*key))
 }
 
 /// The `fields` object of a read with `stored_fields`: the values of the stored fields among
@@ -305,10 +322,19 @@ fn parse_item(object: &serde_json::Map<String, Value>) -> QuorixResult<MgetItem>
             }
             "stored_fields" => item.stored_fields = Some(text_list(value)?),
             "version" => {
-                item.version =
-                    Some(value.as_u64().ok_or_else(|| QuorixError::IllegalArgument {
-                        reason: format!("Failed to parse [version] with value [{value}]"),
-                    })?);
+                let parsed = match value {
+                    Value::String(text) => text.trim().parse::<i64>().ok(),
+                    other => other.as_i64(),
+                };
+                item.version = match parsed {
+                    Some(-3) => None,
+                    Some(n) if n >= 0 => Some(n.unsigned_abs()),
+                    _ => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("Failed to parse [version] with value [{value}]"),
+                        });
+                    }
+                };
             }
             "version_type" => {
                 check_version_type(value.as_str())?;
@@ -423,6 +449,7 @@ pub(crate) fn execute_mget(
     let realtime = crate::core_handler::param_bool(params, "realtime", true)?;
     let refresh = crate::core_handler::param_bool(params, "refresh", false)?;
     let default_filter = source_filter_from_params(params, SourceFilter::All);
+    let url_source = source_param_given(params);
     let mut out = Vec::with_capacity(items.len() * 160 + 16);
     out.extend_from_slice(b"{\"docs\":[");
     for (i, item) in items.iter().enumerate() {
@@ -447,7 +474,9 @@ pub(crate) fn execute_mget(
             Ok(Some(snap)) => {
                 let filter = item.filter.as_ref().unwrap_or(&default_filter);
                 let projected =
-                    if hides_source(&item.stored_fields) || source_hidden(engine, &snap.index) {
+                    if hides_source(&item.stored_fields, item.filter.is_some() || url_source)
+                        || source_hidden(engine, &snap.index)
+                    {
                         None
                     } else {
                         match filter {
@@ -481,4 +510,33 @@ pub(crate) fn execute_mget(
     }
     out.extend_from_slice(b"]}");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Option<Vec<String>> {
+        Some(list.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    #[test]
+    fn stored_fields_replace_the_source_unless_it_is_asked_for() {
+        assert!(hides_source(&names(&["count"]), false));
+        assert!(!hides_source(&names(&["count"]), true));
+        assert!(!hides_source(&names(&["count", "_source"]), false));
+        assert!(!hides_source(&None, false));
+    }
+
+    #[test]
+    fn version_minus_three_means_any_version() {
+        let params: BTreeMap<String, String> = [("version".to_owned(), "-3".to_owned())]
+            .into_iter()
+            .collect();
+        assert_eq!(ReadParams::from_params(&params).unwrap().version, None);
+        let params: BTreeMap<String, String> = [("version".to_owned(), "7".to_owned())]
+            .into_iter()
+            .collect();
+        assert_eq!(ReadParams::from_params(&params).unwrap().version, Some(7));
+    }
 }

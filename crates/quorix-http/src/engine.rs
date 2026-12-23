@@ -607,7 +607,7 @@ impl WriteOptions {
         }
         let version_type = match self.version_type.as_deref() {
             None | Some("internal") => VersionType::Internal,
-            Some("external") => VersionType::External,
+            Some("external" | "external_gt") => VersionType::External,
             Some("external_gte") => VersionType::ExternalGte,
             Some(other) => {
                 return Err(QuorixError::IllegalArgument {
@@ -4250,9 +4250,11 @@ impl SingleNodeEngine {
         best
     }
 
+    /// The copy to write `name` to, created when the index does not exist. Called outside all
+    /// engine locks: another request may have created the index a moment ago.
     fn ensure_index(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
         if let Some(target) = self.resolve_write_alias_target(name)? {
-            return self.shard(&target);
+            return self.shard_to_write(&target);
         }
         if let Some(shard) = self
             .indices
@@ -4264,7 +4266,7 @@ impl SingleNodeEngine {
             return Ok(shard);
         }
         if self.exists_index(name) {
-            return self.shard(name);
+            return self.shard_to_write(name);
         }
         self.check_auto_create(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);
@@ -4279,7 +4281,7 @@ impl SingleNodeEngine {
             });
         }
         match self.create_index(name, b"") {
-            Ok(_) | Err(QuorixError::ResourceAlreadyExists { .. }) => self.shard(name),
+            Ok(_) | Err(QuorixError::ResourceAlreadyExists { .. }) => self.shard_to_write(name),
             Err(err) => Err(err),
         }
     }
@@ -6556,7 +6558,10 @@ impl SingleNodeEngine {
             Arc::clone(&state.metadata)
         };
         let mapping = shard.mapping_snapshot.load_full();
-        if crate::join_field::join_field(&mapping).is_some() {
+        // These indices answer to rules the sequential path checks per item.
+        if crate::join_field::join_field(&mapping).is_some()
+            || crate::doc_checks::is_append_only(&metadata.settings)
+        {
             return Ok(None);
         }
         let registry = shard
@@ -7465,6 +7470,9 @@ impl SingleNodeEngine {
         concurrency: ConcurrencyCheck,
         mode: WriteMode,
     ) -> QuorixResult<WriteStep> {
+        if matches!(mode, WriteMode::Primary { .. }) && !create_only {
+            crate::doc_checks::check_append_only(&state.metadata, "INDEX", id)?;
+        }
         // The term is read once per operation.
         let primary_term = match mode {
             WriteMode::Replicated { term, .. } => PrimaryTerm::new(term.max(1)),
@@ -7571,13 +7579,19 @@ impl SingleNodeEngine {
                     DwptFieldValue::Keyword(value.as_str()),
                 ));
             }
-            if let Some(routing) = routing {
-                fields.push((
-                    registry.get_or_assign(crate::join_field::ROUTING_FIELD),
-                    crate::join_field::ROUTING_FIELD,
-                    DwptFieldValue::Keyword(routing),
-                ));
-            }
+        }
+        if let Some(routing) = routing {
+            // Kept for every routed document: reads and hits show `_routing` after a refresh.
+            let fid = shard
+                .registry
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_assign(crate::join_field::ROUTING_FIELD);
+            fields.push((
+                fid,
+                crate::join_field::ROUTING_FIELD,
+                DwptFieldValue::Keyword(routing),
+            ));
         }
         if has_nested {
             let root_fid = shard
@@ -7818,6 +7832,7 @@ impl SingleNodeEngine {
         self.begin_primary_write(batch, &shard, opts)?;
         let mut state = Self::lock(&shard);
         self.check_write_allowed(&state.metadata)?;
+        crate::doc_checks::check_append_only(&state.metadata, "DELETE", Some(id))?;
         if state.metadata.settings.number_of_shards > 1
             && let Some(doc) = Self::read_locked(
                 &shard,
@@ -8008,6 +8023,7 @@ impl SingleNodeEngine {
         self.begin_primary_write(batch, &shard, opts)?;
         let mut guard = Self::lock(&shard);
         self.check_write_allowed(&guard.metadata)?;
+        crate::doc_checks::check_append_only(&guard.metadata, "UPDATE", Some(id))?;
         let state = &mut *guard;
 
         let unrestricted = SecurityContext::unrestricted();

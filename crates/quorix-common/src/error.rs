@@ -376,6 +376,11 @@ pub enum QuorixError {
         /// Validation failure description.
         reason: String,
     },
+    /// An item of a request breaks a rule of its index (`400`, `validation_exception`).
+    IndexRuleViolation {
+        /// Validation failure description.
+        reason: String,
+    },
     /// Index, template, or resource already exists (`400`, `resource_already_exists_exception`).
     ResourceAlreadyExists {
         /// Resource kind (e.g., `"index"`).
@@ -633,6 +638,7 @@ impl QuorixError {
             | Self::MapperParsing { .. }
             | Self::StrictDynamicMapping { .. }
             | Self::ActionRequestValidation { .. }
+            | Self::IndexRuleViolation { .. }
             | Self::ResourceAlreadyExists { .. }
             | Self::InvalidIndexName { .. }
             | Self::TaskCancelled { .. }
@@ -681,6 +687,7 @@ impl QuorixError {
             Self::MapperParsing { .. } => "mapper_parsing_exception",
             Self::StrictDynamicMapping { .. } => "strict_dynamic_mapping_exception",
             Self::ActionRequestValidation { .. } => "action_request_validation_exception",
+            Self::IndexRuleViolation { .. } => "validation_exception",
             Self::ResourceAlreadyExists { .. } => "resource_already_exists_exception",
             Self::InvalidIndexName { .. } => "invalid_index_name_exception",
             Self::Unauthorized { .. } | Self::Forbidden { .. } => "security_exception",
@@ -724,6 +731,7 @@ impl QuorixError {
             | Self::MapperParsing { reason, .. }
             | Self::StrictDynamicMapping { reason, .. }
             | Self::ActionRequestValidation { reason }
+            | Self::IndexRuleViolation { reason }
             | Self::ResourceAlreadyExists { reason, .. }
             | Self::InvalidIndexName { reason, .. }
             | Self::Unauthorized { reason }
@@ -880,6 +888,7 @@ impl QuorixError {
         match self {
             Self::IllegalArgument { .. }
             | Self::ActionRequestValidation { .. }
+            | Self::IndexRuleViolation { .. }
             | Self::Unauthorized { .. }
             | Self::Forbidden { .. }
             | Self::NotAcceptable { .. }

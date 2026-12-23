@@ -482,7 +482,9 @@ fn op_cluster_state(
             write_u64(&mut out, u64::from(meta.settings.number_of_replicas));
             out.extend_from_slice(b",\"uuid\":");
             write_json_str(&mut out, &meta.uuid.to_string());
-            out.extend_from_slice(b"}},\"mappings\":");
+            out.extend_from_slice(b"}},\"routing_num_shards\":");
+            write_u64(&mut out, u64::from(routing_num_shards(&meta.settings)));
+            out.extend_from_slice(b",\"mappings\":");
             let sec = &ctx.security_context;
             if engine.may_search(sec, name) {
                 let mapping = engine.visible_mapping(sec, meta);
@@ -513,6 +515,21 @@ fn op_cluster_state(
     }
     out.push(b'}');
     Ok(ok_json(StatusCode::OK, out))
+}
+
+/// The routing slots OpenSearch reports for an index: the configured
+/// `index.number_of_routing_shards`, else the default that leaves room to split up to 1024 shards.
+fn routing_num_shards(settings: &quorix_common::IndexSettings) -> u32 {
+    if let Some(configured) = settings
+        .extra
+        .get("index.number_of_routing_shards")
+        .and_then(|raw| raw.parse::<u32>().ok())
+    {
+        return configured;
+    }
+    let shards = settings.number_of_shards.max(1);
+    let log2_shards = 32 - (shards - 1).leading_zeros();
+    shards.saturating_mul(1u32 << 10u32.saturating_sub(log2_shards).max(1))
 }
 
 fn op_pending_tasks(info: &NodeHandshakeInfo) -> QuorixResult<Resp> {

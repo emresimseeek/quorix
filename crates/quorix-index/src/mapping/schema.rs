@@ -1069,6 +1069,17 @@ pub fn parse_put_mapping_delta(
     let raw: RawMappingBody = serde_json::from_slice(json)
         .map_err(|err| mapper_err(index_name, format!("failed to parse mapping JSON: {err}")))?;
 
+    if let Some(enabled) = raw.source.as_ref().and_then(|source| source.enabled)
+        && enabled != existing.source_enabled
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Mapper for [_source] conflicts with existing mapper:\n\tCannot update parameter [enabled] from [{}] to [{enabled}]",
+                existing.source_enabled
+            ),
+        });
+    }
+
     // A template with a known name replaces that one; the others are appended.
     let dynamic_templates = match raw.dynamic_templates {
         Some(raw_templates) => {

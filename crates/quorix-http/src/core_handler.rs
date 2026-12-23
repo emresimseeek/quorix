@@ -22,7 +22,9 @@ use quorix_index::{ConcurrencyCheck, VersionType};
 use quorix_query::{Query, RangeBound, RangeValue, TermValue};
 use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
 
-use crate::doc_reads::{ReadParams, hides_source, stored_field_names, stored_fields_json};
+use crate::doc_reads::{
+    ReadParams, hides_source, source_param_given, stored_field_names, stored_fields_json,
+};
 use crate::engine::{
     DocSnapshot, RefreshPolicy, SearchScope, SingleNodeEngine, UpdateRequest, WriteOptions,
     WriteOutcome, WriteResult,
@@ -366,6 +368,7 @@ impl<F> CoreHttpHandler<F> {
             user: Some(ctx.security_context.clone()),
             ..write_options(&ctx.query.extra, force_create)?
         };
+        crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
         if ctx.effective_body.trim_ascii().is_empty() {
             return Err(QuorixError::Parsing {
                 reason: "request body is required".to_owned(),
@@ -442,7 +445,7 @@ impl<F> CoreHttpHandler<F> {
             Some(snap) => {
                 let filter = source_filter_from_params(params, SourceFilter::All);
                 let stored = stored_field_names(params);
-                let projected = if hides_source(&stored)
+                let projected = if hides_source(&stored, source_param_given(params))
                     || crate::doc_reads::source_hidden(&engine2, &snap.index)
                 {
                     None
@@ -532,6 +535,7 @@ impl<F> CoreHttpHandler<F> {
         let index = required_param(ctx, "index")?;
         let id = required_param(ctx, "id")?;
         let opts = write_options(&ctx.query.extra, false)?;
+        crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
         let (request, body_filter) = parse_update_body(&ctx.effective_body)?;
         let mut request = request;
         request.retry_on_conflict = param_num(&ctx.query.extra, "retry_on_conflict")?.unwrap_or(0);
@@ -3016,7 +3020,7 @@ fn bulk_item_concurrency(item: &OwnedBulkItem) -> QuorixResult<ConcurrencyCheck>
     }
     let version_type = match item.version_type.as_deref() {
         None | Some("internal") => VersionType::Internal,
-        Some("external") => VersionType::External,
+        Some("external" | "external_gt") => VersionType::External,
         Some("external_gte") => VersionType::ExternalGte,
         Some(other) => {
             return Err(QuorixError::IllegalArgument {
@@ -3144,7 +3148,6 @@ fn with_shard_answers(
     (out, failed)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The `get` object of an `update` item that asked for the source back.
 fn update_get_json(seq_no: i64, primary_term: u64, source: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(source.len() + 64);
@@ -3262,6 +3265,15 @@ fn execute_bulk(
             reason: "Validation Failed: 1: no requests added;".to_owned(),
         });
     }
+
+    crate::doc_checks::validate_bulk_items(items.iter().map(|item| {
+        (
+            item.parse_error.is_some(),
+            matches!(item.op, BulkOp::Update | BulkOp::Delete),
+            item.index.as_deref().or(default_index),
+            item.id.as_deref(),
+        )
+    }))?;
 
     let mut permissions = BulkPermissions::new(engine, sec);
     let denied: Vec<Option<QuorixError>> = items

@@ -112,7 +112,7 @@ pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
             },
             |node| node.roles.clone(),
         );
-        Arc::new(TaskRegistry::new(name, node_id(), roles))
+        Arc::new(TaskRegistry::new(node_id(), name, roles))
     })
 }
 
@@ -496,6 +496,7 @@ struct Plan {
     dest: Option<Dest>,
     pipeline: Option<String>,
     wait_for_completion: bool,
+    wait_for_active_shards: Option<String>,
 }
 
 fn illegal(reason: impl Into<String>) -> QuorixError {
@@ -718,6 +719,7 @@ struct Common {
     requests_per_second: f64,
     url_max_docs: Option<i64>,
     wait_for_completion: bool,
+    wait_for_active_shards: Option<String>,
 }
 
 fn parse_common(params: &BTreeMap<String, String>) -> QuorixResult<Common> {
@@ -745,6 +747,7 @@ fn parse_common(params: &BTreeMap<String, String>) -> QuorixResult<Common> {
         },
         url_max_docs,
         wait_for_completion: param_bool(params, "wait_for_completion", true)?,
+        wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
     })
 }
 
@@ -865,6 +868,7 @@ fn parse_by_query(
         dest: None,
         pipeline: params.get("pipeline").cloned(),
         wait_for_completion: common.wait_for_completion,
+        wait_for_active_shards: common.wait_for_active_shards.clone(),
     })
 }
 
@@ -911,6 +915,111 @@ fn check_remote(remote: &Value) -> QuorixResult<()> {
     )))
 }
 
+/// Keys of the `source` object that are not part of a search body.
+const REINDEX_SOURCE_KEYS: &[&str] = &["index", "remote", "type"];
+
+/// Keys a search body knows.
+const SEARCH_BODY_KEYS: &[&str] = &[
+    "from",
+    "size",
+    "timeout",
+    "terminate_after",
+    "query",
+    "post_filter",
+    "min_score",
+    "version",
+    "seq_no_primary_term",
+    "explain",
+    "_source",
+    "stored_fields",
+    "docvalue_fields",
+    "fields",
+    "script_fields",
+    "derived",
+    "script",
+    "ignore_failure",
+    "sort",
+    "track_scores",
+    "include_named_queries_score",
+    "track_total_hits",
+    "indices_boost",
+    "aggregations",
+    "aggs",
+    "highlight",
+    "suggest",
+    "rescore",
+    "stats",
+    "ext",
+    "profile",
+    "search_after",
+    "collapse",
+    "slice",
+    "pit",
+    "search_pipeline",
+    "verbose_pipeline",
+];
+
+/// Fields of `dest`.
+const REINDEX_DEST_KEYS: &[&str] = &[
+    "index",
+    "type",
+    "routing",
+    "op_type",
+    "pipeline",
+    "version_type",
+];
+
+/// The checks the object parsers of OpenSearch make on `source` and `dest` before anything else.
+fn check_reindex_fields(
+    source: &Map<String, Value>,
+    dest: &Map<String, Value>,
+) -> QuorixResult<()> {
+    for (key, value) in source {
+        if REINDEX_SOURCE_KEYS.contains(&key.as_str()) || SEARCH_BODY_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let token = match value {
+            Value::Object(_) => "START_OBJECT",
+            Value::Array(_) => "START_ARRAY",
+            Value::String(_) => "VALUE_STRING",
+            Value::Number(_) => "VALUE_NUMBER",
+            Value::Bool(_) => "VALUE_BOOLEAN",
+            Value::Null => "VALUE_NULL",
+        };
+        return Err(QuorixError::Parsing {
+            reason: format!("Unknown key for a {token} in [{key}]."),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    if let Some(Value::String(text)) = source.get("size")
+        && text.trim().parse::<i64>().is_err()
+    {
+        return Err(QuorixError::Parsing {
+            reason: "[size] failed to parse".to_owned(),
+            line: None,
+            col: None,
+            caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                "number_format_exception",
+                format!("For input string: \"{text}\""),
+            ))),
+        });
+    }
+    if let Some(key) = dest
+        .keys()
+        .find(|key| !REINDEX_DEST_KEYS.contains(&key.as_str()))
+    {
+        return Err(QuorixError::Parsing {
+            reason: format!("[dest] unknown field [{key}]"),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    Ok(())
+}
+
 fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Plan> {
     let params = &ctx.query.extra;
     if params.contains_key("pipeline") {
@@ -936,7 +1045,7 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
             .cloned()
             .ok_or_else(|| illegal("[dest] must be an object"))?;
     }
-    for key in ["max_docs", "size"] {
+    for key in ["size", "max_docs"] {
         if let Some(value) = root.remove(key) {
             let n = value
                 .as_f64()
@@ -961,6 +1070,7 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         });
     }
 
+    check_reindex_fields(&source, &dest_body)?;
     let indices = match source.remove("index") {
         Some(value) => string_list(&value, "index")?,
         None => Vec::new(),
@@ -1115,6 +1225,7 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         dest: Some(dest),
         pipeline: None,
         wait_for_completion: common.wait_for_completion,
+        wait_for_active_shards: common.wait_for_active_shards.clone(),
     })
 }
 
@@ -1136,6 +1247,7 @@ struct SourceDoc {
     index: String,
     id: String,
     source: Option<Vec<u8>>,
+    routing: Option<String>,
     version: Option<u64>,
     seq_no: Option<i64>,
     primary_term: Option<u64>,
@@ -1277,6 +1389,12 @@ fn fetch_page(
             } else {
                 hit.source.as_ref().map(|b| b.to_vec())
             },
+            routing: view
+                .scope
+                .snapshot
+                .segments
+                .get(hit.segment_index)
+                .and_then(|seg| crate::join_field::routing_of(seg.as_ref(), hit.doc_id, &view.sec)),
             version: entry.as_ref().map(|e| e.version),
             seq_no: entry.as_ref().map(|e| e.seq_no.as_i64()),
             primary_term: entry.as_ref().map(|e| e.primary_term.as_u64()),
@@ -1413,7 +1531,9 @@ impl Writer<'_> {
         let opts = WriteOptions {
             if_seq_no: doc.seq_no,
             if_primary_term: doc.seq_no.and(doc.primary_term),
+            routing: doc.routing.clone(),
             refresh: RefreshPolicy::None,
+            wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
             user: Some(self.sec.clone()),
             ..Default::default()
         };
@@ -1438,7 +1558,7 @@ impl Writer<'_> {
                 version: doc
                     .version
                     .map_or(-1, |v| i64::try_from(v).unwrap_or(i64::MAX)),
-                routing: None,
+                routing: doc.routing.as_deref(),
                 source_json: &source,
             })?;
             if mutation.index.is_some() {
@@ -1465,7 +1585,9 @@ impl Writer<'_> {
         batch.requests += 1;
         if delete {
             let opts = WriteOptions {
+                routing: doc.routing.clone(),
                 refresh: RefreshPolicy::None,
+                wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
                 user: Some(self.sec.clone()),
                 ..Default::default()
             };
@@ -1478,8 +1600,10 @@ impl Writer<'_> {
         let opts = WriteOptions {
             if_seq_no: doc.seq_no,
             if_primary_term: doc.seq_no.and(doc.primary_term),
+            routing: doc.routing.clone(),
             pipeline: self.plan.pipeline.clone(),
             refresh: RefreshPolicy::None,
+            wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
             user: Some(self.sec.clone()),
             ..Default::default()
         };
@@ -1509,7 +1633,8 @@ impl Writer<'_> {
         let mut version: Option<i64> = external.then(|| doc.version.unwrap_or(1) as i64);
         let mut routing = match &dest.routing {
             RoutingSpec::Set(value) => Some(value.clone()),
-            _ => None,
+            RoutingSpec::Discard => None,
+            RoutingSpec::Unset | RoutingSpec::Keep => doc.routing.clone(),
         };
         let mut delete = false;
         if let Some(mutator) = self.mutator.as_mut() {
@@ -1517,7 +1642,7 @@ impl Writer<'_> {
                 index: &doc.index,
                 id: &doc.id,
                 version: version.unwrap_or(-1),
-                routing: None,
+                routing: routing.as_deref(),
                 source_json: &source,
             })?;
             if let Some(new_index) = mutation.index {
@@ -1554,6 +1679,7 @@ impl Writer<'_> {
                 version: version.and_then(|v| u64::try_from(v).ok()),
                 routing,
                 refresh: RefreshPolicy::None,
+                wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
                 user: Some(self.sec.clone()),
                 ..Default::default()
             };
@@ -1571,6 +1697,7 @@ impl Writer<'_> {
             routing,
             pipeline: dest.pipeline.clone(),
             refresh: RefreshPolicy::None,
+            wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
             user: Some(self.sec.clone()),
             ..Default::default()
         };
