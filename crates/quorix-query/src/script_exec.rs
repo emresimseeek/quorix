@@ -492,6 +492,8 @@ struct BridgeFieldEntry<'a> {
     keyword_prefix: Option<String>,
     reader: ScopedDocValues<'a>,
     cache: CachedFieldValues,
+    /// Derived fields are known to scripts but read as having no value.
+    no_values: bool,
 }
 
 /// Fail-closed `DocValuesProvider` bridge over a `SegmentReader` + `&SecurityContext`.
@@ -546,6 +548,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
                 keyword_prefix,
                 reader,
                 cache: CachedFieldValues::default(),
+                no_values: segment.is_derived_field(field_id),
             });
         }
         Self {
@@ -594,6 +597,9 @@ impl<'a> SegmentDocValuesBridge<'a> {
         self.current_doc_live = true;
         for f in &mut self.fields {
             f.cache.clear();
+            if f.no_values {
+                continue;
+            }
             if f.kind == DocValuesFieldKind::GeoPoint {
                 let base_doc = doc_id & !(1024_u32 - 1);
                 let rel = (doc_id - base_doc) as usize;

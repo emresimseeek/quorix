@@ -543,6 +543,10 @@ impl SegmentReader for DerivedOverlaySegment {
         self.inner.fetch_stored_sources(doc_ids, sec)
     }
 
+    fn is_derived_field(&self, field_id: FieldId) -> bool {
+        field_id.as_u32() >= FIELD_ID_OFFSET
+    }
+
     fn field_info(&self, field_id: FieldId, sec: &SecurityContext) -> Option<&FieldInfoEntry> {
         match self.route(field_id) {
             Some((overlay, id)) => overlay.field_info(id, sec),

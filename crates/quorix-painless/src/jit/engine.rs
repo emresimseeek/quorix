@@ -341,8 +341,20 @@ pub(super) fn execute_compiled<'a>(
         let err = ctx
             .take_error()
             .unwrap_or_else(|| script_error_from_status(status));
-        Err(err)
+        Err(surface_thrown(err, runtime.pending_thrown.take(), arena))
     }
+}
+
+/// An uncaught `throw new X(msg)` leaves the script with the class and message of `X`, as in the
+/// interpreter.
+fn surface_thrown(err: ScriptError, thrown: Option<DefValue>, arena: &ScriptArena) -> ScriptError {
+    if !matches!(err, ScriptError::UserThrown) {
+        return err;
+    }
+    thrown
+        .and_then(|value| super::runtime::thrown_exception(arena, value))
+        .and_then(|(kind, message)| ScriptError::from_thrown(&kind, message))
+        .unwrap_or(err)
 }
 
 /// Tier-1 engine backed by sealed RX `CodeSlab` memory with global ceiling

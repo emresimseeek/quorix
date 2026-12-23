@@ -90,6 +90,8 @@ pub enum ScriptError {
     IllegalStateMessage(String),
     /// A write to an unmodifiable collection (Java `UnsupportedOperationException`).
     UnsupportedOperation,
+    /// An uncaught `throw new Exception(msg)`.
+    GenericException(String),
     /// A bounded stdlib stream exceeded its configured step or element budget.
     StreamLimitExceeded {
         /// `"steps"` or `"elements"`.
@@ -128,6 +130,7 @@ impl ScriptError {
             Self::IllegalStateMessage(_) => ERR_ILLEGAL_STATE_MESSAGE,
             Self::StreamLimitExceeded { .. } => ERR_STREAM_LIMIT_EXCEEDED,
             Self::UnsupportedOperation => ERR_UNSUPPORTED_OPERATION,
+            Self::GenericException(_) => ERR_USER_THROWN,
         }
     }
 
@@ -153,6 +156,7 @@ impl ScriptError {
             Self::IllegalStateMessage(_) => "illegal state",
             Self::StreamLimitExceeded { .. } => "stream limit exceeded",
             Self::UnsupportedOperation => "unsupported operation",
+            Self::GenericException(_) => "exception",
         }
     }
 
@@ -171,7 +175,8 @@ impl ScriptError {
             Self::RegexLimitExceeded => "regex backtracking limit exceeded".to_owned(),
             Self::NumberFormat(message)
             | Self::IllegalArgumentMessage(message)
-            | Self::IllegalStateMessage(message) => message.clone(),
+            | Self::IllegalStateMessage(message)
+            | Self::GenericException(message) => message.clone(),
             Self::StreamLimitExceeded { kind, limit } => {
                 format!("bounded stream exceeded its {kind} budget of {limit}")
             }
@@ -195,6 +200,7 @@ impl ScriptError {
             Self::IllegalArgument | Self::IllegalArgumentMessage(_) => "illegal_argument_exception",
             Self::StreamLimitExceeded { .. } => "circuit_breaking_exception",
             Self::UnsupportedOperation => "unsupported_operation_exception",
+            Self::GenericException(_) => "exception",
             _ => "illegal_state_exception",
         }
     }
@@ -213,6 +219,18 @@ impl ScriptError {
             Self::UnsupportedOperation => ("unsupported_operation_exception", String::new()),
             other => (other.cause_type(), other.to_string()),
         }
+    }
+
+    /// The error an uncaught `throw new <kind>(message)` leaves the script with; `None` for a
+    /// class the allowlist does not know.
+    #[must_use]
+    pub fn from_thrown(kind: &str, message: String) -> Option<Self> {
+        Some(match kind {
+            "IllegalArgumentException" => Self::IllegalArgumentMessage(message),
+            "IllegalStateException" => Self::IllegalStateMessage(message),
+            "Exception" => Self::GenericException(message),
+            _ => return None,
+        })
     }
 
     /// Builds an OpenSearch-compatible `script_exception` envelope (HTTP 400).
@@ -245,7 +263,8 @@ impl fmt::Display for ScriptError {
             Self::Compile(err) => write!(f, "{err}"),
             Self::NumberFormat(message)
             | Self::IllegalArgumentMessage(message)
-            | Self::IllegalStateMessage(message) => f.write_str(message),
+            | Self::IllegalStateMessage(message)
+            | Self::GenericException(message) => f.write_str(message),
             Self::StreamLimitExceeded { kind, limit } => {
                 write!(f, "bounded stream exceeded its {kind} budget of {limit}")
             }
@@ -352,5 +371,18 @@ mod tests {
             "stack_overflow_error"
         );
         assert_eq!(ScriptError::FuelExhausted.java_cause().0, "painless_error");
+    }
+
+    #[test]
+    fn thrown_classes_map_to_their_java_cause() {
+        for (kind, expected) in [
+            ("IllegalArgumentException", "illegal_argument_exception"),
+            ("IllegalStateException", "illegal_state_exception"),
+            ("Exception", "exception"),
+        ] {
+            let err = ScriptError::from_thrown(kind, "m".to_owned()).expect(kind);
+            assert_eq!(err.java_cause(), (expected, "m".to_owned()));
+        }
+        assert!(ScriptError::from_thrown("Other", String::new()).is_none());
     }
 }
