@@ -7164,7 +7164,26 @@ impl SingleNodeEngine {
                 } else {
                     eff_bytes.as_slice()
                 };
-                self.begin_primary_write(batch, &target_shard, opts)?;
+                if let Err(err) = self.begin_primary_write(batch, &target_shard, opts) {
+                    // The pipeline sent the document to an index that another node leads; the
+                    // pipeline is not run again there.
+                    if eff_index != *name
+                        && crate::remote_write::not_executed(&err)
+                        && let Some(writer) = self.remote_writer.get()
+                    {
+                        let remote_opts = WriteOptions {
+                            pipeline: Some("_none".to_owned()),
+                            ..opts.clone()
+                        };
+                        return writer.write(&crate::remote_write::RemoteWrite {
+                            index: &eff_index,
+                            id: eff_id.as_deref(),
+                            source: Some(write_bytes),
+                            opts: &remote_opts,
+                        });
+                    }
+                    return Err(err);
+                }
                 let (mut guard, outcome) = self.write_releasing_for_mapping(
                     &target_shard,
                     true,
