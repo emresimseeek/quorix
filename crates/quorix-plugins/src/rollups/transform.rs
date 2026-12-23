@@ -345,7 +345,7 @@ impl TransformJob {
             creator: SecurityContext::unrestricted(),
             seq_no: 0,
             primary_term: 1,
-            started: false,
+            started: true,
             last_updated_time_ms: 0,
         }
     }
@@ -457,6 +457,7 @@ impl TransformJob {
         let schedule_interval_ms = obj
             .get("schedule_interval_ms")
             .and_then(parse_interval_ms_value)
+            .or_else(|| obj.get("schedule").and_then(parse_interval_ms_value))
             .or_else(|| parse_interval_ms(&schedule))
             .ok_or_else(|| format!("invalid transform schedule `{schedule}`"))?;
         let page_size = obj
@@ -505,7 +506,7 @@ impl TransformJob {
             creator: creator.clone(),
             seq_no: 0,
             primary_term: 1,
-            started: obj.get_bool("started").unwrap_or(false),
+            started: obj.get_bool("started").unwrap_or(enabled),
             last_updated_time_ms: now_ms,
         };
         job.validate()?;
@@ -518,7 +519,7 @@ impl TransformJob {
         let mut obj = JsonValue::object();
         obj.insert("enabled", JsonValue::Bool(self.enabled));
         obj.insert("continuous", JsonValue::Bool(self.continuous));
-        obj.insert("schedule", JsonValue::string(&self.schedule));
+        obj.insert("schedule", super::rollup::schedule_json(&self.schedule));
         obj.insert(
             "schedule_interval_ms",
             JsonValue::u64(self.schedule_interval_ms),
@@ -769,6 +770,8 @@ pub struct TransformCheckpoint {
     pub source_docs_seen: u64,
     /// Number of completed full cycles.
     pub cycles_completed: u64,
+    /// Why the last run failed; cleared by the next successful run.
+    pub failure_reason: Option<String>,
 }
 
 impl TransformCheckpoint {
@@ -799,6 +802,12 @@ impl TransformCheckpoint {
         );
         obj.insert("source_docs_seen", JsonValue::u64(self.source_docs_seen));
         obj.insert("cycles_completed", JsonValue::u64(self.cycles_completed));
+        obj.insert(
+            "failure_reason",
+            self.failure_reason
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
+        );
         obj
     }
 
@@ -819,6 +828,7 @@ impl TransformCheckpoint {
             last_bucket_key: value.get_str("last_bucket_key").map(str::to_owned),
             source_docs_seen: value.get_u64("source_docs_seen").unwrap_or(0),
             cycles_completed: value.get_u64("cycles_completed").unwrap_or(0),
+            failure_reason: value.get_str("failure_reason").map(str::to_owned),
         }
     }
 }
@@ -922,6 +932,7 @@ impl TransformRunReport {
 
 /// Outcome of a fenced transform page execution attempt.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TransformPageOutcome {
     /// Page fenced and completed.
     Executed(TransformPageReport),
@@ -935,6 +946,7 @@ pub enum TransformPageOutcome {
 
 /// Outcome of a fenced full transform run.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TransformRunOutcome {
     /// Run fenced and completed.
     Executed(TransformRunReport),
@@ -1304,6 +1316,7 @@ impl TransformEngine {
             });
         };
         job.started = true;
+        job.enabled = true;
         Ok(job.clone())
     }
 
@@ -1342,6 +1355,20 @@ impl TransformEngine {
         state.checkpoints.get(transform_id).cloned()
     }
 
+    /// Records that a run of `transform_id` failed, so it is tried again after its interval.
+    pub fn record_failure(&self, transform_id: &str, now_ms: u64, reason: &str) {
+        let mut state = self.lock_state();
+        let mut checkpoint = state
+            .checkpoints
+            .get(transform_id)
+            .cloned()
+            .unwrap_or_default();
+        checkpoint.transform_id = transform_id.to_owned();
+        checkpoint.last_run_ms = now_ms;
+        checkpoint.failure_reason = Some(reason.to_owned());
+        self.save_checkpoint(&mut state, transform_id, checkpoint);
+    }
+
     /// Persists a checkpoint externally (useful for restart/recovery tests).
     pub fn import_checkpoint(&self, checkpoint: TransformCheckpoint) {
         let mut state = self.lock_state();
@@ -1374,7 +1401,11 @@ impl TransformEngine {
     pub fn explain_json(&self, transform_id: &str) -> Option<JsonValue> {
         let job = self.get_job(transform_id)?;
         let checkpoint = self.checkpoint_of(transform_id).unwrap_or_default();
-        let status = if !job.enabled {
+        let status = if !job.continuous && checkpoint.cycles_completed > 0 {
+            "finished"
+        } else if checkpoint.failure_reason.is_some() && job.started {
+            "failed"
+        } else if !job.enabled {
             "disabled"
         } else if job.started {
             "started"
@@ -1404,6 +1435,9 @@ impl TransformEngine {
         metadata.insert("enabled", JsonValue::Bool(job.enabled));
         metadata.insert("started", JsonValue::Bool(job.started));
         metadata.insert("continuous", JsonValue::Bool(job.continuous));
+        if let Some(reason) = &checkpoint.failure_reason {
+            metadata.insert("failure_reason", JsonValue::string(reason));
+        }
         metadata.insert("checkpoint", checkpoint.to_json());
         metadata.insert("stats", stats.clone());
         let mut inner_meta = JsonValue::object();
@@ -1621,6 +1655,7 @@ impl TransformEngine {
             .buckets_processed
             .saturating_add(page_slice.len() as u64);
         checkpoint.last_run_ms = now;
+        checkpoint.failure_reason = None;
         checkpoint.source_docs_seen = source_docs_seen;
         let has_more = end < buckets.len();
         if let Some(last) = page_slice.last() {
