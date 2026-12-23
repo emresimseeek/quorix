@@ -14,6 +14,8 @@ mod cat_cluster;
 mod cat_columns;
 mod host_stats;
 mod node_aggregations;
+mod stats_counters;
+mod stats_model;
 pub mod cat_list;
 pub mod cat_list_handler;
 pub mod cluster_alloc_handler;

@@ -8,6 +8,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The `stats` groups a search body names. Only a body that has the key is parsed.
+pub(crate) fn search_stats_groups(body: &[u8]) -> Vec<String> {
+    if !body.windows(7).any(|w| w == b"\"stats\"") {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    match map.get("stats") {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .take(64)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Upper bound of the distinct `stats` groups one shard keeps.
 const MAX_GROUPS: usize = 1_000;
 /// Upper bound of the fields one shard remembers as loaded into field data.

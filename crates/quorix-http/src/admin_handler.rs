@@ -21,7 +21,7 @@ use quorix_common::{
 use quorix_index::render_mapping_json;
 
 use crate::core_handler::{CoreHttpHandler, NotImplementedHandler};
-use crate::engine::{ClusterSettings, IndexStats, NodeStats, SingleNodeEngine};
+use crate::engine::{ClusterSettings, NodeStats, SingleNodeEngine};
 use crate::handshake::{NodeHandshakeInfo, OPENSEARCH_BUILD_TYPE, OPENSEARCH_COMPAT_VERSION};
 use crate::json_out::{
     write_arena_value, write_bool, write_i64, write_json_str, write_key, write_u64,
@@ -757,80 +757,6 @@ fn parse_metric_filter(raw: Option<&str>) -> Option<BTreeSet<String>> {
     }
 }
 
-fn want_metric(filter: Option<&BTreeSet<String>>, name: &str) -> bool {
-    filter.is_none_or(|f| f.contains(name))
-}
-
-fn write_index_stats_body(
-    out: &mut Vec<u8>,
-    stats: &IndexStats,
-    metrics: Option<&BTreeSet<String>>,
-) {
-    out.push(b'{');
-    let mut first = true;
-    let mut sep = |out: &mut Vec<u8>, key: &str| {
-        if !first {
-            out.push(b',');
-        }
-        first = false;
-        write_key(out, key);
-    };
-
-    if want_metric(metrics, "docs") {
-        sep(out, "docs");
-        out.extend_from_slice(b"{\"count\":");
-        write_u64(out, stats.docs_count);
-        out.extend_from_slice(b",\"deleted\":");
-        write_u64(out, stats.docs_deleted);
-        out.push(b'}');
-    }
-    if want_metric(metrics, "store") {
-        sep(out, "store");
-        out.extend_from_slice(b"{\"size_in_bytes\":");
-        write_u64(out, stats.store_size_bytes);
-        out.extend_from_slice(b",\"reserved_in_bytes\":0}");
-    }
-    if want_metric(metrics, "indexing") {
-        sep(out, "indexing");
-        out.extend_from_slice(b"{\"index_total\":");
-        write_u64(out, stats.indexing_index_total);
-        out.extend_from_slice(
-            b",\"index_time_in_millis\":0,\"index_current\":0,\"index_failed\":0,\"delete_total\":",
-        );
-        write_u64(out, stats.indexing_delete_total);
-        out.extend_from_slice(b",\"delete_time_in_millis\":0,\"delete_current\":0,\"noop_update_total\":0,\"is_throttled\":false,\"throttle_time_in_millis\":0}");
-    }
-    if want_metric(metrics, "search") {
-        sep(out, "search");
-        out.extend_from_slice(b"{\"open_contexts\":0,\"query_total\":");
-        write_u64(out, stats.search_query_total);
-        out.extend_from_slice(b",\"query_time_in_millis\":0,\"query_current\":0,\"fetch_total\":");
-        write_u64(out, stats.search_query_total);
-        out.extend_from_slice(b",\"fetch_time_in_millis\":0,\"fetch_current\":0,\"scroll_total\":0,\"scroll_time_in_millis\":0,\"scroll_current\":0,\"suggest_total\":0,\"suggest_time_in_millis\":0,\"suggest_current\":0}");
-    }
-    if want_metric(metrics, "refresh") {
-        sep(out, "refresh");
-        out.extend_from_slice(b"{\"total\":");
-        write_u64(out, stats.refresh_total);
-        out.extend_from_slice(b",\"total_time_in_millis\":0,\"external_total\":");
-        write_u64(out, stats.refresh_total);
-        out.extend_from_slice(b",\"external_total_time_in_millis\":0,\"listeners\":0}");
-    }
-    if want_metric(metrics, "flush") {
-        sep(out, "flush");
-        out.extend_from_slice(b"{\"total\":");
-        write_u64(out, stats.flush_total);
-        out.extend_from_slice(b",\"periodic\":0,\"total_time_in_millis\":0}");
-    }
-    if want_metric(metrics, "segments") {
-        sep(out, "segments");
-        out.extend_from_slice(b"{\"count\":");
-        write_u64(out, stats.segments_count);
-        out.extend_from_slice(b",\"memory_in_bytes\":0,\"terms_memory_in_bytes\":0,\"stored_fields_memory_in_bytes\":0,\"term_vectors_memory_in_bytes\":0,\"norms_memory_in_bytes\":0,\"points_memory_in_bytes\":0,\"doc_values_memory_in_bytes\":0,\"index_writer_memory_in_bytes\":0,\"version_map_memory_in_bytes\":0,\"fixed_bit_set_memory_in_bytes\":0,\"max_unsafe_auto_id_timestamp\":-1}");
-    }
-    out.push(b'}');
-}
-
 fn write_remote_store_stats_json(out: &mut Vec<u8>, stats: &quorix_cluster::RemoteStoreStats) {
     out.push(b'{');
     write_key(out, "segments_uploaded");
@@ -859,27 +785,71 @@ fn write_remote_store_stats_json(out: &mut Vec<u8>, stats: &quorix_cluster::Remo
     out.push(b'}');
 }
 
-fn aggregate_stats(items: &[(String, String, IndexStats)]) -> IndexStats {
-    let mut total = IndexStats {
-        max_seq_no: -1,
-        local_checkpoint: -1,
-        ..IndexStats::default()
-    };
-    for (_, _, s) in items {
-        total.docs_count += s.docs_count;
-        total.docs_deleted += s.docs_deleted;
-        total.pending_docs += s.pending_docs;
-        total.segments_count += s.segments_count;
-        total.store_size_bytes += s.store_size_bytes;
-        total.indexing_index_total += s.indexing_index_total;
-        total.indexing_delete_total += s.indexing_delete_total;
-        total.search_query_total += s.search_query_total;
-        total.refresh_total += s.refresh_total;
-        total.flush_total += s.flush_total;
-        total.max_seq_no = total.max_seq_no.max(s.max_seq_no);
-        total.local_checkpoint = total.local_checkpoint.max(s.local_checkpoint);
+/// A stable commit id for the shard level report.
+fn commit_id_of(name: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for b in name.bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    total
+    format!("{hash:016x}{:06x}", name.len())
+}
+
+/// The metrics a `_stats` path may name.
+const INDEX_METRICS: [&str; 18] = [
+    "_all", "store", "indexing", "get", "search", "merge", "flush", "refresh", "query_cache",
+    "fielddata", "docs", "warmer", "completion", "segments", "translog", "suggest",
+    "request_cache", "recovery",
+];
+
+/// Metric list and report options of an indices stats request.
+fn indices_stats_options(
+    ctx: &HttpRequestContext,
+) -> QuorixResult<(Option<BTreeSet<String>>, crate::stats_model::StatsOptions)> {
+    let raw = ctx.matched.param("metric");
+    let given: Vec<&str> = raw
+        .map(|r| r.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+        .unwrap_or_default();
+    if let Some(err) = crate::stats_model::unrecognized_metrics(
+        &ctx.uri.path().replace("%2C", ","),
+        &given,
+        &INDEX_METRICS,
+    ) {
+        return Err(err);
+    }
+    let metrics: Option<BTreeSet<String>> = if given.is_empty() || given.contains(&"_all") {
+        None
+    } else {
+        let mut set: BTreeSet<String> = given.iter().map(|m| (*m).to_owned()).collect();
+        if set.contains("suggest") {
+            set.insert("search".to_owned());
+        }
+        Some(set)
+    };
+    let list = |name: &str| -> Vec<String> {
+        ctx.query
+            .extra
+            .get(name)
+            .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let fields = list("fields");
+    let mut fielddata_fields = list("fielddata_fields");
+    fielddata_fields.extend(fields.iter().cloned());
+    let mut completion_fields = list("completion_fields");
+    completion_fields.extend(fields);
+    let opts = crate::stats_model::StatsOptions {
+        human: ctx.query.human,
+        metrics: metrics.clone(),
+        fielddata_fields,
+        completion_fields,
+        groups: list("groups"),
+        include_file_sizes: param_bool(&ctx.query.extra, "include_segment_file_sizes", false)?,
+    };
+    Ok((metrics, opts))
+}
+
+fn want_metric(filter: Option<&BTreeSet<String>>, name: &str) -> bool {
+    filter.is_none_or(|f| f.contains(name))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1340,25 +1310,54 @@ impl<F> AdminHttpHandler<F> {
     }
 
     async fn op_indices_stats(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+        use crate::stats_model::{Json, Obj, StatsData};
         let expr = ctx.matched.param("index").map(str::to_owned);
-        let metrics = parse_metric_filter(ctx.matched.param("metric"));
+        let (metrics, opts) = indices_stats_options(ctx)?;
+        let level = ctx
+            .query
+            .extra
+            .get("level")
+            .map_or("indices", String::as_str)
+            .to_owned();
+        if !matches!(level.as_str(), "cluster" | "indices" | "shards") {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "level parameter must be one of [cluster] or [indices] or [shards] but was [{level}]"
+                ),
+            });
+        }
+        let forbid_closed = param_bool(&ctx.query.extra, "forbid_closed_indices", true)?;
+        let include_unloaded = param_bool(&ctx.query.extra, "include_unloaded_segments", false)?;
+        let with_fields = !opts.fielddata_fields.is_empty() || !opts.completion_fields.is_empty();
+        let wildcards = ctx
+            .query
+            .extra
+            .get("expand_wildcards")
+            .map_or_else(|| "open".to_owned(), Clone::clone);
         let engine = Arc::clone(&self.engine);
         let items = blocking(move || {
             let targets = engine.resolve_indices(expr.as_deref(), false, true)?;
             let mut out = Vec::with_capacity(targets.len());
             for name in targets {
                 let meta = engine.get_index_metadata(&name)?;
-                let stats = match engine.index_stats(&name) {
-                    Ok(stats) => stats,
+                let closed = crate::indices_ops::is_index_closed(&meta);
+                if closed && (forbid_closed || !wildcards.contains("closed")) && !wildcards.contains("all") {
+                    continue;
+                }
+                let mut data = match engine.stats_data(&name, with_fields) {
+                    Ok(data) => data,
                     // A node that holds no copy of the index has no numbers of its own.
-                    Err(_) if engine.cluster().is_clustered() => IndexStats {
+                    Err(_) if engine.cluster().is_clustered() => StatsData {
                         max_seq_no: -1,
                         local_checkpoint: -1,
-                        ..IndexStats::default()
+                        ..StatsData::default()
                     },
                     Err(err) => return Err(err),
                 };
-                out.push((name, meta.uuid.to_hyphenated_string(), stats));
+                if closed && !include_unloaded {
+                    data.segments_count = 0;
+                }
+                out.push((name, meta.uuid.to_hyphenated_string(), data));
             }
             Ok(out)
         })
@@ -1378,50 +1377,119 @@ impl<F> AdminHttpHandler<F> {
                 &ctx.headers,
             )
             .await;
-            for (name, _, stats) in &mut primaries {
+            for (name, _, data) in &mut primaries {
                 if let Some(index) = view.index(name) {
                     let size = sizes.primary(index);
-                    (stats.docs_count, stats.docs_deleted, stats.store_size_bytes) =
+                    (data.docs_count, data.docs_deleted, data.store_bytes) =
                         (size.docs, size.deleted, size.store);
                 }
             }
-            for (name, _, stats) in &mut totals {
+            for (name, _, data) in &mut totals {
                 let size = sizes.total(name);
-                (stats.docs_count, stats.docs_deleted, stats.store_size_bytes) =
+                (data.docs_count, data.docs_deleted, data.store_bytes) =
                     (size.docs, size.deleted, size.store);
             }
         }
-        let items = totals;
-        let primary_all = aggregate_stats(&primaries);
-        let total = aggregate_stats(&items);
-        let remote_stats = self.engine.remote_store_stats();
-        let mut out = Vec::with_capacity(items.len() * 512 + 256);
-        out.push(b'{');
-        let names: Vec<String> = items.iter().map(|(name, _, _)| name.clone()).collect();
-        write_shards_header(&mut out, &self.engine, &names);
-        out.extend_from_slice(b",\"_all\":{\"primaries\":");
-        write_index_stats_body(&mut out, &primary_all, metrics.as_ref());
-        out.extend_from_slice(b",\"total\":");
-        write_index_stats_body(&mut out, &total, metrics.as_ref());
-        out.extend_from_slice(b"},\"indices\":{");
-        for (i, (name, uuid, stats)) in items.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+        let sum = |rows: &[(String, String, StatsData)]| {
+            let mut all = StatsData {
+                max_seq_no: -1,
+                local_checkpoint: -1,
+                ..StatsData::default()
+            };
+            for (_, _, d) in rows {
+                all.add(d);
             }
-            write_key(&mut out, name);
-            out.extend_from_slice(b"{\"uuid\":");
-            write_json_str(&mut out, uuid);
-            out.extend_from_slice(b",\"primaries\":");
-            write_index_stats_body(&mut out, &primaries[i].2, metrics.as_ref());
-            out.extend_from_slice(b",\"total\":");
-            write_index_stats_body(&mut out, stats, metrics.as_ref());
-            out.push(b'}');
+            all
+        };
+        let remote_stats = self.engine.remote_store_stats();
+        let names: Vec<String> = totals.iter().map(|(name, _, _)| name.clone()).collect();
+        let mut out = Vec::with_capacity(totals.len() * 1024 + 256);
+        out.push(b'{');
+        write_shards_header(&mut out, &self.engine, &names);
+        let _ = &metrics;
+        let h = opts.human;
+        let all = Obj::new(h)
+            .j(
+                "primaries",
+                crate::stats_model::render_object(&sum(&primaries), &opts),
+            )
+            .j(
+                "total",
+                crate::stats_model::render_object(&sum(&totals), &opts),
+            )
+            .done();
+        out.extend_from_slice(b",\"_all\":");
+        all.write(&mut out);
+        if level != "cluster" {
+            let mut indices = Vec::with_capacity(totals.len());
+            for (i, (name, uuid, data)) in totals.iter().enumerate() {
+                let mut entry = Obj::new(h)
+                    .s("uuid", uuid)
+                    .j(
+                        "primaries",
+                        crate::stats_model::render_object(&primaries[i].2, &opts),
+                    )
+                    .j("total", crate::stats_model::render_object(data, &opts));
+                if level == "shards" {
+                    entry = entry.j("shards", self.shard_level_stats(name, &primaries[i].2, &opts));
+                }
+                indices.push((name.clone(), entry.done()));
+            }
+            out.extend_from_slice(b",\"indices\":");
+            Json::Obj(indices).write(&mut out);
         }
-        out.push(b'}');
         out.extend_from_slice(b",\"remote_store\":");
         write_remote_store_stats_json(&mut out, &remote_stats);
         out.push(b'}');
         Ok(ok_json(StatusCode::OK, out))
+    }
+
+    /// The shard section of `level=shards`: the one local copy of the index.
+    fn shard_level_stats(
+        &self,
+        name: &str,
+        data: &crate::stats_model::StatsData,
+        opts: &crate::stats_model::StatsOptions,
+    ) -> crate::stats_model::Json {
+        use crate::stats_model::{Json, Obj};
+        let h = opts.human;
+        let node_id = self.engine.local_node().id.to_string();
+        let max = data.max_seq_no.max(0);
+        let checkpoint = data.local_checkpoint.max(0);
+        let mut copy = vec![(
+            "routing".to_owned(),
+            Obj::new(h)
+                .s("state", "STARTED")
+                .b("primary", true)
+                .s("node", &node_id)
+                .j("relocating_node", Json::Null)
+                .done(),
+        )];
+        copy.extend(crate::stats_model::render_sections(data, opts));
+        copy.push((
+            "commit".to_owned(),
+            Obj::new(h)
+                .s("id", &commit_id_of(name))
+                .u("generation", data.flush_total + 1)
+                .j(
+                    "user_data",
+                    Obj::new(h)
+                        .s("local_checkpoint", &data.local_checkpoint.to_string())
+                        .s("max_seq_no", &data.max_seq_no.to_string())
+                        .done(),
+                )
+                .u("num_docs", data.docs_count)
+                .done(),
+        ));
+        copy.push((
+            "seq_no".to_owned(),
+            Obj::new(h)
+                .i("max_seq_no", max)
+                .i("local_checkpoint", checkpoint)
+                .i("global_checkpoint", checkpoint)
+                .done(),
+        ));
+        Json::Obj(vec![("0".to_owned(), Json::Arr(vec![Json::Obj(copy)]))])
     }
 
     async fn op_indices_analyze(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -1940,7 +2008,71 @@ impl<F> AdminHttpHandler<F> {
     async fn op_nodes_stats(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let node_filter = ctx.matched.param("node_id");
         let metric_raw = ctx.matched.param("metric");
+        let given: Vec<&str> = metric_raw
+            .map(|r| r.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(err) =
+            crate::stats_model::unrecognized_metrics(ctx.uri.path(), &given, &NODE_METRICS)
+        {
+            return Err(err);
+        }
+        let index_metric_raw = ctx.matched.param("index_metric");
+        let index_given: Vec<&str> = index_metric_raw
+            .map(|r| r.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(err) = crate::stats_model::unrecognized_metrics(
+            ctx.uri.path(),
+            &index_given,
+            &NODE_INDEX_METRICS,
+        ) {
+            return Err(err);
+        }
+        let level = ctx
+            .query
+            .extra
+            .get("level")
+            .map_or("node", String::as_str)
+            .to_owned();
+        if !matches!(level.as_str(), "node" | "indices" | "shards") {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "level parameter must be one of [node] or [indices] or [shards] but was [{level}]"
+                ),
+            });
+        }
         let metrics = parse_metric_filter(metric_raw);
+        let index_metrics: Option<BTreeSet<String>> =
+            if index_given.is_empty() || index_given.contains(&"_all") {
+                None
+            } else {
+                Some(index_given.iter().map(|m| (*m).to_owned()).collect())
+            };
+        let list = |name: &str| -> Vec<String> {
+            ctx.query
+                .extra
+                .get(name)
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let fields = list("fields");
+        let mut fielddata_fields = list("fielddata_fields");
+        fielddata_fields.extend(fields.iter().cloned());
+        let mut completion_fields = list("completion_fields");
+        completion_fields.extend(fields);
+        let opts = crate::stats_model::StatsOptions {
+            human: ctx.query.human,
+            metrics: index_metrics,
+            fielddata_fields,
+            completion_fields,
+            groups: list("groups"),
+            include_file_sizes: param_bool(&ctx.query.extra, "include_segment_file_sizes", false)?,
+        };
+        let with_fields = !opts.fielddata_fields.is_empty() || !opts.completion_fields.is_empty();
         let view = crate::cluster_view::ClusterView::of(&self.engine);
         let nodes = view.resolve_nodes(node_filter);
         let remote_path = match metric_raw {
@@ -1948,7 +2080,31 @@ impl<F> AdminHttpHandler<F> {
             None => "/_nodes/_local/stats".to_owned(),
         };
         let engine = Arc::clone(&self.engine);
-        let stats: NodeStats = blocking(move || Ok(engine.node_stats())).await?;
+        let (stats, per_index): (NodeStats, Vec<(String, crate::stats_model::StatsData)>) =
+            blocking(move || {
+                let mut per = Vec::new();
+                for name in engine.list_index_names() {
+                    if let Ok(data) = engine.stats_data(&name, with_fields) {
+                        per.push((name, data));
+                    }
+                }
+                Ok((engine.node_stats(), per))
+            })
+            .await?;
+        let mut total = crate::stats_model::StatsData {
+            max_seq_no: -1,
+            local_checkpoint: -1,
+            ..crate::stats_model::StatsData::default()
+        };
+        for (_, d) in &per_index {
+            total.add(d);
+        }
+        let indices = NodeIndexStats {
+            total,
+            per_index,
+            opts,
+            level,
+        };
         let answers = crate::nodes_report::collect(
             &self.engine,
             ctx,
@@ -1956,7 +2112,7 @@ impl<F> AdminHttpHandler<F> {
             &nodes,
             &remote_path,
             true,
-            |node| node_stats_json(node, &stats, metrics.as_ref()),
+            |node| node_stats_json(node, &stats, &indices, metrics.as_ref()),
         )
         .await;
         let mut out = Vec::with_capacity(768);
@@ -1965,85 +2121,319 @@ impl<F> AdminHttpHandler<F> {
     }
 }
 
+/// Everything the `indices` section of the node statistics needs.
+struct NodeIndexStats {
+    total: crate::stats_model::StatsData,
+    per_index: Vec<(String, crate::stats_model::StatsData)>,
+    opts: crate::stats_model::StatsOptions,
+    level: String,
+}
+
+/// The metrics a `_nodes/stats` path may name.
+const NODE_METRICS: [&str; 31] = [
+    "_all", "indices", "os", "process", "jvm", "thread_pool", "fs", "transport", "http",
+    "breakers", "script", "discovery", "ingest", "adaptive_selection", "script_cache",
+    "indexing_pressure", "shard_indexing_pressure", "search_backpressure", "resource_usage_stats",
+    "segment_replication_backpressure", "repositories", "admission_control", "caches",
+    "remote_store", "pressure", "weighted_routing", "task_cancellation", "search_pipeline",
+    "cluster_manager_throttling", "concurrency_limiters", "native_memory",
+];
+
+/// Index metrics a `_nodes/stats` request may filter the `indices` section by.
+const NODE_INDEX_METRICS: [&str; 19] = [
+    "_all", "store", "indexing", "get", "search", "merge", "flush", "refresh", "query_cache",
+    "fielddata", "docs", "warmer", "completion", "segments", "translog", "suggest",
+    "request_cache", "recovery", "shards",
+];
+
 fn node_stats_json(
     node: &quorix_common::ClusterNode,
     stats: &NodeStats,
+    indices: &NodeIndexStats,
     metrics: Option<&BTreeSet<String>>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(768);
+    use crate::stats_model::{Json, Obj};
+    let h = indices.opts.human;
+    let now = now_epoch_millis();
+    let mut out = Vec::with_capacity(2048);
     out.extend_from_slice(b"{\"timestamp\":");
-    write_u64(&mut out, now_epoch_millis());
+    write_u64(&mut out, now);
     out.extend_from_slice(b",\"name\":");
     write_json_str(&mut out, &node.name);
     crate::nodes_report::write_address_fields(&mut out, node);
     crate::nodes_report::write_roles(&mut out, node);
+    let mut sections: Vec<(&str, Json)> = Vec::new();
+    let want = |name: &str| want_metric(metrics, name);
 
-    if want_metric(metrics, "indices") {
-        out.extend_from_slice(b",\"indices\":{\"docs\":{\"count\":");
-        write_u64(&mut out, stats.docs_count);
-        out.extend_from_slice(b",\"deleted\":0},\"store\":{\"size_in_bytes\":");
-        write_u64(&mut out, stats.store_size_bytes);
-        out.extend_from_slice(b",\"reserved_in_bytes\":0},\"indexing\":{\"index_total\":");
-        write_u64(&mut out, stats.indexing_index_total);
-        out.extend_from_slice(b",\"index_time_in_millis\":0,\"index_current\":0,\"index_failed\":0,\"delete_total\":0,\"delete_time_in_millis\":0},\"search\":{\"query_total\":");
-        write_u64(&mut out, stats.search_query_total);
-        out.extend_from_slice(b",\"query_time_in_millis\":0,\"query_current\":0,\"fetch_total\":");
-        write_u64(&mut out, stats.search_query_total);
-        out.extend_from_slice(b",\"fetch_time_in_millis\":0,\"fetch_current\":0}}");
-    }
-    if want_metric(metrics, "os") {
-        out.extend_from_slice(b",\"os\":{\"timestamp\":");
-        write_u64(&mut out, now_epoch_millis());
-        out.extend_from_slice(
-            b",\"cpu\":{\"percent\":0,\"load_average\":{\"1m\":0.0,\"5m\":0.0,\"15m\":0.0}}}",
-        );
-    }
-    if want_metric(metrics, "process") {
-        out.extend_from_slice(b",\"process\":{\"timestamp\":");
-        write_u64(&mut out, now_epoch_millis());
-        out.extend_from_slice(
-            b",\"open_file_descriptors\":0,\"max_file_descriptors\":0,\"uptime_in_millis\":",
-        );
-        write_u64(&mut out, stats.uptime_ms);
-        out.extend_from_slice(b",\"uptime\":");
-        write_json_str(&mut out, &format_duration_ms(stats.uptime_ms));
-        out.push(b'}');
-    }
-    if want_metric(metrics, "thread_pool") {
-        out.extend_from_slice(b",\"thread_pool\":{");
-        for (i, pool) in stats.thread_pools.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            write_key(&mut out, &pool.name);
-            out.extend_from_slice(b"{\"threads\":");
-            write_u64(&mut out, pool.threads as u64);
-            out.extend_from_slice(b",\"queue\":");
-            write_u64(&mut out, pool.queue as u64);
-            out.extend_from_slice(b",\"active\":");
-            write_u64(&mut out, pool.active as u64);
-            out.extend_from_slice(b",\"rejected\":");
-            write_u64(&mut out, pool.rejected);
-            out.extend_from_slice(b",\"largest\":");
-            write_u64(&mut out, pool.threads as u64);
-            out.extend_from_slice(b",\"completed\":");
-            write_u64(&mut out, pool.completed);
-            out.push(b'}');
+    if want("indices") {
+        let mut items = crate::stats_model::render_sections(&indices.total, &indices.opts);
+        items.push((
+            "status_counter".to_owned(),
+            Obj::new(h)
+                .j(
+                    "doc_status",
+                    Obj::new(h)
+                        .u("success", indices.total.index_total + indices.total.delete_total)
+                        .u("user_error", indices.total.index_failed)
+                        .u("system_failure", 0)
+                        .done(),
+                )
+                .j(
+                    "search_response_status",
+                    Obj::new(h)
+                        .u("success", indices.total.query_total.saturating_sub(indices.total.query_failed))
+                        .u("user_error", indices.total.query_failed)
+                        .u("system_failure", 0)
+                        .done(),
+                )
+                .done(),
+        ));
+        if indices.level == "indices" || indices.level == "shards" {
+            let per: Vec<(String, Json)> = indices
+                .per_index
+                .iter()
+                .map(|(name, d)| {
+                    (
+                        name.clone(),
+                        Json::Obj(crate::stats_model::render_sections(d, &indices.opts)),
+                    )
+                })
+                .collect();
+            items.push(("indices".to_owned(), Json::Obj(per)));
         }
-        out.push(b'}');
+        sections.push(("indices", Json::Obj(items)));
     }
-    if want_metric(metrics, "fs") {
-        out.extend_from_slice(b",\"fs\":{\"timestamp\":");
-        write_u64(&mut out, now_epoch_millis());
-        out.extend_from_slice(
-            b",\"total\":{\"total_in_bytes\":0,\"free_in_bytes\":0,\"available_in_bytes\":0}}",
-        );
+    if want("os") {
+        let (m1, m5, m15) = crate::host_stats::load_average();
+        let total = crate::host_stats::total_memory();
+        let used = crate::host_stats::process_rss().min(total);
+        let free = total - used;
+        let pct = |part: u64| if total == 0 { 0 } else { part * 100 / total };
+        sections.push((
+            "os",
+            Obj::new(h)
+                .u("timestamp", now)
+                .j(
+                    "cpu",
+                    Obj::new(h)
+                        .u("percent", 0)
+                        .j(
+                            "load_average",
+                            Obj::new(h).f("1m", m1).f("5m", m5).f("15m", m15).done(),
+                        )
+                        .done(),
+                )
+                .j(
+                    "mem",
+                    Obj::new(h)
+                        .u("total_in_bytes", total)
+                        .u("free_in_bytes", free)
+                        .u("used_in_bytes", used)
+                        .u("free_percent", pct(free))
+                        .u("used_percent", pct(used))
+                        .done(),
+                )
+                .j(
+                    "swap",
+                    Obj::new(h)
+                        .u("total_in_bytes", 0)
+                        .u("free_in_bytes", 0)
+                        .u("used_in_bytes", 0)
+                        .done(),
+                )
+                .done(),
+        ));
     }
-    if want_metric(metrics, "http") {
-        out.extend_from_slice(b",\"http\":{\"current_open\":1,\"total_opened\":1}");
+    if want("process") {
+        let (open, max) = crate::host_stats::file_descriptors();
+        sections.push((
+            "process",
+            Obj::new(h)
+                .u("timestamp", now)
+                .u("open_file_descriptors", open)
+                .u("max_file_descriptors", max)
+                .u("uptime_in_millis", stats.uptime_ms)
+                .s("uptime", &format_duration_ms(stats.uptime_ms))
+                .j(
+                    "mem",
+                    Obj::new(h)
+                        .u("total_virtual_in_bytes", crate::host_stats::process_rss())
+                        .done(),
+                )
+                .done(),
+        ));
     }
-    if want_metric(metrics, "breakers") {
-        out.extend_from_slice(b",\"breakers\":{}");
+    if want("jvm") {
+        let threads: u64 =
+            stats.thread_pools.iter().map(|p| p.threads as u64).sum::<u64>() + 1;
+        let rss = crate::host_stats::process_rss();
+        sections.push((
+            "jvm",
+            Obj::new(h)
+                .u("timestamp", now)
+                .u("uptime_in_millis", stats.uptime_ms)
+                .j(
+                    "mem",
+                    Obj::new(h)
+                        .u("heap_used_in_bytes", rss)
+                        .u("heap_used_percent", 0)
+                        .u("heap_committed_in_bytes", rss)
+                        .u("heap_max_in_bytes", rss)
+                        .u("non_heap_used_in_bytes", 0)
+                        .u("non_heap_committed_in_bytes", 0)
+                        .done(),
+                )
+                .j(
+                    "threads",
+                    Obj::new(h).u("count", threads).u("peak_count", threads).done(),
+                )
+                .j(
+                    "buffer_pools",
+                    Obj::new(h)
+                        .j(
+                            "direct",
+                            Obj::new(h)
+                                .u("count", 0)
+                                .u("used_in_bytes", 0)
+                                .u("total_capacity_in_bytes", 0)
+                                .done(),
+                        )
+                        .j(
+                            "mapped",
+                            Obj::new(h)
+                                .u("count", 0)
+                                .u("used_in_bytes", 0)
+                                .u("total_capacity_in_bytes", 0)
+                                .done(),
+                        )
+                        .done(),
+                )
+                .done(),
+        ));
+    }
+    if want("thread_pool") {
+        let mut pools = Obj::new(h);
+        for pool in &stats.thread_pools {
+            pools = pools.j(
+                &pool.name,
+                Obj::new(h)
+                    .u("threads", pool.threads as u64)
+                    .u("queue", pool.queue as u64)
+                    .u("active", pool.active as u64)
+                    .u("rejected", pool.rejected)
+                    .u("largest", pool.threads as u64)
+                    .u("completed", pool.completed)
+                    .done(),
+            );
+        }
+        sections.push(("thread_pool", pools.done()));
+    }
+    if want("fs") {
+        let disk = crate::host_stats::disk_usage();
+        let entry = |o: Obj| {
+            o.u("total_in_bytes", disk.total)
+                .u("free_in_bytes", disk.available)
+                .u("available_in_bytes", disk.available)
+                .u("cache_reserved_in_bytes", 0)
+        };
+        sections.push((
+            "fs",
+            Obj::new(h)
+                .u("timestamp", now)
+                .j("total", entry(Obj::new(h)).done())
+                .j(
+                    "data",
+                    Json::Arr(vec![
+                        entry(Obj::new(h).s("path", "data").s("mount", "/").s("type", "local"))
+                            .done(),
+                    ]),
+                )
+                .j("io_stats", Obj::new(h).done())
+                .done(),
+        ));
+    }
+    if want("transport") {
+        sections.push((
+            "transport",
+            Obj::new(h)
+                .u("server_open", 0)
+                .u("total_outbound_connections", 0)
+                .u("rx_count", 0)
+                .u("rx_size_in_bytes", 0)
+                .u("tx_count", 0)
+                .u("tx_size_in_bytes", 0)
+                .done(),
+        ));
+    }
+    if want("http") {
+        sections.push((
+            "http",
+            Obj::new(h).u("current_open", 1).u("total_opened", 1).done(),
+        ));
+    }
+    if want("breakers") {
+        sections.push(("breakers", Obj::new(h).done()));
+    }
+    if want("discovery") {
+        sections.push((
+            "discovery",
+            Obj::new(h)
+                .j(
+                    "cluster_state_queue",
+                    Obj::new(h).u("total", 0).u("pending", 0).u("committed", 0).done(),
+                )
+                .j(
+                    "published_cluster_states",
+                    Obj::new(h)
+                        .u("full_states", 0)
+                        .u("incompatible_diffs", 0)
+                        .u("compatible_diffs", 0)
+                        .done(),
+                )
+                .done(),
+        ));
+    }
+    if want("indexing_pressure") {
+        let coordinating = indices.total.index_total + indices.total.delete_total;
+        sections.push((
+            "indexing_pressure",
+            Obj::new(h)
+                .j(
+                    "memory",
+                    Obj::new(h)
+                        .j(
+                            "current",
+                            Obj::new(h)
+                                .u("combined_coordinating_and_primary_in_bytes", 0)
+                                .u("coordinating_in_bytes", 0)
+                                .u("primary_in_bytes", 0)
+                                .u("replica_in_bytes", 0)
+                                .u("all_in_bytes", 0)
+                                .done(),
+                        )
+                        .j(
+                            "total",
+                            Obj::new(h)
+                                .u("combined_coordinating_and_primary_in_bytes", coordinating)
+                                .u("coordinating_in_bytes", coordinating)
+                                .u("primary_in_bytes", coordinating)
+                                .u("replica_in_bytes", 0)
+                                .u("all_in_bytes", coordinating)
+                                .u("coordinating_rejections", 0)
+                                .u("primary_rejections", 0)
+                                .u("replica_rejections", 0)
+                                .done(),
+                        )
+                        .u("limit_in_bytes", crate::host_stats::total_memory() / 10)
+                        .done(),
+                )
+                .done(),
+        ));
+    }
+    for (name, json) in sections {
+        out.push(b',');
+        write_key(&mut out, name);
+        json.write(&mut out);
     }
     out.push(b'}');
     out
