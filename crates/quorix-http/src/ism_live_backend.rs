@@ -219,13 +219,17 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let engine = self.engine()?;
         let state = engine.metadata_store().current_state();
         let (target, alias_write_index) = resolve_metrics_target(&engine, index)?;
-        let shard = engine.shard(&target).ok()?;
         let meta = state.index_by_name(&target).cloned()?;
-        let stats = engine.index_stats(&target).ok()?;
+        let created_at_ms = engine
+            .shard(&target)
+            .map(|shard| shard.created_at_ms)
+            .ok()
+            .or_else(|| crate::job_access::created_at_ms(&engine, &target))?;
+        let stats = crate::job_access::data_stats(&engine, &target)?;
         let alias_count = state.aliases_for_index(&target).len();
         let write_index_generation = self.generation_for(index, &target);
-        let index_age_ms = self.clock.now_unix_ms().saturating_sub(shard.created_at_ms);
-        let size_bytes = stats.store_size_bytes;
+        let index_age_ms = self.clock.now_unix_ms().saturating_sub(created_at_ms);
+        let size_bytes = stats.size_bytes;
         let primary_shards = u64::from(meta.settings.number_of_shards.max(1));
         let rollover_alias = setting_of(
             &meta,
@@ -249,13 +253,13 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             || has_index_block(&meta, "read_only_allow_delete");
         Some(IndexMetrics {
             index_age_ms,
-            doc_count: stats.docs_count.saturating_add(stats.pending_docs),
+            doc_count: stats.docs,
             size_bytes,
             primary_shard_size_bytes: size_bytes / primary_shards,
             write_index_generation,
             read_only,
             replicas: meta.settings.number_of_replicas,
-            segments: u32::try_from(stats.segments_count).unwrap_or(u32::MAX),
+            segments: u32::try_from(stats.segments).unwrap_or(u32::MAX),
             open: !is_index_closed(&meta),
             deleted: false,
             alias_write_index,
@@ -267,7 +271,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             data_stream: state
                 .data_stream_owning_backing_index(&target)
                 .map(|stream| stream.name.clone()),
-            created_at_ms: shard.created_at_ms,
+            created_at_ms,
             rollover_age_ms: None,
         })
     }
@@ -415,10 +419,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         let target = resolve_physical_index(&engine, index)
             .ok_or_else(|| format!("index [{index}] not found"))?;
-        engine
-            .forcemerge_indices(&[target], Some(u64::from(max_num_segments)), false, true)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        crate::job_access::force_merge(&engine, &target, max_num_segments)
     }
 
     fn shrink(&self, index: &str, request: &ShrinkRequest) -> Result<String, String> {
@@ -444,9 +445,8 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         } else if let Some(pct) = request.percentage_of_source_shards {
             ((f64::from(source_shards) * pct).ceil() as u32).max(1)
         } else if let Some(max_bytes) = request.max_shard_size_bytes.filter(|b| *b > 0) {
-            let size = engine
-                .index_stats(&target)
-                .map_or(0, |stats| stats.store_size_bytes);
+            let size =
+                crate::job_access::data_stats(&engine, &target).map_or(0, |stats| stats.size_bytes);
             u32::try_from(size.div_ceil(max_bytes))
                 .unwrap_or(source_shards)
                 .max(1)

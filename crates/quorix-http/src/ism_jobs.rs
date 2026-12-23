@@ -76,8 +76,7 @@ pub(crate) fn create_snapshot(
         metadata_json: None,
         partial: false,
     };
-    let backend =
-        crate::snapshot_backend::EngineSnapshotBackend::new(Arc::clone(engine), Vec::new());
+    let backend = crate::snapshot_backend::EngineSnapshotBackend::for_job(Arc::clone(engine));
     let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
     handle
         .block_on(

@@ -158,25 +158,15 @@ pub(crate) fn job_security(
     creator.clone().with_access(access)
 }
 
-/// Runs a search of the node in process and returns the response.
+/// Runs a search for a job and returns the response: in process when this node holds the
+/// index, through the cluster otherwise.
 pub(crate) fn search_value(
     engine: &SingleNodeEngine,
     expression: &str,
     body: &str,
     sec: &SecurityContext,
 ) -> Result<serde_json::Value, String> {
-    let mut out = Vec::with_capacity(4096);
-    crate::core_handler::run_search(
-        engine,
-        Some(expression),
-        body.as_bytes(),
-        &BTreeMap::new(),
-        sec,
-        &mut out,
-        None,
-    )
-    .map_err(|err| err.to_string())?;
-    serde_json::from_slice(&out).map_err(|err| format!("invalid search response: {err}"))
+    crate::job_access::search(engine, expression, body, sec)
 }
 
 /// Writes the state of the plugins when a job changed it since the last write. A job that

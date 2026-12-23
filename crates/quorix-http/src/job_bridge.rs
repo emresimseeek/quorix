@@ -27,21 +27,22 @@ fn hits_of(
     creator: &SecurityContext,
     as_index: &str,
 ) -> Result<Vec<DataDocument>, String> {
-    let parsed = crate::search_dsl::parse_search_request(body.as_bytes(), &BTreeMap::new())
-        .map_err(|err| err.to_string())?;
-    let result = engine
-        .search_with_security(targets, &parsed.request, creator)
-        .map_err(|err| err.to_string())?;
-    let mut docs = Vec::with_capacity(result.response.hits.len());
-    for hit in &result.response.hits {
-        let Some(source) = hit.source.as_ref() else {
+    let sec = crate::alerting_jobs::job_security(engine, creator);
+    let answer = crate::job_access::search(engine, &targets.join(","), body, &sec)?;
+    let hits = answer
+        .pointer("/hits/hits")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut docs = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let (Some(id), Some(source)) = (
+            hit.get("_id").and_then(serde_json::Value::as_str),
+            hit.get("_source"),
+        ) else {
             continue;
         };
-        let Ok(text) = std::str::from_utf8(source) else {
-            continue;
-        };
-        if let Ok(value) = parse_json(text) {
-            docs.push(DataDocument::new(as_index, hit.id.clone(), value));
+        if let Ok(value) = parse_json(&source.to_string()) {
+            docs.push(DataDocument::new(as_index, id.to_owned(), value));
         }
     }
     Ok(docs)
@@ -154,9 +155,7 @@ pub(crate) fn write_back(
             )
             .map_err(|err| err.to_string())?;
     }
-    engine
-        .refresh_index(target)
-        .map_err(|err| err.to_string())?;
+    crate::job_access::refresh(engine, target)?;
     Ok(changed.len())
 }
 

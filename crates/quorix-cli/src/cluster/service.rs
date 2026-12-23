@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use quorix_common::{BoxFuture, NodeId, QuorixResult};
+use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult};
 use quorix_http::cluster_service::{ClusterService, NodeHttpRequest, NodeHttpResponse};
 use quorix_transport::{CallClass, NodeCallError};
 
@@ -41,6 +41,7 @@ pub async fn call_node_http(
         path: request.path.clone(),
         headers: request.headers.clone(),
         state_version: core.state().state_version,
+        node_identity: request.node_identity,
     };
     let header = encode(&head).map_err(|err| NodeCallError::from_quorix(&err, false))?;
     let answer = call_collect(
@@ -85,13 +86,18 @@ fn same_secret(a: &str, b: &str) -> bool {
 /// `ClusterService` backed by the cluster core.
 pub struct CoreClusterService {
     core: Arc<ClusterCore>,
+    /// Runtime that runs the requests of background jobs, which wait on their own threads.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl CoreClusterService {
-    /// Wraps the core.
+    /// Wraps the core; call it on the runtime of the node.
     #[must_use]
     pub fn new(core: Arc<ClusterCore>) -> Self {
-        Self { core }
+        Self {
+            core,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
     }
 }
 
@@ -141,5 +147,38 @@ impl ClusterService for CoreClusterService {
                 .await
                 .map_err(|err| call_error(&err))
         })
+    }
+
+    fn job_http(
+        &self,
+        node: Option<&NodeId>,
+        request: NodeHttpRequest,
+    ) -> QuorixResult<NodeHttpResponse> {
+        let Some(runtime) = &self.runtime else {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "the node has no runtime for the request of a job".to_owned(),
+            });
+        };
+        let call = async {
+            match node {
+                Some(node) => call_node_http(&self.core, node, request).await,
+                None => {
+                    let Some(local) = self.core.local_http.get() else {
+                        return Err(NodeCallError::new(
+                            503,
+                            "node_not_connected_exception",
+                            "the HTTP server of the node is not ready",
+                            false,
+                        ));
+                    };
+                    local
+                        .run_routed(&request)
+                        .await
+                        .map_err(|err| NodeCallError::from_quorix(&err, true))
+                }
+            }
+        };
+        // Works from a thread of the blocking pool and from a plain thread.
+        tokio::task::block_in_place(|| runtime.block_on(call)).map_err(|err| call_error(&err))
     }
 }

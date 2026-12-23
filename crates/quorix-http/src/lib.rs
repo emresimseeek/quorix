@@ -67,6 +67,8 @@ pub(crate) mod ism_jobs;
 pub mod ism_live_backend;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod ism_runner;
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub(crate) mod job_access;
 #[cfg(all(
     any(feature = "all-plugins", feature = "plugin-ism"),
     any(feature = "all-plugins", feature = "plugin-rollups")

@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::wire::MAX_HTTP_ANSWER;
 
 pub use quorix_http::cluster_service::NODE_CALL_HEADER as FORWARD_HEADER;
+use quorix_http::cluster_service::{NODE_IDENTITY_HEADER, NODE_USER_HEADER};
 
 /// Longest head of a response that is read.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -42,7 +43,21 @@ impl LocalHttp {
 
     /// Runs `request` and returns the answer. Fails after `request.timeout`.
     pub async fn run(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
-        match tokio::time::timeout(request.timeout, self.exchange(request)).await {
+        self.run_as(request, true).await
+    }
+
+    /// Like [`Self::run`], but the request is not marked as forwarded: the handler of this node
+    /// decides again which node answers it.
+    pub async fn run_routed(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
+        self.run_as(request, false).await
+    }
+
+    async fn run_as(
+        &self,
+        request: &NodeHttpRequest,
+        forwarded: bool,
+    ) -> QuorixResult<NodeHttpResponse> {
+        match tokio::time::timeout(request.timeout, self.exchange(request, forwarded)).await {
             Ok(result) => result,
             Err(_) => Err(QuorixError::Timeout {
                 reason: format!(
@@ -53,12 +68,16 @@ impl LocalHttp {
         }
     }
 
-    async fn exchange(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
+    async fn exchange(
+        &self,
+        request: &NodeHttpRequest,
+        forwarded: bool,
+    ) -> QuorixResult<NodeHttpResponse> {
         let io_err = |what: &str, err: std::io::Error| QuorixError::Io {
             reason: format!("internal HTTP {what} failed: {err}"),
             caused_by: None,
         };
-        let head = self.request_head(request)?;
+        let head = self.request_head(request, forwarded)?;
         let mut stream =
             tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(self.addr))
                 .await
@@ -93,7 +112,7 @@ impl LocalHttp {
         parse_response(&raw)
     }
 
-    fn request_head(&self, request: &NodeHttpRequest) -> QuorixResult<String> {
+    fn request_head(&self, request: &NodeHttpRequest, forwarded: bool) -> QuorixResult<String> {
         let bad = |reason: String| QuorixError::IllegalArgument { reason };
         if request.method.is_empty()
             || !request
@@ -123,7 +142,9 @@ impl LocalHttp {
                     | "expect"
                     | "upgrade"
                     | FORWARD_HEADER
-            ) {
+                    | NODE_IDENTITY_HEADER
+            ) || (lower == NODE_USER_HEADER && !request.node_identity)
+            {
                 continue;
             }
             if name.is_empty()
@@ -137,9 +158,14 @@ impl LocalHttp {
             head.push_str(value);
             head.push_str("\r\n");
         }
+        if forwarded {
+            head.push_str(&format!("{FORWARD_HEADER}: {}\r\n", self.secret));
+        }
+        if request.node_identity {
+            head.push_str(&format!("{NODE_IDENTITY_HEADER}: {}\r\n", self.secret));
+        }
         head.push_str(&format!(
-            "{FORWARD_HEADER}: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            self.secret,
+            "Connection: close\r\nContent-Length: {}\r\n\r\n",
             request.body.len()
         ));
         Ok(head)
@@ -255,8 +281,9 @@ mod tests {
             ],
             body: b"{}".to_vec().into(),
             timeout: Duration::from_secs(1),
+            node_identity: false,
         };
-        let head = local.request_head(&request).expect("head");
+        let head = local.request_head(&request, true).expect("head");
         assert!(head.contains("Authorization: Basic abc"));
         assert!(head.contains(&format!("{FORWARD_HEADER}: secret")));
         assert!(!head.contains("guess"));
@@ -266,6 +293,6 @@ mod tests {
             path: "/a b".to_owned(),
             ..request
         };
-        assert!(local.request_head(&bad).is_err());
+        assert!(local.request_head(&bad, true).is_err());
     }
 }

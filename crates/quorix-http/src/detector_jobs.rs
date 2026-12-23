@@ -94,6 +94,21 @@ fn purge_old_results(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         "query": {"range": {"execution_end_time": {"lt": now_ms.saturating_sub(RESULT_RETENTION_MS)}}},
     });
     let sec = quorix_common::SecurityContext::unrestricted();
+    if !crate::job_access::is_local(
+        engine,
+        DEFAULT_RESULT_INDEX,
+        crate::job_access::Access::Write,
+    ) {
+        let by_query = serde_json::json!({"query": body["query"]});
+        let _ = crate::job_access::delete_by_query(
+            engine,
+            DEFAULT_RESULT_INDEX,
+            &by_query.to_string(),
+            PURGE_BATCH,
+            &sec,
+        );
+        return;
+    }
     let Ok(response) =
         crate::alerting_jobs::search_value(engine, DEFAULT_RESULT_INDEX, &body.to_string(), &sec)
     else {

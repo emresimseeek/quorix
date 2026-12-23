@@ -20,6 +20,7 @@ use quorix_security::{
 };
 use serde_json::Value;
 
+use crate::cluster_service::{NODE_IDENTITY_HEADER, NODE_USER_HEADER};
 use crate::server::{FullBytesBody, error_response};
 
 /// `WWW-Authenticate` challenge emitted on all `401` responses in enforced mode.
@@ -57,6 +58,9 @@ pub struct HttpSecurityState {
     api_keys: BTreeMap<String, ApiKeyEntry>,
     /// Seconds since the epoch; the system clock when unset.
     clock_secs: Option<fn() -> u64>,
+    /// Secret that makes a request a call of a background job of this node; only the internal
+    /// listener of a clustered node has one.
+    node_identity_secret: Option<Arc<str>>,
 }
 
 impl HttpSecurityState {
@@ -113,6 +117,61 @@ impl HttpSecurityState {
                 roles,
             },
         );
+    }
+
+    /// Sets the secret of this process that [`NODE_IDENTITY_HEADER`] must carry.
+    pub fn set_node_identity_secret(&mut self, secret: &str) {
+        self.node_identity_secret = Some(Arc::from(secret));
+    }
+
+    /// Whether `headers` carry the secret of this process.
+    pub(crate) fn node_identity_verified(&self, headers: &HeaderMap) -> bool {
+        let Some(secret) = &self.node_identity_secret else {
+            return false;
+        };
+        headers
+            .get(NODE_IDENTITY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), secret.as_bytes()))
+    }
+
+    /// The context of a request that carries the identity of a node: the roles of the user named
+    /// in [`NODE_USER_HEADER`], or unrestricted when no user is named. An unreadable user is
+    /// refused.
+    pub(crate) fn node_context(
+        &self,
+        headers: &HeaderMap,
+        operation_group: &str,
+    ) -> Result<SecurityContext, Response<FullBytesBody>> {
+        if self.mode != HttpSecurityMode::Enforced {
+            return Ok(SecurityContext::unrestricted());
+        }
+        let context = match headers.get(NODE_USER_HEADER) {
+            None => SecurityContext::unrestricted(),
+            Some(value) => {
+                let invalid = || unauthorized_response("invalid user of a node call");
+                let store = self.store.as_ref().ok_or_else(invalid)?;
+                let who = value
+                    .to_str()
+                    .ok()
+                    .and_then(|text| base64_decode(text).ok())
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .ok_or_else(invalid)?;
+                let name = who.get("u").and_then(Value::as_str).ok_or_else(invalid)?;
+                let mut identity =
+                    UserIdentity::new(name).with_backend_roles(string_list(who.get("b")));
+                if let Some(attributes) = who.get("a").and_then(Value::as_object) {
+                    for (key, value) in attributes {
+                        if let Some(text) = value.as_str() {
+                            identity = identity.with_attribute(key.clone(), text);
+                        }
+                    }
+                }
+                context_for(store, identity, &string_list(who.get("r")))
+            }
+        };
+        authorize_operation(operation_group, &context).map_err(forbidden_response)?;
+        Ok(context)
     }
 
     /// Replaces the clock that checks the validity window of on-behalf-of tokens.

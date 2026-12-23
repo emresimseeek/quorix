@@ -1235,6 +1235,14 @@ impl QuorixHttpServer {
         self
     }
 
+    /// Makes the listener accept calls of background jobs of this node: a request whose
+    /// `x-quorix-node-identity` header carries `secret` acts as the node itself.
+    #[must_use]
+    pub fn with_node_identity_secret(mut self, secret: &str) -> Self {
+        self.security.set_node_identity_secret(secret);
+        self
+    }
+
     /// Replaces the complete HTTP authentication/RBAC state.
     #[must_use]
     pub fn with_security_state(
@@ -1878,10 +1886,15 @@ async fn handle_request<H: HttpHandler + ?Sized>(
     }
 
     // Global fail-closed authentication/RBAC gate before reading bodies or dispatching handlers.
-    let security_context = match security
-        .authenticate_and_authorize(&parts.headers, matched.route.operation_group, client_ip)
-        .await
-    {
+    let node_identity = security.node_identity_verified(&parts.headers);
+    let gate = if node_identity {
+        security.node_context(&parts.headers, matched.route.operation_group)
+    } else {
+        security
+            .authenticate_and_authorize(&parts.headers, matched.route.operation_group, client_ip)
+            .await
+    };
+    let security_context = match gate {
         Ok(context) => context,
         Err(resp) => {
             return maybe_close_http1(finalize_response(resp, &meta), version);
@@ -2016,6 +2029,19 @@ async fn handle_request<H: HttpHandler + ?Sized>(
     // Scope `ctx` strictly so `_in_flight_reservation` drops BEFORE response bytes are finalized.
     let mut response = {
         let mut headers = parts.headers;
+        // The identity of a node is never taken from the wire: the headers are removed, and put
+        // back (with a mark instead of the secret) only on a request that carried the secret.
+        let user_of_node = headers.remove(crate::cluster_service::NODE_USER_HEADER);
+        headers.remove(crate::cluster_service::NODE_IDENTITY_HEADER);
+        if node_identity {
+            headers.insert(
+                crate::cluster_service::NODE_IDENTITY_HEADER,
+                HeaderValue::from_static("1"),
+            );
+            if let Some(user) = user_of_node {
+                headers.insert(crate::cluster_service::NODE_USER_HEADER, user);
+            }
+        }
         if security_mode == crate::security_gate::HttpSecurityMode::Enforced {
             // Never trust client-supplied identity headers in enforced security mode.
             for name in [
