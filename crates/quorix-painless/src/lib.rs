@@ -29,8 +29,9 @@ pub mod vm_ctx;
 
 pub use allowlist::*;
 pub use arena::{
-    SCRIPT_ARENA_CHUNK_BYTES, SCRIPT_ARENA_DEFAULT_BYTES, SCRIPT_ARENA_MAX_CHUNKS,
-    SCRIPT_ARENA_MAX_STRING_BYTES, ScriptArena, read_def_value, write_def_value,
+    MAX_VALUE_DEPTH, SCRIPT_ARENA_CHUNK_BYTES, SCRIPT_ARENA_DEFAULT_BYTES, SCRIPT_ARENA_MAX_CHUNKS,
+    SCRIPT_ARENA_MAX_STRING_BYTES, SELF_REFERENCE_MESSAGE, ScriptArena, read_def_value,
+    write_def_value,
 };
 pub use ast::{
     AssignOp, BinaryOp, Block, CatchClause, Expr, FunctionDecl, LambdaBody, LambdaParameter,

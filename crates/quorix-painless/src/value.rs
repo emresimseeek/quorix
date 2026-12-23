@@ -308,6 +308,14 @@ impl DefValue {
     /// Structural (`==`) equality, recursing into arena-backed strings/lists/maps.
     #[must_use]
     pub fn structural_eq(&self, other: &Self, arena: &ScriptArena) -> bool {
+        // Values that contain themselves or unfold without end are never equal to another one.
+        let container = matches!(self.tag(), ValueTag::List | ValueTag::Map);
+        if container && self.tag == other.tag && self.payload != other.payload {
+            let walkable = |value: &Self| arena.check_walkable(*value).is_ok();
+            if !walkable(self) || !walkable(other) {
+                return false;
+            }
+        }
         self.structural_eq_depth(other, arena, 0)
     }
 

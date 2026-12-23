@@ -1382,6 +1382,11 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn stringify_def(&self, def: DefValue) -> Result<String, ScriptError> {
+        self.arena.check_walkable(def)?;
+        self.stringify_walked(def)
+    }
+
+    fn stringify_walked(&self, def: DefValue) -> Result<String, ScriptError> {
         match def.tag() {
             ValueTag::Null => Ok("null".to_owned()),
             ValueTag::Bool => def
@@ -1427,7 +1432,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                         .arena
                         .list_get(handle, index)
                         .ok_or(ScriptError::IllegalState)?;
-                    parts.push(self.stringify_def(item)?);
+                    parts.push(self.stringify_walked(item)?);
                 }
                 Ok(format!("[{}]", parts.join(", ")))
             }
@@ -1441,8 +1446,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                 for (key, value) in entries {
                     parts.push(format!(
                         "{}={}",
-                        self.stringify_def(key)?,
-                        self.stringify_def(value)?
+                        self.stringify_walked(key)?,
+                        self.stringify_walked(value)?
                     ));
                 }
                 Ok(format!("{{{}}}", parts.join(", ")))
@@ -3438,6 +3443,13 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn hash_value(&self, value: &RegValue) -> Result<i32, ScriptError> {
+        if let RegValue::Def(def) = value {
+            self.arena.check_walkable(*def)?;
+        }
+        self.hash_walked(value)
+    }
+
+    fn hash_walked(&self, value: &RegValue) -> Result<i32, ScriptError> {
         let hash = match value {
             RegValue::Null => 0,
             RegValue::Bool(true) => 1231,
@@ -3480,7 +3492,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     for item in items {
                         h = h
                             .wrapping_mul(31)
-                            .wrapping_add(self.hash_value(&from_def(item))?);
+                            .wrapping_add(self.hash_walked(&from_def(item))?);
                     }
                     h
                 }
@@ -3493,8 +3505,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                     let mut h: i32 = 0;
                     for (key, value) in entries {
                         h = h
-                            .wrapping_add(self.hash_value(&from_def(key))?)
-                            .wrapping_add(self.hash_value(&from_def(value))?);
+                            .wrapping_add(self.hash_walked(&from_def(key))?)
+                            .wrapping_add(self.hash_walked(&from_def(value))?);
                     }
                     h
                 }

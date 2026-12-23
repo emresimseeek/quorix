@@ -100,6 +100,15 @@ const fn decode_seg(raw: u32) -> Option<Option<ChunkHandle>> {
     }
 }
 
+/// Deepest nesting of lists and maps that leaves a script.
+pub const MAX_VALUE_DEPTH: usize = 256;
+
+/// Largest unfolded size of a value that leaves a script, in units of 16 bytes.
+const MAX_VALUE_COST: usize = 4 * 1024 * 1024;
+
+/// Reason of the error for a list or map that contains itself.
+pub const SELF_REFERENCE_MESSAGE: &str = "Iterable object is self-referencing itself";
+
 /// Per-script bounded arena backed by lazily allocated fixed 64 KiB chunks.
 pub struct ScriptArena {
     chunks: Vec<Box<[u8; SCRIPT_ARENA_CHUNK_BYTES]>>,
@@ -927,11 +936,128 @@ impl ScriptArena {
         }
         Some(entries)
     }
+
+    /// Checks that `value` can be walked by a recursive function: it does not contain itself,
+    /// is not nested deeper than [`MAX_VALUE_DEPTH`], and does not unfold (values that are
+    /// shared count each time) to more than [`MAX_VALUE_COST`]. A script can build all three
+    /// with a few operations, and the walk would overflow the stack or never end.
+    pub fn check_walkable(&self, value: DefValue) -> Result<(), ScriptError> {
+        enum Items {
+            List(ChunkHandle, u32, u32),
+            Map(std::vec::IntoIter<(DefValue, DefValue)>, Option<DefValue>),
+        }
+        fn next_item(arena: &ScriptArena, items: &mut Items) -> Option<DefValue> {
+            match items {
+                Items::List(handle, index, len) => {
+                    let item = (*index < *len).then(|| arena.list_get(*handle, *index))?;
+                    *index += 1;
+                    item
+                }
+                Items::Map(entries, waiting) => waiting.take().or_else(|| {
+                    let (key, value) = entries.next()?;
+                    *waiting = Some(value);
+                    Some(key)
+                }),
+            }
+        }
+
+        // The containers above the current value, outermost first.
+        let mut path: Vec<(ChunkHandle, Items)> = Vec::new();
+        let mut cost = 0usize;
+        let mut current = Some(value);
+        loop {
+            if let Some(value) = current.take() {
+                cost += 1;
+                match (value.tag(), value.as_chunk_ref()) {
+                    (ValueTag::Str, Some(handle)) => {
+                        cost += self.str_byte_len(handle).unwrap_or(0) / DEF_VALUE_BYTES;
+                    }
+                    (tag @ (ValueTag::List | ValueTag::Map), Some(handle)) => {
+                        if path.iter().any(|(above, _)| *above == handle) {
+                            return Err(ScriptError::IllegalArgumentMessage(
+                                SELF_REFERENCE_MESSAGE.to_owned(),
+                            ));
+                        }
+                        if path.len() >= MAX_VALUE_DEPTH {
+                            return Err(ScriptError::IllegalArgumentMessage(format!(
+                                "the value of the script is nested deeper than [{MAX_VALUE_DEPTH}] levels"
+                            )));
+                        }
+                        let items = if tag == ValueTag::List {
+                            Items::List(handle, 0, self.list_len(handle).unwrap_or(0))
+                        } else {
+                            let entries = self.map_entries(handle).unwrap_or_default();
+                            Items::Map(entries.into_iter(), None)
+                        };
+                        path.push((handle, items));
+                    }
+                    _ => {}
+                }
+                if cost > MAX_VALUE_COST {
+                    return Err(ScriptError::IllegalArgumentMessage(
+                        "the value of the script is too large".to_owned(),
+                    ));
+                }
+            }
+            let Some((_, items)) = path.last_mut() else {
+                return Ok(());
+            };
+            current = next_item(self, items);
+            if current.is_none() {
+                path.pop();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_that_cannot_be_walked_are_refused() {
+        let handle = |v: DefValue| v.as_chunk_ref().expect("container");
+        let reason = |arena: &ScriptArena, v| arena.check_walkable(v).map_err(|e| e.to_string());
+        let mut arena = ScriptArena::with_default_limits();
+
+        // Shared values are fine, a value inside itself is not, at any distance.
+        let shared = arena.alloc_list().expect("list");
+        let map = arena.alloc_map().expect("map");
+        for name in ["a", "b"] {
+            let key = arena.alloc_str(name).expect("key");
+            arena.map_insert(handle(map), key, shared).expect("insert");
+        }
+        assert_eq!(reason(&arena, map), Ok(()));
+        arena.list_push(handle(shared), map).expect("push");
+        for value in [map, shared] {
+            let text = reason(&arena, value).expect_err("contains itself");
+            assert!(text.contains(SELF_REFERENCE_MESSAGE), "{text}");
+        }
+
+        // Every list holds the one before it.
+        let mut chain = arena.alloc_list().expect("list");
+        for _ in 1..MAX_VALUE_DEPTH {
+            let outer = arena.alloc_list().expect("list");
+            arena.list_push(handle(outer), chain).expect("push");
+            chain = outer;
+        }
+        assert_eq!(reason(&arena, chain), Ok(()));
+        let outer = arena.alloc_list().expect("list");
+        arena.list_push(handle(outer), chain).expect("push");
+        assert!(reason(&arena, outer).is_err(), "one level too deep");
+
+        // Every list holds the one before it twice: 40 lists unfold to 2^40 values.
+        let mut double = arena.alloc_list().expect("list");
+        for _ in 0..40 {
+            let outer = arena.alloc_list().expect("list");
+            arena.list_push(handle(outer), double).expect("push");
+            arena.list_push(handle(outer), double).expect("push");
+            double = outer;
+        }
+        if !cfg!(miri) {
+            assert!(reason(&arena, double).is_err(), "too large");
+        }
+    }
 
     #[test]
     fn layout_constants_are_consistent() {

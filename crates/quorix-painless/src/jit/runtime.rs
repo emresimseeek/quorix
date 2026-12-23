@@ -412,6 +412,11 @@ fn string_from_def(arena: &ScriptArena, value: DefValue) -> Result<String, Scrip
 }
 
 fn stringify_def(arena: &ScriptArena, value: DefValue) -> Result<String, ScriptError> {
+    arena.check_walkable(value)?;
+    stringify_walked(arena, value)
+}
+
+fn stringify_walked(arena: &ScriptArena, value: DefValue) -> Result<String, ScriptError> {
     match value.tag {
         x if x == ValueTag::Null as u64 => Ok("null".to_owned()),
         x if x == ValueTag::Bool as u64 => Ok((value.payload != 0).to_string()),
@@ -433,7 +438,7 @@ fn stringify_def(arena: &ScriptArena, value: DefValue) -> Result<String, ScriptE
                 let item = arena
                     .list_get(handle, index)
                     .ok_or(ScriptError::IllegalState)?;
-                parts.push(stringify_def(arena, item)?);
+                parts.push(stringify_walked(arena, item)?);
             }
             Ok(format!("[{}]", parts.join(", ")))
         }
@@ -444,8 +449,8 @@ fn stringify_def(arena: &ScriptArena, value: DefValue) -> Result<String, ScriptE
             for (key, item) in entries {
                 parts.push(format!(
                     "{}={}",
-                    stringify_def(arena, key)?,
-                    stringify_def(arena, item)?
+                    stringify_walked(arena, key)?,
+                    stringify_walked(arena, item)?
                 ));
             }
             Ok(format!("{{{}}}", parts.join(", ")))

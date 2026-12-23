@@ -311,3 +311,40 @@ fn derived_mapping_parser_and_evaluator_emit_and_match_queries() {
         })
     ));
 }
+
+#[test]
+fn values_that_contain_themselves_are_an_error_and_no_endless_walk() {
+    let raw = br#"{"n":1}"#;
+    for source in [
+        "ctx._source.ctx = ctx",
+        "def l = []; l.add(l); ctx._source.l = l",
+        "def l = []; for (int i = 0; i < 5000; i++) { def o = []; o.add(l); l = o } ctx._source.l = l",
+        "def l = []; for (int i = 0; i < 60; i++) { def o = []; o.add(l); o.add(l); l = o } ctx._source.l = l",
+        "def l = []; l.add(l); ctx._source.s = l.toString()",
+        "def l = []; l.add(l); l.add(l); def m = []; m.add(m); m.add(m); ctx._source.s = '' + l + (l == m)",
+    ] {
+        let mut mutator =
+            CompiledSourceMutator::compile_update(&ScriptSpec::painless(source)).expect(source);
+        let result = mutator.apply(&SourceMutationInput {
+            source_json: raw,
+            id: "1",
+            index: "items",
+            now_millis: 0,
+        });
+        assert!(result.is_err(), "{source}");
+    }
+
+    let mut value = CompiledSearchScript::compile(
+        &ScriptSpec::painless("def x = [:]; def y = [:]; x.a = y; y.a = x; return x"),
+        ScriptContext::Field,
+    )
+    .expect("compile");
+    let err = value
+        .eval_on_provider(None, None, 0.0, &[], None)
+        .expect_err("contains itself");
+    assert!(
+        err.to_string()
+            .contains("Iterable object is self-referencing itself"),
+        "{err}"
+    );
+}

@@ -258,7 +258,8 @@ impl ScriptValue {
         }
     }
 
-    /// Decodes a [`DefValue`] backed by `arena` into an owned [`ScriptValue`].
+    /// Decodes a [`DefValue`] backed by `arena` into an owned [`ScriptValue`]. A list or map
+    /// that a script made has to pass [`ensure_walkable`] first.
     #[must_use]
     pub fn from_def_value(value: DefValue, arena: &ScriptArena) -> Self {
         match value.tag() {
@@ -1206,6 +1207,7 @@ impl CompiledSearchScript {
             source_bytes,
             mask_fn,
         )?;
+        ensure_walkable(output.value, &self.arena)?;
         Ok(ScriptValue::from_def_value(output.value, &self.arena))
     }
 
@@ -1222,6 +1224,7 @@ impl CompiledSearchScript {
             self.exec_raw_with_source(provider, security, 0.0, &[], None, source_bytes, mask_fn)?;
         let mut emitted = Vec::with_capacity(output.emitted.len());
         for dv in output.emitted {
+            ensure_walkable(dv, &self.arena)?;
             emitted.push(ScriptValue::from_def_value(dv, &self.arena));
         }
         Ok(emitted)
@@ -1433,6 +1436,7 @@ impl CompiledSearchScript {
                 .map_err(map_script_err)?
         };
 
+        ensure_walkable(state_dv, &self.arena)?;
         Ok(ScriptValue::from_def_value(state_dv, &self.arena))
     }
 }
@@ -1462,6 +1466,15 @@ fn build_params_map(
             .map_err(map_script_err)?;
     }
     Ok(m)
+}
+
+/// Refuses a value that contains itself or that cannot be written out in bounded time.
+pub(crate) fn ensure_walkable(value: DefValue, arena: &ScriptArena) -> QuorixResult<()> {
+    arena
+        .check_walkable(value)
+        .map_err(|err| QuorixError::IllegalArgument {
+            reason: err.to_string(),
+        })
 }
 
 fn map_script_err(err: impl std::fmt::Display) -> QuorixError {

@@ -11,7 +11,7 @@ use quorix_painless::{
     Tier0Vm, ValueTag, compile_tier0,
 };
 
-use crate::script_exec::{ScriptParam, ScriptSpec};
+use crate::script_exec::{ScriptParam, ScriptSpec, ensure_walkable};
 use crate::source_hydrate::{hydrate_json_bytes_unrestricted, write_def_value_json};
 
 /// Resulting document operation extracted from `ctx.op` after running an Update/Ingest script.
@@ -218,6 +218,7 @@ impl CompiledSourceMutator {
                     .arena
                     .map_get(ctx_handle, &k_source)
                     .unwrap_or_else(DefValue::null);
+                ensure_walkable(after_dv, &self.arena)?;
                 let mut after_json = Vec::with_capacity(before_json.len() + 32);
                 write_def_value_json(after_dv, &self.arena, &mut after_json);
                 if after_json == before_json {
@@ -353,6 +354,7 @@ impl CompiledSourceMutator {
             .arena
             .map_get(ctx, &k_source)
             .unwrap_or_else(DefValue::null);
+        ensure_walkable(after, &self.arena)?;
         let mut source = Vec::with_capacity(doc.source_json.len() + 32);
         write_def_value_json(after, &self.arena, &mut source);
 
@@ -424,6 +426,7 @@ impl CompiledSourceMutator {
                     .and_then(|h| self.arena.get_str(h))
                     .map(str::to_owned)),
                 _ => {
+                    ensure_walkable(dv, &self.arena)?;
                     let mut out = Vec::new();
                     write_def_value_json(dv, &self.arena, &mut out);
                     Ok(Some(String::from_utf8_lossy(&out).into_owned()))

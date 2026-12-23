@@ -497,6 +497,9 @@ fn op_execute_script(
     };
 
     let mut out = Vec::with_capacity(96);
+    if let Err(err) = arena.check_walkable(output.value) {
+        return Ok(script_error_response(&err));
+    }
     out.extend_from_slice(b"{\"result\":");
     match context {
         ScriptContext::Score => match def_value_as_f64(&arena, output.value) {
