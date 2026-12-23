@@ -56,13 +56,30 @@ pub(crate) fn reject_pattern_on_non_string(
         return Ok(());
     };
     if NON_STRING_TYPES.contains(&type_name.as_str()) {
-        return Err(QuorixError::IllegalArgument {
+        return Err(QuorixError::AggregationExecution {
             reason: format!(
                 "Aggregation [{agg_name}] cannot support regular expression style include/exclude settings as they can only be applied to string fields. Use an array of values for include/exclude clauses"
             ),
         });
     }
     Ok(())
+}
+
+/// A geo metric only reads `geo_point` (and, for bounds, `geo_shape`) fields.
+pub(crate) fn require_geo_field(
+    agg: &str,
+    field: &str,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    match field_type_name(field, segments, sec) {
+        Some(t) if t != "geo_point" && t != "geo_shape" => Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Field [{field}] of type [{t}] is not supported for aggregation [{agg}]"
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Turns the date strings of a values list into the epoch milliseconds the keys of a `date`

@@ -642,96 +642,122 @@ where
     };
 
     let num_fields = spec.terms.len();
+    let excludes: Vec<Option<CompiledFilterPair>> = spec
+        .terms
+        .iter()
+        .map(|t| {
+            t.exclude
+                .as_ref()
+                .map(|e| CompiledFilterPair::from_options(None, Some(e)))
+                .transpose()
+        })
+        .collect::<QuorixResult<_>>()?;
     let mut counts: HashMap<Vec<HashBucketKey>, u64> = HashMap::new();
     let mut mask = SelectionMask::new_empty();
 
     // Pass 1: count composite keys across all live/permitted docs.
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let max_doc = segment.effective_live_docs(sec).max_doc();
-        let mut base_doc = 0_u32;
-        while base_doc < max_doc {
-            mask.clear_all();
-            fill_mask(seg_idx, base_doc, &mut mask);
-            let rem = (max_doc - base_doc) as usize;
-            if rem < MICRO_BATCH_DOCS {
-                mask.mask_tail(rem);
-            }
-            let (eff, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
-            if active > 0 {
-                let mut field_maps = Vec::with_capacity(num_fields);
-                for term_field in &spec.terms {
-                    field_maps.push(extract_batch_field_keys(
-                        segment.as_ref(),
-                        sec,
-                        &term_field.field,
-                        base_doc,
-                        &eff,
-                    )?);
+    // With `min_doc_count` 0 a second walk over every live doc adds the keys the query missed.
+    let passes = if final_min_doc == 0 { 2 } else { 1 };
+    for pass in 0..passes {
+        let zero_pass = pass == 1;
+        let add = u64::from(!zero_pass);
+        for (seg_idx, segment) in segments.iter().enumerate() {
+            let max_doc = segment.effective_live_docs(sec).max_doc();
+            let mut base_doc = 0_u32;
+            while base_doc < max_doc {
+                mask.clear_all();
+                if zero_pass {
+                    mask = SelectionMask::new_all();
+                } else {
+                    fill_mask(seg_idx, base_doc, &mut mask);
                 }
-
-                for (w_idx, mut word) in eff.into_iter().enumerate() {
-                    while word != 0 {
-                        let bit = word.trailing_zeros() as usize;
-                        word &= word - 1;
-                        let local = (w_idx * 64 + bit) as u16;
-                        let mut per_field_vals: Vec<Vec<HashBucketKey>> =
-                            Vec::with_capacity(num_fields);
-                        let mut skip_doc = false;
-                        for (f_idx, term_field) in spec.terms.iter().enumerate() {
-                            if let Some(vals) = field_maps[f_idx].get(&local)
-                                && !vals.is_empty()
-                            {
-                                per_field_vals.push(vals.clone());
-                            } else if let Some(ref missing) = term_field.missing {
-                                per_field_vals.push(vec![HashBucketKey::from_missing(missing)]);
-                            } else {
-                                skip_doc = true;
-                                break;
+                let rem = (max_doc - base_doc) as usize;
+                if rem < MICRO_BATCH_DOCS {
+                    mask.mask_tail(rem);
+                }
+                let (eff, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+                if active > 0 {
+                    let mut field_maps = Vec::with_capacity(num_fields);
+                    for (f_idx, term_field) in spec.terms.iter().enumerate() {
+                        let mut keys = extract_batch_field_keys(
+                            segment.as_ref(),
+                            sec,
+                            &term_field.field,
+                            base_doc,
+                            &eff,
+                        )?;
+                        if let Some(excl) = &excludes[f_idx] {
+                            for vals in keys.values_mut() {
+                                vals.retain(|k| excl.accepts(&k.as_filter_string()));
                             }
                         }
-                        if skip_doc {
-                            continue;
-                        }
+                        field_maps.push(keys);
+                    }
 
-                        // Cartesian product deduplicated per doc.
-                        let mut tuples: Vec<Vec<HashBucketKey>> =
-                            vec![Vec::with_capacity(num_fields)];
-                        for vals in &per_field_vals {
-                            let mut next = Vec::with_capacity(tuples.len() * vals.len());
-                            for prefix in &tuples {
-                                for v in vals {
-                                    let mut t = prefix.clone();
-                                    t.push(v.clone());
-                                    next.push(t);
+                    for (w_idx, mut word) in eff.into_iter().enumerate() {
+                        while word != 0 {
+                            let bit = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let local = (w_idx * 64 + bit) as u16;
+                            let mut per_field_vals: Vec<Vec<HashBucketKey>> =
+                                Vec::with_capacity(num_fields);
+                            let mut skip_doc = false;
+                            for (f_idx, term_field) in spec.terms.iter().enumerate() {
+                                if let Some(vals) = field_maps[f_idx].get(&local)
+                                    && !vals.is_empty()
+                                {
+                                    per_field_vals.push(vals.clone());
+                                } else if let Some(ref missing) = term_field.missing {
+                                    per_field_vals.push(vec![HashBucketKey::from_missing(missing)]);
+                                } else {
+                                    skip_doc = true;
+                                    break;
                                 }
                             }
-                            tuples = next;
-                        }
-
-                        let mut seen_doc: HashSet<Vec<HashBucketKey>> =
-                            HashSet::with_capacity(tuples.len());
-                        for tuple in tuples {
-                            if !seen_doc.insert(tuple.clone()) {
+                            if skip_doc {
                                 continue;
                             }
-                            if let Some(c) = counts.get_mut(&tuple) {
-                                *c += 1;
-                            } else {
-                                let est = tuple
-                                    .iter()
-                                    .map(HashBucketKey::estimated_bytes)
-                                    .fold(64_u64, u64::saturating_add);
-                                tracker.reserve(est)?;
-                                counts.insert(tuple, 1);
+
+                            // Cartesian product deduplicated per doc.
+                            let mut tuples: Vec<Vec<HashBucketKey>> =
+                                vec![Vec::with_capacity(num_fields)];
+                            for vals in &per_field_vals {
+                                let mut next = Vec::with_capacity(tuples.len() * vals.len());
+                                for prefix in &tuples {
+                                    for v in vals {
+                                        let mut t = prefix.clone();
+                                        t.push(v.clone());
+                                        next.push(t);
+                                    }
+                                }
+                                tuples = next;
+                            }
+
+                            let mut seen_doc: HashSet<Vec<HashBucketKey>> =
+                                HashSet::with_capacity(tuples.len());
+                            for tuple in tuples {
+                                if !seen_doc.insert(tuple.clone()) {
+                                    continue;
+                                }
+                                if let Some(c) = counts.get_mut(&tuple) {
+                                    *c += add;
+                                } else {
+                                    let est = tuple
+                                        .iter()
+                                        .map(HashBucketKey::estimated_bytes)
+                                        .fold(64_u64, u64::saturating_add);
+                                    tracker.reserve(est)?;
+                                    counts.insert(tuple, add);
+                                }
                             }
                         }
                     }
                 }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
             }
-            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                break;
-            };
-            base_doc = next;
         }
     }
 
@@ -755,9 +781,7 @@ where
     }
 
     let candidate_limit = if has_sub_order {
-        qualifying
-            .len()
-            .min(spec.effective_shard_size().max(spec.size))
+        qualifying.len()
     } else {
         qualifying.len().min(spec.size)
     };
@@ -778,7 +802,27 @@ where
     let mut buckets: Vec<MultiTermsBucket> = winners
         .iter()
         .map(|(tuple, doc_count)| {
-            let key: Vec<BucketKey> = tuple.iter().map(HashBucketKey::to_bucket_key).collect();
+            let key: Vec<BucketKey> = tuple
+                .iter()
+                .zip(&spec.terms)
+                .map(
+                    |(k, term)| match (k.to_bucket_key(), term.time_zone.as_deref()) {
+                        (BucketKey::Integer(ms), Some(zone)) => {
+                            crate::histogram::resolve_time_zone(Some(zone)).map_or(
+                                BucketKey::Integer(ms),
+                                |tz| {
+                                    BucketKey::String(
+                                        crate::histogram::format_epoch_millis_with_format(
+                                            ms, &tz, None,
+                                        ),
+                                    )
+                                },
+                            )
+                        }
+                        (other, _) => other,
+                    },
+                )
+                .collect();
             let key_as_string = key
                 .iter()
                 .map(|k| k.as_filter_string().into_owned())
@@ -817,14 +861,20 @@ where
                 let (eff, active) = effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
                 if active > 0 {
                     let mut field_maps = Vec::with_capacity(num_fields);
-                    for term_field in &spec.terms {
-                        field_maps.push(extract_batch_field_keys(
+                    for (f_idx, term_field) in spec.terms.iter().enumerate() {
+                        let mut keys = extract_batch_field_keys(
                             segment.as_ref(),
                             sec,
                             &term_field.field,
                             base_doc,
                             &eff,
-                        )?);
+                        )?;
+                        if let Some(excl) = &excludes[f_idx] {
+                            for vals in keys.values_mut() {
+                                vals.retain(|k| excl.accepts(&k.as_filter_string()));
+                            }
+                        }
+                        field_maps.push(keys);
                     }
                     for (w_idx, mut word) in eff.into_iter().enumerate() {
                         while word != 0 {
@@ -1066,7 +1116,16 @@ where
         });
     }
 
-    let filters = CompiledFilterPair::from_options(spec.include.as_ref(), spec.exclude.as_ref())?;
+    let (col_kind, col_format) = rare_column_render(&spec.field, segments, sec);
+    let (include, exclude) = if col_kind == Some(ColumnKind::DateMillis) {
+        (
+            crate::term_filters::dates_to_millis(spec.include.as_ref(), col_format.as_deref()),
+            crate::term_filters::dates_to_millis(spec.exclude.as_ref(), col_format.as_deref()),
+        )
+    } else {
+        (spec.include.clone(), spec.exclude.clone())
+    };
+    let filters = CompiledFilterPair::from_options(include.as_ref(), exclude.as_ref())?;
     let mut counts: HashMap<HashBucketKey, u64> = HashMap::new();
     let mut mask = SelectionMask::new_empty();
     let cap = spec.max_doc_count + 1;
@@ -1242,6 +1301,18 @@ pub fn execute_significant_terms_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
+    // A field no segment maps answers with an empty bucket list and no totals.
+    if !segments.is_empty()
+        && segments
+            .iter()
+            .all(|s| s.field_id_by_name(&spec.field, sec).is_none())
+    {
+        return Ok(SignificantTermsResult {
+            doc_count: None,
+            bg_count: None,
+            buckets: Vec::new(),
+        });
+    }
     let filters = CompiledFilterPair::from_options(spec.include.as_ref(), spec.exclude.as_ref())?;
     let allow_zero = sec.can_use_min_doc_count_zero();
     let min_doc = if !allow_zero && spec.min_doc_count == 0 {
@@ -1383,8 +1454,8 @@ where
     }
 
     Ok(SignificantTermsResult {
-        doc_count: fg_total,
-        bg_count: bg_total,
+        doc_count: Some(fg_total),
+        bg_count: Some(bg_total),
         buckets,
     })
 }
@@ -1819,8 +1890,8 @@ fn finalize_significant_text(
     }
 
     Ok(SignificantTermsResult {
-        doc_count: prep.fg_total,
-        bg_count: prep.bg_total,
+        doc_count: Some(prep.fg_total),
+        bg_count: Some(prep.bg_total),
         buckets,
     })
 }

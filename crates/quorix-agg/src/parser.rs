@@ -1653,6 +1653,17 @@ impl<'a> AggParser<'a> {
         Ok(WeightedAvgTerm { field, missing })
     }
 
+    /// `from` or `size` of a `top_hits`; a negative value is an illegal argument.
+    fn read_top_hits_count(&mut self, which: &str) -> QuorixResult<usize> {
+        let v = self.read_i64_value(&format!("top_hits.{which}"))?;
+        usize::try_from(v).map_err(|_| QuorixError::IllegalArgument {
+            reason: format!(
+                "[{which}] must be greater than or equal to 0. Found [{v}] in [{}]",
+                self.agg_name
+            ),
+        })
+    }
+
     fn read_u64_value(&mut self, field_name: &str) -> QuorixResult<u64> {
         match self.skip_ws() {
             Some(b) if b.is_ascii_digit() => {
@@ -1896,6 +1907,9 @@ impl<'a> AggParser<'a> {
                 "field" => field = Some(self.read_string()?),
                 "percents" => {
                     let ps = self.read_f64_array("percents", depth + 1)?;
+                    if ps.is_empty() {
+                        return Err(self.error_at_prev("[percents] must not be empty".to_owned()));
+                    }
                     for &p in &ps {
                         if !(0.0..=100.0).contains(&p) {
                             return Err(self.error_at_prev(format!(
@@ -4409,8 +4423,8 @@ impl<'a> AggParser<'a> {
             let key = self.read_string()?;
             self.expect_byte(b':', "':' in [top_hits]")?;
             match key.as_str() {
-                "from" => spec.from = self.read_u64_value("top_hits.from")? as usize,
-                "size" => spec.size = self.read_u64_value("top_hits.size")? as usize,
+                "from" => spec.from = self.read_top_hits_count("from")?,
+                "size" => spec.size = self.read_top_hits_count("size")?,
                 "sort" => spec.sort = self.parse_top_sort_array(depth + 1)?,
                 "_source" => {
                     source_explicit = true;
@@ -4720,11 +4734,6 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        if spec.fields.is_empty() {
-            return Err(
-                self.error_at_prev("[matrix_stats] aggregation requires non-empty [fields]")
-            );
-        }
         // Results are reported in field-name order, whatever order the request lists them in.
         spec.fields.sort();
         spec.fields.dedup();
@@ -4910,6 +4919,11 @@ impl<'a> AggParser<'a> {
                                     let format = self.read_string()?;
                                     self.value_source().format = Some(format);
                                 }
+                                "exclude" => {
+                                    item.exclude =
+                                        Some(self.parse_terms_filter("exclude", depth + 1)?)
+                                }
+                                "time_zone" => item.time_zone = Some(self.read_string()?),
                                 other => {
                                     const ITEM: &[&str] = &[
                                         "field",

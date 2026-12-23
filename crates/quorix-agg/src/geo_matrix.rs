@@ -615,7 +615,7 @@ impl MatrixStatsAccumulator {
     /// Feeds one document's per-field reduced values into the multivariate moments.
     pub fn push_doc(&mut self, values: &[Option<f64>]) {
         let k = self.spec.fields.len();
-        if values.len() != k {
+        if k == 0 || values.len() != k {
             return;
         }
         // A document counts only when every field has a value.
@@ -699,7 +699,11 @@ impl MetricAccumulator for MatrixStatsAccumulator {
         }
         MetricResult::MatrixStats(Box::new(MatrixStatsResult {
             doc_count: self.doc_count,
-            fields: fields_out,
+            fields: if self.doc_count == 0 {
+                Vec::new()
+            } else {
+                fields_out
+            },
         }))
     }
 
@@ -869,5 +873,24 @@ impl SegmentAggregator for MatrixStatsAccumulator {
 
     fn finalize_metric(&self) -> MetricResult {
         MetricAccumulator::finalize(self)
+    }
+}
+
+#[cfg(test)]
+mod hash_order_tests {
+    use super::java_hash_map_order;
+
+    fn listed(names: &[&str]) -> Vec<String> {
+        let owned: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        java_hash_map_order(&owned)
+            .into_iter()
+            .map(|i| owned[i].clone())
+            .collect()
+    }
+
+    #[test]
+    fn fields_follow_java_hash_map_order() {
+        assert_eq!(listed(&["val1", "val2", "val3"]), ["val3", "val2", "val1"]);
+        assert_eq!(listed(&["a", "b", "zeta"]), ["zeta", "a", "b"]);
     }
 }

@@ -57,7 +57,18 @@ pub fn execute_range_agg(
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<RangeResult> {
-    let n = spec.ranges.len();
+    let mut sorted_ranges = spec.ranges.clone();
+    sorted_ranges.sort_by(|x, y| {
+        let f = x
+            .from
+            .unwrap_or(f64::NEG_INFINITY)
+            .total_cmp(&y.from.unwrap_or(f64::NEG_INFINITY));
+        f.then(
+            x.to.unwrap_or(f64::INFINITY)
+                .total_cmp(&y.to.unwrap_or(f64::INFINITY)),
+        )
+    });
+    let n = sorted_ranges.len();
     let has_sub_aggs = !sub_aggs.is_empty();
     tracker.reserve((n as u64).saturating_mul(core::mem::size_of::<u64>() as u64))?;
 
@@ -77,8 +88,7 @@ pub fn execute_range_agg(
             let fid = s.field_id_by_name(&spec.field, sec)?;
             s.agg_doc_values(fid, sec).map(|dv| dv.column_kind())
         }) == Some(ColumnKind::NumericI64);
-    let match_bounds: Vec<(Option<f64>, Option<f64>)> = spec
-        .ranges
+    let match_bounds: Vec<(Option<f64>, Option<f64>)> = sorted_ranges
         .iter()
         .map(|r| {
             if integer_field {
@@ -116,12 +126,12 @@ pub fn execute_range_agg(
     }
 
     let mut out = Vec::with_capacity(n);
-    for (i, entry) in spec.ranges.iter().enumerate() {
+    for (i, entry) in sorted_ranges.iter().enumerate() {
         let key_str = entry
             .key
             .clone()
             .unwrap_or_else(|| default_numeric_range_key(entry.from, entry.to));
-        let sub_res = if has_sub_aggs && counts[i] > 0 {
+        let sub_res = if has_sub_aggs {
             run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
         } else {
             BTreeMap::new()
@@ -215,6 +225,7 @@ pub fn execute_date_range_agg(
             to_as_string,
         });
     }
+    compiled.sort_by_key(|r| (r.from.unwrap_or(i64::MIN), r.to.unwrap_or(i64::MAX)));
 
     let n = compiled.len();
     let has_sub_aggs = !sub_aggs.is_empty();
@@ -252,7 +263,7 @@ pub fn execute_date_range_agg(
 
     let mut out = Vec::with_capacity(n);
     for (i, r) in compiled.into_iter().enumerate() {
-        let sub_res = if has_sub_aggs && counts[i] > 0 {
+        let sub_res = if has_sub_aggs {
             run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
         } else {
             BTreeMap::new()
@@ -542,7 +553,7 @@ pub fn execute_ip_range_agg(
 
     let mut out = Vec::with_capacity(n);
     for (i, r) in compiled.into_iter().enumerate() {
-        let sub_res = if has_sub_aggs && counts[i] > 0 {
+        let sub_res = if has_sub_aggs {
             run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
         } else {
             BTreeMap::new()

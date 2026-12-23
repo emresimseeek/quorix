@@ -493,6 +493,12 @@ pub struct MultiTermField {
     /// Optional missing value substitution for this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<TermsMissing>,
+    /// Terms of this item that are left out of the composite keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<TermsFilter>,
+    /// Time zone a date item renders its key in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 impl MultiTermField {
@@ -502,6 +508,8 @@ impl MultiTermField {
         Self {
             field: field.into(),
             missing: None,
+            exclude: None,
+            time_zone: None,
         }
     }
 }
@@ -1506,10 +1514,12 @@ pub struct SignificantTermsBucket {
 /// OpenSearch 3.10.1 JSON-serializable `significant_terms` / `significant_text` result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignificantTermsResult {
-    /// Total foreground document count.
-    pub doc_count: u64,
-    /// Total background document count.
-    pub bg_count: u64,
+    /// Total foreground document count; absent when no segment maps the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_count: Option<u64>,
+    /// Total background document count; absent when no segment maps the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_count: Option<u64>,
     /// Ranked significant term buckets.
     pub buckets: Vec<SignificantTermsBucket>,
 }
@@ -2416,6 +2426,7 @@ pub struct MatrixStatsResult {
     /// Number of documents contributing at least one value (or missing substitution).
     pub doc_count: u64,
     /// Per-field multivariate statistics entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<MatrixStatsFieldResult>,
 }
 

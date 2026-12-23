@@ -1050,7 +1050,12 @@ fn collect_sibling_series(
     let key_texts = date_bucket_key_texts(bucket_res);
     for (idx, bucket) in buckets.into_iter().enumerate() {
         if rest.len() == 1 {
-            let val = resolve_bucket_metric_value(&bucket, rest, path_raw)?;
+            let mut val = resolve_bucket_metric_value(&bucket, rest, path_raw)?;
+            // An empty bucket is a gap unless the series is the document count itself.
+            let is_count = matches!(&rest[0], BucketsPathSegment::Count);
+            if bucket.doc_count == 0 && !is_count {
+                val = None;
+            }
             let key = match key_texts.as_ref().and_then(|texts| texts.get(idx)) {
                 Some(text) => BucketKey::String((*text).to_owned()),
                 None => bucket.key,
@@ -1601,17 +1606,17 @@ fn execute_sibling_pipeline(
             }
             let min = Some(state.min);
             let max = Some(state.max);
-            let avg = Some(state.mean);
+            let avg = Some(state.mean());
             let sum = state.sum;
             let sum_of_squares = Some(state.sum_of_squares);
             let var_pop = state.variance_population();
             let var_samp = state.variance_sampling();
             let std_pop = var_pop.map(f64::sqrt);
             let std_samp = var_samp.map(f64::sqrt);
-            let upper_pop = std_pop.map(|sd| state.mean + spec.sigma * sd);
-            let lower_pop = std_pop.map(|sd| state.mean - spec.sigma * sd);
-            let upper_samp = std_samp.map(|sd| state.mean + spec.sigma * sd);
-            let lower_samp = std_samp.map(|sd| state.mean - spec.sigma * sd);
+            let upper_pop = std_pop.map(|sd| state.mean() + spec.sigma * sd);
+            let lower_pop = std_pop.map(|sd| state.mean() - spec.sigma * sd);
+            let upper_samp = std_samp.map(|sd| state.mean() + spec.sigma * sd);
+            let lower_samp = std_samp.map(|sd| state.mean() - spec.sigma * sd);
             Ok(PipelineResult::ExtendedStats(Box::new(
                 ExtendedStatsResult {
                     count: state.count,

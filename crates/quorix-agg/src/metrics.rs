@@ -221,14 +221,14 @@ impl WithSimd for WeightedSumF64Kernel<'_> {
 pub struct WelfordState {
     /// Total count of values observed.
     pub count: u64,
-    /// Running mean.
-    pub mean: f64,
-    /// Sum of squared deviations from the current mean (`sum((x_i - mean)^2)`).
-    pub m2: f64,
-    /// Running sum of raw values (`sum(x_i)`).
+    /// Compensated running sum of raw values (`sum(x_i)`).
     pub sum: f64,
-    /// Running sum of squared raw values (`sum(x_i^2)`).
+    /// Running correction of [`Self::sum`].
+    sum_delta: f64,
+    /// Compensated running sum of squared raw values (`sum(x_i^2)`).
     pub sum_of_squares: f64,
+    /// Running correction of [`Self::sum_of_squares`].
+    squares_delta: f64,
     /// Running minimum (`f64::INFINITY` when `count == 0`).
     pub min: f64,
     /// Running maximum (`f64::NEG_INFINITY` when `count == 0`).
@@ -241,31 +241,47 @@ impl Default for WelfordState {
     }
 }
 
+/// One step of Kahan summation; a non-finite value is added to the tally as is.
+#[inline]
+fn kahan_add(sum: &mut f64, delta: &mut f64, value: f64) {
+    if !value.is_finite() {
+        *sum += value;
+    }
+    if sum.is_finite() {
+        let corrected = value + *delta;
+        let updated = *sum + corrected;
+        *delta = corrected - (updated - *sum);
+        *sum = updated;
+    }
+}
+
 impl WelfordState {
     /// Creates an empty [`WelfordState`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
             count: 0,
-            mean: 0.0,
-            m2: 0.0,
             sum: 0.0,
+            sum_delta: 0.0,
             sum_of_squares: 0.0,
+            squares_delta: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
         }
+    }
+
+    /// Mean of the observations (`sum / count`), `NaN` when empty.
+    #[must_use]
+    pub fn mean(&self) -> f64 {
+        self.sum / (self.count as f64)
     }
 
     /// Updates the running state with a single observation `x`.
     #[inline]
     pub fn push(&mut self, x: f64) {
         self.count += 1;
-        let delta = x - self.mean;
-        self.mean += delta / (self.count as f64);
-        let delta2 = x - self.mean;
-        self.m2 += delta * delta2;
-        self.sum += x;
-        self.sum_of_squares += x * x;
+        kahan_add(&mut self.sum, &mut self.sum_delta, x);
+        kahan_add(&mut self.sum_of_squares, &mut self.squares_delta, x * x);
         if x < self.min {
             self.min = x;
         }
@@ -277,53 +293,20 @@ impl WelfordState {
     /// Updates the running state with `repeat` identical observations of `x` (used for `missing`).
     #[inline]
     pub fn push_repeated(&mut self, x: f64, repeat: u64) {
-        if repeat == 0 {
-            return;
+        for _ in 0..repeat {
+            self.push(x);
         }
-        let batch = Self {
-            count: repeat,
-            mean: x,
-            m2: 0.0,
-            sum: x * (repeat as f64),
-            sum_of_squares: x * x * (repeat as f64),
-            min: x,
-            max: x,
-        };
-        self.merge(&batch);
     }
 
-    /// Updates the running state from a slice of values by building a local batch state and
-    /// merging via Chan's parallel formula.
+    /// Updates the running state from a slice of values.
     #[inline]
     pub fn push_slice(&mut self, values: &[f64]) {
-        if values.is_empty() {
-            return;
-        }
-        let Some((sum, min_val, max_val)) = simd_sum_min_max_f64(values) else {
-            return;
-        };
-        let n = values.len() as f64;
-        let mean = sum / n;
-        let mut m2 = 0.0_f64;
-        let mut sum_sq = 0.0_f64;
         for &x in values {
-            let d = x - mean;
-            m2 += d * d;
-            sum_sq += x * x;
+            self.push(x);
         }
-        let batch = Self {
-            count: values.len() as u64,
-            mean,
-            m2,
-            sum,
-            sum_of_squares: sum_sq,
-            min: min_val,
-            max: max_val,
-        };
-        self.merge(&batch);
     }
 
-    /// Merges `other` into `self` using Chan's parallel variance update algorithm.
+    /// Merges `other` into `self`, adding its sums like OpenSearch does when shard results meet.
     #[inline]
     pub fn merge(&mut self, other: &Self) {
         if other.count == 0 {
@@ -333,15 +316,13 @@ impl WelfordState {
             *self = *other;
             return;
         }
-        let n1 = self.count as f64;
-        let n2 = other.count as f64;
-        let total = n1 + n2;
-        let delta = other.mean - self.mean;
-        self.mean += delta * (n2 / total);
-        self.m2 += other.m2 + delta * delta * (n1 * n2 / total);
         self.count += other.count;
-        self.sum += other.sum;
-        self.sum_of_squares += other.sum_of_squares;
+        kahan_add(&mut self.sum, &mut self.sum_delta, other.sum);
+        kahan_add(
+            &mut self.sum_of_squares,
+            &mut self.squares_delta,
+            other.sum_of_squares,
+        );
         if other.min < self.min {
             self.min = other.min;
         }
@@ -350,7 +331,8 @@ impl WelfordState {
         }
     }
 
-    /// Returns population variance (`m2 / count`), or `None` when `count == 0`.
+    /// Returns population variance (`(sum_of_squares - sum^2 / count) / count`), or `None` when
+    /// `count == 0`.
     #[must_use]
     pub fn variance_population(&self) -> Option<f64> {
         if self.count == 0 {
@@ -360,7 +342,7 @@ impl WelfordState {
         }
     }
 
-    /// Returns sample variance (`m2 / (count - 1)`), or `None` when `count < 2`.
+    /// Returns sample variance (divided by `count - 1`), or `None` when `count < 2`.
     #[must_use]
     pub fn variance_sampling(&self) -> Option<f64> {
         if self.count < 2 {
@@ -372,16 +354,11 @@ impl WelfordState {
         }
     }
 
-    /// Variance over `divisor`. When the sum of squares overflows, OpenSearch's raw-moment
-    /// formula `(sum_of_squares - sum^2 / count) / divisor` is used instead of the running
-    /// deviations, so overflowed moments surface as `NaN` exactly like there.
+    /// Raw-moment variance over `divisor`; overflowed moments surface as `NaN` like in
+    /// OpenSearch.
     #[inline]
     fn moment_variance(&self, divisor: f64) -> f64 {
-        if self.sum_of_squares.is_finite() {
-            self.m2 / divisor
-        } else {
-            (self.sum_of_squares - (self.sum * self.sum) / (self.count as f64)) / divisor
-        }
+        (self.sum_of_squares - (self.sum * self.sum) / (self.count as f64)) / divisor
     }
 }
 
@@ -841,7 +818,7 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
         }
         let min = Some(self.state.min);
         let max = Some(self.state.max);
-        let avg_val = self.state.mean;
+        let avg_val = self.state.mean();
         let avg = Some(avg_val);
         let sum = self.state.sum;
         let sum_of_squares = Some(self.state.sum_of_squares);
@@ -1780,6 +1757,24 @@ impl SegmentAggregator for AnyMetricAccumulator {
 #[cfg(test)]
 mod overflow_variance_tests {
     use super::WelfordState;
+
+    #[test]
+    fn variance_uses_compensated_raw_moments() {
+        let mut st = WelfordState::new();
+        for v in [1.0, 51.0, 101.0, 151.0] {
+            st.push(v);
+        }
+        assert_eq!(st.variance_population(), Some(3125.0));
+        let sd = st.variance_population().map(f64::sqrt).unwrap();
+        assert_eq!(st.mean() - 3.0 * sd, -91.70509831248421);
+        let mut other = WelfordState::new();
+        other.push_slice(&[1.0, 51.0]);
+        let mut rest = WelfordState::new();
+        rest.push_slice(&[101.0, 151.0]);
+        other.merge(&rest);
+        assert_eq!(other.sum, 304.0);
+        assert_eq!(other.sum_of_squares, 35604.0);
+    }
 
     #[test]
     fn overflowed_sum_of_squares_yields_nan_variance() {

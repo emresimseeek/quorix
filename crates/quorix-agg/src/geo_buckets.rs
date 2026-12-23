@@ -305,7 +305,7 @@ where
 
     let mut buckets = Vec::with_capacity(num_ranges);
     for (r_idx, range) in spec.ranges.iter().enumerate() {
-        let sub_res = if !sub_aggs.is_empty() && counts[r_idx] > 0 {
+        let sub_res = if !sub_aggs.is_empty() {
             let mut per_seg = core::mem::take(&mut bucket_docs[r_idx]);
             for docs in &mut per_seg {
                 docs.sort_unstable();

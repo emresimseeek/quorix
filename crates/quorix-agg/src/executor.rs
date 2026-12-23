@@ -990,6 +990,7 @@ where
                 );
             }
             MetricAggSpec::GeoBounds(spec) => {
+                crate::term_filters::require_geo_field("geo_bounds", &spec.field, segments, sec)?;
                 let mut global = GeoBoundsAccumulator::new(spec.clone());
                 tracker.reserve(MetricAccumulator::estimated_bytes(&global))?;
                 let mut mask = SelectionMask::new_empty();
@@ -1017,6 +1018,7 @@ where
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
             }
             MetricAggSpec::GeoCentroid(spec) => {
+                crate::term_filters::require_geo_field("geo_centroid", &spec.field, segments, sec)?;
                 let mut global = GeoCentroidAccumulator::new(spec.clone());
                 tracker.reserve(MetricAccumulator::estimated_bytes(&global))?;
                 let mut mask = SelectionMask::new_empty();

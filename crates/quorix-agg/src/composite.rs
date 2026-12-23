@@ -486,6 +486,7 @@ where
                     ) if dh.format.is_some() => dh
                         .format
                         .as_deref()
+                        .filter(|f| !f.eq_ignore_ascii_case("iso8601"))
                         .and_then(|f| quorix_index::parse_date_with_format(text, f))
                         .or_else(|| {
                             let tz = resolve_time_zone(dh.time_zone.as_deref()).ok()?;
