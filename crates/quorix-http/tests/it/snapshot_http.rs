@@ -16,7 +16,6 @@ use quorix_http::{
     FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
     UnifiedHttpHandler,
 };
-use quorix_plugins::{SnapshotIndexInput, SnapshotSegmentInput};
 use serde_json::Value;
 use tokio::net::TcpStream;
 
@@ -88,22 +87,34 @@ async fn spawn_server() -> (SocketAddr, ServerHandle, Arc<SingleNodeEngine>) {
 
 #[tokio::test]
 async fn all_16_snapshot_routes_work_over_http() {
-    let (addr, handle, engine) = spawn_server().await;
+    let (addr, handle, _engine) = spawn_server().await;
 
-    // Seed 3 segments into the snapshot cluster backend.
-    engine.snapshot_cluster().put_index(SnapshotIndexInput {
-        name: "app-logs".to_owned(),
-        mappings_json: r#"{"properties":{"msg":{"type":"text"}}}"#.to_owned(),
-        settings_json: r#"{"number_of_shards":1}"#.to_owned(),
-        documents_json: r#"[{"_id":"1","_source":{"msg":"ok"}}]"#.to_owned(),
-        segments: (0..3)
-            .map(|i| SnapshotSegmentInput {
-                name: format!("_{i}.qseg"),
-                bytes: format!("http-seg-{i}").into_bytes(),
-            })
-            .collect(),
-        vectors: vec![42u8; 16],
-    });
+    // Four live indices with different documents: one content-addressed blob each.
+    for (create, write, body) in [
+        (
+            "/app-logs",
+            "/app-logs/_doc/1?refresh=true",
+            r#"{"msg":"ok"}"#,
+        ),
+        ("/app-n1", "/app-n1/_doc/1?refresh=true", r#"{"msg":"one"}"#),
+        ("/app-n2", "/app-n2/_doc/1?refresh=true", r#"{"msg":"two"}"#),
+        (
+            "/app-n3",
+            "/app-n3/_doc/1?refresh=true",
+            r#"{"msg":"three"}"#,
+        ),
+    ] {
+        let (st, _) = send(
+            addr,
+            Method::PUT,
+            create,
+            br#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"msg":{"type":"text"}}}}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = send(addr, Method::PUT, write, body.as_bytes()).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
 
     // 1. PUT /_snapshot/{repo}
     let (st, _) = send(
@@ -182,25 +193,27 @@ async fn all_16_snapshot_routes_work_over_http() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let cloned: Value = serde_json::from_slice(&b).expect("json");
-    assert_eq!(cloned["snapshot"]["stats"]["uploaded_blobs"], 0);
+    assert_eq!(cloned, serde_json::json!({"acknowledged": true}));
+    let uri = "/_snapshot/myrepo/snap1-clone";
+    let (_, b) = send(addr, Method::GET, uri, b"").await;
+    let cloned: Value = serde_json::from_slice(&b).expect("json");
+    assert_eq!(cloned["snapshots"][0]["stats"]["uploaded_blobs"], 0);
 
     // 10. POST /_snapshot/{repo}/{snap}/_restore
     let (st, b) = send(
         addr,
         Method::POST,
-        "/_snapshot/myrepo/snap1/_restore",
+        "/_snapshot/myrepo/snap1/_restore?wait_for_completion=true",
         br#"{"rename_pattern":"app-(.+)","rename_replacement":"restored-$1"}"#,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let restored: Value = serde_json::from_slice(&b).expect("json");
     assert_eq!(restored["snapshot"]["indices"][0], "restored-logs");
-    assert!(
-        engine
-            .snapshot_cluster()
-            .get_index("restored-logs")
-            .is_some()
-    );
+    let (st, b) = send(addr, Method::GET, "/restored-logs/_doc/1", b"").await;
+    assert_eq!(st, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&b).expect("json");
+    assert_eq!(doc["_source"]["msg"], "ok");
 
     // 11-13. _status (global, repo, snapshot)
     for uri in [

@@ -4,11 +4,16 @@
 use std::sync::Arc;
 
 use quorix_common::IndexSettingsUpdate;
-use quorix_plugins::{RestoredIndexData, SnapshotClusterBackend, SnapshotIndexInput};
+use quorix_plugins::{
+    RestoredIndexData, SnapshotClusterBackend, SnapshotIndexInput, SnapshotSegmentInput,
+};
 use serde_json::{Map, Value};
 
 use crate::engine::SingleNodeEngine;
 use crate::indices_ops::{is_index_closed, snapshot_create_body};
+
+/// Blob that holds the documents of an index; an unchanged index shares it between snapshots.
+const DOCUMENTS_BLOB: &str = "_documents.json";
 
 /// [`SnapshotClusterBackend`] reading from and restoring into one engine.
 pub struct EngineSnapshotBackend {
@@ -111,8 +116,11 @@ impl EngineSnapshotBackend {
             name: name.to_owned(),
             mappings_json: mappings.to_string(),
             settings_json: Value::Object(stored).to_string(),
-            documents_json: Value::Array(items).to_string(),
-            segments: Vec::new(),
+            documents_json: String::new(),
+            segments: vec![SnapshotSegmentInput {
+                name: DOCUMENTS_BLOB.to_owned(),
+                bytes: Value::Array(items).to_string().into_bytes(),
+            }],
             vectors: Vec::new(),
         })
     }
@@ -141,6 +149,14 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
 
     fn restore_index(&self, data: RestoredIndexData) -> Result<(), String> {
         let name = &data.target_name;
+        // Older snapshots hold the documents in the manifest.
+        let documents = data
+            .segments
+            .iter()
+            .find(|s| s.name == DOCUMENTS_BLOB)
+            .map_or(data.documents_json.as_bytes(), |s| s.bytes.as_slice());
+        let items = serde_json::from_slice::<Vec<Value>>(documents)
+            .map_err(|e| format!("documents of index [{name}] in the snapshot are damaged: {e}"))?;
         if self.engine.exists_index(name) {
             let closed = self
                 .engine
@@ -170,13 +186,6 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
         self.engine
             .create_index(name, body.as_bytes())
             .map_err(|e| e.to_string())?;
-        let items = serde_json::from_str::<Value>(&data.documents_json)
-            .ok()
-            .and_then(|v| match v {
-                Value::Array(a) => Some(a),
-                _ => None,
-            })
-            .unwrap_or_default();
         let mut docs = Vec::with_capacity(items.len());
         for item in items {
             let Some(id) = item.get("_id").and_then(Value::as_str) else {
