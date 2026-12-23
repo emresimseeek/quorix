@@ -76,6 +76,8 @@ mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
 #[cfg(test)]
+mod replica_restart_tests;
+#[cfg(test)]
 mod replica_routing_tests;
 mod reroute;
 mod snapshot_restore;

@@ -918,7 +918,13 @@ impl SingleNodeEngine {
             match global_checkpoint {
                 Some(global) => {
                     shard.repl.raise_global(global);
-                    retained.forget_through(global);
+                    // A commit may hold an operation whose record never reached the log: the node
+                    // died between the two, or the log is written with a delay. It cannot be
+                    // handed out again, so a copy that lacks it has to recover from files.
+                    let not_logged = (global.saturating_add(1)..=committed_max_seq_no)
+                        .rev()
+                        .find(|seq| u64::try_from(*seq).is_ok_and(|s| !by_seq.contains_key(&s)));
+                    retained.forget_through(not_logged.unwrap_or(global));
                     for op in by_seq.values() {
                         if i64::try_from(op.seq_no).is_ok_and(|seq| seq > global) {
                             retained.insert(op.clone());
