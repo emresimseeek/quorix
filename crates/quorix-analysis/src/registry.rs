@@ -21,7 +21,6 @@ use crate::extra_tokenizers::{
     PathHierarchyTokenizer, PathReplaceTokenFilter, PatternTokenizer, SimplePatternSplitTokenizer,
     SimplePatternTokenizer, ThaiTokenizer, TokenCharClass, UaxUrlEmailTokenizer,
 };
-pub use crate::filters::stopwords::{FRENCH_STOP_WORDS, GERMAN_STOP_WORDS, TURKISH_STOP_WORDS};
 use crate::filters::extra::{
     BoxedFilter, BufferStemFilter, ClassicTokenFilter, CommonGramsFilter, ConditionFilter,
     DelimitedPayloadFilter, DelimitedTermFreqFilter, DictionaryDecompounderFilter, MinHashFilter,
@@ -30,22 +29,21 @@ use crate::filters::extra::{
 };
 use crate::filters::lucene_stem;
 use crate::filters::script_expr::ScriptExpr;
+pub use crate::filters::stopwords::{FRENCH_STOP_WORDS, GERMAN_STOP_WORDS, TURKISH_STOP_WORDS};
 use crate::filters::{
-    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter,
-    CaseLanguage, CjkBigramFilter, CjkWidthFilter, DEFAULT_FINGERPRINT_MAX_OUTPUT_SIZE,
-    DEFAULT_FINGERPRINT_SEPARATOR, DecimalDigitFilter, EdgeNGramSide,
-    EdgeNGramTokenFilter, ElisionFilter, FingerprintFilter, FlattenGraphFilter,
-    GermanNormalizationFilter, IcuFoldingFilter, IcuLowercaseFilter,
-    IcuNormalizerFilter, IcuTransformFilter, KStemFilter,
-    KeepTypesFilter, KeepTypesMode, KeepWordsFilter, KeywordMarkerFilter, KeywordRepeatFilter,
-    LengthFilter, LimitTokenCountFilter, NGramTokenFilter, NormalizationForm,
-    PatternCaptureGroupFilter, PatternReplaceTokenFilter, PersianNormalizationFilter,
-    PhoneticEncoder, PhoneticFilter, PorterStemFilter, PredicateTokenFilter,
-    RemoveDuplicatesTokenFilter, ReverseStringFilter, ShingleConfig, ShingleFilter,
-    SnowballLanguage, SnowballStemmerFilter, SoraniNormalizationFilter, StemmerFilter,
-    StemmerOverrideFilter, SynonymConfig, SynonymFilter, SynonymFormat, SynonymGraphFilter,
-    TransformDirection, TrimFilter, TruncateFilter, UniqueTokenFilter, WordDelimiterConfig,
-    WordDelimiterFilter, WordDelimiterGraphFilter, ZeroWidthSpacesCharFilter,
+    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter, CaseLanguage, CjkBigramFilter,
+    CjkWidthFilter, DEFAULT_FINGERPRINT_MAX_OUTPUT_SIZE, DEFAULT_FINGERPRINT_SEPARATOR,
+    DecimalDigitFilter, EdgeNGramSide, EdgeNGramTokenFilter, ElisionFilter, FingerprintFilter,
+    FlattenGraphFilter, GermanNormalizationFilter, IcuFoldingFilter, IcuLowercaseFilter,
+    IcuNormalizerFilter, IcuTransformFilter, KStemFilter, KeepTypesFilter, KeepTypesMode,
+    KeepWordsFilter, KeywordMarkerFilter, KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter,
+    NGramTokenFilter, NormalizationForm, PatternCaptureGroupFilter, PatternReplaceTokenFilter,
+    PersianNormalizationFilter, PhoneticEncoder, PhoneticFilter, PorterStemFilter,
+    PredicateTokenFilter, RemoveDuplicatesTokenFilter, ReverseStringFilter, ShingleConfig,
+    ShingleFilter, SnowballLanguage, SnowballStemmerFilter, SoraniNormalizationFilter,
+    StemmerFilter, StemmerOverrideFilter, SynonymConfig, SynonymFilter, SynonymFormat,
+    SynonymGraphFilter, TransformDirection, TrimFilter, TruncateFilter, UniqueTokenFilter,
+    WordDelimiterConfig, WordDelimiterFilter, WordDelimiterGraphFilter, ZeroWidthSpacesCharFilter,
     load_stopwords_from_path,
 };
 use crate::language_analyzers::{
@@ -115,9 +113,7 @@ pub enum StopWordsConfig {
 pub fn resolve_stop_words(config: &StopWordsConfig) -> QuorixResult<Vec<String>> {
     match config {
         StopWordsConfig::Named(name) => match name.as_str() {
-            "_english_" => {
-                Ok(ENGLISH_STOP_WORDS.iter().map(|w| (*w).to_owned()).collect())
-            }
+            "_english_" => Ok(ENGLISH_STOP_WORDS.iter().map(|w| (*w).to_owned()).collect()),
             "_none_" => Ok(Vec::new()),
             other => {
                 if let Some(words) = lookup_intl_stop_words(other) {
@@ -398,12 +394,49 @@ pub struct NormalizerConfig {
 
 /// Analyzer types accepted in `settings.analysis.analyzer`.
 const ANALYZER_TYPES: &[&str] = &[
-    "custom", "standard", "simple", "whitespace", "keyword", "stop", "pattern", "fingerprint",
-    "arabic", "armenian", "basque", "bengali", "brazilian", "bulgarian", "catalan", "cjk",
-    "czech", "danish", "dutch", "english", "estonian", "finnish", "french", "galician",
-    "german", "greek", "hindi", "hungarian", "indonesian", "irish", "italian", "latvian",
-    "lithuanian", "norwegian", "persian", "portuguese", "romanian", "russian", "sorani",
-    "spanish", "swedish", "thai", "turkish",
+    "custom",
+    "standard",
+    "simple",
+    "whitespace",
+    "keyword",
+    "stop",
+    "pattern",
+    "fingerprint",
+    "arabic",
+    "armenian",
+    "basque",
+    "bengali",
+    "brazilian",
+    "bulgarian",
+    "catalan",
+    "cjk",
+    "czech",
+    "danish",
+    "dutch",
+    "english",
+    "estonian",
+    "finnish",
+    "french",
+    "galician",
+    "german",
+    "greek",
+    "hindi",
+    "hungarian",
+    "indonesian",
+    "irish",
+    "italian",
+    "latvian",
+    "lithuanian",
+    "norwegian",
+    "persian",
+    "portuguese",
+    "romanian",
+    "russian",
+    "sorani",
+    "spanish",
+    "swedish",
+    "thai",
+    "turkish",
 ];
 
 /// Token filter types that may be used in a normalizer.
@@ -769,15 +802,27 @@ impl AnalyzerRegistry {
         );
         self.register_token_filter_factory(
             "indic_normalization",
-            Arc::new(|_params| Ok(Box::new(BufferStemFilter::new(lucene_stem::indic_normalize)))),
+            Arc::new(|_params| {
+                Ok(Box::new(BufferStemFilter::new(
+                    lucene_stem::indic_normalize,
+                )))
+            }),
         );
         self.register_token_filter_factory(
             "hindi_normalization",
-            Arc::new(|_params| Ok(Box::new(BufferStemFilter::new(lucene_stem::hindi_normalize)))),
+            Arc::new(|_params| {
+                Ok(Box::new(BufferStemFilter::new(
+                    lucene_stem::hindi_normalize,
+                )))
+            }),
         );
         self.register_token_filter_factory(
             "bengali_normalization",
-            Arc::new(|_params| Ok(Box::new(BufferStemFilter::new(lucene_stem::bengali_normalize)))),
+            Arc::new(|_params| {
+                Ok(Box::new(BufferStemFilter::new(
+                    lucene_stem::bengali_normalize,
+                )))
+            }),
         );
         self.register_token_filter_factory(
             "sorani_normalization",
@@ -807,11 +852,15 @@ impl AnalyzerRegistry {
         let simple: [(&str, FilterMaker); 7] = [
             ("uppercase", || Box::new(UppercaseFilter)),
             ("classic", || Box::new(ClassicTokenFilter)),
-            ("scandinavian_folding", || Box::new(ScandinavianFoldingFilter)),
+            ("scandinavian_folding", || {
+                Box::new(ScandinavianFoldingFilter)
+            }),
             ("scandinavian_normalization", || {
                 Box::new(ScandinavianNormalizationFilter)
             }),
-            ("serbian_normalization", || Box::new(SerbianNormalizationFilter)),
+            ("serbian_normalization", || {
+                Box::new(SerbianNormalizationFilter)
+            }),
             ("type_as_payload", || Box::new(TypeAsPayloadFilter)),
             ("persian_stem", || {
                 Box::new(BufferStemFilter::new(lucene_stem::persian_stem))
@@ -1115,7 +1164,10 @@ impl AnalyzerRegistry {
         config: ComponentConfig,
     ) -> QuorixResult<()> {
         let name = name.into();
-        if !self.char_filter_factories.contains_key(&config.component_type) {
+        if !self
+            .char_filter_factories
+            .contains_key(&config.component_type)
+        {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
                     "Unknown char_filter type [{}] for [{name}]",
@@ -1135,7 +1187,10 @@ impl AnalyzerRegistry {
         config: ComponentConfig,
     ) -> QuorixResult<()> {
         let name = name.into();
-        if !self.tokenizer_factories.contains_key(&config.component_type) {
+        if !self
+            .tokenizer_factories
+            .contains_key(&config.component_type)
+        {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
                     "Unknown tokenizer type [{}] for [{name}]",
@@ -1156,7 +1211,10 @@ impl AnalyzerRegistry {
     ) -> QuorixResult<()> {
         let name = name.into();
         if !matches!(config.component_type.as_str(), "condition" | "multiplexer") {
-            if !self.token_filter_factories.contains_key(&config.component_type) {
+            if !self
+                .token_filter_factories
+                .contains_key(&config.component_type)
+            {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "Unknown filter type [{}] for [{name}]",
@@ -1582,11 +1640,12 @@ impl AnalyzerRegistry {
                         .to_owned(),
                 });
             }
-            let entry = self.normalizers.get(normalizer).ok_or_else(|| {
-                QuorixError::IllegalArgument {
-                    reason: format!("failed to find normalizer under [{normalizer}]"),
-                }
-            })?;
+            let entry =
+                self.normalizers
+                    .get(normalizer)
+                    .ok_or_else(|| QuorixError::IllegalArgument {
+                        reason: format!("failed to find normalizer under [{normalizer}]"),
+                    })?;
             return self.run_entry(request, entry.clone());
         }
         if let Some(field) = &request.field {
@@ -1886,11 +1945,7 @@ impl AnalyzerRegistry {
         kind_has_keyword_attribute(kind)
     }
 
-    fn resolve_chain(
-        &self,
-        names: &[String],
-        owner: &str,
-    ) -> QuorixResult<Vec<BoxedFilter>> {
+    fn resolve_chain(&self, names: &[String], owner: &str) -> QuorixResult<Vec<BoxedFilter>> {
         if names.len() > 64 {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("too many filters provided to tokenfilter [{owner}]"),
@@ -1906,33 +1961,35 @@ impl AnalyzerRegistry {
                         reason: format!("Token filter [{name}] cannot be used inside [{owner}]"),
                     });
                 }
-                self.resolve_named_token_filter(name).map_err(|_| {
-                    QuorixError::IllegalArgument {
+                self.resolve_named_token_filter(name)
+                    .map_err(|_| QuorixError::IllegalArgument {
                         reason: format!(
                             "Multiplexing filter [{owner}] refers to undefined tokenfilter [{name}]"
                         ),
-                    }
-                })
+                    })
             })
             .collect()
     }
 
     fn build_condition_filter(&self, params: &Map<String, Value>) -> QuorixResult<BoxedFilter> {
         let source = script_source_param(params, "condition")?;
-        let names = parse_string_array_param(params, "filter", "condition filter")?
-            .unwrap_or_default();
+        let names =
+            parse_string_array_param(params, "filter", "condition filter")?.unwrap_or_default();
         if names.is_empty() {
             return Err(QuorixError::IllegalArgument {
                 reason: "Empty list of filters provided to tokenfilter [condition]".to_owned(),
             });
         }
         let chain = self.resolve_chain(&names, "condition")?;
-        Ok(Box::new(ConditionFilter::new(ScriptExpr::parse(source)?, chain)))
+        Ok(Box::new(ConditionFilter::new(
+            ScriptExpr::parse(source)?,
+            chain,
+        )))
     }
 
     fn build_multiplexer_filter(&self, params: &Map<String, Value>) -> QuorixResult<BoxedFilter> {
-        let names = parse_string_array_param(params, "filters", "multiplexer filter")?
-            .unwrap_or_default();
+        let names =
+            parse_string_array_param(params, "filters", "multiplexer filter")?.unwrap_or_default();
         let preserve = parse_bool_param(params, "preserve_original", true, "multiplexer filter")?;
         let mut chains = Vec::with_capacity(names.len());
         for entry in &names {
@@ -2713,7 +2770,9 @@ fn parse_word_delimiter_config(
                 continue;
             }
             if let Some((lhs, rhs)) = line.split_once("=>")
-                && let Some(ch) = crate::char_filters::unescape_rule(lhs.trim()).chars().next()
+                && let Some(ch) = crate::char_filters::unescape_rule(lhs.trim())
+                    .chars()
+                    .next()
             {
                 let ty = match rhs.trim().to_ascii_uppercase().as_str() {
                     "ALPHA" => crate::filters::word_delimiter::ALPHA,
@@ -3435,7 +3494,8 @@ fn normalize_analysis_json(analysis: &mut Value) {
             match def.get("type").and_then(Value::as_str) {
                 Some("chinese") => {
                     def.insert("type".to_owned(), Value::from("standard"));
-                    def.entry("stopwords").or_insert_with(|| Value::from("_english_"));
+                    def.entry("stopwords")
+                        .or_insert_with(|| Value::from("_english_"));
                 }
                 Some("snowball") => {
                     let language = def
@@ -3445,12 +3505,26 @@ fn normalize_analysis_json(analysis: &mut Value) {
                     let mut chain = vec![Value::from("lowercase")];
                     let default_words = language.as_str().and_then(|lang| {
                         let lang = lang.to_ascii_lowercase();
-                        let lang = if lang == "german2" { "german".to_owned() } else { lang };
+                        let lang = if lang == "german2" {
+                            "german".to_owned()
+                        } else {
+                            lang
+                        };
                         matches!(
                             lang.as_str(),
-                            "danish" | "dutch" | "english" | "finnish" | "french" | "german"
-                                | "hungarian" | "italian" | "norwegian" | "portuguese"
-                                | "russian" | "spanish" | "swedish"
+                            "danish"
+                                | "dutch"
+                                | "english"
+                                | "finnish"
+                                | "french"
+                                | "german"
+                                | "hungarian"
+                                | "italian"
+                                | "norwegian"
+                                | "portuguese"
+                                | "russian"
+                                | "spanish"
+                                | "swedish"
                         )
                         .then(|| Value::from(format!("_{lang}_")))
                     });
@@ -3492,6 +3566,22 @@ fn normalize_analysis_json(analysis: &mut Value) {
 mod tests {
     use super::*;
     use crate::analyze_api::AnalyzeText;
+
+    #[test]
+    fn analysis_settings_accept_single_strings_and_snowball_type() {
+        let mut analysis = serde_json::json!({
+            "analyzer": {
+                "a": {"type": "custom", "tokenizer": "standard", "filter": "lowercase"},
+                "s": {"type": "snowball", "language": "English"}
+            }
+        });
+        normalize_analysis_json(&mut analysis);
+        assert_eq!(
+            analysis["analyzer"]["a"]["filter"],
+            serde_json::json!(["lowercase"])
+        );
+        assert_eq!(analysis["analyzer"]["s"]["type"], "custom");
+    }
 
     #[test]
     fn english_stop_words_exact_33_canonical_words() {

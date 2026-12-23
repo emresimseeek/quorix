@@ -108,7 +108,10 @@ fn create_ct(term: &str) -> Chars {
     if ct.len() < 2 {
         return ct;
     }
-    if matches!(ct[ct.len() - 1], '-' | ',' | ';' | '.' | '?' | '!' | '\'' | '"') {
+    if matches!(
+        ct[ct.len() - 1],
+        '-' | ',' | ';' | '.' | '?' | '!' | '\'' | '"'
+    ) {
         ct.pop();
     }
     ct
@@ -230,7 +233,14 @@ pub fn brazilian_stem(term: &str) -> Option<String> {
 
 /// Minimum length, suffix, region (1, 2 or RV as 3), required preceding text, whether the result
 /// is kept, replacement.
-type Step1Rule = (usize, &'static str, u8, Option<&'static str>, bool, Option<&'static str>);
+type Step1Rule = (
+    usize,
+    &'static str,
+    u8,
+    Option<&'static str>,
+    bool,
+    Option<&'static str>,
+);
 
 const STEP1: &[Step1Rule] = &[
     (0, "uciones", 2, None, true, Some("u")),

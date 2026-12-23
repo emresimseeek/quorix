@@ -94,12 +94,7 @@ impl Indonesian {
         if len == 7 && starts_with(s, len, "belajar") {
             return self.drop_prefix(s, len, 3, REMOVED_BER);
         }
-        if starts_with(s, len, "be")
-            && len > 4
-            && !is_vowel(s[2])
-            && s[3] == 'e'
-            && s[4] == 'r'
-        {
+        if starts_with(s, len, "be") && len > 4 && !is_vowel(s[2]) && s[3] == 'e' && s[4] == 'r' {
             return self.drop_prefix(s, len, 2, REMOVED_BER);
         }
         if starts_with(s, len, "per") {
@@ -183,8 +178,7 @@ pub fn sorani_stem(s: &mut [char], mut len: usize) -> usize {
     } else if len > 6 && ends_with(s, len, "ەوە") {
         len -= 3;
     }
-    if len > 6
-        && (ends_with(s, len, "مان") || ends_with(s, len, "یان") || ends_with(s, len, "تان"))
+    if len > 6 && (ends_with(s, len, "مان") || ends_with(s, len, "یان") || ends_with(s, len, "تان"))
     {
         len -= 3;
     }

@@ -594,7 +594,9 @@ impl Tokenizer for ClassicTokenizer {
                         };
                         let letters: usize = after
                             .chars()
-                            .take_while(|c| c.is_alphabetic() && !is_classic_cjk(*c) && !is_emoji_like(*c))
+                            .take_while(|c| {
+                                c.is_alphabetic() && !is_classic_cjk(*c) && !is_emoji_like(*c)
+                            })
                             .map(char::len_utf8)
                             .sum();
                         if letters == 0 {

@@ -181,7 +181,12 @@ impl TokenFilter for BufferStemFilter {
         self.apply_with_keyword(token, false, out);
     }
 
-    fn apply_with_keyword(&self, token: TokenRef<'_>, is_keyword: bool, out: &mut TokenEmitter<'_>) {
+    fn apply_with_keyword(
+        &self,
+        token: TokenRef<'_>,
+        is_keyword: bool,
+        out: &mut TokenEmitter<'_>,
+    ) {
         if is_keyword {
             out.emit_with_keyword(token, true);
             return;
@@ -209,7 +214,13 @@ impl CommonGramsFilter {
     /// Creates the filter for the given common words.
     #[must_use]
     pub fn new(words: &[String], ignore_case: bool) -> Self {
-        let key = |w: &str| if ignore_case { w.to_lowercase() } else { w.to_owned() };
+        let key = |w: &str| {
+            if ignore_case {
+                w.to_lowercase()
+            } else {
+                w.to_owned()
+            }
+        };
         Self {
             common: words.iter().map(|w| key(w)).collect(),
             ignore_case,
@@ -314,7 +325,10 @@ impl TokenFilter for DictionaryDecompounderFilter {
                     break;
                 }
                 let part: Vec<char> = if self.ignore_case {
-                    chars[i..i + j].iter().flat_map(|c| c.to_lowercase()).collect()
+                    chars[i..i + j]
+                        .iter()
+                        .flat_map(|c| c.to_lowercase())
+                        .collect()
                 } else {
                     chars[i..i + j].to_vec()
                 };
@@ -376,10 +390,18 @@ fn murmur3_x64_128(data: &[u8], seed: u32) -> (u64, u64) {
         let mut k2 = u64::from_le_bytes(block[8..].try_into().unwrap_or([0; 8]));
         k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
         h1 ^= k1;
-        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
         k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
         h2 ^= k2;
-        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
     }
     let mut k1 = 0u64;
     let mut k2 = 0u64;
@@ -421,7 +443,12 @@ pub struct MinHashFilter {
 
 impl MinHashFilter {
     /// Validates and creates the filter.
-    pub fn new(hash_count: usize, bucket_count: usize, hash_set_size: usize, with_rotation: bool) -> QuorixResult<Self> {
+    pub fn new(
+        hash_count: usize,
+        bucket_count: usize,
+        hash_set_size: usize,
+        with_rotation: bool,
+    ) -> QuorixResult<Self> {
         for (name, value) in [
             ("hashCount", hash_count),
             ("bucketCount", bucket_count),
@@ -460,7 +487,8 @@ impl TokenFilter for MinHashFilter {
         dst.clear();
         // Pair ordering is by the unsigned (second, first) halves.
         type Pair = (u64, u64);
-        let mut sets: Vec<Vec<BTreeSet<Pair>>> = vec![vec![BTreeSet::new(); self.bucket_count]; self.hash_count];
+        let mut sets: Vec<Vec<BTreeSet<Pair>>> =
+            vec![vec![BTreeSet::new(); self.bucket_count]; self.hash_count];
         let mut bucket_size = (1u64 << 32) / self.bucket_count as u64;
         if !(1u64 << 32).is_multiple_of(self.bucket_count as u64) {
             bucket_size += 1;
@@ -475,7 +503,9 @@ impl TokenFilter for MinHashFilter {
                 let (i1, i2) = murmur3_x64_128(&(i as u32).to_be_bytes(), 0);
                 let val1 = h1.wrapping_mul(37).wrapping_add(i1);
                 let val2 = h2.wrapping_mul(37).wrapping_add(i2);
-                let bucket = usize::try_from((val2 >> 32) / bucket_size).unwrap_or(0).min(self.bucket_count - 1);
+                let bucket = usize::try_from((val2 >> 32) / bucket_size)
+                    .unwrap_or(0)
+                    .min(self.bucket_count - 1);
                 let set = &mut buckets[bucket];
                 let key = (val2, val1);
                 if set.len() >= self.hash_set_size {
@@ -496,7 +526,9 @@ impl TokenFilter for MinHashFilter {
                 for b in 0..self.bucket_count {
                     if buckets[b].is_empty() {
                         for offset in 1..self.bucket_count {
-                            if let Some(first) = buckets[(b + offset) % self.bucket_count].first().copied() {
+                            if let Some(first) =
+                                buckets[(b + offset) % self.bucket_count].first().copied()
+                            {
                                 buckets[b].insert(first);
                                 break;
                             }
@@ -510,7 +542,9 @@ impl TokenFilter for MinHashFilter {
             for set in buckets {
                 for &(val2, val1) in set {
                     let mut text = String::new();
-                    let mut push = |unit: u16| text.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+                    let mut push = |unit: u16| {
+                        text.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'))
+                    };
                     if self.hash_count > 1 {
                         push((hash_pos >> 16) as u16);
                         push(hash_pos as u16);
@@ -518,7 +552,11 @@ impl TokenFilter for MinHashFilter {
                     for shift in [48, 32, 16, 0] {
                         push((val2 >> shift) as u16);
                     }
-                    let low_shifts: &[u32] = if self.hash_count == 1 { &[48, 32, 16, 0] } else { &[48, 32] };
+                    let low_shifts: &[u32] = if self.hash_count == 1 {
+                        &[48, 32, 16, 0]
+                    } else {
+                        &[48, 32]
+                    };
                     for &shift in low_shifts {
                         push((val1 >> shift) as u16);
                     }
@@ -575,7 +613,9 @@ impl TokenFilter for DelimitedTermFreqFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         match token.text.rfind(self.delimiter) {
             Some(idx) => {
-                let freq = token.text[idx + self.delimiter.len_utf8()..].parse::<u32>().unwrap_or(1);
+                let freq = token.text[idx + self.delimiter.len_utf8()..]
+                    .parse::<u32>()
+                    .unwrap_or(1);
                 out.emit_with_text(token, &token.text[..idx]);
                 out.set_last_term_freq(freq.max(1));
             }
@@ -742,7 +782,12 @@ impl TokenFilter for StrStemFilter {
         self.apply_with_keyword(token, false, out);
     }
 
-    fn apply_with_keyword(&self, token: TokenRef<'_>, is_keyword: bool, out: &mut TokenEmitter<'_>) {
+    fn apply_with_keyword(
+        &self,
+        token: TokenRef<'_>,
+        is_keyword: bool,
+        out: &mut TokenEmitter<'_>,
+    ) {
         match (!is_keyword).then(|| (self.stem)(token.text)).flatten() {
             Some(stem) if stem != token.text => out.emit_with_text_and_keyword(token, &stem, false),
             _ => out.emit_with_keyword(token, is_keyword),

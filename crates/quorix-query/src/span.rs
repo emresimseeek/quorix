@@ -1083,9 +1083,7 @@ pub(crate) fn eval_span_window(
         let (mut sum_idf, fs) = sum_idf_and_field_stats(&leaves, segment, sec, term_stat_cache);
         let mut has_multi = false;
         q.for_each_leaf(&mut |l| has_multi |= matches!(l, SpanQuery::Multi(_)));
-        if has_multi
-            && let Some((_, bits)) = term_stat_cache.get(&(span_sum_key(q), Vec::new()))
-        {
+        if has_multi && let Some((_, bits)) = term_stat_cache.get(&(span_sum_key(q), Vec::new())) {
             sum_idf = f64::from_bits(*bits);
         }
         let lut = Bm25NormLut::from_params(

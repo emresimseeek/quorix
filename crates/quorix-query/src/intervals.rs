@@ -1271,11 +1271,11 @@ fn require_positions(
     sec: &SecurityContext,
 ) -> QuorixResult<()> {
     if let Some(fid) = segment.field_id_by_name(field, sec)
-        && segment
-            .field_info(fid, sec)
-            .is_some_and(|fi| fi.indexed
+        && segment.field_info(fid, sec).is_some_and(|fi| {
+            fi.indexed
                 && (fi.field_type == "match_only_text"
-                    || (fi.field_type == "text" && !fi.has_positions)))
+                    || (fi.field_type == "text" && !fi.has_positions))
+        })
     {
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalArgument {
@@ -1288,6 +1288,8 @@ fn require_positions(
     Ok(())
 }
 
+/// Evaluates an [`IntervalsQuery`] over a 1024-doc micro-batch window using two-phase execution.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_intervals_window(
     q: &IntervalsQuery,
     segment: &dyn SegmentReader,
@@ -1304,11 +1306,11 @@ pub(crate) fn eval_intervals_window(
         return Ok(());
     }
     if let Some(fid) = segment.field_id_by_name(&q.field, sec)
-        && segment
-            .field_info(fid, sec)
-            .is_some_and(|fi| fi.indexed
+        && segment.field_info(fid, sec).is_some_and(|fi| {
+            fi.indexed
                 && (fi.field_type == "match_only_text"
-                    || (fi.field_type == "text" && !fi.has_positions)))
+                    || (fi.field_type == "text" && !fi.has_positions))
+        })
     {
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalArgument {

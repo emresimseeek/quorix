@@ -782,6 +782,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mapping_rules_skip_comments_and_report_the_line() {
+        assert!(MappingCharFilter::from_rules(["# note", "a => b"]).is_ok());
+        let err = MappingCharFilter::from_rules(["a => b", "  # note"]).unwrap_err();
+        assert!(err.to_string().contains("Line [2]: Invalid mapping rule"));
+    }
+
+    #[test]
     fn html_strip_strips_tags_scripts_comments_and_decodes_entities() {
         let filter = HtmlStripCharFilter::with_escaped_tags(["em"]);
         let input =

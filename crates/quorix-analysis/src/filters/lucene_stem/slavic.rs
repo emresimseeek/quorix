@@ -14,7 +14,11 @@ fn czech_remove_case(s: &[char], len: usize) -> usize {
     if len > 7 && ends_with(s, len, "atech") {
         return len - 5;
     }
-    if len > 6 && ["ětem", "etem", "atům"].iter().any(|x| ends_with(s, len, x)) {
+    if len > 6
+        && ["ětem", "etem", "atům"]
+            .iter()
+            .any(|x| ends_with(s, len, x))
+    {
         return len - 4;
     }
     if len > 5
@@ -251,7 +255,10 @@ fn latvian_unpalatalize(s: &mut [char], mut len: usize) -> usize {
             return len;
         }
     }
-    if ["pj", "bj", "mj", "vj"].iter().any(|x| ends_with(s, len, x)) {
+    if ["pj", "bj", "mj", "vj"]
+        .iter()
+        .any(|x| ends_with(s, len, x))
+    {
         return len - 1;
     }
     for (suffix, a, b) in [

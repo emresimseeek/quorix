@@ -4,24 +4,23 @@
 use quorix_common::{QuorixError, QuorixResult};
 
 use crate::extra_tokenizers::{PatternTokenizer, ThaiTokenizer};
+use crate::filters::extra::BufferStemFilter;
+use crate::filters::lucene_stem;
 use crate::filters::stopwords_intl::{
     ARABIC_STOP_WORDS, ARMENIAN_STOP_WORDS, BASQUE_STOP_WORDS, BENGALI_STOP_WORDS,
-    BRAZILIAN_STOP_WORDS, BULGARIAN_STOP_WORDS, CATALAN_STOP_WORDS, CJK_STOP_WORDS, CZECH_STOP_WORDS,
-    DANISH_STOP_WORDS, DUTCH_STOP_WORDS, ESTONIAN_STOP_WORDS, FINNISH_STOP_WORDS,
+    BRAZILIAN_STOP_WORDS, BULGARIAN_STOP_WORDS, CATALAN_STOP_WORDS, CJK_STOP_WORDS,
+    CZECH_STOP_WORDS, DANISH_STOP_WORDS, DUTCH_STOP_WORDS, ESTONIAN_STOP_WORDS, FINNISH_STOP_WORDS,
     GALICIAN_STOP_WORDS, GREEK_STOP_WORDS, HINDI_STOP_WORDS, HUNGARIAN_STOP_WORDS,
     INDONESIAN_STOP_WORDS, IRISH_STOP_WORDS, ITALIAN_STOP_WORDS, LATVIAN_STOP_WORDS,
     LITHUANIAN_STOP_WORDS, NORWEGIAN_STOP_WORDS, PERSIAN_STOP_WORDS, PORTUGUESE_STOP_WORDS,
     ROMANIAN_STOP_WORDS, RUSSIAN_STOP_WORDS, SORANI_STOP_WORDS, SPANISH_STOP_WORDS,
     SWEDISH_STOP_WORDS, THAI_STOP_WORDS,
 };
-use crate::filters::extra::BufferStemFilter;
-use crate::filters::lucene_stem;
 use crate::filters::{
-    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter,
-    CATALAN_ARTICLES, CjkBigramFilter, CjkWidthFilter, DEFAULT_FRENCH_ARTICLES,
-    DUTCH_STEMMER_OVERRIDES, DecimalDigitFilter, ElisionFilter, FRENCH_STOP_WORDS,
-    FingerprintFilter, GERMAN_STOP_WORDS, GermanNormalizationFilter,
-    IRISH_ARTICLES, ITALIAN_ARTICLES, IcuLowercaseFilter,
+    ApostropheFilter, ArabicNormalizationFilter, AsciiFoldingFilter, CATALAN_ARTICLES,
+    CjkBigramFilter, CjkWidthFilter, DEFAULT_FRENCH_ARTICLES, DUTCH_STEMMER_OVERRIDES,
+    DecimalDigitFilter, ElisionFilter, FRENCH_STOP_WORDS, FingerprintFilter, GERMAN_STOP_WORDS,
+    GermanNormalizationFilter, IRISH_ARTICLES, ITALIAN_ARTICLES, IcuLowercaseFilter,
     KeywordMarkerFilter, PersianNormalizationFilter, PorterStemFilter, SoraniNormalizationFilter,
     StemmerFilter, StemmerOverrideFilter, TURKISH_STOP_WORDS, ZeroWidthSpacesCharFilter,
 };
@@ -338,9 +337,7 @@ pub fn build_language_analyzer(
         "spanish" => build_simple_lang("light_spanish", stopwords, stem_exclusion),
         "armenian" | "basque" | "brazilian" | "bulgarian" | "czech" | "danish" | "estonian"
         | "finnish" | "galician" | "hungarian" | "indonesian" | "latvian" | "lithuanian"
-        | "norwegian" | "russian" | "swedish" => {
-            build_simple_lang(lang, stopwords, stem_exclusion)
-        }
+        | "norwegian" | "russian" | "swedish" => build_simple_lang(lang, stopwords, stem_exclusion),
         other => Err(QuorixError::IllegalArgument {
             reason: format!("unknown built-in language analyzer [{other}]"),
         }),

@@ -25,10 +25,9 @@ pub use icu::{
     TransformDirection,
 };
 pub use language::{
-    ArabicNormalizationFilter, CATALAN_ARTICLES,
-    DEFAULT_FINGERPRINT_MAX_OUTPUT_SIZE, DEFAULT_FINGERPRINT_SEPARATOR, DUTCH_STEMMER_OVERRIDES,
-    FingerprintFilter, GermanNormalizationFilter, IRISH_ARTICLES,
-    ITALIAN_ARTICLES, PersianNormalizationFilter,
+    ArabicNormalizationFilter, CATALAN_ARTICLES, DEFAULT_FINGERPRINT_MAX_OUTPUT_SIZE,
+    DEFAULT_FINGERPRINT_SEPARATOR, DUTCH_STEMMER_OVERRIDES, FingerprintFilter,
+    GermanNormalizationFilter, IRISH_ARTICLES, ITALIAN_ARTICLES, PersianNormalizationFilter,
     SoraniNormalizationFilter, ZeroWidthSpacesCharFilter, load_stopwords_from_path,
 };
 pub use phonetic::{PhoneticEncoder, PhoneticFilter};
@@ -38,8 +37,8 @@ pub use stemmers::{KStemFilter, PorterStemFilter, StemmerFilter, StemmerOverride
 pub use stopwords::{FRENCH_STOP_WORDS, GERMAN_STOP_WORDS, TURKISH_STOP_WORDS};
 pub use stopwords_intl::{
     ARABIC_STOP_WORDS, ARMENIAN_STOP_WORDS, BASQUE_STOP_WORDS, BENGALI_STOP_WORDS,
-    BRAZILIAN_STOP_WORDS, BULGARIAN_STOP_WORDS, CATALAN_STOP_WORDS, CJK_STOP_WORDS, CZECH_STOP_WORDS,
-    DANISH_STOP_WORDS, DUTCH_STOP_WORDS, ESTONIAN_STOP_WORDS, FINNISH_STOP_WORDS,
+    BRAZILIAN_STOP_WORDS, BULGARIAN_STOP_WORDS, CATALAN_STOP_WORDS, CJK_STOP_WORDS,
+    CZECH_STOP_WORDS, DANISH_STOP_WORDS, DUTCH_STOP_WORDS, ESTONIAN_STOP_WORDS, FINNISH_STOP_WORDS,
     GALICIAN_STOP_WORDS, GREEK_STOP_WORDS, HINDI_STOP_WORDS, HUNGARIAN_STOP_WORDS,
     INDONESIAN_STOP_WORDS, IRISH_STOP_WORDS, ITALIAN_STOP_WORDS, LATVIAN_STOP_WORDS,
     LITHUANIAN_STOP_WORDS, NORWEGIAN_STOP_WORDS, PERSIAN_STOP_WORDS, PORTUGUESE_STOP_WORDS,
@@ -54,7 +53,9 @@ pub use structural::{
     RemoveDuplicatesTokenFilter, ReverseStringFilter, ShingleConfig, ShingleFilter, TrimFilter,
     TruncateFilter, UniqueTokenFilter,
 };
-pub use synonym::{PhraseAnalyzer, SynonymConfig, SynonymFilter, SynonymFormat, SynonymGraphFilter, SynonymMap};
+pub use synonym::{
+    PhraseAnalyzer, SynonymConfig, SynonymFilter, SynonymFormat, SynonymGraphFilter, SynonymMap,
+};
 pub use word_delimiter::{
     FlattenGraphFilter, WordDelimiterConfig, WordDelimiterFilter, WordDelimiterGraphFilter,
 };

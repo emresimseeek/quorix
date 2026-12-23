@@ -838,8 +838,40 @@ mod tests {
         let mut flat = TokenBuffer::new();
         let mut pending2 = 0u32;
         run_filter_stage(&FlattenGraphFilter::new(), &mut pending2, &graph, &mut flat);
-        for t in flat.iter_tokens() {
-            assert_eq!(t.pos_len, 1);
-        }
+        let lens: Vec<_> = flat.iter_tokens().map(|t| t.pos_len).collect();
+        assert_eq!(lens, vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn flatten_keeps_the_span_of_a_multi_word_synonym() {
+        let mut graph = TokenBuffer::new();
+        graph.push_token("my", 0, 2, 1, 1, TokenKind::Word);
+        graph.push_token("cavy", 3, 13, 1, 2, TokenKind::Word);
+        graph.push_token("guinea", 3, 9, 0, 1, TokenKind::Word);
+        graph.push_token("pig", 10, 13, 1, 1, TokenKind::Word);
+        graph.push_token("snores", 14, 20, 1, 1, TokenKind::Word);
+        let mut flat = TokenBuffer::new();
+        let mut pending = 0u32;
+        run_filter_stage(&FlattenGraphFilter::new(), &mut pending, &graph, &mut flat);
+        let got: Vec<_> = flat
+            .iter_tokens()
+            .map(|t| {
+                (
+                    t.text.to_owned(),
+                    t.pos_inc,
+                    t.pos_len,
+                    t.start_utf16,
+                    t.end_utf16,
+                )
+            })
+            .collect();
+        let want: Vec<(String, u32, u32, u32, u32)> = vec![
+            ("my".to_owned(), 1, 1, 0, 2),
+            ("cavy".to_owned(), 1, 2, 3, 13),
+            ("guinea".to_owned(), 0, 1, 3, 9),
+            ("pig".to_owned(), 1, 1, 10, 13),
+            ("snores".to_owned(), 1, 1, 14, 20),
+        ];
+        assert_eq!(got, want);
     }
 }

@@ -55,12 +55,12 @@ pub use engine::{
     commit_dynamic_mapping, prepare_and_commit_bulk_batch,
 };
 pub use schema::{
-    FIELD_META_DATE_FORMAT, FIELD_META_NORMALIZER, FIELD_META_SEARCH_ANALYZER, FIELD_META_SEARCH_QUOTE_ANALYZER,
-    apply_normalizer_filters, field_date_format, field_normalizer, field_normalizer_filters,
-    field_search_analyzer, field_search_quote_analyzer, field_term_vector, mapping_with_normalizer_filters,
-    normalize_keyword_query_value, parse_create_index_mapping, parse_mapping_body,
-    parse_put_mapping_delta, render_index_mapping_response, render_mapping_json,
-    validate_template_mapping_dates,
+    FIELD_META_DATE_FORMAT, FIELD_META_NORMALIZER, FIELD_META_SEARCH_ANALYZER,
+    FIELD_META_SEARCH_QUOTE_ANALYZER, apply_normalizer_filters, field_date_format,
+    field_normalizer, field_normalizer_filters, field_search_analyzer, field_search_quote_analyzer,
+    field_term_vector, mapping_with_normalizer_filters, normalize_keyword_query_value,
+    parse_create_index_mapping, parse_mapping_body, parse_put_mapping_delta,
+    render_index_mapping_response, render_mapping_json, validate_template_mapping_dates,
 };
 pub use text_params::{
     FIELD_META_PARAMS, FieldParams, FreqFilter, IndexOptionsLevel, PrefixConfig, SimilarityKind,

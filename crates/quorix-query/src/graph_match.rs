@@ -7,8 +7,8 @@ use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use crate::RewriteMode;
 use crate::dsl::{
     BoolQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, PrefixQuery,
-    Query, SpanMultiQuery, SpanNearQuery, SpanOrQuery, SpanQuery, SpanTermQuery,
-    TermQuery, TermValue, ZeroTermsQuery,
+    Query, SpanMultiQuery, SpanNearQuery, SpanOrQuery, SpanQuery, SpanTermQuery, TermQuery,
+    TermValue, ZeroTermsQuery,
 };
 
 /// Most paths one graph segment may expand into before the query is left alone.
@@ -76,13 +76,15 @@ fn expand_list(
     let mut changed = false;
     let out: Vec<Query> = list
         .iter()
-        .map(|q| match expand_graph_queries(q, analyzers, field_analyzer) {
-            Some(new) => {
-                changed = true;
-                new
-            }
-            None => q.clone(),
-        })
+        .map(
+            |q| match expand_graph_queries(q, analyzers, field_analyzer) {
+                Some(new) => {
+                    changed = true;
+                    new
+                }
+                None => q.clone(),
+            },
+        )
         .collect();
     changed.then_some(out)
 }

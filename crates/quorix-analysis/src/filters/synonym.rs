@@ -133,15 +133,13 @@ impl SynonymMap {
                     if trimmed.is_empty() || trimmed.starts_with('#') {
                         continue;
                     }
-                    if let Err(err) =
-                        parse_solr_rule(
+                    if let Err(err) = parse_solr_rule(
                         trimmed,
                         config.expand,
                         config.ignore_case,
                         analyze,
                         &mut raw_map,
-                    )
-                        && !config.lenient
+                    ) && !config.lenient
                     {
                         return Err(err);
                     }
@@ -334,7 +332,9 @@ fn parse_solr_rule(
         } else {
             let canonical = group[0].clone();
             for input in &group {
-                out.entry(join_key(input)).or_default().add(&canonical, false);
+                out.entry(join_key(input))
+                    .or_default()
+                    .add(&canonical, false);
             }
         }
     }
@@ -752,7 +752,11 @@ impl TokenFilter for SynonymGraphFilter {
         let mut starts = Vec::with_capacity(tokens.len());
         let mut cursor = 0u32;
         for (idx, tok) in tokens.iter().enumerate() {
-            cursor = if idx == 0 { tok.pos_inc } else { cursor + tok.pos_inc };
+            cursor = if idx == 0 {
+                tok.pos_inc
+            } else {
+                cursor + tok.pos_inc
+            };
             starts.push(cursor);
         }
         let input_token = |idx: usize| GraphToken {
@@ -783,7 +787,8 @@ impl TokenFilter for SynonymGraphFilter {
                 .map(|o| o.terms.len().saturating_sub(1))
                 .max()
                 .unwrap_or(0) as u32;
-            let match_end = GraphNode::Input(starts[i + len - 1] + tokens[i + len - 1].pos_len.max(1));
+            let match_end =
+                GraphNode::Input(starts[i + len - 1] + tokens[i + len - 1].pos_len.max(1));
             // (timeline index, token) pairs, sorted stably by timeline.
             let mut local: Vec<(u32, GraphToken)> = Vec::new();
             for output in &entry.outputs {
@@ -816,7 +821,11 @@ impl TokenFilter for SynonymGraphFilter {
             }
             if entry.keep_orig {
                 for t in i..i + len {
-                    let timeline = if t == i { 0 } else { synthetic + (starts[t] - starts[i]) };
+                    let timeline = if t == i {
+                        0
+                    } else {
+                        synthetic + (starts[t] - starts[i])
+                    };
                     local.push((timeline, input_token(t)));
                 }
             }
@@ -826,7 +835,8 @@ impl TokenFilter for SynonymGraphFilter {
         }
 
         // Number the nodes in order of first use as a start.
-        let mut number: std::collections::HashMap<GraphNode, i64> = std::collections::HashMap::new();
+        let mut number: std::collections::HashMap<GraphNode, i64> =
+            std::collections::HashMap::new();
         let mut previous_number = -1i64;
         let mut max_number = -1i64;
         let mut starts_numbered = Vec::with_capacity(emitted.len());

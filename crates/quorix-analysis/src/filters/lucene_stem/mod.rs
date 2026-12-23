@@ -12,14 +12,14 @@ mod portuguese;
 mod slavic;
 mod snowball;
 
+pub use arabic::{arabic_stem, persian_stem};
 pub use brazilian::brazilian_stem;
-pub use portuguese::{portuguese_light_stem, romanian_normalize};
 pub use galician::galician_stem;
 pub use greek::{greek_lowercase, greek_stem};
-pub use indonesian::{indonesian_stem, sorani_stem};
-pub use arabic::{arabic_stem, persian_stem};
-pub use indic_normalizer::indic_normalize;
 pub use indic::{bengali_normalize, bengali_stem, hindi_normalize, hindi_stem};
+pub use indic_normalizer::indic_normalize;
+pub use indonesian::{indonesian_stem, sorani_stem};
+pub use portuguese::{portuguese_light_stem, romanian_normalize};
 pub use slavic::{bulgarian_stem, czech_stem, latvian_stem};
 pub use snowball::{
     armenian_stem, basque_stem, catalan_stem, estonian_stem, irish_stem, lithuanian_stem,
@@ -65,4 +65,31 @@ pub fn apply(word: &str, stem: impl FnOnce(&mut Vec<char>, usize) -> usize) -> S
     let len = buf.len();
     let new_len = stem(&mut buf, len);
     buf[..new_len].iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer_stem(stem: fn(&mut [char], usize) -> usize, word: &str) -> String {
+        let mut buf: Vec<char> = word.chars().collect();
+        let len = buf.len();
+        let new_len = stem(&mut buf, len);
+        buf[..new_len].iter().collect()
+    }
+
+    #[test]
+    fn snowball_and_rule_stemmers_follow_lucene() {
+        assert_eq!(irish_stem("siopadóireacht").as_deref(), Some("siopadóir"));
+        assert_eq!(
+            galician_stem("corresponderá").as_deref(),
+            Some("correspond")
+        );
+        assert_eq!(
+            buffer_stem(portuguese_light_stem, "quilométricas"),
+            "quilometric"
+        );
+        assert_eq!(buffer_stem(greek_stem, "κουκλα"), "κουκλ");
+        assert_eq!(buffer_stem(romanian_normalize, "absenţa"), "absența");
+    }
 }

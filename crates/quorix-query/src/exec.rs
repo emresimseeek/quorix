@@ -10622,7 +10622,10 @@ fn flatten_match_tokens(
         let seg_name = q
             .analyzer
             .as_deref()
-            .or(info.analyzer.as_deref().map(|n| analyzers.search_name_for(n)))
+            .or(info
+                .analyzer
+                .as_deref()
+                .map(|n| analyzers.search_name_for(n)))
             .unwrap_or_else(|| analyzers.default_search_name());
         if seg_name != name
             || is_constant_score_field_type(&info.field_type)

@@ -132,7 +132,10 @@ impl LuceneRender<'_> {
                 } else {
                     String::new()
                 };
-                with_boost(format!("{}:\"{}\"{slop}", q.field, parts.join(" ")), q.boost)
+                with_boost(
+                    format!("{}:\"{}\"{slop}", q.field, parts.join(" ")),
+                    q.boost,
+                )
             }
             Query::ConstantScore(q) => {
                 let inner = self.render(&q.filter)?;

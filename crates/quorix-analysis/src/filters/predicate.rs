@@ -49,7 +49,11 @@ pub(crate) fn evaluate_predicate(expr: &ScriptExpr, src: &TokenBuffer) -> Vec<bo
 }
 
 impl TokenFilter for PredicateTokenFilter {
-    fn apply(&self, token: crate::token::TokenRef<'_>, out: &mut crate::pipeline::TokenEmitter<'_>) {
+    fn apply(
+        &self,
+        token: crate::token::TokenRef<'_>,
+        out: &mut crate::pipeline::TokenEmitter<'_>,
+    ) {
         // Only reached when used outside a stage runner; positions are unknown here.
         let facts = TokenFacts {
             term: token.text,

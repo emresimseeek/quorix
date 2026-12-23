@@ -104,11 +104,9 @@ fn lex(src: &str) -> QuorixResult<Vec<Tok>> {
                 .iter()
                 .filter(|d| d.is_ascii_digit())
                 .collect();
-            out.push(Tok::Int(
-                digits
-                    .parse()
-                    .map_err(|_| err(format!("invalid number [{digits}] in script")))?,
-            ));
+            out.push(Tok::Int(digits.parse().map_err(|_| {
+                err(format!("invalid number [{digits}] in script"))
+            })?));
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
@@ -317,7 +315,13 @@ fn variable(name: &str) -> QuorixResult<Node> {
         "endOffset" => "endOffset",
         "type" => "type",
         "keyword" | "is_keyword" => "keyword",
-        "length" => return Ok(Node::Call(Box::new(Node::Var("term")), "length".to_owned(), vec![])),
+        "length" => {
+            return Ok(Node::Call(
+                Box::new(Node::Var("term")),
+                "length".to_owned(),
+                vec![],
+            ));
+        }
         other => return Err(err(format!("unknown variable [{other}] in script"))),
     };
     Ok(Node::Var(var))
@@ -341,7 +345,9 @@ impl ScriptExpr {
         };
         let root = parser.binary(0)?;
         if parser.pos != parser.toks.len() {
-            return Err(err(format!("unexpected trailing input in script [{source}]")));
+            return Err(err(format!(
+                "unexpected trailing input in script [{source}]"
+            )));
         }
         Ok(Self {
             source: source.to_owned(),

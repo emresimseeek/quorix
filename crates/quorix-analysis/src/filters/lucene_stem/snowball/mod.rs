@@ -141,12 +141,12 @@ impl Program {
             let mut diff = 0_i64;
             let mut common = common_i.min(common_j);
             let w = &v[k as usize];
-            for i2 in common as usize..w.s.len() {
+            for &ch in &w.s[common as usize..] {
                 if c + common == l {
                     diff = -1;
                     break;
                 }
-                diff = i64::from(self.at(c + common)) - i64::from(w.s[i2] as u32);
+                diff = i64::from(self.at(c + common)) - i64::from(ch as u32);
                 if diff != 0 {
                     break;
                 }
@@ -235,8 +235,7 @@ impl Program {
     fn replace_s(&mut self, c_bra: i32, c_ket: i32, s: &str) -> i32 {
         let new: Vec<char> = s.chars().collect();
         let adjustment = new.len() as i32 - (c_ket - c_bra);
-        self.current
-            .splice(c_bra as usize..c_ket as usize, new);
+        self.current.splice(c_bra as usize..c_ket as usize, new);
         self.limit += adjustment;
         if self.cursor >= c_ket {
             self.cursor += adjustment;

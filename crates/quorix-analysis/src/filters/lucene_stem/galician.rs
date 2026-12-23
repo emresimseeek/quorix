@@ -186,13 +186,12 @@ static STEPS: LazyLock<Steps> = LazyLock::new(|| {
     let mut all = parse(RULES);
     let mut take = |name: &str| {
         let at = all.iter().position(|s| s.name == name);
-        at.map(|i| all.swap_remove(i))
-            .unwrap_or_else(|| Step {
-                name: name.to_owned(),
-                rules: Vec::new(),
-                min: usize::MAX,
-                suffixes: Vec::new(),
-            })
+        at.map(|i| all.swap_remove(i)).unwrap_or_else(|| Step {
+            name: name.to_owned(),
+            rules: Vec::new(),
+            min: usize::MAX,
+            suffixes: Vec::new(),
+        })
     };
     Steps {
         plural: take("Plural"),
