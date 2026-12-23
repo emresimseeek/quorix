@@ -295,9 +295,10 @@ fn query_section(
         Some((key, body)) => describe(&ctx, key, body, 0, &mut budget, !scores),
         None => leaf("MatchAllDocsQuery", "*:*", Some(json!({"match_all": {}}))),
     };
+    let root = approximate_root(root, query.and_then(Value::as_object));
     let root_measure = run_count(input, sub, input.request.query.clone());
     let mut budget = MAX_QUERY_NODES;
-    let root_json = if scores {
+    let root_json = if scores || root.kind == "ConstantScoreQuery" {
         render(input, sub, &root, Some(&root_measure), sliced, &mut budget)
     } else {
         // Without scores OpenSearch wraps the query: the wrapper and the query run together.
@@ -317,6 +318,33 @@ fn query_section(
         )
     };
     (root_json, root_measure)
+}
+
+/// A match-all or numeric range query at the top of the request is wrapped by OpenSearch into
+/// an approximating query.
+fn approximate_root(root: QueryNode, query: Option<&Map<String, Value>>) -> QueryNode {
+    let key = query.and_then(|q| q.keys().next()).map(String::as_str);
+    let approximation = match key {
+        Some("match_all") | None => Some("*:*".to_owned()),
+        Some("range") if root.kind == "IndexOrDocValuesQuery" => root
+            .description
+            .strip_prefix("IndexOrDocValuesQuery(indexQuery=")
+            .and_then(|rest| rest.split_once(", dvQuery="))
+            .map(|(index, _)| index.to_owned()),
+        _ => None,
+    };
+    let Some(approximation) = approximation else {
+        return root;
+    };
+    QueryNode {
+        kind: "ApproximateScoreQuery".to_owned(),
+        description: format!(
+            "ApproximateScoreQuery(originalQuery={}, approximationQuery=Approximate({approximation}))",
+            root.description
+        ),
+        dsl: root.dsl,
+        children: Vec::new(),
+    }
 }
 
 fn needs_scores(request: &SearchRequest) -> bool {
@@ -398,6 +426,13 @@ fn add_slice_times(out: &mut Map<String, Value>, time: u64) {
     out.insert("avg_slice_time_in_nanos".to_owned(), json!(time));
 }
 
+const SINGLE_RUN_TIMERS: [&str; 4] = [
+    "build_aggregation",
+    "initialize",
+    "post_collection",
+    "reduce",
+];
+
 /// A breakdown of `(timer, nanos, count)`; with `sliced` the average, minimum and maximum over
 /// the slices follow every entry (the search runs as one slice).
 fn breakdown(timers: &[(&str, u64, u64)], sliced: bool) -> Value {
@@ -405,10 +440,15 @@ fn breakdown(timers: &[(&str, u64, u64)], sliced: bool) -> Value {
     for (name, time, count) in timers {
         map.insert((*name).to_owned(), json!(time));
         map.insert(format!("{name}_count"), json!(count));
-        if sliced {
+        // OpenSearch keeps no per-slice numbers for the weight, and none for the counts of
+        // the aggregator steps that run once per request.
+        if sliced && *name != "create_weight" {
+            let counted = !SINGLE_RUN_TIMERS.contains(name);
             for prefix in ["avg", "max", "min"] {
                 map.insert(format!("{prefix}_{name}"), json!(time));
-                map.insert(format!("{prefix}_{name}_count"), json!(count));
+                if counted {
+                    map.insert(format!("{prefix}_{name}_count"), json!(count));
+                }
             }
         }
     }
@@ -450,6 +490,33 @@ impl DescribeCtx<'_> {
         self.engine
             .field_or_flat_leaf_type_for_targets(&[self.index.to_owned()], field)
     }
+}
+
+const MULTI_TERM: &str = "MultiTermQueryConstantScoreBlendedWrapper";
+
+fn index_or_doc_values(field: &str, range: &str) -> String {
+    format!("IndexOrDocValuesQuery(indexQuery={field}:{range}, dvQuery={field}:{range})")
+}
+
+/// The inclusive range Lucene prints for a numeric field: exclusive bounds step by one and an
+/// open end is the smallest or largest value of the type.
+fn numeric_range(ty: &str, low: Option<(&str, bool)>, high: Option<(&str, bool)>) -> String {
+    let (min, max) = match ty {
+        "byte" | "short" | "integer" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => (i64::MIN, i64::MAX),
+    };
+    let integral = matches!(
+        ty,
+        "byte" | "short" | "integer" | "long" | "date" | "date_nanos"
+    );
+    let side = |bound: Option<(&str, bool)>, open: i64, step: i64| match bound {
+        None => open.to_string(),
+        Some((text, exclusive)) => match (integral, text.parse::<i64>()) {
+            (true, Ok(number)) if exclusive => number.saturating_add(step).to_string(),
+            _ => text.to_owned(),
+        },
+    };
+    format!("[{} TO {}]", side(low, min, 1), side(high, max, -1))
 }
 
 fn leaf(kind: &str, description: &str, dsl: Option<Value>) -> QueryNode {
@@ -527,9 +594,7 @@ fn describe(
             if ctx.numeric(field) {
                 leaf(
                     "IndexOrDocValuesQuery",
-                    &format!(
-                        "indexQuery={field}:[{value} TO {value}], dvQuery={field}:[{value} TO {value}]"
-                    ),
+                    &index_or_doc_values(field, &format!("[{value} TO {value}]")),
                     dsl,
                 )
             } else {
@@ -541,11 +606,23 @@ fn describe(
                 .and_then(|(_, v)| v.as_array())
                 .map(|items| items.iter().map(scalar).collect())
                 .unwrap_or_default();
-            leaf(
-                "TermInSetQuery",
-                &format!("{field}:({})", values.join(" ")),
-                dsl,
-            )
+            if ctx.numeric(field) {
+                leaf(
+                    "IndexOrDocValuesQuery",
+                    &format!(
+                        "IndexOrDocValuesQuery(indexQuery={field}:{{{}}}, dvQuery={field}: [{}])",
+                        values.join(" "),
+                        values.join(", ")
+                    ),
+                    dsl,
+                )
+            } else {
+                leaf(
+                    "TermInSetQuery",
+                    &format!("{field}:({})", values.join(" ")),
+                    dsl,
+                )
+            }
         }
         "ids" => {
             let values: Vec<String> = body
@@ -567,16 +644,20 @@ fn describe(
                 dsl,
             )
         }
-        "prefix" => leaf("PrefixQuery", &format!("{field}:{value}*"), dsl),
-        "wildcard" => leaf("WildcardQuery", &format!("{field}:{value}"), dsl),
-        "regexp" => leaf("RegexpQuery", &format!("{field}:/{value}/"), dsl),
+        "prefix" => leaf(MULTI_TERM, &format!("{field}:{value}*"), dsl),
+        "wildcard" => leaf(MULTI_TERM, &format!("{field}:{value}"), dsl),
+        "regexp" => leaf(MULTI_TERM, &format!("{field}:/{value}/"), dsl),
         "fuzzy" => {
             let edits = match value.chars().count() {
                 0..=2 => 0,
                 3..=5 => 1,
                 _ => 2,
             };
-            leaf("FuzzyQuery", &format!("{field}:{value}~{edits}"), dsl)
+            if edits == 0 {
+                leaf("TermQuery", &format!("{field}:{value}"), dsl)
+            } else {
+                leaf("FuzzyQuery", &format!("{field}:{value}~{edits}"), dsl)
+            }
         }
         "range" => {
             let params = field_entry.and_then(|(_, v)| v.as_object());
@@ -588,28 +669,29 @@ fn describe(
             };
             let low = bound(["gte", "gt"]);
             let high = bound(["lte", "lt"]);
-            let open = if params.is_some_and(|p| p.contains_key("gt")) {
-                '{'
-            } else {
-                '['
-            };
-            let close = if params.is_some_and(|p| p.contains_key("lt")) {
-                '}'
-            } else {
-                ']'
-            };
-            let range = format!(
-                "{open}{} TO {}{close}",
-                low.as_deref().unwrap_or("*"),
-                high.as_deref().unwrap_or("*")
-            );
+            let exclusive_low = params.is_some_and(|p| p.contains_key("gt"));
+            let exclusive_high = params.is_some_and(|p| p.contains_key("lt"));
             if ctx.numeric(field) {
+                let range = numeric_range(
+                    ctx.field_type(field)
+                        .as_ref()
+                        .map_or("long", |t| t.as_str()),
+                    low.as_deref().map(|v| (v, exclusive_low)),
+                    high.as_deref().map(|v| (v, exclusive_high)),
+                );
                 leaf(
                     "IndexOrDocValuesQuery",
-                    &format!("indexQuery={field}:{range}, dvQuery={field}:{range}"),
+                    &index_or_doc_values(field, &range),
                     dsl,
                 )
             } else {
+                let range = format!(
+                    "{}{} TO {}{}",
+                    if exclusive_low { '{' } else { '[' },
+                    low.as_deref().unwrap_or("*"),
+                    high.as_deref().unwrap_or("*"),
+                    if exclusive_high { '}' } else { ']' },
+                );
                 leaf("TermRangeQuery", &format!("{field}:{range}"), dsl)
             }
         }
@@ -617,7 +699,14 @@ fn describe(
             let tokens = text_tokens(&value).join(" ");
             leaf("PhraseQuery", &format!("{field}:\"{tokens}\""), dsl)
         }
-        "match" => describe_match(ctx, field, field_entry.map(|(_, v)| v), &value, dsl),
+        "match" => describe_match(
+            ctx,
+            field,
+            field_entry.map(|(_, v)| v),
+            &value,
+            dsl,
+            filter_context,
+        ),
         "bool" => describe_bool(ctx, body, dsl, depth, budget, filter_context),
         "constant_score" => {
             let children = clause_nodes(body.get("filter"))
@@ -716,6 +805,7 @@ fn describe_match(
     params: Option<&Value>,
     text: &str,
     dsl: Option<Value>,
+    filter_context: bool,
 ) -> QueryNode {
     let tokens = if ctx.keyword(field) {
         vec![text.to_owned()]
@@ -727,9 +817,7 @@ fn describe_match(
         if ctx.numeric(field) {
             leaf(
                 "IndexOrDocValuesQuery",
-                &format!(
-                    "indexQuery={field}:[{token} TO {token}], dvQuery={field}:[{token} TO {token}]"
-                ),
+                &index_or_doc_values(field, &format!("[{token} TO {token}]")),
                 dsl,
             )
         } else {
@@ -755,7 +843,11 @@ fn describe_match(
                         .or_else(|| m.as_str().and_then(|s| s.parse().ok()))
                 });
             let nodes: Vec<QueryNode> = many.iter().map(|t| term(t)).collect();
-            let prefix = if and { "+" } else { "" };
+            let prefix = match (and, filter_context) {
+                (true, true) => "#",
+                (true, false) => "+",
+                _ => "",
+            };
             let joined: Vec<String> = nodes
                 .iter()
                 .map(|n| format!("{prefix}{}", n.description))
@@ -784,11 +876,17 @@ fn describe_bool(
 ) -> QueryNode {
     let mut children = Vec::new();
     let mut parts = Vec::new();
+    let required =
+        !clause_nodes(body.get("must")).is_empty() || !clause_nodes(body.get("filter")).is_empty();
+    let optional_only_scores = body
+        .get("minimum_should_match")
+        .and_then(Value::as_u64)
+        .is_none_or(|m| m == 0);
     for (clause, prefix) in [
         ("must", "+"),
-        ("filter", "#"),
-        ("should", ""),
         ("must_not", "-"),
+        ("should", ""),
+        ("filter", "#"),
     ] {
         let prefix = if filter_context && clause == "must" {
             "#"
@@ -796,6 +894,10 @@ fn describe_bool(
             prefix
         };
         let inner_filter = filter_context || clause == "filter" || clause == "must_not";
+        // Without scores the optional clauses next to required ones cannot change the result.
+        if filter_context && clause == "should" && required && optional_only_scores {
+            continue;
+        }
         for (key, value) in clause_nodes(body.get(clause)) {
             if let Some(node) = child(ctx, key, value, depth, budget, inner_filter) {
                 let text = if node.kind == "BooleanQuery" && !node.description.starts_with('(') {
@@ -902,7 +1004,7 @@ fn collector_section(
     }
     let base_time = base["time_in_nanos"].as_u64().unwrap_or(1);
     let aggregation = collector(
-        &format!("NonGlobalAggCollectorManager: [{}]", names.join(", ")),
+        &format!("NonGlobalAggCollectorManager: [[{}]]", names.join(", ")),
         "aggregation",
         agg_time.max(1),
         true,
@@ -1102,12 +1204,22 @@ fn measure_aggs(
     budget: &mut usize,
 ) -> Vec<AggProfile> {
     let mut out = Vec::new();
+    if nodes.is_empty() {
+        return out;
+    }
+    // What the search costs without any aggregator, over the query and over no documents; an
+    // aggregator is charged only for what it adds.
+    let base_full = run_count(input, sub, input.request.query.clone()).nanos;
+    let base_empty = quorix_query::parse_query_dsl("{\"match_none\":{}}")
+        .map_or(1, |query| run_count(input, sub, query).nanos);
     for node in nodes {
         if *budget == 0 {
             break;
         }
         let mut path = vec![node];
-        out.push(measure_agg(input, sub, index, &mut path, 0, 0, budget));
+        out.push(measure_agg(
+            input, sub, index, &mut path, base_full, base_empty, budget,
+        ));
     }
     out
 }
@@ -1194,6 +1306,7 @@ fn debug_values(
     result: &[&Value],
     segments: u64,
     matched: u64,
+    top_level: bool,
 ) -> Map<String, Value> {
     let mut debug = Map::new();
     let numeric = field_type.is_some_and(numeric_type);
@@ -1247,7 +1360,30 @@ fn debug_values(
                 };
                 debug.insert("result_strategy".to_owned(), json!(result_strategy));
                 if node.params.get("execution_hint").and_then(Value::as_str) != Some("map") {
-                    debug.insert("collection_strategy".to_owned(), json!("dense"));
+                    // Global ordinals are only left unmapped when one bucket is collected, no
+                    // include/exclude rule applies and no sub-aggregator needs the mapping.
+                    let filtered = node.params.get("include").is_some()
+                        || node.params.get("exclude").is_some();
+                    let by_aggregation =
+                        node.params
+                            .pointer("/order")
+                            .is_some_and(|order| match order {
+                                Value::Object(map) => map.keys().any(|k| !k.starts_with('_')),
+                                Value::Array(items) => items.iter().any(|item| {
+                                    item.as_object()
+                                        .is_some_and(|m| m.keys().any(|k| !k.starts_with('_')))
+                                }),
+                                _ => false,
+                            });
+                    let deferred_children = node.params.get("collect_mode").and_then(Value::as_str)
+                        == Some("breadth_first")
+                        && !by_aggregation;
+                    let dense =
+                        top_level && !filtered && (node.children.is_empty() || deferred_children);
+                    debug.insert(
+                        "collection_strategy".to_owned(),
+                        json!(if dense { "dense" } else { "remap" }),
+                    );
                     debug.insert(
                         "has_filter".to_owned(),
                         json!(
@@ -1369,7 +1505,14 @@ fn measure_agg(
     let _rendered: usize = result.iter().map(|node| node.to_string().len()).sum();
     let build = nanos(started);
     let started = Instant::now();
-    let debug = debug_values(node, field_type, &result, segments, collected);
+    let debug = debug_values(
+        node,
+        field_type,
+        &result,
+        segments,
+        collected,
+        path.len() == 1,
+    );
     let post = nanos(started);
 
     let mut top_hits = Vec::new();
@@ -1898,6 +2041,26 @@ fn secondary_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_ranges_follow_lucene() {
+        assert_eq!(
+            numeric_range("long", Some(("2", true)), None),
+            "[3 TO 9223372036854775807]"
+        );
+        assert_eq!(
+            numeric_range("integer", None, Some(("4", true))),
+            "[-2147483648 TO 3]"
+        );
+    }
+
+    #[test]
+    fn weight_and_single_run_timers_have_no_slice_counts() {
+        let map = breakdown(&[("create_weight", 1, 1), ("initialize", 2, 1)], true);
+        assert!(map.get("avg_create_weight").is_none());
+        assert_eq!(map["avg_initialize"], 2);
+        assert!(map.get("avg_initialize_count").is_none());
+    }
 
     #[test]
     fn camel_cases_dsl_names() {
