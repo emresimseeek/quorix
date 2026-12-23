@@ -885,6 +885,8 @@ pub struct EngineSearchResult {
     pub aggregations_json: Option<String>,
     /// Execution telemetry attached when `verbose_pipeline=true` or `profile=true`.
     pub pipeline_telemetry: Option<quorix_search::PipelineExecutionTelemetry>,
+    /// The `profile` object of the response, when the request asked for `profile: true`.
+    pub profile: Option<serde_json::Value>,
     /// Additional per-hit JSON members (e.g. `highlight`, `inner_hits`) aligned with hits.
     pub hit_extras: Vec<Option<serde_json::Map<String, serde_json::Value>>>,
     /// Whether `terminate_after` stopped collection early.
@@ -9488,6 +9490,7 @@ impl SingleNodeEngine {
             shards_total: self.shard_total(&scope.indices),
             aggregations_json: None,
             pipeline_telemetry: None,
+            profile: None,
             hit_extras: Vec::new(),
             terminated_early: false,
             omit_hit_id: false,
@@ -9693,6 +9696,7 @@ impl SingleNodeEngine {
                 shards_total: self.shard_total(&resolved.indices),
                 aggregations_json: Some(json),
                 pipeline_telemetry: None,
+                profile: None,
                 hit_extras: Vec::new(),
                 terminated_early: false,
                 omit_hit_id: false,
