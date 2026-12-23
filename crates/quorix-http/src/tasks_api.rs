@@ -166,11 +166,7 @@ static LISTING_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The task a listing request is itself.
 fn listing_task(ctx: &HttpRequestContext, detailed: bool) -> TaskInfo {
     let mut headers = BTreeMap::new();
-    if let Some(opaque) = ctx
-        .headers
-        .get("x-opaque-id")
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(opaque) = ctx.headers.get("x-opaque-id").and_then(|v| v.to_str().ok()) {
         headers.insert("X-Opaque-Id".to_owned(), opaque.to_owned());
     }
     TaskInfo {
@@ -240,7 +236,10 @@ fn add_resource_stats(value: &mut Value) {
             if map.contains_key("action") && map.contains_key("running_time_in_nanos") {
                 map.insert(
                     "resource_stats".to_owned(),
-                    json!({ "total": { "cpu_time_in_nanos": 0, "memory_in_bytes": 0 } }),
+                    json!({
+                        "total": { "cpu_time_in_nanos": 0, "memory_in_bytes": 0 },
+                        "thread_info": { "thread_executions": 1, "active_threads": 1 }
+                    }),
                 );
             }
             for child in map.values_mut() {

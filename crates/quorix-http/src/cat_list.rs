@@ -227,9 +227,7 @@ impl TabularOptions {
                     .trim()
                     .parse::<i64>()
                     .map_err(|_| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "Failed to parse int parameter [limit] with value [{raw}]"
-                        ),
+                        reason: format!("Failed to parse int parameter [limit] with value [{raw}]"),
                     })?;
                 if n <= 0 {
                     return Err(QuorixError::IllegalArgument {

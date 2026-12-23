@@ -245,9 +245,7 @@ pub(crate) async fn hot_threads(
             let value = raw.trim().parse::<u64>().ok();
             if !value.is_some_and(|v| (1..=max).contains(&v)) {
                 return Err(quorix_common::QuorixError::IllegalArgument {
-                    reason: format!(
-                        "[{name}] must be between 1 and {max}, got [{raw}]"
-                    ),
+                    reason: format!("[{name}] must be between 1 and {max}, got [{raw}]"),
                 });
             }
         }

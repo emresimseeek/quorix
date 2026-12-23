@@ -13,7 +13,8 @@ pub(crate) fn search_stats_groups(body: &[u8]) -> Vec<String> {
     if !body.windows(7).any(|w| w == b"\"stats\"") {
         return Vec::new();
     }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
         return Vec::new();
     };
     match map.get("stats") {
@@ -81,21 +82,15 @@ pub(crate) struct ShardCounters {
     pub get_exists_nanos: AtomicU64,
     pub get_missing: AtomicU64,
     pub get_missing_nanos: AtomicU64,
-    pub get_current: AtomicU64,
 
     pub query_nanos: AtomicU64,
     pub query_failed: AtomicU64,
-    pub query_current: AtomicU64,
     pub fetch_total: AtomicU64,
     pub fetch_nanos: AtomicU64,
     pub suggest_total: AtomicU64,
     pub suggest_nanos: AtomicU64,
     pub scroll_total: AtomicU64,
     pub scroll_nanos: AtomicU64,
-    pub scroll_current: AtomicU64,
-    pub pit_total: AtomicU64,
-    pub pit_nanos: AtomicU64,
-    pub pit_current: AtomicU64,
     pub groups: Mutex<BTreeMap<String, GroupCounters>>,
 
     pub refresh_nanos: AtomicU64,
@@ -262,7 +257,10 @@ impl ShardCounters {
 
     /// Search groups with their counters.
     pub(crate) fn group_snapshot(&self) -> BTreeMap<String, GroupCounters> {
-        self.groups.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.groups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Age of the oldest operation still in the log, in milliseconds.
@@ -275,7 +273,7 @@ impl ShardCounters {
 }
 
 fn sub_saturating(counter: &AtomicU64, by: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
         Some(v.saturating_sub(by))
     });
 }

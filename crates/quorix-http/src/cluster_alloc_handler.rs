@@ -4,7 +4,6 @@
 //! Uses streaming `parse_document_dedup` SAX parsing and `json_out` writers with zero JSON DOM
 //! allocations.
 
-
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -94,7 +93,6 @@ fn arena_bool(obj: &DedupObject<'_>, key: &str) -> Option<bool> {
     }
 }
 
-
 fn op_list_dangling(engine: &SingleNodeEngine) -> QuorixResult<Resp> {
     let list = engine.dangling_indices().list_dangling();
     let mut out = Vec::with_capacity(64 + list.len() * 128);
@@ -156,7 +154,7 @@ fn op_delete_dangling(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
 }
 
 /// `2026-12-23T04:00:00.000Z` for a time in milliseconds since the epoch.
-fn iso_utc(ms: u64) -> String {
+pub(crate) fn iso_utc(ms: u64) -> String {
     let days = i64::try_from(ms / 86_400_000).unwrap_or(0);
     let day_ms = ms % 86_400_000;
     // Civil date from days since 1970-01-01.
@@ -211,9 +209,11 @@ fn op_allocation_explain(
                 reason: "unable to find any unassigned shards to explain".to_owned(),
             })?,
     };
-    let index = view.index(&index_name).ok_or_else(|| QuorixError::IllegalArgument {
-        reason: format!("unable to find the index [{index_name}] to explain"),
-    })?;
+    let index = view
+        .index(&index_name)
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: format!("unable to find the index [{index_name}] to explain"),
+        })?;
     let routing = index
         .routing
         .iter()
@@ -379,7 +379,10 @@ fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
             "move",
             index,
             *shard,
-            vec![("from_node", from_node.clone()), ("to_node", to_node.clone())],
+            vec![
+                ("from_node", from_node.clone()),
+                ("to_node", to_node.clone()),
+            ],
         ),
         RerouteCommand::Cancel {
             index,
@@ -390,11 +393,17 @@ fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
             "cancel",
             index,
             *shard,
-            vec![("node", node.clone()), ("allow_primary", allow_primary.to_string())],
+            vec![
+                ("node", node.clone()),
+                ("allow_primary", allow_primary.to_string()),
+            ],
         ),
-        RerouteCommand::AllocateReplica { index, shard, node } => {
-            ("allocate_replica", index, *shard, vec![("node", node.clone())])
-        }
+        RerouteCommand::AllocateReplica { index, shard, node } => (
+            "allocate_replica",
+            index,
+            *shard,
+            vec![("node", node.clone())],
+        ),
         RerouteCommand::AllocateStalePrimary {
             index,
             shard,
@@ -502,4 +511,3 @@ fn required_u32(obj: &DedupObject<'_>, key: &str, cmd: &str) -> QuorixResult<u32
         reason: format!("reroute [{cmd}] missing required integer field [{key}]"),
     })
 }
-

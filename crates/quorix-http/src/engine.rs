@@ -70,10 +70,10 @@ use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_d
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
 
 mod recovery;
-mod stats;
 mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
+mod stats;
 
 pub(crate) use recovery::RecoveryStage;
 
@@ -5077,7 +5077,6 @@ impl SingleNodeEngine {
     /// Refreshes `name`, making all buffered writes and tombstones visible to search.
     pub fn refresh_index(&self, name: &str) -> QuorixResult<()> {
         let shard = self.shard(name)?;
-        let flush_started = std::time::Instant::now();
         let needs_compaction = {
             let mut state = Self::lock(&shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
@@ -6340,6 +6339,7 @@ impl SingleNodeEngine {
             .name(thread_name)
             .spawn(move || {
                 let _guard = CompactionGuard(Arc::clone(&shard_clone));
+                let _watch = stats::MergeWatch::begin(&shard_clone);
                 if let Err(err) =
                     Self::run_background_compaction(&shard_clone, persistence.as_deref())
                 {
@@ -6474,6 +6474,7 @@ impl SingleNodeEngine {
     ) -> QuorixResult<()> {
         let _exclusion = Self::claim_merge_exclusion_from_background(shard)?;
         let persistence = self.persistence.as_deref();
+        let _watch = stats::MergeWatch::begin(shard);
         {
             let mut state = Self::lock(shard);
             if crate::indices_ops::is_index_closed(&state.metadata) {
@@ -7732,7 +7733,9 @@ impl SingleNodeEngine {
         );
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
         shard.index_total.fetch_add(1, Ordering::Relaxed);
-        shard.stats.on_index(started.elapsed(), canonical.len() as u64);
+        shard
+            .stats
+            .on_index(started.elapsed(), canonical.len() as u64);
         Ok(WriteStep::Done(WriteOutcome {
             index: shard.name.clone(),
             id: res.id,
@@ -10023,7 +10026,7 @@ impl SingleNodeEngine {
                     if unmapped_ok.contains(name) {
                         continue;
                     }
-    let mut mapped: Option<FieldType> = None;
+                    let mut mapped: Option<FieldType> = None;
                     let mut fielddata = false;
                     for idx in targets {
                         let Ok(shard) = self.shard(idx) else {

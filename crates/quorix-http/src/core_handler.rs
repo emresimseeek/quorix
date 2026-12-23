@@ -2569,8 +2569,14 @@ pub(crate) fn run_search(
     result.failures = failures;
     result.shards_total = total_shards;
     if let Some(suggest) = &parsed.suggest {
+        let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =
             engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
+        for shard in &scope.snapshot.shards {
+            shard
+                .stats
+                .on_suggest(suggest_started.elapsed(), &scope.stats_groups);
+        }
         result.suggest_json = Some(suggest_json);
         result.failures.extend(suggest_failures);
     }

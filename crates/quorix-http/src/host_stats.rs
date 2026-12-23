@@ -99,7 +99,10 @@ pub(crate) fn file_descriptors() -> (u64, u64) {
         .iter()
         .find_map(|dir| std::fs::read_dir(dir).ok())
         .map_or(0, |entries| entries.count() as u64);
-    let limit = run("sh", &["-c", "ulimit -n"]).trim().parse::<u64>().unwrap_or(0);
+    let limit = run("sh", &["-c", "ulimit -n"])
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0);
     (open, limit)
 }
 
@@ -109,7 +112,9 @@ pub(crate) fn load_average() -> (f64, f64, f64) {
         let raw = run("sysctl", &["-n", "vm.loadavg"]);
         raw.replace(['{', '}'], "")
     });
-    let mut it = text.split_whitespace().filter_map(|v| v.parse::<f64>().ok());
+    let mut it = text
+        .split_whitespace()
+        .filter_map(|v| v.parse::<f64>().ok());
     (
         it.next().unwrap_or(0.0),
         it.next().unwrap_or(0.0),

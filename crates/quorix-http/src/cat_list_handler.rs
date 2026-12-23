@@ -362,9 +362,11 @@ async fn op_cat_segments(
     let engine = Arc::clone(engine);
     let items = blocking(move || {
         let targets = match expr.as_deref() {
-            Some(_) => engine
-                .resolve_search_targets(expr.as_deref(), false, true)?
-                .indices,
+            Some(_) => {
+                engine
+                    .resolve_search_targets(expr.as_deref(), false, true)?
+                    .indices
+            }
             None => engine
                 .resolve_indices(None, false, true)?
                 .into_iter()
@@ -450,7 +452,12 @@ fn op_cat_tasks(
                     ("id", task.id.to_string()),
                     ("action", task.action.clone()),
                     ("task_id", task.task_id()),
-                    ("parent_task_id", task.parent_task_id.clone().unwrap_or_else(|| "-".to_owned())),
+                    (
+                        "parent_task_id",
+                        task.parent_task_id
+                            .clone()
+                            .unwrap_or_else(|| "-".to_owned()),
+                    ),
                     ("type", task.task_type.clone()),
                     ("start_time", start.to_string()),
                     ("timestamp", format_hms_utc(start / 1_000)),
@@ -466,11 +473,18 @@ fn op_cat_tasks(
                     ("version", local.version.clone()),
                     (
                         "x_opaque_id",
-                        task.headers.get("X-Opaque-Id").cloned().unwrap_or_else(|| "-".to_owned()),
+                        task.headers
+                            .get("X-Opaque-Id")
+                            .cloned()
+                            .unwrap_or_else(|| "-".to_owned()),
                     ),
                     (
                         "description",
-                        if detailed { task.description.clone().unwrap_or_default() } else { String::new() },
+                        if detailed {
+                            task.description.clone().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
                     ),
                     ("resource_stats", String::new()),
                 ],
@@ -527,7 +541,9 @@ async fn op_cat_snapshots(
         for snap in found {
             let start = snap.start_time_in_millis / 1_000;
             let end = snap.end_time_in_millis / 1_000;
-            let took = snap.end_time_in_millis.saturating_sub(snap.start_time_in_millis);
+            let took = snap
+                .end_time_in_millis
+                .saturating_sub(snap.start_time_in_millis);
             rows.push(row_of(
                 COLS_CAT_SNAPSHOTS,
                 vec![

@@ -131,3 +131,45 @@ impl SingleNodeEngine {
         Ok(data)
     }
 }
+
+/// Counts a merge from its start until it is dropped; it counts as done when segments went away.
+pub(super) struct MergeWatch<'a> {
+    shard: &'a IndexShard,
+    docs: u64,
+    bytes: u64,
+    segments: usize,
+    started: Instant,
+}
+
+impl<'a> MergeWatch<'a> {
+    pub(super) fn begin(shard: &'a IndexShard) -> Self {
+        let (docs, bytes, segments) = {
+            let state = SingleNodeEngine::lock(shard);
+            (
+                state.segments.iter().map(|s| u64::from(s.doc_count)).sum(),
+                state.store_size_bytes,
+                state.segments.len(),
+            )
+        };
+        shard.stats.merge_started(docs, bytes);
+        Self {
+            shard,
+            docs,
+            bytes,
+            segments,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for MergeWatch<'_> {
+    fn drop(&mut self) {
+        let now = SingleNodeEngine::lock(self.shard).segments.len();
+        self.shard.stats.merge_ended(
+            self.docs,
+            self.bytes,
+            self.started.elapsed(),
+            now < self.segments,
+        );
+    }
+}

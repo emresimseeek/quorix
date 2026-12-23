@@ -622,10 +622,7 @@ pub(crate) fn describe(selectors: &str) -> QuorixResult<Vec<Described>> {
             continue;
         }
         if let Some(prefix) = selector.strip_suffix('*') {
-            if prefix.is_empty()
-                || !prefix.ends_with('.')
-                || prefix.contains(['*', '?'])
-            {
+            if prefix.is_empty() || !prefix.ends_with('.') || prefix.contains(['*', '?']) {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "wildcard [{selector}] is not supported; only a trailing '.*' prefix is allowed"

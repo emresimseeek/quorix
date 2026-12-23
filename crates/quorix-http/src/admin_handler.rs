@@ -796,9 +796,24 @@ fn commit_id_of(name: &str) -> String {
 
 /// The metrics a `_stats` path may name.
 const INDEX_METRICS: [&str; 18] = [
-    "_all", "store", "indexing", "get", "search", "merge", "flush", "refresh", "query_cache",
-    "fielddata", "docs", "warmer", "completion", "segments", "translog", "suggest",
-    "request_cache", "recovery",
+    "_all",
+    "store",
+    "indexing",
+    "get",
+    "search",
+    "merge",
+    "flush",
+    "refresh",
+    "query_cache",
+    "fielddata",
+    "docs",
+    "warmer",
+    "completion",
+    "segments",
+    "translog",
+    "suggest",
+    "request_cache",
+    "recovery",
 ];
 
 /// Metric list and report options of an indices stats request.
@@ -807,7 +822,12 @@ fn indices_stats_options(
 ) -> QuorixResult<(Option<BTreeSet<String>>, crate::stats_model::StatsOptions)> {
     let raw = ctx.matched.param("metric");
     let given: Vec<&str> = raw
-        .map(|r| r.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+        .map(|r| {
+            r.split(',')
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(err) = crate::stats_model::unrecognized_metrics(
         &ctx.uri.path().replace("%2C", ","),
@@ -829,7 +849,12 @@ fn indices_stats_options(
         ctx.query
             .extra
             .get(name)
-            .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let fields = list("fields");
@@ -1328,7 +1353,10 @@ impl<F> AdminHttpHandler<F> {
         }
         let forbid_closed = param_bool(&ctx.query.extra, "forbid_closed_indices", true)?;
         let include_unloaded = param_bool(&ctx.query.extra, "include_unloaded_segments", false)?;
-        let with_fields = !opts.fielddata_fields.is_empty() || !opts.completion_fields.is_empty();
+        let with_fields = opts
+            .metrics
+            .as_ref()
+            .is_none_or(|m| m.contains("fielddata") || m.contains("completion"));
         let wildcards = ctx
             .query
             .extra
@@ -1341,7 +1369,10 @@ impl<F> AdminHttpHandler<F> {
             for name in targets {
                 let meta = engine.get_index_metadata(&name)?;
                 let closed = crate::indices_ops::is_index_closed(&meta);
-                if closed && (forbid_closed || !wildcards.contains("closed")) && !wildcards.contains("all") {
+                if closed
+                    && (forbid_closed || !wildcards.contains("closed"))
+                    && !wildcards.contains("all")
+                {
                     continue;
                 }
                 let mut data = match engine.stats_data(&name, with_fields) {
@@ -1356,6 +1387,8 @@ impl<F> AdminHttpHandler<F> {
                 };
                 if closed && !include_unloaded {
                     data.segments_count = 0;
+                    data.translog_ops = 0;
+                    data.translog_bytes = 0;
                 }
                 out.push((name, meta.uuid.to_hyphenated_string(), data));
             }
@@ -1431,7 +1464,10 @@ impl<F> AdminHttpHandler<F> {
                     )
                     .j("total", crate::stats_model::render_object(data, &opts));
                 if level == "shards" {
-                    entry = entry.j("shards", self.shard_level_stats(name, &primaries[i].2, &opts));
+                    entry = entry.j(
+                        "shards",
+                        self.shard_level_stats(name, &primaries[i].2, &opts),
+                    );
                 }
                 indices.push((name.clone(), entry.done()));
             }
@@ -1779,7 +1815,9 @@ impl<F> AdminHttpHandler<F> {
             out.push(b'}');
         }
         let answered = answers.entries.len() as u64;
-        out.extend_from_slice(b"]},\"jvm\":null,\"network_types\":{\"transport_types\":{\"netty4\":");
+        out.extend_from_slice(
+            b"]},\"jvm\":null,\"network_types\":{\"transport_types\":{\"netty4\":",
+        );
         write_u64(&mut out, answered);
         out.extend_from_slice(b"},\"http_types\":{\"netty4\":");
         write_u64(&mut out, answered);
@@ -1893,7 +1931,9 @@ impl<F> AdminHttpHandler<F> {
                 write_json_str(&mut out, &node.name);
                 out.push(b'}');
             } else {
-                out.extend_from_slice(b",\"settings\":{\"client\":{\"type\":\"node\"},\"cluster\":{\"name\":");
+                out.extend_from_slice(
+                    b",\"settings\":{\"client\":{\"type\":\"node\"},\"cluster\":{\"name\":",
+                );
                 write_json_str(&mut out, &self.info.cluster_name);
                 out.extend_from_slice(b"},\"node\":{\"name\":");
                 write_json_str(&mut out, &node.name);
@@ -2009,7 +2049,12 @@ impl<F> AdminHttpHandler<F> {
         let node_filter = ctx.matched.param("node_id");
         let metric_raw = ctx.matched.param("metric");
         let given: Vec<&str> = metric_raw
-            .map(|r| r.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+            .map(|r| {
+                r.split(',')
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         if let Some(err) =
             crate::stats_model::unrecognized_metrics(ctx.uri.path(), &given, &NODE_METRICS)
@@ -2018,7 +2063,12 @@ impl<F> AdminHttpHandler<F> {
         }
         let index_metric_raw = ctx.matched.param("index_metric");
         let index_given: Vec<&str> = index_metric_raw
-            .map(|r| r.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+            .map(|r| {
+                r.split(',')
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         if let Some(err) = crate::stats_model::unrecognized_metrics(
             ctx.uri.path(),
@@ -2072,7 +2122,10 @@ impl<F> AdminHttpHandler<F> {
             groups: list("groups"),
             include_file_sizes: param_bool(&ctx.query.extra, "include_segment_file_sizes", false)?,
         };
-        let with_fields = !opts.fielddata_fields.is_empty() || !opts.completion_fields.is_empty();
+        let with_fields = opts
+            .metrics
+            .as_ref()
+            .is_none_or(|m| m.contains("fielddata") || m.contains("completion"));
         let view = crate::cluster_view::ClusterView::of(&self.engine);
         let nodes = view.resolve_nodes(node_filter);
         let remote_path = match metric_raw {
@@ -2131,19 +2184,60 @@ struct NodeIndexStats {
 
 /// The metrics a `_nodes/stats` path may name.
 const NODE_METRICS: [&str; 31] = [
-    "_all", "indices", "os", "process", "jvm", "thread_pool", "fs", "transport", "http",
-    "breakers", "script", "discovery", "ingest", "adaptive_selection", "script_cache",
-    "indexing_pressure", "shard_indexing_pressure", "search_backpressure", "resource_usage_stats",
-    "segment_replication_backpressure", "repositories", "admission_control", "caches",
-    "remote_store", "pressure", "weighted_routing", "task_cancellation", "search_pipeline",
-    "cluster_manager_throttling", "concurrency_limiters", "native_memory",
+    "_all",
+    "indices",
+    "os",
+    "process",
+    "jvm",
+    "thread_pool",
+    "fs",
+    "transport",
+    "http",
+    "breakers",
+    "script",
+    "discovery",
+    "ingest",
+    "adaptive_selection",
+    "script_cache",
+    "indexing_pressure",
+    "shard_indexing_pressure",
+    "search_backpressure",
+    "resource_usage_stats",
+    "segment_replication_backpressure",
+    "repositories",
+    "admission_control",
+    "caches",
+    "remote_store",
+    "pressure",
+    "weighted_routing",
+    "task_cancellation",
+    "search_pipeline",
+    "cluster_manager_throttling",
+    "concurrency_limiters",
+    "native_memory",
 ];
 
 /// Index metrics a `_nodes/stats` request may filter the `indices` section by.
 const NODE_INDEX_METRICS: [&str; 19] = [
-    "_all", "store", "indexing", "get", "search", "merge", "flush", "refresh", "query_cache",
-    "fielddata", "docs", "warmer", "completion", "segments", "translog", "suggest",
-    "request_cache", "recovery", "shards",
+    "_all",
+    "store",
+    "indexing",
+    "get",
+    "search",
+    "merge",
+    "flush",
+    "refresh",
+    "query_cache",
+    "fielddata",
+    "docs",
+    "warmer",
+    "completion",
+    "segments",
+    "translog",
+    "suggest",
+    "request_cache",
+    "recovery",
+    "shards",
 ];
 
 fn node_stats_json(
@@ -2173,7 +2267,10 @@ fn node_stats_json(
                 .j(
                     "doc_status",
                     Obj::new(h)
-                        .u("success", indices.total.index_total + indices.total.delete_total)
+                        .u(
+                            "success",
+                            indices.total.index_total + indices.total.delete_total,
+                        )
                         .u("user_error", indices.total.index_failed)
                         .u("system_failure", 0)
                         .done(),
@@ -2181,7 +2278,13 @@ fn node_stats_json(
                 .j(
                     "search_response_status",
                     Obj::new(h)
-                        .u("success", indices.total.query_total.saturating_sub(indices.total.query_failed))
+                        .u(
+                            "success",
+                            indices
+                                .total
+                                .query_total
+                                .saturating_sub(indices.total.query_failed),
+                        )
                         .u("user_error", indices.total.query_failed)
                         .u("system_failure", 0)
                         .done(),
@@ -2264,8 +2367,12 @@ fn node_stats_json(
         ));
     }
     if want("jvm") {
-        let threads: u64 =
-            stats.thread_pools.iter().map(|p| p.threads as u64).sum::<u64>() + 1;
+        let threads: u64 = stats
+            .thread_pools
+            .iter()
+            .map(|p| p.threads as u64)
+            .sum::<u64>()
+            + 1;
         let rss = crate::host_stats::process_rss();
         sections.push((
             "jvm",
@@ -2285,7 +2392,10 @@ fn node_stats_json(
                 )
                 .j(
                     "threads",
-                    Obj::new(h).u("count", threads).u("peak_count", threads).done(),
+                    Obj::new(h)
+                        .u("count", threads)
+                        .u("peak_count", threads)
+                        .done(),
                 )
                 .j(
                     "buffer_pools",
@@ -2344,8 +2454,13 @@ fn node_stats_json(
                 .j(
                     "data",
                     Json::Arr(vec![
-                        entry(Obj::new(h).s("path", "data").s("mount", "/").s("type", "local"))
-                            .done(),
+                        entry(
+                            Obj::new(h)
+                                .s("path", "data")
+                                .s("mount", "/")
+                                .s("type", "local"),
+                        )
+                        .done(),
                     ]),
                 )
                 .j("io_stats", Obj::new(h).done())
@@ -2380,7 +2495,11 @@ fn node_stats_json(
             Obj::new(h)
                 .j(
                     "cluster_state_queue",
-                    Obj::new(h).u("total", 0).u("pending", 0).u("committed", 0).done(),
+                    Obj::new(h)
+                        .u("total", 0)
+                        .u("pending", 0)
+                        .u("committed", 0)
+                        .done(),
                 )
                 .j(
                     "published_cluster_states",

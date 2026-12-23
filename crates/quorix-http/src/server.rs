@@ -1786,11 +1786,13 @@ async fn handle_request<H: HttpHandler + ?Sized>(
         );
     };
 
-    let priority = crate::cluster_extra_handler::match_priority_route(http_method, parts.uri.path());
-    let matched = match priority
-        .map(Ok)
-        .unwrap_or_else(|| router.match_route(http_method, parts.uri.path()).map(MatchedRoute::from_route_match))
-    {
+    let priority =
+        crate::cluster_extra_handler::match_priority_route(http_method, parts.uri.path());
+    let matched = match priority.map(Ok).unwrap_or_else(|| {
+        router
+            .match_route(http_method, parts.uri.path())
+            .map(MatchedRoute::from_route_match)
+    }) {
         Ok(m) => m,
         Err(err) => {
             if let Some(extra) =

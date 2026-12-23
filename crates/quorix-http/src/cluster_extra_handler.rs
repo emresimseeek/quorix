@@ -514,7 +514,12 @@ fn op_cluster_state(
         out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
         write_json_str(&mut out, &info.cluster_uuid);
         out.extend_from_slice(b",\"cluster_coordination\":{\"term\":1,\"last_committed_config\":[],\"last_accepted_config\":[],\"voting_config_exclusions\":[");
-        for (i, entry) in engine.cluster_admin().voting_config_exclusions().iter().enumerate() {
+        for (i, entry) in engine
+            .cluster_admin()
+            .voting_config_exclusions()
+            .iter()
+            .enumerate()
+        {
             if i > 0 {
                 out.push(b',');
             }
@@ -1358,7 +1363,12 @@ fn op_wlm_stats(
 
 /// `GET /_cluster/settings/_describe?settings=a,b.*`.
 fn op_describe_settings(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let Some(selectors) = ctx.query.extra.get("settings").filter(|s| !s.trim().is_empty()) else {
+    let Some(selectors) = ctx
+        .query
+        .extra
+        .get("settings")
+        .filter(|s| !s.trim().is_empty())
+    else {
         return Err(QuorixError::IllegalArgument {
             reason: "the [settings] parameter is required".to_owned(),
         });
@@ -1428,7 +1438,10 @@ fn op_wlm_list_stats(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Quo
     };
     let offset = match params.get("next_token").filter(|t| !t.is_empty()) {
         None => 0,
-        Some(token) => match token.strip_prefix("wlm-").and_then(|n| n.parse::<usize>().ok()) {
+        Some(token) => match token
+            .strip_prefix("wlm-")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
             Some(n) => n,
             None => {
                 let body = br#"{"error":"Pagination state has changed (e.g., new workload groups added or removed). Please restart pagination from the beginning by omitting the 'next_token' parameter.","details":"Invalid pagination token format"}"#;
@@ -1481,7 +1494,13 @@ fn op_wlm_list_stats(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Quo
         lines.push(footer);
     }
     let widths: Vec<usize> = (0..9)
-        .map(|c| lines.iter().map(|l| l[c].chars().count()).max().unwrap_or(0))
+        .map(|c| {
+            lines
+                .iter()
+                .map(|l| l[c].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
         .collect();
     let mut text = String::new();
     for line in &lines {

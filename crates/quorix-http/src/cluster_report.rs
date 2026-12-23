@@ -13,10 +13,10 @@ use crate::cat_list::{
     COLS_CAT_ALLOCATION, COLS_CAT_INDICES, COLS_CAT_NODES, COLS_CAT_RECOVERY, COLS_CAT_SHARDS,
     row_of,
 };
-use crate::host_stats::{disk_usage, file_descriptors, load_average, process_rss, total_memory};
 use crate::cluster_health::{Status, write_percent};
 use crate::cluster_view::{ClusterView, IndexView, host_of, role_letters};
 use crate::engine::SingleNodeEngine;
+use crate::host_stats::{disk_usage, file_descriptors, load_average, process_rss, total_memory};
 use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
 use crate::node_fanout::{FANOUT_TIMEOUT, get_from_nodes};
 
@@ -205,8 +205,7 @@ pub(crate) fn now_millis() -> u64 {
 
 /// Index uuid as OpenSearch prints it: 22 characters of URL-safe base64 without padding.
 pub(crate) fn uuid_base64(uuid: &quorix_common::IndexUuid) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let hex: Vec<u8> = uuid
         .to_hyphenated_string()
         .bytes()
@@ -253,8 +252,14 @@ pub(crate) fn shard_rows(
                 ("shard", routing.shard_id.as_u32().to_string()),
                 ("prirep", if routing.primary { "p" } else { "r" }.to_owned()),
                 ("state", routing.state.as_str().to_owned()),
-                ("ip", node.map_or_else(String::new, |n| host_of(&n.data_addr).to_owned())),
-                ("id", node.map_or_else(String::new, |n| n.id.as_str().to_owned())),
+                (
+                    "ip",
+                    node.map_or_else(String::new, |n| host_of(&n.data_addr).to_owned()),
+                ),
+                (
+                    "id",
+                    node.map_or_else(String::new, |n| n.id.as_str().to_owned()),
+                ),
                 ("node", node.map_or_else(String::new, |n| n.name.clone())),
                 ("sync_id", String::new()),
             ];
@@ -399,7 +404,10 @@ pub(crate) fn allocation_rows(
 ) -> Vec<Vec<String>> {
     let disk = disk_usage();
     let used = disk.used();
-    let percent = used.saturating_mul(100).checked_div(disk.total).unwrap_or(0);
+    let percent = used
+        .saturating_mul(100)
+        .checked_div(disk.total)
+        .unwrap_or(0);
     let mut rows: Vec<Vec<String>> = Vec::new();
     for node in nodes {
         let copies = view
@@ -500,7 +508,10 @@ pub(crate) fn recovery_rows(
                     ("files_percent", "100.0%".to_owned()),
                     ("files_total", "0".to_owned()),
                     ("bytes", bytes.clone()),
-                    ("bytes_recovered", if done { bytes.clone() } else { unit(0) }),
+                    (
+                        "bytes_recovered",
+                        if done { bytes.clone() } else { unit(0) },
+                    ),
                     ("bytes_percent", percent.to_owned()),
                     ("bytes_total", bytes),
                     ("translog_ops", "0".to_owned()),

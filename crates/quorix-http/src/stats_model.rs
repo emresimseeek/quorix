@@ -77,14 +77,47 @@ impl StatsData {
             ($($f:ident),*) => { $( self.$f = self.$f.saturating_add(other.$f); )* };
         }
         sum!(
-            docs_count, docs_deleted, store_bytes, index_total, index_millis, index_failed,
-            delete_total, delete_millis, noop_update, get_exists, get_exists_millis, get_missing,
-            get_missing_millis, query_total, query_millis, query_failed, fetch_total, fetch_millis,
-            suggest_total, suggest_millis, scroll_total, scroll_millis, refresh_total,
-            refresh_millis, flush_total, flush_periodic, flush_millis, warmer_total, warmer_millis,
-            merge_total, merge_millis, merge_docs, merge_bytes, merge_current, merge_current_docs,
-            merge_current_bytes, request_cache_hits, request_cache_misses, segments_count,
-            translog_ops, translog_bytes
+            docs_count,
+            docs_deleted,
+            store_bytes,
+            index_total,
+            index_millis,
+            index_failed,
+            delete_total,
+            delete_millis,
+            noop_update,
+            get_exists,
+            get_exists_millis,
+            get_missing,
+            get_missing_millis,
+            query_total,
+            query_millis,
+            query_failed,
+            fetch_total,
+            fetch_millis,
+            suggest_total,
+            suggest_millis,
+            scroll_total,
+            scroll_millis,
+            refresh_total,
+            refresh_millis,
+            flush_total,
+            flush_periodic,
+            flush_millis,
+            warmer_total,
+            warmer_millis,
+            merge_total,
+            merge_millis,
+            merge_docs,
+            merge_bytes,
+            merge_current,
+            merge_current_docs,
+            merge_current_bytes,
+            request_cache_hits,
+            request_cache_misses,
+            segments_count,
+            translog_ops,
+            translog_bytes
         );
         self.last_index_ms = self.last_index_ms.max(other.last_index_ms);
         self.translog_age_ms = self.translog_age_ms.max(other.translog_age_ms);
@@ -133,7 +166,9 @@ pub(crate) enum Json {
 
 impl Json {
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
-        use crate::json_out::{write_bool, write_f64, write_i64, write_json_str, write_key, write_u64};
+        use crate::json_out::{
+            write_bool, write_f64, write_i64, write_json_str, write_key, write_u64,
+        };
         match self {
             Self::U(v) => write_u64(out, *v),
             Self::I(v) => write_i64(out, *v),
@@ -315,9 +350,17 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
         o = o
             .time("time", "time_in_millis", millis)
             .u("exists_total", data.get_exists)
-            .time("exists_time", "exists_time_in_millis", data.get_exists_millis)
+            .time(
+                "exists_time",
+                "exists_time_in_millis",
+                data.get_exists_millis,
+            )
             .u("missing_total", data.get_missing)
-            .time("missing_time", "missing_time_in_millis", data.get_missing_millis)
+            .time(
+                "missing_time",
+                "missing_time_in_millis",
+                data.get_missing_millis,
+            )
             .u("current", 0);
         put("get", o.done());
     }
@@ -329,7 +372,11 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
             .u("query_current", 0)
             .u("query_failed", data.query_failed)
             .u("concurrent_query_total", 0)
-            .time("concurrent_query_time", "concurrent_query_time_in_millis", 0)
+            .time(
+                "concurrent_query_time",
+                "concurrent_query_time_in_millis",
+                0,
+            )
             .u("concurrent_query_current", 0)
             .f("concurrent_avg_slice_count", 0.0)
             .u("startree_query_total", 0)
@@ -346,7 +393,11 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
             .time("point_in_time_time", "point_in_time_time_in_millis", 0)
             .u("point_in_time_current", 0)
             .u("suggest_total", data.suggest_total)
-            .time("suggest_time", "suggest_time_in_millis", data.suggest_millis)
+            .time(
+                "suggest_time",
+                "suggest_time_in_millis",
+                data.suggest_millis,
+            )
             .u("suggest_current", 0)
             .u("search_idle_reactivate_count_total", 0);
         if !opts.groups.is_empty() {
@@ -359,7 +410,11 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
                     name,
                     Obj::new(h)
                         .u("query_total", g.query_total)
-                        .time("query_time", "query_time_in_millis", millis_of_nanos(g.query_nanos))
+                        .time(
+                            "query_time",
+                            "query_time_in_millis",
+                            millis_of_nanos(g.query_nanos),
+                        )
                         .u("query_current", 0)
                         .u("query_failed", g.query_failed)
                         .u("fetch_total", g.fetch_total)
@@ -388,14 +443,22 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
             Obj::new(h)
                 .u("current", data.merge_current)
                 .u("current_docs", data.merge_current_docs)
-                .size("current_size", "current_size_in_bytes", data.merge_current_bytes)
+                .size(
+                    "current_size",
+                    "current_size_in_bytes",
+                    data.merge_current_bytes,
+                )
                 .u("total", data.merge_total)
                 .time("total_time", "total_time_in_millis", data.merge_millis)
                 .u("total_docs", data.merge_docs)
                 .size("total_size", "total_size_in_bytes", data.merge_bytes)
                 .time("total_stopped_time", "total_stopped_time_in_millis", 0)
                 .time("total_throttled_time", "total_throttled_time_in_millis", 0)
-                .size("total_auto_throttle", "total_auto_throttle_in_bytes", 20_971_520)
+                .size(
+                    "total_auto_throttle",
+                    "total_auto_throttle_in_bytes",
+                    20_971_520,
+                )
                 .u("unreferenced_file_cleanups_performed", 0)
                 .j(
                     "warmer",
@@ -491,7 +554,10 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
             let mut fields = Obj::new(h);
             for (name, bytes) in &data.completion {
                 if matches_any(&opts.completion_fields, name) {
-                    fields = fields.j(name, Obj::new(h).size("size", "size_in_bytes", *bytes).done());
+                    fields = fields.j(
+                        name,
+                        Obj::new(h).size("size", "size_in_bytes", *bytes).done(),
+                    );
                 }
             }
             o = o.j("fields", fields.done());
@@ -589,7 +655,11 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The error for metrics that a path names but no section has, with the closest known names.
-pub(crate) fn unrecognized_metrics(path: &str, given: &[&str], known: &[&str]) -> Option<QuorixError> {
+pub(crate) fn unrecognized_metrics(
+    path: &str,
+    given: &[&str],
+    known: &[&str],
+) -> Option<QuorixError> {
     let unknown: Vec<&str> = given
         .iter()
         .copied()

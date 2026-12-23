@@ -610,6 +610,21 @@ fn write_recovery_node(out: &mut Vec<u8>, node: &quorix_common::ClusterNode) {
     out.push(b'}');
 }
 
+/// An expression that matches nothing is an error when empty results are not allowed.
+fn none_matched(
+    targets: &[String],
+    expr: Option<&str>,
+    allow_no_indices: bool,
+) -> QuorixResult<()> {
+    if allow_no_indices || !targets.is_empty() {
+        return Ok(());
+    }
+    Err(QuorixError::IndexNotFound {
+        index: expr.filter(|e| !e.is_empty()).unwrap_or("_all").to_owned(),
+        index_uuid: None,
+    })
+}
+
 async fn op_recovery(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
@@ -681,10 +696,23 @@ async fn op_recovery(
             body.extend_from_slice(b",\"primary\":");
             write_bool(&mut body, routing.primary);
             let now = crate::cluster_report::now_millis();
+            if ctx.query.human {
+                let stamp = crate::cluster_alloc_handler::iso_utc(now);
+                body.extend_from_slice(b",\"start_time\":");
+                write_json_str(&mut body, &stamp);
+            }
             body.extend_from_slice(b",\"start_time_in_millis\":");
             write_u64(&mut body, now);
+            if ctx.query.human {
+                let stamp = crate::cluster_alloc_handler::iso_utc(now);
+                body.extend_from_slice(b",\"stop_time\":");
+                write_json_str(&mut body, &stamp);
+            }
             body.extend_from_slice(b",\"stop_time_in_millis\":");
             write_u64(&mut body, now);
+            if ctx.query.human {
+                body.extend_from_slice(b",\"total_time\":\"0s\"");
+            }
             body.extend_from_slice(b",\"total_time_in_millis\":0,\"source\":");
             match primary_node.filter(|_| peer) {
                 Some(source) => write_recovery_node(&mut body, source),
@@ -705,7 +733,9 @@ async fn op_recovery(
             write_u64(&mut body, recovered);
             body.extend_from_slice(b",\"recovered_from_snapshot_in_bytes\":0,\"percent\":");
             write_json_str(&mut body, percent);
-            body.extend_from_slice(b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"");
+            body.extend_from_slice(
+                b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":\"100.0%\"",
+            );
             if detailed {
                 body.extend_from_slice(b",\"details\":[]");
             }
@@ -753,13 +783,16 @@ async fn op_segments(
             .get(key)
             .map_or(default, |v| v.is_empty() || v == "true")
     };
-    let (ignore_unavailable, allow_no_indices) =
-        (flag("ignore_unavailable", false), flag("allow_no_indices", true));
+    let (ignore_unavailable, allow_no_indices) = (
+        flag("ignore_unavailable", false),
+        flag("allow_no_indices", true),
+    );
     let eng = Arc::clone(engine);
     let infos = blocking(move || {
         let targets = eng
             .resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)?
             .indices;
+        none_matched(&targets, expr.as_deref(), allow_no_indices)?;
         eng.segments_info(&targets)
     })
     .await?;
@@ -831,12 +864,17 @@ async fn op_shard_stores(
             .get(key)
             .map_or(default, |v| v.is_empty() || v == "true")
     };
-    let (ignore_unavailable, allow_no_indices) =
-        (flag("ignore_unavailable", false), flag("allow_no_indices", true));
+    let (ignore_unavailable, allow_no_indices) = (
+        flag("ignore_unavailable", false),
+        flag("allow_no_indices", true),
+    );
     let eng = Arc::clone(engine);
     let names = blocking(move || {
-        eng.resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)
-            .map(|t| t.indices)
+        let targets = eng
+            .resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)?
+            .indices;
+        none_matched(&targets, expr.as_deref(), allow_no_indices)?;
+        Ok(targets)
     })
     .await?;
     let view = crate::cluster_view::ClusterView::of(engine);
