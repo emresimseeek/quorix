@@ -110,6 +110,13 @@ impl ClusterService for CoreClusterService {
         self.core.leader_id()
     }
 
+    fn holds_manager_lease(&self) -> bool {
+        let lease = std::time::Duration::from_millis(
+            self.core.settings.raft_timing.election_timeout_max_ms,
+        );
+        super::write_gate::check_lease(&self.core, lease).is_ok()
+    }
+
     fn coordination(&self) -> Option<quorix_http::cluster_service::Coordination> {
         let state = self.core.state();
         let mut voters: Vec<NodeId> = self

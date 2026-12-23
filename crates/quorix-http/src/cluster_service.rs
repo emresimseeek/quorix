@@ -102,6 +102,12 @@ pub trait ClusterService: Send + Sync {
         request: NodeHttpRequest,
     ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>>;
 
+    /// Whether this node may act as the cluster manager right now: it has had contact to a quorum
+    /// within the lease. A manager that was cut off must not run jobs the new one runs as well.
+    fn holds_manager_lease(&self) -> bool {
+        true
+    }
+
     /// Runs a request of a background job and waits for the answer, at most `request.timeout`.
     /// Without `node` it enters through the front handler of this node, which sends it where the
     /// data is; with `node` that node answers it alone. Blocks the calling thread.

@@ -8,7 +8,9 @@
 
 #![deny(unsafe_code)]
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use hyper::body::Bytes;
 use quorix_common::{NodeId, SecurityContext};
@@ -19,6 +21,16 @@ use crate::engine::SingleNodeEngine;
 
 /// Longest a job waits for one request to the cluster.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long calls for a target fail at once after one of them got no answer, so that a stuck
+/// node costs a round one wait per target and not one per call.
+const STUCK_FOR: Duration = Duration::from_secs(30);
+
+/// Most targets remembered as stuck.
+const STUCK_MAX: usize = 256;
+
+/// Targets (index expressions) whose last call got no answer, and when.
+static STUCK: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
 /// What a job does with an index.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,13 +123,30 @@ fn reason_of(status: u16, body: &Value) -> String {
 /// and returns the answer as JSON.
 fn send(
     engine: &SingleNodeEngine,
+    target: &str,
     node: Option<&NodeId>,
     request: NodeHttpRequest,
 ) -> Result<Value, String> {
-    let answer = engine
-        .cluster()
-        .job_http(node, request)
-        .map_err(|err| err.to_string())?;
+    if let Ok(mut stuck) = STUCK.lock() {
+        match stuck.get(target) {
+            Some(since) if since.elapsed() < STUCK_FOR => {
+                return Err(format!("no answer from the node that holds [{target}]"));
+            }
+            Some(_) => {
+                stuck.remove(target);
+            }
+            None => {}
+        }
+    }
+    let answer = engine.cluster().job_http(node, request).map_err(|err| {
+        if let Ok(mut stuck) = STUCK.lock() {
+            if stuck.len() >= STUCK_MAX {
+                stuck.clear();
+            }
+            stuck.insert(target.to_owned(), Instant::now());
+        }
+        err.to_string()
+    })?;
     let body: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if (200..300).contains(&answer.status) {
         Ok(body)
@@ -151,6 +180,7 @@ pub(crate) fn search(
     let path = format!("/{}/_search", encode_expression(expression));
     send(
         engine,
+        expression,
         None,
         job_request("POST", path, body.as_bytes().to_vec(), sec),
     )
@@ -165,6 +195,7 @@ pub(crate) fn refresh(engine: &SingleNodeEngine, index: &str) -> Result<(), Stri
     let unrestricted = SecurityContext::unrestricted();
     send(
         engine,
+        index,
         None,
         job_request("POST", path, Vec::new(), &unrestricted),
     )
@@ -195,6 +226,7 @@ pub(crate) fn force_merge(
     let unrestricted = SecurityContext::unrestricted();
     send(
         engine,
+        index,
         None,
         job_request("POST", path, Vec::new(), &unrestricted),
     )
@@ -215,6 +247,7 @@ pub(crate) fn delete_by_query(
     );
     send(
         engine,
+        expression,
         None,
         job_request("POST", path, body.as_bytes().to_vec(), sec),
     )
@@ -246,6 +279,7 @@ pub(crate) fn data_stats(engine: &SingleNodeEngine, index: &str) -> Option<DataS
     let unrestricted = SecurityContext::unrestricted();
     let answer = send(
         engine,
+        index,
         Some(&primary),
         job_request("GET", path, Vec::new(), &unrestricted),
     )

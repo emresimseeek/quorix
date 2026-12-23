@@ -7,11 +7,11 @@ use serde_json::{Value, json};
 use super::cluster_jobs::{MINUTE, Setup, basic, setup_with, wall_ms};
 use super::cluster_support::wait_for;
 
-fn rollup_body(source: &str, target: &str) -> Value {
+fn rollup_body(source: &str, target: &str, enabled: bool) -> Value {
     json!({"rollup": {
         "source_index": source, "target_index": target,
         "schedule": {"interval": {"period": 1, "unit": "Minutes", "start_time": 1}},
-        "enabled": true, "page_size": 100, "delay": "0s", "continuous": false,
+        "enabled": enabled, "page_size": 100, "delay": "0s", "continuous": false,
         "dimensions": [
             {"date_histogram": {"source_field": "ts", "fixed_interval": "1h"}},
             {"terms": {"source_field": "host"}}],
@@ -110,7 +110,7 @@ async fn a_job_reads_and_writes_no_more_than_its_creator_may() {
                 s.holder,
                 "PUT",
                 &format!("/_plugins/_rollup/jobs/{id}"),
-                &rollup_body(&s.index, target),
+                &rollup_body(&s.index, target, false),
             )
             .await;
         assert!((200..300).contains(&status), "{status}: {answer}");
@@ -142,7 +142,8 @@ async fn a_job_reads_and_writes_no_more_than_its_creator_may() {
         enabled = answer["monitor"]["enabled_time"].as_u64().expect("enabled");
     }
 
-    // The right to read is taken from one of the two users after the jobs exist.
+    // The right to read is taken from one of the two users after the jobs exist; the rollups are
+    // created stopped so that no run can come first.
     set_role(&s, "snoop", "other*").await;
     for node in s.cluster.alive() {
         wait_for("the change of the role on every node", || async {
@@ -152,6 +153,16 @@ async fn a_job_reads_and_writes_no_more_than_its_creator_may() {
                 .0
                 == 403
         })
+        .await;
+    }
+    // Only now may the rollups run, so that no run happens before the right is taken.
+    for id in ["by_roller", "by_snoop"] {
+        s.ok(
+            s.holder,
+            "POST",
+            &format!("/_plugins/_rollup/jobs/{id}/_start"),
+            Value::Null,
+        )
         .await;
     }
     let rollup_state = |id: &str| format!("/_plugins/_rollup/jobs/{id}/_explain");
