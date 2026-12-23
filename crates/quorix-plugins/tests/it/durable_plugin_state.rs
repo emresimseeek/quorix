@@ -188,14 +188,14 @@ const DETECTOR: &str = r#"{"name":"det","description":"d","time_field":"@timesta
     "detection_interval":{"period":{"interval":2,"unit":"Minutes"}},
     "window_delay":{"period":{"interval":1,"unit":"Minutes"}},"shingle_size":8}"#;
 
-const ROLLUP: &str = r#"{"job":{"enabled":true,"schedule":"*/5 * * * *","source_index":"logs-*",
+const ROLLUP: &str = r#"{"job":{"enabled":true,"description":"d","schedule":"*/5 * * * *","source_index":"logs-*",
     "target_index":"logs-rollup","page_size":500,"delay":0,"continuous":true,
     "dimensions":[
       {"date_histogram":{"source_field":"@timestamp","target_field":"ts","fixed_interval":"1h"}},
       {"terms":{"source_field":"service","target_field":"service"}}],
     "metrics":[{"source_field":"latency","target_field":"avg_latency","metrics":[{"avg":{}},{"max":{}}]}]}}"#;
 
-const TRANSFORM: &str = r#"{"transform":{"enabled":true,"continuous":true,"schedule":"*/5 * * * *",
+const TRANSFORM: &str = r#"{"transform":{"enabled":true,"description":"d","continuous":true,"schedule":"*/5 * * * *",
     "source_index":"logs-*","target_index":"logs-transform","page_size":100,
     "data_selection_query":{"match_all":{}},
     "groups":[{"terms":{"source_field":"service","target_field":"service"}}],

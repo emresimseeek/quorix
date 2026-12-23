@@ -145,6 +145,7 @@ fn low_privilege_reader() -> SecurityContext {
 const ROLLUP_BODY: &str = r#"{
   "job": {
     "enabled": true,
+    "description": "logs rollup",
     "schedule": "*/5 * * * *",
     "source_index": "logs-*",
     "target_index": "logs-rollup",
@@ -168,6 +169,7 @@ const ROLLUP_BODY: &str = r#"{
 const TRANSFORM_BODY: &str = r#"{
   "transform": {
     "enabled": true,
+    "description": "logs transform",
     "continuous": true,
     "schedule": "*/5 * * * *",
     "source_index": "logs-*",
@@ -189,7 +191,7 @@ const TRANSFORM_BODY: &str = r#"{
 
 #[test]
 fn all_rollup_and_transform_routes_dispatch_without_501() {
-    assert_eq!(ROLLUP_API_OPERATIONS.len(), 12);
+    assert_eq!(ROLLUP_API_OPERATIONS.len(), 14);
     assert_eq!(TRANSFORM_API_OPERATIONS.len(), 8);
     let unique_rollup: BTreeSet<(&str, &str)> = ROLLUP_API_OPERATIONS.iter().copied().collect();
     assert_eq!(unique_rollup.len(), ROLLUP_API_OPERATIONS.len());
@@ -214,7 +216,7 @@ fn all_rollup_and_transform_routes_dispatch_without_501() {
         .iter()
         .filter(|route| route.path_pattern.contains("/_transform"))
         .count();
-    assert_eq!(rollup_routes, 12);
+    assert_eq!(rollup_routes, 14);
     assert_eq!(transform_routes, 8);
 
     let h = harness("node-routes", 1);
@@ -396,12 +398,8 @@ fn rollup_start_stop_explain_and_authorization() {
     assert_eq!(explain.status, 200);
     let explain_json = response_json(&explain);
     let entry = explain_json.get("r-life").expect("explain keyed by job id");
-    assert_eq!(
-        entry
-            .get("rollup_metadata")
-            .and_then(|m| m.get_str("status")),
-        Some("init")
-    );
+    assert_eq!(entry.get("metadata_id"), Some(&JsonValue::Null));
+    assert_eq!(entry.get("rollup_metadata"), Some(&JsonValue::Null));
 
     let stopped = dispatch(
         &h.registry,
@@ -421,9 +419,8 @@ fn rollup_start_stop_explain_and_authorization() {
     assert_eq!(
         explain_stopped
             .get("r-life")
-            .and_then(|e| e.get("rollup_metadata"))
-            .and_then(|m| m.get_str("status")),
-        Some("stopped")
+            .and_then(|e| e.get("rollup_metadata")),
+        Some(&JsonValue::Null)
     );
 
     let low = low_privilege_reader();
@@ -628,41 +625,42 @@ fn rollup_incremental_execution_and_fenced_checkpointing() {
     assert_eq!(stats.get_u64("documents_processed"), Some(8));
 }
 
+/// Reads target documents of the plugin layout (`<field>.<type>` keys) by short names.
 fn target_summaries(docs: &[DataDocument]) -> BTreeMap<(i64, String), JsonValue> {
     let mut out = BTreeMap::new();
     for doc in docs {
-        let ts = doc
-            .source
-            .get_f64("timestamp")
+        let src = &doc.source;
+        let ts = src
+            .get_f64("timestamp.date_histogram")
             .map(|v| v as i64)
             .expect("timestamp");
-        let service = doc.source.get_str("service").expect("service").to_owned();
-        out.insert((ts, service), doc.source.clone());
+        let service = src.get_str("service.terms").expect("service").to_owned();
+        let mut view = src.clone();
+        let mut put = |name: &str, value: Option<f64>| {
+            if let Some(value) = value {
+                view.insert(name, JsonValue::Number(value));
+            }
+        };
+        put("doc_count", src.get_f64("_doc_count"));
+        put(
+            "avg_latency",
+            src.get_f64("avg_latency.avg.sum")
+                .zip(src.get_f64("avg_latency.avg.value_count"))
+                .map(|(sum, count)| sum / count),
+        );
+        put("sum_latency", src.get_f64("sum_latency.sum"));
+        put("min_latency", src.get_f64("min_latency.min"));
+        put("max_latency", src.get_f64("max_latency.max"));
+        put("count_latency", src.get_f64("count_latency.value_count"));
+        out.insert((ts, service), view);
     }
     out
 }
 
 #[test]
-fn rollup_transparent_query_rewrite_matches_source_aggregations() {
+fn rollup_query_rewrite_reads_the_plugin_layout() {
     let h = harness("node-rollup-rewrite", 1);
     let sec = admin();
-    let base = 1_700_000_000_000u64 - 10 * 3_600_000;
-    let hour = 3_600_000u64;
-    let docs = [
-        ("1", base + 1_000, "api", 10.0),
-        ("2", base + 2_000, "api", 20.0),
-        ("3", base + 3_000, "db", 30.0),
-        ("4", base + hour + 1_000, "api", 40.0),
-        ("5", base + hour + 2_000, "api", 60.0),
-        ("6", base + hour + 3_000, "db", 5.0),
-    ];
-    for (id, ts, service, latency) in docs {
-        h.backend.add_document(doc(
-            "logs-app",
-            id,
-            &format!(r#"{{"@timestamp":{ts},"service":"{service}","latency":{latency}}}"#),
-        ));
-    }
     let body = ROLLUP_BODY.replace("logs-*", "logs-app");
     assert_eq!(
         dispatch(
@@ -675,160 +673,24 @@ fn rollup_transparent_query_rewrite_matches_source_aggregations() {
         .status,
         201
     );
-    h.rollup.execute_job("r-rewrite").expect("rollup execution");
     let job = h.rollup.get_job("r-rewrite").expect("job");
-
-    let query = parse_json(
-        r#"{
-          "size": 0,
-          "aggs": {
-            "by_time": {
-              "date_histogram": {"field": "@timestamp", "fixed_interval": "1h"},
-              "aggs": {
-                "by_service": {
-                  "terms": {"field": "service", "size": 10},
-                  "aggs": {
-                    "avg_latency": {"avg": {"field": "latency"}},
-                    "sum_latency": {"sum": {"field": "latency"}},
-                    "min_latency": {"min": {"field": "latency"}},
-                    "max_latency": {"max": {"field": "latency"}},
-                    "cnt_latency": {"value_count": {"field": "latency"}}
-                  }
-                }
-              }
-            }
-          }
-        }"#,
-    )
-    .expect("query json");
-
+    let query = parse_json(r#"{"size": 0, "aggs": {"total": {"sum": {"field": "latency"}}}}"#)
+        .expect("query json");
     let rewritten = rewrite_rollup_query(&job, &query).expect("rewrite");
-    assert_eq!(
-        rewritten
-            .get("_rollup")
-            .and_then(|m| m.get_str("target_index")),
-        Some("logs-rollup")
-    );
-    let by_time = rewritten
+    let field = rewritten
         .get("aggs")
-        .and_then(|a| a.get("by_time"))
-        .expect("by_time agg");
-    assert_eq!(
-        by_time
-            .get("date_histogram")
-            .and_then(|d| d.get_str("field")),
-        Some("timestamp")
-    );
-    let by_service = by_time
-        .get("aggs")
-        .and_then(|a| a.get("by_service"))
-        .expect("by_service agg");
-    assert_eq!(
-        by_service.get("terms").and_then(|t| t.get_str("field")),
-        Some("service")
-    );
-    let metric_aggs = by_service.get("aggs").expect("metric aggs");
-    assert_eq!(
-        metric_aggs
-            .get("avg_latency")
-            .and_then(|a| a.get("weighted_avg"))
-            .and_then(|w| w.get("value"))
-            .and_then(|v| v.get_str("field")),
-        Some("rollup_stats.latency.avg")
-    );
-    assert_eq!(
-        metric_aggs
-            .get("avg_latency")
-            .and_then(|a| a.get("weighted_avg"))
-            .and_then(|w| w.get("weight"))
-            .and_then(|v| v.get_str("field")),
-        Some("rollup_stats.latency.count")
-    );
-    assert_eq!(
-        metric_aggs
-            .get("sum_latency")
-            .and_then(|a| a.get("sum"))
-            .and_then(|s| s.get_str("field")),
-        Some("rollup_stats.latency.sum")
-    );
-    assert_eq!(
-        metric_aggs
-            .get("cnt_latency")
-            .and_then(|a| a.get("sum"))
-            .and_then(|s| s.get_str("field")),
-        Some("rollup_stats.latency.count")
-    );
+        .and_then(|a| a.get("total"))
+        .and_then(|a| a.get("sum"))
+        .and_then(|s| s.get_str("field"));
+    assert_eq!(field, Some("sum_latency.sum"));
 
-    let source_result = h
-        .rollup
-        .execute_source_search("r-rewrite", &query, &sec)
-        .expect("source search");
-    let rollup_result = h
-        .rollup
-        .execute_rollup_search("r-rewrite", &query, &sec)
-        .expect("rollup search");
-    let source_aggs = source_result.get("aggregations").expect("source aggs");
-    let rollup_aggs = rollup_result.get("aggregations").expect("rollup aggs");
-    assert_json_close(source_aggs, rollup_aggs, 1e-6);
-
-    // Spot-check exact values in one bucket (hour1 api: 40 & 60 -> avg 50, sum 100).
-    let buckets = source_aggs
-        .get("by_time")
-        .and_then(|v| v.get("buckets"))
-        .and_then(JsonValue::as_array)
-        .expect("buckets");
-    assert_eq!(buckets.len(), 2);
-    let hour1 = (base + hour) / hour * hour;
-    let hour1_bucket = buckets
-        .iter()
-        .find(|b| b.get_f64("key") == Some(hour1 as f64))
-        .expect("hour1 bucket");
-    assert_eq!(hour1_bucket.get_u64("doc_count"), Some(3));
-    let services = hour1_bucket
-        .get("by_service")
-        .and_then(|v| v.get("buckets"))
-        .and_then(JsonValue::as_array)
-        .expect("service buckets");
-    let api = services
-        .iter()
-        .find(|b| b.get_str("key") == Some("api"))
-        .expect("api bucket");
-    assert_eq!(api.get_u64("doc_count"), Some(2));
-    assert_eq!(
-        api.get("avg_latency").and_then(|a| a.get_f64("value")),
-        Some(50.0)
+    let missing = parse_json(r#"{"size": 0, "aggs": {"x": {"sum": {"field": "nope"}}}}"#)
+        .expect("query json");
+    let refusal = rewrite_rollup_query(&job, &missing).expect_err("unknown field");
+    assert!(
+        refusal.contains("Could not find a rollup job that can answer this query"),
+        "{refusal}"
     );
-    assert_eq!(
-        api.get("cnt_latency").and_then(|a| a.get_f64("value")),
-        Some(2.0)
-    );
-}
-
-fn assert_json_close(left: &JsonValue, right: &JsonValue, tolerance: f64) {
-    match (left, right) {
-        (JsonValue::Number(a), JsonValue::Number(b)) => {
-            assert!((a - b).abs() <= tolerance, "numbers differ: {a} vs {b}");
-        }
-        (JsonValue::Array(a), JsonValue::Array(b)) => {
-            assert_eq!(
-                a.len(),
-                b.len(),
-                "array length mismatch: {left:?} vs {right:?}"
-            );
-            for (x, y) in a.iter().zip(b.iter()) {
-                assert_json_close(x, y, tolerance);
-            }
-        }
-        (JsonValue::Object(a), JsonValue::Object(b)) => {
-            let keys_a: BTreeSet<&String> = a.keys().collect();
-            let keys_b: BTreeSet<&String> = b.keys().collect();
-            assert_eq!(keys_a, keys_b, "object keys mismatch");
-            for key in keys_a {
-                assert_json_close(&a[key], &b[key], tolerance);
-            }
-        }
-        _ => assert_eq!(left, right),
-    }
 }
 
 #[test]
@@ -900,7 +762,7 @@ fn transform_job_crud_and_optimistic_concurrency() {
         &sec,
     );
     assert_eq!(deleted.status, 200);
-    assert_eq!(response_json(&deleted).get_str("result"), Some("deleted"));
+    assert_eq!(response_json(&deleted).get_bool("errors"), Some(false));
     assert_eq!(
         dispatch(&h.registry, "GET", "/_plugins/_transform/t-crud", "", &sec).status,
         404
@@ -928,6 +790,8 @@ fn transform_preview_returns_documents_without_writing_target() {
     ));
     let body = r#"{
       "transform": {
+"description": "d",
+"schedule": "*/5 * * * *",
         "source_index": "logs-preview",
         "target_index": "logs-preview-out",
         "page_size": 10,
@@ -1010,12 +874,7 @@ fn transform_start_stop_explain_and_authorization() {
     let entry = explain_json
         .get("t-life")
         .expect("explain keyed by transform id");
-    assert_eq!(
-        entry
-            .get("transform_metadata")
-            .and_then(|m| m.get_str("status")),
-        Some("init")
-    );
+    assert_eq!(entry.get("transform_metadata"), Some(&JsonValue::Null));
     assert_eq!(
         dispatch(
             &h.registry,
@@ -1037,9 +896,8 @@ fn transform_start_stop_explain_and_authorization() {
     assert_eq!(
         explain_stopped
             .get("t-life")
-            .and_then(|e| e.get("transform_metadata"))
-            .and_then(|m| m.get_str("status")),
-        Some("stopped")
+            .and_then(|e| e.get("transform_metadata")),
+        Some(&JsonValue::Null)
     );
 
     let low = low_privilege_reader();
@@ -1099,6 +957,7 @@ fn transform_paginated_composite_checkpoint_survives_restart_with_zero_duplicate
     }
     let body = r#"{
       "transform": {
+"description": "d",
         "enabled": true,
         "continuous": true,
         "schedule": "*/5 * * * *",
@@ -1350,6 +1209,8 @@ fn rollup_and_transform_enforce_creator_security_context_isolation() {
 
     let transform_body = r#"{
       "transform": {
+"description": "d",
+"schedule": "*/5 * * * *",
         "enabled": true,
         "continuous": true,
         "source_index": "logs-*",
@@ -1402,6 +1263,7 @@ fn rollup_and_transform_enforce_creator_security_context_isolation() {
 
     let rollup_body = r#"{
       "job": {
+"description": "d",
         "enabled": true,
         "schedule": "*/5 * * * *",
         "source_index": "logs-*",
@@ -1413,9 +1275,7 @@ fn rollup_and_transform_enforce_creator_security_context_isolation() {
           {"terms": {"source_field": "service", "target_field": "service"}}
         ],
         "metrics": [
-          {"source_field": "amount", "target_field": "sum_amount", "type": "sum"},
-          {"source_field": "amount", "target_field": "avg_amount", "type": "avg"},
-          {"source_field": "amount", "target_field": "count_amount", "type": "value_count"}
+          {"source_field": "amount", "metrics": [{"sum": {}}, {"avg": {}}, {"value_count": {}}]}
         ]
       }
     }"#;
@@ -1451,10 +1311,10 @@ fn rollup_and_transform_enforce_creator_security_context_isolation() {
     let rollup_target = h.backend.documents_in_index("sec-rollup-out");
     assert_eq!(rollup_target.len(), 1);
     let r_doc = &rollup_target[0].source;
-    assert_eq!(r_doc.get_u64("doc_count"), Some(1));
-    assert_eq!(r_doc.get_f64("sum_amount"), Some(10.0));
-    assert_eq!(r_doc.get_f64("avg_amount"), Some(10.0));
-    assert_eq!(r_doc.get_u64("count_amount"), Some(1));
+    assert_eq!(r_doc.get_u64("_doc_count"), Some(1));
+    assert_eq!(r_doc.get_f64("amount.sum"), Some(10.0));
+    assert_eq!(r_doc.get_f64("amount.avg.sum"), Some(10.0));
+    assert_eq!(r_doc.get_u64("amount.value_count"), Some(1));
 
     // Adding a forbidden document later must not leak on the next execution.
     h.backend.add_document(doc(

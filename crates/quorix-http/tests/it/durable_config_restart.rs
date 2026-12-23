@@ -452,7 +452,7 @@ const PLUGIN_DEFINITIONS: [(&str, &str, &str); 5] = [
     (
         "PUT",
         "/_plugins/_rollup/jobs/r1",
-        r#"{"job":{"enabled":true,"schedule":"*/5 * * * *","source_index":"logs-*",
+        r#"{"job":{"description":"d","enabled":true,"schedule":"*/5 * * * *","source_index":"logs-*",
             "target_index":"logs-rollup","page_size":500,"delay":0,"continuous":true,
             "dimensions":[{"terms":{"source_field":"service","target_field":"service"}}],
             "metrics":[{"source_field":"latency","target_field":"avg_latency","metrics":[{"avg":{}}]}]}}"#,
@@ -460,7 +460,7 @@ const PLUGIN_DEFINITIONS: [(&str, &str, &str); 5] = [
     (
         "PUT",
         "/_plugins/_transform/t1",
-        r#"{"transform":{"enabled":true,"continuous":true,"schedule":"*/5 * * * *",
+        r#"{"transform":{"description":"d","enabled":true,"continuous":true,"schedule":"*/5 * * * *",
             "source_index":"logs-*","target_index":"logs-transform","page_size":100,
             "data_selection_query":{"match_all":{}},
             "groups":[{"terms":{"source_field":"service","target_field":"service"}}],

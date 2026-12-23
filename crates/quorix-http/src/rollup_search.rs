@@ -1,0 +1,160 @@
+//! Searches on rollup target indices: the rewrite to the layout of the rollup documents before
+//! the search runs, and the repair of the aggregations after it.
+
+#![deny(unsafe_code)]
+
+use std::cell::Cell;
+
+use quorix_common::QuorixResult;
+
+use crate::engine::SingleNodeEngine;
+
+thread_local! {
+    static BYPASS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct BypassGuard(bool);
+
+impl Drop for BypassGuard {
+    fn drop(&mut self) {
+        BYPASS.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Runs `run` so that the searches it makes on this thread are not rewritten for rollups.
+pub(crate) fn without_rewrite<T>(run: impl FnOnce() -> T) -> T {
+    let _guard = BypassGuard(BYPASS.with(|flag| flag.replace(true)));
+    run()
+}
+
+/// A search after the rollup rewrite.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    /// The rewritten body; `None` when the search is not on a rollup index.
+    pub(crate) body: Option<Vec<u8>>,
+    #[cfg(all(
+        any(feature = "all-plugins", feature = "plugin-ism"),
+        any(feature = "all-plugins", feature = "plugin-rollups")
+    ))]
+    plan: Option<quorix_plugins::rollups::search::SearchPlan>,
+}
+
+#[cfg(not(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+)))]
+pub(crate) fn prepare(
+    _engine: &SingleNodeEngine,
+    _expr: Option<&str>,
+    _body: &[u8],
+    _ignore: bool,
+    _allow: bool,
+) -> QuorixResult<Prepared> {
+    Ok(Prepared::default())
+}
+
+#[cfg(not(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+)))]
+pub(crate) fn finish(_prepared: &Prepared, _aggregations: &mut Option<String>) {}
+
+/// Rewrites `body` when it searches rollup indices. A search that mixes rollup and other indices,
+/// or that a rollup cannot answer, fails on the shards of the rollup index as in OpenSearch.
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+pub(crate) fn prepare(
+    engine: &SingleNodeEngine,
+    expr: Option<&str>,
+    body: &[u8],
+    ignore: bool,
+    allow: bool,
+) -> QuorixResult<Prepared> {
+    use quorix_common::QuorixError;
+
+    if BYPASS.with(Cell::get) {
+        return Ok(Prepared::default());
+    }
+    let Some(rollups) = engine
+        .ism_backend()
+        .jobs()
+        .map(|jobs| jobs.rollups.rollup_engine())
+    else {
+        return Ok(Prepared::default());
+    };
+    let jobs = rollups.list_jobs();
+    if jobs.is_empty() {
+        return Ok(Prepared::default());
+    }
+    let targets = engine.resolve_search_targets(expr, ignore, allow)?.indices;
+    let mut by_target: Vec<Vec<&quorix_plugins::RollupJob>> = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let mut owners = Vec::new();
+        for job in &jobs {
+            let names = engine
+                .resolve_indices(Some(&job.target_index), true, true)
+                .unwrap_or_default();
+            if names.iter().any(|name| name == target) {
+                owners.push(job);
+            }
+        }
+        by_target.push(owners);
+    }
+    if by_target.iter().all(Vec::is_empty) {
+        return Ok(Prepared::default());
+    }
+    let refuse = |index: &str, reason: &str| {
+        let failure = engine.shard_failure(
+            index,
+            QuorixError::IllegalArgument {
+                reason: reason.to_owned(),
+            },
+        );
+        crate::engine::failed_phase(1, vec![failure])
+    };
+    if let Some(position) = by_target.iter().position(Vec::is_empty) {
+        return Err(refuse(
+            &targets[position],
+            "Not all indices have rollup job",
+        ));
+    }
+    let mut owners: Vec<quorix_plugins::RollupJob> = Vec::new();
+    for job in by_target.iter().flatten() {
+        if !owners.iter().any(|owner| owner.id == job.id) {
+            owners.push((*job).clone());
+        }
+    }
+    let parsed: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
+        serde_json::json!({})
+    } else if let Ok(parsed) = serde_json::from_slice(body) {
+        parsed
+    } else {
+        // The search parser reports the broken body.
+        return Ok(Prepared::default());
+    };
+    match quorix_plugins::rollups::search::plan_search(&owners, &parsed) {
+        Ok(plan) => Ok(Prepared {
+            body: Some(plan.body.to_string().into_bytes()),
+            plan: Some(plan),
+        }),
+        Err(reason) => Err(refuse(&targets[0], &reason)),
+    }
+}
+
+/// Puts the aggregations of the answer into the form the original search asked for.
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+pub(crate) fn finish(prepared: &Prepared, aggregations: &mut Option<String>) {
+    let (Some(plan), Some(text)) = (&prepared.plan, aggregations.as_mut()) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    quorix_plugins::rollups::search::repair_aggregations(&mut value, plan);
+    *text = value.to_string();
+}

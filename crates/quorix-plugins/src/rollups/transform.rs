@@ -43,10 +43,14 @@ pub enum TransformGroup {
         target_field: String,
         /// Interval in milliseconds.
         fixed_interval_ms: u64,
+        /// The fixed interval as it was written (e.g. `"1h"`).
+        fixed_interval: Option<String>,
         /// Optional calendar interval name.
         calendar_interval: Option<String>,
         /// Optional timezone.
         timezone: Option<String>,
+        /// Optional date format of the bucket keys.
+        format: Option<String>,
     },
     /// Numeric histogram grouping.
     Histogram {
@@ -96,21 +100,30 @@ impl TransformGroup {
                 source_field,
                 target_field,
                 fixed_interval_ms,
+                fixed_interval,
                 calendar_interval,
                 timezone,
+                format,
             } => {
+                match (calendar_interval, fixed_interval) {
+                    (Some(calendar), _) => {
+                        inner.insert("calendar_interval", JsonValue::string(calendar));
+                    }
+                    (None, Some(fixed)) => inner.insert("fixed_interval", JsonValue::string(fixed)),
+                    (None, None) => inner.insert(
+                        "fixed_interval",
+                        JsonValue::string(format!("{fixed_interval_ms}ms")),
+                    ),
+                }
                 inner.insert("source_field", JsonValue::string(source_field));
                 inner.insert("target_field", JsonValue::string(target_field));
-                inner.insert("fixed_interval_ms", JsonValue::u64(*fixed_interval_ms));
-                inner.insert(
-                    "calendar_interval",
-                    calendar_interval
-                        .as_ref()
-                        .map_or(JsonValue::Null, JsonValue::string),
-                );
                 inner.insert(
                     "timezone",
-                    timezone.as_ref().map_or(JsonValue::Null, JsonValue::string),
+                    JsonValue::string(timezone.as_deref().unwrap_or("UTC")),
+                );
+                inner.insert(
+                    "format",
+                    format.as_ref().map_or(JsonValue::Null, JsonValue::string),
                 );
                 outer.insert("date_histogram", inner);
             }
@@ -336,6 +349,14 @@ pub struct TransformJob {
     pub started: bool,
     /// Last configuration update timestamp.
     pub last_updated_time_ms: u64,
+    /// Free text of the transform.
+    pub description: String,
+    /// When the transform was enabled, in epoch milliseconds.
+    pub enabled_at_ms: Option<u64>,
+    /// Identifier of the metadata document that the first run created.
+    pub metadata_id: Option<String>,
+    /// The aggregations as the request wrote them; the runner computes exactly these.
+    pub aggregations_raw: JsonValue,
 }
 
 impl TransformJob {
@@ -365,6 +386,10 @@ impl TransformJob {
             primary_term: 1,
             started: true,
             last_updated_time_ms: 0,
+            description: String::new(),
+            enabled_at_ms: None,
+            metadata_id: None,
+            aggregations_raw: JsonValue::Null,
         }
     }
 
@@ -451,6 +476,7 @@ impl TransformJob {
         }
         let id = id_hint
             .map(str::to_owned)
+            .or_else(|| obj.get_str("transform_id").map(str::to_owned))
             .or_else(|| obj.get_str("id").map(str::to_owned))
             .or_else(|| value.get_str("_id").map(str::to_owned))
             .unwrap_or_default();
@@ -458,19 +484,23 @@ impl TransformJob {
             .get_str("source_index")
             .or_else(|| obj.get_str("source_index_name"))
             .or_else(|| obj.get_str("index"))
-            .ok_or_else(|| "transform source_index is required".to_owned())?
+            .ok_or_else(|| "Source index is null".to_owned())?
             .to_owned();
         let target_index = obj
             .get_str("target_index")
             .or_else(|| obj.get_str("target_index_name"))
-            .ok_or_else(|| "transform target_index is required".to_owned())?
+            .ok_or_else(|| "Target index is null".to_owned())?
+            .to_owned();
+        let description = obj
+            .get_str("description")
+            .ok_or_else(|| "Transform description is null".to_owned())?
             .to_owned();
         let enabled = obj.get_bool("enabled").unwrap_or(true);
         let continuous = obj.get_bool("continuous").unwrap_or(false);
         let schedule = match obj.get("schedule") {
             Some(JsonValue::String(text)) => text.clone(),
+            Some(JsonValue::Null) | None => return Err("Transform schedule is null".to_owned()),
             Some(other) => plain_key(other),
-            None => "*/1 * * * *".to_owned(),
         };
         let schedule_interval_ms = obj
             .get("schedule_interval_ms")
@@ -504,7 +534,12 @@ impl TransformJob {
         if let Some(aggs_json) = obj.get("aggregations") {
             if let Some(named) = aggs_json.as_object() {
                 for (idx, (name, item)) in named.iter().enumerate() {
-                    aggregations.push(parse_named_aggregation(name, item, idx)?);
+                    match parse_named_aggregation(name, item, idx) {
+                        Ok(parsed) => aggregations.push(parsed),
+                        // Aggregations that the runner computes itself need no model here.
+                        Err(_) if item.get("percentiles").is_some() => {}
+                        Err(reason) => return Err(reason),
+                    }
                 }
             } else if let Some(array) = aggs_json.as_array() {
                 for (idx, item) in array.iter().enumerate() {
@@ -531,38 +566,90 @@ impl TransformJob {
             primary_term: 1,
             started: obj.get_bool("started").unwrap_or(enabled),
             last_updated_time_ms: now_ms,
+            description,
+            enabled_at_ms: obj.get_u64("enabled_at"),
+            metadata_id: obj.get_str("metadata_id").map(str::to_owned),
+            aggregations_raw: obj
+                .get("aggregations")
+                .filter(|raw| raw.as_object().is_some())
+                .cloned()
+                .unwrap_or(JsonValue::Null),
         };
         job.validate()?;
         Ok(job)
     }
 
-    /// Serializes the transform configuration without envelope metadata.
+    /// Serializes the transform configuration without envelope metadata, as the plugin shows it.
     #[must_use]
     pub fn to_config_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
-        obj.insert("enabled", JsonValue::Bool(self.enabled));
-        obj.insert("continuous", JsonValue::Bool(self.continuous));
-        obj.insert("schedule", super::rollup::schedule_json(&self.schedule));
+        obj.insert("transform_id", JsonValue::string(&self.id));
         obj.insert(
-            "schedule_interval_ms",
-            JsonValue::u64(self.schedule_interval_ms),
+            "schema_version",
+            JsonValue::u64(super::layout::SCHEMA_VERSION),
         );
+        obj.insert(
+            "schedule",
+            super::rollup::schedule_body(&self.schedule, self.last_updated_time_ms, false),
+        );
+        obj.insert(
+            "metadata_id",
+            self.metadata_id
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
+        );
+        obj.insert("updated_at", JsonValue::u64(self.last_updated_time_ms));
+        obj.insert("enabled", JsonValue::Bool(self.enabled));
+        obj.insert(
+            "enabled_at",
+            self.enabled_at_ms.map_or(JsonValue::Null, JsonValue::u64),
+        );
+        obj.insert("description", JsonValue::string(&self.description));
         obj.insert("source_index", JsonValue::string(&self.source_index));
+        obj.insert("data_selection_query", self.shown_query());
         obj.insert("target_index", JsonValue::string(&self.target_index));
         obj.insert("page_size", JsonValue::u64(self.page_size as u64));
-        obj.insert("data_selection_query", self.data_selection_query.clone());
         obj.insert(
             "groups",
             JsonValue::Array(self.groups.iter().map(TransformGroup::to_json).collect()),
         );
-        let mut aggregations = JsonValue::object();
-        for aggregation in &self.aggregations {
-            aggregations.insert(
-                aggregation.target_field().to_owned(),
-                aggregation.to_named_json(),
-            );
-        }
+        let aggregations = if self.aggregations_raw.as_object().is_some() {
+            self.aggregations_raw.clone()
+        } else {
+            let mut named = JsonValue::object();
+            for aggregation in &self.aggregations {
+                named.insert(
+                    aggregation.target_field().to_owned(),
+                    aggregation.to_named_json(),
+                );
+            }
+            named
+        };
         obj.insert("aggregations", aggregations);
+        obj.insert("continuous", JsonValue::Bool(self.continuous));
+        obj
+    }
+
+    /// The data selection query the way the plugin prints a parsed query.
+    fn shown_query(&self) -> JsonValue {
+        let mut query = self.data_selection_query.clone();
+        if let JsonValue::Object(map) = &mut query
+            && let Some(JsonValue::Object(inner)) = map.get_mut("match_all")
+            && inner.is_empty()
+        {
+            inner.insert("boost".to_owned(), JsonValue::Number(1.0));
+        }
+        query
+    }
+
+    /// The entry of the list of transforms: no version.
+    #[must_use]
+    pub fn to_list_entry_json(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        obj.insert("_id", JsonValue::string(&self.id));
+        obj.insert("_seq_no", JsonValue::u64(self.seq_no));
+        obj.insert("_primary_term", JsonValue::u64(self.primary_term));
+        obj.insert("transform", self.to_config_json());
         obj
     }
 
@@ -622,29 +709,40 @@ fn parse_transform_group(item: &JsonValue) -> Result<TransformGroup, String> {
             .get("calendar_interval")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
-        let fixed_interval_ms = inner
-            .get("fixed_interval_ms")
-            .and_then(parse_interval_ms_value)
-            .or_else(|| {
-                inner
-                    .get("fixed_interval")
-                    .and_then(parse_interval_ms_value)
-            })
-            .or_else(|| inner.get("interval").and_then(parse_interval_ms_value))
-            .or_else(|| calendar_interval.as_deref().and_then(parse_interval_ms))
-            .ok_or_else(|| {
-                "date_histogram fixed_interval or calendar_interval is required".to_owned()
-            })?;
+        let fixed_interval = inner
+            .get("fixed_interval")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        if calendar_interval.is_none() && fixed_interval.is_none() {
+            return Err("Must specify a fixed or calendar interval".to_owned());
+        }
+        if calendar_interval.is_some() && fixed_interval.is_some() {
+            return Err("Can only specify a fixed or calendar interval".to_owned());
+        }
+        let fixed_interval_ms = match calendar_interval.as_deref() {
+            Some(calendar) => super::layout::calendar_estimate_ms(calendar)
+                .ok_or_else(|| format!("invalid calendar interval [{calendar}]"))?,
+            None => fixed_interval
+                .as_deref()
+                .and_then(parse_interval_ms)
+                .ok_or_else(|| "date_histogram fixed_interval is invalid".to_owned())?,
+        };
         let timezone = inner
             .get("timezone")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        let format = inner
+            .get("format")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
         return Ok(TransformGroup::DateHistogram {
             source_field,
             target_field,
             fixed_interval_ms,
+            fixed_interval,
             calendar_interval,
             timezone,
+            format,
         });
     }
     if let Some(hist) = obj.get("histogram") {
@@ -816,6 +914,11 @@ pub struct TransformCheckpoint {
     pub cycles_completed: u64,
     /// Why the last run failed; cleared by the next successful run.
     pub failure_reason: Option<String>,
+    /// Highest sequence number of each source index that a continuous transform has processed,
+    /// as a JSON object.
+    pub seq_marks: Option<JsonValue>,
+    /// Sequence numbers up to which the pass under way reads, as a JSON object.
+    pub seq_limits: Option<JsonValue>,
 }
 
 impl TransformCheckpoint {
@@ -852,6 +955,14 @@ impl TransformCheckpoint {
                 .as_ref()
                 .map_or(JsonValue::Null, JsonValue::string),
         );
+        obj.insert(
+            "seq_marks",
+            self.seq_marks.clone().unwrap_or(JsonValue::Null),
+        );
+        obj.insert(
+            "seq_limits",
+            self.seq_limits.clone().unwrap_or(JsonValue::Null),
+        );
         obj
     }
 
@@ -873,6 +984,14 @@ impl TransformCheckpoint {
             source_docs_seen: value.get_u64("source_docs_seen").unwrap_or(0),
             cycles_completed: value.get_u64("cycles_completed").unwrap_or(0),
             failure_reason: value.get_str("failure_reason").map(str::to_owned),
+            seq_marks: value
+                .get("seq_marks")
+                .filter(|v| !matches!(v, JsonValue::Null))
+                .cloned(),
+            seq_limits: value
+                .get("seq_limits")
+                .filter(|v| !matches!(v, JsonValue::Null))
+                .cloned(),
         }
     }
 }
@@ -1285,10 +1404,18 @@ impl TransformEngine {
                 job.primary_term = existing.primary_term.max(1);
                 job.started = existing.started;
                 job.creator = existing.creator.clone();
+                job.metadata_id.clone_from(&existing.metadata_id);
+                job.enabled_at_ms = match (job.enabled, existing.enabled_at_ms) {
+                    (true, Some(time)) => Some(time),
+                    (true, None) => Some(now),
+                    (false, _) => None,
+                };
             }
             None => {
                 job.seq_no = 0;
                 job.primary_term = 1;
+                job.metadata_id = None;
+                job.enabled_at_ms = job.enabled.then_some(now);
             }
         }
         state.jobs.insert(id, job.clone());
@@ -1356,8 +1483,40 @@ impl TransformEngine {
             });
         };
         job.started = true;
-        job.enabled = true;
+        if !job.enabled {
+            job.enabled = true;
+            job.enabled_at_ms = Some(self.clock.now_unix_ms());
+            job.seq_no = job.seq_no.saturating_add(1);
+        }
         Ok(job.clone())
+    }
+
+    /// Remembers the identifier of the metadata document of a transform.
+    pub fn set_metadata_id(&self, transform_id: &str, metadata_id: &str) {
+        if let Some(job) = self.lock_state().jobs.get_mut(transform_id)
+            && job.metadata_id.is_none()
+        {
+            job.metadata_id = Some(metadata_id.to_owned());
+            job.seq_no = job.seq_no.saturating_add(1);
+        }
+    }
+
+    /// Stores the checkpoint of a transform that a runner advanced.
+    pub fn store_checkpoint(&self, transform_id: &str, mut checkpoint: TransformCheckpoint) {
+        checkpoint.transform_id = transform_id.to_owned();
+        let mut state = self.lock_state();
+        self.save_checkpoint(&mut state, transform_id, checkpoint);
+    }
+
+    /// Turns a one-time transform off after it processed everything.
+    pub fn mark_finished(&self, transform_id: &str) {
+        if let Some(job) = self.lock_state().jobs.get_mut(transform_id)
+            && job.enabled
+        {
+            job.enabled = false;
+            job.enabled_at_ms = None;
+            job.seq_no = job.seq_no.saturating_add(1);
+        }
     }
 
     /// Marks a transform stopped.
@@ -1487,11 +1646,20 @@ impl TransformEngine {
         );
         metadata.insert("stats", stats);
         let mut entry = JsonValue::object();
-        entry.insert(
-            "metadata_id",
-            JsonValue::string(format!("{:016x}", super::rollup::stable_hash64(&job.id))),
-        );
-        entry.insert("transform_metadata", metadata);
+        let metadata_id = job
+            .metadata_id
+            .clone()
+            .or_else(|| (checkpoint.cycles_completed > 0).then(|| format!("{}#metadata", job.id)));
+        match &metadata_id {
+            Some(id) => {
+                entry.insert("metadata_id", JsonValue::string(id));
+                entry.insert("transform_metadata", metadata);
+            }
+            None => {
+                entry.insert("metadata_id", JsonValue::Null);
+                entry.insert("transform_metadata", JsonValue::Null);
+            }
+        }
         let mut root = JsonValue::object();
         root.insert(transform_id, entry);
         Some(root)

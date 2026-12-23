@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use quorix_common::{NodeId, QuorixClock, QuorixError, QuorixResult, SecurityContext, SystemClock};
 
 use super::backend::{
-    DataDocument, InMemoryDataBackend, field_as_f64, field_value, is_admin, parse_timestamp_ms,
-    plain_key, query_matches,
+    InMemoryDataBackend, field_as_f64, field_value, parse_timestamp_ms, plain_key,
 };
 use super::json::{JsonValue, parse_json};
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore};
 
 mod state;
+
+use super::layout;
 
 /// Default rollup page size.
 pub const DEFAULT_ROLLUP_PAGE_SIZE: usize = 1000;
@@ -70,6 +71,63 @@ pub(crate) fn schedule_json(text: &str) -> JsonValue {
         return parsed;
     }
     JsonValue::string(text)
+}
+
+/// The schedule as the plugin shows it: the interval with its start time (and the delay of a
+/// rollup), or the cron expression with its time zone.
+pub(crate) fn schedule_body(text: &str, now_ms: u64, with_delay: bool) -> JsonValue {
+    let Some(parsed) = text
+        .starts_with('{')
+        .then(|| parse_json(text).ok())
+        .flatten()
+    else {
+        return schedule_json(text);
+    };
+    if let Some(interval) = parsed.get("interval") {
+        let unit = interval.get_str("unit").unwrap_or("Minutes");
+        let mut shown = String::with_capacity(unit.len());
+        for (index, ch) in unit.chars().enumerate() {
+            if index == 0 {
+                shown.extend(ch.to_uppercase());
+            } else {
+                shown.extend(ch.to_lowercase());
+            }
+        }
+        let mut out = JsonValue::object();
+        out.insert(
+            "start_time",
+            JsonValue::u64(interval.get_u64("start_time").unwrap_or(now_ms / 1000)),
+        );
+        out.insert(
+            "period",
+            JsonValue::u64(interval.get_u64("period").unwrap_or(1)),
+        );
+        out.insert("unit", JsonValue::string(shown));
+        if with_delay {
+            out.insert(
+                "schedule_delay",
+                JsonValue::u64(interval.get_u64("schedule_delay").unwrap_or(0)),
+            );
+        }
+        let mut wrapped = JsonValue::object();
+        wrapped.insert("interval", out);
+        return wrapped;
+    }
+    if let Some(cron) = parsed.get("cron") {
+        let mut out = JsonValue::object();
+        out.insert(
+            "expression",
+            JsonValue::string(cron.get_str("expression").unwrap_or("* * * * *")),
+        );
+        out.insert(
+            "timezone",
+            JsonValue::string(cron.get_str("timezone").unwrap_or("UTC")),
+        );
+        let mut wrapped = JsonValue::object();
+        wrapped.insert("cron", out);
+        return wrapped;
+    }
+    parsed
 }
 
 /// The cron expression and time zone of a schedule, when it is a cron schedule: the object
@@ -164,10 +222,14 @@ pub enum RollupDimension {
         target_field: String,
         /// Interval in milliseconds.
         fixed_interval_ms: u64,
+        /// The fixed interval as it was written (e.g. `"1h"`).
+        fixed_interval: Option<String>,
         /// Optional calendar interval name (e.g. `"hour"`).
         calendar_interval: Option<String>,
         /// Optional timezone string.
         timezone: Option<String>,
+        /// Optional date format of the bucket keys.
+        format: Option<String>,
     },
     /// Terms bucket dimension.
     Terms {
@@ -215,21 +277,30 @@ impl RollupDimension {
                 source_field,
                 target_field,
                 fixed_interval_ms,
+                fixed_interval,
                 calendar_interval,
                 timezone,
+                format,
             } => {
+                match (calendar_interval, fixed_interval) {
+                    (Some(calendar), _) => {
+                        inner.insert("calendar_interval", JsonValue::string(calendar));
+                    }
+                    (None, Some(fixed)) => inner.insert("fixed_interval", JsonValue::string(fixed)),
+                    (None, None) => inner.insert(
+                        "fixed_interval",
+                        JsonValue::string(format!("{fixed_interval_ms}ms")),
+                    ),
+                }
                 inner.insert("source_field", JsonValue::string(source_field));
                 inner.insert("target_field", JsonValue::string(target_field));
-                inner.insert("fixed_interval_ms", JsonValue::u64(*fixed_interval_ms));
-                inner.insert(
-                    "calendar_interval",
-                    calendar_interval
-                        .as_ref()
-                        .map_or(JsonValue::Null, JsonValue::string),
-                );
                 inner.insert(
                     "timezone",
-                    timezone.as_ref().map_or(JsonValue::Null, JsonValue::string),
+                    JsonValue::string(timezone.as_deref().unwrap_or("UTC")),
+                );
+                inner.insert(
+                    "format",
+                    format.as_ref().map_or(JsonValue::Null, JsonValue::string),
                 );
                 let mut outer = JsonValue::object();
                 outer.insert("date_histogram", inner);
@@ -326,14 +397,6 @@ impl RollupMetric {
             kind,
         }
     }
-
-    fn to_json(&self) -> JsonValue {
-        let mut obj = JsonValue::object();
-        obj.insert("source_field", JsonValue::string(&self.source_field));
-        obj.insert("target_field", JsonValue::string(&self.target_field));
-        obj.insert("type", JsonValue::string(self.kind.as_str()));
-        obj
-    }
 }
 
 /// Rollup job definition and runtime metadata.
@@ -355,6 +418,14 @@ pub struct RollupJob {
     pub page_size: usize,
     /// Processing delay in milliseconds.
     pub delay: u64,
+    /// Whether the request carried a delay; a job without one shows `null`.
+    pub delay_set: bool,
+    /// Free text of the job.
+    pub description: String,
+    /// When the job was enabled, in epoch milliseconds.
+    pub enabled_time_ms: Option<u64>,
+    /// Identifier of the metadata document that the first run created.
+    pub metadata_id: Option<String>,
     /// Whether the rollup runs continuously.
     pub continuous: bool,
     /// Grouping dimensions.
@@ -390,6 +461,10 @@ impl RollupJob {
             target_index: target_index.into(),
             page_size: DEFAULT_ROLLUP_PAGE_SIZE,
             delay: 0,
+            delay_set: false,
+            description: String::new(),
+            enabled_time_ms: None,
+            metadata_id: None,
             continuous: false,
             dimensions: Vec::new(),
             metrics: Vec::new(),
@@ -476,6 +551,7 @@ impl RollupJob {
         }
         let id = id_hint
             .map(str::to_owned)
+            .or_else(|| obj.get_str("rollup_id").map(str::to_owned))
             .or_else(|| obj.get_str("id").map(str::to_owned))
             .or_else(|| value.get_str("_id").map(str::to_owned))
             .unwrap_or_default();
@@ -483,19 +559,23 @@ impl RollupJob {
             .get_str("source_index")
             .or_else(|| obj.get_str("source_index_name"))
             .or_else(|| obj.get_str("index"))
-            .ok_or_else(|| "rollup source_index is required".to_owned())?
+            .ok_or_else(|| "Source index is null".to_owned())?
             .to_owned();
         let target_index = obj
             .get_str("target_index")
             .or_else(|| obj.get_str("target_index_name"))
-            .ok_or_else(|| "rollup target_index is required".to_owned())?
+            .ok_or_else(|| "Target index is null".to_owned())?
+            .to_owned();
+        let description = obj
+            .get_str("description")
+            .ok_or_else(|| "Rollup description is null".to_owned())?
             .to_owned();
         let enabled = obj.get_bool("enabled").unwrap_or(true);
         let continuous = obj.get_bool("continuous").unwrap_or(false);
         let schedule = match obj.get("schedule") {
             Some(JsonValue::String(text)) => text.clone(),
+            Some(JsonValue::Null) | None => return Err("Rollup schedule is null".to_owned()),
             Some(other) => plain_key(other),
-            None => "*/1 * * * *".to_owned(),
         };
         let schedule_interval_ms = obj
             .get("schedule_interval_ms")
@@ -507,7 +587,9 @@ impl RollupJob {
             .get_u64("page_size")
             .map(|v| v as usize)
             .unwrap_or(DEFAULT_ROLLUP_PAGE_SIZE);
-        let delay = match obj.get("delay") {
+        let delay_value = obj.get("delay").filter(|v| !matches!(v, JsonValue::Null));
+        let delay = match delay_value {
+            Some(JsonValue::Number(number)) if *number >= 0.0 => *number as u64,
             Some(value) => parse_interval_ms_value(value).unwrap_or(0),
             None => 0,
         };
@@ -537,6 +619,10 @@ impl RollupJob {
             target_index,
             page_size,
             delay,
+            delay_set: delay_value.is_some(),
+            description,
+            enabled_time_ms: obj.get_u64("enabled_time"),
+            metadata_id: obj.get_str("metadata_id").map(str::to_owned),
             continuous,
             dimensions,
             metrics,
@@ -550,20 +636,44 @@ impl RollupJob {
         Ok(job)
     }
 
-    /// Serializes the rollup job configuration (without envelope metadata).
+    /// Serializes the rollup job configuration (without envelope metadata) as the rollup
+    /// plugin does.
     #[must_use]
     pub fn to_config_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
+        obj.insert("rollup_id", JsonValue::string(&self.id));
         obj.insert("enabled", JsonValue::Bool(self.enabled));
-        obj.insert("schedule", schedule_json(&self.schedule));
         obj.insert(
-            "schedule_interval_ms",
-            JsonValue::u64(self.schedule_interval_ms),
+            "schedule",
+            schedule_body(&self.schedule, self.last_updated_time_ms, true),
         );
+        obj.insert(
+            "last_updated_time",
+            JsonValue::u64(self.last_updated_time_ms),
+        );
+        obj.insert(
+            "enabled_time",
+            self.enabled_time_ms.map_or(JsonValue::Null, JsonValue::u64),
+        );
+        obj.insert("description", JsonValue::string(&self.description));
+        obj.insert("schema_version", JsonValue::u64(layout::SCHEMA_VERSION));
         obj.insert("source_index", JsonValue::string(&self.source_index));
         obj.insert("target_index", JsonValue::string(&self.target_index));
+        obj.insert(
+            "metadata_id",
+            self.metadata_id
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
+        );
         obj.insert("page_size", JsonValue::u64(self.page_size as u64));
-        obj.insert("delay", JsonValue::u64(self.delay));
+        obj.insert(
+            "delay",
+            if self.delay_set {
+                JsonValue::u64(self.delay)
+            } else {
+                JsonValue::Null
+            },
+        );
         obj.insert("continuous", JsonValue::Bool(self.continuous));
         obj.insert(
             "dimensions",
@@ -574,10 +684,42 @@ impl RollupJob {
                     .collect(),
             ),
         );
-        obj.insert(
-            "metrics",
-            JsonValue::Array(self.metrics.iter().map(RollupMetric::to_json).collect()),
-        );
+        obj.insert("metrics", JsonValue::Array(self.metrics_json()));
+        obj
+    }
+
+    /// The metrics grouped by source field, each with its list of metric types.
+    fn metrics_json(&self) -> Vec<JsonValue> {
+        let mut groups: Vec<(&str, &str, Vec<JsonValue>)> = Vec::new();
+        for metric in &self.metrics {
+            let mut kind = JsonValue::object();
+            kind.insert(metric.kind.as_str(), JsonValue::object());
+            match groups.iter_mut().find(|(source, target, _)| {
+                *source == metric.source_field && *target == metric.target_field
+            }) {
+                Some((_, _, kinds)) => kinds.push(kind),
+                None => groups.push((&metric.source_field, &metric.target_field, vec![kind])),
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(source, _, kinds)| {
+                let mut group = JsonValue::object();
+                group.insert("source_field", JsonValue::string(source));
+                group.insert("metrics", JsonValue::Array(kinds));
+                group
+            })
+            .collect()
+    }
+
+    /// Serializes the job list entry of the plugin: no version.
+    #[must_use]
+    pub fn to_list_entry_json(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        obj.insert("_id", JsonValue::string(&self.id));
+        obj.insert("_seq_no", JsonValue::u64(self.seq_no));
+        obj.insert("_primary_term", JsonValue::u64(self.primary_term));
+        obj.insert("rollup", self.to_config_json());
         obj
     }
 
@@ -630,29 +772,40 @@ fn parse_dimension(item: &JsonValue) -> Result<RollupDimension, String> {
             .get("calendar_interval")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
-        let fixed_interval_ms = inner
-            .get("fixed_interval_ms")
-            .and_then(parse_interval_ms_value)
-            .or_else(|| {
-                inner
-                    .get("fixed_interval")
-                    .and_then(parse_interval_ms_value)
-            })
-            .or_else(|| inner.get("interval").and_then(parse_interval_ms_value))
-            .or_else(|| calendar_interval.as_deref().and_then(parse_interval_ms))
-            .ok_or_else(|| {
-                "date_histogram fixed_interval or calendar_interval is required".to_owned()
-            })?;
+        let fixed_interval = inner
+            .get("fixed_interval")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        if calendar_interval.is_none() && fixed_interval.is_none() {
+            return Err("Must specify a fixed or calendar interval".to_owned());
+        }
+        if calendar_interval.is_some() && fixed_interval.is_some() {
+            return Err("Can only specify a fixed or calendar interval".to_owned());
+        }
+        let fixed_interval_ms = match calendar_interval.as_deref() {
+            Some(calendar) => layout::calendar_estimate_ms(calendar)
+                .ok_or_else(|| format!("invalid calendar interval [{calendar}]"))?,
+            None => fixed_interval
+                .as_deref()
+                .and_then(parse_interval_ms)
+                .ok_or_else(|| "date_histogram fixed_interval is invalid".to_owned())?,
+        };
         let timezone = inner
             .get("timezone")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        let format = inner
+            .get("format")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
         return Ok(RollupDimension::DateHistogram {
             source_field,
             target_field,
             fixed_interval_ms,
+            fixed_interval,
             calendar_interval,
             timezone,
+            format,
         });
     }
     if let Some(terms) = obj.get("terms") {
@@ -759,13 +912,10 @@ fn parse_metric_entry(item: &JsonValue, out: &mut Vec<RollupMetric>) -> Result<(
             "rollup metric for source_field [{source_field}] must declare at least one metric type"
         ));
     }
-    let multiple = kinds.len() > 1;
     for kind in kinds {
-        let target_field = match (&explicit_target, multiple) {
-            (Some(target), true) => format!("{target}_{}", kind.as_str()),
-            (Some(target), false) => target.clone(),
-            (None, _) => format!("{source_field}_{}", kind.as_str()),
-        };
+        let target_field = explicit_target
+            .clone()
+            .unwrap_or_else(|| source_field.clone());
         out.push(RollupMetric {
             source_field: source_field.clone(),
             target_field,
@@ -807,6 +957,12 @@ pub struct RollupCheckpoint {
     pub finished: bool,
     /// Why the last run failed; cleared by the next successful run.
     pub failure_reason: Option<String>,
+    /// After key of the composite search, as JSON text, while a pass is under way.
+    pub after_key: Option<String>,
+    /// Start of the window a continuous job reads next, in epoch milliseconds.
+    pub window_start_ms: Option<u64>,
+    /// End of the window a continuous job reads next, in epoch milliseconds.
+    pub window_end_ms: Option<u64>,
 }
 
 impl RollupCheckpoint {
@@ -843,6 +999,20 @@ impl RollupCheckpoint {
                 .as_ref()
                 .map_or(JsonValue::Null, JsonValue::string),
         );
+        obj.insert(
+            "after_key",
+            self.after_key
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
+        );
+        obj.insert(
+            "window_start_ms",
+            self.window_start_ms.map_or(JsonValue::Null, JsonValue::u64),
+        );
+        obj.insert(
+            "window_end_ms",
+            self.window_end_ms.map_or(JsonValue::Null, JsonValue::u64),
+        );
         obj
     }
 
@@ -860,6 +1030,9 @@ impl RollupCheckpoint {
             buckets_written: value.get_u64("buckets_written").unwrap_or(0),
             executions: value.get_u64("executions").unwrap_or(0),
             last_run_ms: value.get_u64("last_run_ms").unwrap_or(0),
+            after_key: value.get_str("after_key").map(str::to_owned),
+            window_start_ms: value.get_u64("window_start_ms"),
+            window_end_ms: value.get_u64("window_end_ms"),
         }
     }
 }
@@ -945,10 +1118,6 @@ impl MetricStats {
             self.max = Some(self.max.map_or(max, |current| current.max(max)));
         }
     }
-
-    fn avg(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum / self.count as f64)
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -958,7 +1127,7 @@ struct BucketAccumulator {
 }
 
 struct GroupBucket {
-    canonical: String,
+    id_parts: Vec<String>,
     fields: BTreeMap<String, JsonValue>,
     acc: BucketAccumulator,
 }
@@ -1123,10 +1292,18 @@ impl RollupEngine {
                 job.primary_term = existing.primary_term.max(1);
                 job.started = existing.started;
                 job.creator = existing.creator.clone();
+                job.metadata_id.clone_from(&existing.metadata_id);
+                job.enabled_time_ms = match (job.enabled, existing.enabled_time_ms) {
+                    (true, Some(time)) => Some(time),
+                    (true, None) => Some(now),
+                    (false, _) => None,
+                };
             }
             None => {
                 job.seq_no = 0;
                 job.primary_term = 1;
+                job.metadata_id = None;
+                job.enabled_time_ms = job.enabled.then_some(now);
             }
         }
         state.jobs.insert(id, job.clone());
@@ -1194,7 +1371,11 @@ impl RollupEngine {
             });
         };
         job.started = true;
-        job.enabled = true;
+        if !job.enabled {
+            job.enabled = true;
+            job.enabled_time_ms = Some(self.clock.now_unix_ms());
+            job.seq_no = job.seq_no.saturating_add(1);
+        }
         let started = job.clone();
         if let Some(mut checkpoint) = state.checkpoints.get(job_id).cloned()
             && checkpoint.finished
@@ -1223,6 +1404,28 @@ impl RollupEngine {
             return;
         }
         checkpoint.finished = true;
+        checkpoint.after_key = None;
+        self.save_checkpoint(&mut state, job_id, checkpoint);
+        if let Some(job) = state.jobs.get_mut(job_id) {
+            job.enabled = false;
+            job.enabled_time_ms = None;
+            job.seq_no = job.seq_no.saturating_add(1);
+        }
+    }
+
+    /// Remembers the identifier of the metadata document of a job.
+    pub fn set_metadata_id(&self, job_id: &str, metadata_id: &str) {
+        if let Some(job) = self.lock_state().jobs.get_mut(job_id)
+            && job.metadata_id.is_none()
+        {
+            job.metadata_id = Some(metadata_id.to_owned());
+            job.seq_no = job.seq_no.saturating_add(1);
+        }
+    }
+
+    /// Stores the checkpoint of a job that a runner advanced.
+    pub fn store_checkpoint(&self, job_id: &str, checkpoint: RollupCheckpoint) {
+        let mut state = self.lock_state();
         self.save_checkpoint(&mut state, job_id, checkpoint);
     }
 
@@ -1312,11 +1515,20 @@ impl RollupEngine {
         );
         metadata.insert("stats", stats);
         let mut entry = JsonValue::object();
-        entry.insert(
-            "metadata_id",
-            JsonValue::string(format!("{:016x}", stable_hash64(&job.id))),
-        );
-        entry.insert("rollup_metadata", metadata);
+        let metadata_id = job
+            .metadata_id
+            .clone()
+            .or_else(|| (checkpoint.executions > 0).then(|| format!("{}#metadata", job.id)));
+        match &metadata_id {
+            Some(id) => {
+                entry.insert("metadata_id", JsonValue::string(id));
+                entry.insert("rollup_metadata", metadata);
+            }
+            None => {
+                entry.insert("metadata_id", JsonValue::Null);
+                entry.insert("rollup_metadata", JsonValue::Null);
+            }
+        }
         let mut root = JsonValue::object();
         root.insert(job_id, entry);
         Some(root)
@@ -1477,13 +1689,13 @@ impl RollupEngine {
 
         let mut groups: BTreeMap<String, GroupBucket> = BTreeMap::new();
         for doc in &pending {
-            let Some((canonical, fields)) = compute_group_key(job, &doc.source) else {
+            let Some((canonical, fields, id_parts)) = compute_group_key(job, &doc.source) else {
                 continue;
             };
             let bucket = groups
                 .entry(canonical.clone())
                 .or_insert_with(|| GroupBucket {
-                    canonical,
+                    id_parts,
                     fields,
                     acc: BucketAccumulator::default(),
                 });
@@ -1502,20 +1714,21 @@ impl RollupEngine {
 
         let mut docs_inserted = 0u64;
         for bucket in groups.values() {
-            let doc_id = format!("{:016x}", stable_hash64(&bucket.canonical));
+            let doc_id =
+                layout::hash_to_fixed_size(&format!("{}#{}", job.id, bucket.id_parts.join("#")));
             let existing = self
                 .backend
                 .document(&job.target_index, &doc_id)
                 .map(|doc| doc.source);
             let mut merged = match existing.as_ref() {
-                Some(source) => parse_existing_accumulator(source, &metric_fields),
+                Some(source) => parse_existing_accumulator(job, source),
                 None => BucketAccumulator::default(),
             };
             merged.doc_count = merged.doc_count.saturating_add(bucket.acc.doc_count);
             for (field, stats) in &bucket.acc.stats {
                 merged.stats.entry(field.clone()).or_default().merge(stats);
             }
-            let summary = build_summary_source(job, &bucket.canonical, &bucket.fields, &merged);
+            let summary = build_summary_source(job, &bucket.fields, &merged);
             let inserted =
                 self.backend
                     .upsert_document_as(&job.target_index, &doc_id, summary, &job.creator);
@@ -1563,60 +1776,6 @@ impl RollupEngine {
             fence_seq_no,
         }
     }
-
-    /// Rewrites an aggregation query targeting the rollup source index so it reads the
-    /// pre-aggregated target summary documents with exact equivalence.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string when the job is unknown or the query references a field that is
-    /// not covered by the rollup configuration.
-    pub fn rewrite_query(&self, job_id: &str, query: &JsonValue) -> Result<JsonValue, String> {
-        let job = self
-            .get_job(job_id)
-            .ok_or_else(|| format!("rollup job [{job_id}] not found"))?;
-        rewrite_rollup_query(&job, query)
-    }
-
-    /// Executes a search aggregation query against source documents (reference path).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string when the job is missing or query evaluation fails.
-    pub fn execute_source_search(
-        &self,
-        job_id: &str,
-        query: &JsonValue,
-        sec: &SecurityContext,
-    ) -> Result<JsonValue, String> {
-        let job = self
-            .get_job(job_id)
-            .ok_or_else(|| format!("rollup job [{job_id}] not found"))?;
-        let effective_sec = if is_admin(sec) { &job.creator } else { sec };
-        let docs = self
-            .backend
-            .visible_documents(&job.source_index, effective_sec);
-        evaluate_search(&docs, query)
-    }
-
-    /// Rewrites `query` and executes it against the rollup target summary documents.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string when the job is missing, rewrite fails, or evaluation fails.
-    pub fn execute_rollup_search(
-        &self,
-        job_id: &str,
-        query: &JsonValue,
-        sec: &SecurityContext,
-    ) -> Result<JsonValue, String> {
-        let job = self
-            .get_job(job_id)
-            .ok_or_else(|| format!("rollup job [{job_id}] not found"))?;
-        let rewritten = rewrite_rollup_query(&job, query)?;
-        let docs = self.backend.visible_documents(&job.target_index, sec);
-        evaluate_search(&docs, &rewritten)
-    }
 }
 
 fn rollup_checkpoint_key(job_id: &str) -> String {
@@ -1661,14 +1820,15 @@ fn check_concurrency(
 fn compute_group_key(
     job: &RollupJob,
     source: &JsonValue,
-) -> Option<(String, BTreeMap<String, JsonValue>)> {
+) -> Option<(String, BTreeMap<String, JsonValue>, Vec<String>)> {
     let mut parts = Vec::with_capacity(job.dimensions.len());
+    let mut id_parts = Vec::with_capacity(job.dimensions.len());
     let mut fields = BTreeMap::new();
     for dimension in &job.dimensions {
+        let name = layout::dimension_field(dimension);
         match dimension {
             RollupDimension::DateHistogram {
                 source_field,
-                target_field,
                 fixed_interval_ms,
                 ..
             } => {
@@ -1676,779 +1836,139 @@ fn compute_group_key(
                 let ts = parse_timestamp_ms(value)?;
                 let interval = (*fixed_interval_ms).max(1) as i64;
                 let bucket = ts.div_euclid(interval) * interval;
-                fields.insert(target_field.clone(), JsonValue::i64(bucket));
-                parts.push(format!("{target_field}={bucket}"));
+                fields.insert(name.clone(), JsonValue::i64(bucket));
+                parts.push(format!("{name}={bucket}"));
+                id_parts.push(bucket.to_string());
             }
-            RollupDimension::Terms {
-                source_field,
-                target_field,
-            } => {
+            RollupDimension::Terms { source_field, .. } => {
                 let value = field_value(source, source_field)
                     .cloned()
                     .unwrap_or(JsonValue::Null);
                 let key = plain_key(&value);
-                fields.insert(target_field.clone(), value);
-                parts.push(format!("{target_field}={key}"));
+                id_parts.push(if matches!(value, JsonValue::Null) {
+                    layout::MAGIC_NULL.to_owned()
+                } else {
+                    key.clone()
+                });
+                fields.insert(name.clone(), value);
+                parts.push(format!("{name}={key}"));
             }
             RollupDimension::Histogram {
                 source_field,
-                target_field,
                 interval,
+                ..
             } => {
                 let value = field_as_f64(source, source_field);
                 match value {
                     Some(number) => {
                         let bucket = (number / *interval).floor() * *interval;
-                        fields.insert(target_field.clone(), JsonValue::Number(bucket));
-                        parts.push(format!("{target_field}={bucket}"));
+                        fields.insert(name.clone(), JsonValue::Number(bucket));
+                        parts.push(format!("{name}={bucket}"));
+                        id_parts.push(layout::java_double(bucket));
                     }
                     None => {
-                        fields.insert(target_field.clone(), JsonValue::Null);
-                        parts.push(format!("{target_field}=null"));
+                        fields.insert(name.clone(), JsonValue::Null);
+                        parts.push(format!("{name}=null"));
+                        id_parts.push(layout::MAGIC_NULL.to_owned());
                     }
                 }
             }
         }
     }
-    Some((parts.join("|"), fields))
+    Some((parts.join("|"), fields, id_parts))
 }
 
-fn parse_existing_accumulator(
-    source: &JsonValue,
-    metric_fields: &BTreeSet<String>,
-) -> BucketAccumulator {
+fn parse_existing_accumulator(job: &RollupJob, source: &JsonValue) -> BucketAccumulator {
     let mut acc = BucketAccumulator {
-        doc_count: source.get_u64("doc_count").unwrap_or(0),
+        doc_count: source.get_u64("_doc_count").unwrap_or(0),
         stats: BTreeMap::new(),
     };
-    let stats_obj = source.get("rollup_stats");
-    for field in metric_fields {
-        let mut stats = MetricStats::default();
-        if let Some(entry) = stats_obj.and_then(|obj| obj.get(field)) {
-            stats.count = entry.get_u64("count").unwrap_or(0);
-            stats.sum = entry.get_f64("sum").unwrap_or(0.0);
-            stats.min = entry.get_f64("min");
-            stats.max = entry.get_f64("max");
+    for metric in &job.metrics {
+        let stats = acc.stats.entry(metric.source_field.clone()).or_default();
+        let target = &metric.target_field;
+        match metric.kind {
+            RollupMetricKind::Sum => {
+                stats.sum = source.get_f64(&format!("{target}.sum")).unwrap_or(0.0)
+            }
+            RollupMetricKind::Min => stats.min = source.get_f64(&format!("{target}.min")),
+            RollupMetricKind::Max => stats.max = source.get_f64(&format!("{target}.max")),
+            RollupMetricKind::ValueCount => {
+                stats.count = source
+                    .get_u64(&format!("{target}.value_count"))
+                    .unwrap_or(0);
+            }
+            RollupMetricKind::Avg => {
+                stats.sum = source
+                    .get_f64(&format!("{target}.avg.sum"))
+                    .unwrap_or(stats.sum);
+                stats.count = source
+                    .get_u64(&format!("{target}.avg.value_count"))
+                    .unwrap_or(stats.count);
+            }
         }
-        acc.stats.insert(field.clone(), stats);
     }
     acc
 }
 
 fn build_summary_source(
     job: &RollupJob,
-    canonical_key: &str,
     fields: &BTreeMap<String, JsonValue>,
     acc: &BucketAccumulator,
 ) -> JsonValue {
     let mut source = JsonValue::object();
+    source.insert("rollup._id", JsonValue::string(&job.id));
+    source.insert("_doc_count", JsonValue::u64(acc.doc_count));
+    source.insert(
+        "rollup._schema_version",
+        JsonValue::u64(layout::SCHEMA_VERSION),
+    );
     for (field, value) in fields {
         source.insert(field.clone(), value.clone());
     }
-    source.insert("doc_count", JsonValue::u64(acc.doc_count));
-
-    let mut stats_json = JsonValue::object();
-    for field in job.metric_source_fields() {
-        let stats = acc.stats.get(&field).cloned().unwrap_or_default();
-        let mut entry = JsonValue::object();
-        entry.insert("sum", JsonValue::Number(stats.sum));
-        entry.insert("count", JsonValue::u64(stats.count));
-        entry.insert("min", stats.min.map_or(JsonValue::Null, JsonValue::Number));
-        entry.insert("max", stats.max.map_or(JsonValue::Null, JsonValue::Number));
-        entry.insert(
-            "avg",
-            stats.avg().map_or(JsonValue::Null, JsonValue::Number),
-        );
-        stats_json.insert(field, entry);
-    }
-    source.insert("rollup_stats", stats_json);
-
     for metric in &job.metrics {
         let stats = acc
             .stats
             .get(&metric.source_field)
             .cloned()
             .unwrap_or_default();
-        let value = match metric.kind {
-            RollupMetricKind::Avg => stats.avg().map_or(JsonValue::Null, JsonValue::Number),
-            RollupMetricKind::Sum => JsonValue::Number(stats.sum),
-            RollupMetricKind::Min => stats.min.map_or(JsonValue::Null, JsonValue::Number),
-            RollupMetricKind::Max => stats.max.map_or(JsonValue::Null, JsonValue::Number),
-            RollupMetricKind::ValueCount => JsonValue::u64(stats.count),
-        };
-        source.insert(metric.target_field.clone(), value);
+        let target = &metric.target_field;
+        match metric.kind {
+            RollupMetricKind::Sum => {
+                source.insert(format!("{target}.sum"), JsonValue::Number(stats.sum));
+            }
+            RollupMetricKind::Min => source.insert(
+                format!("{target}.min"),
+                stats.min.map_or(JsonValue::Null, JsonValue::Number),
+            ),
+            RollupMetricKind::Max => source.insert(
+                format!("{target}.max"),
+                stats.max.map_or(JsonValue::Null, JsonValue::Number),
+            ),
+            RollupMetricKind::ValueCount => {
+                source.insert(format!("{target}.value_count"), JsonValue::u64(stats.count));
+            }
+            RollupMetricKind::Avg => {
+                source.insert(format!("{target}.avg.sum"), JsonValue::Number(stats.sum));
+                source.insert(
+                    format!("{target}.avg.value_count"),
+                    JsonValue::u64(stats.count),
+                );
+            }
+        }
     }
-
-    let mut meta = JsonValue::object();
-    meta.insert("job_id", JsonValue::string(&job.id));
-    meta.insert("source_index", JsonValue::string(&job.source_index));
-    meta.insert("group_key", JsonValue::string(canonical_key));
-    let mut dims = JsonValue::object();
-    for (field, value) in fields {
-        dims.insert(field.clone(), value.clone());
-    }
-    meta.insert("dimensions", dims);
-    source.insert("_rollup", meta);
     source
 }
 
-/// Rewrites an incoming query targeting a rolled-up index into a query over the rollup summary
-/// documents using exact weighted statistics from `rollup_stats`.
+/// Rewrites a search body for a rollup target index into a search over the rollup documents.
 ///
 /// # Errors
 ///
-/// Returns an error string when the query references fields not covered by the rollup job.
+/// Returns the plugin's error text when the rollup cannot answer the search.
 pub fn rewrite_rollup_query(job: &RollupJob, query: &JsonValue) -> Result<JsonValue, String> {
-    let mut rewritten = match query.as_object() {
-        Some(map) => {
-            let mut out = JsonValue::object();
-            for (key, value) in map {
-                out.insert(key.clone(), value.clone());
-            }
-            out
-        }
-        None => return Err("rollup query must be a JSON object".to_owned()),
-    };
-    if rewritten.get("size").is_none() {
-        rewritten.insert("size", JsonValue::u64(0));
-    }
-    if let Some(query_clause) = rewritten.get("query").cloned() {
-        let mapped = rewrite_query_clause(job, &query_clause)?;
-        rewritten.insert("query", mapped);
-    }
-    if let Some(aggs) = rewritten.get("aggs").cloned() {
-        let mapped = rewrite_aggs(job, &aggs)?;
-        rewritten.insert("aggs", mapped);
-    }
-    if let Some(aggs) = rewritten.get("aggregations").cloned() {
-        let mapped = rewrite_aggs(job, &aggs)?;
-        rewritten.insert("aggregations", mapped);
-    }
-    let mut meta = JsonValue::object();
-    meta.insert("job_id", JsonValue::string(&job.id));
-    meta.insert("source_index", JsonValue::string(&job.source_index));
-    meta.insert("target_index", JsonValue::string(&job.target_index));
-    rewritten.insert("_rollup", meta);
-    Ok(rewritten)
-}
-
-fn dimension_for_source<'a>(job: &'a RollupJob, field: &str) -> Option<&'a RollupDimension> {
-    job.dimensions
-        .iter()
-        .find(|dim| dim.source_field() == field || dim.target_field() == field)
-}
-
-fn dimension_target_field(job: &RollupJob, field: &str) -> Result<String, String> {
-    if let Some(dim) = dimension_for_source(job, field) {
-        return Ok(dim.target_field().to_owned());
-    }
-    Err(format!("field [{field}] is not a rollup dimension"))
-}
-
-fn metric_source_field(job: &RollupJob, field: &str) -> Result<String, String> {
-    if field.starts_with("rollup_stats.") {
-        let mut parts = field.split('.');
-        let _ = parts.next();
-        if let Some(source) = parts.next() {
-            return Ok(source.to_owned());
-        }
-    }
-    if job.metrics.iter().any(|m| m.source_field == field) {
-        return Ok(field.to_owned());
-    }
-    if let Some(metric) = job.metrics.iter().find(|m| m.target_field == field) {
-        return Ok(metric.source_field.clone());
-    }
-    Err(format!("field [{field}] is not a rollup metric"))
-}
-
-fn rewrite_aggs(job: &RollupJob, aggs: &JsonValue) -> Result<JsonValue, String> {
-    let Some(map) = aggs.as_object() else {
-        return Err("aggregations must be a JSON object".to_owned());
-    };
-    let mut out = JsonValue::object();
-    for (name, spec) in map {
-        out.insert(name.clone(), rewrite_agg_spec(job, spec)?);
-    }
-    Ok(out)
-}
-
-fn rewrite_agg_spec(job: &RollupJob, spec: &JsonValue) -> Result<JsonValue, String> {
-    let Some(map) = spec.as_object() else {
-        return Err("aggregation spec must be a JSON object".to_owned());
-    };
-    let sub_aggs = map.get("aggs").or_else(|| map.get("aggregations")).cloned();
-    let agg_type = [
-        "date_histogram",
-        "terms",
-        "histogram",
-        "sum",
-        "avg",
-        "min",
-        "max",
-        "value_count",
-        "cardinality",
-        "weighted_avg",
-        "scripted_metric",
-    ]
-    .into_iter()
-    .find(|kind| map.contains_key(*kind))
-    .ok_or_else(|| "aggregation spec is missing a supported aggregation type".to_owned())?;
-
-    let mut out = JsonValue::object();
-    match agg_type {
-        "date_histogram" | "terms" | "histogram" => {
-            let inner = map
-                .get(agg_type)
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| format!("{agg_type} aggregation must be an object"))?;
-            let mut inner_out = JsonValue::object();
-            for (key, value) in inner {
-                inner_out.insert(key.clone(), value.clone());
-            }
-            let field = inner
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| inner.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| format!("{agg_type} aggregation requires field"))?;
-            let target = dimension_target_field(job, field)?;
-            inner_out.insert("field", JsonValue::string(target));
-            out.insert(agg_type, inner_out);
-            // Preserve meta/order params if any.
-            for (key, value) in map {
-                if key != agg_type
-                    && key != "aggs"
-                    && key != "aggregations"
-                    && out.get(key).is_none()
-                {
-                    out.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        "sum" | "avg" | "min" | "max" | "value_count" => {
-            let inner = map
-                .get(agg_type)
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| format!("{agg_type} aggregation must be an object"))?;
-            let field = inner
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| inner.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| format!("{agg_type} aggregation requires field"))?;
-            let source_field = metric_source_field(job, field)?;
-            match agg_type {
-                "sum" => {
-                    let mut inner_out = JsonValue::object();
-                    inner_out.insert(
-                        "field",
-                        JsonValue::string(format!("rollup_stats.{source_field}.sum")),
-                    );
-                    out.insert("sum", inner_out);
-                }
-                "avg" => {
-                    let mut value = JsonValue::object();
-                    value.insert(
-                        "field",
-                        JsonValue::string(format!("rollup_stats.{source_field}.avg")),
-                    );
-                    let mut weight = JsonValue::object();
-                    weight.insert(
-                        "field",
-                        JsonValue::string(format!("rollup_stats.{source_field}.count")),
-                    );
-                    let mut weighted = JsonValue::object();
-                    weighted.insert("value", value);
-                    weighted.insert("weight", weight);
-                    out.insert("weighted_avg", weighted);
-                }
-                "min" => {
-                    let mut inner_out = JsonValue::object();
-                    inner_out.insert(
-                        "field",
-                        JsonValue::string(format!("rollup_stats.{source_field}.min")),
-                    );
-                    out.insert("min", inner_out);
-                }
-                "max" => {
-                    let mut inner_out = JsonValue::object();
-                    inner_out.insert(
-                        "field",
-                        JsonValue::string(format!("rollup_stats.{source_field}.max")),
-                    );
-                    out.insert("max", inner_out);
-                }
-                "value_count" => {
-                    let mut inner_out = JsonValue::object();
-                    inner_out.insert(
-                        "field",
-                        JsonValue::string(format!("rollup_stats.{source_field}.count")),
-                    );
-                    out.insert("sum", inner_out);
-                }
-                _ => {}
-            }
-        }
-        other => {
-            return Err(format!("unsupported rollup aggregation type `{other}`"));
-        }
-    }
-    if let Some(sub) = sub_aggs {
-        let mapped = rewrite_aggs(job, &sub)?;
-        out.insert("aggs", mapped);
-    }
-    Ok(out)
-}
-
-fn rewrite_query_clause(job: &RollupJob, clause: &JsonValue) -> Result<JsonValue, String> {
-    let Some(map) = clause.as_object() else {
-        return Ok(clause.clone());
-    };
-    let mut out = JsonValue::object();
-    for (key, value) in map {
-        let mapped = match key.as_str() {
-            "term" | "terms" | "range" | "exists" | "wildcard" | "match" => {
-                rewrite_field_clause(job, key, value)?
-            }
-            "bool" => {
-                if let Some(bool_map) = value.as_object() {
-                    let mut bool_out = JsonValue::object();
-                    for (clause_key, clause_value) in bool_map {
-                        if matches!(
-                            clause_key.as_str(),
-                            "must" | "filter" | "should" | "must_not"
-                        ) {
-                            match clause_value {
-                                JsonValue::Array(items) => {
-                                    let mut mapped_items = Vec::with_capacity(items.len());
-                                    for item in items {
-                                        mapped_items.push(rewrite_query_clause(job, item)?);
-                                    }
-                                    bool_out
-                                        .insert(clause_key.clone(), JsonValue::Array(mapped_items));
-                                }
-                                single => {
-                                    bool_out.insert(
-                                        clause_key.clone(),
-                                        rewrite_query_clause(job, single)?,
-                                    );
-                                }
-                            }
-                        } else {
-                            bool_out.insert(clause_key.clone(), clause_value.clone());
-                        }
-                    }
-                    bool_out
-                } else {
-                    value.clone()
-                }
-            }
-            _ => value.clone(),
-        };
-        out.insert(key.clone(), mapped);
-    }
-    Ok(out)
-}
-
-fn rewrite_field_clause(
-    job: &RollupJob,
-    clause: &str,
-    value: &JsonValue,
-) -> Result<JsonValue, String> {
-    if clause == "exists" {
-        let Some(field) = value.get_str("field") else {
-            return Ok(value.clone());
-        };
-        let mut out = JsonValue::object();
-        for (k, v) in value.as_object().into_iter().flatten() {
-            out.insert(k.clone(), v.clone());
-        }
-        let target = dimension_target_field(job, field).unwrap_or_else(|_| field.to_owned());
-        out.insert("field", JsonValue::string(target));
-        return Ok(out);
-    }
-    let Some(map) = value.as_object() else {
-        return Ok(value.clone());
-    };
-    let mut out = JsonValue::object();
-    for (field, inner) in map {
-        let mapped_field = match dimension_target_field(job, field) {
-            Ok(target) => target,
-            Err(_) => {
-                if clause == "range" {
-                    // Range filters on metrics are not supported exactly on summaries.
-                    return Err(format!(
-                        "range filter field [{field}] is not a rollup dimension"
-                    ));
-                }
-                field.clone()
-            }
-        };
-        out.insert(mapped_field, inner.clone());
-    }
-    Ok(out)
-}
-
-fn doc_weight(doc: &DataDocument) -> f64 {
-    if doc.source.get("_rollup").is_some() {
-        doc.source.get_u64("doc_count").unwrap_or(1) as f64
-    } else {
-        1.0
-    }
-}
-
-fn evaluate_search(docs: &[DataDocument], query: &JsonValue) -> Result<JsonValue, String> {
-    let filtered: Vec<&DataDocument> = docs
-        .iter()
-        .filter(|doc| match query.get("query") {
-            Some(filter) => query_matches(filter, &doc.source),
-            None => true,
-        })
-        .collect();
-    let total = filtered.iter().map(|doc| doc_weight(doc)).sum::<f64>();
-    let aggs = query.get("aggs").or_else(|| query.get("aggregations"));
-    let mut aggregations = JsonValue::object();
-    if let Some(aggs) = aggs {
-        let Some(map) = aggs.as_object() else {
-            return Err("aggregations must be an object".to_owned());
-        };
-        for (name, spec) in map {
-            aggregations.insert(name.clone(), evaluate_agg(&filtered, spec)?);
-        }
-    }
-    let mut total_obj = JsonValue::object();
-    total_obj.insert("value", JsonValue::Number(total));
-    total_obj.insert("relation", JsonValue::string("eq"));
-    let mut hits_obj = JsonValue::object();
-    hits_obj.insert("total", total_obj);
-    hits_obj.insert("hits", JsonValue::Array(Vec::new()));
-    let mut root = JsonValue::object();
-    root.insert("hits", hits_obj);
-    root.insert("aggregations", aggregations);
-    Ok(root)
-}
-
-fn evaluate_agg(docs: &[&DataDocument], spec: &JsonValue) -> Result<JsonValue, String> {
-    let Some(map) = spec.as_object() else {
-        return Err("aggregation spec must be an object".to_owned());
-    };
-    let agg_type = [
-        "date_histogram",
-        "terms",
-        "histogram",
-        "sum",
-        "avg",
-        "min",
-        "max",
-        "value_count",
-        "cardinality",
-        "weighted_avg",
-    ]
-    .into_iter()
-    .find(|kind| map.contains_key(*kind))
-    .ok_or_else(|| "aggregation spec is missing a supported aggregation type".to_owned())?;
-    let sub_aggs = map
-        .get("aggs")
-        .or_else(|| map.get("aggregations"))
-        .and_then(JsonValue::as_object);
-    match agg_type {
-        "date_histogram" => {
-            let params = map
-                .get("date_histogram")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "date_histogram must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "date_histogram field is required".to_owned())?;
-            let interval_ms = params
-                .get("fixed_interval")
-                .and_then(parse_interval_ms_value)
-                .or_else(|| {
-                    params
-                        .get("calendar_interval")
-                        .and_then(parse_interval_ms_value)
-                })
-                .or_else(|| params.get("interval").and_then(parse_interval_ms_value))
-                .ok_or_else(|| "date_histogram interval is required".to_owned())?
-                .max(1);
-            let mut buckets: BTreeMap<i64, Vec<&DataDocument>> = BTreeMap::new();
-            for doc in docs {
-                let Some(value) = field_value(&doc.source, field) else {
-                    continue;
-                };
-                let Some(ts) = parse_timestamp_ms(value) else {
-                    continue;
-                };
-                let interval = interval_ms as i64;
-                let bucket = ts.div_euclid(interval) * interval;
-                buckets.entry(bucket).or_default().push(doc);
-            }
-            let mut out_buckets = Vec::with_capacity(buckets.len());
-            for (bucket, bucket_docs) in buckets {
-                let mut obj = JsonValue::object();
-                obj.insert("key", JsonValue::i64(bucket));
-                obj.insert("doc_count", JsonValue::Number(weighted_count(&bucket_docs)));
-                if let Some(sub) = sub_aggs {
-                    for (name, sub_spec) in sub {
-                        obj.insert(name.clone(), evaluate_agg(&bucket_docs, sub_spec)?);
-                    }
-                }
-                out_buckets.push(obj);
-            }
-            let mut out = JsonValue::object();
-            out.insert("buckets", JsonValue::Array(out_buckets));
-            Ok(out)
-        }
-        "terms" => {
-            let params = map
-                .get("terms")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "terms must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "terms field is required".to_owned())?;
-            let size = params
-                .get("size")
-                .and_then(JsonValue::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(10);
-            let mut groups: BTreeMap<String, (JsonValue, Vec<&DataDocument>)> = BTreeMap::new();
-            for doc in docs {
-                let value = field_value(&doc.source, field)
-                    .cloned()
-                    .unwrap_or(JsonValue::Null);
-                let key = plain_key(&value);
-                groups
-                    .entry(key)
-                    .or_insert_with(|| (value, Vec::new()))
-                    .1
-                    .push(doc);
-            }
-            let mut entries: Vec<(String, JsonValue, Vec<&DataDocument>)> = groups
-                .into_iter()
-                .map(|(key, (value, docs))| (key, value, docs))
-                .collect();
-            entries.sort_by(|a, b| {
-                let count_a = weighted_count(&a.2);
-                let count_b = weighted_count(&b.2);
-                count_b
-                    .partial_cmp(&count_a)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            let mut out_buckets = Vec::new();
-            for (_, key_value, bucket_docs) in entries.into_iter().take(size) {
-                let mut obj = JsonValue::object();
-                obj.insert("key", key_value);
-                obj.insert("doc_count", JsonValue::Number(weighted_count(&bucket_docs)));
-                if let Some(sub) = sub_aggs {
-                    for (name, sub_spec) in sub {
-                        obj.insert(name.clone(), evaluate_agg(&bucket_docs, sub_spec)?);
-                    }
-                }
-                out_buckets.push(obj);
-            }
-            let mut out = JsonValue::object();
-            out.insert("buckets", JsonValue::Array(out_buckets));
-            Ok(out)
-        }
-        "histogram" => {
-            let params = map
-                .get("histogram")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "histogram must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "histogram field is required".to_owned())?;
-            let interval = params
-                .get("interval")
-                .and_then(JsonValue::as_f64)
-                .filter(|v| *v > 0.0)
-                .ok_or_else(|| "histogram interval must be > 0".to_owned())?;
-            let mut buckets: BTreeMap<i64, Vec<&DataDocument>> = BTreeMap::new();
-            for doc in docs {
-                if let Some(value) = field_as_f64(&doc.source, field) {
-                    let idx = (value / interval).floor() as i64;
-                    buckets.entry(idx).or_default().push(doc);
-                }
-            }
-            let mut out_buckets = Vec::new();
-            for (idx, bucket_docs) in buckets {
-                let mut obj = JsonValue::object();
-                obj.insert("key", JsonValue::Number(idx as f64 * interval));
-                obj.insert("doc_count", JsonValue::Number(weighted_count(&bucket_docs)));
-                if let Some(sub) = sub_aggs {
-                    for (name, sub_spec) in sub {
-                        obj.insert(name.clone(), evaluate_agg(&bucket_docs, sub_spec)?);
-                    }
-                }
-                out_buckets.push(obj);
-            }
-            let mut out = JsonValue::object();
-            out.insert("buckets", JsonValue::Array(out_buckets));
-            Ok(out)
-        }
-        "sum" => {
-            let params = map
-                .get("sum")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "sum must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "sum field is required".to_owned())?;
-            let sum: f64 = docs
-                .iter()
-                .filter_map(|doc| field_as_f64(&doc.source, field))
-                .sum();
-            let mut out = JsonValue::object();
-            out.insert("value", JsonValue::Number(sum));
-            Ok(out)
-        }
-        "avg" => {
-            let params = map
-                .get("avg")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "avg must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "avg field is required".to_owned())?;
-            let mut sum = 0.0;
-            let mut count = 0u64;
-            for doc in docs {
-                if let Some(value) = field_as_f64(&doc.source, field) {
-                    sum += value;
-                    count += 1;
-                }
-            }
-            let mut out = JsonValue::object();
-            out.insert(
-                "value",
-                if count > 0 {
-                    JsonValue::Number(sum / count as f64)
-                } else {
-                    JsonValue::Null
-                },
-            );
-            Ok(out)
-        }
-        "weighted_avg" => {
-            let params = map
-                .get("weighted_avg")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "weighted_avg must be an object".to_owned())?;
-            let value_field = nested_field(params.get("value"))
-                .ok_or_else(|| "weighted_avg value field is required".to_owned())?;
-            let weight_field = nested_field(params.get("weight"))
-                .ok_or_else(|| "weighted_avg weight field is required".to_owned())?;
-            let mut weighted_sum = 0.0;
-            let mut weight_sum = 0.0;
-            for doc in docs {
-                let Some(value) = field_as_f64(&doc.source, value_field) else {
-                    continue;
-                };
-                let Some(weight) = field_as_f64(&doc.source, weight_field) else {
-                    continue;
-                };
-                weighted_sum += value * weight;
-                weight_sum += weight;
-            }
-            let mut out = JsonValue::object();
-            out.insert(
-                "value",
-                if weight_sum != 0.0 {
-                    JsonValue::Number(weighted_sum / weight_sum)
-                } else {
-                    JsonValue::Null
-                },
-            );
-            Ok(out)
-        }
-        "min" | "max" => {
-            let params = map
-                .get(agg_type)
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| format!("{agg_type} must be an object"))?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| format!("{agg_type} field is required"))?;
-            let mut value: Option<f64> = None;
-            for doc in docs {
-                if let Some(number) = field_as_f64(&doc.source, field) {
-                    value = Some(match value {
-                        None => number,
-                        Some(current) if agg_type == "min" => current.min(number),
-                        Some(current) => current.max(number),
-                    });
-                }
-            }
-            let mut out = JsonValue::object();
-            out.insert("value", value.map_or(JsonValue::Null, JsonValue::Number));
-            Ok(out)
-        }
-        "value_count" => {
-            let params = map
-                .get("value_count")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "value_count must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "value_count field is required".to_owned())?;
-            let mut count = 0u64;
-            for doc in docs {
-                if field_value(&doc.source, field).is_some_and(|v| !matches!(v, JsonValue::Null)) {
-                    count += 1;
-                }
-            }
-            let mut out = JsonValue::object();
-            out.insert("value", JsonValue::Number(count as f64));
-            Ok(out)
-        }
-        "cardinality" => {
-            let params = map
-                .get("cardinality")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| "cardinality must be an object".to_owned())?;
-            let field = params
-                .get("field")
-                .and_then(JsonValue::as_str)
-                .or_else(|| params.get("source_field").and_then(JsonValue::as_str))
-                .ok_or_else(|| "cardinality field is required".to_owned())?;
-            let mut distinct = BTreeSet::new();
-            for doc in docs {
-                if let Some(value) = field_value(&doc.source, field)
-                    && !matches!(value, JsonValue::Null)
-                {
-                    distinct.insert(plain_key(value));
-                }
-            }
-            let mut out = JsonValue::object();
-            out.insert("value", JsonValue::u64(distinct.len() as u64));
-            Ok(out)
-        }
-        other => Err(format!("unsupported aggregation `{other}`")),
-    }
-}
-
-fn nested_field(value: Option<&JsonValue>) -> Option<&str> {
-    let value = value?;
-    value.get_str("field").or_else(|| value.as_str())
-}
-
-fn weighted_count(docs: &[&DataDocument]) -> f64 {
-    docs.iter().map(|doc| doc_weight(doc)).sum()
+    let body = serde_json::from_str::<serde_json::Value>(&query.to_json_string())
+        .map_err(|err| err.to_string())?;
+    let plan = super::search::plan_search(std::slice::from_ref(job), &body)?;
+    parse_json(&plan.body.to_string())
 }
 
 /// Parses a rollup job JSON body from raw request bytes.

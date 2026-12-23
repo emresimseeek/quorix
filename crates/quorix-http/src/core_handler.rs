@@ -2532,7 +2532,18 @@ pub(crate) fn run_search(
             .get_stored_script(id)
             .map(|record| (record.lang, record.source))
     })?;
-    let effective_body = rewritten_body.as_deref().unwrap_or(body);
+    let rollup = crate::rollup_search::prepare(
+        engine,
+        expr,
+        rewritten_body.as_deref().unwrap_or(body),
+        ignore,
+        allow,
+    )?;
+    let effective_body = rollup
+        .body
+        .as_deref()
+        .or(rewritten_body.as_deref())
+        .unwrap_or(body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
     // A search option that a shard refuses fails on the shards, after the indices are known.
@@ -2789,6 +2800,7 @@ pub(crate) fn run_search(
             result.terminated_early = true;
         }
     }
+    crate::rollup_search::finish(&rollup, &mut result.aggregations_json);
 
     let scroll_id = match scroll {
         Some(keep_alive) => {

@@ -21,6 +21,8 @@ mod cat_stats;
 pub mod cluster_alloc_handler;
 pub mod cluster_extra_handler;
 mod cluster_health;
+#[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+mod cluster_metrics;
 mod cluster_report;
 pub mod cluster_service;
 mod cluster_settings;
@@ -37,6 +39,11 @@ mod doc_reads;
 mod docvalue_wildcards;
 mod durable_state;
 pub use durable_state::{CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS};
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+pub(crate) mod bucket_jobs;
 pub mod engine;
 mod fetch_fields;
 mod field_defaults;
@@ -59,11 +66,6 @@ pub(crate) mod ism_jobs;
 pub mod ism_live_backend;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod ism_runner;
-#[cfg(all(
-    any(feature = "all-plugins", feature = "plugin-ism"),
-    any(feature = "all-plugins", feature = "plugin-rollups")
-))]
-pub(crate) mod job_bridge;
 pub mod job_runner;
 mod join_field;
 pub mod json_out;
@@ -91,11 +93,18 @@ pub mod recovery;
 pub mod remote_store_handler;
 pub mod remote_write;
 pub mod replication;
+mod rollover_info;
 #[cfg(all(
     any(feature = "all-plugins", feature = "plugin-ism"),
     any(feature = "all-plugins", feature = "plugin-rollups")
 ))]
 pub(crate) mod rollup_runner;
+mod rollup_search;
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+mod rollup_time;
 pub mod router;
 pub mod sax;
 pub mod scripts_handler;
