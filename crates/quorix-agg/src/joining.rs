@@ -303,7 +303,13 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
+        run_doc_list_sub_aggs(
+            sub_aggs,
+            segments,
+            sec,
+            ctx.with_nested_path(Some(spec.path.as_str())),
+            &per_seg,
+        )?
     } else {
         BTreeMap::new()
     };
@@ -359,7 +365,13 @@ where
     }
 
     let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
-        run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
+        run_doc_list_sub_aggs(
+            sub_aggs,
+            segments,
+            sec,
+            ctx.with_nested_path(None),
+            &per_seg,
+        )?
     } else {
         BTreeMap::new()
     };

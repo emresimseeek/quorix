@@ -2630,6 +2630,7 @@ pub fn enrich_top_hits_in_aggregations(
             .or_insert_with(|| (spec.clone(), Vec::new()));
         entry.1.extend(
             hits.iter()
+                .filter(|hit| hit.get("_nested").is_none())
                 .filter_map(|hit| hit.get("_id").and_then(serde_json::Value::as_str))
                 .map(str::to_owned),
         );
@@ -2660,6 +2661,9 @@ pub fn enrich_top_hits_in_aggregations(
             let Some(extra) = found.get(id) else {
                 continue;
             };
+            if hit.contains_key("_nested") {
+                continue;
+            }
             if !spec.version {
                 hit.remove("_version");
             }
