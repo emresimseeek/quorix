@@ -346,12 +346,16 @@ fn forcemerge_applies_deletes_and_updates_that_race_with_it() {
         600 - deleted - updated,
         "superseded versions must not resurface"
     );
-    // The last refresh may have started a background merge that is still writing its file.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !persistence.files_with_suffix(".tmp").is_empty() && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // A refresh may have started a background merge that is still writing its file. A second force
+    // merge takes the merge slot after it and leaves one segment, so nothing can start afterwards.
+    engine
+        .forcemerge_indices(&["race".to_owned()], Some(1), false, true)
+        .expect("closing forcemerge");
+    assert_eq!(persistence.files_with_suffix(".qseg").len(), 1);
+    assert_eq!(
+        total_hits(&engine, "race", r#"{"match_all":{}}"#),
+        600 - deleted
+    );
     assert!(persistence.files_with_suffix(".tmp").is_empty());
     assert_eq!(persistence.byte_flushes.load(Ordering::SeqCst), 0);
 }
